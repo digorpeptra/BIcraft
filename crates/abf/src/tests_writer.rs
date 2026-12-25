@@ -2,7 +2,9 @@
 
 use crate::synth::{self, Options};
 use crate::writer::{align_page, file_offsets};
-use crate::{Abf, Error, FileKind, PAGE_SIZE};
+use crate::{
+    Abf, Documents, Error, FileKind, PAGE_SIZE, streamed_header, streamed_index, streamed_log_range,
+};
 
 const METADATA: &str = "metadata.sqlitedb";
 
@@ -201,6 +203,127 @@ fn replace_errors() {
     );
 }
 
+/// A backup written over the original is the one written apart, whatever moves: the metadata longer or
+/// shorter, files added before it, a first file removed (all the others move), nothing changed.
+#[test]
+fn a_backup_written_over_the_original_is_the_one_written_apart() {
+    let big: Vec<u8> = (0..60_000u32).map(|i| (i % 253) as u8).collect();
+    let files: Vec<(&str, &[u8])> = vec![
+        ("T.tbl/A.idf", b"first"),
+        ("T.tbl/B.idf", &big),
+        ("T.tbl/C.idf", b"third"),
+        (METADATA, b"metadata of the model"),
+        ("T.tbl/D.idf", b"after the metadata"),
+    ];
+    let input = synth::build(&files, &Options::default());
+    let abf = Abf::parse(&input).unwrap();
+    let long = vec![7u8; 9_000];
+    type Edit<'e> = &'e dyn Fn(&mut crate::AbfWriter<'_>);
+    let edits: [Edit<'_>; 6] = [
+        &|_| {},
+        &|w| w.replace_metadata_sqlitedb(long.clone()).unwrap(),
+        &|w| w.replace_metadata_sqlitedb(b"m".to_vec()).unwrap(),
+        &|w| w.add("T.tbl/New.idf", long.clone()).unwrap(),
+        &|w| w.remove("T.tbl/A.idf").unwrap(),
+        &|w| {
+            w.remove("T.tbl/B.idf").unwrap();
+            w.add("T.tbl/New.idf", b"n".to_vec()).unwrap();
+        },
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut w = abf.to_writer().unwrap();
+        edit(&mut w);
+        let apart = w.finish().unwrap();
+        check_consistent(&apart);
+        let over = w.into_backup().unwrap().over(input.clone()).unwrap();
+        assert!(over == apart, "edit {i}");
+
+        // the same from the documents alone, the files read where they are when they are needed
+        let read = |r: std::ops::Range<usize>| input.get(r).map(<[u8]>::to_vec).ok_or(Error::FileNotFound);
+        let page = read(0..PAGE_SIZE).unwrap();
+        let header = streamed_header(&page).unwrap();
+        let at = |offset: u64, size: u64| read(offset as usize..(offset + size) as usize).unwrap();
+        let directory = at(header.directory_offset, header.directory_size);
+        let (log_at, log_size) = streamed_log_range(&header, &directory).unwrap();
+        let log = at(log_at, log_size);
+        let index = streamed_index(header, &directory, &log).unwrap();
+        let documents = Documents {
+            page: &page,
+            directory: &directory,
+            log: &log,
+        };
+        let mut w = crate::AbfWriter::of_index(&index, &documents, input.len()).unwrap();
+        edit(&mut w);
+        assert!(w.finish().is_err(), "the files are not there");
+        let new = w.into_backup().unwrap();
+        new.check(&read).unwrap();
+        assert_eq!(new.len(), apart.len());
+        for cut in [1, 700, PAGE_SIZE, apart.len()] {
+            let pieces = (0..apart.len()).step_by(cut);
+            let ends = pieces.map(|a| a..(a + cut).min(apart.len()));
+            let bytes: Vec<u8> = ends.flat_map(|r| new.read(r, &read).unwrap()).collect();
+            assert!(bytes == apart, "edit {i}, {cut} at a time");
+        }
+        assert!(new.read(0..apart.len() + 1, &read).is_err());
+        // the ranges it calls unchanged are, and hold the files before the first edited one
+        let same = new.unchanged(input.len(), &read).unwrap();
+        for r in &same {
+            assert!(input[r.clone()] == apart[r.clone()], "edit {i}, {r:?}");
+        }
+        let kept: usize = same.iter().map(std::ops::Range::len).sum();
+        match i {
+            0 => assert_eq!(kept, input.len()),
+            4 | 5 => {}
+            _ => assert!(kept > big.len(), "edit {i}: {kept}"),
+        }
+        // read once from its start, each part said to be written: the new files and documents behind are gone
+        for from in (0..apart.len()).step_by(700) {
+            let r = from..(from + 700).min(apart.len());
+            assert!(
+                new.read(r.clone(), &read).unwrap() == apart[r.clone()],
+                "edit {i}"
+            );
+            new.written_before(r.end);
+        }
+        assert!(new.read(0..apart.len(), &read).is_err(), "edit {i}");
+    }
+}
+
+/// The files the new backup has at the place of others are compared with them up to the first piece that
+/// differs, wherever that is: most of a large one is not read.
+#[test]
+fn a_comparison_stops_at_the_first_difference() {
+    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
+    let files: Vec<(&str, &[u8])> = vec![(METADATA, b"metadata"), ("T.tbl/Big.idf", &big)];
+    let input = synth::build(&files, &Options::default());
+    let abf = Abf::parse(&input).unwrap();
+    let read = std::cell::Cell::new(0usize);
+    let original = |r: std::ops::Range<usize>| {
+        read.set(read.get() + r.len());
+        input.get(r).map(<[u8]>::to_vec).ok_or(Error::FileNotFound)
+    };
+    // the bytes read, and whether the file is found unchanged
+    let compared = |at: Option<usize>| {
+        let mut other = big.clone();
+        if let Some(at) = at {
+            other[at] ^= 1;
+        }
+        let mut w = abf.to_writer().unwrap();
+        w.replace("T.tbl/Big.idf", other).unwrap();
+        let new = w.into_backup().unwrap();
+        read.set(0);
+        let same = new.unchanged(input.len(), &original).unwrap();
+        let kept: usize = same.iter().map(std::ops::Range::len).sum();
+        (read.get(), kept >= big.len())
+    };
+    let whole = compared(None);
+    assert!(whole.1 && whole.0 >= big.len());
+    let first = compared(Some(3));
+    assert!(!first.1 && first.0 < big.len() / 10, "{} bytes read", first.0);
+    let last = compared(Some(big.len() - 1));
+    assert!(!last.1, "a difference in the last byte is one");
+}
+
 #[test]
 fn ambiguous_paths_are_rejected() {
     let files: Vec<(&str, &[u8])> = vec![
@@ -217,8 +340,14 @@ fn ambiguous_paths_are_rejected() {
     // An exact match is unambiguous.
     w.replace("T.tbl/dup.idf", b"c".to_vec()).unwrap();
     w.replace("B/metadata.sqlitedb", b"m3".to_vec()).unwrap();
+    // an added file, given other bytes of another size afterwards
+    w.add("T.tbl/New.idf", b"first".to_vec()).unwrap();
+    w.replace("T.tbl/New.idf", b"second one".to_vec()).unwrap();
     let out = w.finish().unwrap();
+    // written over the original one: the same backup
+    assert!(w.into_backup().unwrap().over(input.clone()).unwrap() == out);
     let back = check_consistent(&out);
+    assert_eq!(back.read("T.tbl/New.idf"), Some(&b"second one"[..]));
     assert_eq!(back.read("T.tbl/Dup.idf"), Some(&b"a"[..]));
     assert_eq!(back.read("T.tbl/dup.idf"), Some(&b"c"[..]));
     assert_eq!(back.read("B/metadata.sqlitedb"), Some(&b"m3"[..]));
@@ -532,4 +661,36 @@ fn editing_writer_never_panics_on_corrupt_input() {
         }
     }
     assert!(written > 0);
+}
+
+#[test]
+fn files_are_found_without_reading_every_name_each_time() {
+    let input = synth::build(&synth::sample_files(), &Options::default());
+    let abf = Abf::parse(&input).unwrap();
+    let mut w = abf.to_writer().unwrap();
+    let path = |i: usize| format!("T ({i}).tbl/1.T ({i}).C.dictionary");
+    for i in 0..300 {
+        w.add(&path(i), vec![1u8]).unwrap();
+    }
+    // a file cancelled among the others, then added again: no other file moves to its name
+    w.remove(&path(7)).unwrap();
+    assert_eq!(w.replace(&path(7), vec![2u8]), Err(Error::FileNotFound));
+    w.replace(&path(8), vec![8u8]).unwrap();
+    w.add(&path(7), vec![7u8]).unwrap();
+    assert_eq!(w.add(&path(8).to_uppercase(), vec![9u8]), Err(Error::PathExists));
+    let out = w.finish().unwrap();
+    let back = check_consistent(&out);
+    crate::abf::NAMES_READ.with(|n| n.set(0));
+    for i in 0..300 {
+        let want: &[u8] = match i {
+            7 => &[7],
+            8 => &[8],
+            _ => &[1],
+        };
+        assert_eq!(back.read(&path(i)), Some(want));
+        assert_eq!(back.read(&path(i).to_uppercase()), Some(want));
+    }
+    assert!(back.read("no such file").is_none());
+    let read = crate::abf::NAMES_READ.with(std::cell::Cell::get);
+    assert!(read <= 4 * back.files().len(), "{read} names read");
 }

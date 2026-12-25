@@ -13,6 +13,7 @@ use crate::Session;
 use crate::edit::{Edit, apply, check_name, new_guid, table_index};
 use crate::model_props::available_in_mdx;
 use crate::params::{allow, change_str, opt_bool, opt_str, str_param};
+use crate::refs::ModelChange;
 
 /// Most levels of one hierarchy (as `hierarchy.add`).
 const MAX_LEVELS: usize = 64;
@@ -157,6 +158,7 @@ pub(crate) fn hierarchy_set(s: &mut Session, p: &Value) -> Result<Value, String>
             "hidden",
             "description",
             "display_folder",
+            "update_report",
         ],
     )?;
     let table = str_param(p, "table")?;
@@ -193,7 +195,8 @@ pub(crate) fn hierarchy_set(s: &mut Session, p: &Value) -> Result<Value, String>
             .filter(|c| !c.is_row_number())
             .map(|c| (c.name.clone(), available_in_mdx(c)))
             .collect();
-        let missing = || format!("table `{table_name}` has no hierarchy named `{name}`");
+        let unknown = crate::not_found::hierarchy(t, &name);
+        let missing = || unknown.clone();
         let list = t
             .extra
             .get_mut("hierarchies")
@@ -239,7 +242,14 @@ pub(crate) fn hierarchy_set(s: &mut Session, p: &Value) -> Result<Value, String>
                     let (col, mdx) = columns
                         .iter()
                         .find(|(c, _)| c.eq_ignore_ascii_case(column))
-                        .ok_or_else(|| format!("no column `{column}` in table `{table_name}`"))?;
+                        .ok_or_else(|| {
+                            crate::not_found::with_names(
+                                format!("table `{table_name}` has no column `{column}`"),
+                                column,
+                                "columns",
+                                columns.iter().map(|(c, _)| c.as_str()),
+                            )
+                        })?;
                     if !mdx {
                         return Err(format!(
                             "column `{col}` has no attribute hierarchy (isAvailableInMdx false) and cannot be a level"
@@ -337,15 +347,19 @@ pub(crate) fn hierarchy_set(s: &mut Session, p: &Value) -> Result<Value, String>
             &level_renames,
         ));
         let mut edit = Edit::new(json!({
-            "table": table_name,
-            "hierarchy": current,
+            "table": &table_name,
+            "hierarchy": &current,
             "levels": new_levels,
             "levels_changed": levels_changed,
             "metadata_updated": followed,
         }));
-        if current != old_name || levels_changed {
-            edit.notes
-                .push("report visuals bound to the hierarchy or its levels by name are not rewritten".into());
+        if current != old_name || !level_renames.is_empty() {
+            edit.report_change = Some(ModelChange::HierarchyRenamed {
+                table: table_name,
+                old: old_name,
+                new: current,
+                levels: level_renames,
+            });
         }
         Ok(edit)
     })

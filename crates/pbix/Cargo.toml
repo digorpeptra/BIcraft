@@ -12,6 +12,7 @@ keywords = ["power-bi", "pbix", "pbit"]
 categories = ["parser-implementations"]
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-locale.workspace = true
 bicraft-versions.workspace = true
 bicraft-abf.workspace = true
@@ -31,7 +32,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bicraft-env.workspace = true
+# the generated round trips compare with the diff too (tests/generated.rs)
+bicraft-diff.workspace = true
 
 [lints]
 workspace = true

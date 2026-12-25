@@ -68,9 +68,19 @@ One file per session and open file: `<path key>-<session id>.jsonl`, JSON lines.
   {data_root}`) and a PBIP project's explicit cache file (`cache_abf`). The table data an import
   brought in is in the model already (a `#table` literal partition), so the recovery copy keeps
   it; tables whose M query reads a file under `data_root` need the folder back.
-- **A recovery copy**: `{"seq", "at_ms", "rev", "copy": "<journal>.copy.json"}`. The copy is the
+- **A recovery copy**: `{"seq", "at_ms", "rev", "copy": "<journal>.<seq>.copy.json"}`. The copy is the
   session's model, report (resources in hex), read errors and dirty flags in the session's own
-  JSON form, written through a temporary file. The journal restarts after it (header, copy line).
+  JSON form, written through a temporary file. The journal restarts after it (header, copy line):
+  a new file takes its place in one rename, and only then is the copy before it removed, so a
+  process stopped at any point leaves a journal that names a copy that is there.
+- **A save about to happen**: `{"saving": [{"path", "size", "sum"} or {"path", "gone"}]}` for a
+  project's files, `{"saving": {"size", "mtime_ms"}}` for a single file, written when the new files
+  are on the disk and none has replaced an old one. A process stopped after the save and before
+  its journal went would else offer edits the file has: a listing that finds those files in place
+  drops the journal.
+
+A line that cannot be written (a full disk, or a server's workspace past its `--workspace-quota`) is taken back whole, and the status bar says so; the
+next edit writes a recovery copy, since the lines after a missing one would not replay.
 
 Each line is one `write`, so a crash of the process loses nothing written. The file is synced to
 disk (`fsync`) with the first line written more than a second after the last sync, every 256
@@ -78,6 +88,10 @@ lines, at each recovery copy and when the session goes; a crash of the machine c
 written since the last sync. A live session holds an exclusive lock on its journal
 (`File::try_lock`), so no other session offers or applies it; the lock goes with the process, so
 a crash leaves the journal unlocked.
+
+**Older versions.** 0.9.0 and later read each other's journals of lines. A recovery copy is read by the
+version that wrote it and by newer ones; 0.14.0 and before refuse a copy named with a number, say why and
+keep the files (G538).
 
 **Holder file.** A locked journal cannot be read on Windows, so the session also writes
 `<journal>.owner.json` when it opens its journal: `{"bicraft_recovery_owner": 1, "path", "key",
@@ -92,6 +106,10 @@ Every row of `COMMANDS` declares `replay` next to `server` and `place`, so a new
 decide (`every_command_declares_how_it_is_journaled` checks it: read-only commands are `Skip`,
 mutating ones are `Exact`, `Copy` or `Base` unless listed as view settings, and a command reading
 a file or the network is never `Exact`).
+
+Where several people edit one session, a line also says who made its edit (`by`, the hash the history
+keeps), so that a replayed undo takes back the same step. A replay starts at the last recovery copy: an
+undo or redo of a step made before it writes a new copy.
 
 | `replay` | Commands | Journal |
 |---|---|---|
@@ -112,7 +130,9 @@ a file or the network is never `Exact`).
   saved file as the new base; so does undoing back to the saved state (the session is clean).
   `file.save_as` deletes it too (the edits are in the new file). `file.open`, `model.new` and
   `project.new` over unsaved edits **keep** the old journal (it is offered when that file is
-  opened again) and start a new one.
+  opened again) and start a new one. When `file.open` reads the *same* file again because another
+  program changed it, the old journal gets a recovery copy first: its lines no longer replay.
+  `model.refresh` on a PBIX writes the file, so the edits after it have the refreshed file as base.
 - **A model never saved** (`model.new`, or a file read into a new model such as a `.vpax`) is
   journaled too, under a key of its own: its first edit writes a recovery copy (there is no file
   to replay lines onto), the next ones are lines. `project.new` and `file.save_as` end that
@@ -199,6 +219,44 @@ opened the new file).
 
 All three are in the command palette ("Recoverable edits", "Recover unsaved edits", "Discard
 recoverable edits"), the same on the desktop and in the browser.
+
+## Saves that are cut short
+
+A save is the old file or the new one, whole, whatever stops it: the process killed, the machine
+off, a full disk, a file in use, a folder that became read-only.
+
+- **One file** (`.pbix`, `.pbit`, `model.bim`, the refreshed data, the exports, the settings):
+  `bicraft_env::files` writes `<name>.bicraft-tmp` next to it, syncs it to the disk, then renames
+  it over the file. The `.bak` is a second name given to the old file, so it takes no room.
+- **A project** is many files: `bicraft_env::changes` stages the new ones and a copy of those they
+  replace in `.bicraft-save` beside the `.pbip`, commits the list of changes by one rename, then
+  puts the files in place. A failure on the way puts back what was changed. A process stopped
+  before the commit has changed nothing; stopped after it, the next opening (by any command that
+  reads the project) finishes the save, and `file.open` says so in its `warnings` and the app in its
+  notes (`bicraft-cli` on stderr, a merge in its `problems`). When a file was changed by another program in
+  between, or the staged files are not all there (a synchronised folder), nothing is touched and the staging
+  folder is kept as `.bicraft-save-<time>`; so it is for a failed save still to be taken back. The list is
+  data anyone may have written: it reaches only the items' files, the `.pbip` and `.gitignore`, never `.git`,
+  never through a link, and takes away only what the save made.
+  A new project is built whole in the same folder and moved into place, the `.pbip` last. A merge of
+  projects (`file.merge`) is written the same way.
+- **Two programs.** Writers of one path on one machine wait for each other (a lock file in the
+  temporary folder, `bicraft-locks`). `file.save` and `model.refresh` compare the file with what the
+  session read or wrote last (size and time, as the journal's `base`) and refuse to write over a
+  file that changed since; `overwrite: true` on `file.save` does it anyway, and `file.take_changes` brings
+  the other program's changes in beside the unsaved edits, so that both are saved
+  ([several-programs.md](several-programs.md)). A PBIX or a `model.bim`
+  that is not there any more is written again, with a warning; a project that is not there is not.
+- **Limits.** A program that reads the project while the files are put in place (some
+  milliseconds), or after a crash in that moment and before BIcraft opens it again, sees both saves.
+  Items that are links, and a project folder that takes no new file, are written file by file: each
+  is whole, not all together, and a failure then says that other files have been saved. A project's
+  save needs room for the files it changes and a copy of those it replaces; without that room it is
+  refused.
+
+Tests: `crates/env/src/changes.rs` stops and fails a save at each of its steps;
+`apps/bicraft-cli/tests/crash.rs` kills `bicraft-cli mcp` and `serve` at random moments
+(`BICRAFT_CRASH_ROUNDS`, `BICRAFT_CRASH_SEED`), has two programs save one file, and fills a small disk (`BICRAFT_SMALL_DISK`).
 
 ## In the app
 

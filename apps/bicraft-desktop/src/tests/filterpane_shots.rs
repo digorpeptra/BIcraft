@@ -105,7 +105,7 @@ fn filter_pane_screenshots() {
             "fr-FR",
             "light",
             Brightness::Light,
-            ("Volet Filtre", "Cartes de filtre"),
+            ("Volet Filtres", "Cartes de filtre"),
         ),
     ] {
         let mut app = crate::app(lang, None).with_sync_render();

@@ -953,6 +953,8 @@ pub struct SpecData {
     /// Each value's own format string, when its measure's is dynamic, by value column then row
     /// (empty without one).
     pub formats: Vec<Vec<Option<String>>>,
+    /// How many rows are read, and of how many when that is known, when some are not.
+    pub unread: Option<(usize, Option<usize>)>,
 }
 
 /// The text of a value cell that is not a number (`None` for a number, a blank or nothing).
@@ -972,8 +974,12 @@ fn some_texts(texts: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
 impl SpecData {
     /// The golden tests' form: `{categories: [text | number | {date: "2024-01-31"}], values:
     /// [[number | null]], highlights?: [[number | null]], categoryFormat?, locale?, facets?:
-    /// [text | number | {date}], formats?: [[text | null]]}`.
+    /// [text | number | {date}], formats?: [[text | null]], unread?: {all}}`.
     pub fn from_json(v: &Value) -> SpecData {
+        let len = |l: &Value| l.as_array().map_or(0, Vec::len);
+        let given = v.get("values").and_then(Value::as_array).into_iter().flatten();
+        let given = given.map(len).max().unwrap_or(0);
+        let given = given.max(v.get("categories").map_or(0, len));
         let cats = v
             .get("categories")
             .and_then(Value::as_array)
@@ -1056,6 +1062,7 @@ impl SpecData {
                     })
                     .unwrap_or_default(),
             ),
+            unread: crate::cuts::unread_of(v, given, MAX_ROWS),
         }
     }
 
@@ -1170,8 +1177,8 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
                 Some(Value::String(s)) if date => {
                     parse_iso(s).map_or_else(|| Cat::Text(s.clone()), Cat::Date)
                 }
+                None | Some(Value::Null) => Cat::Text(crate::visual_words::word(lang, "(Blank)").to_string()),
                 Some(v) => cat_from_json(v),
-                None => Cat::Text(String::new()),
             })
             .collect()
     };
@@ -1235,7 +1242,44 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
                 })
                 .collect(),
         ),
+        unread: crate::cuts::unread_of(
+            &json!({"unread": crate::cuts::unread_value(ds)}),
+            ds.rows.len(),
+            MAX_ROWS,
+        ),
     }
+}
+
+/// What `spec` leaves out of `data`: the rows past the first ones, and what its notice line says.
+fn cuts_of(spec: &Spec, data: &SpecData) -> crate::cuts::Cuts {
+    let mut cuts = crate::cuts::Cuts::default();
+    let hidden = resolve(spec, data, &[]).1;
+    if hidden > 0 {
+        let of = data.values.len().min(MAX_VALUES);
+        cuts.drawn(
+            "{0} of {1} measures not drawn: the spec does not read them",
+            &[hidden, of],
+        );
+    }
+    let mut panels: Vec<&Cat> = Vec::new();
+    for c in &data.facets {
+        if !panels.contains(&c) {
+            panels.push(c);
+        }
+    }
+    if panels.len() > MAX_PANELS {
+        cuts.drawn(
+            "{0} of {1} small multiples not drawn: at most {2}",
+            &[panels.len() - MAX_PANELS, panels.len(), MAX_PANELS],
+        );
+    }
+    if data.rows() == 0 {
+        cuts.nothing(false);
+    }
+    if let Some((read, all)) = data.unread {
+        cuts.rows(read, all);
+    }
+    cuts
 }
 
 /// A format string as the layout reads it (its first 200 characters).
@@ -1861,6 +1905,15 @@ pub(crate) fn domain(vals: &[f64], zero: bool, min: Option<f64>, max: Option<f64
         k += 1.0;
     }
     Domain { lo, hi, step, ticks }
+}
+
+/// Whether a value axis's labels, written in full, pass the 36 px beside the plot and the padding
+/// before them: they are then written short (`10bn`).
+fn too_wide(ticks: &[f64], d: u32, lang: &str, t: &TextSet, tick: f64) -> bool {
+    let room = 40.0 * t.size / tick;
+    ticks
+        .iter()
+        .any(|v| est(&num_text(*v, Some(d), 1.0, lang), t.size) > room)
 }
 
 /// The plot area and the scales of one layout.
@@ -2524,11 +2577,31 @@ pub fn layout_scrolled(
     theme: &Value,
 ) -> (Vec<Prim>, Vec<Hit>, Option<LegendView>) {
     let mut view = None;
+    // the rows not read are said on a line under the drawing
+    let mut cuts = crate::cuts::Cuts::default();
+    if let Some((read, all)) = data.unread {
+        cuts.rows(read, all);
+    }
+    if data.rows() == 0 {
+        cuts.nothing(false);
+    }
+    let room = cuts.room(h);
     let (mut prims, mut hits) = if data.facets.is_empty() {
-        layout_sorted(given, data, w, h, theme, &Panel::default(), &mut view)
+        layout_sorted(given, data, w, room, theme, &Panel::default(), &mut view)
     } else {
-        layout_facets(given, data, w, h, theme, &mut view)
+        layout_facets(given, data, w, room, theme, &mut view)
     };
+    let look = crate::look::Look::of(Some(&given.style), Some(theme));
+    if room < h {
+        cuts.say(&mut prims, &look, &data.lang, w, h);
+    }
+    if cuts.empty() {
+        // no row: the visual says so rather than draw an axis of nothing
+        prims.clear();
+        hits.clear();
+        view = None;
+    }
+    cuts.say_empty(&mut prims, &look, &data.lang, w, h);
     let direction = given.style.get("direction").and_then(Value::as_str);
     if crate::direction::turned(direction, &data.locale) {
         crate::direction::mirror(&mut prims, w, &[]);
@@ -3049,8 +3122,14 @@ fn layout_rows(
             .and_then(Value::as_u64)
             .and_then(|d| u32::try_from(d).ok())
             .unwrap_or_else(|| tick_decimals(f.y.step / u));
+        let short = yt.is_none_or(|t| t.get("units").is_none()) && !percent;
+        let short = short && too_wide(&f.y.ticks, d, &data.lang, &ty, tick);
         for t in &f.y.ticks {
-            let mut s = num_text(*t, Some(d), u, &data.lang);
+            let mut s = if short {
+                crate::chart_pack::compact(*t, None, &data.lang)
+            } else {
+                num_text(*t, Some(d), u, &data.lang)
+            };
             if percent {
                 s = percent_text(s, &data.lang);
             }
@@ -3071,17 +3150,16 @@ fn layout_rows(
             .and_then(Value::as_u64)
             .and_then(|d| u32::try_from(d).ok())
             .unwrap_or_else(|| tick_decimals(d2.step / u));
+        let short = yt.is_none_or(|t| t.get("units").is_none());
+        let short = short && too_wide(&d2.ticks, d, &data.lang, &ty, tick);
         for t in &d2.ticks {
+            let s = if short {
+                crate::chart_pack::compact(*t, None, &data.lang)
+            } else {
+                num_text(*t, Some(d), u, &data.lang)
+            };
             out.push(styled(
-                text(
-                    right + 4.0,
-                    f.ys_in(d2, *t),
-                    num_text(*t, Some(d), u, &data.lang),
-                    ty.size,
-                    &ty.color,
-                    "start",
-                    0.0,
-                ),
+                text(right + 4.0, f.ys_in(d2, *t), s, ty.size, &ty.color, "start", 0.0),
                 &ty,
             ));
         }
@@ -3501,6 +3579,13 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, slot: (usize, usize), out: &mut Vec<
     let tl = text_set(f.spec, "labels", f.look.value, "");
     let mut label = |f: &Frame<'_>, i: usize, x: f64, y: f64, side: char, gap: f64| {
         if let Some(s) = f.label_text(m, i) {
+            // the label of a mark at the right end stays inside the visual
+            let x = if matches!(side, 'n' | 's') {
+                let half = est(&s, tl.size) / 2.0 + if f.look.pills { 5.0 } else { 0.0 };
+                x.min((f.right + crate::chart_pack::PAD - half).max(half))
+            } else {
+                x
+            };
             let mut drawn = Vec::new();
             let t = f.look.value_label(&mut drawn, x, y, s, side, gap, tl.size);
             if let Some(p) = drawn.get_mut(t) {
@@ -4019,7 +4104,7 @@ pub(crate) fn spec_body(
     ds: &Dataset,
     b: Bx,
     ctx: &Ctx<'_>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut spec = parse(crate::data::get(v, "spec"))?;
     if crate::reads_rtl(v) {
         crate::direction::set(&mut spec.style, "direction");
@@ -4057,7 +4142,7 @@ pub(crate) fn spec_body(
     let ids = crate::own_hits::id_cols(ds, &["category", "facet"]);
     crate::own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     crate::legends::regions(cv, legend.as_ref(), ctx);
-    Ok(())
+    Ok(cuts_of(&spec, &data).note())
 }
 
 #[cfg(test)]

@@ -1,0 +1,2081 @@
+//! The random models of the comparison of the fast paths written into real databases (PostgreSQL, MySQL
+//! or MariaDB, SQL Server, ClickHouse, Trino, Db2): every query and every visual gives, over the tables
+//! in DirectQuery (some of them Dual or imported), the answer of the same tables imported.
+//!
+//! Only the servers whose `BICRAFT_…_TEST_SERVER` (`host:port`) and user and password variables of the
+//! connector are set ([`KINDS`]); a note and nothing else otherwise. The rows are written by the server's
+//! own client, or by the command `BICRAFT_…_TEST_CLIENT` names (one of a container), which reads the
+//! statements on its input; in a schema of the database `BICRAFT_…_TEST_DATABASE`, or a database of MySQL
+//! and ClickHouse, that the test makes and drops.
+//!
+//! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others, `BICRAFT_FUZZ_FAILURES` shows
+//! more of what differs.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use super::*;
+use crate::direct_query::agg_tests::fold_tests::postgres::Source;
+
+/// The databases: the connector, its M function, the prefix of its variables, the variable its client
+/// reads the password from, and the database used when none is named.
+const KINDS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "postgresql",
+        "PostgreSQL.Database",
+        "BICRAFT_POSTGRESQL",
+        "PGPASSWORD",
+        "postgres",
+    ),
+    ("mysql", "MySQL.Database", "BICRAFT_MYSQL", "MYSQL_PWD", ""),
+    (
+        "sqlserver",
+        "Sql.Database",
+        "BICRAFT_SQLSERVER",
+        "SQLCMDPASSWORD",
+        "tempdb",
+    ),
+    (
+        "clickhouse",
+        "ClickHouse.Database",
+        "BICRAFT_CLICKHOUSE",
+        "CLICKHOUSE_PASSWORD",
+        "",
+    ),
+    (
+        "starburst",
+        "StarburstPresto.Contents",
+        "BICRAFT_STARBURST",
+        "TRINO_PASSWORD",
+        "memory",
+    ),
+    ("db2", "DB2.Database", "BICRAFT_DB2", "DB2_PASSWORD", "TESTDB"),
+];
+
+/// A database the models are written into.
+struct Server {
+    connector: &'static str,
+    function: &'static str,
+    /// `host:port`.
+    at: String,
+    database: String,
+    user: String,
+    password: String,
+    /// The variable its client reads the password from.
+    password_in: &'static str,
+    /// The command that reads the statements, when it is not the server's own client.
+    client: Option<String>,
+    /// MySQL itself, whose collations are not all MariaDB's.
+    oracle_mysql: bool,
+    /// The fake server that holds the tables, in place of a real one.
+    fake: Option<Source>,
+    /// Its sums past 64 bits are their bound, as MySQL casts them.
+    saturates: bool,
+}
+
+fn servers() -> Vec<Server> {
+    let mut out = Vec::new();
+    for &(connector, function, prefix, password_in, database) in KINDS {
+        let of = |n: &str| std::env::var(format!("{prefix}_{n}")).ok();
+        let some = |n: &str| of(n).filter(|v| !v.is_empty());
+        if let (Some(at), Some(user), Some(password)) = (some("TEST_SERVER"), some("USER"), of("PASSWORD")) {
+            let mut v = Server {
+                connector,
+                function,
+                at,
+                database: some("TEST_DATABASE").unwrap_or_else(|| database.into()),
+                user,
+                password,
+                password_in,
+                client: some("TEST_CLIENT"),
+                oracle_mysql: false,
+                fake: None,
+                saturates: false,
+            };
+            v.oracle_mysql = connector == "mysql" && !v.send("SELECT VERSION();").contains("MariaDB");
+            out.push(v);
+        }
+    }
+    if out.is_empty() {
+        eprintln!("note: no BICRAFT_…_TEST_SERVER of a database: skipped");
+    }
+    out
+}
+
+impl Server {
+    /// The fake PostgreSQL server of the tests of the grouped queries.
+    fn fake() -> Server {
+        let source = Source::start();
+        Server {
+            connector: "postgresql",
+            function: "PostgreSQL.Database",
+            at: source.server(),
+            database: "shop".into(),
+            user: String::new(),
+            password: String::new(),
+            password_in: "",
+            client: None,
+            oracle_mysql: false,
+            fake: Some(source),
+            saturates: false,
+        }
+    }
+
+    /// Holds the tables of `d` from now on, typed as `typed` says.
+    fn write(&self, typed: &Typed, d: &Data) {
+        let Some(fake) = &self.fake else {
+            self.send(&typed.sql(self, d));
+            return;
+        };
+        let tables: Vec<_> = d
+            .tables
+            .iter()
+            .map(|t| {
+                let columns = t.columns.iter().map(|c| (c.name, c.ty, c.values.as_slice()));
+                (t.name, columns.collect())
+            })
+            .collect();
+        fake.hold(&tables, self.saturates);
+    }
+
+    /// Whether its doubles hold NaN and infinities.
+    fn holds_nan(&self) -> bool {
+        matches!(self.connector, "postgresql" | "clickhouse" | "starburst")
+    }
+
+    /// Whether a schema of [`Server::database`] holds the tables, and not a database of its own.
+    fn has_schemas(&self) -> bool {
+        !matches!(self.connector, "mysql" | "clickhouse")
+    }
+
+    /// Runs `sql` with the server's own client: what it answers.
+    fn send(&self, sql: &str) -> String {
+        let (host, port) = self.at.split_once(':').unwrap_or((self.at.as_str(), ""));
+        let (user, database) = (self.user.as_str(), self.database.as_str());
+        let line: Vec<&str> = match (&self.client, self.connector) {
+            (Some(own), _) => own.split_whitespace().collect(),
+            (None, "postgresql") => vec![
+                "psql",
+                "-X",
+                "-q",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-h",
+                host,
+                "-p",
+                port,
+                "-U",
+                user,
+                database,
+            ],
+            (None, "mysql") => vec![
+                "mysql",
+                "--default-character-set=utf8mb4",
+                "-h",
+                host,
+                "-P",
+                port,
+                "-u",
+                user,
+            ],
+            (None, "sqlserver") => vec![
+                "sqlcmd", "-C", "-b", "-I", "-x", "-f", "65001", "-S", host, "-U", user, "-d", database,
+            ],
+            (None, "clickhouse") => vec!["clickhouse-client", "--host", host, "--user", user],
+            (None, "starburst") => vec!["trino", "--user", user],
+            (None, _) => vec!["db2", "-t", "-s", "+o"],
+        };
+        let mut child = Command::new(line[0])
+            .args(&line[1..])
+            .env(self.password_in, &self.password)
+            .env("PGCLIENTENCODING", "UTF8")
+            .env("PGOPTIONS", "-c client_min_messages=warning")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("the client of {}: {e}", self.connector));
+        // (a statement refused closes the pipe: what the client says of it is shown below)
+        let _ = child.stdin.take().unwrap().write_all(sql.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let told = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{}: {told}{}",
+            self.connector,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        told
+    }
+
+    fn quoted(&self, name: &str) -> String {
+        match self.connector {
+            "mysql" => format!("`{}`", name.replace('`', "``")),
+            "clickhouse" => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),
+            "sqlserver" => format!("[{}]", name.replace(']', "]]")),
+            _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        }
+    }
+
+    /// The query of table `name` of `schema`.
+    fn query(&self, schema: &str, name: &str) -> String {
+        let text = |t: &str| t.replace('"', "\"\"");
+        let name = text(name);
+        let by_name = |steps: &[(&str, &str)]| {
+            let step = |(n, k): &(&str, &str)| format!("{{[Name=\"{n}\",Kind=\"{k}\"]}}[Data]");
+            steps.iter().map(step).collect::<String>()
+        };
+        let (args, found) = if matches!(self.connector, "clickhouse" | "starburst") {
+            let (host, port) = self.at.split_once(':').unwrap();
+            let steps = if self.connector == "clickhouse" {
+                by_name(&[(schema, "Database"), (&name, "Table")])
+            } else {
+                by_name(&[(&self.database, "Database"), (schema, "Schema"), (&name, "Table")])
+            };
+            (format!("\"{host}\", {port}"), steps)
+        } else {
+            let database = if self.has_schemas() {
+                &self.database
+            } else {
+                schema
+            };
+            (
+                format!("\"{}\", \"{database}\"", self.at),
+                format!("{{[Schema=\"{schema}\", Item=\"{name}\"]}}[Data]"),
+            )
+        };
+        format!(
+            "let\n    Source = {}({args}),\n    T = Source{found}\nin\n    T",
+            self.function
+        )
+    }
+}
+
+/// How a model's columns are typed at the source.
+#[derive(Debug, Clone)]
+struct Typed {
+    schema: String,
+    /// The days of `Cal` are dates, not times.
+    days: bool,
+    /// Whole numbers that fit in 32 bits are held in 32 bits.
+    narrow: bool,
+    /// The collation of the texts, among those of the server.
+    collation: usize,
+    /// Another type of the source for the same values: `money`, `datetimeoffset`, `LowCardinality`…
+    other: bool,
+    /// Reserved words, quotes and spaces in the names of the source.
+    odd: bool,
+    /// Without the one-to-one relationship, which keeps the visuals of two facts on the rows.
+    apart: bool,
+    /// The most rows a statement may bring back, now and then fewer than the tables have: an answer is
+    /// then refused, never cut.
+    most: usize,
+    /// The mode of each table: DirectQuery but where named.
+    modes: Vec<(&'static str, &'static str)>,
+}
+
+impl Typed {
+    fn of(r: &mut Rng, schema: String) -> Typed {
+        let mut modes = Vec::new();
+        let kind = r.below(7);
+        for t in ["Cat", "Prod", "Info", "Cal", "Team", "Plans"] {
+            // all in DirectQuery, Dual ones, imported ones, both
+            let mode = match kind {
+                1 if r.chance(60) => "dual",
+                2 if r.chance(50) => "import",
+                3 => *r.pick(&["dual", "import", "directQuery"]),
+                _ => continue,
+            };
+            if mode != "directQuery" {
+                modes.push((t, mode));
+            }
+        }
+        Typed {
+            schema,
+            days: r.chance(60),
+            narrow: r.chance(50),
+            collation: r.below(4) as usize,
+            other: r.chance(40),
+            odd: r.chance(40),
+            apart: r.chance(50),
+            most: if r.chance(12) { 60 } else { 1_000_000 },
+            modes,
+        }
+    }
+
+    fn mode(&self, table: &str) -> &'static str {
+        let m = self.modes.iter().find(|(t, _)| *t == table);
+        m.map_or("directQuery", |(_, m)| m)
+    }
+
+    /// The source's name of a table or a column of the model.
+    fn name(&self, v: &Server, name: &str) -> String {
+        let n = match name {
+            _ if !self.odd || v.fake.is_some() => name.to_string(),
+            "Sales" => "order".into(),
+            "Cal" => "c\"d ]e".into(),
+            "Id" => "key \"1\"".into(),
+            "Qty" => "select".into(),
+            "Tag" => "group".into(),
+            "Name" => "from".into(),
+            "Amount" => "a]b[c".into(),
+            "Weight" => "w`x".into(),
+            "Prod" => "l'été".into(),
+            other => format!("{other} of"),
+        };
+        // (Trino's names have no case)
+        if v.connector == "starburst" {
+            n.to_lowercase()
+        } else {
+            n
+        }
+    }
+
+    /// Whether the column holds moments of a time zone.
+    fn zoned(&self, v: &Server, c: &Column) -> bool {
+        self.other && c.name == "Ship" && matches!(v.connector, "sqlserver" | "starburst")
+    }
+
+    fn column(&self, v: &Server, t: &Table, c: &Column) -> String {
+        let small = |v: &CellValue| match v {
+            CellValue::Int(n) => i32::try_from(*n).is_ok(),
+            _ => true,
+        };
+        let day = |v: &CellValue| match v {
+            CellValue::DateTime(x) => x.fract() == 0.0,
+            _ => true,
+        };
+        let narrow = self.narrow && c.values.iter().all(small);
+        let days = self.days && c.values.iter().all(day);
+        let ty = match (v.connector, c.ty) {
+            ("clickhouse", "int64") => if narrow { "Int32" } else { "Int64" }.into(),
+            ("clickhouse", "decimal") => "Decimal(19,4)".into(),
+            ("clickhouse", "double") => "Float64".into(),
+            ("clickhouse", "dateTime") if days => "Date32".into(),
+            ("clickhouse", "dateTime") => "DateTime64(3, 'UTC')".into(),
+            ("clickhouse", "boolean") => "Bool".into(),
+            ("clickhouse", _) if self.other => return "LowCardinality(Nullable(String))".into(),
+            ("clickhouse", _) => "String".into(),
+            (_, "int64") if narrow => "integer".into(),
+            (_, "int64") => "bigint".into(),
+            ("sqlserver", "decimal") if self.other => "money".into(),
+            (_, "decimal") => "decimal(19,4)".into(),
+            ("sqlserver", "double") => "float".into(),
+            ("starburst" | "db2", "double") => "double".into(),
+            (_, "double") => "double precision".into(),
+            ("sqlserver", "dateTime") if self.zoned(v, c) => "datetimeoffset".into(),
+            ("starburst", "dateTime") if self.zoned(v, c) => "timestamp(3) with time zone".into(),
+            (_, "dateTime") if days => "date".into(),
+            ("postgresql" | "starburst" | "db2", "dateTime") => "timestamp".into(),
+            ("sqlserver", "dateTime") if !self.other => "datetime2".into(),
+            (_, "dateTime") => "datetime".into(),
+            ("sqlserver", "boolean") => "bit".into(),
+            (_, "boolean") => "boolean".into(),
+            _ => {
+                let size = if t.name == "Cat" { 40 } else { 60 };
+                let of: [&str; 4] = match v.connector {
+                    "postgresql" => ["", " COLLATE \"C\"", " COLLATE \"en-x-icu\"", " COLLATE ci"],
+                    "mysql" if v.oracle_mysql => [
+                        " COLLATE utf8mb4_bin",
+                        " COLLATE utf8mb4_general_ci",
+                        " COLLATE utf8mb4_0900_ai_ci",
+                        " COLLATE utf8mb4_0900_bin",
+                    ],
+                    "mysql" => [
+                        " COLLATE utf8mb4_bin",
+                        " COLLATE utf8mb4_general_ci",
+                        " COLLATE utf8mb4_unicode_ci",
+                        " COLLATE utf8mb4_nopad_bin",
+                    ],
+                    "sqlserver" => [
+                        "",
+                        " COLLATE Latin1_General_BIN2",
+                        " COLLATE Latin1_General_100_CI_AI",
+                        " COLLATE Latin1_General_100_CS_AS_SC",
+                    ],
+                    _ => ["", "", "", ""],
+                };
+                // (Db2 counts bytes)
+                let (ty, size) = match v.connector {
+                    "sqlserver" => ("nvarchar", size),
+                    "db2" => ("varchar", size * 4),
+                    _ => ("varchar", size),
+                };
+                format!("{ty}({size}){}", of[self.collation])
+            }
+        };
+        if v.connector == "clickhouse" {
+            format!("Nullable({ty})")
+        } else {
+            ty
+        }
+    }
+
+    /// The statements that write `d` in its schema.
+    fn sql(&self, v: &Server, d: &Data) -> String {
+        let name = &self.schema;
+        let mut out = match v.connector {
+            "postgresql" => format!(
+                "BEGIN; DROP SCHEMA IF EXISTS {name} CASCADE; CREATE SCHEMA {name}; SET search_path = {name};\n\
+                 CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);\n"
+            ),
+            "mysql" => format!(
+                "DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name} CHARACTER SET utf8mb4; USE {name};\n\
+                 SET sql_mode = 'NO_BACKSLASH_ESCAPES';\n"
+            ),
+            "clickhouse" => format!("CREATE DATABASE IF NOT EXISTS {name};\n"),
+            "sqlserver" => format!("IF SCHEMA_ID('{name}') IS NULL EXEC('CREATE SCHEMA {name}');\nGO\n"),
+            "starburst" => format!("CREATE SCHEMA IF NOT EXISTS {}.{name};\n", v.database),
+            _ => v.begin(),
+        };
+        for t in &d.tables {
+            let table = self.table(v, t.name);
+            let cols: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", v.quoted(&self.name(v, c.name)), self.column(v, t, c)))
+                .collect();
+            if matches!(v.connector, "sqlserver" | "clickhouse" | "starburst" | "db2") {
+                let _ = writeln!(out, "DROP TABLE IF EXISTS {table};");
+            }
+            let engine = if v.connector == "clickhouse" {
+                " ENGINE = MergeTree ORDER BY tuple()"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "CREATE TABLE {table} ({}){engine};", cols.join(", "));
+            if t.rows() == 0 {
+                continue;
+            }
+            let zoned: Vec<bool> = t.columns.iter().map(|c| self.zoned(v, c)).collect();
+            let rows: Vec<String> = (0..t.rows())
+                .map(|k| {
+                    let cells = t.columns.iter().zip(&zoned).map(|(c, z)| {
+                        // (a zero date of MySQL is null for M)
+                        let zero = v.connector == "mysql" && self.other && k % 2 == 0;
+                        match &c.values[k] {
+                            CellValue::Null if zero && c.ty == "dateTime" => "0".into(),
+                            x => v.literal(x, *z),
+                        }
+                    });
+                    format!("({})", cells.collect::<Vec<_>>().join(","))
+                })
+                .collect();
+            let _ = writeln!(out, "INSERT INTO {table} VALUES {};", rows.join(",\n"));
+        }
+        match v.connector {
+            "postgresql" => out.push_str("COMMIT;\n"),
+            "sqlserver" => out.push_str("GO\n"),
+            _ => {}
+        }
+        out
+    }
+
+    /// Table `name` of the model in a statement.
+    fn table(&self, v: &Server, name: &str) -> String {
+        let table = v.quoted(&self.name(v, name));
+        match v.connector {
+            "postgresql" | "mysql" => table,
+            "starburst" => format!("{}.{}.{table}", v.database, self.schema),
+            "db2" => format!("{}.{table}", v.quoted(&self.schema)),
+            _ => format!("{}.{table}", self.schema),
+        }
+    }
+
+    fn drop(&self, v: &Server, d: &Data) {
+        if v.fake.is_some() {
+            return;
+        }
+        let name = &self.schema;
+        let tables = || {
+            d.tables
+                .iter()
+                .map(|t| format!("DROP TABLE {};\n", self.table(v, t.name)))
+        };
+        v.send(&match v.connector {
+            "postgresql" => format!("DROP SCHEMA {name} CASCADE;"),
+            "mysql" | "clickhouse" => format!("DROP DATABASE {name};"),
+            "sqlserver" => format!("{}DROP SCHEMA {name};\nGO\n", tables().collect::<String>()),
+            "starburst" => format!(
+                "{}DROP SCHEMA {}.{name};",
+                tables().collect::<String>(),
+                v.database
+            ),
+            _ => format!("{}{}", v.begin(), tables().collect::<String>()),
+        });
+    }
+}
+
+impl Server {
+    /// What a client that names its database in a statement is sent first.
+    fn begin(&self) -> String {
+        format!(
+            "CONNECT TO {} USER {} USING {};\n",
+            self.database, self.user, self.password
+        )
+    }
+
+    /// `x` as the server writes it; `zoned`, a moment of a time zone.
+    fn literal(&self, x: &CellValue, zoned: bool) -> String {
+        let kind = self.connector;
+        match x {
+            CellValue::Null => "NULL".into(),
+            CellValue::Int(n) => n.to_string(),
+            CellValue::Real(x) if !x.is_finite() => {
+                let sign = if *x < 0.0 { "-" } else { "" };
+                match (kind, x.is_nan()) {
+                    ("postgresql", true) => "'NaN'".into(),
+                    ("postgresql", _) => format!("'{sign}Infinity'"),
+                    ("clickhouse", true) => "nan".into(),
+                    ("clickhouse", _) => format!("{sign}inf"),
+                    (_, true) => "nan()".into(),
+                    _ => format!("{sign}infinity()"),
+                }
+            }
+            CellValue::Real(x) => format!("{x:e}"),
+            CellValue::Decimal(n) => {
+                let u = n.unsigned_abs();
+                let sign = if *n < 0 { "-" } else { "" };
+                let digits = format!("{sign}{}.{:04}", u / 10_000, u % 10_000);
+                // (a number with a point is a double there)
+                if kind == "clickhouse" {
+                    format!("'{digits}'")
+                } else {
+                    digits
+                }
+            }
+            CellValue::DateTime(x) => {
+                let (y, m, d) = super::super::ymd(x.floor() as i64);
+                let hour = ((x - x.floor()) * 24.0).round();
+                let moment = format!("{y:04}-{m:02}-{d:02} {hour:02}:00:00");
+                match kind {
+                    "sqlserver" if zoned => format!("'{moment} +00:00'"),
+                    "sqlserver" => format!("'{y:04}-{m:02}-{d:02}T{hour:02}:00:00'"),
+                    "starburst" if zoned => format!("TIMESTAMP '{moment} UTC'"),
+                    "starburst" if hour == 0.0 => format!("DATE '{y:04}-{m:02}-{d:02}'"),
+                    "starburst" => format!("TIMESTAMP '{moment}'"),
+                    _ => format!("'{moment}'"),
+                }
+            }
+            CellValue::Bool(b) if kind == "sqlserver" => i32::from(*b).to_string(),
+            CellValue::Bool(b) => b.to_string(),
+            CellValue::Text(s) => {
+                let s = s.replace('\'', "''");
+                match kind {
+                    "sqlserver" => format!("N'{s}'"),
+                    "clickhouse" => format!("'{}'", s.replace('\\', "\\\\")),
+                    _ => format!("'{s}'"),
+                }
+            }
+        }
+    }
+}
+
+/// Puts in `d` what only a source gives: dates at the ends of the calendar, NaN and infinities where the
+/// type has them.
+fn at_the_limits(r: &mut Rng, d: &mut Data, v: &Server) {
+    let nan = v.holds_nan();
+    let (far, nans) = (r.chance(25), nan && r.chance(20));
+    let infinite = nan && v.fake.is_none() && r.chance(15);
+    for c in d.tables.iter_mut().flat_map(|t| &mut t.columns) {
+        let days = far && matches!(c.name, "Ship" | "Date") && c.values.len() != 1;
+        for x in &mut c.values {
+            if days && c.name == "Ship" && r.chance(4) {
+                *x = CellValue::DateTime(*r.pick(&[2_958_465.0, -36_522.0, 1.0, 0.0, -1.0, 60.0, 61.0]));
+            }
+            if nans && c.ty == "double" && r.chance(4) {
+                *x = CellValue::Real(f64::NAN);
+            }
+            if infinite && c.ty == "double" && r.chance(4) {
+                *x = CellValue::Real(*r.pick(&[f64::INFINITY, f64::NEG_INFINITY]));
+            }
+            // (ClickHouse's dates are of the years 1900 to 2299)
+            if v.connector == "clickhouse"
+                && let CellValue::DateTime(t) = x
+            {
+                *t = t.clamp(2.0, 146_000.0);
+            }
+        }
+    }
+}
+
+/// Texts equal to a constant by DAX's `=` and stored apart by the model, each with what takes its place.
+const APART: &[(&str, &str)] = &[("É", "é"), ("straße", "strasse"), ("ﬁ", "fi")];
+
+/// A constant is compared with an imported column by how the model stores texts, with a DirectQuery one
+/// by DAX's `=` (docs/formats/model-objects.md, "DirectQuery and imported texts"): either the data has one
+/// spelling of such texts, or (`constants`) the questions have none.
+fn one_spelling(d: &mut Data) {
+    for v in d
+        .tables
+        .iter_mut()
+        .flat_map(|t| &mut t.columns)
+        .flat_map(|c| &mut c.values)
+    {
+        if let CellValue::Text(t) = v {
+            for (from, to) in APART {
+                *t = t.replace(from, to);
+            }
+        }
+    }
+}
+
+/// `t` with the constants of [`APART`] in the data's one spelling, or (`constants`) others.
+fn respelt(t: &str, constants: bool) -> String {
+    APART.iter().fold(t.to_string(), |t, (from, to)| {
+        let quoted = |w: &str| format!("\"{w}\"");
+        if constants {
+            let t = t.replace(&quoted(from), "\"zz\"");
+            t.replace(&quoted(to), "\"01\"")
+        } else {
+            t.replace(&quoted(from), &quoted(to))
+        }
+    })
+}
+
+/// A model over the source, once in DirectQuery and once imported.
+struct Pair<'a> {
+    v: &'a Server,
+    typed: Typed,
+    dq: Session,
+    imported: Session,
+    _dirs: (TempDir, TempDir),
+}
+
+impl<'a> Pair<'a> {
+    fn new(v: &'a Server, typed: Typed, d: &Data) -> Pair<'a> {
+        v.write(&typed, d);
+        let dirs = (TempDir::new("dq-same"), TempDir::new("dq-same"));
+        let make = |dir: &TempDir, live: bool| {
+            let mut s = Session::new();
+            if let Some(fake) = &v.fake {
+                fake.allow(&mut s);
+            }
+            for (id, mut p) in steps(d, false) {
+                if typed.apart && p["from"] == "Info[Id]" {
+                    continue;
+                }
+                let mut mode = None;
+                if id == "table.add" {
+                    let name = p["name"].as_str().unwrap().to_string();
+                    let schema = if v.fake.is_some() { "public" } else { &typed.schema };
+                    p["partition"]["expression"] = json!(v.query(schema, &typed.name(v, &name)));
+                    mode = Some(json!({"table": name, "mode": typed.mode(&name)}));
+                } else if id == "column.add" {
+                    p["source_column"] = json!(typed.name(v, p["name"].as_str().unwrap()));
+                }
+                run(&mut s, id, p);
+                if live && let Some(m) = mode.filter(|m| m["mode"] != "import") {
+                    run(&mut s, "table.set_storage_mode", m);
+                }
+            }
+            run(&mut s, "report.new", json!({}));
+            let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+            run(
+                &mut s,
+                "page.rename",
+                json!({"page": page, "display_name": "Main"}),
+            );
+            run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Same"}));
+            s
+        };
+        let mut p = Pair {
+            v,
+            dq: make(&dirs.0, true),
+            imported: make(&dirs.1, false),
+            typed,
+            _dirs: dirs,
+        };
+        p.read();
+        p
+    }
+
+    /// Reads the source again.
+    fn read(&mut self) {
+        let allow = json!({"allow_connectors": [self.v.connector]});
+        run(&mut self.imported, "model.refresh", allow.clone());
+        if !self.typed.modes.is_empty() {
+            run(&mut self.dq, "model.refresh", allow);
+        }
+        run(
+            &mut self.dq,
+            "view.set_direct_query",
+            json!({"allow_connectors": [self.v.connector], "max_rows": self.typed.most}),
+        );
+    }
+
+    fn view(&mut self, d: &Data, secured: bool) {
+        view(&mut self.dq, d, secured);
+        view(&mut self.imported, d, secured);
+    }
+}
+
+/// What is asked of both sessions.
+#[derive(Clone)]
+enum Asked {
+    Query(Part),
+    Text(String),
+    Visual(Shown),
+    /// A visual of measures added for it.
+    Measured(Shown, Vec<Part>),
+}
+
+/// The name of the `i`-th measure added for a visual.
+const ADDED: &[&str] = &["Own A", "Own B"];
+
+/// How a visual reads the source: `Settings::joined`, `sent` and `rows_only`.
+type Path = (bool, bool, bool);
+
+impl Asked {
+    fn what(&self) -> String {
+        match self {
+            Asked::Query(q) => q.text(),
+            Asked::Text(q) => q.clone(),
+            Asked::Visual(v) => v.what.clone(),
+            Asked::Measured(v, m) => {
+                let m: Vec<String> = m.iter().map(Part::text).collect();
+                format!("{} of {m:#?}", v.what)
+            }
+        }
+    }
+
+    /// The same with its constants [`respelt`].
+    fn respelt(self, constants: bool) -> Asked {
+        fn part(p: Part, constants: bool) -> Part {
+            Part {
+                kind: p.kind,
+                around: p.around.iter().map(|t| respelt(t, constants)).collect(),
+                parts: p.parts.into_iter().map(|p| part(p, constants)).collect(),
+            }
+        }
+        match self {
+            Asked::Query(q) => Asked::Query(part(q, constants)),
+            Asked::Text(q) => Asked::Text(respelt(&q, constants)),
+            Asked::Measured(v, m) => match Asked::Visual(v).respelt(constants) {
+                Asked::Visual(v) => Asked::Measured(v, m.into_iter().map(|p| part(p, constants)).collect()),
+                other => other,
+            },
+            Asked::Visual(mut v) => {
+                for (_, p) in &mut v.then {
+                    *p = serde_json::from_str(&respelt(&p.to_string(), constants)).unwrap();
+                }
+                v.what = respelt(&v.what, constants);
+                Asked::Visual(v)
+            }
+        }
+    }
+
+    /// The same with one thing less.
+    fn simpler(&self) -> Vec<Asked> {
+        match self {
+            Asked::Query(q) => {
+                let long = q.text().len();
+                let less = q.simpler().into_iter().filter(|p| p.text().len() < long);
+                less.map(Asked::Query).collect()
+            }
+            Asked::Text(_) => Vec::new(),
+            Asked::Measured(v, m) => {
+                let mut out: Vec<Asked> = Asked::Visual(v.clone())
+                    .simpler()
+                    .into_iter()
+                    .filter_map(|a| match a {
+                        Asked::Visual(v) => Some(Asked::Measured(v, m.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                for (i, p) in m.iter().enumerate() {
+                    let long = p.text().len();
+                    for less in p.simpler().into_iter().filter(|p| p.text().len() < long) {
+                        let mut m = m.clone();
+                        m[i] = less;
+                        out.push(Asked::Measured(v.clone(), m));
+                    }
+                }
+                out
+            }
+            Asked::Visual(v) => {
+                let mut out = Vec::new();
+                for i in 0..v.then.len() {
+                    let mut v = v.clone();
+                    v.then.remove(i);
+                    out.push(v);
+                }
+                let fields = v.add["fields"].as_array().map_or(0, Vec::len);
+                for i in (0..fields).filter(|_| fields > 1) {
+                    let mut v = v.clone();
+                    if let Some(f) = v.add["fields"].as_array_mut() {
+                        f.remove(i);
+                    }
+                    out.push(v);
+                }
+                for v in &mut out {
+                    v.what = format!("{} {} then {:?}", v.add["visual_type"], v.add["fields"], v.then);
+                }
+                out.into_iter().map(Asked::Visual).collect()
+            }
+        }
+    }
+
+    fn answer(&self, s: &mut Session) -> Answer {
+        match self {
+            Asked::Query(q) => evaluate(s, &q.text(), true),
+            Asked::Text(q) => evaluate(s, q, true),
+            Asked::Measured(v, m) => {
+                for (name, p) in ADDED.iter().zip(m) {
+                    run(
+                        s,
+                        "measure.add",
+                        json!({"table": "Sales", "name": name, "expression": p.text()}),
+                    );
+                }
+                let a = Asked::Visual(v.clone()).answer(s);
+                for (name, _) in ADDED.iter().zip(m) {
+                    run(s, "measure.remove", json!({"name": name, "force": true}));
+                }
+                a
+            }
+            Asked::Visual(v) => {
+                let name = s.execute("visual.add", &v.add)?["visual"].clone();
+                let mut told = Ok(Value::Null);
+                for (id, p) in &v.then {
+                    let mut p = p.clone();
+                    p["page"] = json!("Main");
+                    p["visual"] = name.clone();
+                    told = told.and_then(|_| s.execute(id, &p));
+                }
+                let p = json!({"page": "Main", "visual": name, "limit": 1_000});
+                let rows = super::super::query::without_time_budget(|| s.execute("visual.rows", &p));
+                run(s, "visual.remove", json!({"page": "Main", "visual": name}));
+                // (an error names the visual, by a random name)
+                let of = |e: String| e.replace(name.as_str().unwrap_or_default(), "it");
+                told.map_err(of)?;
+                Ok(rows.map_err(of)?["data"].clone())
+            }
+        }
+    }
+
+    /// What the two sessions answer differently; `None`: nothing.
+    fn differs(&self, p: &mut Pair<'_>, path: Path, size: f64, tally: &mut Seen) -> Option<String> {
+        (
+            p.dq.direct_query.joined,
+            p.dq.direct_query.sent,
+            p.dq.direct_query.rows_only,
+        ) = path;
+        fresh(&mut p.dq);
+        fresh(&mut p.imported);
+        let want = self.answer(&mut p.imported);
+        let mut got = self.answer(&mut p.dq);
+        let note = got
+            .as_mut()
+            .ok()
+            .and_then(|v| v.as_object_mut()?.remove("direct_query"))
+            .unwrap_or_default();
+        tally.note(&note);
+        let refused = |a: &Answer| match a {
+            Ok(v) if v["status"].is_string() && v["status"] != "ok" => {
+                Some(v["reason"].as_str().unwrap_or_default().to_string())
+            }
+            Ok(v) if stopped(v) => Some("stopped".to_string()),
+            Ok(_) => None,
+            Err(e) => Some(e.clone()),
+        };
+        // past a limit, either may say so in its own words
+        let limit = |t: &str| {
+            gave_up(&Err(t.to_string()))
+                || t == "stopped"
+                || t.contains("more than")
+                || t.contains("take longer than")
+                || t.contains("subtotals could not be evaluated")
+        };
+        // (a source cut short does not tell the keys a blank item is looked for with, and says so)
+        if p.typed.most < 1_000 && got.as_ref().is_ok_and(|v| v["blank_item_reason"].is_string()) {
+            tally.short += 1;
+            return None;
+        }
+        // (a measure filter past a limit is not applied, which the visual says: the source's rows are not
+        // packed, and fewer fast paths take them)
+        let unapplied = |a: &Answer| {
+            let why = a.as_ref().ok()?["filters_ignored_reason"].as_str()?;
+            Some(limit(why))
+        };
+        if unapplied(&want).is_none() && unapplied(&got) == Some(true) {
+            tally.short += 1;
+            return None;
+        }
+        let (a, b) = match (refused(&want), refused(&got)) {
+            (None, None) => {
+                let (mut a, mut b) = (spelt(&want.ok()?), spelt(&got.ok()?));
+                // (nor does a source cut short tell how a column it was not asked for sorts another)
+                if p.typed.most < 1_000 {
+                    for i in 0..b["columns"].as_array().map_or(0, Vec::len) {
+                        if b["columns"][i]["sort_keys"].is_null() {
+                            a["columns"][i]["sort_keys"] = Value::Null;
+                            b["columns"][i]["sort_keys"] = Value::Null;
+                        }
+                    }
+                }
+                // (the total may need more rows than the visual's own)
+                if b["totals_reason"].as_str().is_some_and(limit) {
+                    for o in [&mut a, &mut b].into_iter().filter_map(Value::as_object_mut) {
+                        o.retain(|k, _| !k.starts_with("totals"));
+                    }
+                }
+                (a, b)
+            }
+            (Some(a), Some(b)) => {
+                tally.refused += 1;
+                let same = a == b || b.contains("too many rows for DirectQuery") || limit(&a) && limit(&b);
+                *tally.errors.entry(a.chars().take(110).collect()).or_default() += 1;
+                return (!same).then(|| format!("imported {a}\n  source   {b}"));
+            }
+            (Some(a), None) if limit(&a) => {
+                tally.refused += 1;
+                return None;
+            }
+            // (the source's rows are not packed: fewer fast paths take them)
+            (None, Some(b)) if limit(&b) => {
+                tally.short += 1;
+                return None;
+            }
+            (a, b) => {
+                return Some(format!("imported {a:?}\n  source   {b:?}\n  {note}"));
+            }
+        };
+        tally.answered += 1;
+        if let Asked::Visual(_) | Asked::Measured(..) = self {
+            if close(&a, &b, size) {
+                return None;
+            }
+            let (a, b) = parted(&a, &b, size);
+            let cut = |v: &Value| v.to_string().chars().take(900).collect::<String>();
+            return Some(format!("imported {}\n  source   {}\n  {note}", cut(&a), cut(&b)));
+        }
+        let text = self.what();
+        let ordered = text.contains("ORDER BY") || text.contains("EVALUATE ROW");
+        let (a, b) = (Ok(a), Ok(b));
+        if agree(&a, &b, ordered, size) {
+            return None;
+        }
+        let (a, b) = apart(&a, &b, size);
+        Some(format!("imported {a}\n  source   {b}\n  {note}"))
+    }
+}
+
+/// `v` with its texts in one case: which spelling of a value is shown is the first one the source
+/// sends, and a source sends its rows in any order.
+fn spelt(v: &Value) -> Value {
+    match v {
+        Value::String(t) => json!(t.to_lowercase()),
+        Value::Array(a) => a.iter().map(spelt).collect(),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), spelt(v))).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// What the answers were made of.
+#[derive(Debug, Default)]
+struct Seen {
+    answered: usize,
+    refused: usize,
+    /// Answered over the imported rows, past a limit over the source's.
+    short: usize,
+    grouped: usize,
+    rows: usize,
+    because: std::collections::BTreeMap<String, usize>,
+    errors: std::collections::BTreeMap<String, usize>,
+}
+
+impl Seen {
+    fn note(&mut self, note: &Value) {
+        let tables = note["tables"].as_array();
+        if tables.is_none_or(Vec::is_empty) {
+            return;
+        }
+        if tables.into_iter().flatten().any(|t| t["path"] == "aggregate") {
+            self.grouped += 1;
+        } else {
+            self.rows += 1;
+            let why = note["rows_because"].as_str().unwrap_or_default();
+            *self.because.entry(why.chars().take(110).collect()).or_default() += 1;
+        }
+    }
+}
+
+/// `q` made simpler, then the data smaller, while the two sessions differ.
+fn less(v: &Server, typed: &Typed, d: &Data, q: Asked, path: Path, secured: bool) -> String {
+    let mut seen = Seen::default();
+    let (mut q, mut d) = (q, d.clone());
+    let size = size(&d);
+    let mut p = Pair::new(v, typed.clone(), &d);
+    p.view(&d, secured);
+    let mut why = q
+        .differs(&mut p, path, size, &mut seen)
+        .unwrap_or_else(|| "nothing on a session of its own".into());
+    println!("{}\n  {why}", q.what());
+    let mut tries = 0;
+    'smaller: while tries < 400 {
+        for s in q.simpler() {
+            tries += 1;
+            if let Some(w) = s.differs(&mut p, path, size, &mut seen) {
+                (q, why) = (s, w);
+                continue 'smaller;
+            }
+        }
+        break;
+    }
+    let mut tries = 0;
+    for t in 0..d.tables.len() {
+        let mut cut = d.tables[t].rows();
+        while cut > 0 && tries < 160 {
+            let mut at = 0;
+            while at < d.tables[t].rows() && tries < 160 {
+                let mut few = d.clone();
+                for c in &mut few.tables[t].columns {
+                    let end = (at + cut).min(c.values.len());
+                    c.values.drain(at..end);
+                }
+                tries += 1;
+                v.write(typed, &few);
+                p.read();
+                match q.differs(&mut p, path, size, &mut seen) {
+                    Some(w) => (d, why) = (few, w),
+                    None => at += cut,
+                }
+            }
+            cut /= 2;
+        }
+    }
+    let mut out = format!(
+        "{} {path:?} {typed:?}: {}\n  {why}\n  both {} many {:?} calc {}",
+        v.connector,
+        q.what(),
+        d.both,
+        d.many,
+        d.calc
+    );
+    if secured {
+        let _ = write!(out, "\n  roles {:?}, both ways {}", d.roles, d.secured_both);
+    }
+    for t in d.tables.iter().filter(|t| t.rows() > 0) {
+        let _ = write!(out, "\n  {} ({} rows)", t.name, t.rows());
+        for row in 0..t.rows().min(8) {
+            let cells: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| format!("{}={:?}", c.name, c.values[row]))
+                .collect();
+            let _ = write!(out, "\n    {}", cells.join(" "));
+        }
+    }
+    out
+}
+
+/// A visual of what a source groups: aggregates of the sales or of the stock, or measures made of them,
+/// by columns of theirs and of the tables they reach, under filters on those and on values.
+fn grouped(r: &mut Draw) -> Asked {
+    const BY: &[&str] = &[
+        "Sales[Tag]",
+        "Sales[Tag]",
+        "Sales[Paid]",
+        "Sales[Qty]",
+        "Sales[Prod]",
+        "Sales[Ship]",
+        "Prod[Name]",
+        "Prod[Name]",
+        "Prod[Cat]",
+        "Prod[Id]",
+        "Prod[Price]",
+        "Cat[Name]",
+        "Cat[Rank]",
+        "Cal[Year]",
+        "Cal[Month]",
+        "Cal[Date]",
+    ];
+    let mut fields: Vec<String> = Vec::new();
+    for _ in 0..r.below(4) {
+        let f = if r.many && r.chance(15) {
+            "Team[Squad]"
+        } else {
+            *r.pick(BY)
+        };
+        if !fields.iter().any(|x| x == f) {
+            fields.push(f.to_string());
+        }
+    }
+    let by = fields.len();
+    let mut own = Vec::new();
+    for _ in 0..1 + r.below(3) {
+        let f = match r.below(10) {
+            0..=3 => shown_value(r),
+            4 => format!("{}(Stock[Level])", r.pick(&["Sum", "Avg", "Max"])),
+            5 => format!(
+                "{}(Sales[{}])",
+                r.pick(&["Min", "Max"]),
+                r.pick(&["Ship", "Date"])
+            ),
+            _ if own.len() < ADDED.len() => {
+                let depth = r.below(3) as u32;
+                own.push(if r.chance(35) {
+                    let body = row_number(r, 2);
+                    let f = *r.pick(&["SUMX", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX"]);
+                    if r.chance(50) {
+                        let test = row_test(r, 1);
+                        Part::new(
+                            Kind::Number,
+                            &format!("{f}(FILTER(Sales, $), $)"),
+                            vec![test, body],
+                        )
+                    } else {
+                        Part::new(Kind::Number, &format!("{f}(Sales, $)"), vec![body])
+                    }
+                } else {
+                    covered(r, depth)
+                });
+                format!("[{}]", ADDED[own.len() - 1])
+            }
+            _ => "[Lines]".to_string(),
+        };
+        if !fields.contains(&f) {
+            fields.push(f);
+        }
+    }
+    let list: Vec<Value> = fields
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let mut then = Vec::new();
+    if r.chance(40) {
+        let field = r.pick(&fields).clone();
+        then.push((
+            "visual.set_sort",
+            json!({"field": field, "direction": r.pick(&["asc", "desc"])}),
+        ));
+    }
+    for _ in 0..r.below(3) {
+        let op = *r.pick(&[">", ">=", "<", "<=", "=", "<>"]);
+        let day = *r.pick(&["2020-12-20", "2021-01-31", "1900-01-20", "2020-03-01"]);
+        then.push((
+            "visual.filter",
+            match r.below(13) {
+                0 => json!({"field": "Sales[Tag]", "in": ["ab", "x", null]}),
+                1 => json!({"field": "Sales[Tag]", "op": op, "value": *r.pick(&["ab", "x", "1"])}),
+                2 => json!({"field": "Sales[Qty]", "op": op, "value": r.below(6)}),
+                3 => json!({"field": "Prod[Name]", "in": ["AB", "é", ""]}),
+                4 => json!({"field": "Prod[Name]", "op": op, "value": *r.pick(&["ab", "x", "1"])}),
+                5 => json!({"field": "Cal[Year]", "op": op, "value": *r.pick(&[2021, 2020, 1900])}),
+                6 => json!({"field": "Cal[Date]", "op": op, "value": day}),
+                7 => json!({"field": "Sales[Ship]", "op": op, "value": day}),
+                8 => json!({"field": "Sales[Paid]", "op": "=", "value": r.chance(50)}),
+                9 => json!({"field": "Prod[Id]", "in": [0, 3, 9, BIG_ID, BIG_ID + 1]}),
+                10 => json!({"field": "[Units]", "op": op, "value": r.below(9)}),
+                11 => json!({"field": "[Amt]", "op": op, "value": 100}),
+                _ if by > 0 => json!({"field": fields[0], "top": 1 + r.below(4),
+                        "by": *r.pick(&["[Units]", "[Lines]", "[Amt]", "[Held]"]),
+                        "direction": *r.pick(&["top", "bottom"])}),
+                _ => json!({"field": "[Lines]", "op": ">", "value": 2}),
+            },
+        ));
+    }
+    let what = format!("tableEx {fields:?} then {then:?}");
+    let shown = Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+        then,
+        what,
+    };
+    if own.is_empty() {
+        Asked::Visual(shown)
+    } else {
+        Asked::Measured(shown, own)
+    }
+}
+
+/// Models of `next`'s questions, over each server.
+fn compared(servers: &[Server], start: u64, cases: u64, plain: bool, next: &dyn Fn(&mut Draw, u64) -> Asked) {
+    let cases = var("BICRAFT_FUZZ_CASES", cases);
+    let start = var("BICRAFT_FUZZ_SEED", start);
+    let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
+    for v in servers {
+        let mut failures: Vec<String> = Vec::new();
+        let mut seen = Seen::default();
+        for m in 0..cases.div_ceil(PER_MODEL) {
+            let seed = start.wrapping_add(m);
+            let mut r = Rng(seed);
+            let mut d = data(&mut r, true);
+            at_the_limits(&mut r, &mut d, v);
+            if v.fake.is_some() {
+                // (it holds days and no times)
+                for c in d.tables.iter_mut().flat_map(|t| &mut t.columns) {
+                    for v in &mut c.values {
+                        if let CellValue::DateTime(x) = v {
+                            *x = x.floor();
+                        }
+                    }
+                }
+            }
+            if plain {
+                // (what keeps every visual on the rows)
+                d.calc = false;
+                d.roles.clear();
+                d.secured_both = false;
+                d.both &= r.chance(30);
+            }
+            let constants = r.chance(50);
+            if !constants {
+                one_spelling(&mut d);
+            }
+            let typed = Typed::of(&mut r, format!("same_{}_{seed}", std::process::id()));
+            let size = size(&d);
+            let mut p = Pair::new(v, typed.clone(), &d);
+            let mut r = Draw::of(r, &d);
+            for k in 0..PER_MODEL {
+                let q = next(&mut r, k).respelt(constants);
+                let secured = !d.roles.is_empty() && k % 3 != 0;
+                let path = (k % 2 == 1, k % 4 > 1, k % 6 == 5);
+                p.view(&d, secured);
+                if q.differs(&mut p, path, size, &mut seen).is_some() {
+                    failures.push(format!(
+                        "seed {seed} number {k}: {}",
+                        less(v, &typed, &d, q, path, secured)
+                    ));
+                    break;
+                }
+            }
+            typed.drop(v, &d);
+            if failures.len() >= most {
+                break;
+            }
+        }
+        println!("{}: {seen:#?}", v.connector);
+        assert!(
+            failures.is_empty(),
+            "{} differ:\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
+        assert!(seen.answered > seen.refused * 2, "{seen:?}");
+    }
+}
+
+#[test]
+fn queries_of_a_source_answer_as_over_its_rows_imported() {
+    compared(&servers(), 0x0285_0001, 60, false, &|r, k| {
+        if k % 6 == 5 {
+            Asked::Text(own_tables(r))
+        } else {
+            Asked::Query(query(r))
+        }
+    });
+}
+
+#[test]
+fn visuals_of_a_source_answer_as_over_its_rows_imported() {
+    compared(&servers(), 0x0285_7001, 60, false, &|r, _| {
+        Asked::Visual(visual(r))
+    });
+}
+
+#[test]
+fn lists_of_a_source_answer_as_over_its_rows_imported() {
+    compared(&servers(), 0x0593_0001, 96, false, &|r, _| Asked::Visual(list(r)));
+}
+
+#[test]
+fn groups_of_a_source_answer_as_its_rows_imported() {
+    compared(&servers(), 0x0285_9001, 96, true, &|r, _| grouped(r));
+}
+
+/// The same against the fake server, a few seconds of it on every run of the tests.
+#[test]
+fn a_fake_source_answers_as_its_rows_imported() {
+    let fake = [Server::fake()];
+    compared(&fake, 0x0285_A001, 48, true, &|r, k| match k % 4 {
+        0 => Asked::Query(query(r)),
+        _ => grouped(r),
+    });
+    compared(&fake, 0x0285_B001, 24, false, &|r, k| match k % 4 {
+        0 => Asked::Text(own_tables(r)),
+        _ => Asked::Visual(visual(r)),
+    });
+    for (start, plain) in [(0x0593_A001, true), (0x0593_B001, false)] {
+        compared(&fake, start, 48, plain, &|r, _| Asked::Visual(list(r)));
+    }
+}
+
+/// A model of the rows `d` over the fake server.
+fn over<'a>(fake: &'a Server, d: &Data) -> Pair<'a> {
+    over_with(fake, d, Vec::new())
+}
+
+/// The same, the tables of `modes` in another mode than DirectQuery.
+fn over_with<'a>(fake: &'a Server, d: &Data, modes: Vec<(&'static str, &'static str)>) -> Pair<'a> {
+    let typed = Typed {
+        schema: "public".into(),
+        days: true,
+        narrow: false,
+        collation: 0,
+        other: false,
+        odd: false,
+        apart: true,
+        most: 1_000,
+        modes,
+    };
+    Pair::new(fake, typed, d)
+}
+
+/// The rows of a table visual of `fields` with `then` done to it, the same from the source as over the
+/// rows imported, and whether the source grouped them.
+fn table_rows(p: &mut Pair<'_>, fields: &[&str], then: &[(&'static str, Value)]) -> (Value, bool) {
+    shown_rows(p, "tableEx", fields, then)
+}
+
+/// [`table_rows`] of a visual of type `kind`.
+fn shown_rows(
+    p: &mut Pair<'_>,
+    kind: &str,
+    fields: &[&str],
+    then: &[(&'static str, Value)],
+) -> (Value, bool) {
+    let list: Vec<Value> = fields
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let asked = Asked::Visual(Shown {
+        add: json!({"page": "Main", "visual_type": kind, "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+        then: then.to_vec(),
+        what: format!("{fields:?} {then:?}"),
+    });
+    let mut seen = Seen::default();
+    // its one dimension read whole, then joined at the source
+    for joined in [false, true] {
+        if let Some(why) = asked.differs(p, (joined, false, false), 1.0, &mut seen) {
+            panic!("{}, joined {joined}: {why}", asked.what());
+        }
+    }
+    (
+        asked.answer(&mut p.dq).unwrap()["rows"].clone(),
+        seen.grouped == 2,
+    )
+}
+
+/// [`few_sales`], and a stock of `b` in the year it did not sell.
+pub(super) fn stocked() -> Few {
+    let mut d = few_sales();
+    d.row(
+        "Stock",
+        &[
+            ("Prod", CellValue::Int(2)),
+            ("Date", CellValue::DateTime(44_180.0)),
+            ("Level", CellValue::Int(9)),
+        ],
+    );
+    d
+}
+
+/// Sales of two days by three tags.
+fn few_sales() -> Few {
+    let mut d = Few::new();
+    for (day, year) in [(44_180.0, 2020), (44_562.0, 2022)] {
+        d.row(
+            "Cal",
+            &[
+                ("Date", CellValue::DateTime(day)),
+                ("Year", CellValue::Int(year)),
+                ("Month", CellValue::Int(12)),
+            ],
+        );
+    }
+    for (id, name) in [(1, "a"), (2, "b"), (3, "never sold")] {
+        d.row("Prod", &[("Id", CellValue::Int(id)), ("Name", text(name))]);
+    }
+    for (day, prod, tag, qty, weight) in [
+        (44_180.0, 1, "x", 4, 1.0),
+        (44_562.0, 2, "y", 7, 5.0),
+        (44_562.0, 2, "z", 1, 3.0),
+    ] {
+        d.row(
+            "Sales",
+            &[
+                ("Date", CellValue::DateTime(day)),
+                ("Ship", CellValue::DateTime(day)),
+                ("Prod", CellValue::Int(prod)),
+                ("Tag", text(tag)),
+                ("Qty", CellValue::Int(qty)),
+                ("Weight", CellValue::Real(weight)),
+            ],
+        );
+    }
+    d
+}
+
+/// A visual that reads some columns of the tables only was evaluated on a state without the roles, and
+/// showed every row.
+#[test]
+fn a_visual_of_a_source_shows_the_rows_the_roles_keep() {
+    let mut d = few_sales();
+    d.0.roles = vec![vec![("Cal", "Cal[Year] = 2020")]];
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    p.view(&d.0, true);
+    let rows = table_rows(&mut p, &["Sales[Tag]", "Sum(Sales[Qty])"], &[]).0;
+    assert_eq!(rows, json!([["x", 4]]));
+    let rows = table_rows(&mut p, &["Prod[Name]", "[Units]"], &[]).0;
+    assert_eq!(rows, json!([["a", 4]]));
+    p.view(&d.0, false);
+    let rows = table_rows(&mut p, &["Sales[Tag]", "Sum(Sales[Qty])"], &[]).0;
+    assert_eq!(rows, json!([["x", 4], ["y", 7], ["z", 1]]));
+}
+
+/// The source's `MIN` passes over a NaN, which DAX's does not: the rows are read then, and then only.
+#[test]
+fn a_minimum_over_a_nan_of_the_source_is_that_of_the_rows() {
+    let mut d = few_sales();
+    let fake = Server::fake();
+    let fields = ["Sales[Paid]", "Min(Sales[Weight])"];
+    let (rows, grouped) = table_rows(&mut over(&fake, &d.0), &fields, &[]);
+    assert_eq!((rows, grouped), (json!([[null, 1]]), true));
+    d.row("Sales", &[("Weight", CellValue::Real(f64::NAN))]);
+    let (rows, grouped) = table_rows(&mut over(&fake, &d.0), &fields, &[]);
+    assert_ne!(rows, json!([[null, 1]]));
+    assert!(!grouped);
+}
+
+/// The sort by an implicit average, answered by a measure of the groups, was lost.
+#[test]
+fn a_visual_from_groups_is_sorted_by_its_average() {
+    let fake = Server::fake();
+    let d = few_sales();
+    let sort = json!({"field": "Avg(Sales[Weight])", "direction": "desc"});
+    let fields = ["Sales[Tag]", "Avg(Sales[Weight])"];
+    let (rows, grouped) = table_rows(&mut over(&fake, &d.0), &fields, &[("visual.set_sort", sort)]);
+    assert_eq!((rows, grouped), (json!([["y", 5], ["z", 3], ["x", 1]]), true));
+}
+
+/// A filter on a value that a blank passes keeps the products without a sale, which no group holds: beside a
+/// measure that has a value there, or when the items with no data are asked for (names alone leave them
+/// out, G355).
+#[test]
+fn a_filter_a_blank_passes_keeps_what_the_source_groups_nothing_of() {
+    let fake = Server::fake();
+    let d = few_sales();
+    let filter = || {
+        (
+            "visual.filter",
+            json!({"field": "[Units]", "op": "<=", "value": 4}),
+        )
+    };
+    let mut p = over(&fake, &d.0);
+    for s in [&mut p.dq, &mut p.imported] {
+        let m = json!({"table": "Sales", "name": "Counted", "expression": "[Units] + 0"});
+        run(s, "measure.add", m);
+    }
+    let (rows, _) = table_rows(&mut p, &["Prod[Name]", "[Counted]"], &[filter()]);
+    assert_eq!(rows, json!([["a", 4], ["never sold", 0]]));
+    let every = (
+        "visual.show_items_no_data",
+        json!({"role": "Values", "show": true}),
+    );
+    let (rows, _) = table_rows(&mut p, &["Prod[Name]"], &[filter(), every]);
+    assert_eq!(rows, json!([["a"], ["never sold"]]));
+    let (rows, grouped) = table_rows(&mut p, &["Prod[Name]"], &[filter()]);
+    assert_eq!((rows, grouped), (json!([["a"]]), true));
+}
+
+/// The latest day of the sales by year: the column of the joined relationship held the calendar's key,
+/// or its number in the copy.
+#[test]
+fn an_implicit_maximum_of_a_joined_key_is_that_of_the_rows() {
+    let fake = Server::fake();
+    let d = few_sales();
+    let (rows, grouped) = table_rows(&mut over(&fake, &d.0), &["Cal[Year]", "Max(Sales[Date])"], &[]);
+    assert_eq!(
+        (rows, grouped),
+        (json!([[2020, "2020-12-15"], [2022, "2022-01-01"]]), true)
+    );
+}
+
+/// A whole number past 2^53 in an iterator was sent as a double, without its last digit.
+#[test]
+fn a_long_constant_of_an_iterator_keeps_its_digits() {
+    let fake = Server::fake();
+    let d = few_sales();
+    let mut p = over(&fake, &d.0);
+    for s in [&mut p.dq, &mut p.imported] {
+        let m = json!({"table": "Sales", "name": "Long", "expression": "MAXX(Sales, 9007199254740993)"});
+        run(s, "measure.add", m);
+    }
+    let (rows, _) = table_rows(&mut p, &["[Long]"], &[]);
+    assert_eq!(rows, json!([[9_007_199_254_740_993_i64]]));
+}
+
+/// A Currency past its range is an error of the rows, which the source's decimals went past, in a condition and
+/// in a value only counted: the rows are read.
+#[test]
+fn a_currency_out_of_range_is_left_to_the_rows() {
+    let fake = Server::fake();
+    for measure in [
+        "COUNTX(FILTER(Sales, Sales[Qty] * Sales[Amount] >= -1), 1)",
+        "COUNTX(Sales, Sales[Qty] * Sales[Amount])",
+    ] {
+        let mut d = few_sales();
+        for (amount, grouped) in [(20_000, 1), (900_000_000_000_000_000, 0)] {
+            d.row(
+                "Sales",
+                &[
+                    ("Qty", CellValue::Int(2_000)),
+                    ("Amount", CellValue::Decimal(amount)),
+                ],
+            );
+            let shown = Shown {
+                add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                            "fields": [{"role": "Values", "field": "[Own A]"}]}),
+                then: Vec::new(),
+                what: measure.into(),
+            };
+            let asked = Asked::Measured(shown, vec![Part::leaf(Kind::Number, measure)]);
+            let mut seen = Seen::default();
+            let why = asked.differs(&mut over(&fake, &d.0), (false, false, false), 1.0, &mut seen);
+            assert_eq!(why, None, "{measure}");
+            assert_eq!(seen.grouped, grouped, "{measure}: {seen:?}");
+        }
+    }
+}
+
+/// A filter sent to the sales dropped the one of an unknown day, and with it the blank year that a count of the
+/// years counts.
+#[test]
+fn a_filter_of_the_sales_keeps_the_blank_row_of_the_calendar() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    let filter = json!({"field": "Sales[Qty]", "op": ">", "value": 2});
+    let sent = |p: &mut Pair<'_>, measure: &str| {
+        for s in [&mut p.dq, &mut p.imported] {
+            let m = json!({"table": "Sales", "name": "Asked", "expression": measure});
+            run(s, "measure.add", m);
+        }
+        let rows = table_rows(p, &["[Asked]"], &[("visual.filter", filter.clone())]).0;
+        for s in [&mut p.dq, &mut p.imported] {
+            run(s, "measure.remove", json!({"name": "Asked", "force": true}));
+        }
+        rows
+    };
+    let years = "COUNTROWS(VALUES(Cal[Year]))";
+    assert_eq!(sent(&mut over(&fake, &d.0), years), json!([[2]]));
+    d.row(
+        "Sales",
+        &[
+            ("Date", CellValue::DateTime(50_000.0)),
+            ("Qty", CellValue::Int(1)),
+        ],
+    );
+    let mut p = over(&fake, &d.0);
+    assert_eq!(sent(&mut p, years), json!([[3]]));
+    assert_eq!(sent(&mut p, "SUM(Sales[Qty])"), json!([[11]]));
+}
+
+/// The names and years listed under a top 1 of the stock are those of the sales, the first table that reaches
+/// both, over a source too: the groups of the stock alone gave the stock's.
+#[test]
+fn a_list_of_two_tables_is_that_of_one_fact_whatever_a_top_n_reads() {
+    let fake = Server::fake();
+    let mut p = over(&fake, &stocked().0);
+    let top = json!({"field": "Prod[Name]", "top": 1, "by": "[Held]"});
+    let (rows, _) = table_rows(&mut p, &["Prod[Name]", "Cal[Year]"], &[("visual.filter", top)]);
+    assert_eq!(rows, json!([["b", 2022]]));
+}
+
+/// A slicer lists the blank item of the sales, or the stock, of no product: the source tells their distinct
+/// keys, and their rows are not read. A filter on the products leaves it out, and it is one item with a
+/// product of no name.
+#[test]
+fn a_slicer_over_a_source_lists_the_blank_item() {
+    let fake = Server::fake();
+    let slicer = |p: &mut Pair<'_>, fields: &[&str], then: &[(&'static str, Value)]| {
+        let kind = if fields.len() == 1 { "listSlicer" } else { "slicer" };
+        shown_rows(p, kind, fields, then).0
+    };
+    let mut d = few_sales();
+    assert_eq!(
+        slicer(&mut over(&fake, &d.0), &["Prod[Name]"], &[]),
+        json!([["a"], ["b"], ["never sold"]])
+    );
+    // (of two identifiers that share their double, one is a product)
+    let far = 1 << 53;
+    d.row("Prod", &[("Id", CellValue::Int(far)), ("Name", text("far"))]);
+    d.row("Stock", &[("Prod", CellValue::Int(far + 1))]);
+    let want = json!([[null], ["a"], ["b"], ["far"], ["never sold"]]);
+    for modes in [vec![], vec![("Prod", "import")], vec![("Prod", "dual")]] {
+        let mut p = over(&fake, &d.0);
+        if !modes.is_empty() {
+            let typed = Typed {
+                modes,
+                ..p.typed.clone()
+            };
+            p = Pair::new(&fake, typed, &d.0);
+        }
+        assert_eq!(slicer(&mut p, &["Prod[Name]"], &[]), want, "{:?}", p.typed.modes);
+        let some = (
+            "visual.filter",
+            json!({"field": "Prod[Id]", "op": ">", "value": 1}),
+        );
+        assert_eq!(
+            slicer(&mut p, &["Prod[Name]"], &[some]),
+            json!([["b"], ["far"], ["never sold"]])
+        );
+    }
+    d.row("Prod", &[("Id", CellValue::Int(5))]);
+    assert_eq!(slicer(&mut over(&fake, &d.0), &["Prod[Name]"], &[]), want);
+}
+
+/// "Show items with no data" lists the products without a sale, which no group of the source holds.
+#[test]
+fn items_with_no_data_are_shown_beside_the_groups_of_the_source() {
+    let fake = Server::fake();
+    let d = few_sales();
+    let then = [
+        (
+            "visual.filter",
+            json!({"field": "Sales[Qty]", "op": ">", "value": 2}),
+        ),
+        (
+            "visual.show_items_no_data",
+            json!({"role": "Values", "show": true}),
+        ),
+    ];
+    let (rows, grouped) = table_rows(&mut over(&fake, &d.0), &["Prod[Name]", "[Units]"], &then);
+    assert_eq!(
+        (rows, grouped),
+        (json!([["a", 4], ["b", 7], ["never sold", null]]), true)
+    );
+}
+
+/// A column alone under a top N filter lists the products, not the blank one of the sales of none.
+#[test]
+fn a_column_alone_lists_the_rows_of_its_table_from_groups_too() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    d.row(
+        "Sales",
+        &[("Prod", CellValue::Int(99)), ("Qty", CellValue::Int(50))],
+    );
+    let mut p = over(&fake, &d.0);
+    for n in 1..4 {
+        let top = json!({"field": "Prod[Name]", "top": n, "by": "[Units]"});
+        table_rows(&mut p, &["Prod[Name]"], &[("visual.filter", top)]);
+    }
+}
+
+/// MySQL casts a sum past 64 bits to their bound without an error: the rows are read.
+#[test]
+fn a_sum_the_source_cuts_at_64_bits_is_that_of_the_rows() {
+    let mut fake = Server::fake();
+    fake.saturates = true;
+    let mut d = few_sales();
+    d.row("Sales", &[("Qty", CellValue::Int(i64::MAX - 3))]);
+    let (rows, grouped) = table_rows(&mut over(&fake, &d.0), &["Sum(Sales[Qty])"], &[]);
+    assert_eq!((rows, grouped), (json!([[i64::MAX as f64]]), false));
+}
+
+/// A slicer had no "(Blank)" item for the rows of a DirectQuery table that no row of its own table is
+/// the one of, whatever the mode of its table; keys that share their double are two keys (G612).
+#[test]
+fn a_slicer_offers_the_blank_item_of_a_sources_rows() {
+    let fake = Server::fake();
+    let slicer = Asked::Visual(Shown {
+        add: json!({"page": "Main", "visual_type": "listSlicer", "x": 0, "y": 0, "width": 300, "height": 200,
+                    "fields": [{"role": "Values", "field": "Prod[Name]"}]}),
+        then: Vec::new(),
+        what: "slicer of Prod[Name]".into(),
+    });
+    let items = |d: &Data, mode: &'static str| {
+        let mut p = over_with(&fake, d, vec![("Prod", mode)]);
+        let mut seen = Seen::default();
+        if let Some(why) = slicer.differs(&mut p, (true, false, false), 1.0, &mut seen) {
+            panic!("{mode}: {why}");
+        }
+        slicer.answer(&mut p.dq).unwrap()["rows"].clone()
+    };
+    let mut d = few_sales();
+    d.row("Prod", &[("Id", CellValue::Int(BIG_ID)), ("Name", text("last"))]);
+    let named = json!([["a"], ["b"], ["last"], ["never sold"]]);
+    let with_blank = json!([[null], ["a"], ["b"], ["last"], ["never sold"]]);
+    for mode in ["directQuery", "dual", "import"] {
+        assert_eq!(items(&d.0, mode), named, "{mode}");
+    }
+    d.row(
+        "Sales",
+        &[("Prod", CellValue::Int(BIG_ID - 1)), ("Qty", CellValue::Int(5))],
+    );
+    for mode in ["directQuery", "dual", "import"] {
+        assert_eq!(items(&d.0, mode), with_blank, "{mode}");
+    }
+}
+
+/// A NaN of a dimension read by `RELATED` passed a condition at a source that orders it after every
+/// number (G612), on the servers named and on the fake one.
+#[test]
+fn a_nan_of_a_joined_dimension_passes_no_condition() {
+    let mut d = few_sales();
+    let columns = d.0.tables.iter_mut().flat_map(|t| &mut t.columns);
+    for c in columns.filter(|c| c.name == "Size") {
+        c.values = [2.0, f64::NAN, 1.0].map(CellValue::Real).to_vec();
+    }
+    let mut all = vec![Server::fake()];
+    all.extend(servers().into_iter().filter(Server::holds_nan));
+    for v in &all {
+        let typed = Typed {
+            schema: format!("same_nan_{}", std::process::id()),
+            days: true,
+            narrow: false,
+            collation: 0,
+            other: false,
+            odd: false,
+            apart: true,
+            most: 1_000,
+            modes: Vec::new(),
+        };
+        let mut p = Pair::new(v, typed.clone(), &d.0);
+        for measure in [
+            "SUMX(FILTER(Sales, RELATED(Prod[Size]) > 1), Sales[Qty])",
+            "MAXX(Sales, RELATED(Prod[Size]) * Sales[Weight])",
+            "MINX(Sales, RELATED(Prod[Size]))",
+        ] {
+            let shown = Shown {
+                add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                            "fields": [{"role": "Values", "field": "Sales[Paid]"},
+                                       {"role": "Values", "field": "[Own A]"}]}),
+                then: Vec::new(),
+                what: measure.into(),
+            };
+            let asked = Asked::Measured(shown, vec![Part::new(Kind::Number, measure, Vec::new())]);
+            if let Some(why) = asked.differs(&mut p, (true, false, false), 1.0, &mut Seen::default()) {
+                panic!("{}: {measure}: {why}", v.connector);
+            }
+        }
+        typed.drop(v, &d.0);
+    }
+}
+
+/// "Show items with no data" lists the products never sold when the source joins the products to the sales too,
+/// whose groups do not hold them.
+#[test]
+fn items_with_no_data_are_listed_over_a_joined_dimension() {
+    let fake = Server::fake();
+    let every = (
+        "visual.show_items_no_data",
+        json!({"role": "Values", "show": true}),
+    );
+    let mut d = few_sales();
+    let fields = ["Prod[Name]", "Sum(Sales[Qty])"];
+    let rows = table_rows(&mut over(&fake, &d.0), &fields, std::slice::from_ref(&every)).0;
+    assert_eq!(rows.as_array().map(Vec::len), Some(3), "{rows}");
+    let sales = d.0.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    sales.columns.iter_mut().for_each(|c| c.values.clear());
+    let rows = table_rows(&mut over(&fake, &d.0), &fields, &[every]).0;
+    assert_eq!(rows, json!([["a", null], ["b", null], ["never sold", null]]));
+}
+
+/// A call that a server stops for its time, or whose caller left, learns nothing of the source: what it could
+/// not read was kept as what the source refuses, and every later call read all the rows, or had no blank item.
+#[test]
+fn a_stopped_call_says_nothing_of_the_source() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    d.row(
+        "Sales",
+        &[("Prod", CellValue::Int(99)), ("Qty", CellValue::Int(5))],
+    );
+    for (kind, fields) in [
+        ("tableEx", vec!["Prod[Name]", "[Units]"]),
+        ("listSlicer", vec!["Prod[Name]"]),
+    ] {
+        let list: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let add = json!({"page": "Main", "visual_type": kind, "x": 0, "y": 0, "width": 300, "height": 200,
+                         "fields": list});
+        let rows = |s: &mut Session, stopped: bool| {
+            let name = run(s, "visual.add", add.clone())["visual"].clone();
+            let ask = json!({"page": "Main", "visual": name, "limit": 1_000});
+            let now = std::time::Instant::now();
+            let until = stopped.then(|| bicraft_env::deadline::set(Some(now)));
+            let d = s.execute("visual.rows", &ask).unwrap_or_default()["data"].clone();
+            drop(until);
+            run(s, "visual.remove", json!({"page": "Main", "visual": name}));
+            d
+        };
+        let never_stopped = rows(&mut over(&fake, &d.0).dq, false);
+        assert_eq!(never_stopped["status"], "ok", "{never_stopped}");
+        let mut p = over(&fake, &d.0);
+        assert_ne!(rows(&mut p.dq, true)["status"], "ok", "{kind}");
+        let after = rows(&mut p.dq, false);
+        let path = |d: &Value| d["direct_query"].to_string().contains("aggregate");
+        assert_eq!(
+            (&after["rows"], path(&after)),
+            (&never_stopped["rows"], path(&never_stopped)),
+            "{kind}: {after}"
+        );
+    }
+}
+
+/// `dt"…"` is the date `DATE` and `TIME` give, wherever a formula takes one: over imported rows and over a
+/// source's, with the storage engine and without it, and in a measure the source groups for.
+#[test]
+fn a_date_literal_is_the_date_it_writes() {
+    let fake = Server::fake();
+    let d = few_sales();
+    let mut p = over(&fake, &d.0);
+    let forms = [
+        ("dt\"2020-12-15\"", "DATE(2020, 12, 15)"),
+        ("dt\"2022-1-1T00:00:00\"", "DATE(2022, 1, 1)"),
+        (
+            "dt\"2021-12-31 18:30:05\"",
+            "(DATE(2021, 12, 31) + TIME(18, 30, 5))",
+        ),
+    ];
+    let mut told = std::collections::BTreeSet::new();
+    for asked in [
+        "ROW(\"v\", $)",
+        "ROW(\"v\", FORMAT($, \"yyyy-mm-dd hh:nn:ss\"))",
+        "ROW(\"v\", CALCULATE([Units], Sales[Date] >= $))",
+        "ROW(\"v\", CALCULATE([Units], FILTER(ALL(Cal[Date]), Cal[Date] < $)))",
+        "ROW(\"v\", SUMX(FILTER(Sales, Sales[Date] <= $), Sales[Qty]))",
+        "ROW(\"v\", SUMX(Sales, IF(Sales[Date] = $, Sales[Qty], 1)))",
+        "ROW(\"v\", COUNTROWS(FILTER(Cal, Cal[Date] IN {$, BLANK()})))",
+        "ROW(\"v\", VAR a = $ RETURN SWITCH(MAX(Sales[Date]), a, 1, 2))",
+        "ROW(\"v\", DATEDIFF($, DATE(2023, 1, 1), HOUR))",
+        "ROW(\"v\", COUNTROWS(DATESBETWEEN(Cal[Date], $, BLANK())))",
+        "SUMMARIZECOLUMNS(Cal[Year], TREATAS({$}, Cal[Date]), \"v\", [Units])",
+        "ADDCOLUMNS(VALUES(Prod[Name]), \"v\", CALCULATE(MAX(Sales[Date]) - $))",
+        "CALCULATETABLE(VALUES(Sales[Tag]), Sales[Date] <> $)",
+    ] {
+        for (literal, written) in forms {
+            for (live, storage) in [(false, false), (false, true), (true, true)] {
+                let s = if live { &mut p.dq } else { &mut p.imported };
+                let mut of = |date: &str| {
+                    let q = format!("EVALUATE {}", asked.replace('$', date));
+                    let v = evaluate(s, &q, storage).unwrap_or_else(|e| panic!("{q}: {e}"));
+                    v["results"].clone()
+                };
+                let want = of(written);
+                assert_eq!(of(literal), want, "{asked} of {literal}, live {live}");
+                told.insert(want.to_string());
+            }
+        }
+    }
+    assert!(told.len() > 20, "{told:#?}");
+    // (a constant, where `DATE` is a call)
+    let q = "EVALUATE DATATABLE(\"d\", DATETIME, {{dt\"2020-12-15\"}, {\"2020-12-15\"}})";
+    let rows = evaluate(&mut p.imported, q, true).unwrap()["results"][0]["rows"].clone();
+    assert_eq!(rows[0], rows[1], "{rows}");
+    for body in [
+        "CALCULATE([Units], Sales[Date] >= $)",
+        "SUMX(FILTER(Sales, Sales[Date] >= $), Sales[Qty])",
+        "IF(MAX(Sales[Date]) > $, [Units], 0)",
+    ] {
+        let mut of = |date: &str| {
+            for s in [&mut p.dq, &mut p.imported] {
+                let m = json!({"table": "Sales", "name": "Asked", "expression": body.replace('$', date)});
+                run(s, "measure.add", m);
+            }
+            let rows = table_rows(&mut p, &["Prod[Name]", "[Asked]"], &[]);
+            for s in [&mut p.dq, &mut p.imported] {
+                run(s, "measure.remove", json!({"name": "Asked", "force": true}));
+            }
+            rows
+        };
+        let (rows, grouped) = of("dt\"2021-12-31T12:00:00\"");
+        assert_eq!(rows, of("(DATE(2021, 12, 31) + TIME(12, 0, 0))").0, "{body}");
+        // (a constant of the measure, where `TIME` keeps the rows; an iterator's date condition is not sent)
+        assert_eq!(grouped, !body.starts_with("SUMX"), "{body}");
+    }
+}
+
+/// The steps of the editor's windows a source runs over the rows of a query (G660): `@` the step
+/// before, `$F` and `$O` the tables of [`a_table_of_editor_steps_answers_as_its_rows_imported`], whose
+/// columns `K`, `V` (or `Value`) and `Day` each gives.
+const EDITED: &[(&str, &str)] = &[
+    (
+        "a merge on keys with nulls",
+        "Table.SelectColumns(Table.ExpandTableColumn(Table.NestedJoin(Table.SelectColumns($F, {\"K\", \"Day\"}), {\"K\"}, $O, {\"R\"}, \"j\", JoinKind.LeftOuter), \
+         \"j\", {\"X\"}, {\"V\"}), {\"K\", \"V\", \"Day\"})",
+    ),
+    (
+        "a full or right merge",
+        "Table.SelectColumns(Table.ExpandTableColumn(Table.NestedJoin(Table.SelectColumns(Table.SelectRows($F, each [Id] > 9), {\"K\", \"Day\"}), {\"K\"}, $O, {\"R\"}, \
+         \"j\", JoinKind.RightOuter), \"j\", {\"X\"}, {\"V\"}), {\"K\", \"V\", \"Day\"})",
+    ),
+    (
+        "the rows no other matches",
+        "Table.SelectColumns(Table.RemoveColumns(Table.NestedJoin($F, {\"K\"}, $O, {\"R\"}, \"j\", \
+         JoinKind.LeftAnti), {\"j\"}), {\"K\", \"V\", \"Day\"})",
+    ),
+    (
+        "duplicates removed",
+        "Table.Distinct(Table.SelectColumns($F, {\"K\", \"V\", \"Day\"}))",
+    ),
+    (
+        "the first rows removed",
+        "Table.SelectColumns(Table.Skip(Table.Sort($F, {{\"Id\", Order.Descending}}), 11), {\"K\", \"V\", \"Day\"})",
+    ),
+    (
+        "columns unpivoted",
+        "Table.SelectColumns(Table.Unpivot($F, {\"V\", \"Id\"}, \"A\", \"Value\"), {\"K\", \"Value\", \"Day\"})",
+    ),
+    (
+        "blanks replaced",
+        "Table.SelectColumns(Table.ReplaceValue($F, null, 0, Replacer.ReplaceValue, {\"K\", \"V\"}), {\"K\", \"V\", \"Day\"})",
+    ),
+];
+
+/// A table whose query holds the steps of the editor's windows answers in DirectQuery, and after an
+/// incremental refresh of its days, as over the rows of its tables read first (`Table.Buffer`).
+#[test]
+fn a_table_of_editor_steps_answers_as_its_rows_imported() {
+    let queries = [
+        "EVALUATE ROW(\"n\", COUNTROWS(T), \"v\", SUM(T[V]), \"k\", DISTINCTCOUNT(T[K]), \"d\", MAX(T[Day]))",
+        "EVALUATE SUMMARIZECOLUMNS(T[K], \"n\", COUNTROWS(T), \"v\", SUM(T[V])) ORDER BY T[K]",
+        "EVALUATE SUMMARIZECOLUMNS(T[Day], TREATAS({1, 2, BLANK()}, T[K]), \"v\", SUM(T[V]), \"m\", MIN(T[V])) ORDER BY T[Day]",
+        "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(T), T[V] > 3, T[K] <> 2), \"b\", COUNTBLANK(T[V]))",
+    ];
+    for v in servers()
+        .iter()
+        .filter(|v| matches!(v.connector, "postgresql" | "mysql"))
+    {
+        let schema = format!("bicraft_edited_{}", std::process::id());
+        let own = |name: &str| v.quoted(name);
+        let rows: Vec<String> = (1..=80)
+            .map(|i: i64| {
+                let or = |n: i64, every: i64| {
+                    if i % every == 0 {
+                        "NULL".into()
+                    } else {
+                        n.to_string()
+                    }
+                };
+                format!(
+                    "({i}, {}, {}, '2027-01-{:02}')",
+                    or(i % 7, 9),
+                    or(i % 5, 6),
+                    1 + i % 12
+                )
+            })
+            .collect();
+        let made = if v.has_schemas() { "SCHEMA" } else { "DATABASE" };
+        v.send(&format!(
+            "CREATE {made} {schema}; CREATE TABLE {schema}.f ({} integer PRIMARY KEY, {} integer, {} integer, {} date); \
+             CREATE TABLE {schema}.o ({} integer PRIMARY KEY, {} integer, {} integer); INSERT INTO {schema}.f VALUES {}; \
+             INSERT INTO {schema}.o VALUES (1, 1, 10), (2, NULL, 20), (3, 2, NULL), (4, 2, 40), (5, NULL, 50), (6, 99, 60);",
+            own("Id"), own("K"), own("V"), own("Day"), own("Oid"), own("R"), own("X"),
+            rows.join(", ")
+        ));
+        let mut wrong = Vec::new();
+        for (what, steps) in EDITED {
+            let table = |name: &str, wrap: &str, ranged: bool| {
+                let read = format!("{wrap}(({}))", v.query(&schema, name));
+                if ranged && name == "f" {
+                    format!(
+                        "Table.SelectRows({read}, each [Day] >= Date.From(RangeStart) and [Day] < Date.From(RangeEnd))"
+                    )
+                } else {
+                    read
+                }
+            };
+            let m = |wrap: &str, ranged: bool| {
+                steps
+                    .replace("$F", &table("f", wrap, ranged))
+                    .replace("$O", &table("o", wrap, false))
+            };
+            let ask = |mode: &str, wrap: &str, ranged: bool| -> Vec<Value> {
+                let dir = TempDir::new("dq-edited");
+                let mut s = Session::new();
+                run(&mut s, "model.new", json!({"name": "Edited"}));
+                for (n, day) in [("RangeStart", 1), ("RangeEnd", 13)] {
+                    run(
+                        &mut s,
+                        "expression.add",
+                        json!({"name": n, "expression": format!(
+                        "#datetime(2027, 1, {day}, 0, 0, 0) meta [IsParameterQuery=true, Type=\"DateTime\", IsParameterQueryRequired=true]")}),
+                    );
+                }
+                run(
+                    &mut s,
+                    "table.add",
+                    json!({"name": "T", "partition": {"source_type": "m", "expression": m(wrap, ranged)}}),
+                );
+                for (c, ty) in [("K", "int64"), ("V", "int64"), ("Day", "dateTime")] {
+                    run(
+                        &mut s,
+                        "column.add",
+                        json!({"table": "T", "name": c, "data_type": ty,
+                        "source_column": if c == "V" && steps.contains("\"Value\"") { "Value" } else { c }}),
+                    );
+                }
+                let allow = json!({"allow_connectors": [v.connector]});
+                if mode == "directQuery" {
+                    run(
+                        &mut s,
+                        "table.set_storage_mode",
+                        json!({"table": "T", "mode": mode}),
+                    );
+                    run(
+                        &mut s,
+                        "project.new",
+                        json!({"dir": dir.path(), "name": "Edited"}),
+                    );
+                    run(&mut s, "view.set_direct_query", allow);
+                } else if ranged {
+                    run(
+                        &mut s,
+                        "table.set_refresh_policy",
+                        json!({"table": "T", "store": {"n": 1, "unit": "month"},
+                        "refresh": {"n": 12, "unit": "day"}}),
+                    );
+                    run(
+                        &mut s,
+                        "file.save_as",
+                        json!({"path": dir.path().join("e.pbix"), "empty_tables": true}),
+                    );
+                    run(
+                        &mut s,
+                        "model.refresh",
+                        json!({"allow_connectors": [v.connector], "effective_date": "2027-01-13",
+                        "apply_refresh_policy": true}),
+                    );
+                } else {
+                    run(
+                        &mut s,
+                        "project.new",
+                        json!({"dir": dir.path(), "name": "Edited"}),
+                    );
+                    run(&mut s, "model.refresh", allow);
+                }
+                queries
+                    .iter()
+                    .map(|q| match evaluate(&mut s, q, true) {
+                        // (where the answer comes from is not the same)
+                        Ok(a) => a["results"].clone(),
+                        Err(e) => json!({"error": e}),
+                    })
+                    .collect()
+            };
+            let imported = ask("import", "Table.Buffer", false);
+            assert!(imported.iter().all(Value::is_array), "{what}: {imported:?}");
+            for (how, got, right) in [
+                ("DirectQuery", ask("directQuery", "", false), imported),
+                (
+                    "incremental refresh",
+                    ask("import", "", true),
+                    ask("import", "Table.Buffer", true),
+                ),
+            ] {
+                if got != right {
+                    wrong.push(format!("{} {how}, {what}:\n  {got:?}\n  {right:?}", v.connector));
+                }
+            }
+        }
+        let cascade = if v.has_schemas() { " CASCADE" } else { "" };
+        v.send(&format!("DROP {made} {schema}{cascade};"));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}

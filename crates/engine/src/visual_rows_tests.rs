@@ -760,6 +760,7 @@ fn scrolling_through_a_visual_evaluates_its_result_once() {
 #[test]
 fn the_results_kept_for_windows_stay_within_their_cap() {
     use crate::visual_rows::{Cut, Held, MAX_TOO_LARGE, MAX_WHOLE_BYTES, MAX_WHOLES, Wholes};
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     // by count: the least recently used goes
     let mut w = Wholes::default();
     let small = |n: usize| {
@@ -767,7 +768,7 @@ fn the_results_kept_for_windows_stay_within_their_cap() {
         std::sync::Arc::new(Held::of(d, Cut::Rows, None))
     };
     for k in 0..(MAX_WHOLES as u64 + 3) {
-        w.insert(k, small(10));
+        w.insert(k, small(10), pool);
         assert!(w.len() <= MAX_WHOLES, "{}", w.len());
     }
     assert!(w.get(0).is_none(), "the first went");
@@ -777,20 +778,37 @@ fn the_results_kept_for_windows_stay_within_their_cap() {
     assert!(third.size() * 3 > MAX_WHOLE_BYTES * 9 / 10 && third.size() * 3 <= MAX_WHOLE_BYTES);
     let mut w = Wholes::default();
     for k in 0..4 {
-        assert!(w.insert(k, std::sync::Arc::clone(&third)));
+        assert!(w.insert(k, std::sync::Arc::clone(&third), pool));
         assert!(w.bytes() <= MAX_WHOLE_BYTES, "{}", w.bytes());
     }
     assert!(w.get(3).is_some() && w.get(0).is_none(), "the oldest went first");
-    // one larger than the cap alone is not kept, and is remembered as too large
+    // one larger than the cap is kept alone: the next one kept takes its place
     let over = small(MAX_WHOLE_BYTES + 1);
-    assert!(!w.insert(9, std::sync::Arc::clone(&over)));
+    assert!(w.insert(9, std::sync::Arc::clone(&over), pool));
+    assert!(w.get(9).is_some() && w.len() == 1 && !w.too_large(9));
+    assert!(w.insert(3, std::sync::Arc::clone(&third), pool));
+    assert!(w.get(9).is_none() && w.get(3).is_some());
+    // one past the memory a result alone may take is not kept, and is remembered as too large
+    crate::visual_rows::set_alone_bytes(Some(MAX_WHOLE_BYTES));
+    assert!(!w.insert(9, std::sync::Arc::clone(&over), pool));
     assert!(w.get(9).is_none() && w.too_large(9) && !w.too_large(3));
     assert!(w.bytes() <= MAX_WHOLE_BYTES);
     // the keys remembered as too large stay few
     for k in 100..(100 + MAX_TOO_LARGE as u64) {
-        w.insert(k, std::sync::Arc::clone(&over));
+        w.insert(k, std::sync::Arc::clone(&over), pool);
     }
+    crate::visual_rows::set_alone_bytes(None);
     assert!(!w.too_large(9) && w.too_large(100 + MAX_TOO_LARGE as u64 - 1));
+    // under a memory limit what is kept is counted against it, and given back when it goes
+    let tight: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    tight.set_limit(Some(1 << 20));
+    let mut w = Wholes::default();
+    assert!(!w.insert(1, std::sync::Arc::clone(&third), tight) && w.too_large(1));
+    let kept = small(10_000);
+    assert!(w.insert(2, std::sync::Arc::clone(&kept), tight));
+    assert_eq!(tight.stats().used, kept.size());
+    assert_eq!(w.release(), kept.size());
+    assert_eq!((w.len(), tight.stats().used), (0, 0));
     // in a session: seven tables of other fields read in windows keep at most the cap
     let mut s = session(3000);
     for agg in ["Min", "Max", "Average", "Count", "CountNonNull", "Sum"] {
@@ -1104,7 +1122,7 @@ fn a_million_rows_fit_what_is_kept_for_windows() {
     let fits = |s: &Session, what: &str| {
         let (_, kept, size) = crate::preview::window_counters(s);
         assert_eq!(kept, 1, "{what}");
-        let million = size / n * crate::visual_rows::MATRIX_SOURCE_ROWS;
+        let million = size / n * 1_000_000;
         assert!(
             million * 2 <= crate::visual_rows::MAX_WHOLE_BYTES,
             "{what}: {million} bytes for a million rows"
@@ -1642,7 +1660,8 @@ fn a_continuous_axis_reduced_while_evaluated_draws_the_points_reduced_once_writt
 
 /// Dm(K, X, D) of `n` keys (X a number, D a date) and F(K, G, Y, Y2) of `3 n` rows related to
 /// it many-to-one, some of F's keys in no Dm row (the axis' blank); Y blank every 11th row, a
-/// spike down and few values (ties), Y2 small whole numbers; a measure `Rows` (`COUNTROWS(F)`).
+/// spike down and few values (ties), Y2 small whole numbers, P and M a tenth and a quarter of Y as a
+/// double and as a Currency; a measure `Rows` (`COUNTROWS(F)`).
 /// On page `Main` a line chart `c` of `fields`, filtered by `filter` when given.
 fn related_session(n: usize, fields: Value, filter: Option<Value>) -> Session {
     let mut s = Session::new();
@@ -1658,8 +1677,10 @@ fn related_session(n: usize, fields: Value, filter: Option<Value>) -> Session {
             t = Table.FromColumns({{List.Numbers(0, {rows})}}, {{"N"}}),
             k = Table.AddColumn(t, "K", each Number.Mod([N] * 7919, {n} + 5)),
             g = Table.AddColumn(k, "G", each if Number.Mod([N], 2) = 0 then "P" else "Q"),
-            y = Table.AddColumn(g, "Y", each if Number.Mod([N], 11) = 0 then null else if [N] = 1234 then -500000 else Number.Mod([N] * 13, 47))
-        in Table.AddColumn(y, "Y2", each Number.Mod([N], 5))"#
+            y = Table.AddColumn(g, "Y", each if Number.Mod([N], 11) = 0 then null else if [N] = 1234 then -500000 else Number.Mod([N] * 13, 47)),
+            y2 = Table.AddColumn(y, "Y2", each Number.Mod([N], 5)),
+            p = Table.AddColumn(y2, "P", each [Y] * 0.1)
+        in Table.AddColumn(p, "M", each [Y] * 0.25)"#
     );
     let mut steps = vec![
         ("model.new", json!({"name": "Related"})),
@@ -1681,6 +1702,8 @@ fn related_session(n: usize, fields: Value, filter: Option<Value>) -> Session {
         ("F", "G", "string"),
         ("F", "Y", "int64"),
         ("F", "Y2", "int64"),
+        ("F", "P", "double"),
+        ("F", "M", "decimal"),
     ] {
         steps.push(("column.add", json!({"table": t, "name": c, "data_type": ty})));
     }
@@ -1796,6 +1819,28 @@ fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_ro
             json!([cat("Dm[X]"), legend.clone(), y("Max(F[Y])")]),
             Some(json!({"field": "F[Y2]", "op": ">=", "value": 1})),
         ),
+        // every point is one row of the chart's table
+        (
+            "one row a point, several values",
+            json!([
+                cat("F[N]"),
+                y("Sum(F[P])"),
+                y("Avg(F[P])"),
+                y("Min(F[P])"),
+                y("CountNonNull(F[P])"),
+                y("Sum(F[Y])"),
+                y("Avg(F[Y])"),
+                y("Sum(F[M])"),
+                y("Avg(F[M])"),
+                y("F[Rows]")
+            ]),
+            None,
+        ),
+        (
+            "one row a point, legend, filtered",
+            json!([cat("F[N]"), legend.clone(), y("Sum(F[P])")]),
+            Some(json!({"field": "F[Y2]", "op": ">=", "value": 1})),
+        ),
     ] {
         cases.push((name.to_string(), related_session(5_000, fields, filter)));
     }
@@ -1841,4 +1886,51 @@ fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_ro
     let (codes, how, rows) = by_codes_and_by_rows(&mut s);
     assert_eq!(how["points_from"], "rows", "{how}");
     assert_eq!(codes, rows);
+}
+
+/// A reader who sees "(Vide)" finds it by that word, and one of another language by theirs, over the
+/// same kept result (G564).
+#[test]
+fn a_search_finds_the_blank_by_its_name_in_the_readers_language() {
+    let mut s = Session::new();
+    let m = r#"#table({"K"}, {{"alpha"}, {null}, {"beta"}})"#;
+    for (id, p) in [
+        ("model.new", json!({"name": "Blanks"})),
+        (
+            "table.add",
+            json!({"name": "T", "partition": {"source_type": "m", "expression": m}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "K", "data_type": "string"}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "slicer", "x": 0, "y": 0, "width": 200, "height": 200,
+               "fields": [{"role": "Values", "field": "T[K]"}]}),
+    );
+    let slicer = r["visual"].clone();
+    for (language, finds, misses) in [("en-US", "blank", "vide"), ("fr-FR", "vide", "blank")] {
+        run(&mut s, "view.set_language", json!({"ui_language": language}));
+        for (word, found) in [(finds, 1), (misses, 0)] {
+            let w = run(
+                &mut s,
+                "visual.rows",
+                json!({"page": "Main", "visual": slicer, "search": word}),
+            );
+            assert_eq!(w["data"]["total_rows"], found, "{language}, {word}: {w}");
+            let c = run(
+                &mut s,
+                "column.values",
+                json!({"table": "T", "column": "K", "search": word}),
+            );
+            assert_eq!(c["count"], found, "{language}, {word}: {c}");
+        }
+    }
 }

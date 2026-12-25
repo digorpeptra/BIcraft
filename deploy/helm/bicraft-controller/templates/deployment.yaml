@@ -6,11 +6,21 @@ metadata:
   labels:
     {{- include "bicraft-controller.labels" . | nindent 4 }}
 spec:
-  # One reconciler and one activity tracker: a single replica (leader election and stateless
-  # gateway replicas are stage 3, docs/kubernetes.md).
+  {{- if gt (int .Values.controller.replicas) 1 }}
+  # One leads, the others stand by, never Ready (docs/kubernetes.md, "Two controllers"): an update
+  # that waited for a new pod to be Ready would wait for ever, so it replaces them all.
+  replicas: {{ int .Values.controller.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 100%
+  {{- else }}
+  # One reconciler and one activity tracker.
   replicas: 1
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "bicraft-controller.selectorLabels" . | nindent 6 }}
@@ -23,7 +33,7 @@ spec:
         {{- end }}
       annotations:
         # The configuration and the tokens are read at start: a change restarts the controller.
-        checksum/config: {{ printf "%s%s%s" (include "bicraft-controller.config" .) .Values.auth.apiTokens.tokensJson .Values.auth.config.json | sha256sum }}
+        checksum/config: {{ printf "%s%s%s%s" (include "bicraft-controller.config" .) .Values.auth.apiTokens.tokensJson .Values.auth.config.json .Values.auth.config.ca | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -64,6 +74,11 @@ spec:
             - {{ int .Values.controller.intervalSeconds | quote }}
             - --shutdown-grace
             - {{ int .Values.controller.shutdownGraceSeconds | quote }}
+            {{- if gt (int .Values.controller.replicas) 1 }}
+            # one leader among the replicas, by the Lease of this name
+            - --lease
+            - {{ include "bicraft-controller.fullname" . | quote }}
+            {{- end }}
             {{- range .Values.controller.admins }}
             - --admin
             - {{ . | quote }}
@@ -95,6 +110,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            {{- if gt (int .Values.controller.replicas) 1 }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
             - name: BICRAFT_ALLOWED_HOSTS
               value: {{ include "bicraft-controller.allowedHosts" . | quote }}
             {{- with .Values.auth.publicUrl }}
@@ -139,6 +160,13 @@ spec:
             - name: BICRAFT_EMBED_SECRET_FILE
               value: /etc/bicraft/embed/secret
             {{- end }}
+            {{- with (include "bicraft-controller.proxyEnv" . | fromJson).env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if include "bicraft-controller.networkCa" . }}
+            - name: BICRAFT_CA_FILE
+              value: /etc/bicraft/network-ca/ca.pem
+            {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -175,6 +203,11 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
+            {{- if include "bicraft-controller.networkCa" . }}
+            - name: network-ca
+              mountPath: /etc/bicraft/network-ca
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/bicraft-controller
               readOnly: true
@@ -194,6 +227,19 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if include "bicraft-controller.networkCa" . }}
+        - name: network-ca
+          {{- if .Values.network.ca.secretName }}
+          secret:
+            secretName: {{ .Values.network.ca.secretName }}
+          {{- else }}
+          configMap:
+            name: {{ .Values.network.ca.configMapName }}
+          {{- end }}
+            items:
+              - key: {{ .Values.network.ca.key }}
+                path: ca.pem
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "bicraft-controller.fullname" . }}
@@ -212,6 +258,10 @@ spec:
             items:
               - key: {{ ternary .Values.auth.config.key "auth.json" (ne .Values.auth.config.existingSecret "") }}
                 path: auth.json
+              {{- with (ternary .Values.auth.config.caKey (ternary "ca.pem" "" (ne .Values.auth.config.ca "")) (ne .Values.auth.config.existingSecret "")) }}
+              - key: {{ . }}
+                path: ca.pem
+              {{- end }}
         {{- end }}
         {{- if .Values.workspaces.pod.embed.existingSecret }}
         - name: embed-secret
@@ -225,9 +275,20 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if gt (int .Values.controller.replicas) 1 }}
+      # on two nodes when there are two: a node's failure then leaves one
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "bicraft-controller.selectorLabels" . | nindent 20 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

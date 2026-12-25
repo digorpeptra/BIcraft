@@ -69,9 +69,9 @@ data as columns of kind `visual_calculation`, at their place among the fields.
 | Window functions | `OFFSET`, `INDEX` (1-based, negative from the end, 0 or blank: no cell), `WINDOW` (`ABS`/`REL` bounds, cut to the partition) as the table of `CALCULATE` and of the `X` functions; `RANK` (`SKIP`, `DENSE`), `ROWNUMBER` (1 on a total of the walked axes; a subtotal is ranked among the cells of its own level in its partition, as the engine does) |
 | Lookups | `LOOKUP` (fields not filtered keep the current cell's values; `EXPLICIT`; with `INFERRED`, a field on the axis of a filtered field that has one value among the cells matching the filters takes that value instead of the current cell's), `LOOKUPWITHTOTALS` (fields not filtered are at their total); no matching cell: blank; several: an error |
 | Navigation | `COLLAPSE`, `COLLAPSEALL`, `EXPAND`, `EXPANDALL` (scalar form, axis and levels, or fields; over several axes each one moves the levels given), along `ROWPAGES` too (the cell across the small multiples, and back to each multiple's cells), `ISATLEVEL`, `RANGE` (as the table of `CALCULATE` and of the `X` functions) |
-| Aggregations over the matrix | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `DISTINCTCOUNT`, `COUNTROWS`, `SUMX`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`, `COUNTAX` |
-| Scalars | arithmetic, comparison, `&`, `IF`, `SWITCH`, `DIVIDE`, `BLANK`, `ISBLANK`, `AND`, `OR`, `NOT`, `COALESCE`, two-argument `MIN`/`MAX`, `ABS`, `SQRT`, `INT`, `SIGN`, `EXP`, `LN`, `ROUND`, `POWER`, `MOD`, `VAR … RETURN` |
-| Not evaluated | a model table as a window function's relation, any other function |
+| Aggregations over the matrix | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `DISTINCTCOUNT`, `COUNTROWS`, `MEDIAN`, `PRODUCT`, `GEOMEAN`, `STDEV.S`, `STDEV.P`, `VAR.S`, `VAR.P`, `PERCENTILE.INC`, `PERCENTILE.EXC`, their `X` forms, `CONCATENATEX` |
+| Scalars | arithmetic, comparison, `&`, `IF`, `SWITCH`, `DIVIDE`, `BLANK`, `ISBLANK`, `AND`, `OR`, `NOT`, `COALESCE`, two-argument `MIN`/`MAX`, `IN` a list of values, `IFERROR`, `ISERROR`, `VAR … RETURN`, and every function of values alone the evaluator has: dates and times (`DATE`, `YEAR`, `EDATE`, `DATEDIFF`, `WEEKNUM`…), texts (`FORMAT`, `LEFT`, `SEARCH`…), mathematics, conversions and type tests, finance, distributions ("Types" below) |
+| Not evaluated | a model table as a window function's relation, any other function (what reads the model's columns, filters or tables: `SELECTEDVALUE`, `HASONEVALUE`, `RANKX`…) |
 
 A calculation that is not evaluated keeps an empty column whose `reason` says why ("ORDERBY
 [Nope]"); the visual's other values stay. An error in any cell (several cells where a lookup or a
@@ -80,8 +80,8 @@ with `ORDERBY` or `PARTITIONBY`) fails the whole calculation the same way, with 
 reason, and since 2026-12-13 puts the whole visual in error, as Desktop shows it ("What Desktop
 shows" below): the data also gets `error: {kind: "visual_calculation", name, reason}` (the first
 such calculation), and the renderer draws the visual's error state instead of its data. The
-other columns stay in the data for agents and the edit window. Division by zero is blank, as in
-DAX, and fails nothing. The rows past the visual's row limit are in the matrix too ("Sort and
+other columns stay in the data for agents and the edit window. Division by zero shows blank and fails
+nothing. The rows past the visual's row limit are in the matrix too ("Sort and
 row limit" below). Since 2026-12-13 a window function's partitions are found and ordered once
 per level of the matrix and call, ranks read from the order, and sums kept running along each
 partition, so `RUNNINGSUM`, `MOVINGAVERAGE`, `PREVIOUS`, `NEXT`, `FIRST`, `LAST`, `OFFSET`,
@@ -194,12 +194,14 @@ opened and refreshed in Desktop, each table's and matrix's cells read from the p
   K0001 and `ROWNUMBER()` 1,200: the calculations see every row of the visual, the ones Desktop
   has not loaded included. BIcraft agreed: the preview shows the first rows
   (`SnapshotLimits::data_rows_per_visual`, `truncated` and `total_rows` say what is left out),
-  and the calculations of those rows see every row of the visual. The matrix holds at most a
-  million rows, the window functions walk them in linear time (above), and a matrix's subtotal
-  levels hold their rows past the limit too (each level's under `visual_calculation_rest_rows`
-  beside its `data`, removed once the matrix holds them); when the visual has more rows than the
-  matrix holds, or "Show value as" is on (it changes only the rows shown), the calculations see
-  only the rows shown and the data's `visual_calculations_notes` says so when rows are left out.
+  and the calculations of those rows see every row of the visual. Since 2026-12-23 the matrix
+  holds every row of the visual's result (up to 5,000,000 of them, 1,000,000 before) and of a
+  matrix's subtotal levels, read from the columns the result is held as, eight bytes a cell
+  ([render.md](../render.md#results-past-a-million-rows-2026-12-23-g165-35)), those that "Show value
+  as" divides included, and the window functions walk them in linear time (above). A larger visual is
+  refused: a calculation is never made of a part of the rows. A level that would take more than
+  5,000,000 cells once densified is not densified, and the data's `visual_calculations_notes` and the
+  visual's `note` say so.
 - **`LOOKUP` and `LOOKUPWITHTOTALS` on a matrix with subtotals** (rows Group › Region, expanded,
   columns Category X and Y, row and column subtotals): `LOOKUP([Total], [Category], "X")` gives
   each row's X value in every column, its subtotal and total rows included (G1 100, the total
@@ -285,10 +287,67 @@ The result has the calculations first, then the table's columns, then `DENSIFY`'
 `name[column]`, as the engine returns them. A row that keeps a group inside a rolled-up one is on no
 axis: `DENSIFY` leaves it out, as the engine did (`tr-matrix2`); without `DENSIFY` it is refused when the
 table has a calculation. Without a calculation the clause only adds `DENSIFY`'s rows, so such a row, or two rows for the same
-members, stay as they are. The columns are arguments of any function that takes one (`MAX(name[column])`). A calculation that fails, or that BIcraft does not evaluate, fails the query. Dates
-are computed as numbers and returned as dates; joining one to a text (`&`), or a calculation of dates
-whose type cannot be told, is refused. A shape is densified to at most a million rows. What the page
+members, stay as they are. The columns are arguments of any function that takes one (`MAX(name[column])`). A calculation that fails, or that BIcraft does not evaluate, fails the query. Values keep their
+types ("Types" below). A shape is densified to at most a million rows. What the page
 leaves open is listed in [G318](../gaps-open.md#g318-queries-with-a-visual-shape-2026-12-23).
+
+## The evaluator's rules (2026-12-24, G378)
+
+An expression means in a visual calculation what it means in a measure: both are DAX
+([Visual calculations overview](https://learn.microsoft.com/power-bi/transform-model/desktop-visual-calculations-overview)).
+So the scalar functions, conversions and comparisons are the evaluator's own functions, whose rules were checked against
+the engine ([dax-functions.md](dax-functions.md)), and two tests compare each of them with the same measure
+(`preview_viscalc_whole_tests.rs`), beside the random one:
+
+- A blank: 0 for `ROUND`, `MOD` and `SQRT`, and beside a number in two-argument `MIN` and `MAX`; 1 for `EXP`; blank for
+  `ABS`, `INT`, `SIGN`; a case of its own in `SWITCH`, not 0. Two blanks joined by `&` are blank.
+- A division by zero is infinite (`[a] / 0 > 1` is true), and shown blank; `DIVIDE` gives its alternate result.
+- `COUNT` and `COUNTX` count every value that is not blank, texts included; `SUMX`, `AVERAGEX`, `MINX`, `MAXX` and
+  `COUNTX` refuse truth values.
+- Errors, which put the visual in error: `SQRT` of a negative number, `LN` of what is not positive, a `POWER` that
+  is no number, `MOD` by zero or blank, a truth value compared with a number.
+- A text: `TRUE`/`FALSE`, 15 significant digits. One compared with a number, or one that writes no number summed, is
+  an error, as in a measure.
+
+## Types (2026-12-24, G544)
+
+Sources: the evaluator's rules, checked against the engine ([dax-functions.md](dax-functions.md)); Learn's *Visual
+calculations overview* for what a calculation is. Nothing here was observed in Desktop.
+
+A value keeps its type in a visual calculation: it is the evaluator's own (`general::V`), held in eight bytes a cell
+(`preview_viscalc_cells.rs`).
+
+- **Dates and times** are dates: `[Date] + 1` is one, the difference of two too (an interval counted from 1899-12-30,
+  as in a measure), `[Date] & ""` is written in the model's culture, a comparison with a number compares numbers. The data
+  writes a time to the second; a calculation sees all of it, in the totals too.
+- **Currency** is held in 1/10 000: `+`, `-`, `*`, `/`, `ROUND`, `DIVIDE` and sums round to four decimals where a
+  measure does, and a sum of them is exact. The type is the field's, told from the model; "Show value as" makes a share
+  a decimal number. A Currency value divided by 0 is an error, as in a measure.
+- **Whole numbers** past 2^53, truth values, blanks and texts: as above.
+- **Functions.** A function of values alone is the evaluator's, called with the values of its arguments
+  (`preview_eval_calculated.rs`), so `FORMAT` and `DATEDIFF` mean what they mean in a measure. So are `MEDIAN`, `PRODUCT`,
+  `STDEV.S` and their like, over the cells.
+- **The types of expressions** (is a small number whole or decimal?) are those the evaluator tells for a measure
+  (`Evaluator::types`), variables and earlier calculations included.
+- **The result.** The data's column says `dateTime` for a calculation of dates (`string` before), so that every reader of
+  the data formats, sorts and exports it as a date; numbers stay `double`, and are written as a
+  measure's are (`5`, not `5.0`). In a calculation of dates, a number is a date too: a blank date plus 1 is 1 for the
+  evaluator ([G611](../gaps-open.md#g611-a-measure-of-dates-mixes-dates-and-numbers-2026-12-24)). A sum of dates has numbers alone.
+- **In a query** (`COLUMN` of a visual shape) the same: a calculation of dates joined to a text, or whose type cannot be
+  told, was refused.
+
+**Sort and conditional formats.** A saved sort that names a calculation orders the rows by its values, ties by the
+grouping fields, as a sort by a measure does: a matrix's groups, and members cut in pieces by columns, a legend or small
+multiples, follow their value whole (the calculation at their level). A rule of a cell's background, font, data bars, icon… may read a
+calculation or format one; the rule names it by the visual's own reference (`SelectRef`, the form Desktop writes for a
+matrix's rules) or by its expression. Both are read from the report; what Desktop writes for a calculation was not
+seen, and no command writes them yet ([G610](../gaps-open.md#g610-sorts-and-conditional-formats-by-a-visual-calculation-2026-12-24)).
+
+Tests (`preview_viscalc_types_tests.rs`): each scalar function and operator over dates, times, Currency, truth values and
+texts beside the same measure, on rows, subtotals and total; each aggregation beside the iterator over the members;
+random calculations of every type over tables, matrices and small multiples, with a reset, across the columns, over
+hidden fields, in four cultures (`BICRAFT_FUZZ_CASES`, `BICRAFT_FUZZ_SEED`); and
+a calculation of each type sorted, coloured and exported beside the measure of the same values.
 
 ## What Desktop shows (2026-12-13)
 
@@ -311,8 +370,11 @@ So one cell's error fails the whole visual, whatever the visual. BIcraft now add
 the visual's data in these cases: `{kind: "visual_calculation", name, reason}` for a calculation
 with an error in a cell, `{kind: "legend_values", reason}` for a cartesian chart with a field in
 its legend (`Series`) and two values or more shown in `Y` (fields or calculations, hidden ones
-left out, so hiding the base value draws the chart). The renderer draws the visual's error state
-(a crossed circle, "This visual can't show its data" and the kind's detail, BIcraft's own words
+left out, so hiding the base value draws the chart). A measure DAX gives an error for fails the visual the
+same way (G597), in a cell or in a total the visual shows: `{kind: "measure", name, reason, why, cause?}`, `why` being
+DAX's error and `cause` (`too_large`, `by_zero`) the ones the UI words in its language; `kind: "value"` for an
+aggregated column. The data's `status` is then `error` and it holds no rows. The renderer draws the visual's error state
+(a crossed circle, "This visual can't show its data" and the kind's detail, with a measure's name and why, BIcraft's own words
 through the UI strings `visual_error`, `visual_error_calculation`, `visual_error_legend`) and
 reports the visual's status as `error` with the reason. Desktop draws its error panel dark; BIcraft
 keeps the theme's background.

@@ -8,10 +8,12 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, lineOptions, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
-import { Hit, MS_PER_DAY, Out, cellText, optNum } from "./kit";
+import { Hit, Out, cellText, optNum } from "./kit";
 import { Look, color as colorOf } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { MAX_ROWS, MAX_SERIES, layoutLineArea } from "./linearea";
+import { MAX_SERIES, layoutLineArea } from "./linearea";
+import { MAX_ROWS } from "./runtime/cuts";
+import { formatValue } from "./runtime/format";
 import { objectValue } from "./runtime/data";
 import { Slice, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
@@ -104,6 +106,8 @@ export class Visual extends PackVisual implements IVisual {
             yZero: objectValue(dv, "axes", "zero", zeroByDefault(dv)),
             showLegend: objectValue(dv, "legend", "show", true),
             legendPosition: objectValue(dv, "legend", "position", "Top"),
+            legendTitleShow: objectValue(dv, "legend", "showTitle", false),
+            legendTitle: objectValue(dv, "legend", "titleText", ""),
             yStart: objectValue(dv, "valueAxis", "start", NaN),
             yEnd: objectValue(dv, "valueAxis", "end", NaN),
             forecastColor: objectValue(dv, "forecast", "color", ""),
@@ -121,13 +125,14 @@ export class Visual extends PackVisual implements IVisual {
         for (let i = 1; i <= MAX_SERIES; i++) {
             options["seriesColor" + i] = objectValue(dv, "seriesColors", "series" + i, "");
         }
+        const now = new Date();
         return {
             rows: this.rows,
             formats: formatsOf(this.cols),
             own: ownFormatsOf(this.cols),
             names: namesOfColumns(this.cols),
-            // today at midnight UTC, for a forecast from `today`
-            today: Math.floor(Date.now() / MS_PER_DAY) * MS_PER_DAY,
+            // the reader's today, its midnight read as UTC, for a forecast from `today`
+            today: Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()),
             options,
         };
     }
@@ -164,6 +169,15 @@ export class Visual extends PackVisual implements IVisual {
                 }
             }
             tip = tipLine(series, hit.row, this.locale);
+        } else if (hit.other) {
+            // several series' values: no row of its own
+            const value = this.cols[2];
+            const name = (c: RoleColumn | null, en: string) => (c && c.name !== "" ? c.name : word(this.locale, en));
+            rows = [];
+            tip = tipLine(axis, hit.row, this.locale).concat([
+                { displayName: name(series, "Series"), value: word(this.locale, "Other") },
+                { displayName: name(value, "Value"), value: formatValue(hit.value, value ? value.format : "", this.locale) },
+            ]);
         } else {
             rows = [hit.row];
             for (const c of this.cols) {
@@ -271,7 +285,7 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", show, objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", show, objectValue(dv, "legend", "show", true)), ...this.legendRows()]),
         ]);
         const valueAxis = card("valueAxis", L("Y axis"), [
             group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),

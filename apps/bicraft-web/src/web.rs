@@ -103,11 +103,12 @@ pub fn start() {
         }
         // F5 and Alt+N are the app's: the page stops the browser's reload (Ctrl+F5 and Ctrl+R
         // still reload); Ctrl+N is never handed to a page, so New is Alt+N here
-        let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
+        let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
             // out of the frame: the key is the browser's, and eframe, which keeps every Tab, is not
             // told of it
             let way = if e.shift_key() { 0 } else { 1 };
-            if e.key() == "Tab"
+            // WebKit on Linux names Shift+Tab by its place on the keyboard alone
+            if (e.key() == "Tab" || e.code() == "Tab")
                 && !(e.ctrl_key() || e.alt_key() || e.meta_key())
                 && WAYS_OUT.with(|w| w.get()[way])
             {
@@ -116,14 +117,13 @@ pub fn start() {
                 e.stop_immediate_propagation();
                 return;
             }
-            if protocol::stops_browser_key(
-                &e.key(),
-                &e.code(),
-                e.ctrl_key(),
-                e.shift_key(),
-                e.alt_key(),
-                e.meta_key(),
-            ) {
+            let (key, ctrl, shift, alt, meta) =
+                (e.key(), e.ctrl_key(), e.shift_key(), e.alt_key(), e.meta_key());
+            // F6 alone leaves a frame for the browser's own controls: the page around it is not ours
+            let leaves = embed && key == "F6" && !ctrl;
+            if (protocol::stops_browser_key(&key, &e.code(), ctrl, shift, alt, meta) && !leaves)
+                || (protocol::is_find_key(&key, ctrl, shift, alt, meta) && FINDS.with(Cell::get))
+            {
                 e.prevent_default();
             }
         });
@@ -179,6 +179,8 @@ thread_local! {
     /// Whether Shift+Tab, then Tab, leave the page from where the focus is
     /// ([`bicraft_ui::keyboard::leaves`]), as of the last frame.
     static WAYS_OUT: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    /// Whether Ctrl+F and Ctrl+H are the app's ([`bicraft_ui::keyboard::finds`]), as of the last frame.
+    static FINDS: Cell<bool> = const { Cell::new(false) };
     /// The keyboard's focus left the page since the last frame.
     static LEFT: Cell<bool> = const { Cell::new(false) };
 }
@@ -210,6 +212,7 @@ impl eframe::App for Runner {
         self.0.ui(ui);
         let ways = [true, false].map(|back| bicraft_ui::keyboard::leaves(&self.0, back));
         WAYS_OUT.with(|w| w.set(ways));
+        FINDS.with(|f| f.set(bicraft_ui::keyboard::finds(&self.0, ui.ctx())));
         if let Some(o) = self.2.changed(&self.0) {
             write_words(&o);
             self.3.controls.replace(controls(&o));
@@ -771,6 +774,8 @@ struct Browser {
     /// A document view (a workspace file's tab, docs/webui.md, "Document tabs"): its own
     /// session on the server, its commands at its own MCP endpoint.
     doc: bool,
+    /// The workspace file of a document view (empty: the embed page's, which its token names).
+    file: String,
     root: String,
     host: String,
     st: RefCell<State>,
@@ -794,6 +799,15 @@ struct State {
     /// The event stream's listeners, kept alive with it.
     listeners: Vec<Closure<dyn FnMut(web_sys::Event)>>,
     failures: u32,
+    /// The document waits in a tab behind the one shown: no event stream of its own
+    /// ([`Browser::shown`]).
+    behind: bool,
+    /// How many times it went behind: the touches of an earlier time end.
+    times_behind: u32,
+    /// The server's time before it closes an unused view, in seconds.
+    idle_secs: Option<u64>,
+    /// The last snapshot had edits that are not saved.
+    unsaved: bool,
     /// The caller is a server's reader.
     reader: bool,
     /// The caller's access ended ([`Browser::end`]): nothing is asked of the server any more,
@@ -818,6 +832,7 @@ impl Driver for BrowserDriver {
             Request::ListFiles => spawn_local(async move { b.files().await }),
             Request::EmbedTokens { tag, call } => spawn_local(async move { b.embed(tag, call).await }),
             Request::Reload | Request::Changed => b.changed(None),
+            Request::Shown(shown) => b.shown(shown),
             Request::Stop => b.stop(),
         }
     }
@@ -1083,7 +1098,6 @@ async fn fetch_until(
     limit: u64,
     signal: Option<&web_sys::AbortSignal>,
 ) -> Result<(u16, Vec<u8>), Failure> {
-    let net = |e: JsValue| Failure::Network(e.as_string().unwrap_or_else(|| format!("{e:?}")));
     let window = web_sys::window().ok_or_else(|| Failure::Network("no window".into()))?;
     let init = web_sys::RequestInit::new();
     init.set_cache(web_sys::RequestCache::NoStore);
@@ -1138,6 +1152,7 @@ fn start_source(origin: Origin, link: Link) -> Box<dyn Driver> {
             Config::from_meta(meta)
         }),
         doc: file.is_some(),
+        file: file.clone().unwrap_or_default(),
         root: protocol::api_root(&pathname),
         host,
         st: RefCell::new(State::default()),
@@ -1164,6 +1179,15 @@ async fn fetch(url: &str, post: Option<(&str, &str)>, limit: u64) -> Result<(u16
     fetch_cached(url, post, limit, web_sys::RequestCache::NoStore).await
 }
 
+/// A request that did not go through, in the browser's words (without the stack a `JsValue` prints).
+fn net(e: JsValue) -> Failure {
+    let words = match e.dyn_ref::<js_sys::Error>() {
+        Some(error) => String::from(error.message()),
+        None => e.as_string().unwrap_or_else(|| format!("{e:?}")),
+    };
+    Failure::Network(words)
+}
+
 /// [`fetch`] with the browser's cache used as `cache` says.
 async fn fetch_cached(
     url: &str,
@@ -1171,7 +1195,6 @@ async fn fetch_cached(
     limit: u64,
     cache: web_sys::RequestCache,
 ) -> Result<(u16, Vec<u8>), Failure> {
-    let net = |e: JsValue| Failure::Network(e.as_string().unwrap_or_else(|| format!("{e:?}")));
     let window = web_sys::window().ok_or_else(|| Failure::Network("no window".into()))?;
     let init = web_sys::RequestInit::new();
     init.set_cache(cache);
@@ -1375,8 +1398,9 @@ impl Browser {
         }
     }
 
-    /// The server lost the frame's view (a restart, a workspace that slept): a new one, with the
-    /// frame's token. Its reader has no page to reload, and the token has left the frame's address.
+    /// The server lost this view (a restart, a workspace that slept, the place of an unused view
+    /// given to another): a new one on the same file. A frame's reader has no page to reload, and
+    /// its token has left the frame's address.
     async fn reopen(self: Rc<Self>) {
         {
             let mut st = self.st.borrow_mut();
@@ -1386,8 +1410,11 @@ impl Browser {
                 a.abort();
             }
         }
+        // the view that is gone is no longer one to close with the page
+        let _ = HELD.with(|h| h.borrow_mut().release(&self.root, &self.cfg.borrow()));
         *self.cfg.borrow_mut() = Config::default();
-        self.open_doc(String::new()).await;
+        let file = self.file.clone();
+        self.open_doc(file).await;
     }
 
     async fn refresh_loop(self: Rc<Self>) {
@@ -1413,7 +1440,11 @@ impl Browser {
                     return;
                 }
                 // (a new view lost before anything of it was read is an error, not asked for again)
-                Err(Failure::ViewGone) if embedded() && !self.st.borrow().reopened => {
+                // (edits not saved went with the view: a tab says so instead)
+                Err(Failure::ViewGone)
+                    if (embedded() || (self.doc && !self.st.borrow().unsaved))
+                        && !self.st.borrow().reopened =>
+                {
                     spawn_local(self.reopen());
                     return;
                 }
@@ -1451,6 +1482,7 @@ impl Browser {
         let assets = Arc::new(assets);
         let (seq, first) = {
             let mut st = self.st.borrow_mut();
+            st.unsaved = protocol::unsaved(&snap);
             st.seq = st.seq.saturating_add(1);
             st.assets = Arc::clone(&assets);
             let first = !st.connected;
@@ -1460,6 +1492,9 @@ impl Browser {
         if first && let Some(access) = protocol::role(&snap) {
             self.st.borrow_mut().reader = access == "reader";
             self.link.send(Update::Connected { access });
+        }
+        if first {
+            self.st.borrow_mut().idle_secs = protocol::view_idle_secs(&snap);
         }
         if first && let Some(views_per_user) = protocol::views_per_user(&snap) {
             self.link.send(Update::Limits { views_per_user });
@@ -1526,9 +1561,9 @@ impl Browser {
             }
             Err(e) => return Err(protocol::wording(&e)),
         };
-        // a Print: the PDF printed from a hidden frame, downloaded when that cannot be set up
+        // a Print: the PDF printed from a hidden frame, downloaded when it cannot be
         let mut result = result;
-        if action.get("action").and_then(Value::as_str) == Some("print") && print_bytes(&bytes).is_some() {
+        if action.get("action").and_then(Value::as_str) == Some("print") && print_bytes(&bytes).await {
             if let Some(o) = result.as_object_mut() {
                 o.insert("printed".into(), Value::Bool(true));
             }
@@ -1621,7 +1656,10 @@ impl Browser {
                     {
                         Ok((status, bytes)) => bicraft_ui::remote::command_answer(status, &bytes),
                         Err(_) if raised() => Err(bicraft_ui::dax_query::CANCELLED.to_string()),
-                        Err(e) => Err(protocol::wording(&e)),
+                        Err(e) => {
+                            let said = protocol::wording(&e);
+                            Err(bicraft_ui::remote::command_failure(&id, &e, said))
+                        }
                     }
                 };
                 self.st.borrow_mut().running.retain(|(t, _)| *t != tag);
@@ -1682,7 +1720,7 @@ impl Browser {
     fn connect(b: &Rc<Self>) {
         {
             let mut st = b.st.borrow_mut();
-            if st.stopped || st.ended || b.opening() {
+            if st.stopped || st.ended || st.behind || b.opening() {
                 return;
             }
             // one stream at a time (a renewed token may connect before a retry's turn)
@@ -1734,6 +1772,73 @@ impl Browser {
         let mut st = b.st.borrow_mut();
         st.events = Some(es);
         st.listeners = vec![on_snapshot, on_open, on_error];
+    }
+
+    /// The document came to the front of the window, or went behind another. A browser opens six
+    /// connections to a server over HTTP/1.1, every page together, and an event stream holds one:
+    /// with five files open none was left for a request, and the page waited for ever. So the
+    /// document shown alone has its stream; the others are read again when they come back, and
+    /// say now and then that they are still open, for the server not to close their views.
+    fn shown(self: &Rc<Self>, shown: bool) {
+        let times = {
+            let mut st = self.st.borrow_mut();
+            if st.stopped || embedded() || st.behind != shown {
+                return;
+            }
+            st.behind = !shown;
+            if st.behind {
+                st.times_behind = st.times_behind.wrapping_add(1);
+                if let Some(es) = st.events.take() {
+                    es.close();
+                }
+            }
+            st.times_behind
+        };
+        if shown {
+            // (one whose view is not open yet does both once it is, `open_doc`)
+            if !self.doc || self.cfg.borrow().view.is_some() {
+                self.changed(None);
+                // its stream once it stays: somebody going through their tabs opens none, which
+                // the server would count for a while after they are closed
+                let w = Rc::downgrade(self);
+                after(400, move || {
+                    if let Some(b) = w.upgrade()
+                        && b.st.borrow().times_behind == times
+                    {
+                        Browser::connect(&b);
+                    }
+                });
+            }
+        } else {
+            self.touch_later(times);
+        }
+    }
+
+    /// While the document stays behind (since the time `times`): its event stream opened for a
+    /// moment now and then, which counts as a use of its view and evaluates nothing.
+    fn touch_later(self: &Rc<Self>, times: u32) {
+        let idle = self.st.borrow().idle_secs.unwrap_or(1800);
+        let w = Rc::downgrade(self);
+        after(protocol::touch_ms(idle), move || {
+            let Some(b) = w.upgrade() else { return };
+            {
+                let st = b.st.borrow();
+                if st.stopped || st.ended || !st.behind || st.times_behind != times {
+                    return;
+                }
+            }
+            if (!b.doc || b.cfg.borrow().view.is_some())
+                && let Ok(es) = web_sys::EventSource::new(&b.url(&Route::Events))
+            {
+                let ends = es.clone();
+                // the first word of the server, or its absence; closed, neither comes again
+                let done = Closure::once_into_js(move || ends.close());
+                for e in ["snapshot", "error"] {
+                    let _ = es.add_event_listener_with_callback(e, done.unchecked_ref());
+                }
+            }
+            b.touch_later(times);
+        });
     }
 
     /// The embed page's event stream: `EventSource` sends no `Authorization` header, so the
@@ -1970,7 +2075,7 @@ fn print_pdf(ws: &str, rel: &str) {
     let (ws, rel) = (ws.to_string(), rel.to_string());
     spawn_local(async move {
         let printed = match fetch_with(&url, "GET", &[], None, MAX_PRINT_BYTES).await {
-            Ok((200, bytes)) => print_bytes(&bytes).is_some(),
+            Ok((200, bytes)) => print_bytes(&bytes).await,
             _ => false,
         };
         if !printed {
@@ -1979,8 +2084,23 @@ fn print_pdf(ws: &str, rel: &str) {
     });
 }
 
-/// The hidden frame for `bytes` (a PDF); its load prints it.
-fn print_bytes(bytes: &[u8]) -> Option<()> {
+/// Prints `bytes` (a PDF) from a hidden frame; false when the browser refuses it (WebKit holds the
+/// page's `frame-ancestors` against the page's own PDF) or never ends loading it: the caller then
+/// saves the file.
+async fn print_bytes(bytes: &[u8]) -> bool {
+    let Some((frame, settled)) = print_frame(bytes) else {
+        return false;
+    };
+    let printed = JsFuture::from(settled).await.is_ok_and(|v| v == true);
+    if !printed {
+        // it must not print later, once the file is saved
+        frame.remove();
+    }
+    printed
+}
+
+/// The hidden frame for `bytes`, whose load prints it, and whether it did.
+fn print_frame(bytes: &[u8]) -> Option<(web_sys::HtmlIFrameElement, js_sys::Promise)> {
     let doc = web_sys::window()?.document()?;
     if let Some(old) = doc.get_element_by_id(PRINT_FRAME) {
         if let Some(src) = old.get_attribute("src") {
@@ -2003,16 +2123,23 @@ fn print_bytes(bytes: &[u8]) -> Option<()> {
             "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0",
         )
         .ok()?;
+    // the frame's load and the wait for it: the first of the two settles it
     let target = frame.clone();
-    let on_load = Closure::once_into_js(move || {
-        if let Some(w) = target.content_window() {
-            let _ = w.print();
+    let settled = js_sys::Promise::new(&mut |resolve, _| {
+        let waits = resolve.clone();
+        let target = target.clone();
+        let on_load = Closure::once_into_js(move || {
+            let printed = target.content_window().is_some_and(|w| w.print().is_ok());
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(printed));
+        });
+        frame.set_onload(Some(on_load.unchecked_ref()));
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&waits, protocol::PRINT_WAIT_MS);
         }
     });
-    frame.set_onload(Some(on_load.unchecked_ref()));
     frame.set_src(&src);
     doc.body()?.append_child(&frame).ok()?;
-    Some(())
+    Some((frame, settled))
 }
 
 /// Saves `bytes` as a download named `name`: a `blob:` URL behind a link with `download`,
@@ -2123,7 +2250,7 @@ fn download(ws: &str, rel: &str) {
         return;
     };
     a.set_href(&url);
-    a.set_download(rel.rsplit('/').next().unwrap_or(rel));
+    a.set_download(protocol::file_name(rel));
     if let Some(body) = doc.body() {
         let _ = body.append_child(&a);
         a.click();

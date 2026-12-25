@@ -164,8 +164,8 @@ fn keyword(name: &str) -> Option<&'static str> {
 }
 
 /// `name` as an M identifier: as written when it is a regular identifier (letters, digits and
-/// `_`, not starting with a digit, dotted parts allowed, not a keyword), else `#"…"` with `"`
-/// doubled.
+/// `_`, not starting with a digit, dotted parts allowed, not a keyword), else quoted
+/// ([`quoted_identifier`]).
 pub fn identifier(name: &str) -> String {
     let regular = !name.is_empty()
         && keyword(name).is_none()
@@ -177,7 +177,66 @@ pub fn identifier(name: &str) -> String {
     if regular {
         name.to_string()
     } else {
-        format!("#\"{}\"", name.replace('"', "\"\""))
+        quoted_identifier(name)
+    }
+}
+
+/// `name` as a quoted M identifier: `#"…"` with `"` doubled, and control characters and `#(`, which
+/// would start an escape, written as escapes.
+pub fn quoted_identifier(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().saturating_add(3));
+    out.push_str("#\"");
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => out.push_str("\"\""),
+            '\r' => out.push_str("#(cr)"),
+            '\n' => out.push_str("#(lf)"),
+            '\t' => out.push_str("#(tab)"),
+            '#' if chars.peek() == Some(&'(') => out.push_str("#(#)"),
+            c if c.is_control() => out.push_str(&format!("#({:04X})", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// What stands between the quotes of an M text or quoted identifier, read: `""` as `"`, and the
+/// escapes `#(lf)`, `#(cr,lf)`, `#(#)`, `#(00E9)`. One that is no escape stays as written.
+pub fn unescaped(inner: &str) -> String {
+    let inner = inner.replace("\"\"", "\"");
+    let mut out = String::with_capacity(inner.len());
+    let mut rest = inner.as_str();
+    while let Some((before, after)) = rest.split_once("#(") {
+        out.push_str(before);
+        let read = after.split_once(')').and_then(|(body, tail)| {
+            let parts: Option<String> = body.split(',').map(|p| escape(p.trim())).collect();
+            Some((parts?, tail))
+        });
+        match read {
+            Some((text, tail)) => {
+                out.push_str(&text);
+                rest = tail;
+            }
+            None => {
+                out.push_str("#(");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn escape(part: &str) -> Option<char> {
+    match part {
+        "cr" => Some('\r'),
+        "lf" => Some('\n'),
+        "tab" => Some('\t'),
+        "#" => Some('#'),
+        hex if matches!(hex.len(), 4 | 8) => u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+        _ => None,
     }
 }
 
@@ -339,7 +398,7 @@ fn significant(t: &Tok) -> bool {
     !matches!(t.k, K::Comment { .. })
 }
 
-/// The inner text of a quoted identifier token, `""` read as `"`.
+/// The inner text of a quoted identifier token, its escapes read.
 fn quoted_name(text: &str, t: &Tok) -> String {
     let raw = slice(text, t);
     let inner = raw.get(2..).unwrap_or("");
@@ -347,7 +406,7 @@ fn quoted_name(text: &str, t: &Tok) -> String {
         K::Quoted { closed: true } => inner.strip_suffix('"').unwrap_or(inner),
         _ => inner,
     };
-    inner.replace("\"\"", "\"")
+    unescaped(inner)
 }
 
 /// A name an M text defines: a member of a section document (`shared Query1 = …;`) or a step of
@@ -650,7 +709,7 @@ fn quoted_completion(text: &str, t: &Tok, c: usize, scope: &Scope) -> Option<Com
             out.push((
                 r,
                 Item {
-                    insert: format!("#\"{}\"", name.replace('"', "\"\"")),
+                    insert: quoted_identifier(&name),
                     label: name,
                     kind,
                     detail: String::new(),

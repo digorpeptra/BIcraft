@@ -178,6 +178,7 @@ fn hits(s: &Session) -> Vec<Hit> {
     let o = RenderOptions {
         system_fonts: false,
         hits: true,
+        raw: true,
         ..RenderOptions::default()
     };
     bicraft_render::render_page(&s.snapshot(), 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o)
@@ -378,6 +379,10 @@ fn a_click_on_each_bicraft_visual_selects_and_filters_the_page() {
 
 /// The rows of a visual's data that another visual's selection highlights (a value of the row's
 /// `highlights` that is not null).
+fn sum_of(rows: &[Value], column: usize) -> f64 {
+    rows.iter().filter_map(|r| r[column].as_f64()).sum()
+}
+
 fn lit_rows(s: &Session, visual: &str) -> usize {
     let d = visual_json(&s.snapshot(), visual)["data"].clone();
     d["highlights"]
@@ -510,6 +515,53 @@ fn a_bicraft_visual_without_a_measure_field_is_highlighted_unchanged() {
         json!({"page": p, "rules": [{"source": table, "target": bullet, "type": "highlight"}]}),
     );
     assert_eq!(mode(&s, &bullet), "highlight");
+}
+
+/// A report-page tooltip shows its page under the rows of the mark it points at (G151): every row of
+/// a mark that stands for several (a bin, a box, a set, a node), as a click on it selects them.
+#[test]
+fn a_tooltip_page_reads_the_rows_of_the_mark_under_the_pointer() {
+    let mut s = session();
+    let (ours, all, _) = page_with_all(&mut s);
+    let main = page(&s);
+    run(&mut s, "page.add", json!({"display_name": "Tip"}));
+    let tip = s.report.as_ref().unwrap().pages[1].name.clone();
+    run(&mut s, "page.set_type", json!({"page": tip, "type": "tooltip"}));
+    let card = run(
+        &mut s,
+        "visual.add",
+        json!({"page": tip, "visual_type": "card", "x": 0, "y": 0, "width": 300, "height": 200,
+               "fields": [{"role": "Values", "field": "[Total]"}]}),
+    )["visual"]
+        .clone();
+    let mut several = 0;
+    for (v, kind) in &ours {
+        run(
+            &mut s,
+            "visual.tooltip_page",
+            json!({"page": main, "visual": v, "tooltip_page": tip}),
+        );
+        let marks = selects(&s, v);
+        assert!(!marks.is_empty(), "{kind}");
+        // the marks of several rows first, else the first ones
+        let (many, one): (Vec<_>, Vec<_>) = marks.iter().partition(|(a, _)| a["points"].is_array());
+        several += many.len();
+        for (click, _) in many.iter().take(2).chain(one.iter().take(1)) {
+            let mut hover = click.clone();
+            hover["action"] = json!("tooltip");
+            run(&mut s, "view.interact", hover);
+            let snap = s.snapshot();
+            assert_eq!(snap["interaction"]["tooltip"]["target"], json!(tip), "{kind}");
+            let visuals = snap["report"]["pages"][1]["visuals"].as_array().unwrap();
+            let shown = visuals.iter().find(|x| x["name"] == card).unwrap();
+            let shown = shown["data"]["rows"][0][0].as_f64();
+            run(&mut s, "view.interact", click.clone());
+            let want = sum_of(&rows(&s, &all), 8);
+            assert_eq!(shown, Some(want), "{kind}: {click}");
+            run(&mut s, "view.interact", json!({"action": "reset"}));
+        }
+    }
+    assert!(several > 0, "no mark of several rows");
 }
 
 /// A bookmark captures a selection made in one of the fourteen and restores it, in the reader and with

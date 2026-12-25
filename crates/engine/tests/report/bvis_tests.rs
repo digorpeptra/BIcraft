@@ -328,6 +328,30 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             260.0,
         ),
         (
+            "legend_dumbbell_top",
+            "dumbbell",
+            pairs.clone(),
+            json!({"legend": {"showTitle": true, "titleText": "Years"}}),
+            420.0,
+            260.0,
+        ),
+        (
+            "legend_dumbbell_left",
+            "dumbbell",
+            pairs.clone(),
+            json!({"legend": {"position": "Left", "showTitle": true, "titleText": "Years"}, "$text": {"legend": {"size": 14}}}),
+            420.0,
+            260.0,
+        ),
+        (
+            "legend_dumbbell_right",
+            "dumbbell",
+            pairs.clone(),
+            json!({"legend": {"position": "Right", "showTitle": true, "titleText": "Years"}, "style": {"preset": "minimal"}}),
+            420.0,
+            260.0,
+        ),
+        (
             "frame_slope",
             "dumbbell",
             pairs.clone(),
@@ -1059,7 +1083,7 @@ fn the_text_cards_reach_every_visual() {
 }
 
 fn golden_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/report/bvis_golden.json")
+    Path::new(crate::ENGINE).join("tests/report/bvis_golden.json")
 }
 
 fn rust_results() -> serde_json::Map<String, Value> {
@@ -1129,7 +1153,7 @@ fn the_rust_layouts_match_the_golden_file() {
     for (name, v) in got {
         let a = v.as_array().unwrap_or_else(|| panic!("{name}: {v}"));
         let empty = name.ends_with("too_small") || name.ends_with("empty");
-        assert_eq!(a.is_empty(), empty, "{name}");
+        assert_eq!(crate::chart_pack_tests::draws_nothing(&v), empty, "{name}");
         // every primitive lies within the visual (to a pixel), every number is finite
         let (_, _, _, _, w, h) = cases().into_iter().find(|c| c.0 == name).unwrap();
         for p in a {
@@ -1390,6 +1414,24 @@ fn every_chart_takes_its_lines_plot_area_border_and_titles() {
         .and_then(|p| p["y"].as_f64());
     if name.is_none_or(|y| y <= low("circle", "cy")) {
         errors.push(format!("frame_dumbbell_legend_below: the legend at {name:?}"));
+    }
+    // a legend at a side beside every dot, its title over it
+    for (name, left) in [("legend_dumbbell_left", true), ("legend_dumbbell_right", false)] {
+        let l = prims(name);
+        let x = |s: &str| l.iter().find(|p| p["text"] == s).and_then(|p| p["x"].as_f64());
+        let dots: Vec<f64> = l.iter().filter_map(|p| p["cx"].as_f64()).collect();
+        let beside =
+            |x: Option<f64>| x.is_some_and(|x| !dots.is_empty() && dots.iter().all(|d| (x < *d) == left));
+        if !beside(x("Years")) || !beside(x("2025")) {
+            errors.push(format!(
+                "{name}: the title at {:?}, a name at {:?}",
+                x("Years"),
+                x("2025")
+            ));
+        }
+    }
+    if !has("legend_dumbbell_top", "Years") {
+        errors.push("legend_dumbbell_top: no title".into());
     }
     // the medians beside their boxes, one a box, left out without room
     let medians = |name: &str| prims(name).iter().filter(|p| p["fill"] == "#6A6B6C").count();
@@ -1834,7 +1876,7 @@ fn the_typescript_layouts_match_the_rust_ones() {
          for (var i = 0; i < cases.length; i++) {\n\
            var c = cases[i]; var M = L[c.kind];\n\
            var o = {units: [], hits: []};\n\
-           try { out[c.name] = M.turn(M.layout(M.dataFromJson(c.data), c.opts, c.w, c.h, o), c.opts, c.data.locale || '', c.w);\n\
+           try { out[c.name] = M.turn(M.layoutSaid(M.layout, M.dataFromJson(c.data), c.opts, c.w, c.h, o), c.opts, c.data.locale || '', c.w);\n\
                  faded[c.name] = o.faded || [];\n\
                  var bad = o.hits.filter(function (h) { return h.prim >= out[c.name].length || h.unit >= o.units.length; });\n\
                  if (bad.length) { out[c.name] = {error: 'bad hits ' + JSON.stringify(bad)}; } }\n\
@@ -1887,8 +1929,8 @@ fn the_typescript_layouts_match_the_rust_ones() {
 
 #[test]
 fn the_packages_capabilities_follow_the_api_schema() {
-    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/report/powerbi-visuals-api/schema.capabilities.json");
+    let schema_path =
+        Path::new(crate::ENGINE).join("tests/report/powerbi-visuals-api/schema.capabilities.json");
     let schema: Value = serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
     for d in DEFS {
         let read = bicraft_pbix::pbiviz::read_pbiviz(&package_bytes(d.kind).unwrap()).unwrap();

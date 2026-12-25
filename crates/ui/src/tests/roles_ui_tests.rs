@@ -373,3 +373,28 @@ fn manage_security_roles_speaks_french() {
     steps(&mut h, 3);
     h.get_by_label("Aucun filtre : les membres du rôle voient toutes les lignes.");
 }
+
+/// At 1280×720 and 150 % the dialog takes the window's width: its headings are read whole.
+#[test]
+fn manage_security_roles_is_as_wide_as_a_small_window() {
+    let mut app = App::new(
+        "fr-FR",
+        super::backstage_tests::engine_shell(crate::shell::Caps::DESKTOP, roles_session),
+    )
+    .with_sync_render();
+    app.open_path(std::path::Path::new("shop.pbip"));
+    let mut h = super::harness(app, (853.0, 480.0));
+    until(&mut h, "the page", |a| a.shown.is_some());
+    h.state_mut().cmd.roles = Some(crate::roles_dialog::Dialog::default());
+    steps(&mut h, 6);
+    let heading = h.get_by_label("Sélectionner des tables").rect();
+    let close = h
+        .get_all_by_label("Fermer")
+        .map(|n| n.rect().right())
+        .fold(0.0, f32::max);
+    assert!(
+        heading.right() < close,
+        "the heading ends at {}, the dialog at {close}",
+        heading.right()
+    );
+}

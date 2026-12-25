@@ -274,9 +274,11 @@ pub struct DataView {
     pub name_edit: Option<(String, String)>,
     /// The row the keyboard moves to, once it is drawn.
     key_row: Option<usize>,
+    /// The column the keyboard moved to, to bring in sight.
+    key_col: Option<usize>,
     /// The visible rows the last frame drew.
     pub visible: std::ops::Range<usize>,
-    widths: HashMap<String, f32>,
+    pub(crate) widths: HashMap<String, f32>,
 }
 
 impl DataView {
@@ -318,7 +320,7 @@ impl DataView {
     }
 
     /// The selected cells as tab-separated text, the header first; rows not read yet are left
-    /// out (their count is the second value).
+    /// out (their count is the second value). A text a spreadsheet would run as a formula gets a `'`.
     pub fn tsv(&self) -> (String, usize) {
         let Some(((r0, c0), (r1, c1))) = self.sel else {
             return (String::new(), 0);
@@ -326,7 +328,8 @@ impl DataView {
         let (ra, rb) = (r0.min(r1), r0.max(r1));
         let (ca, cb) = (c0.min(c1), c0.max(c1));
         let cols = self.cols();
-        let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+        let flat = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+        let clean = |s: &str| flat(&bicraft_locale::cellformat::unrun(s));
         let head: Vec<String> = (ca..=cb)
             .filter_map(|c| cols.get(c).map(|x| clean(&x.name)))
             .collect();
@@ -341,7 +344,10 @@ impl DataView {
             }
             out.push('\n');
             let cells: Vec<String> = (ca..=cb)
-                .map(|c| clean(&text(self.cell(r, c).unwrap_or(&Value::Null))))
+                .map(|c| match self.cell(r, c).unwrap_or(&Value::Null) {
+                    v @ Value::String(_) => clean(&text(v)),
+                    v => flat(&text(v)),
+                })
                 .collect();
             out.push_str(&cells.join("\t"));
         }
@@ -871,6 +877,8 @@ enum Act {
     Sort(Option<(String, bool)>),
     /// A header menu's Clear filter on that column.
     ClearFilter(String),
+    /// Clear all filters: every column's, the sort kept.
+    ClearFilters,
     /// A header menu's model command, on the column selected.
     Run(&'static str),
     /// A model object's menu item with its parameters (`object_menus.rs`).
@@ -1053,7 +1061,8 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         crate::keyboard::context_menu(&r, |ui| {
                             let hidden =
                                 model.is_some_and(|m| crate::object_menus::is_hidden(m, name, Some(c)));
-                            let mut more = crate::object_menus::column_items(name, c, hidden, l);
+                            let grouped = model.is_some_and(|m| crate::object_menus::is_group(m, name, c));
+                            let mut more = crate::object_menus::column_items(name, c, hidden, grouped, l);
                             more.extend(crate::object_menus::column_edit_items(name, c, l));
                             let st = |id: &str| crate::object_menus::state_in(&states, id);
                             if let Some(p) = crate::object_menus::show(ui, &more, st, l) {
@@ -1184,7 +1193,7 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
         if dv.sel.is_some()
             && ui
                 .button(l.t("Copy", "Copier"))
-                .on_hover_text(crate::chord_label::label("Ctrl+C", ui.ctx().os()))
+                .on_hover_text(crate::chord_label::keys("Ctrl+C", l, ui.ctx().os()))
                 .clicked()
         {
             copy = true;
@@ -1208,7 +1217,7 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
         copy_selection(app, ui.ctx());
     }
     if let Some(e) = app.cmd.data.error.clone()
-        && widgets::error_bar(ui, &e, l.t("Close", "Fermer"))
+        && widgets::error_bar(ui, "data", &e, l.t("Close", "Fermer"))
     {
         app.cmd.data.error = None;
     }
@@ -1216,9 +1225,31 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
         ui.spinner();
         return;
     }
-    if let Some(r) = app.cmd.data.reason.clone()
-        && app.cmd.data.stat.is_none()
-    {
+    let reason = app
+        .cmd
+        .data
+        .reason
+        .clone()
+        .filter(|_| app.cmd.data.stat.is_none());
+    let unread = |r: &String| {
+        (crate::file_access::blocked(r) && crate::file_access::can_allow(app))
+            || (crate::data_age::blocked(r) && app.local_session())
+    };
+    if reason.as_ref().is_some_and(unread) {
+        // its rows are not read yet: a refresh reads them, asking for what it needs
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(l.t(
+                    "The data of this table is not loaded.",
+                    "Les données de cette table ne sont pas chargées.",
+                ))
+                .color(t.text_dim),
+            );
+            if ui.button(l.t("Load data", "Charger les données")).clicked() {
+                crate::ribbon::invoke(app, "model.refresh", json!({}));
+            }
+        });
+    } else if let Some(r) = reason {
         ui.label(
             RichText::new(crate::tr!(
                 l,
@@ -1287,6 +1318,10 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
             }
             Act::Sort(sort) => set_sort(app, sort),
             Act::ClearFilter(column) => set_filter(app, &column, None),
+            Act::ClearFilters => {
+                app.cmd.data.filters.clear();
+                app.cmd.data.reset();
+            }
             Act::Run(id) => {
                 if let Some(c) = crate::registry::find(id) {
                     let p = ribbon::prefill(app, c, None);
@@ -1554,6 +1589,7 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                                 ui.close();
                             }
                         });
+                        let mut whole: Option<String> = None;
                         let mut x = row_r.min.x;
                         for (c, w) in widths.iter().enumerate() {
                             let cr = Rect::from_min_size(pos2(x, row_r.min.y), vec2(*w, ROW_H));
@@ -1581,13 +1617,29 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                             let num = v.is_number();
                             let color = t.text;
                             let inner = cr.shrink2(vec2(6.0, 0.0));
-                            let g = ui.painter().layout_no_wrap(s, theme::font(12.0), color);
+                            let mut g = if num {
+                                ui.painter().layout_no_wrap(s.clone(), theme::font(12.0), color)
+                            } else {
+                                one_line(ui.painter(), s.clone(), color, inner.width())
+                            };
+                            // (the pointer shows it whole)
+                            if num && g.size().x > inner.width() {
+                                g = cut_number(ui.painter(), &s, color, inner.width());
+                                if resp.hover_pos().is_some_and(|p| cr.contains(p)) {
+                                    whole = Some(s);
+                                }
+                            } else if g.elided && resp.hover_pos().is_some_and(|p| cr.contains(p)) {
+                                whole = Some(s);
+                            }
                             let at = if num {
                                 pos2(inner.max.x - g.size().x, cr.center().y - g.size().y / 2.0)
                             } else {
                                 pos2(inner.min.x, cr.center().y - g.size().y / 2.0)
                             };
                             ui.painter().with_clip_rect(inner).galley(at, g, color);
+                        }
+                        if let Some(whole) = whole {
+                            resp.clone().on_hover_text(whole);
                         }
                         // the row's and the columns' lines
                         ui.painter().hline(row_r.x_range(), row_r.max.y - 0.5, line);
@@ -1617,6 +1669,13 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                         });
                     }
                 });
+            // (asked once the rows are laid: their own scroll area takes what is asked in it)
+            if let Some(c) = app.cmd.data.key_col.take() {
+                let left = head.min.x + widths.iter().take(c).sum::<f32>();
+                let w = widths.get(c).copied().unwrap_or(0.0);
+                let cell = Rect::from_min_size(pos2(left, head.min.y), vec2(w, HEAD_H));
+                ui.scroll_to_rect(cell, None);
+            }
         });
     // Ctrl+C on the grid (no text being typed)
     let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
@@ -1632,6 +1691,44 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
     }
     dv.visible = visible;
     acts
+}
+
+/// The text or date `s` on one line of `width`, an ellipsis where it ends if not all of it fits
+/// (at the left for a text read from right to left, which [`crate::bidi`] puts in order).
+fn one_line(p: &egui::Painter, s: String, color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(s, theme::font(12.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    p.layout_job(job)
+}
+
+/// The number `s`, wider than its column, in `width`: its first digits and an ellipsis where only
+/// decimals are missing, else `###`, since whole digits or an exponent left out would read as another
+/// number (G515).
+fn cut_number(p: &egui::Painter, s: &str, color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let font = theme::font(12.0);
+    let of = |s: String| {
+        let mut job = egui::text::LayoutJob::simple_singleline(s, font.clone(), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        // (what fits, and nothing of what does not)
+        job.wrap.overflow_character = None;
+        p.layout_job(job)
+    };
+    let kept = |g: &egui::Galley| g.rows.first().map_or(0, |r| r.glyphs.len());
+    if !s.contains(['e', 'E'])
+        && let Some(point) = s.chars().position(|c| c == '.')
+    {
+        let dots = p.layout_no_wrap("…".into(), font.clone(), color).size().x;
+        let mut job = egui::text::LayoutJob::simple_singleline(s.into(), font.clone(), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width - dots);
+        job.wrap.overflow_character = None;
+        let digits = kept(&p.layout_job(job));
+        // one decimal at least
+        if digits > point.saturating_add(1) {
+            let first: String = s.chars().take(digits).collect();
+            return of(format!("{first}…"));
+        }
+    }
+    of("#".repeat(s.chars().count()))
 }
 
 /// Most cells of a row described to a screen reader.
@@ -1692,6 +1789,7 @@ fn keys(app: &mut App, ui: &Ui, resp: &egui::Response, r: usize, size: (usize, u
     if to == (r, col) && at.is_some_and(|(x, _)| x == r) {
         return;
     }
+    app.cmd.data.key_col = Some(to.1);
     if to.0 != r {
         app.cmd.data.key_row = Some(to.0);
         // a row above or below the ones shown is drawn once the grid scrolls to it
@@ -1759,6 +1857,13 @@ fn header_menu(
             Act::ClearFilter(name),
         );
     }
+    if !stat && !app.cmd.data.filters.is_empty() {
+        pick(
+            ui,
+            l.t("Clear all filters", "Effacer tous les filtres"),
+            Act::ClearFilters,
+        );
+    }
     ui.separator();
     pick(ui, l.t("Copy column", "Copier la colonne"), Act::CopyColumn(c));
     pick(ui, l.t("Copy table", "Copier la table"), Act::CopyTable);
@@ -1771,7 +1876,8 @@ fn header_menu(
         if let Some(table) = app.cmd.data.table.as_deref() {
             let model = app.loaded.as_ref().and_then(|x| x.snap.get("model"));
             let hidden = model.is_some_and(|m| crate::object_menus::is_hidden(m, table, Some(&col.name)));
-            let mut more = crate::object_menus::column_items(table, &col.name, hidden, l);
+            let grouped = model.is_some_and(|m| crate::object_menus::is_group(m, table, &col.name));
+            let mut more = crate::object_menus::column_items(table, &col.name, hidden, grouped, l);
             more.extend(crate::object_menus::table_query_items(table, l));
             ui.separator();
             if let Some((id, p)) = crate::object_menus::show(ui, &more, |id| ribbon::state(app, id), l) {
@@ -1993,7 +2099,7 @@ fn menu_ui(app: &mut App, ctx: &egui::Context) {
                             m.checked.is_empty() || vals.iter().all(|v| m.checked.contains(&v.to_string()));
                         let mut all_box = all;
                         if ui
-                            .checkbox(&mut all_box, l.t("(Select all)", "(Tout sélectionner)"))
+                            .checkbox(&mut all_box, l.t("(Select all)", "(Sélectionner tout)"))
                             .changed()
                         {
                             m.checked.clear();
@@ -2091,7 +2197,7 @@ fn menu_ui(app: &mut App, ctx: &egui::Context) {
 
 // --- Column tools ---------------------------------------------------------------------------
 
-const DATA_TYPES: &[(&str, &str, &str)] = &[
+pub(crate) const DATA_TYPES: &[(&str, &str, &str)] = &[
     ("string", "Text", "Texte"),
     ("int64", "Whole number", "Nombre entier"),
     ("double", "Decimal number", "Nombre décimal"),
@@ -2112,8 +2218,8 @@ pub(crate) const FORMATS: &[(&str, &str, &str)] = &[
     ("General Date", "Date and time", "Date et heure"),
 ];
 
-const SUMMARIZE: &[(&str, &str, &str)] = &[
-    ("none", "Don't summarize", "Ne pas résumer"),
+pub(crate) const SUMMARIZE: &[(&str, &str, &str)] = &[
+    ("none", "Don't summarize", "Ne pas synthétiser"),
     ("sum", "Sum", "Somme"),
     ("average", "Average", "Moyenne"),
     ("min", "Minimum", "Minimum"),
@@ -2122,7 +2228,7 @@ const SUMMARIZE: &[(&str, &str, &str)] = &[
     ("distinctCount", "Count (distinct)", "Nombre (distinct)"),
 ];
 
-const CATEGORIES: &[(&str, &str, &str)] = &[
+pub(crate) const CATEGORIES: &[(&str, &str, &str)] = &[
     ("", "Uncategorized", "Non catégorisé"),
     ("Address", "Address", "Adresse"),
     ("City", "City", "Ville"),
@@ -2140,7 +2246,7 @@ const CATEGORIES: &[(&str, &str, &str)] = &[
 ];
 
 /// The label of `code` in `list` (the code itself when it is not listed).
-fn label_of<'a>(list: &[(&str, &'a str, &'a str)], code: &'a str, l: Lang) -> &'a str {
+pub(crate) fn label_of<'a>(list: &[(&str, &'a str, &'a str)], code: &'a str, l: Lang) -> &'a str {
     list.iter()
         .find(|(c, _, _)| *c == code)
         .map_or(code, |(_, en, fr)| l.t(en, fr))

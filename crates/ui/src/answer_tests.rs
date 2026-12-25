@@ -62,6 +62,9 @@ fn tsv_follows_the_display_order_and_cleans_cells() {
     assert_eq!(g.tsv(), "k\tn\nb c\t2\na z\t1");
     g.click(1);
     assert_eq!(g.tsv(), "k\tn\na z\t1\nb c\t2");
+    // a text a spreadsheet would run, but not a negative number
+    let mut a = Answer::new(&json!([{"k": "=1+1", "n": -2}, {"k": "-x", "n": 1}]));
+    assert_eq!(a.grid_mut().unwrap().tsv(), "k\tn\n'=1+1\t-2\n'-x\t1");
 }
 
 #[test]

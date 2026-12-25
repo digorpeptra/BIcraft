@@ -1,0 +1,676 @@
+//! The rows a project keeps from its last refresh (`refresh.rs`, `.pbi/bicraft-data.bin`), as the
+//! user is told of them (gap G270): when each table was read, what makes it stale, whether git
+//! would take the file, and the command that removes it.
+//!
+//! Role: describe data-source (import-mode)
+//!
+//! A table over a database or the web cannot be known unchanged without asking its source, so its
+//! rows are shown with their age and read again only when asked. `model.data_state` says of each:
+//! `kept`; `query_changed` (its query, a parameter or its columns are no longer the ones the rows
+//! came from: they are not shown); `other_sign_in` (they were read under another user name than
+//! the one this session has for the same source, which may see other rows); `not_kept`.
+//!
+//! The file holds no user name: [`SignIns`] keeps salted SHA-256 digests of the source and of the
+//! name, enough to see that a name differs. A token has no name: it is not compared. A database
+//! role or warehouse is an option of the query, so another one is a changed query.
+//!
+//! [`keep_out_of_git`] runs before the rows are written: without a `.gitignore` that covers
+//! the file, the line is added to the project's, and nothing is written when that fails.
+//!
+//! [`carry`] gives a project saved as another project the rows it showed (gap G644).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use aws_lc_rs::digest::{SHA256, digest};
+use bicraft_data::store::{Head, read_head, write_snapshot};
+use bicraft_model::{SemanticModel, Table};
+use serde_json::{Map, Value, json};
+
+use crate::params::{allow, opt_bool, opt_str};
+use crate::refresh::{
+    OLDER_NOTE, SNAPSHOT_FILE, TableTimes, active_snapshot, read_own, snapshot_path, stored_fingerprint,
+};
+use crate::{Session, Source};
+
+/// The snapshot note with each table's fingerprint: `{table: 16 hex digits}`.
+pub(crate) const TABLES_NOTE: &str = "tables";
+/// The snapshot note with the sign-ins each table was read under ([`SignIns`]).
+pub(crate) const SIGN_INS_NOTE: &str = "sign_ins";
+/// The line of a `.gitignore` that covers the file.
+const IGNORE_LINE: &str = "**/.pbi/bicraft-data.bin";
+/// Largest `.gitignore` and git index read.
+const MAX_GIT_FILE: u64 = 64 << 20;
+/// Sources named at most.
+const MAX_SOURCES: usize = 20;
+
+/// The user names this session gives its sources, by kind and source. Names only, in memory.
+#[derive(Clone, Default)]
+pub(crate) struct SourceUsers(Arc<Mutex<BTreeMap<(String, String), String>>>);
+
+impl std::fmt::Debug for SourceUsers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SourceUsers({})", self.lock().len())
+    }
+}
+
+impl SourceUsers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Follows a `source.credentials` that succeeded: `p` its parameters, `answer` what it said.
+    pub(crate) fn follow(&self, p: &Value, answer: &Value) {
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let place = ["server", "url", "account", "domain"]
+            .iter()
+            .find_map(|k| text(answer, k));
+        let (Some(kind), Some(place)) = (text(answer, "kind"), place) else {
+            return;
+        };
+        let user = text(p, "user").filter(|u| !u.trim().is_empty());
+        let stored = answer.get("stored").and_then(Value::as_bool) != Some(false);
+        match user.filter(|_| stored) {
+            Some(u) => self.lock().insert((kind, place), u),
+            None => self.lock().remove(&(kind, place)),
+        };
+    }
+}
+
+/// The kind `source.credentials` and `source.sign_in` keep a connector family's credentials under.
+fn credential_kind(family: &str) -> &str {
+    match family {
+        "odata" | "sharepoint" | "hdfs" => "web",
+        "synapse" => "sqlserver",
+        f => f,
+    }
+}
+
+/// The account an organizational sign-in gave, once signed in.
+fn account(s: &Session, kind: &str, place: &str) -> Option<String> {
+    let v = s.sign_ins.status(kind, place)?;
+    v.get("account").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Who the session is for the sources of `family`: source → user name. The source `*` is the
+/// environment's user, for the sources without one of their own.
+fn users(s: &Session, family: &str) -> BTreeMap<String, String> {
+    let kind = credential_kind(family);
+    let mut out: BTreeMap<String, String> = s
+        .source_users
+        .lock()
+        .iter()
+        .filter(|((k, _), _)| k == kind)
+        .map(|((_, place), user)| (place.clone(), user.clone()))
+        .collect();
+    for (k, place) in s.sign_ins.sources() {
+        if k == kind
+            && let Some(account) = account(s, &k, &place)
+        {
+            out.insert(place, account);
+        }
+    }
+    let env = format!("BICRAFT_{}_USER", kind.to_ascii_uppercase());
+    if let Ok(user) = bicraft_env::var(&env)
+        && !user.trim().is_empty()
+    {
+        out.insert("*".into(), user);
+    }
+    out
+}
+
+/// What tables were read under: per table and connector family, digests of the source and of the
+/// user name, under the file's own salt.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SignIns {
+    salt: String,
+    tables: BTreeMap<String, Vec<(String, String, String)>>,
+}
+
+impl SignIns {
+    /// The record of a snapshot's notes, or a new one with a salt of its own.
+    pub(crate) fn of(notes: &[(String, String)]) -> Result<Self, String> {
+        match Self::read(notes) {
+            Some(known) => Ok(known),
+            None => Ok(Self {
+                salt: bicraft_auth::tokens::random_hex(16)?,
+                tables: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn read(notes: &[(String, String)]) -> Option<Self> {
+        let (_, text) = notes.iter().find(|(k, _)| k == SIGN_INS_NOTE)?;
+        let v: Value = serde_json::from_str(text).ok()?;
+        let mut tables = BTreeMap::new();
+        for (table, list) in v.get("tables")?.as_object()? {
+            let mut read = Vec::new();
+            for e in list.as_array()? {
+                let at = |i: usize| e.get(i).and_then(Value::as_str).map(str::to_string);
+                read.push((at(0)?, at(1)?, at(2)?));
+            }
+            tables.insert(table.clone(), read);
+        }
+        Some(Self {
+            salt: v.get("salt")?.as_str()?.to_string(),
+            tables,
+        })
+    }
+
+    fn hash(&self, text: &str) -> String {
+        let d = digest(&SHA256, format!("{}\u{1}{text}", self.salt).as_bytes());
+        d.as_ref().iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// `table` was just read through `families`.
+    pub(crate) fn record(&mut self, s: &Session, table: &str, families: &[&str]) {
+        let mut read = Vec::new();
+        for f in families {
+            for (place, user) in users(s, f) {
+                read.push((f.to_string(), self.hash(&place), self.hash(&user)));
+            }
+        }
+        self.tables.insert(table.to_string(), read);
+    }
+
+    /// Keeps the tables `held` only, as a note.
+    pub(crate) fn note(mut self, held: impl Fn(&str) -> bool) -> (String, String) {
+        self.tables.retain(|t, read| held(t) && !read.is_empty());
+        let v = json!({"salt": self.salt, "tables": self.tables});
+        (SIGN_INS_NOTE.into(), v.to_string())
+    }
+
+    /// Whether `table` was read under another user name than the session's now. Names of one
+    /// source are compared; the environment's stand for a source without one of its own.
+    fn other(&self, s: &Session, table: &str) -> bool {
+        let Some(read) = self.tables.get(table) else {
+            return false;
+        };
+        let families: BTreeSet<&str> = read.iter().map(|(f, _, _)| f.as_str()).collect();
+        families.into_iter().any(|f| {
+            let now: BTreeMap<String, String> = users(s, f)
+                .iter()
+                .map(|(place, user)| (self.hash(place), self.hash(user)))
+                .collect();
+            let any = self.hash("*");
+            let was = |place: &String| read.iter().find(|(g, p, _)| g == f && p == place);
+            let mut seen = now
+                .iter()
+                .filter_map(|(place, user)| {
+                    let (_, _, before) = was(place).or_else(|| was(&any))?;
+                    Some(before != user)
+                })
+                .chain(
+                    read.iter()
+                        .filter(|(g, p, _)| g == f && !now.contains_key(p))
+                        .filter_map(|(_, _, before)| now.get(&any).map(|user| before != user)),
+                );
+            seen.any(|differs| differs)
+        })
+    }
+}
+
+/// After the session's project was saved as another one: writes the rows of `from`, the file the
+/// session read them from, into the new project. Only those the model still shows go: a removed
+/// table's stay behind, with what the notes say of it. What to tell the user, if anything.
+pub(crate) fn carry(s: &Session, from: &Path) -> Vec<String> {
+    let (Some(Source::Project { project, .. }), Some(model)) = (&s.source, &s.model) else {
+        return Vec::new();
+    };
+    let Some(to) = snapshot_path(project).filter(|to| to != from) else {
+        return Vec::new();
+    };
+    match carried(s, model, from, &to) {
+        Ok(git) => git.into_iter().collect(),
+        Err(e) => vec![format!(
+            "the rows of the last refresh were not copied into the new project ({e}): refresh it to load them"
+        )],
+    }
+}
+
+fn carried(s: &Session, model: &SemanticModel, from: &Path, to: &Path) -> Result<Option<String>, String> {
+    let own = read_own(from)?;
+    let held: BTreeSet<String> = model
+        .tables
+        .iter()
+        .filter_map(|t| own.fresh(model, t))
+        .map(|st| st.name.clone())
+        .collect();
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let sign_ins = SignIns::read(&own.snapshot.notes).map(|r| r.note(|t| held.contains(t)));
+    let mut snap = own.snapshot;
+    snap.tables.retain(|t| held.contains(&t.name));
+    snap.notes = std::mem::take(&mut snap.notes)
+        .into_iter()
+        .filter_map(|(k, v)| match k.as_str() {
+            TABLES_NOTE => Some(tables_note(
+                snap.tables.iter().map(|t| (t.name.as_str(), t.fingerprint)),
+            )),
+            SIGN_INS_NOTE => sign_ins.clone(),
+            OLDER_NOTE => {
+                let mut times: Map<String, Value> = serde_json::from_str(&v).ok()?;
+                times.retain(|t, _| held.contains(t));
+                Some((k, Value::Object(times).to_string()))
+            }
+            crate::kept_rows::NOTE => {
+                let mut came: Map<String, Value> = serde_json::from_str(&v).ok()?;
+                came.retain(|t, _| held.contains(t));
+                Some((k, Value::Object(came).to_string()))
+            }
+            // a note about one table names it
+            _ => match serde_json::from_str::<Value>(&v) {
+                Ok(o) if o["table"].as_str().is_some_and(|t| !held.contains(t)) => None,
+                _ => Some((k, v)),
+            },
+        })
+        .collect();
+    let bytes = write_snapshot(&snap).map_err(|e| e.to_string())?;
+    let failed = |e: &std::io::Error| format!("{}: {}", to.display(), bicraft_env::files::explain(e));
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| failed(&e))?;
+    }
+    let git = keep_out_of_git(to, s.server_config().map(crate::ServerConfig::root))?;
+    bicraft_env::files::replace_private(to, &bytes).map_err(|e| failed(&e))?;
+    Ok(git)
+}
+
+/// The note [`TABLES_NOTE`].
+pub(crate) fn tables_note<'a>(tables: impl Iterator<Item = (&'a str, u64)>) -> (String, String) {
+    let o: serde_json::Map<String, Value> = tables
+        .map(|(name, f)| (name.to_string(), json!(format!("{f:016x}"))))
+        .collect();
+    (TABLES_NOTE.into(), Value::Object(o).to_string())
+}
+
+/// The connector families `t`'s queries call.
+pub(crate) fn families(s: &Session, t: &Table) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let ranges = crate::refresh_ranges::ranged(t)
+        .then(|| crate::refresh_policy::query_of(t))
+        .flatten();
+    let queries = t
+        .partitions
+        .iter()
+        .filter(|p| p.source_type.eq_ignore_ascii_case("m"))
+        .filter_map(|p| p.expression.as_deref())
+        .chain(ranges.as_deref());
+    for q in queries {
+        for f in crate::query_folding::needed_connectors(s, q) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `t` holds rows a refresh loads from a query.
+fn imported(model: &SemanticModel, t: &Table) -> bool {
+    !t.partitions.is_empty()
+        && t.partitions.iter().all(|p| {
+            ["m", "policyRange"]
+                .iter()
+                .any(|k| p.source_type.eq_ignore_ascii_case(k))
+        })
+        && !crate::storage_mode::is_direct_query(model, t)
+        && !crate::refresh_scope::excluded(t)
+}
+
+/// What [`state`] last said, and what it said it for: the session's revision, the file's size and time,
+/// the accounts signed in (a sign-in ends on a thread of its own, between two revisions).
+type Seen = (u64, Option<(u64, std::time::SystemTime)>, Vec<Option<String>>);
+
+/// See [`Seen`].
+#[derive(Default)]
+pub(crate) struct Cache(Mutex<Option<(Seen, Value)>>);
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cache(..)")
+    }
+}
+
+/// See [`model_data_state`]; `null` when no project is open.
+pub(crate) fn state(s: &Session) -> Value {
+    let Some(Source::Project { project, .. }) = &s.source else {
+        return Value::Null;
+    };
+    let (Some(model), Some(path)) = (s.model.as_ref(), snapshot_path(project)) else {
+        return Value::Null;
+    };
+    let meta = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let lock = || {
+        s.data_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let accounts = s
+        .sign_ins
+        .sources()
+        .iter()
+        .map(|(kind, place)| account(s, kind, place))
+        .collect();
+    let seen: Seen = (s.revision, meta, accounts);
+    if let Some((before, v)) = &*lock()
+        && *before == seen
+    {
+        return v.clone();
+    }
+    let v = compute(s, model, &path, meta.map(|(len, _)| len));
+    *lock() = Some((seen, v.clone()));
+    v
+}
+
+fn compute(s: &Session, model: &SemanticModel, path: &Path, bytes: Option<u64>) -> Value {
+    let head = active_snapshot(s)
+        .and_then(|p| std::fs::File::open(p).ok())
+        .and_then(read_head);
+    let stop = s.server_config().map(crate::ServerConfig::root);
+    // Desktop's data, or a backup named: the rows on show are not a refresh's of BIcraft
+    if head.is_none() && matches!(crate::cache_abf::path(s), Ok(Some(_))) {
+        return json!({"from": "cache.abf", "path": null, "read_at": null, "bytes": null, "git": null,
+                      "tables": [], "stale": [], "missing": [], "connectors": [], "sources": []});
+    }
+    let Head {
+        refreshed_at, notes, ..
+    } = head.clone().unwrap_or_default();
+    let times = TableTimes::new(&refreshed_at, &notes);
+    let prints: Option<Value> = notes
+        .iter()
+        .find(|(k, _)| k == TABLES_NOTE)
+        .and_then(|(_, v)| serde_json::from_str(v).ok());
+    let sign_ins = SignIns::read(&notes).unwrap_or_default();
+    let (mut tables, mut stale, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let mut connectors: Vec<&'static str> = Vec::new();
+    for t in model.tables.iter().filter(|t| imported(model, t)) {
+        let needs = families(s, t);
+        let print = prints
+            .as_ref()
+            .and_then(|p| p.get(&t.name))
+            .and_then(Value::as_str);
+        let state = match (print, &prints, &head) {
+            (Some(p), _, _)
+                if [false, true]
+                    .iter()
+                    .all(|ranges| p != format!("{:016x}", stored_fingerprint(model, t, *ranges))) =>
+            {
+                "query_changed"
+            }
+            (Some(_), _, _) if sign_ins.other(s, &t.name) => "other_sign_in",
+            (Some(_), _, _) => "kept",
+            // a file of before this note: its tables are not named without reading the rows
+            (None, None, Some(_)) => "unknown",
+            // a query over local files runs by itself
+            _ if needs.is_empty() => continue,
+            _ => "not_kept",
+        };
+        for f in &needs {
+            if !connectors.contains(f) {
+                connectors.push(f);
+            }
+        }
+        match state {
+            "query_changed" | "other_sign_in" => stale.push(t.name.as_str()),
+            "not_kept" => missing.push(t.name.as_str()),
+            _ => {}
+        }
+        let read_at = (state != "not_kept").then(|| times.get(&t.name));
+        tables.push(json!({"table": t.name, "state": state, "read_at": read_at, "connectors": needs}));
+    }
+    json!({
+        "from": head.as_ref().map(|_| "bicraft-data"),
+        "path": bytes.map(|_| path.display().to_string()),
+        "read_at": head.as_ref().map(|_| refreshed_at.as_str()),
+        "bytes": bytes,
+        "git": bytes.map(|_| git_state(path, stop).name()),
+        "tables": tables,
+        "stale": stale,
+        "missing": missing,
+        "sources": if connectors.is_empty() { json!([]) } else { sources(s) },
+        "connectors": connectors,
+    })
+}
+
+/// The databases and web sources the model's queries name: `[{kind, source}]`.
+fn sources(s: &Session) -> Value {
+    let listed = crate::source_settings::source_settings(s, &json!({})).unwrap_or_default();
+    listed
+        .get("sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|v| {
+            let kind = v.get("kind").and_then(Value::as_str).unwrap_or_default();
+            let used = v
+                .get("functions")
+                .and_then(Value::as_array)
+                .is_some_and(|f| !f.is_empty());
+            used && !matches!(kind, "file" | "folder")
+        })
+        .take(MAX_SOURCES)
+        .map(|v| json!({"kind": v.get("kind"), "source": v.get("source")}))
+        .collect()
+}
+
+/// Why the rows an earlier refresh read for `t` are not shown, when it left some.
+pub(crate) fn changed_since(own: &crate::refresh::OwnData, t: &Table) -> Option<String> {
+    own.snapshot.table(&t.name)?;
+    let at = TableTimes::of(&own.snapshot).get(&t.name).to_string();
+    Some(format!(
+        "its query, a parameter or its columns changed since its rows were read ({at}): refresh the data"
+    ))
+}
+
+/// `model.data_state`: see the module's documentation.
+pub(crate) fn model_data_state(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &[])?;
+    if !matches!(s.source, Some(Source::Project { .. })) {
+        return Err(
+            "model.data_state tells of a PBIP project's rows: open one first (a PBIX holds its own, \
+                    model.get's `refresh`)"
+                .into(),
+        );
+    }
+    let v = state(s);
+    // a reader under model roles learns when the data was read, no table, path or source
+    if crate::call_scope::served_now().is_some() {
+        return Ok(json!({"read_at": v.get("read_at")}));
+    }
+    Ok(v)
+}
+
+/// `model.forget_data {project?, cache?}`: removes the rows kept.
+pub(crate) fn model_forget_data(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["project", "cache"])?;
+    let cache = opt_bool(p, "cache")?.unwrap_or(false);
+    let project = opt_bool(p, "project")?.unwrap_or(!cache);
+    if cache && s.server.is_some() {
+        return Err("`cache` is a user's own folder: a server keeps none".into());
+    }
+    let mut out = json!({});
+    if project {
+        let Some(Source::Project { project, .. }) = &s.source else {
+            return Err("model.forget_data removes the rows a PBIP project keeps: open one first".into());
+        };
+        let path = snapshot_path(project).ok_or("the project has no semantic model folder")?;
+        let bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+        let removed = match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        // what a refresh that was killed left holds rows too
+        bicraft_env::files::remove_left(&path);
+        s.refresh = Default::default();
+        out["project"] = json!({"removed": removed, "path": path.display().to_string(), "bytes": bytes});
+    }
+    if cache {
+        let (folder, files, bytes) = s.kept_tables.clear();
+        out["cache"] =
+            json!({"folder": folder.map(|f| f.display().to_string()), "files": files, "bytes": bytes});
+    }
+    Ok(out)
+}
+
+/// `source.credentials`, its user name noted for [`SignIns`].
+pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let v = crate::sqlserver::source_credentials(s, p)?;
+    // an ODBC data source's name says nothing of the source its driver reaches
+    if !opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("odbc")) {
+        s.source_users.follow(p, &v);
+    }
+    Ok(v)
+}
+
+/// What git would do with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Git {
+    /// A `.gitignore` covers it.
+    Ignored,
+    /// No `.gitignore` does.
+    NotIgnored,
+    /// The repository has it already: `.gitignore` changes nothing.
+    Tracked,
+}
+
+impl Git {
+    fn name(self) -> &'static str {
+        match self {
+            Git::Ignored => "ignored",
+            Git::NotIgnored => "not_ignored",
+            Git::Tracked => "tracked",
+        }
+    }
+}
+
+fn read_capped(path: &Path) -> Option<Vec<u8>> {
+    if std::fs::metadata(path).ok()?.len() > MAX_GIT_FILE {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+/// The snapshot's state for git, from its folder up to the repository's (at most 32 levels). The
+/// nearest `.gitignore` with a line for it decides, its last such line. Lines are compared with the
+/// usual ways to name it: git's whole matching rules are not reproduced, and a line not known here
+/// counts as none.
+fn git_state(snapshot: &Path, stop: Option<&Path>) -> Git {
+    const PATTERNS: &[&str] = &[
+        IGNORE_LINE,
+        ".pbi/bicraft-data.bin",
+        "bicraft-data.bin",
+        "**/bicraft-data.bin",
+        "**/.pbi/",
+        "**/.pbi",
+        ".pbi/",
+        ".pbi",
+        "*.bin",
+        "**/*.bin",
+    ];
+    let mut decided = None;
+    for d in snapshot.ancestors().skip(1).take(32) {
+        // server mode: never read above the workspace root
+        if stop.is_some_and(|r| !d.starts_with(r)) {
+            break;
+        }
+        if decided.is_none()
+            && let Some(text) = read_capped(&d.join(".gitignore"))
+        {
+            decided = String::from_utf8_lossy(&text)
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find_map(|l| match l.strip_prefix('!') {
+                    Some(not) => PATTERNS.contains(&not).then_some(Git::NotIgnored),
+                    None => PATTERNS.contains(&l).then_some(Git::Ignored),
+                });
+        }
+        if d.join(".git").exists() {
+            if tracked(d, snapshot) {
+                return Git::Tracked;
+            }
+            break;
+        }
+    }
+    decided.unwrap_or(Git::NotIgnored)
+}
+
+/// Whether the index of the repository at `root` lists the file. An index of version 4 cuts the
+/// start of its paths: the file's name is then enough.
+fn tracked(root: &Path, file: &Path) -> bool {
+    let git = root.join(".git");
+    let dir = match std::fs::read_to_string(&git) {
+        // a worktree or a submodule: `.git` is a file naming its folder
+        Ok(text) => match text.trim().strip_prefix("gitdir:") {
+            Some(d) => root.join(d.trim()),
+            None => return false,
+        },
+        Err(_) => git,
+    };
+    let Some(index) = read_capped(&dir.join("index")) else {
+        return false;
+    };
+    let whole: Option<Vec<&str>> = file
+        .strip_prefix(root)
+        .ok()
+        .and_then(|r| r.components().map(|c| c.as_os_str().to_str()).collect());
+    let name = match whole {
+        Some(parts) if index.get(4..8) != Some(&[0, 0, 0, 4]) => parts.join("/"),
+        _ => SNAPSHOT_FILE.to_string(),
+    };
+    index.windows(name.len()).any(|w| w == name.as_bytes())
+}
+
+/// Before the rows are written at `snapshot`: a `.gitignore` covers it, the project's own when none
+/// did. What to tell the user, if anything; an error when it cannot be covered.
+pub(crate) fn keep_out_of_git(snapshot: &Path, stop: Option<&Path>) -> Result<Option<String>, String> {
+    match git_state(snapshot, stop) {
+        Git::Ignored => return Ok(None),
+        Git::Tracked => {
+            return Ok(Some(format!(
+                "git already follows {SNAPSHOT_FILE}, which holds the source's rows: `git rm --cached` takes it \
+                 out of the next commit"
+            )));
+        }
+        Git::NotIgnored => {}
+    }
+    // `<project>/<Name>.SemanticModel/.pbi/bicraft-data.bin`
+    let path: PathBuf = snapshot
+        .ancestors()
+        .nth(3)
+        .ok_or("the project has no folder")?
+        .join(".gitignore");
+    let refused = |why: String| {
+        format!(
+            "nothing was written: the rows would not be kept out of git ({}: {why}); add the line {IGNORE_LINE}",
+            path.display()
+        )
+    };
+    let mut text = match std::fs::read(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(refused(e.to_string())),
+    };
+    if text.last().is_some_and(|b| *b != b'\n') {
+        text.push(b'\n');
+    }
+    text.extend_from_slice(IGNORE_LINE.as_bytes());
+    text.push(b'\n');
+    bicraft_env::files::replace(&path, &text).map_err(|e| refused(e.to_string()))?;
+    if git_state(snapshot, stop) != Git::Ignored {
+        return Err(refused("a .gitignore nearer to the file takes it in".into()));
+    }
+    Ok(Some(format!(
+        "{IGNORE_LINE} was added to the project's .gitignore: the file holds the source's rows"
+    )))
+}
+
+#[cfg(test)]
+#[path = "kept_data_tests.rs"]
+mod tests;

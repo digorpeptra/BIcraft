@@ -31,6 +31,8 @@ pub(crate) struct BuiltinVisual {
     pub display_name: &'static str,
     /// Its package version (`a.b.c.d`), raised with every change of its TypeScript.
     pub version: &'static str,
+    /// Most rows it reads: the count of its data view's `dataReductionAlgorithm`.
+    pub rows: usize,
     /// Its data roles as its `capabilities.json` declares them (name, kind, most fields), given
     /// its guid.
     pub roles_of: fn(&str) -> Vec<(&'static str, RoleKind, usize)>,
@@ -96,6 +98,7 @@ const fn chart(d: &'static crate::bvis::Def) -> BuiltinVisual {
         guid: d.guid,
         display_name: d.display_name,
         version: d.version,
+        rows: bicraft_render::cuts::MAX_ROWS,
         roles_of: crate::bvis::registry_roles,
         package: crate::bvis::registry_package,
         icon: icon_png,
@@ -109,6 +112,7 @@ const fn pack(d: &'static crate::chart_pack::Def) -> BuiltinVisual {
         guid: d.guid,
         display_name: d.display_name,
         version: d.version,
+        rows: bicraft_render::cuts::MAX_ROWS,
         roles_of: crate::chart_pack::registry_roles,
         package: crate::chart_pack::registry_package,
         icon: icon_png,

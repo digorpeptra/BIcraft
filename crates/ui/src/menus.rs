@@ -600,7 +600,7 @@ fn more_options(app: &mut App, ui: &mut Ui, l: Lang, sel: &VisualSel) {
     if b.clicked() && app.cmd.visual.as_ref() != Some(sel) {
         crate::canvas::select(app, &sel.page, std::slice::from_ref(&sel.visual));
     }
-    egui::Popup::menu(&b).show(|ui| visual_menu(app, ui, &sel.visual));
+    egui::Popup::menu(&b).show(|ui| crate::widgets::menu_body(ui, |ui| visual_menu(app, ui, &sel.visual)));
 }
 
 /// The menu items `ids` with their state; returns the one clicked (the menu closes).

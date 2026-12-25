@@ -8,13 +8,26 @@ publish.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
+# Every test binary links all the crate uses again, so the files of `tests/` are modules of `it`
+# (docs/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
+autotests = false
+
+[[test]]
+name = "fuzz_smoke"
+path = "tests/fuzz_smoke.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [features]
 # A scripted HTTP server on 127.0.0.1 for the tests of this crate, the engine and the UI (src/fake.rs).
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
+# BICRAFT_WEB_CA_FILE (`Settings::from_env`)
+bicraft-env.workspace = true
 # the dates of WebHDFS listings (milliseconds since 1970) as calendar dates (`hdfs.rs`)
 bicraft-locale.workspace = true
 serde_json.workspace = true
@@ -34,8 +47,9 @@ roxmltree = "0.21"
 
 [dev-dependencies]
 bicraft-webdata = { path = ".", features = ["fake-server"] }
-# the fuzz smoke test's environment switches (docs/fuzzing.md)
-bicraft-env.workspace = true
+# a TLS server on loopback, its certificate signed by the tests' own authority (tests/private_ca.rs)
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+aws-lc-rs.workspace = true
 
 [lints]
 workspace = true

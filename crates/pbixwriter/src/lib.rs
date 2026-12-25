@@ -422,7 +422,8 @@ fn report_parts(docs: &[(String, Vec<u8>)]) -> Result<Vec<Part>, Error> {
             return Err(bad("duplicate path (package part names ignore case)"));
         }
         if path.starts_with("definition/") {
-            if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            // Desktop refuses it in the documents it reads; another file is kept as it is.
+            if path.ends_with(".json") && data.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 return Err(bad("PBIR documents must be UTF-8 without BOM"));
             }
             definition.push((path, data));

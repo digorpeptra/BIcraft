@@ -493,3 +493,48 @@ fn the_pdf_draws_the_hatchings() {
     );
     assert_eq!(dark(4, false), 0);
 }
+
+/// A line of many points goes on to its last one, whatever its dash.
+#[test]
+fn a_long_dashed_line_reaches_its_end() {
+    let n = 1_000;
+    let points: Vec<(f64, f64)> = (0..n)
+        .map(|i| {
+            (
+                2.0 + 596.0 * f64::from(i) / f64::from(n - 1),
+                if i % 2 == 0 { 10.0 } else { 290.0 },
+            )
+        })
+        .collect();
+    let line = Prim::Path {
+        points,
+        stroke: "#4A5BE8".into(),
+        width: 1.0,
+        ink: Ink::Dash(2),
+    };
+    let _on = ContrastScope::new(true);
+    let mut cv = Canvas::new(600.0, 300.0, 1.0).unwrap();
+    assert!(draw(&mut cv, &line, 1.0));
+    let right = (0..300).any(|y| cv.pm.pixel(590, y).is_some_and(|p| p.alpha() > 40));
+    assert!(right, "the line ends before the visual's right side");
+}
+
+/// The columns of a combo chart a rule colours are all seen on the black page: a light grey one is
+/// not drawn in the page's black.
+#[test]
+fn a_combos_columns_of_their_own_colour_are_seen() {
+    const GREY: &str = "#A5ADB5";
+    let visual = json!([{"name": "v", "type": "lineClusteredColumnComboChart", "x": 0, "y": 0, "width": 640,
+        "height": 480, "data": {"status": "ok", "rows": [["a", 30, 5], ["b", 40, 6], ["c", 50, 7]], "columns": [
+            {"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "V", "role": "Y", "kind": "measure"},
+            {"name": "W", "role": "Y2", "kind": "measure"}],
+            "cell_styles": [{"r": 2, "c": 1, "fill": GREY}]}}]);
+    let [plain, hc] = [false, true].map(|on| page(visual.clone(), on, 1.0));
+    let grey: Vec<usize> = (0..plain.rgba.len() / 4)
+        .filter(|i| plain.rgba[i * 4..i * 4 + 3] == [0xA5, 0xAD, 0xB5])
+        .collect();
+    assert!(grey.len() > 2_000, "{}", grey.len());
+    let seen = grey.iter().filter(|i| hc.rgba[*i * 4] > 128).count();
+    assert!(seen * 8 > grey.len(), "{seen} of {}", grey.len());
+}

@@ -1,0 +1,316 @@
+{
+ "name": "ledger",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2023, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Account",
+    "columns": [
+     {
+      "name": "Account",
+      "dataType": "string",
+      "sourceColumn": "Account"
+     },
+     {
+      "name": "Name",
+      "dataType": "string",
+      "sourceColumn": "Name"
+     },
+     {
+      "name": "Type",
+      "dataType": "string",
+      "sourceColumn": "Type"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Account",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"accounts.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Account\", Text.Trim, type text}, {\"Name\", Text.Trim, type text}, {\"Type\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Account\", \"Name\", \"Type\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Account\", type text}, {\"Name\", type text}, {\"Type\", type text}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Rate",
+    "columns": [
+     {
+      "name": "Currency",
+      "dataType": "string",
+      "sourceColumn": "Currency"
+     },
+     {
+      "name": "Month",
+      "dataType": "dateTime",
+      "sourceColumn": "Month"
+     },
+     {
+      "name": "Rate",
+      "dataType": "double",
+      "sourceColumn": "Rate"
+     },
+     {
+      "type": "calculated",
+      "name": "Rate Key",
+      "dataType": "string",
+      "expression": "Rate[Currency] & \"-\" & (YEAR(Rate[Month]) * 100 + MONTH(Rate[Month]))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Rate",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"rates.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Currency\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Currency\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Currency\", type text}, {\"Month\", type date}, {\"Rate\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Entry",
+    "columns": [
+     {
+      "name": "Document",
+      "dataType": "string",
+      "sourceColumn": "Document"
+     },
+     {
+      "name": "Line",
+      "dataType": "int64",
+      "sourceColumn": "Line"
+     },
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "Date"
+     },
+     {
+      "name": "Journal",
+      "dataType": "string",
+      "sourceColumn": "Journal"
+     },
+     {
+      "name": "Account",
+      "dataType": "string",
+      "sourceColumn": "Account"
+     },
+     {
+      "name": "Currency",
+      "dataType": "string",
+      "sourceColumn": "Currency"
+     },
+     {
+      "name": "Debit",
+      "dataType": "decimal",
+      "sourceColumn": "Debit"
+     },
+     {
+      "name": "Credit",
+      "dataType": "decimal",
+      "sourceColumn": "Credit"
+     },
+     {
+      "type": "calculated",
+      "name": "Rate Key",
+      "dataType": "string",
+      "expression": "Entry[Currency] & \"-\" & (YEAR(Entry[Date]) * 100 + MONTH(Entry[Date]))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Entry",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"entries.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Document\", Text.Trim, type text}, {\"Journal\", Text.Trim, type text}, {\"Account\", Text.Trim, type text}, {\"Currency\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Document\", \"Journal\", \"Account\", \"Currency\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Document\", type text}, {\"Line\", Int64.Type}, {\"Date\", type date}, {\"Journal\", type text}, {\"Account\", type text}, {\"Currency\", type text}, {\"Debit\", Currency.Type}, {\"Credit\", Currency.Type}}, \"en-US\"),\n    #\"Capital Letters\" = Table.TransformColumns(#\"Changed Type\", {{\"Currency\", Text.Upper, type text}}),\n    #\"No Line Twice\" = Table.Distinct(#\"Capital Letters\")\nin\n    #\"No Line Twice\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Balance",
+      "expression": "SUMX(Entry, (Entry[Debit] - Entry[Credit]) * RELATED(Rate[Rate]))"
+     },
+     {
+      "name": "Revenue",
+      "expression": "-CALCULATE([Balance], Account[Type] = \"Income\")"
+     },
+     {
+      "name": "Expenses",
+      "expression": "CALCULATE([Balance], KEEPFILTERS(Account[Type] = \"Expense\"))"
+     },
+     {
+      "name": "Result",
+      "expression": "[Revenue] - [Expenses]"
+     },
+     {
+      "name": "Margin",
+      "expression": "DIVIDE([Result], [Revenue])"
+     },
+     {
+      "name": "Running Balance",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN IF(NOT ISBLANK(Last), CALCULATE([Balance], KEEPFILTERS(Account[Type] IN {\"Asset\", \"Liability\", \"Equity\"}), FILTER(ALL('Date'), 'Date'[Date] <= Last && NOT ISBLANK('Date'[Date]))))"
+     },
+     {
+      "name": "Position at Closing Rate",
+      "expression": "VAR Last = MAX('Date'[Date]) VAR M = YEAR(Last) * 100 + MONTH(Last) RETURN IF(NOT ISBLANK(Last), SUMX(VALUES(Entry[Currency]), VAR C = Entry[Currency] VAR Own = CALCULATE(SUM(Entry[Debit]) - SUM(Entry[Credit]), Account[Type] = \"Asset\", FILTER(ALL('Date'), 'Date'[Date] <= Last && NOT ISBLANK('Date'[Date]))) RETURN Own * CALCULATE(MAX(Rate[Rate]), ALL(Rate), Rate[Rate Key] = C & \"-\" & M)))"
+     },
+     {
+      "name": "Documents out of Balance",
+      "expression": "COUNTROWS(FILTER(VALUES(Entry[Document]), CALCULATE(SUM(Entry[Debit]) - SUM(Entry[Credit])) <> 0))"
+     },
+     {
+      "name": "Largest Line",
+      "expression": "MAXX(Entry, MAX(Entry[Debit], Entry[Credit]))"
+     },
+     {
+      "name": "Lines without a Rate",
+      "expression": "COUNTROWS(FILTER(Entry, ISBLANK(RELATED(Rate[Rate]))))"
+     },
+     {
+      "name": "Revenue to Date",
+      "expression": "TOTALYTD([Revenue], 'Date'[Date])"
+     },
+     {
+      "name": "Revenue to Date Last Year",
+      "expression": "CALCULATE([Revenue], DATESYTD(SAMEPERIODLASTYEAR('Date'[Date])))"
+     },
+     {
+      "name": "Expenses over Three Months",
+      "expression": "DIVIDE(CALCULATE([Expenses], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -3, MONTH)), 3)"
+     },
+     {
+      "name": "Share of Expenses",
+      "expression": "DIVIDE([Expenses], CALCULATE([Expenses], REMOVEFILTERS(Account)))"
+     },
+     {
+      "name": "First Digits",
+      "expression": "VAR D = VALUES(Digit[Digit]) RETURN DIVIDE(COUNTROWS(FILTER(Entry, NOT ISBLANK(Entry[Debit]) && VALUE(LEFT(Entry[Debit] & \"\", 1)) IN D)), COUNT(Entry[Debit]))"
+     }
+    ]
+   },
+   {
+    "name": "Digit",
+    "columns": [
+     {
+      "name": "Digit",
+      "dataType": "int64",
+      "sourceColumn": "[Digit]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Digit",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "SELECTCOLUMNS(GENERATESERIES(1, 9), \"Digit\", [Value])"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Entry_Date",
+    "fromTable": "Entry",
+    "fromColumn": "Date",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Entry_Account",
+    "fromTable": "Entry",
+    "fromColumn": "Account",
+    "toTable": "Account",
+    "toColumn": "Account"
+   },
+   {
+    "name": "Entry_Rate Key",
+    "fromTable": "Entry",
+    "fromColumn": "Rate Key",
+    "toTable": "Rate",
+    "toColumn": "Rate Key"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

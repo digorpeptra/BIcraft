@@ -3,8 +3,8 @@
 //! page's size, the fonts (embedded or not, with a `ToUnicode` map or not), and the text of each
 //! page extracted through those maps (`report.export_pdf`'s check, `docs/render.md`, "PDF").
 //!
-//! It reads classic cross-reference tables (what BIcraft writes, ISO 32000-1 §7.5.4), not
-//! cross-reference streams or incremental updates. Input is hostile: every read is bounded
+//! It reads one cross-reference table or stream, and object streams (ISO 32000-1 §7.5.4, §7.5.7,
+//! §7.5.8), not incremental updates. Input is hostile: every read is bounded
 //! (nesting, sizes, object counts, decompressed bytes) and errors are returned, never panics.
 
 use std::collections::{BTreeMap, HashMap};
@@ -99,6 +99,23 @@ pub struct PageInfo {
     /// The fill colour of each visible text-showing operator, in drawing order (at most
     /// [`MAX_COLORS`]).
     pub text_fills: Vec<[f64; 3]>,
+    /// Its link annotations.
+    pub links: Vec<LinkInfo>,
+}
+
+/// A link annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkInfo {
+    /// The web address it opens.
+    pub url: Option<String>,
+    /// The page (0-based) it goes to.
+    pub page: Option<usize>,
+    /// Left, bottom, right and top, in points from the page's bottom left corner.
+    pub rect: [f64; 4],
+    /// What it is, for a reader that does not see it.
+    pub contents: String,
+    /// The type of the structure element its `StructParent` key gives, when that element holds it.
+    pub element: Option<String>,
 }
 
 /// An outline entry (a bookmark), in the outline's order.
@@ -120,6 +137,12 @@ pub struct StructNode {
     pub role: String,
     pub title: Option<String>,
     pub alt: Option<String>,
+    /// The text it stands for (its `ActualText`).
+    pub said: Option<String>,
+    /// The language of its texts, when it gives one.
+    pub lang: Option<String>,
+    /// Its `Summary` attribute (what a table holds).
+    pub summary: Option<String>,
     /// The page it is on (0-based), from its `Pg`.
     pub page: Option<usize>,
     /// The text of its own marked content.
@@ -253,6 +276,13 @@ impl PdfInfo {
             }
             if p.unbalanced_marks {
                 out.push(format!("page {i}: marked content does not nest"));
+            }
+            for l in &p.links {
+                if l.element.as_deref() != Some("Link") || l.contents.trim().is_empty() {
+                    out.push(format!(
+                        "page {i}: a link annotation without its Link element or a description"
+                    ));
+                }
             }
         }
         // the parent of each element (the tree is depth first)
@@ -599,7 +629,46 @@ impl<'a> Lexer<'a> {
 struct File<'a> {
     b: &'a [u8],
     offsets: HashMap<usize, usize>,
+    /// The objects held in object streams: the stream's number and the place there.
+    packed: HashMap<usize, (usize, usize)>,
+    /// The object streams read: their bytes, and where each of their objects starts.
+    streams: std::cell::RefCell<HashMap<usize, std::rc::Rc<Unpacked>>>,
     cache: std::cell::RefCell<HashMap<usize, Obj>>,
+}
+
+/// An object stream, inflated.
+struct Unpacked {
+    data: Vec<u8>,
+    /// Its objects: number and offset in `data`.
+    at: Vec<(usize, usize)>,
+}
+
+/// The number `lx` is at.
+fn whole(lx: &mut Lexer<'_>) -> Option<usize> {
+    lx.skip_ws();
+    std::str::from_utf8(lx.word()).ok()?.parse().ok()
+}
+
+/// A cross-reference stream's rows, their predictor undone (none, or PNG's Up).
+fn xref_rows(d: &BTreeMap<String, Obj>, data: Vec<u8>, width: usize) -> Result<Vec<u8>, String> {
+    let parm = |k: &str| d.get("DecodeParms").and_then(|p| p.get(k)).and_then(Obj::num);
+    match parm("Predictor") {
+        None => return Ok(data),
+        Some(p) if p >= 10.0 && parm("Columns") == Some(width as f64) => {}
+        Some(_) => return Err("a cross-reference stream's predictor is not read".into()),
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut above = vec![0u8; width];
+    for row in data.chunks_exact(width + 1) {
+        let Some((2, cells)) = row.split_first() else {
+            return Err("a cross-reference stream's predictor is not read".into());
+        };
+        for (a, x) in above.iter_mut().zip(cells) {
+            *a = a.wrapping_add(*x);
+        }
+        out.extend_from_slice(&above);
+    }
+    Ok(out)
 }
 
 fn find_last(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -617,10 +686,62 @@ impl<'a> File<'a> {
         if let Some(o) = self.cache.borrow().get(&n) {
             return Ok(o.clone());
         }
-        let at = *self
-            .offsets
-            .get(&n)
-            .ok_or_else(|| format!("object {n} is not in the cross-reference table"))?;
+        let v = match (self.offsets.get(&n), self.packed.get(&n)) {
+            (Some(at), _) => self.object_at(n, *at)?,
+            (None, Some((stream, place))) => self.unpacked(n, *stream, *place)?,
+            (None, None) => return Err(format!("object {n} is not in the cross-reference table")),
+        };
+        if self.cache.borrow().len() < 100_000 {
+            self.cache.borrow_mut().insert(n, v.clone());
+        }
+        Ok(v)
+    }
+
+    /// Object `n`, the `place`th of object stream `stream`.
+    fn unpacked(&self, n: usize, stream: usize, place: usize) -> Result<Obj, String> {
+        let known = self.streams.borrow().get(&stream).cloned();
+        let s = match known {
+            Some(s) => s,
+            None => {
+                let at = *self
+                    .offsets
+                    .get(&stream)
+                    .ok_or_else(|| format!("object {n}: no object stream {stream}"))?;
+                let o = self.object_at(stream, at)?;
+                if o.get("Type").and_then(Obj::name) != Some("ObjStm") {
+                    return Err(format!("object {stream} is not an object stream"));
+                }
+                let count = |k: &str| o.get(k).and_then(Obj::num).filter(|x| *x >= 0.0);
+                let (Some(held), Some(first)) = (count("N"), count("First")) else {
+                    return Err(format!("object stream {stream} has no N or First"));
+                };
+                let data = self.decode(&o)?;
+                let mut lx = Lexer { b: &data, i: 0 };
+                let mut at = Vec::new();
+                while (at.len() as f64) < held {
+                    let (Some(id), Some(off)) = (whole(&mut lx), whole(&mut lx)) else {
+                        return Err(format!("object stream {stream}: bad object places"));
+                    };
+                    at.push((id, off.saturating_add(first as usize)));
+                }
+                let s = std::rc::Rc::new(Unpacked { data, at });
+                let mut kept = self.streams.borrow_mut();
+                let size: usize = kept.values().map(|s| s.data.len()).sum();
+                if (size.saturating_add(s.data.len()) as u64) > MAX_STREAM {
+                    return Err("the object streams are too large".into());
+                }
+                kept.insert(stream, std::rc::Rc::clone(&s));
+                s
+            }
+        };
+        match s.at.get(place) {
+            Some((id, at)) if *id == n && *at < s.data.len() => Lexer { b: &s.data, i: *at }.value(0),
+            _ => Err(format!("object stream {stream} does not hold object {n}")),
+        }
+    }
+
+    /// Object `n`, at byte `at` of the file.
+    fn object_at(&self, n: usize, at: usize) -> Result<Obj, String> {
         let mut lx = Lexer { b: self.b, i: at };
         lx.skip_ws();
         let num = lx.word();
@@ -673,10 +794,60 @@ impl<'a> File<'a> {
         } else {
             v
         };
-        if self.cache.borrow().len() < 100_000 {
-            self.cache.borrow_mut().insert(n, v.clone());
-        }
         Ok(v)
+    }
+
+    /// The objects a cross-reference stream (at byte `at`) lists, into `offsets` and `packed`: its
+    /// dictionary, which is the trailer.
+    fn xref_stream(&mut self, at: usize) -> Result<Obj, String> {
+        let not = || "startxref does not point at a cross-reference table or stream".to_string();
+        let n = whole(&mut Lexer { b: self.b, i: at }).ok_or_else(not)?;
+        let o = self.object_at(n, at)?;
+        if o.get("Type").and_then(Obj::name) != Some("XRef") {
+            return Err(not());
+        }
+        if o.get("Prev").is_some() || o.get("Index").is_some() {
+            return Err("an updated cross-reference stream is not read".into());
+        }
+        let Some(Obj::Array(w)) = o.get("W") else {
+            return Err("a cross-reference stream without W".into());
+        };
+        let w: Vec<usize> = w
+            .iter()
+            .filter_map(Obj::num)
+            .filter(|x| (0.0..=8.0).contains(x))
+            .map(|x| x as usize)
+            .collect();
+        let &[kind, place, index] = w.as_slice() else {
+            return Err("a cross-reference stream's W is not three widths".into());
+        };
+        let width = kind + place + index;
+        if width == 0 {
+            return Err("a cross-reference stream's rows are empty".into());
+        }
+        let dict = o.dict().cloned().unwrap_or_default();
+        let rows = xref_rows(&dict, self.decode(&o)?, width)?;
+        if rows.len() / width > MAX_OBJECTS {
+            return Err("too many objects".into());
+        }
+        let number = |b: &[u8]| b.iter().fold(0usize, |n, x| (n << 8) | usize::from(*x));
+        for (n, row) in rows.chunks_exact(width).enumerate() {
+            let (a, rest) = row.split_at(kind);
+            let (b, c) = rest.split_at(place);
+            match if kind == 0 { 1 } else { number(a) } {
+                1 if number(b) >= self.b.len() => {
+                    return Err(format!("object {n} lies past the end of the file"));
+                }
+                1 => {
+                    self.offsets.insert(n, number(b));
+                }
+                2 => {
+                    self.packed.insert(n, (number(b), number(c)));
+                }
+                _ => {}
+            }
+        }
+        Ok(Obj::Dict(dict))
     }
 
     fn resolve(&self, o: &Obj) -> Result<Obj, String> {
@@ -855,6 +1026,8 @@ struct Marks<'u> {
     inside: bool,
     /// An `EMC` without its start, or a sequence left open.
     unbalanced: bool,
+    /// The depth of the marked content whose `ActualText` stands for what it draws.
+    said: Option<usize>,
     untagged: &'u mut String,
     /// The fill colour in effect where the stream starts (a form inherits its caller's).
     fill: [f64; 3],
@@ -933,6 +1106,9 @@ impl Walk<'_, '_> {
     /// Text drawn: to the page's text, to its marked content's (the innermost with an `MCID`),
     /// or to the page's untagged text when it is in no marked content at all.
     fn put(&mut self, s: &str, out: &mut String, ctx: &mut Marks<'_>) {
+        if ctx.said.is_some() {
+            return;
+        }
         if out.len() < MAX_PAGE_TEXT {
             out.push_str(s);
         }
@@ -1078,6 +1254,12 @@ impl Walk<'_, '_> {
                         .and_then(Obj::num)
                         .map(|n| n as i64);
                     marks.stack.push(mcid);
+                    // its own text stands for what it draws
+                    let said = stack.last().and_then(|p| p.get("ActualText")).and_then(text_of);
+                    if let Some(t) = said.filter(|_| marks.said.is_none()) {
+                        self.put(&t, out, marks);
+                        marks.said = Some(marks.stack.len());
+                    }
                 }
                 b"BMC" => {
                     if marks.stack.len() > 1024 {
@@ -1086,6 +1268,9 @@ impl Walk<'_, '_> {
                     marks.stack.push(None);
                 }
                 b"EMC" => {
+                    if marks.said == Some(marks.stack.len()) {
+                        marks.said = None;
+                    }
                     if marks.stack.pop().is_none() {
                         marks.unbalanced = true;
                     }
@@ -1126,6 +1311,7 @@ impl Walk<'_, '_> {
                                     stack: Vec::new(),
                                     inside,
                                     unbalanced: false,
+                                    said: None,
                                     untagged: &mut *marks.untagged,
                                     fill,
                                     colors: &mut *marks.colors,
@@ -1147,30 +1333,10 @@ impl Walk<'_, '_> {
     }
 }
 
-/// Reads `bytes` as a PDF: the structure, the pages and their text. Errors name what is wrong.
-pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
-    let head = bytes.get(..8).ok_or("not a PDF: too short")?;
-    if !head.starts_with(b"%PDF-") {
-        return Err("not a PDF: no %PDF- header".into());
-    }
-    let version = String::from_utf8_lossy(head.get(5..8).unwrap_or(&[])).into_owned();
-    let tail_from = bytes.len().saturating_sub(1024);
-    let tail = bytes.get(tail_from..).unwrap_or(&[]);
-    if find_last(tail, b"%%EOF").is_none() {
-        return Err("no %%EOF at the end".into());
-    }
-    let sx = find_last(tail, b"startxref").ok_or("no startxref")? + tail_from;
-    let mut lx = Lexer { b: bytes, i: sx + 9 };
-    lx.skip_ws();
-    let xref: usize = std::str::from_utf8(lx.word())
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or("bad startxref offset")?;
-    let mut lx = Lexer { b: bytes, i: xref };
-    if lx.word() != b"xref" {
-        return Err("startxref does not point at a cross-reference table".into());
-    }
-    let mut offsets = HashMap::new();
+/// The objects a cross-reference table (at byte `at`) lists, into `offsets`: the trailer.
+fn xref_table(bytes: &[u8], at: usize, offsets: &mut HashMap<usize, usize>) -> Result<Obj, String> {
+    let mut lx = Lexer { b: bytes, i: at };
+    let _xref = lx.word();
     loop {
         lx.skip_ws();
         if bytes.get(lx.i..lx.i + 7) == Some(b"trailer") {
@@ -1209,14 +1375,42 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
             }
         }
     }
-    let trailer = lx.value(0)?;
-    let f = File {
+    lx.value(0)
+}
+
+/// Reads `bytes` as a PDF: the structure, the pages and their text. Errors name what is wrong.
+pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
+    let head = bytes.get(..8).ok_or("not a PDF: too short")?;
+    if !head.starts_with(b"%PDF-") {
+        return Err("not a PDF: no %PDF- header".into());
+    }
+    let version = String::from_utf8_lossy(head.get(5..8).unwrap_or(&[])).into_owned();
+    let tail_from = bytes.len().saturating_sub(1024);
+    let tail = bytes.get(tail_from..).unwrap_or(&[]);
+    if find_last(tail, b"%%EOF").is_none() {
+        return Err("no %%EOF at the end".into());
+    }
+    let sx = find_last(tail, b"startxref").ok_or("no startxref")? + tail_from;
+    let mut lx = Lexer { b: bytes, i: sx + 9 };
+    lx.skip_ws();
+    let xref: usize = std::str::from_utf8(lx.word())
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or("bad startxref offset")?;
+    let mut f = File {
         b: bytes,
-        offsets,
+        offsets: HashMap::new(),
+        packed: HashMap::new(),
+        streams: Default::default(),
         cache: Default::default(),
     };
+    let trailer = if (Lexer { b: bytes, i: xref }).word() == b"xref" {
+        xref_table(bytes, xref, &mut f.offsets)?
+    } else {
+        f.xref_stream(xref)?
+    };
     // every object listed reads
-    let mut ids: Vec<usize> = f.offsets.keys().copied().collect();
+    let mut ids: Vec<usize> = f.offsets.keys().chain(f.packed.keys()).copied().collect();
     ids.sort_unstable();
     for n in &ids {
         f.object(*n)?;
@@ -1270,8 +1464,12 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
         decoders: HashMap::new(),
         mcid_text: HashMap::new(),
     };
+    let mut parents = HashMap::new();
+    let tree = f.get(&f.get(&root, "StructTreeRoot")?, "ParentTree")?;
+    parent_tree(&f, &tree, &mut parents, 0)?;
     let mut pages = Vec::new();
     for p in &leaves {
+        let links = links(&f, p, &page_ids, &parents)?;
         let mb = f.get(p, "MediaBox")?;
         let Obj::Array(m) = &mb else {
             return Err("a page without a MediaBox".into());
@@ -1299,6 +1497,7 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
             stack: Vec::new(),
             inside: false,
             unbalanced: false,
+            said: None,
             untagged: &mut untagged,
             fill: [0.0, 0.0, 0.0],
             colors: &mut colors,
@@ -1314,6 +1513,7 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
             unbalanced_marks: unbalanced,
             fills: colors.fills,
             text_fills: colors.text,
+            links,
         });
     }
     let lang = text_of(&f.get(&root, "Lang")?);
@@ -1444,6 +1644,53 @@ fn dest_page(f: &File<'_>, item: &Obj, pages: &HashMap<usize, usize>) -> Result<
         },
         _ => None,
     })
+}
+
+/// Most annotations read on a page.
+const MAX_ANNOTS: usize = 10_000;
+
+/// The link annotations of page `page`.
+fn links(
+    f: &File<'_>,
+    page: &Obj,
+    pages: &HashMap<usize, usize>,
+    parents: &HashMap<i64, Obj>,
+) -> Result<Vec<LinkInfo>, String> {
+    let Obj::Array(annots) = f.get(page, "Annots")? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for r in annots.iter().take(MAX_ANNOTS) {
+        let a = f.resolve(r)?;
+        if a.get("Subtype").and_then(Obj::name) != Some("Link") {
+            continue;
+        }
+        let rect = match f.get(&a, "Rect")? {
+            Obj::Array(x) => [0, 1, 2, 3].map(|i| x.get(i).and_then(Obj::num).unwrap_or(0.0)),
+            _ => [0.0; 4],
+        };
+        let key = a.get("StructParent").and_then(Obj::num).map(|k| k as i64);
+        let element = match key.and_then(|k| parents.get(&k)) {
+            Some(e) => f.resolve(e)?,
+            None => Obj::Null,
+        };
+        let holds = match element.get("K") {
+            Some(Obj::Array(k)) => k.iter().any(|k| k.get("Obj") == Some(r)),
+            _ => false,
+        };
+        out.push(LinkInfo {
+            url: text_of(&f.get(&f.get(&a, "A")?, "URI")?),
+            page: dest_page(f, &a, pages)?,
+            rect,
+            contents: text_of(&f.get(&a, "Contents")?).unwrap_or_default(),
+            element: element
+                .get("S")
+                .and_then(Obj::name)
+                .filter(|_| holds)
+                .map(str::to_string),
+        });
+    }
+    Ok(out)
 }
 
 /// The outline's entries, depth first.
@@ -1653,6 +1900,9 @@ fn structure(
             role: e.get("S").and_then(Obj::name).unwrap_or("").to_string(),
             title: e.get("T").and_then(text_of),
             alt: e.get("Alt").and_then(text_of),
+            said: e.get("ActualText").and_then(text_of),
+            lang: e.get("Lang").and_then(text_of),
+            summary: attr("Summary").as_ref().and_then(text_of),
             page: pg.as_ref().and_then(page_of),
             text,
             scope,

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
-use bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
+use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, IdleClock};
 use bicraft_mcp::{HttpConfig, HttpServer};
 use serde_json::{Value, json};
 use tempdir::TempDir;
@@ -351,6 +351,46 @@ fn two_views_edit_two_files_side_by_side() {
     );
 }
 
+/// Two tabs on one file, and a program of the server's machine beside them: who comes second brings in what
+/// the others saved, and saves.
+#[test]
+fn a_second_save_goes_through_once_the_others_changes_are_in() {
+    let dir = workspace("docviews-take");
+    let server = start(&dir, HttpConfig::default());
+    let a = server.addr();
+    let (v1, v2) = (view(a, "", "one.bim"), view(a, "", "one.bim"));
+    add_measure(a, "", &v1, "First");
+    add_measure(a, "", &v2, "Second");
+    ok(on_view(a, "", &v1, "file.save", json!({})));
+    let r = on_view(a, "", &v2, "file.save", json!({}));
+    assert!(
+        r["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("file.take_changes")
+    );
+    ok(on_view(a, "", &v2, "file.take_changes", json!({})));
+    ok(on_view(a, "", &v2, "file.save", json!({})));
+    let disk = on_disk(&dir, "one.bim");
+    assert!(disk.contains("First") && disk.contains("Second"));
+
+    // a program that is not the server's: its revisions do not count it, the file's time and size do
+    add_measure(a, "", &v2, "Third");
+    std::fs::write(dir.join("a/one.bim"), disk.replace("\"First\"", "\"Renamed\"")).unwrap();
+    let r = on_view(a, "", &v2, "file.save", json!({}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("changed on the disk"), "{r}");
+    ok(on_view(a, "", &v2, "file.take_changes", json!({})));
+    ok(on_view(a, "", &v2, "file.save", json!({})));
+    let disk = on_disk(&dir, "one.bim");
+    assert!(
+        ["\"Renamed\"", "Second", "Third"]
+            .iter()
+            .all(|m| disk.contains(m))
+    );
+    assert!(!disk.contains("\"First\""));
+}
+
 /// The per-file save check: a save over a file another session saved since this one read it
 /// is refused and writes nothing; reopening (or Save As) resolves it. The workspace's own
 /// session is held to the same rule, and an upload over a file a view edits is refused when
@@ -373,6 +413,9 @@ fn a_save_over_a_newer_file_is_a_conflict() {
     let c = &r["structuredContent"];
     assert_eq!(c["code"], "file_conflict", "{r}");
     assert_eq!(c["file"], "one.bim");
+    // one line, as people read it
+    let said = c["error"].as_str().unwrap();
+    assert!(!said.contains('\n') && !said.contains("  "), "{said:?}");
     assert_eq!(
         (c["read_revision"].as_u64(), c["file_revision"].as_u64()),
         (Some(0), Some(1))
@@ -435,9 +478,11 @@ fn a_save_over_a_newer_file_is_a_conflict() {
 /// used clean view makes room, else 429 with the limit in words. And the memory check.
 #[test]
 fn document_views_are_capped() {
+    let clock = IdleClock::default();
     let (config, t) = authed(HttpConfig {
         max_views_per_user: 2,
         max_views_per_workspace: 3,
+        idle_clock: Some(clock.clone()),
         ..HttpConfig::default()
     });
     let dir = workspace("docviews-caps");
@@ -453,7 +498,7 @@ fn document_views_are_capped() {
         token: r.json()["token"].as_str().unwrap().to_string(),
     };
     // a third: the least recently used clean view goes (v1 used before v2)
-    std::thread::sleep(Duration::from_millis(5));
+    clock.advance(Duration::from_secs(1));
     assert_eq!(state(a, &ed, &v2).status, 200);
     let v3 = view(a, &ed, "one.bim");
     assert_eq!(state(a, &ed, &v1).status, 404, "the oldest clean view stays");
@@ -551,10 +596,12 @@ fn document_views_and_journals_are_in_the_metrics() {
 #[test]
 fn idle_document_views_expire() {
     let dir = workspace("docviews-idle");
+    let clock = IdleClock::default();
     let server = start(
         &dir,
         HttpConfig {
-            view_idle: Duration::from_millis(400),
+            view_idle: Duration::from_secs(60),
+            idle_clock: Some(clock.clone()),
             ..HttpConfig::default()
         },
     );
@@ -573,16 +620,16 @@ fn idle_document_views_expire() {
         .as_bytes(),
     )
     .unwrap();
-    es.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    es.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let mut buf = [0u8; 256];
     assert!(es.read(&mut buf).unwrap() > 0);
-    std::thread::sleep(Duration::from_millis(900));
+    clock.advance(Duration::from_secs(90));
     // any viewer request of the workspace purges
     assert_eq!(state(a, "", &clean).status, 404, "the idle clean view stayed");
     assert_eq!(state(a, "", &streamed).status, 200, "a streamed view expired");
     let r = state(a, "", &dirty);
     assert_eq!(r.status, 200, "a view with unsaved edits expired early");
-    std::thread::sleep(Duration::from_millis(1800));
+    clock.advance(Duration::from_secs(240));
     assert_eq!(state(a, "", &clean).status, 404);
     assert_eq!(
         state(a, "", &dirty).status,
@@ -696,6 +743,107 @@ fn readers_get_read_only_views() {
     // the editor's save reaches the reader's view (its saved state)
     ok(on_view(a, &ed, &e, "file.save", json!({})));
     assert!(state(a, &rd, &rv).text().contains("EditorUnsaved"));
+}
+
+/// The view a reader opens on `file`.
+fn read_view(addr: SocketAddr, auth: &str, file: &str) -> View {
+    let r = open_view(addr, auth, file).json();
+    View {
+        vid: r["view"].as_str().unwrap().to_string(),
+        token: r["token"].as_str().unwrap().to_string(),
+    }
+}
+
+/// The workspace's session has a file open and clean, a view saves another content of it: readers
+/// see the file as it is saved, not as that session read it before.
+#[test]
+fn readers_see_what_a_view_saved_over_the_workspaces_open_file() {
+    let (config, t) = authed(HttpConfig::default());
+    let dir = workspace("docviews-stale-session");
+    let server = start(&dir, config);
+    let a = server.addr();
+    let (ed, ed2, rd) = (bearer(&t.ed), bearer(&t.ed2), bearer(&t.rd));
+    ok(on_workspace(a, &ed, "file.open", json!({"path": "one.bim"})));
+    let rv = read_view(a, &rd, "one.bim");
+    assert!(!state(a, &rd, &rv).text().contains("FromTheView"));
+    let v = view(a, &ed2, "one.bim");
+    add_measure(a, &ed2, &v, "FromTheView");
+    ok(on_view(a, &ed2, &v, "file.save", json!({})));
+    assert!(state(a, &rd, &rv).text().contains("FromTheView"));
+    // and a reader's call
+    let query = json!({"query": "EVALUATE ROW(\"v\", [FromTheView])"});
+    ok(on_workspace(a, &rd, "dax.evaluate", query));
+    // reopened, the workspace's session shows the file again
+    ok(on_workspace(a, &ed, "file.open", json!({"path": "one.bim"})));
+    let served = state(a, &rd, &rv).json()["view"]["session"].clone();
+    assert_eq!(served, "editor");
+}
+
+/// Whether the event stream of view `v` sends an event after its first one, once `act` ran.
+fn told(addr: SocketAddr, auth: &str, v: &View, act: impl FnOnce()) -> bool {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let ask = format!(
+        "GET /w/a/view/api/events?v={} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n",
+        v.vid
+    );
+    s.write_all(ask.as_bytes()).unwrap();
+    let mut got = String::new();
+    let mut events = |n: usize| {
+        let mut buf = [0u8; 4096];
+        while got.matches("event: snapshot").count() < n {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => return false,
+                Ok(k) => got.push_str(&String::from_utf8_lossy(&buf[..k])),
+            }
+        }
+        true
+    };
+    assert!(events(1), "no first event");
+    act();
+    events(2)
+}
+
+/// The rows a view's refresh writes, or a view removes, are the file's: the pages of the others who
+/// read it hear of it, as of a save.
+#[test]
+fn readers_hear_of_the_rows_a_view_refreshed_or_removed() {
+    let (config, t) = authed(HttpConfig::default());
+    let dir = workspace("docviews-refresh-told");
+    let mut s = bicraft_engine::Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.import",
+            json!({"name": "Product", "m": "let Source = #table(type table [Key = Int64.Type], {{1}, {2}}) in Source"}),
+        ),
+        (
+            "file.save_as",
+            json!({"path": dir.path().join("a").join("shop.pbip")}),
+        ),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    drop(s);
+    let server = start(&dir, config);
+    let a = server.addr();
+    let (ed, rd) = (bearer(&t.ed), bearer(&t.rd));
+    let v = view(a, &ed, "shop.pbip");
+    // the readers are served by the workspace's session, which read the file before
+    ok(on_workspace(a, &ed, "file.open", json!({"path": "shop.pbip"})));
+    for (command, kept) in [("model.refresh", true), ("model.forget_data", false)] {
+        let rv = read_view(a, &rd, "shop.pbip");
+        // (nothing is left to compute for that page: only a change speaks)
+        for _ in 0..4 {
+            assert_eq!(state(a, &rd, &rv).status, 200);
+        }
+        let heard = told(a, &rd, &rv, || {
+            ok(on_view(a, &ed, &v, command, json!({})));
+        });
+        assert!(heard, "{command}");
+        let rows = state(a, &rd, &rv).json()["model"]["data_state"]["from"].clone();
+        assert_eq!(rows == "bicraft-data", kept, "{command}: {rows}");
+    }
 }
 
 /// `model.refresh` on an open PBIX writes the new data into the file in place: the per-file

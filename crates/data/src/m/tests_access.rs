@@ -115,7 +115,7 @@ fn access_database_lists_tables_and_queries_with_typed_rows() {
             &format!("Table.Schema({items})[TypeName]"),
             "{\"Int32.Type\", \"Text.Type\", \"Text.Type\", \"Text.Type\", \"Logical.Type\", \
              \"Byte.Type\", \"Int16.Type\", \"Int32.Type\", \"Single.Type\", \"Double.Type\", \
-             \"Currency.Type\", \"Datetime.Type\", \"Text.Type\", \"Decimal.Type\"}",
+             \"Currency.Type\", \"DateTime.Type\", \"Text.Type\", \"Decimal.Type\"}",
         );
         // a simple saved query gives its rows, typed as the columns it reads
         let big = format!("{db}{{[Schema = \"\", Item = \"BigItems\"]}}[Data]");

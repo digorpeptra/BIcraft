@@ -1,8 +1,9 @@
 //! The PDF reader on files the test writer builds: text in rows and columns, page ranges, the
 //! compressed file structure, CID fonts with a ToUnicode map, encodings and their refusals,
-//! damaged and hostile files; tables found in pages (aligned, ruled, across pages).
+//! damaged and hostile files; tables found in pages (aligned, ruled, across pages) and pages where
+//! none is.
 
-use super::testpdf::{Writer, document, helvetica, ruled_grid, simple, table_page, text};
+use super::testpdf::{Writer, document, helvetica, line, rows_at, ruled_grid, simple, table_page, text};
 use super::*;
 
 fn s(v: &str) -> Option<String> {
@@ -19,7 +20,7 @@ fn expected_table() -> Vec<Vec<Option<String>>> {
 }
 
 fn read(bytes: &[u8]) -> Vec<Page> {
-    pages(bytes, &Caps::default(), 1, None).unwrap()
+    pages(bytes, &Caps::default(), &Options::default()).unwrap()
 }
 
 #[test]
@@ -40,7 +41,12 @@ fn page_ranges_select_pages() {
     ]);
     let all = read(&file);
     assert_eq!(all.len(), 3);
-    let some = pages(&file, &Caps::default(), 2, Some(2)).unwrap();
+    let second = Options {
+        first: 2,
+        last: Some(2),
+        ..Options::default()
+    };
+    let some = pages(&file, &Caps::default(), &second).unwrap();
     assert_eq!(some.len(), 1);
     assert_eq!(some[0].number, 2);
     assert_eq!(some[0].rows, Ok(vec![vec![s("two")]]));
@@ -192,19 +198,19 @@ fn encrypted_files_are_refused() {
     let enc = w.add("<< /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >>");
     let file = w.finish(root, &format!("/Encrypt {enc} 0 R"));
     assert!(matches!(
-        pages(&file, &Caps::default(), 1, None),
+        pages(&file, &Caps::default(), &Options::default()),
         Err(PdfError::Unsupported(_))
     ));
 }
 
 #[test]
 fn hostile_files_are_errors_never_panics() {
-    assert!(pages(b"not a pdf", &Caps::default(), 1, None).is_err());
-    assert!(pages(b"%PDF-1.7\n", &Caps::default(), 1, None).is_err());
+    assert!(pages(b"not a pdf", &Caps::default(), &Options::default()).is_err());
+    assert!(pages(b"%PDF-1.7\n", &Caps::default(), &Options::default()).is_err());
     let file = simple(&[&table_page()]);
     // every cut of the file
     for n in 0..file.len() {
-        let _ = pages(&file[..n], &Caps::default(), 1, None);
+        let _ = pages(&file[..n], &Caps::default(), &Options::default());
     }
     // a page tree that refers to itself, and deep nesting
     let mut w = Writer::new();
@@ -214,7 +220,10 @@ fn hostile_files_are_errors_never_panics() {
         format!("<< /Type /Pages /Kids [{tree} 0 R {tree} 0 R] /Count 2 >>"),
     );
     let root = w.add(format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
-    assert_eq!(pages(&w.finish(root, ""), &Caps::default(), 1, None), Ok(vec![]));
+    assert_eq!(
+        pages(&w.finish(root, ""), &Caps::default(), &Options::default()),
+        Ok(vec![])
+    );
     // a stream that inflates past the cap
     let mut w = Writer::new();
     let big = vec![b' '; 1 << 16];
@@ -224,7 +233,7 @@ fn hostile_files_are_errors_never_panics() {
         ..Caps::default()
     };
     assert!(matches!(
-        pages(&w.finish(root, ""), &caps, 1, None),
+        pages(&w.finish(root, ""), &caps, &Options::default()),
         Err(PdfError::Limit(_))
     ));
     // too many operators
@@ -234,7 +243,7 @@ fn hostile_files_are_errors_never_panics() {
         ..Caps::default()
     };
     assert!(matches!(
-        pages(&simple(&[&many]), &caps, 1, None),
+        pages(&simple(&[&many]), &caps, &Options::default()),
         Err(PdfError::Limit(_))
     ));
 }
@@ -343,8 +352,7 @@ fn a_table_continued_on_the_next_page_is_joined() {
 
 #[test]
 fn a_huge_ruled_grid_is_not_a_table() {
-    // 3000 vertical and 3000 horizontal lines 3 units apart: the lines past the cap are not
-    // used, and the grid the others draw has more cells than a table may have
+    // 3000 vertical and 3000 horizontal lines 3 units apart
     let mut page = String::new();
     for i in 0..3000 {
         let p = 10.0 + 3.0 * f64::from(i);
@@ -353,4 +361,522 @@ fn a_huge_ruled_grid_is_not_a_table() {
     page.push_str(&text(72.0, 700.0, "x"));
     let p = read(&simple(&[&page]));
     assert!(p[0].tables.is_empty());
+}
+
+/// Rows of cells written `a|b|c`, an empty cell for none.
+fn cells(rows: &[&str]) -> Vec<Vec<Option<String>>> {
+    let cell = |c: &str| (!c.is_empty()).then(|| c.to_string());
+    rows.iter().map(|r| r.split('|').map(cell).collect()).collect()
+}
+
+fn found_strictly(file: &[u8]) -> Vec<Vec<Vec<Option<String>>>> {
+    let options = Options {
+        enforce_border_lines: true,
+        ..Options::default()
+    };
+    let pages = pages(file, &Caps::default(), &options).unwrap();
+    tables(&pages, true).into_iter().map(|t| t.rows).collect()
+}
+
+/// The lines of a grid 20 high per row from (72, 700) down, its columns 60 wide, but the sides
+/// `left_out`: (row, column, whether the side is the cell's bottom, else its right).
+fn grid_but(rows: usize, cols: usize, left_out: &[(usize, usize, bool)]) -> String {
+    let (x, y) = (
+        |c: usize| 72.0 + 60.0 * c as f64,
+        |r: usize| 700.0 - 20.0 * r as f64,
+    );
+    let mut out = line(x(0), y(0), x(cols), y(0)) + &line(x(0), y(0), x(0), y(rows));
+    for r in 0..rows {
+        for c in 0..cols {
+            if !left_out.contains(&(r, c, true)) {
+                out.push_str(&line(x(c), y(r + 1), x(c + 1), y(r + 1)));
+            }
+            if !left_out.contains(&(r, c, false)) {
+                out.push_str(&line(x(c + 1), y(r), x(c + 1), y(r + 1)));
+            }
+        }
+    }
+    out
+}
+
+/// The columns of [`grid_but`]'s texts.
+const AT: [f64; 4] = [76.0, 136.0, 196.0, 256.0];
+
+#[test]
+fn a_merged_cell_keeps_its_text_whole_in_its_first_cell() {
+    // a title in the middle of three merged columns and a remark that runs across them; a label
+    // over two rows, drawn at the bottom of its cell as spreadsheets do, and one in its middle
+    let merged = [
+        (0, 0, false),
+        (0, 1, false),
+        (6, 0, false),
+        (6, 1, false),
+        (2, 0, true),
+        (4, 0, true),
+    ];
+    let rows: [&[&str]; 6] = [
+        &["", "Sales"],
+        &["Region", "Item", "Qty"],
+        &["", "Nut", "4"],
+        &["North", "Bolt", "7"],
+        &["", "Nut", "5"],
+        &["", "Bolt", "1"],
+    ];
+    let page = [
+        grid_but(7, 3, &merged),
+        rows_at(&AT, 686.0, &rows),
+        text(76.0, 596.0, "South"),
+        text(100.0, 566.0, "Counted in December"),
+    ]
+    .concat();
+    let want = cells(&[
+        "Sales||",
+        "Region|Item|Qty",
+        "North|Nut|4",
+        "|Bolt|7",
+        "South|Nut|5",
+        "|Bolt|1",
+        "Counted in December||",
+    ]);
+    let file = simple(&[&page]);
+    assert_eq!(found(&file, true), vec![want.clone()]);
+    assert_eq!(found_strictly(&file), vec![want]);
+}
+
+#[test]
+fn cells_merged_in_most_of_a_row_are_merged_in_a_table_ruled_throughout() {
+    // the line under the second row runs along the last of three columns only
+    let rows: [&[&str]; 4] = [
+        &["Region", "City", "Qty"],
+        &["", "", "4"],
+        &["North", "Lille", "7"],
+        &["South", "Nice", "5"],
+    ];
+    let page = grid_but(4, 3, &[(1, 0, true), (1, 1, true)]) + &rows_at(&AT, 686.0, &rows);
+    assert_eq!(
+        found(&simple(&[&page]), true),
+        vec![cells(&[
+            "Region|City|Qty",
+            "North|Lille|4",
+            "||7",
+            "South|Nice|5"
+        ])]
+    );
+}
+
+#[test]
+fn inner_borders_alone_make_the_outer_cells_too() {
+    let mut page = String::new();
+    for i in 1..4 {
+        let at = f64::from(i);
+        page.push_str(&line(72.0, 700.0 - 20.0 * at, 312.0, 700.0 - 20.0 * at));
+        page.push_str(&line(72.0 + 60.0 * at, 700.0, 72.0 + 60.0 * at, 620.0));
+    }
+    let rows: [&[&str]; 4] = [
+        &["Item", "Qty", "Bin", "Note"],
+        &["Nut", "4", "A", "steel"],
+        &["Bolt", "", "B", ""],
+        &["Pin", "2", "C", "brass"],
+    ];
+    page.push_str(&rows_at(&AT, 686.0, &rows));
+    assert_eq!(
+        found(&simple(&[&page]), true),
+        vec![cells(&[
+            "Item|Qty|Bin|Note",
+            "Nut|4|A|steel",
+            "Bolt||B|",
+            "Pin|2|C|brass"
+        ])]
+    );
+}
+
+/// A frame with lines between its columns and under its header only.
+fn columns_ruled(rows: &[&[&str]]) -> String {
+    let bottom = 684.0 - 20.0 * rows.len() as f64;
+    let mut out = line(72.0, 700.0, 252.0, 700.0) + &line(72.0, 680.0, 252.0, 680.0);
+    out.push_str(&line(72.0, bottom, 252.0, bottom));
+    for x in [72.0, 132.0, 192.0, 252.0] {
+        out.push_str(&line(x, 700.0, x, bottom));
+    }
+    out + &rows_at(&AT, 686.0, rows)
+}
+
+#[test]
+fn records_without_lines_between_them_are_rows_unless_lines_are_enforced() {
+    // a record's second line of description is a row of its own
+    let page = columns_ruled(&[
+        &["Item", "Note", "Price"],
+        &["Nut", "steel", "4.50"],
+        &["Bolt", "long", "7"],
+        &["", "thread", ""],
+        &["Screw", "", "12.10"],
+    ]);
+    let file = simple(&[&page]);
+    assert_eq!(
+        found(&file, true),
+        vec![cells(&[
+            "Item|Note|Price",
+            "Nut|steel|4.50",
+            "Bolt|long|7",
+            "|thread|",
+            "Screw||12.10"
+        ])]
+    );
+    assert_eq!(
+        found_strictly(&file),
+        vec![cells(&[
+            "Item|Note|Price",
+            "Nut Bolt Screw|steel long thread|4.50 7 12.10"
+        ])]
+    );
+}
+
+#[test]
+fn a_record_whose_cells_hold_several_lines_stays_one_row() {
+    // a name on one line beside three telephone numbers, then on two beside two
+    let header: &[&str] = &["Name", "City", "Phone"];
+    let three = columns_ruled(&[
+        header,
+        &["Ada", "Paris", "01 23 45"],
+        &["", "Lyon", "06 12 34"],
+        &["", "Nice", "07 65 43"],
+    ]);
+    assert_eq!(
+        found(&simple(&[&three]), true),
+        vec![cells(&[
+            "Name|City|Phone",
+            "Ada|Paris Lyon Nice|01 23 45 06 12 34 07 65 43"
+        ])]
+    );
+    let two = columns_ruled(&[header, &["Ada", "Paris", "01 23 45"], &["Byron", "", "06 12 34"]]);
+    assert_eq!(
+        found(&simple(&[&two]), true),
+        vec![cells(&["Name|City|Phone", "Ada Byron|Paris|01 23 45 06 12 34"])]
+    );
+}
+
+#[test]
+fn a_ruled_column_whose_text_lines_up_in_columns_is_cut_into_them() {
+    // one line after the labels, none between the quarters; their header is over them all
+    let mut page = String::new();
+    for r in 0..5 {
+        page.push_str(&line(
+            72.0,
+            700.0 - 20.0 * f64::from(r),
+            372.0,
+            700.0 - 20.0 * f64::from(r),
+        ));
+    }
+    for x in [72.0, 132.0, 372.0] {
+        page.push_str(&line(x, 700.0, x, 620.0));
+    }
+    let rows: [&[&str]; 4] = [
+        &["", "Amounts"],
+        &["Region", "Q1", "Q2", "Q3"],
+        &["North", "10", "12", "9"],
+        &["South", "7", "8", "11"],
+    ];
+    page.push_str(&rows_at(&[76.0, 136.0, 216.0, 296.0], 686.0, &rows));
+    let file = simple(&[&page]);
+    assert_eq!(
+        found(&file, true),
+        vec![cells(&[
+            "|Amounts||",
+            "Region|Q1|Q2|Q3",
+            "North|10|12|9",
+            "South|7|8|11"
+        ])]
+    );
+    assert_eq!(
+        found_strictly(&file),
+        vec![cells(&[
+            "|Amounts",
+            "Region|Q1 Q2 Q3",
+            "North|10 12 9",
+            "South|7 8 11"
+        ])]
+    );
+}
+
+#[test]
+fn a_line_under_the_header_only_cuts_the_whole_table() {
+    // boxes around the header, lines under the rows; two texts nearer to each other than cells
+    // are, on both sides of an edge
+    let mut page = String::new();
+    for r in 0..4 {
+        page.push_str(&line(
+            72.0,
+            700.0 - 20.0 * f64::from(r),
+            252.0,
+            700.0 - 20.0 * f64::from(r),
+        ));
+    }
+    for x in [72.0, 132.0, 192.0, 252.0] {
+        page.push_str(&line(x, 700.0, x, 680.0));
+    }
+    let rows: [&[&str]; 3] = [&["Item", "Qty", "Bin"], &["Nut", "", "A"], &["Bolt", "", "B"]];
+    page.push_str(&rows_at(&AT, 686.0, &rows));
+    page.push_str(&(text(174.0, 666.0, "412") + &text(174.0, 646.0, "980")));
+    assert_eq!(
+        found(&simple(&[&page]), true),
+        vec![cells(&["Item|Qty|Bin", "Nut|412|A", "Bolt|980|B"])]
+    );
+}
+
+#[test]
+fn stripes_under_every_other_row_leave_no_row_out() {
+    // each cell of the first and the third record is filled; the header and the last row are not
+    let mut page = String::from("0.9 g\n");
+    for y in [660.0, 620.0] {
+        for x in [72.0, 132.0, 192.0] {
+            page.push_str(&format!("{x} {y} 60 20 re f\n"));
+        }
+    }
+    let rows: [&[&str]; 5] = [
+        &["Item", "Qty", "Bin"],
+        &["Nut", "4", "A"],
+        &["Bolt", "7", "B"],
+        &["Pin", "2", "C"],
+        &["Cap", "9", "D"],
+    ];
+    page.push_str(&rows_at(&AT, 686.0, &rows));
+    assert_eq!(
+        found(&simple(&[&page]), true),
+        vec![cells(&[
+            "Item|Qty|Bin",
+            "Nut|4|A",
+            "Bolt|7|B",
+            "Pin|2|C",
+            "Cap|9|D"
+        ])]
+    );
+}
+
+#[test]
+fn rows_far_apart_are_a_table_when_lines_separate_them() {
+    // 40 units between baselines at size 10, and a line between them
+    let words = |y: f64, a: &str, b: &str| text(72.0, y, a) + &text(200.0, y, b);
+    let rows = words(700.0, "Name", "Amount") + &words(660.0, "Apple", "12") + &words(620.0, "Pear", "3");
+    let lines = line(60.0, 680.0, 300.0, 680.0) + &line(60.0, 640.0, 300.0, 640.0);
+    assert_eq!(
+        found(&simple(&[&(lines + &rows)]), true),
+        vec![cells(&["Name|Amount", "Apple|12", "Pear|3"])]
+    );
+    // alone, such rows may be anything
+    assert!(found(&simple(&[&rows]), true).is_empty());
+}
+
+#[test]
+fn a_drawing_with_labels_is_not_a_table() {
+    // a histogram: two axes, bars side by side, a label at the top of each
+    let mut bars = line(72.0, 300.0, 400.0, 300.0) + &line(72.0, 300.0, 72.0, 560.0);
+    for (i, h) in [120.0, 200.0, 80.0, 160.0].iter().enumerate() {
+        let x = 90.0 + 40.0 * i as f64;
+        bars.push_str(&format!("{x} 300 40 {h} re f\n"));
+        bars.push_str(&text(x + 8.0, 300.0 + h - 14.0, &h.to_string()));
+    }
+    // bars of two heights only, over the lines of a scale
+    let mut level: String = (0..7)
+        .map(|i| {
+            line(
+                72.0,
+                300.0 + 20.0 * f64::from(i),
+                432.0,
+                300.0 + 20.0 * f64::from(i),
+            )
+        })
+        .collect();
+    for (i, h) in [120.0, 120.0, 60.0, 120.0, 60.0].iter().enumerate() {
+        let x = 90.0 + 70.0 * i as f64;
+        level.push_str(&format!("{x} 300 40 {h} re f\n"));
+        level.push_str(&text(x + 8.0, 300.0 + h - 14.0, &h.to_string()));
+    }
+    // a line chart: a grid of lines, a label at each point
+    let mut points = String::new();
+    for i in 0..6 {
+        let at = 60.0 * f64::from(i);
+        points.push_str(
+            &(line(72.0 + at, 200.0, 72.0 + at, 500.0) + &line(72.0, 200.0 + at, 372.0, 200.0 + at)),
+        );
+    }
+    for (i, y) in [220.0, 340.0, 280.0, 460.0].iter().enumerate() {
+        points.push_str(&text(76.0 + 60.0 * i as f64, *y, "42"));
+    }
+    // boxes joined by lines
+    let mut steps = String::new();
+    for (i, name) in ["Order", "Check", "Ship"].iter().enumerate() {
+        let x = 72.0 + 150.0 * i as f64;
+        steps.push_str(&format!("{x} 600 90 40 re S\n"));
+        steps.push_str(&text(x + 10.0, 616.0, name));
+        steps.push_str(&format!("{x} 500 90 40 re S\n"));
+        steps.push_str(&text(x + 10.0, 516.0, "Done"));
+        steps.push_str(&line(x + 45.0, 540.0, x + 45.0, 600.0));
+        if i < 2 {
+            steps.push_str(&line(x + 90.0, 620.0, x + 150.0, 620.0));
+        }
+    }
+    for (what, page) in [
+        ("bars", bars),
+        ("level", level),
+        ("points", points),
+        ("steps", steps),
+    ] {
+        assert_eq!(read(&simple(&[&page]))[0].tables, vec![], "{what}");
+    }
+}
+
+#[test]
+fn text_set_in_two_columns_is_not_a_table() {
+    let left = [
+        "the report shows that orders of",
+        "the north rose while those from",
+        "the south fell late in the year",
+    ];
+    let right = [
+        "and parcels left the depot at a",
+        "slower pace than in the spring",
+        "when the new trucks had arrived",
+    ];
+    let mut page = String::new();
+    for (i, (l, r)) in left.iter().zip(right).enumerate() {
+        let y = 700.0 - 12.0 * i as f64;
+        page.push_str(&(text(72.0, y, l) + &text(300.0, y, r)));
+    }
+    assert!(found(&simple(&[&page]), true).is_empty());
+}
+
+#[test]
+fn a_page_drawn_sideways_reads_upright() {
+    // the same grid with its axes turned by each right angle
+    let upright = ruled_grid(
+        72.0,
+        760.0,
+        60.0,
+        &[&["Item", "Qty"], &["Nut", "4"], &["Bolt", "7"]],
+    );
+    let want = vec![cells(&["Item|Qty", "Nut|4", "Bolt|7"])];
+    for turn in [
+        "1 0 0 1 0 0",
+        "0 1 -1 0 800 0",
+        "-1 0 0 -1 600 800",
+        "0 -1 1 0 0 600",
+    ] {
+        let file = simple(&[&format!("q {turn} cm\n{upright}Q\n")]);
+        assert_eq!(found(&file, true), want, "{turn}");
+        assert_eq!(read(&file)[0].rows, Ok(want[0].clone()), "{turn}");
+    }
+}
+
+#[test]
+fn text_that_runs_another_way_stays_whole_and_out_of_the_way() {
+    let turned =
+        |x: f64, y: f64, matrix: &str, t: &str| format!("BT /F1 10 Tf {matrix} {x} {y} Tm ({t}) Tj ET\n");
+    // a header turned to save room in a ruled cell, and a stamp across the table
+    let page = [
+        format!(
+            "72 640 60 60 re S 132 640 60 60 re S\n{}",
+            ruled_grid(72.0, 640.0, 60.0, &[&["North", "4"], &["South", "7"]])
+        ),
+        text(76.0, 664.0, "Region"),
+        turned(166.0, 644.0, "0 1 -1 0", "January"),
+        turned(80.0, 590.0, "0.7071 0.7071 -0.7071 0.7071", "DRAFT"),
+    ]
+    .concat();
+    let file = simple(&[&page]);
+    assert_eq!(
+        found(&file, true),
+        vec![cells(&["Region|January", "North|4", "South|7"])]
+    );
+    // the page's own rows end with these texts, each a row
+    let rows = read(&file)[0].rows.clone().unwrap();
+    assert_eq!(rows[..3], cells(&["Region|", "North|4", "South|7"]));
+    let mut last: Vec<_> = rows[3..].iter().map(|r| r[0].clone()).collect();
+    last.sort();
+    assert_eq!(last, [s("DRAFT"), s("January")]);
+}
+
+#[test]
+fn a_single_ruled_row_at_the_top_of_a_page_continues_the_table() {
+    let first = ruled_grid(72.0, 400.0, 60.0, &[&["Item", "Qty"], &["Nut", "4"]]);
+    let rest = |x: f64| ruled_grid(x, 760.0, 60.0, &[&["Bolt", "7"]]);
+    assert_eq!(
+        found(&simple(&[&first, &rest(72.0)]), true),
+        vec![cells(&["Item|Qty", "Nut|4", "Bolt|7"])]
+    );
+    // not under other columns, nor when each page is to be read alone
+    let table = vec![cells(&["Item|Qty", "Nut|4"])];
+    assert_eq!(found(&simple(&[&first, &rest(90.0)]), true), table);
+    assert_eq!(found(&simple(&[&first, &rest(72.0)]), false), table);
+}
+
+#[test]
+fn a_page_of_too_many_lines_gives_no_ruled_table() {
+    // after so many lines, there would be room for those of the grid's first two rows only: read
+    // in part, it would be a wrong table
+    let rows: [&[&str]; 3] = [&["Item", "Qty", "Bin"], &["Nut", "4", "A"], &["Bolt", "7", "B"]];
+    let grid = ruled_grid(72.0, 760.0, 60.0, &rows);
+    let apart = |i: usize| line(300.0, i as f64, 303.0, i as f64);
+    let hatching: String = (0..4096 - 24).map(apart).collect();
+    let same = apart(1).repeat((1 << 16) - 24);
+    for lines in [hatching, same] {
+        let found = found(&simple(&[&(lines + &grid)]), true);
+        assert_eq!(found, vec![cells(&["Item|Qty|Bin", "Nut|4|A", "Bolt|7|B"])]);
+    }
+}
+
+#[test]
+fn a_standard_font_without_widths_has_its_own() {
+    // narrow letters, then a cell that starts one font size after them
+    let content = b"BT /F1 10 Tf 72 700 Td (illicit) Tj 30 0 Td (412) Tj ET\n\
+        BT /F1 10 Tf 72 686 Td (little) Tj 30 0 Td (7) Tj ET\n"
+        .to_vec();
+    let mut w = Writer::new();
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let root = document(&mut w, &[content], font, false);
+    assert_eq!(
+        read(&w.finish(root, ""))[0].rows,
+        Ok(cells(&["illicit|412", "little|7"]))
+    );
+}
+
+#[test]
+fn the_standard_symbol_fonts_read_by_their_own_codes() {
+    let read_as = |font: &str| {
+        let mut w = Writer::new();
+        let root = document(
+            &mut w,
+            &[b"BT /F1 10 Tf 72 700 Td (a4) Tj ET".to_vec()],
+            font,
+            false,
+        );
+        read(&w.finish(root, ""))[0].rows.clone()
+    };
+    assert_eq!(
+        read_as("<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>"),
+        Ok(cells(&["α4"]))
+    );
+    assert_eq!(
+        read_as("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>"),
+        Ok(cells(&["\u{2741}\u{2714}"]))
+    );
+    // an embedded font of that name may hold other glyphs, and small capitals are not letters
+    let embedded = "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Symbol /FontDescriptor << /Flags 4 /FontFile 9 0 R >> >>";
+    assert!(read_as(embedded).is_err_and(|e| e.contains("built-in encoding")));
+    let expert = "<< /Type /Font /Subtype /Type1 /BaseFont /Garamond /Encoding /MacExpertEncoding >>";
+    assert!(read_as(expert).is_err_and(|e| e.contains("MacExpertEncoding")));
+}
+
+#[test]
+fn reading_stops_at_the_deadline() {
+    let file = simple(&[&"q Q ".repeat(5000)]);
+    let caps = Caps {
+        deadline: Some(Instant::now()),
+        ..Caps::default()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert!(matches!(
+        pages(&file, &caps, &Options::default()),
+        Err(PdfError::Limit(_))
+    ));
+    assert!(pages(&file, &Caps::default(), &Options::default()).is_ok());
 }

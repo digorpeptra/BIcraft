@@ -17,6 +17,9 @@ pub enum Encoding {
     Plain,
     /// A `PLAIN` dictionary page and `RLE_DICTIONARY` indices.
     Dictionary,
+    /// A dictionary of the first half of the chunk's rows, then `PLAIN` pages, as writers go on once
+    /// a dictionary is full.
+    DictionaryFirst,
     /// `DELTA_BINARY_PACKED` (integers) or `DELTA_LENGTH_BYTE_ARRAY` (byte arrays).
     Delta,
     DeltaByteArray,
@@ -31,6 +34,7 @@ pub enum Codec {
     Uncompressed,
     Snappy,
     Gzip,
+    Brotli,
     Zstd,
     Lz4Raw,
     Lz4Hadoop,
@@ -42,6 +46,7 @@ impl Codec {
             Codec::Uncompressed => crate::codec::UNCOMPRESSED,
             Codec::Snappy => crate::codec::SNAPPY,
             Codec::Gzip => crate::codec::GZIP,
+            Codec::Brotli => crate::codec::BROTLI,
             Codec::Zstd => crate::codec::ZSTD,
             Codec::Lz4Raw => crate::codec::LZ4_RAW,
             Codec::Lz4Hadoop => crate::codec::LZ4_HADOOP,
@@ -67,6 +72,18 @@ impl Codec {
                 let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
                 let _ = gz.write_all(data);
                 gz.finish().unwrap_or_default()
+            }
+            Codec::Brotli => {
+                // uncompressed meta-blocks of 64 KiB at most (RFC 7932, 9.2), the window's size in a
+                // bit before the first, and an empty last one
+                let mut out = Vec::new();
+                for (i, b) in data.chunks(1 << 16).enumerate() {
+                    let head = (b.len() as u32 - 1) << 3 | 1 << 19;
+                    out.extend(&(head << u32::from(i == 0)).to_le_bytes()[..3]);
+                    out.extend_from_slice(b);
+                }
+                out.push(if data.is_empty() { 6 } else { 3 });
+                out
             }
             Codec::Zstd => {
                 // a single-segment frame of raw blocks
@@ -514,10 +531,20 @@ impl File {
         let fixed = matches!(c.phys, PhysType::Fixed(_));
         let mut out = Vec::new();
         let mut encodings = vec![crate::encoding::RLE];
-        let dict: Option<HashMap<Vec<u8>, u32>> = (c.encoding == Encoding::Dictionary).then(|| {
+        // the rows whose pages hold indices
+        let coded = match c.encoding {
+            Encoding::Dictionary => to,
+            Encoding::DictionaryFirst => {
+                let pages = (to - from).div_ceil(self.page_rows) / 2;
+                from + pages * self.page_rows
+            }
+            _ => from,
+        };
+        let dictionary = matches!(c.encoding, Encoding::Dictionary | Encoding::DictionaryFirst);
+        let dict: Option<HashMap<Vec<u8>, u32>> = dictionary.then(|| {
             let mut map = HashMap::new();
             let mut order = Vec::new();
-            for i in from..to {
+            for i in from..coded {
                 if c.valid.get(i) == Some(&true) {
                     let k = key(&c.values, i);
                     if let std::collections::hash_map::Entry::Vacant(e) = map.entry(k) {
@@ -543,7 +570,7 @@ impl File {
             let present: Vec<usize> = (start..end).filter(|i| c.valid.get(*i) == Some(&true)).collect();
             let vals = select(&c.values, &present);
             let (encoding, data) = match (&dict, c.encoding) {
-                (Some(map), _) => {
+                (Some(map), _) if start < coded => {
                     let idx: Vec<u32> = present
                         .iter()
                         .map(|i| map.get(&key(&c.values, *i)).copied().unwrap_or(0))
@@ -582,7 +609,7 @@ impl File {
                     }
                     other => (crate::encoding::PLAIN, plain(other, fixed)),
                 },
-                (None, _) => (crate::encoding::PLAIN, plain(&vals, fixed)),
+                _ => (crate::encoding::PLAIN, plain(&vals, fixed)),
             };
             if !encodings.contains(&encoding) {
                 encodings.push(encoding);

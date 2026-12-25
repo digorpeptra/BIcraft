@@ -283,7 +283,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 "{table} marquée comme table de dates",
                 table
             );
-            finished(app, r, done);
+            finished(app, &table, r, done);
         }
         Step::Unmark(table) => {
             let done = crate::tr!(
@@ -292,22 +292,25 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 "{table} n'est plus marquée comme table de dates",
                 table
             );
-            finished(app, r, done);
+            finished(app, &table, r, done);
         }
     }
 }
 
-/// The answer of Mark or Unmark: the dialog closes with `done` in the status bar, or shows the
-/// error.
-fn finished(app: &mut App, r: Result<Value, String>, done: String) {
+/// The answer of Mark or Unmark of `table`: its dialog closes with `done` in the status bar, or
+/// shows the error; the dialog the reader has since opened on another table stays as it is.
+fn finished(app: &mut App, table: &str, r: Result<Value, String>, done: String) {
+    let mut dialog = app.cmd.mark_date.as_mut().filter(|d| d.table == table);
     match r {
         Ok(_) => {
+            if dialog.is_some() {
+                app.cmd.mark_date = None;
+            }
             app.status = done;
-            app.cmd.mark_date = None;
         }
         Err(e) => {
             let e = crate::app::clip(&e, 600);
-            match app.cmd.mark_date.as_mut() {
+            match dialog.as_mut() {
                 Some(d) => {
                     d.running = false;
                     d.problem = Some(e);
@@ -337,7 +340,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(440.0);
+            widgets::dialog_width(ui, 440.0);
             widgets::dialog_body(ui, "bicraft-mark-date-body", |ui| {
                 body(app, ui, &mut d, &mut table, l);
             });

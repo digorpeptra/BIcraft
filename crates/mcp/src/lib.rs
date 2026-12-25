@@ -55,8 +55,8 @@ pub const INVALID_PARAMS: i64 = -32602;
 
 const INSTRUCTIONS: &str = "bicraft reads, validates and edits Power BI semantic models and reports \
 (PBIX, PBIT, PBIP projects, model.bim) and validates DAX. Typical flow: open_file {path} (or new_model \
-{name}) -> inspect_file / model_summary -> edit with add_table, add_column, add_measure, set_measure, \
-add_relationship (every DAX expression is validated against the model before the edit is applied; \
+{name}) -> inspect_file / model_summary -> import_table (CSV, M or DAX), add_date_table for time intelligence, \
+add_column, add_measure, set_measure, add_relationship, set_relationship (every DAX expression is validated against the model before the edit is applied; \
 invalid DAX is rejected with its diagnostics unless force: true) -> validate_model -> save, save_as \
 {path} or new_project {dir, name}. Renames rewrite every DAX expression that references the \
 renamed object (`dax_rewritten`); removals are refused while DAX uses the object (force: true \
@@ -65,9 +65,9 @@ bindings they affect in `report` (renames and measure moves rewrite those with u
 add_page, add_visual {page, visual_type, x, y, width, height, fields: [{role, field}]} and bind_field \
 edit them, with fields written Table[Column], [Measure] or Sum(Table[Column]) and checked against the \
 model; validate_report checks schemas and every field; save writes a PBIP report as PBIR. After \
-new_model, run_command report.new starts a blank report. Every action is an engine command: \
-list_commands shows ids and parameters (table.*, column.*, measure.*, relationship.*, role.*, \
-report.*, page.*, visual.*, file.*), run_command runs one, batch runs several and stops at the first \
+new_model, new_report {pages} starts a report; render_page shows a page with its data. A file whose \
+queries read outside sources shows data after refresh_model. Every action is an engine command: \
+list_commands {filter} finds them with their parameters (filter by an id, or words such as date table), run_command runs one, batch runs several and stops at the first \
 error (atomic by default: a failure rolls the whole batch back). run_command edit.undo / edit.redo \
 {steps?} step back and forth through the edits; edit.history lists them. validate_dax checks an expression without changing anything. run_tests runs a project's CI gates (DAX assertions, model and report rules from bicraft.tests.yaml) and returns pass/fail per test, as JSON, text, JUnit or SARIF. list_sources shows the M data sources (files, databases, Databricks, web); rebase_sources moves file paths to another root or makes them relative to a parameter, and maps servers and hosts; apply_env / check_env apply or check a profile of bicraft.env.yaml.";
 
@@ -104,16 +104,19 @@ impl std::fmt::Debug for Server {
     }
 }
 
-/// What a request returns: a plain result, or a tool's result (serialized by the caller).
+/// What a request returns: a plain result, or a tool's result (serialized by the caller), as compact
+/// JSON when it was asked and is a query's.
 enum Answer {
     Value(Value),
     Tool(ToolResult),
+    Text(String),
 }
 
 /// The reply to one message: a whole JSON-RPC message, or a tool's result and the request id.
 enum Reply {
     Value(Value),
     Tool(Value, ToolResult),
+    Text(Value, String),
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -227,11 +230,12 @@ impl Server {
             }
             Ok(msg) => {
                 // a tool's reply is written straight from its result (the same bytes)
-                return match self.reply(msg)? {
+                return match self.reply(msg, true)? {
                     Reply::Tool(id, r) => Some(
                         r.response_line(&id)
                             .unwrap_or_else(|| to_line(&response(id, r.into_value()))),
                     ),
+                    Reply::Text(id, json) => tools::line_of(&id, json.as_bytes(), None, false),
                     Reply::Value(v) => Some(to_line(&v)),
                 };
             }
@@ -242,14 +246,20 @@ impl Server {
 
     /// Handles one JSON-RPC message; `None` for notifications and responses.
     pub fn handle_message(&mut self, msg: Value) -> Option<Value> {
-        self.reply(msg).map(|r| match r {
+        self.reply(msg, false).map(|r| match r {
             Reply::Tool(id, r) => response(id, r.into_value()),
+            // (only when text is asked)
+            Reply::Text(id, json) => {
+                let v = serde_json::from_str(&json).unwrap_or_default();
+                response(id, ToolResult::ok(v).into_value())
+            }
             Reply::Value(v) => v,
         })
     }
 
-    /// [`Server::handle_message`], with a tool's result kept apart from its envelope.
-    fn reply(&mut self, msg: Value) -> Option<Reply> {
+    /// [`Server::handle_message`], with a tool's result kept apart from its envelope; `as_text`: a
+    /// query's result as compact JSON.
+    fn reply(&mut self, msg: Value, as_text: bool) -> Option<Reply> {
         let Value::Object(o) = &msg else {
             return Some(Reply::Value(error(
                 Value::Null,
@@ -288,9 +298,10 @@ impl Server {
                 "`params` must be an object",
             )));
         }
-        Some(match self.request(method, &params) {
+        Some(match self.request(method, &params, as_text) {
             Ok(Answer::Value(r)) => Reply::Value(response(id, r)),
             Ok(Answer::Tool(r)) => Reply::Tool(id, r),
+            Ok(Answer::Text(json)) => Reply::Text(id, json),
             Err((code, m)) => Reply::Value(error(id, code, m)),
         })
     }
@@ -303,7 +314,7 @@ impl Server {
         }
     }
 
-    fn request(&mut self, method: &str, params: &Value) -> Result<Answer, (i64, String)> {
+    fn request(&mut self, method: &str, params: &Value, as_text: bool) -> Result<Answer, (i64, String)> {
         match method {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str);
@@ -333,10 +344,15 @@ impl Server {
                 if !tools::is_tool(name) {
                     return Err((INVALID_PARAMS, format!("unknown tool `{name}` (see tools/list)")));
                 }
-                let result = call_tool(&mut self.session, name, &args);
+                let text = as_text.then(|| tools::query_text(&mut self.session, name, &args));
+                let result = match text.flatten() {
+                    Some(Ok(json)) => Answer::Text(json),
+                    Some(Err(e)) => Answer::Tool(ToolResult::error(e)),
+                    None => Answer::Tool(call_tool(&mut self.session, name, &args)),
+                };
                 self.notify();
                 self.idle_armed = self.idle.is_some();
-                Ok(Answer::Tool(result))
+                Ok(result)
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
@@ -521,6 +537,10 @@ fn read_line_capped(input: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> 
     }
 }
 
+#[cfg(test)]
+mod agent_repairs_tests;
+#[cfg(test)]
+mod agent_tasks_tests;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]

@@ -20,9 +20,10 @@
 //! - Trino's types mapped to M types ([`types`]); query errors become catchable
 //!   `DataSource.Error`s (`Starburst: TABLE_NOT_FOUND: …`), a refused sign-in a credentials error.
 //!
-//! The pages are read as they arrive, each bounded in time, bytes and rows. No real Starburst
-//! or Trino server has been reached yet: the protocol is implemented from Trino's public
-//! documentation and tested against the fake server of [`fake`]. See `docs/formats/trino.md`.
+//! The pages are read as they arrive, each bounded in time, bytes and rows. The protocol is
+//! implemented from Trino's public documentation, tested against the fake server of [`fake`]
+//! and, when one is named, against a real Trino (`tests/fake_trino/real_server.rs`). See
+//! `docs/formats/trino.md`.
 //!
 //! Role: connect connector
 
@@ -49,7 +50,7 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteValue, Source,
+    RemoteType, RemoteValue, Source,
 };
 
 pub use client::SOURCE;
@@ -679,6 +680,11 @@ impl Source for TrinoSource {
 
     fn folds_join(&self) -> bool {
         true
+    }
+
+    /// Not two `double` keys: Trino matches no `NaN` with another, which the evaluator does.
+    fn joins_types(&self, a: RemoteType, b: RemoteType) -> bool {
+        (a, b) != (RemoteType::Double, RemoteType::Double)
     }
 }
 

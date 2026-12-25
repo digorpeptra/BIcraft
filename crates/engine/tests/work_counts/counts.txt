@@ -1,0 +1,141 @@
+# What each question costs the DAX evaluator (docs/ci.md, "The engine's work, counted"). The test
+# `work_counts` fails when a question costs over a tenth more than here; `cargo xtask work-counts --accept`
+# writes what they cost now. A question is added by its two lines, without counts, then that command.
+
+== star seed 0 rows 200000
+
+Q01 Total ROW(SUM): fast scans 0 passes 0 blocks 0 values 0 rows 200000 steps 25001 one_by_one 0 bytes 10761
+    EVALUATE ROW("CA", [CA])
+Q02 Three totals and COUNTROWS: fast scans 1 passes 1 blocks 98 values 200000 rows 400000 steps 50003 one_by_one 0 bytes 27390
+    EVALUATE ROW("CA", [CA], "Qte", [Qte], "Lignes", COUNTROWS(Ventes))
+Q03 SUMMARIZECOLUMNS by category: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25010 one_by_one 0 bytes 139929
+    EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], "CA", [CA]) ORDER BY Produit[Categorie]
+Q04 SUMMARIZECOLUMNS by month (60 months): fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 25120 one_by_one 0 bytes 260206
+    EVALUATE SUMMARIZECOLUMNS(Calendrier[AnneeMois], "CA", [CA], "Qte", [Qte]) ORDER BY Calendrier[AnneeMois]
+Q05 Store × category (2,000 cells): fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 27000 one_by_one 0 bytes 1740517
+    EVALUATE SUMMARIZECOLUMNS(Magasin[Magasin], Produit[Categorie], "CA", [CA]) ORDER BY Magasin[Magasin], Produit[Categorie]
+Q06 DISTINCTCOUNT of the customer: fast scans 0 passes 0 blocks 0 values 0 rows 0 steps 1 one_by_one 0 bytes 12401
+    EVALUATE ROW("Clients", [Nb clients])
+Q07 DISTINCTCOUNT of the customer by region: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25008 one_by_one 0 bytes 74174
+    EVALUATE SUMMARIZECOLUMNS(Magasin[Region], "Clients", [Nb clients]) ORDER BY Magasin[Region]
+Q08 CALCULATE with a dimension filter: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25022 one_by_one 10 bytes 134601
+    EVALUATE ROW("CA", CALCULATE([CA], Produit[Categorie] = "Cat03"))
+Q09 TREATAS (Desktop's slicer form): fast scans 1 passes 6 blocks 492 values 427158 rows 200000 steps 25730 one_by_one 0 bytes 246024
+    DEFINE VAR __DS0FilterTable = TREATAS({"Cat01", "Cat02"}, Produit[Categorie]) VAR __DS0FilterTable2 = TREATAS({2024}, Calendrier[Annee]) EVALUATE SUMMARIZECOLUMNS(Magasin[Region], __DS0FilterTable, __DS0FilterTable2, "CA", [CA], "Qte", [Qte]) ORDER BY Magasin[Region]
+Q10 Year to date (TOTALYTD) by month of 2024: fast scans 4 passes 5 blocks 202 values 407670 rows 203652 steps 7097 one_by_one 0 bytes 640292
+    DEFINE VAR __DS0FilterTable = TREATAS({2024}, Calendrier[Annee]) EVALUATE SUMMARIZECOLUMNS(Calendrier[AnneeMois], __DS0FilterTable, "CA", [CA], "CA YTD", [CA YTD]) ORDER BY Calendrier[AnneeMois]
+Q11 Last year (SAMEPERIODLASTYEAR) by year: fast scans 1 passes 2 blocks 196 values 400000 rows 205478 steps 27386 one_by_one 0 bytes 1415443
+    EVALUATE SUMMARIZECOLUMNS(Calendrier[Annee], "CA", [CA], "CA N-1", [CA N-1], "Var", [CA Var N-1]) ORDER BY Calendrier[Annee]
+Q12 Share of total (DIVIDE, ALL) by category: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25020 one_by_one 0 bytes 152839
+    EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], "CA", [CA], "Part", [Part CA]) ORDER BY Produit[Categorie]
+Q13 RANKX over the 1,000 products: fast scans 2 passes 3 blocks 197 values 401000 rows 201000 steps 30126 one_by_one 0 bytes 1200632
+    EVALUATE SUMMARIZECOLUMNS(Produit[Produit], "CA", [CA], "Rang", [Rang produit]) ORDER BY Produit[Produit]
+Q14 TOPN 10 products: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 26000 one_by_one 0 bytes 172514
+    EVALUATE TOPN(10, SUMMARIZECOLUMNS(Produit[Produit], "CA", [CA]), [CA], DESC, Produit[Produit], ASC) ORDER BY [CA] DESC, Produit[Produit]
+Q15 FILTER over the fact (SUMX): fast scans 1 passes 2 blocks 197 values 402058 rows 200000 steps 25012 one_by_one 10 bytes 74020
+    EVALUATE ROW("CA gros paniers", SUMX(FILTER(Ventes, Ventes[Quantite] >= 8), Ventes[Montant]))
+Q16 Row-by-row SUMX with RELATED: fast scans 1 passes 2 blocks 196 values 400000 rows 0 steps 25985 one_by_one 0 bytes 156758
+    EVALUATE ROW("CA catalogue", SUMX(Ventes, Ventes[Quantite] * RELATED(Produit[PrixCatalogue])))
+Q17 Table by customer (high cardinality, Desktop's TOPN 501): fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 44998 one_by_one 0 bytes 2077120
+    EVALUATE TOPN(501, SUMMARIZECOLUMNS(Ventes[ClientKey], "CA", [CA]), [CA], DESC, Ventes[ClientKey], ASC) ORDER BY [CA] DESC, Ventes[ClientKey]
+Q18 Active customers in 2024 (COUNTROWS of a grouping): fast scans 1 passes 2 blocks 196 values 400000 rows 0 steps 25468 one_by_one 0 bytes 81892
+    EVALUATE ROW("Clients actifs 2024", COUNTROWS(CALCULATETABLE(SUMMARIZECOLUMNS(Ventes[ClientKey], "CA", [CA]), Calendrier[Annee] = 2024)))
+Q19 Region × year with subtotals (ROLLUPADDISSUBTOTAL): fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 25045 one_by_one 0 bytes 159505
+    EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Magasin[Region], "TotalRegion"), Calendrier[Annee], "CA", [CA]) ORDER BY [TotalRegion] DESC, Magasin[Region], Calendrier[Annee]
+Q20 AVERAGEX of sales by store: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25402 one_by_one 0 bytes 126792
+    EVALUATE ROW("CA moyen par magasin", AVERAGEX(VALUES(Magasin[Magasin]), [CA]))
+Q21 Filter on a fact column (KEEPFILTERS) by subcategory: fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 25103 one_by_one 0 bytes 246838
+    DEFINE VAR __DS0FilterTable = FILTER(KEEPFILTERS(VALUES(Ventes[Quantite])), Ventes[Quantite] > 5) EVALUATE SUMMARIZECOLUMNS(Produit[SousCategorie], __DS0FilterTable, "CA", [CA]) ORDER BY Produit[SousCategorie]
+Q22 MIN / MAX of the fact's date: fast scans 0 passes 0 blocks 0 values 0 rows 0 steps 2 one_by_one 0 bytes 13267
+    EVALUATE ROW("Premiere", MIN(Ventes[Date]), "Derniere", MAX(Ventes[Date]))
+A rank by a condition on the outer row: general scans 0 passes 0 blocks 0 values 0 rows 1001000 steps 1126125 one_by_one 1000 bytes 18840241
+    EVALUATE ROW("Chers", COUNTROWS(FILTER(Produit, COUNTROWS(FILTER(Produit, Produit[PrixCatalogue] > EARLIER(Produit[PrixCatalogue]))) < 10)))
+A text of the stores of each region: fast scans 9 passes 3 blocks 204 values 401600 rows 201600 steps 26424 one_by_one 0 bytes 261490
+    EVALUATE SUMMARIZECOLUMNS(Magasin[Region], "Magasins", CONCATENATEX(Magasin, Magasin[Magasin] & " " & [Qte], ", ", Magasin[Magasin])) ORDER BY Magasin[Region]
+
+== survey seed 1 rows 200000
+
+members through both directions: fast scans 2 passes 4 blocks 40 values 77854 rows 25594 steps 45751 one_by_one 0 bytes 2052386
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Panel'[Label], "a0", DISTINCTCOUNT('Respondent'[Label])), 'Panel'[Label], ASC) ORDER BY 'Panel'[Label] ASC
+many to many: fast scans 2 passes 4 blocks 210 values 426666 rows 200000 steps 117559 one_by_one 0 bytes 1195832
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Panel'[Label], "a0", [Total Score 4]), [a0], DESC, 'Panel'[Label], ASC) ORDER BY [a0] DESC, 'Panel'[Label] ASC
+filter on a measure: fast scans 4 passes 7 blocks 444 values 889781 rows 425594 steps 173913 one_by_one 0 bytes 6098685
+    DEFINE VAR __F0 = FILTER(KEEPFILTERS(SUMMARIZECOLUMNS('Respondent'[Town], "v", COUNTROWS('Answers'))), [v] > 66) EVALUATE TOPN(502, SUMMARIZECOLUMNS('Respondent'[Town], 'Panel'[Label], __F0, "a0", [Total Score 4]), 'Respondent'[Town], ASC, 'Panel'[Label], ASC) ORDER BY 'Respondent'[Town] ASC, 'Panel'[Label] ASC
+average per member: fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 54655 one_by_one 0 bytes 1510053
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Answers'[Channel], "a0", AVERAGEX(VALUES('Answers'[Comment]), CALCULATE([Total Weight 4]))), 'Answers'[Channel], ASC) ORDER BY 'Answers'[Channel] ASC
+rank: fast scans 1 passes 3 blocks 208 values 424576 rows 200000 steps 39977 one_by_one 0 bytes 2305122
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Respondent'[Town], "a0", [Total Weight 4], "a1", RANKX(ALLSELECTED('Respondent'[Town]), CALCULATE([Total Weight 4]))), [a0], DESC, 'Respondent'[Town], ASC) ORDER BY [a0] DESC, 'Respondent'[Town] ASC
+text that contains: fast scans 1 passes 4 blocks 295 values 219284 rows 200000 steps 34807 one_by_one 18 bytes 395807
+    DEFINE VAR __F0 = FILTER(KEEPFILTERS(VALUES('Panel'[Label])), SEARCH("3", 'Panel'[Label], 1, 0) >= 1) EVALUATE TOPN(502, SUMMARIZECOLUMNS('Question'[Theme], __F0, "a0", [Total Score 4]), 'Question'[Theme], ASC) ORDER BY 'Question'[Theme] ASC
+distinct count by a column: fast scans 1 passes 3 blocks 197 values 400104 rows 200000 steps 25024 one_by_one 0 bytes 76100
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Question'[Theme], "a0", DISTINCTCOUNT('Answers'[Comment])), 'Question'[Theme], ASC) ORDER BY 'Question'[Theme] ASC
+median, percentile: fast scans 1 passes 3 blocks 197 values 402048 rows 200000 steps 25294 one_by_one 0 bytes 368240
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Respondent'[Age band], "a0", MEDIAN('Answers'[Score]), "a1", PERCENTILE.INC('Answers'[Score], 0.9)), 'Respondent'[Age band], ASC) ORDER BY 'Respondent'[Age band] ASC
+standard deviation: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25040 one_by_one 0 bytes 45930
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Answers'[Channel], "a0", STDEV.P('Answers'[Score])), 'Answers'[Channel], ASC) ORDER BY 'Answers'[Channel] ASC
+blanks counted: fast scans 1 passes 2 blocks 110 values 224576 rows 200000 steps 65979 one_by_one 0 bytes 1121239
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Respondent'[Town], "a0", CALCULATE(COUNTROWS('Answers'), ISBLANK('Respondent'[Town]))), 'Respondent'[Town], ASC) ORDER BY 'Respondent'[Town] ASC
+table of columns of many values: fast scans 7 passes 8 blocks 800 values 1244987 rows 425594 steps 183908 one_by_one 0 bytes 9574916
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Respondent'[Label], 'Question'[Label], "a0", [Total Weight 4]), 'Respondent'[Label], ASC, 'Question'[Label], ASC) ORDER BY 'Respondent'[Label] ASC, 'Question'[Label] ASC
+table of columns of many values: fast scans 10 passes 14 blocks 842 values 1335399 rows 625594 steps 790848 one_by_one 0 bytes 30857646
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Respondent'[Label], 'Panel'[Label], "a0", [Total Weight 4]), 'Respondent'[Label], ASC, 'Panel'[Label], ASC) ORDER BY 'Respondent'[Label] ASC, 'Panel'[Label] ASC
+a measure for a few rows of a large table: fast scans 1 passes 2 blocks 196 values 400000 rows 225594 steps 105042 one_by_one 30 bytes 4183642
+    EVALUATE ROW("a0", CONCATENATEX(TOPN(30, 'Respondent', [Total Weight 4]), 'Respondent'[Town] & [Total Weight 4], ","))
+combinations counted, with blanks: fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 35198 one_by_one 0 bytes 644198
+    EVALUATE SUMMARIZECOLUMNS('Question'[Label], "a0", COUNTROWS(SUMMARIZE('Answers', 'Answers'[Channel], 'Answers'[Comment]))) ORDER BY 'Question'[Label]
+
+== orders seed 1 rows 200000
+
+two facts: fast scans 2 passes 5 blocks 295 values 602048 rows 300000 steps 37801 one_by_one 0 bytes 1112036
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Product'[Brand], "a0", [Total Value 3], "a1", [Total Parcels 4]), 'Product'[Brand], ASC) ORDER BY 'Product'[Brand] ASC
+detail rows: fast scans 0 passes 0 blocks 0 values 0 rows 0 steps 6 one_by_one 0 bytes 17060
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Order lines'[Mode]), 'Order lines'[Mode], ASC) ORDER BY 'Order lines'[Mode] ASC
+SUMX of an IF: fast scans 1 passes 3 blocks 294 values 600180 rows 200000 steps 27348 one_by_one 140 bytes 271079
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monatsnummer], "a0", SUMX('Order lines', IF('Order lines'[Units] > 0.08, 'Order lines'[Value], 0))), 'Kalender'[Monatsnummer], ASC) ORDER BY 'Kalender'[Monatsnummer] ASC
+filter on a measure: fast scans 3 passes 6 blocks 512 values 1032811 rows 419230 steps 58902 one_by_one 0 bytes 2106354
+    DEFINE VAR __F0 = FILTER(KEEPFILTERS(SUMMARIZECOLUMNS('Product'[Brand], "v", COUNTROWS('Order lines'))), [v] > 666) EVALUATE TOPN(502, SUMMARIZECOLUMNS('Product'[Brand], 'Customer'[Segment], __F0, "a0", [Total Value 3]), 'Product'[Brand], ASC, 'Customer'[Segment], ASC) ORDER BY 'Product'[Brand] ASC, 'Customer'[Segment] ASC
+not blank: fast scans 2 passes 3 blocks 216 values 438460 rows 219230 steps 51573 one_by_one 0 bytes 439154
+    DEFINE VAR __F0 = FILTER(KEEPFILTERS(VALUES('Product'[Range])), NOT(ISBLANK('Product'[Range]))) EVALUATE TOPN(502, SUMMARIZECOLUMNS('Product'[Range], __F0, "a0", [Total Value 3]), 'Product'[Range], ASC) ORDER BY 'Product'[Range] ASC
+last year: fast scans 1 passes 2 blocks 196 values 400000 rows 202556 steps 17142 one_by_one 0 bytes 1095332
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Jahr], "a0", [Total Value 3], "a1", CALCULATE([Total Value 3], SAMEPERIODLASTYEAR('Kalender'[Tag]))), 'Kalender'[Jahr], ASC) ORDER BY 'Kalender'[Jahr] ASC
+by three columns: fast scans 4 passes 7 blocks 305 values 621267 rows 266929 steps 100296 one_by_one 0 bytes 18260258
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Customer'[Segment], 'Customer'[Label], "a0", [Total Value 3]), 'Customer'[Segment], ASC, 'Customer'[Label], ASC) ORDER BY 'Customer'[Segment] ASC, 'Customer'[Label] ASC
+SUMX of a product: fast scans 1 passes 3 blocks 294 values 600280 rows 200000 steps 27348 one_by_one 140 bytes 367245
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monatsnummer], "a0", SUMX('Order lines', 'Order lines'[Value] * 'Order lines'[Units])), 'Kalender'[Monatsnummer], ASC) ORDER BY 'Kalender'[Monatsnummer] ASC
+table by many values, largest first: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 158858 one_by_one 0 bytes 3842291
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Customer'[Label], "a0", [Total Value 3], "a1", COUNTROWS('Order lines')), [a0], DESC, 'Customer'[Label], ASC) ORDER BY [a0] DESC, 'Customer'[Label] ASC
+average per member: fast scans 1 passes 3 blocks 294 values 600000 rows 200000 steps 178869 one_by_one 0 bytes 3355980
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Jahr], "a0", AVERAGEX(VALUES('Order lines'[Product id]), CALCULATE([Total Value 3]))), 'Kalender'[Jahr], ASC) ORDER BY 'Kalender'[Jahr] ASC
+by four columns: fast scans 3 passes 6 blocks 210 values 428672 rows 100000 steps 166530 one_by_one 0 bytes 19490511
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Shipments'[Mode], 'Product'[Label], "a0", [Total Parcels 4]), 'Shipments'[Mode], ASC, 'Product'[Label], ASC) ORDER BY 'Shipments'[Mode] ASC, 'Product'[Label] ASC
+SUMX with RELATED: fast scans 0 passes 3 blocks 52 values 52046 rows 0 steps 32820 one_by_one 0 bytes 792459
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Product'[Range], "a0", SUMX('Returns', 'Returns'[Value] * RELATED('Product'[Unit cost]))), 'Product'[Range], ASC) ORDER BY 'Product'[Range] ASC
+last value of the month: fast scans 2 passes 3 blocks 27 values 52554 rows 35888 steps 14968 one_by_one 0 bytes 1071356
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monat], "a0", CALCULATE([Total Returned 5], LASTNONBLANK('Kalender'[Tag], CALCULATE(COUNTROWS('Returns'))))), 'Kalender'[Monat], ASC) ORDER BY 'Kalender'[Monat] ASC
+table of columns of many values: fast scans 7 passes 10 blocks 929 values 1483286 rows 419230 steps 164552 one_by_one 0 bytes 9238119
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Product'[Label], 'Customer'[City], "a0", [Total Units 3]), 'Product'[Label], ASC, 'Customer'[City], ASC) ORDER BY 'Product'[Label] ASC, 'Customer'[City] ASC
+
+== staff seed 1 rows 200000
+
+under a parent: general scans 4 passes 8 blocks 505 values 963394 rows 409000 steps 79286 one_by_one 9000 bytes 5140256
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monatsnummer], "a0", [Total Cost 2], "a1", CALCULATE([Total Cost 2], FILTER('Staff', PATHCONTAINS('Staff'[Path], 4)))), 'Kalender'[Monatsnummer], ASC) ORDER BY 'Kalender'[Monatsnummer] ASC
+last value of the month: fast scans 2 passes 3 blocks 294 values 602557 rows 402557 steps 63329 one_by_one 0 bytes 1071047
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monat], "a0", CALCULATE([Total Hours 2], LASTNONBLANK('Kalender'[Tag], CALCULATE(COUNTROWS('Timesheets'))))), 'Kalender'[Monat], ASC) ORDER BY 'Kalender'[Monat] ASC
+filter on a measure: fast scans 3 passes 6 blocks 480 values 927256 rows 402557 steps 70619 one_by_one 0 bytes 3987340
+    DEFINE VAR __F0 = FILTER(KEEPFILTERS(SUMMARIZECOLUMNS('Kalender'[Monat], "v", COUNTROWS('Timesheets'))), [v] > 2409) EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monat], 'Staff'[Level 4], __F0, "a0", [Total Cost 2]), 'Kalender'[Monat], ASC, 'Staff'[Level 4], ASC) ORDER BY 'Kalender'[Monat] ASC, 'Staff'[Level 4] ASC
+table by many values, largest first: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 43000 one_by_one 0 bytes 1676214
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Staff'[Label], "a0", [Total Hours 2], "a1", COUNTROWS('Timesheets')), [a0], DESC, 'Staff'[Label], ASC) ORDER BY [a0] DESC, 'Staff'[Label] ASC
+by three columns: fast scans 2 passes 6 blocks 299 values 607162 rows 202557 steps 27504 one_by_one 0 bytes 1099750
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Staff'[Level 2], 'Kalender'[Monatsnummer], 'Kalender'[Jahr], "a0", [Total Hours 2]), 'Staff'[Level 2], ASC, 'Kalender'[Monatsnummer], ASC, 'Kalender'[Jahr], ASC) ORDER BY 'Staff'[Level 2] ASC, 'Kalender'[Monatsnummer] ASC, 'Kalender'[Jahr] ASC
+distinct count by month: fast scans 1 passes 2 blocks 196 values 400000 rows 200000 steps 25168 one_by_one 0 bytes 242055
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monat], "a0", DISTINCTCOUNT('Timesheets'[Staff id])), 'Kalender'[Monat], ASC) ORDER BY 'Kalender'[Monat] ASC
+matrix with its totals: fast scans 1 passes 4 blocks 295 values 602048 rows 200000 steps 27211 one_by_one 0 bytes 2037337
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Staff'[Level 2], "T0", 'Kalender'[Monat], "T1"), "a0", [Total Cost 2]), [T0], DESC, 'Staff'[Level 2], ASC, [T1], DESC, 'Kalender'[Monat], ASC) ORDER BY [T0] DESC, 'Staff'[Level 2] ASC, [T1] DESC, 'Kalender'[Monat] ASC
+top 10 filter: fast scans 3 passes 6 blocks 598 values 641618 rows 409000 steps 55478 one_by_one 10 bytes 3714455
+    DEFINE VAR __F0 = TREATAS(SELECTCOLUMNS(TOPN(10, SUMMARIZECOLUMNS('Staff'[Level 4], "v", [Total Hours 2]), [v], DESC, 'Staff'[Level 4], ASC), "k", 'Staff'[Level 4]), 'Staff'[Level 4]) EVALUATE TOPN(502, SUMMARIZECOLUMNS('Staff'[Level 4], 'Kalender'[Monat], __F0, "a0", [Total Hours 2]), 'Staff'[Level 4], ASC, 'Kalender'[Monat], ASC) ORDER BY 'Staff'[Level 4] ASC, 'Kalender'[Monat] ASC
+year to date: fast scans 1 passes 2 blocks 196 values 400000 rows 202557 steps 13611 one_by_one 0 bytes 1308865
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Kalender'[Monat], "a0", [Total Hours 2], "a1", TOTALYTD([Total Hours 2], 'Kalender'[Tag])), 'Kalender'[Monat], ASC) ORDER BY 'Kalender'[Monat] ASC
+SUMX of an IF: fast scans 0 passes 7 blocks 632 values 650176 rows 0 steps 427386 one_by_one 0 bytes 5816687
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Timesheets'[Project], "a0", SUMX('Timesheets', IF('Timesheets'[Hours] > 6, 'Timesheets'[Cost], 0))), 'Timesheets'[Project], ASC) ORDER BY 'Timesheets'[Project] ASC
+table of columns of many values: fast scans 6 passes 7 blocks 221 values 445002 rows 209000 steps 44126 one_by_one 0 bytes 3911203
+    EVALUATE TOPN(502, SUMMARIZECOLUMNS('Staff'[Label], 'Staff'[Level 3], "a0", [Total Hours 2]), 'Staff'[Label], ASC, 'Staff'[Level 3], ASC) ORDER BY 'Staff'[Label] ASC, 'Staff'[Level 3] ASC

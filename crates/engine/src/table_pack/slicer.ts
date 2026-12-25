@@ -4,13 +4,14 @@
 // TypeScript twin of crates/render/src/chart_pack/slicer.rs.
 "use strict";
 
-import { PAD, circle, dressed, fit, line, lookOfInput, optBool, optColor, optEnum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
+import { MAX_ROWS } from "./runtime/cuts";
+import { PAD, circle, dressed, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
 import { Kept } from "./runtime/direction";
 import { Look, color, onColor, pushCard, tile } from "./runtime/style";
 import { BAR, Drawn, firstOf, heading, lineOf, optsOf, say, scrollBar, valueText, whole, zone } from "./parts";
 
 /** Most items read, and most characters of a search. */
-export const MAX_ITEMS = 30000;
+export const MAX_ITEMS = MAX_ROWS;
 export const MAX_SEARCH = 200;
 /** A check box's side, and the space between two buttons. */
 const BOX = 14;
@@ -89,6 +90,12 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
     const it = optsOf(o, "item", k.name, k.label);
     const size = it.set.size;
     const ink = optColor(o, "itemFill", color(k, 0));
+    const inkOn = optColor(o, "itemChosenText", "");
+    const back = optColor(o, "itemBack", "");
+    const edge = optColor(o, "itemEdge", k.text);
+    // the space between two items, and above and below an item's text
+    const gap = optNum(o, "itemGap", 0, 40, buttons ? GAP : 0);
+    const pad = optNum(o, "itemPadding", 0, 60, buttons ? 16 : 14);
     const all = itemsOf(input);
     const named = (input && Array.isArray(input.selected) ? input.selected : []).slice(0, MAX_ITEMS).map(itemKey);
     const chosen = new Set<string>(respelled(named, all.map((i) => i.key)));
@@ -143,14 +150,14 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
         return { label: x.label, state: isOn(x) ? 1 : 0, row: x.row };
     };
     let c = 1;
-    const pitch = buttons ? size + 16 + GAP : size + 14;
+    const pitch = size + pad + gap;
     const inner = w - 2 * PAD;
     if (buttons) {
         c = whole(o.slicerColumns, 50, 0);
-        c = Math.min(c === 0 ? Math.max(Math.floor((inner + GAP) / (BUTTON_W + GAP)), 1) : c, n);
+        c = Math.min(c === 0 ? Math.max(Math.floor((inner + gap) / (BUTTON_W + gap)), 1) : c, n);
     }
     const total = Math.ceil(n / c);
-    const vis = Math.min(Math.max(Math.floor((room + (buttons ? GAP : 0)) / pitch), 1), total);
+    const vis = Math.min(Math.max(Math.floor((room + gap) / pitch), 1), total);
     const width = vis < total ? w - PAD - BAR : inner;
     const from = firstOf(Math.floor(whole(input.first, 1e9, 0) / c), total, vis);
     for (let i = from * c; i < Math.min((from + vis) * c, n); i++) {
@@ -158,19 +165,19 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
         const row = Math.floor(i / c) - from;
         const at = out.prims.length;
         if (buttons) {
-            const bw = (width - GAP * (c - 1)) / c;
+            const bw = (width - gap * (c - 1)) / c;
             if (!(bw >= 6)) {
                 return out;
             }
-            const p = tile(k, PAD + (i % c) * (bw + GAP), y + row * pitch, bw, pitch - GAP, e.state === 1 ? ink : k.surface, 6, false);
-            p.stroke = e.state === 0 ? k.text : ink;
+            const p = tile(k, PAD + (i % c) * (bw + gap), y + row * pitch, bw, pitch - gap, e.state === 1 ? ink : back !== "" ? back : k.surface, 6, false);
+            p.stroke = e.state === 0 ? edge : ink;
             p.sw = e.state === 2 ? 2 : 1;
             out.prims.push(p);
             const s = fit(e.label, size, bw - 12);
             if (s !== "") {
-                const t = dressed(text(PAD + (i % c) * (bw + GAP) + bw / 2, y + row * pitch + (pitch - GAP) / 2, s, size, k.label, "middle"), it);
+                const t = dressed(text(PAD + (i % c) * (bw + gap) + bw / 2, y + row * pitch + (pitch - gap) / 2, s, size, k.label, "middle"), it);
                 if (e.state === 1) {
-                    t.fill = onColor(k, ink, ink);
+                    t.fill = inkOn !== "" ? inkOn : onColor(k, ink, ink);
                 }
                 out.prims.push(t);
             }
@@ -178,12 +185,21 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
             continue;
         }
         out.prims.push(zone(0, y + row * pitch, PAD + width, pitch));
-        const cy = y + row * pitch + pitch / 2;
+        const cy = y + row * pitch + (pitch - gap) / 2;
+        if (back !== "") {
+            const b = rect(PAD - 4, y + row * pitch, width + 4, pitch - gap, back, 1);
+            b.role = "band";
+            out.prims.push(b);
+        }
         const marks = box(out, kept, k, PAD + 1, cy - BOX / 2, e.state, single, ink);
         const s = fit(e.label, size, width - BOX - 10);
         const t = out.prims.length;
         if (s !== "") {
-            out.prims.push(dressed(text(PAD + BOX + 9, cy, s, size, k.label, "start"), it));
+            const l = dressed(text(PAD + BOX + 9, cy, s, size, k.label, "start"), it);
+            if (e.state === 1 && inkOn !== "") {
+                l.fill = inkOn;
+            }
+            out.prims.push(l);
         }
         out.hits.push({ row: e.row, prim: at, with: s !== "" ? [t] : [], marks, part: i < lead ? "all" : "item", item: i, state: e.state, label: e.label });
     }

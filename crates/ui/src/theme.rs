@@ -159,7 +159,7 @@ impl Tokens {
             err_soft: rgb(0xfde7e9),
             err_text: rgb(0xa4262c),
             warn: rgb(0xa94f07),
-            ok: rgb(0x157a6e),
+            ok: rgb(0x147065),
             live: TEAL,
             syn_keyword: rgb(0x0b57d0),
             syn_function: rgb(0x7a3e9d),
@@ -205,7 +205,7 @@ impl Tokens {
             err_soft: rgba(0xff6b6b, 33),
             err_text: rgb(0xff8a8a),
             warn: rgb(0xf59e4b),
-            ok: rgb(0x3cc2b0),
+            ok: rgb(0x4bd0bd),
             live: TEAL,
             syn_keyword: rgb(0x6cb6ff),
             syn_function: rgb(0xd2a8ff),
@@ -333,7 +333,7 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     v.widgets.active.bg_stroke = Stroke::new(1.0, t.ring);
     v.widgets.open.weak_bg_fill = t.pressed;
     v.widgets.open.bg_fill = t.pressed;
-    v.widgets.open.bg_stroke = Stroke::NONE;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, t.border);
     v.window_shadow = egui::epaint::Shadow {
         offset: [0, 4],
         blur: 18,

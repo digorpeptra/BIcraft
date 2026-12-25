@@ -478,7 +478,7 @@ fn the_renderer_turns_every_layout_as_the_typescript_does() {
         "var out = JSON.parse(fs.readFileSync(process.argv[3], 'utf8')).map(function (c) {
            var i = c.input;
            if (c.family === 'pack') { var o = P.layout(c.kind, i.data, i.w, i.h); return { prims: o.prims, hits: o.hits, legend: o.legend }; }
-           if (c.family === 'bvis') { var M = B[c.kind]; return M.turn(M.layout(M.dataFromJson(i.data), i.opts, i.w, i.h, { units: [], hits: [] }), i.opts, '', i.w); }
+           if (c.family === 'bvis') { var M = B[c.kind]; return M.turn(M.layoutSaid(M.layout, M.dataFromJson(i.data), i.opts, i.w, i.h, { units: [], hits: [] }), i.opts, '', i.w); }
            var hits = [];
            var prims = S.layout(S.parse(i.spec), S.dataFromJson(i.data), i.w, i.h, hits);
            return [prims, hits.filter(function (h) { return typeof h.x === 'number'; }).map(function (h) { return [h.x, h.y]; })];

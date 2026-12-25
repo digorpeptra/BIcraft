@@ -323,6 +323,9 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                 );
                 if narrow {
                     format!("SUM(CAST({} AS bigint))", ident(&c.name))
+                } else if q.wide_sums && matches!(c.ty.remote(), Ok((RemoteType::Int64, _))) {
+                    // a sum of `bigint` past one is an error
+                    format!("SUM(CAST({} AS decimal(38, 0)))", ident(&c.name))
                 } else {
                     format!("SUM({})", ident(&c.name))
                 }
@@ -335,6 +338,12 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                 let kind = e
                     .kind(&|c| remote.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which overflow nothing
+                let kind = if q.wide_sums && kind == RowKind::Whole {
+                    RowKind::Double
+                } else {
+                    kind
+                };
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
                     (RowKind::Double, _) => format!("CAST({} AS float)", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
@@ -573,6 +582,24 @@ mod tests {
         }
     }
 
+    /// M adds whole numbers as doubles: a sum past 64 bits is no error.
+    #[test]
+    fn wide_sums_are_decimals() {
+        let cols = vec![col(Q, &[0x7F]), col("k", &[0x38])];
+        let q = RemoteQuery {
+            group: Some(grouping(&["k"])),
+            wide_sums: true,
+            ..Default::default()
+        };
+        let sql = select(&q, "[dbo].[T]", &cols).unwrap();
+        assert!(
+            sql.contains("SUM(CAST([q]]ty] AS decimal(38, 0))) AS [s]"),
+            "{sql}"
+        );
+        let sql = select(&q, "[dbo].[T]", &[col(Q, &[0x38]), col("k", &[0x38])]).unwrap();
+        assert!(sql.contains("SUM(CAST([q]]ty] AS bigint)) AS [s]"), "{sql}");
+    }
+
     #[test]
     fn grouped_statements() {
         // int (sums as bigint), bigint, a key
@@ -666,6 +693,8 @@ mod tests {
             union: Vec::new(),
             having: vec![],
             join_limits: vec![],
+            wide_sums: false,
+            ..Default::default()
         };
         assert_eq!(
             select(&q, "[db].[dbo].[T]", &cols).unwrap(),

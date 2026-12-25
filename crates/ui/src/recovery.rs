@@ -189,7 +189,7 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -40.0))
         .show(ctx, |ui| {
-            ui.set_width(440.0);
+            widgets::dialog_width(ui, 440.0);
             widgets::dialog_body(ui, "bicraft-recovery-body", |ui| {
             ui.label(crate::tr!(l, "BIcraft kept edits to “{label}” that were not saved (the app or the tab closed before a save).", "BIcraft a gardé des modifications de “{label}” qui n'ont pas été enregistrées (l'application ou l'onglet s'est fermé avant un enregistrement).", label = clip(&label, 80)));
             ui.add_space(4.0);
@@ -309,12 +309,15 @@ pub fn answer(app: &mut App, what: &'static str, r: Result<Value, String>) {
                         .to_string();
                 }
                 Err(e) => {
-                    app.error = Some(crate::tr!(
+                    let text = crate::tr!(
                         l,
                         "✕ Automatic save: {error}",
                         "✕ Enregistrement automatique : {error}",
                         error = clip(&e, 500)
-                    ));
+                    );
+                    // it goes with the next save that succeeds, automatic or not
+                    app.failed = Some((crate::actions::file_save().id, text.clone()));
+                    app.error = Some(text);
                 }
             }
         }

@@ -164,6 +164,24 @@ fn spark_over_http_credentials_then_navigator_preview_load_and_refresh() {
     );
 }
 
+/// The documented view by database of Spark's Navigator was refused as an unknown parameter (G476).
+#[test]
+fn sparks_navigator_lists_by_database_when_asked() {
+    let srv = fake_server(Mode::Http);
+    let server = srv.server();
+    let mut s = session();
+    credentials(&mut s, "spark", &srv);
+    let p = json!({"kind": "spark", "server": server, "protocol": "http", "hierarchical": true});
+    let nav = run(&mut s, "source.navigate", p);
+    assert_eq!(nav["hierarchical"], true, "{nav}");
+    let m = nav["items"][0]["m"].as_str().unwrap_or_default();
+    assert!(m.contains("HierarchicalNavigation=true"), "{nav}");
+    // the other kinds do not take it
+    let other = json!({"kind": "impala", "server": server, "hierarchical": true});
+    let e = s.execute("source.navigate", &other).unwrap_err().to_string();
+    assert!(e.contains("taken by kind spark"), "{e}");
+}
+
 #[test]
 fn impala_credentials_then_navigator_preview_load_and_refresh() {
     let srv = fake_server(Mode::Sasl);

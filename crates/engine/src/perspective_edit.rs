@@ -37,6 +37,17 @@ fn index(m: &SemanticModel, name: &str) -> Option<usize> {
     })
 }
 
+fn missing(m: &SemanticModel, name: &str) -> String {
+    crate::not_found::with_names(
+        format!("no perspective named {}", crate::not_found::quoted(name)),
+        name,
+        "perspectives",
+        perspectives(m)
+            .iter()
+            .filter_map(|p| p.get("name").and_then(Value::as_str)),
+    )
+}
+
 /// The names of `t[key]` the model has (canonical case), from a list of strings.
 fn resolve(given: Option<&Value>, have: &[String], what: &str, table: &str) -> Result<Vec<String>, String> {
     let Some(given) = given else {
@@ -156,15 +167,17 @@ fn counts(tables: &[Value]) -> Value {
 }
 
 fn list_mut(m: &mut SemanticModel) -> Result<&mut Vec<Value>, String> {
-    let v = m
-        .extra
-        .entry("perspectives")
-        .or_insert_with(|| Value::Array(Vec::new()));
+    model_list(m, "perspectives")
+}
+
+/// The list `key` of the model's JSON, created when absent.
+pub(crate) fn model_list<'m>(m: &'m mut SemanticModel, key: &str) -> Result<&'m mut Vec<Value>, String> {
+    let v = m.extra.entry(key).or_insert_with(|| Value::Array(Vec::new()));
     if !v.is_array() {
         *v = Value::Array(Vec::new());
     }
     v.as_array_mut()
-        .ok_or_else(|| "internal: perspectives is not a list".to_string())
+        .ok_or_else(|| format!("internal: {key} is not a list"))
 }
 
 /// `perspective.add`.
@@ -217,7 +230,7 @@ pub(crate) fn perspective_set(s: &mut Session, p: &Value) -> Result<Value, Strin
         return Err("perspective.set needs at least one of `new_name`, `description`, `tables`".into());
     }
     apply(s, p, |m| {
-        let i = index(m, name).ok_or_else(|| format!("no perspective named `{name}`"))?;
+        let i = index(m, name).ok_or_else(|| missing(m, name))?;
         if let Some(n) = new_name
             && let Some(j) = index(m, n)
             && j != i
@@ -273,7 +286,7 @@ pub(crate) fn perspective_remove(s: &mut Session, p: &Value) -> Result<Value, St
     allow(p, &["name"])?;
     let name = str_param(p, "name")?;
     apply(s, p, |m| {
-        let i = index(m, name).ok_or_else(|| format!("no perspective named `{name}`"))?;
+        let i = index(m, name).ok_or_else(|| missing(m, name))?;
         let list = list_mut(m)?;
         let gone = list.remove(i);
         if list.is_empty() {

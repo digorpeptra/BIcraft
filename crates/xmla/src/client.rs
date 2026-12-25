@@ -52,17 +52,18 @@ impl Client {
             tls_config = tls_config.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
         }
         let tls = endpoint.tls && settings.encrypt;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .https_only(tls)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_connect(Some(settings.connect_timeout))
-            .timeout_global(Some(settings.command_timeout))
-            .tls_config(tls_config.build())
-            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = bicraft_data::reach::http_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .https_only(tls)
+                .max_redirects(0)
+                .proxy(None)
+                .timeout_connect(Some(settings.connect_timeout))
+                .timeout_global(Some(settings.command_timeout))
+                .tls_config(tls_config.build())
+                .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+                .build(),
+        );
         Self {
             agent,
             url: endpoint.url(tls),

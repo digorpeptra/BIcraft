@@ -20,6 +20,7 @@ const READ: &[&str] = &[
     "query.extract_previous",
     "query.convert_parameter",
     "query.create_function",
+    "query.functions",
     "query.rename",
     "query.dependencies",
     "session.revision",
@@ -51,6 +52,7 @@ const READ: &[&str] = &[
     "relationship.list",
     "translation.list",
     "model.storage_stats",
+    "model.data_state",
     "dax.validate",
     "dax.validate_query",
     "role.check_filter",
@@ -105,15 +107,19 @@ const READ_UNLESS: &[(&str, &[&str])] = &[
     ("visual.export_data", &["out"]),
     ("translations.export", &["out"]),
     ("model.document", &["out"]),
+    // who edits adds a map: a reader names no file of the workspace
+    ("shape_map.properties", &["path"]),
     ("file.merge", &["out", "report"]),
     ("query.preview", &["allow_connectors"]),
     ("query.folding", &["allow_connectors"]),
     ("query.native", &["allow_connectors"]),
     ("query.diagnose", &["allow_connectors"]),
     ("query.profile", &["allow_connectors"]),
+    ("query.column_from_examples", &["allow_connectors"]),
     ("query.check", &["allow_connectors"]),
     ("query.step_diff", &["allow_connectors"]),
     ("query.expand_columns", &["allow_connectors"]),
+    ("query.detect_types", &["allow_connectors"]),
     (
         "source.navigate",
         &["server", "url", "connection_string", "script"],
@@ -130,8 +136,9 @@ const OPENS: &[&str] = &["file.open"];
 /// this test until it is classified here (and, if readable, in its row of `commands.rs`).
 #[rustfmt::skip]
 const MUTATING: &[&str] = &[
-    "file.set_cache_abf", "file.save", "file.save_as", "file.convert", "file.redact", "file.open_in_desktop", "objects.import",
+    "file.set_cache_abf", "file.take_changes", "file.save", "file.save_as", "file.convert", "file.redact", "file.open_in_desktop", "objects.import",
     // the Performance analyzer: the shared session's recording, editors only
+    "query.start_diagnostics", "query.stop_diagnostics", "query.diagnostics",
     "perf.results", "perf.start", "perf.refresh", "perf.stop", "perf.clear", "perf.render", "perf.export",
     "project.new", "model.new", "template.new", "model.set", "model.set_annotation", "table.set_annotation",
     "column.set_annotation", "measure.set_annotation", "column.remove_variation", "model.remove_unused",
@@ -169,8 +176,9 @@ const MUTATING: &[&str] = &[
     "bookmark.group", "bookmark.ungroup", "bookmark.rename_group", "bookmark.apply",
     "slicer.set_sync",
     "report.rebind", "report.remove_reference", "visual.fix_query_refs", "parameter.fix_field",
-    "source.load", "source.credentials", "source.sign_in", "source.sign_out", "source.privacy", "source.firewall", "table.enter_data", "query.apply",
+    "source.load", "source.credentials", "source.sign_in", "source.sign_out", "source.proxy", "source.privacy", "source.firewall", "table.enter_data", "query.apply",
     "query_group.add", "query_group.rename", "query_group.remove", "query_group.order", "query.set_group", "query.move", "query.set_load", "query.set_refresh", "model.refresh_schema",
+    "model.forget_data",
     "dax.set_queries",
     // opens connections to the sources for the session (DirectQuery): editors only
     "view.set_direct_query",

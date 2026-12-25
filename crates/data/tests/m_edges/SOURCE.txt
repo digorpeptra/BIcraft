@@ -1,0 +1,5 @@
+Written by BIcraft's maintainers: calls of Power Query library functions at their edges and the answers they
+must give (cases.txt), read by crates/data/src/m/tests_edges.rs. The answers were worked out by hand from each
+function's public reference page (https://learn.microsoft.com/powerquery-m/<name, dots as dashes>) and the M
+language specification, not by an engine; the expressions and values are our own. The few answers the pages do
+not give are listed in docs/formats/data-sources.md, *Functions at their edges*.

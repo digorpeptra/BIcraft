@@ -14,7 +14,7 @@ fn key() -> EmbedKey {
 }
 
 /// The roles server of [`roles_config`]'s shape with an owner, embedding on (or off).
-fn embed_config(t: &Tokens, owner: &str, embedding: bool) -> HttpConfig {
+pub(super) fn embed_config(t: &Tokens, owner: &str, embedding: bool) -> HttpConfig {
     let mut c = AuthConfig::default();
     let entries: Vec<Value> = [("ed", &t.editor), ("re", &t.reader), ("ow", &owner.to_string())]
         .iter()
@@ -94,7 +94,7 @@ fn only_the_embed_page_may_be_framed_and_only_by_the_allowed_origins() {
 }
 
 /// `POST /w/a/view/embed-token` as `auth`.
-fn ask_token(a: SocketAddr, auth: &str, body: &Value) -> Response {
+pub(super) fn ask_token(a: SocketAddr, auth: &str, body: &Value) -> Response {
     request(
         a,
         "POST",
@@ -105,7 +105,7 @@ fn ask_token(a: SocketAddr, auth: &str, body: &Value) -> Response {
 }
 
 /// The document view an embed token opens (`POST api/session` with no body).
-fn embed_view(a: SocketAddr, token: &str) -> Page {
+pub(super) fn embed_view(a: SocketAddr, token: &str) -> Page {
     let r = session(a, &bearer(token));
     assert_eq!(r.status, 200, "{}", r.text());
     let j = r.json();
@@ -273,6 +273,41 @@ fn embed_tokens_open_their_report_for_a_reader_under_their_roles() {
             r.text()
         );
     }
+}
+
+/// A frame is not told where the model's tables are read from: neither by the age of the rows the
+/// project keeps nor elsewhere. A reader who signs in is.
+#[test]
+fn a_frame_is_not_told_the_sources_of_the_projects_rows() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-sources");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    shop(a, &t.editor);
+    let source = "hr-payroll.internal.example";
+    let m = format!("let Source = OData.Feed(\"https://{source}/odata/\") in Source");
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Pay", "partition": {"source_type": "m", "expression": m}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Pay", "name": "Id", "data_type": "string"}),
+        ),
+        ("file.save", json!({})),
+    ] {
+        run(a, &t.editor, id, p);
+    }
+    let auth = bearer(&t.reader);
+    let snap = state(a, &auth, &page(a, &auth));
+    let told = &snap["model"]["data_state"]["sources"];
+    assert!(told.to_string().contains(source), "{told}");
+    let token = signed(&key(), "shop.pbip", &[], None);
+    let snap = state(a, &bearer(&token), &embed_view(a, &token));
+    assert!(snap["model"]["tables"].to_string().contains("Pay"));
+    assert!(!snap.to_string().contains(source), "{snap}");
 }
 
 /// Every route of the server under a reader's embed token: its view's, and the status anything else
@@ -681,8 +716,8 @@ fn an_embed_views_event_stream_ends_when_its_token_expires() {
     let server = start(&dir, embed_config(&t, &ow, true));
     let a = server.addr();
     roles_shop(a, &t.editor);
-    let now = embed::now_secs();
     let token = |life: u64| {
+        let now = embed::now_secs();
         embed::sign_payload(
             &key(),
             &json!({"v": 1, "ws": "a", "file": "roles.pbip", "access": "reader", "iat": now,
@@ -703,9 +738,13 @@ fn an_embed_views_event_stream_ends_when_its_token_expires() {
         .unwrap();
         (s, p)
     };
-    let (short, long) = (token(8), token(600));
+    let start = std::time::Instant::now();
+    let (mut lasts, _) = open(&token(600));
+    // several times what this machine takes to open a view, so that it opens before its token's end
+    let life = 3 + 4 * start.elapsed().as_secs();
+    let ends_at = embed::now_secs() + life;
+    let short = token(life);
     let (mut ends, p) = open(&short);
-    let (mut lasts, _) = open(&long);
     // whether the stream has ended by now
     let ended = |s: &mut std::net::TcpStream| {
         let mut buf = [0u8; 4096];
@@ -717,7 +756,10 @@ fn an_embed_views_event_stream_ends_when_its_token_expires() {
             }
         }
     };
-    assert!(!ended(&mut ends), "ended before its token's expiry");
+    assert!(
+        !ended(&mut ends) || embed::now_secs() >= ends_at,
+        "ended before its token's expiry"
+    );
     let start = std::time::Instant::now();
     while !ended(&mut ends) {
         assert!(start.elapsed().as_secs() < 40, "the stream outlives its token");
@@ -953,6 +995,20 @@ fn a_frame_exports_only_what_its_token_allows() {
     let server = start(&dir, embed_config(&t, &ow, true));
     let a = server.addr();
     let card_name = roles_shop(a, &t.editor);
+    run(
+        a,
+        &t.editor,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 120, "y": 0, "width": 300, "height": 200,
+               "fields": [{"role": "Category", "field": "Sales[Email]"}, {"role": "Y", "field": "[Total]"}]}),
+    );
+    run(a, &t.editor, "file.save", json!({}));
+    // the values a PDF's structure gives beside its charts
+    let values = |f: &Response| -> Vec<String> {
+        let info = bicraft_render::pdf_read::inspect(&f.body).unwrap();
+        let cells = info.structure.into_iter().filter(|n| n.role == "TD");
+        cells.filter_map(|n| n.said).collect()
+    };
     // a frame whose token was issued with `export` (under `roles`): its bearer line and view
     let frame = |roles: &[&str], export: Value| {
         let mut body = json!({"file": "roles.pbip", "model_roles": roles});
@@ -1009,11 +1065,17 @@ fn a_frame_exports_only_what_its_token_allows() {
     let (auth, p) = frame(&["East"], json!(["pdf"]));
     let f = file(&auth, &p, export(&auth, &p, &pdf_of));
     assert!(f.body.starts_with(b"%PDF-"), "{}", f.status);
+    assert!(values(&f).is_empty(), "{:?}", values(&f));
     let print = json!({"action": "print", "page": "Main"});
     assert_eq!(export(&auth, &p, &print).status, 200);
     for action in [&data_of].into_iter().chain(&others) {
         assert_eq!(export(&auth, &p, action).status, 403, "{action}");
     }
+
+    // both: the PDF gives its charts' values, those of the token's role
+    let (auth, p) = frame(&["East"], json!(["pdf", "data"]));
+    let f = file(&auth, &p, export(&auth, &p, &pdf_of));
+    assert_eq!(values(&f), ["50", "100"]);
 
     // the list says what each token allows; anything else is refused when the token is made
     let list = listed(a, &bearer(&ow)).json();

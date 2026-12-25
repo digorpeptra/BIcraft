@@ -1,0 +1,1 @@
+{"version":1,"logins":[{"sha256":"edb36dc18a8d039a83034c5456b7148386502e201f1f1e4e92885063e6b1e45c","workspace":"sales","identity":{"mode":"token","issuer":null,"subject":"rd","email":null,"groups":[],"roles":["reader"],"scopes":[]},"credential":"3b1e50cf8aa333164ce12c4a22218eedb31e6ab07f0eb96b5ae90b6b0a7823b5","expires":1798118660,"idle_until":1798082664}]}

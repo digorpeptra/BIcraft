@@ -65,15 +65,20 @@ pub(super) fn sort(
     Ok(())
 }
 
+/// The visual `visual` of page `page` of the data report.
+fn visual_named<'r>(
+    data: &'r mut Report,
+    page: &str,
+    visual: &str,
+) -> Option<&'r mut bicraft_report::Visual> {
+    let p = data.pages.iter_mut().find(|p| p.name == page)?;
+    p.visuals.iter_mut().find(|v| v.name == visual)
+}
+
 /// The data report's visuals take the reader's sorts.
 pub(super) fn apply_sorts(view: &Interactions, data: &mut Report) {
     for ((pg, vn), sorts) in &view.sorts {
-        if let Some(v) = data
-            .pages
-            .iter_mut()
-            .find(|p| &p.name == pg)
-            .and_then(|p| p.visuals.iter_mut().find(|v| &v.name == vn))
-        {
+        if let Some(v) = visual_named(data, pg, vn) {
             crate::visual_props::put_sort(v, sorts);
         }
     }
@@ -230,12 +235,7 @@ pub(super) fn tree_toggle(
 /// The data report's organization charts take the reader's toggled nodes.
 pub(super) fn apply_nodes(view: &Interactions, data: &mut Report) {
     for ((pg, vn), list) in &view.nodes {
-        if let Some(v) = data
-            .pages
-            .iter_mut()
-            .find(|p| &p.name == pg)
-            .and_then(|p| p.visuals.iter_mut().find(|v| &v.name == vn))
-        {
+        if let Some(v) = visual_named(data, pg, vn) {
             crate::chart_pack::put_toggled(v, list);
         }
     }
@@ -317,12 +317,7 @@ pub(super) fn gantt_toggle(
 /// The data report's Gantts take the reader's expanded and collapsed categories.
 pub(super) fn apply_gantt(view: &Interactions, data: &mut Report) {
     for ((pg, vn), list) in &view.gantt {
-        if let Some(v) = data
-            .pages
-            .iter_mut()
-            .find(|p| &p.name == pg)
-            .and_then(|p| p.visuals.iter_mut().find(|v| &v.name == vn))
-        {
+        if let Some(v) = visual_named(data, pg, vn) {
             let rows: Vec<Value> = list
                 .iter()
                 .map(|(path, collapsed)| json!({"path": path, "collapsed": collapsed}))

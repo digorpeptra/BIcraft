@@ -36,6 +36,8 @@ const LABEL_X: f32 = 44.0;
 const LABEL_PAD: f32 = 18.0;
 const ITEM_H: f32 = 40.0;
 const BACK_H: f32 = 46.0;
+/// A page narrower than this may not hold its columns.
+const PAGE_NARROW: f32 = 760.0;
 /// The widest a page's content grows.
 const CONTENT_W: f32 = 1100.0;
 /// Most rows a list draws (the search narrows the rest).
@@ -234,7 +236,7 @@ impl Task {
         match self {
             Task::SaveAs => l.t("Save a copy as", "Enregistrer sous"),
             Task::Convert => l.t("Convert to another format", "Convertir dans un autre format"),
-            Task::Pdf => l.t("Export to PDF", "Exporter au format PDF"),
+            Task::Pdf => l.t("Export to PDF", "Exporter en PDF"),
             Task::Print => l.t("Print", "Imprimer"),
             Task::Render => l.t("Render the page to PNG", "Rendre la page en PNG"),
             Task::Data => l.t("Export data setting", "Paramètre d'export des données"),
@@ -265,8 +267,6 @@ pub struct Backstage {
     pub page: Page,
     pub place: Place,
     pub task: Task,
-    /// Keyboard focus in the side menu (an index into [`entries`]).
-    pub focus: Option<usize>,
     /// Search text of Home and Open.
     pub query: String,
     /// Convert: the target format (an id of [`CONVERT_FORMATS`]).
@@ -276,6 +276,8 @@ pub struct Backstage {
     pub target: String,
     /// New project: the name being typed (the dialog is open).
     pub new_name: Option<String>,
+    /// Its box takes the focus at the next frame.
+    pub new_name_focus: bool,
     /// New from a template: the template picked.
     pub template: Option<PathBuf>,
     /// New › Report templates: the category shown (`None`: all; [`crate::template_gallery`]).
@@ -306,11 +308,11 @@ impl Backstage {
             page,
             place: Place::Recent,
             task: Task::SaveAs,
-            focus: None,
             query: String::new(),
             format: "pbix",
             target: String::new(),
             new_name: None,
+            new_name_focus: false,
             template: None,
             template_category: None,
             pdf_pages: "all",
@@ -374,56 +376,54 @@ fn act(app: &mut App, ctx: &egui::Context, bs: &mut Backstage, nav: Nav) -> Opti
     }
 }
 
+/// The widget of the side menu's entry `i`.
+fn entry_id(i: usize) -> egui::Id {
+    egui::Id::unique("bicraft-backstage-entry").with(i)
+}
+
+/// The side menu's entry the keyboard enters the File view on: the page shown.
+pub fn nav_id(app: &App, bs: &Backstage) -> Option<egui::Id> {
+    entries(app.has_doc(), app.caps().quit)
+        .iter()
+        .position(|x| *x == Nav::Page(bs.page))
+        .map(entry_id)
+}
+
 /// The File view's own keys: Escape goes back to the document; Up and Down walk the side menu (a
-/// page shows as soon as it has the focus); Enter or Space runs the focused action. True when the
-/// key was used.
+/// page shows as soon as it has the focus). True when the key was used.
 pub fn key(app: &mut App, ctx: &egui::Context, key: Key) -> bool {
     let has_doc = app.has_doc();
     let all = entries(has_doc, app.caps().quit);
-    let Some(mut bs) = app.backstage.take() else {
+    if key == Key::Escape {
+        if has_doc {
+            app.backstage = None;
+        }
+        return has_doc;
+    }
+    let focused = ctx.memory(|m| m.focused());
+    let on = (0..all.len()).find(|i| focused == Some(entry_id(*i)));
+    let Some(bs) = app.backstage.as_mut() else {
         return false;
     };
-    let used = match key {
-        Key::Escape if has_doc => {
-            app.backstage = None;
-            return true;
-        }
-        Key::ArrowDown | Key::ArrowUp => {
-            let n = all.len().max(1);
-            let cur = bs
-                .focus
-                .or_else(|| all.iter().position(|x| *x == Nav::Page(bs.page)));
-            let next = match (cur, key == Key::ArrowDown) {
-                (None, _) => 0,
-                (Some(i), true) => (i + 1) % n,
-                (Some(i), false) => (i + n - 1) % n,
-            };
-            bs.focus = Some(next);
-            if let Some(Nav::Page(p)) = all.get(next) {
-                bs.go(*p);
-            }
-            true
-        }
-        Key::Enter | Key::Space => match bs.focus.and_then(|i| all.get(i)).copied() {
-            Some(nav) => {
-                match act(app, ctx, &mut bs, nav) {
-                    None if has_doc => {
-                        app.backstage = None;
-                        return true;
-                    }
-                    None => {}
-                    Some(p) => bs.go(p),
-                }
-                true
-            }
-            None => false,
-        },
-        _ => false,
-    };
-    if app.backstage.is_none() {
-        app.backstage = Some(bs);
+    // the arrows move the focus of any other control as they do everywhere
+    if !matches!(key, Key::ArrowDown | Key::ArrowUp) || (on.is_none() && focused.is_some()) {
+        return false;
     }
-    used
+    let n = all.len().max(1);
+    let cur = on.or_else(|| all.iter().position(|x| *x == Nav::Page(bs.page)));
+    let next = match (cur, key == Key::ArrowDown) {
+        (None, _) => 0,
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+    };
+    ctx.memory_mut(|m| {
+        m.request_focus(entry_id(next));
+        m.move_focus(egui::FocusDirection::None);
+    });
+    if let Some(Nav::Page(p)) = all.get(next) {
+        bs.go(*p);
+    }
+    true
 }
 
 /// Draws the File view in place of the ribbon, the document and the status bar.
@@ -438,10 +438,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if !has_doc && bs.page.needs_doc() {
         bs.page = Page::Home;
     }
+    // no status bar here to say the window's messages
+    crate::reading::said(app, ui);
     let mut out = Outcome::default();
     let all = entries(has_doc, app.caps().quit);
     let nav_w = nav_width(ui.ctx(), &all, l);
-    egui::Panel::left("bicraft-backstage-nav")
+    let menu = egui::Panel::left("bicraft-backstage-nav")
         .exact_size(nav_w)
         .resizable(false)
         .frame(egui::Frame::NONE.fill(t.chrome))
@@ -473,7 +475,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     separator(ui, &t, nav_w);
                 }
                 if nav_item(ui, *nav, &bs, i, &t, l, nav_w).clicked() {
-                    bs.focus = None;
                     match act(app, ui.ctx(), &mut bs, *nav) {
                         None => out.close = true,
                         Some(p) => out.page = Some(p),
@@ -481,10 +482,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
-    egui::CentralPanel::default()
+    let page = egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(t.card))
         .show(ui, |ui| {
-            egui::ScrollArea::vertical()
+            // in a narrow window what cannot wrap scrolls sideways
+            let page_w = ui.available_width();
+            let narrow = page_w < PAGE_NARROW;
+            egui::ScrollArea::new([narrow, true])
                 .id_salt("bicraft-backstage-page")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -496,7 +500,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             bottom: 32,
                         })
                         .show(ui, |ui| {
-                            ui.set_max_width(ui.available_width().min(CONTENT_W));
+                            ui.set_max_width((page_w - 84.0).min(CONTENT_W));
                             if bs.page != Page::Home {
                                 ui.label(
                                     RichText::new(bs.page.label(l))
@@ -506,7 +510,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 ui.add_space(16.0);
                             }
                             if let Some(e) = app.error.clone() {
-                                if widgets::error_bar(ui, &e, l.t("Close", "Fermer")) {
+                                if widgets::error_bar(ui, "file", &e, l.t("Close", "Fermer")) {
                                     app.error = None;
                                 }
                                 ui.add_space(8.0);
@@ -521,6 +525,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         });
                 });
         });
+    use crate::keyboard::{Section, section};
+    section(app, ui, Section::File, menu.response.rect);
+    section(app, ui, Section::Main, page.response.rect);
     new_dialog(app, ui.ctx(), &mut bs);
     if let Some(page) = out.page {
         bs.go(page);
@@ -560,7 +567,8 @@ fn nav_item(
     l: Lang,
     width: f32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, ITEM_H), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(width, ITEM_H));
+    let resp = ui.interact(rect, entry_id(index), Sense::click());
     let selected = nav == Nav::Page(bs.page);
     let label = nav.label(l);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
@@ -569,12 +577,11 @@ fn nav_item(
     if resp.hovered() {
         p.rect_filled(row, CornerRadius::same(4), t.hover);
     }
-    if bs.focus == Some(index) || selected {
-        let ink = if bs.focus == Some(index) { t.text } else { t.border };
+    if selected {
         p.rect_stroke(
             row,
             CornerRadius::same(4),
-            Stroke::new(1.0, ink),
+            Stroke::new(1.0, t.border),
             StrokeKind::Inside,
         );
     }
@@ -650,7 +657,7 @@ fn search(ui: &mut Ui, query: &mut String, hint: &str, width: f32) {
         crate::text_box::TextEdit::singleline(query)
             .hint_text(hint)
             .char_limit(200)
-            .desired_width(width),
+            .desired_width(width.min(ui.available_width())),
     )
     .accessible_name(hint);
 }
@@ -700,21 +707,25 @@ pub fn fmt_date(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `12.3 MB` for a byte count.
-pub fn fmt_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
+/// `12.3 MB` for a byte count, `12,3 Mo` in French.
+pub fn fmt_bytes(n: u64, l: Lang) -> String {
+    if n < 1024 {
+        return crate::trn!(l, n, ["{n} byte", "{n} bytes"], ["{n} octet", "{n} octets"]);
+    }
+    let units = [
+        l.t("{size} KB", "{size} Ko"),
+        l.t("{size} MB", "{size} Mo"),
+        l.t("{size} GB", "{size} Go"),
+        l.t("{size} TB", "{size} To"),
+    ];
+    let mut v = n as f64 / 1024.0;
     let mut u = 0usize;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
+    while v >= 1024.0 && u + 1 < units.len() {
         v /= 1024.0;
         u += 1;
     }
-    let unit = UNITS.get(u).copied().unwrap_or("bytes");
-    if u == 0 {
-        format!("{n} {unit}")
-    } else {
-        format!("{v:.1} {unit}")
-    }
+    let size = l.decimals(format!("{v:.1}"));
+    crate::i18n::fill(units.get(u).copied().unwrap_or("{size}"), &[("size", &size)])
 }
 
 /// A file's format badge: the file icon with its format written under it (never colour alone).
@@ -966,6 +977,8 @@ fn task_row(ui: &mut Ui, icon: Icon, button: &str, title: &str, detail: &str, en
         ui.add_space(12.0);
         ui.vertical(|ui| {
             ui.add_space(4.0);
+            // wrapped in a narrow window
+            ui.set_max_width(ui.available_width().max(80.0));
             ui.label(RichText::new(title).font(theme::font(15.0)).color(t.text));
             if !detail.is_empty() {
                 dim(ui, detail);
@@ -1061,32 +1074,53 @@ pub(crate) fn placement_line(p: &bicraft_env::Placement, l: Lang) -> Option<Stri
     }
 }
 
+/// The room of what stands beside a page's list: in a narrow window it keeps enough to be read,
+/// and the page scrolls sideways.
+fn beside_list(ui: &mut Ui) {
+    ui.set_max_width(ui.available_width().max(320.0));
+}
+
+/// The interface's language: its name and the list ([`language::picker`]).
+fn language_row(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    let (system, kept) = (Lang::from_tag(&app.system_tag), app.prefs.language.clone());
+    let r = ui.scope(|ui| {
+        ui.horizontal(|ui| {
+            let name = ui.label(RichText::new(l.t("Language", "Langue")).color(t.text));
+            language::picker(ui, "bicraft-start-language", &name, l, &kept, system)
+        })
+        .inner
+    });
+    if let (_, Some(tag)) = r.inner {
+        app.set_language(&tag);
+    }
+}
+
 /// Home: the BIcraft mark, New (a blank PBIP project, or one from a template report), Open and
 /// Connect, the recent files with a search box, then the built-in report templates. The same page is the start screen.
 fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let caps = app.shell.caps;
+    // the language beside the mark, or under it in a narrow window
+    let beside = ui.available_width() > 520.0;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
         theme::paint_logo(ui.painter(), r);
         ui.add_space(6.0);
         ui.label(RichText::new("BIcraft").font(theme::bold(26.0)).color(t.text));
+        if !beside {
+            return;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (system, kept) = (Lang::from_tag(&app.system_tag), app.prefs.language.clone());
             // laid out from the right: the list, then its name on its left
-            let r = ui.scope(|ui| {
-                ui.horizontal(|ui| {
-                    let name = ui.label(RichText::new(l.t("Language", "Langue")).color(t.text));
-                    language::picker(ui, "bicraft-start-language", &name, l, &kept, system)
-                })
-                .inner
-            });
-            if let (_, Some(tag)) = r.inner {
-                app.set_language(&tag);
-            }
+            language_row(app, ui);
         });
     });
+    if !beside {
+        language_row(app, ui);
+    }
     // only what goes wrong: where a portable copy keeps its settings is in Options
     if matches!(
         app.shell.placement,
@@ -1102,6 +1136,7 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
         if new_tile(ui, l.t("Blank report", "Rapport vide"), false).clicked() {
             bs.template = None;
             bs.new_name = Some(l.t("Report", "Rapport").to_string());
+            bs.new_name_focus = true;
         }
         // a template report (.pbit) needs the Open dialog to pick it
         if caps.open_files && app.shell.pick_file.is_some() {
@@ -1119,6 +1154,7 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
                     .to_string();
                 bs.template = Some(p);
                 bs.new_name = Some(stem);
+                bs.new_name_focus = true;
             }
         }
     });
@@ -1188,15 +1224,16 @@ fn open_page(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
     let t = Tokens::of(app.prefs.theme);
     let caps = app.shell.caps;
     let workspace = app.workspace();
+    let list_w = 220.0;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(230.0);
+            ui.set_width(list_w + 10.0);
             if place_row(
                 ui,
                 Icon::File,
                 l.t("Recent", "Récents"),
                 bs.place == Place::Recent,
-                220.0,
+                list_w,
             )
             .clicked()
             {
@@ -1220,7 +1257,7 @@ fn open_page(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     Icon::Folder,
                     l.t("Browse", "Parcourir"),
                     bs.place == Place::Browse,
-                    220.0,
+                    list_w,
                 )
                 .on_hover_text(browse_tip)
                 .clicked()
@@ -1238,7 +1275,7 @@ fn open_page(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     Icon::Server,
                     l.t("Servers", "Serveurs"),
                     bs.place == Place::Servers,
-                    220.0,
+                    list_w,
                 )
                 .clicked()
             {
@@ -1250,23 +1287,47 @@ fn open_page(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
         ui.painter()
             .line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, t.separator));
         ui.add_space(24.0);
-        ui.vertical(|ui| match bs.place {
-            Place::Recent => {
-                search(
-                    ui,
-                    &mut bs.query,
-                    l.t("Search for a file", "Rechercher un fichier"),
-                    380.0,
-                );
-                ui.add_space(12.0);
-                heading(ui, l.t("Recent files", "Fichiers récents"));
-                let q = bs.query.clone();
-                recent_list(app, ui, &q, MAX_LIST_ROWS);
+        ui.vertical(|ui| {
+            beside_list(ui);
+            match bs.place {
+                Place::Recent => {
+                    search(
+                        ui,
+                        &mut bs.query,
+                        l.t("Search for a file", "Rechercher un fichier"),
+                        380.0,
+                    );
+                    ui.add_space(12.0);
+                    heading(ui, l.t("Recent files", "Fichiers récents"));
+                    let q = bs.query.clone();
+                    recent_list(app, ui, &q, MAX_LIST_ROWS);
+                }
+                Place::Browse => browse(app, ui, bs),
+                Place::Servers => servers(app, ui),
             }
-            Place::Browse => browse(app, ui, bs),
-            Place::Servers => servers(app, ui),
         });
     });
+}
+
+/// The reports of a workspace, for a reader whose view shows none yet (nobody has opened one on the
+/// server): the viewer has no File view to look for them in.
+pub fn reader_files(app: &mut App, ui: &mut Ui) {
+    let mut bs = match app.cmd.reader_files.take() {
+        Some(b) => b,
+        None => {
+            app.list_files();
+            Box::new(Backstage::browse())
+        }
+    };
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(40, 28))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-reader-files")
+                .auto_shrink([false, false])
+                .show(ui, |ui| browse(app, ui, &mut bs));
+        });
+    app.cmd.reader_files = Some(bs);
 }
 
 /// The browser's Browse: the server workspace's files (Power BI files first), with a search box.
@@ -1333,7 +1394,7 @@ fn browse(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
             theme::font(11.0),
             t.text_dim,
         );
-        let size = f.size.map(fmt_bytes).unwrap_or_default();
+        let size = f.size.map(|n| fmt_bytes(n, l)).unwrap_or_default();
         let date = f.modified.get(..10).unwrap_or("").to_string();
         p.text(
             pos2(rect.right() - 8.0, rect.center().y),
@@ -1467,11 +1528,17 @@ fn info(app: &mut App, ui: &mut Ui) {
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .and_then(package_size)
-        .map(fmt_bytes)
+        .map(|n| fmt_bytes(n, l))
         .unwrap_or_else(|| "—".into());
-    ui.horizontal_top(|ui| {
+    // the properties beside the actions, or under them in a narrow window
+    let layout = if ui.available_width() < 640.0 {
+        egui::Layout::top_down(egui::Align::Min)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Min)
+    };
+    ui.with_layout(layout, |ui| {
         ui.vertical(|ui| {
-            ui.set_width(420.0);
+            ui.set_width(420.0_f32.min(ui.available_width()));
             ui.label(
                 RichText::new(clip(if name.is_empty() { "—" } else { &name }, 80)).font(theme::bold(18.0)),
             );
@@ -1741,7 +1808,7 @@ fn target(app: &App, bs: &mut Backstage, ui: &mut Ui, default: &str, exts: &[&st
         let ok = crate::remote::safe_relative(bs.target.trim());
         if widgets::primary(
             ui,
-            l.t("Run", "Lancer"),
+            l.t("Run", "Exécuter"),
             ok,
             l.t(
                 "A workspace-relative name",
@@ -1776,11 +1843,12 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
             .iter()
             .any(|k| x.snap.pointer(&format!("/dirty/{k}")).and_then(Value::as_bool) == Some(true))
     });
+    let list_w = 280.0;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(270.0);
+            ui.set_width(list_w + 10.0);
             for task in Task::ALL {
-                if place_row(ui, task.icon(), task.label(l), bs.task == task, 260.0).clicked() && bs.task != task {
+                if place_row(ui, task.icon(), task.label(l), bs.task == task, list_w).clicked() && bs.task != task {
                     bs.task = task;
                     bs.target.clear();
                 }
@@ -1788,7 +1856,7 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
             for id in EXPORT_COMMANDS {
                 if crate::ribbon::state(app, id).is_ok()
                     && let Some(c) = crate::registry::find(id)
-                    && place_row(ui, c.icon(), c.text(l), false, 260.0).clicked()
+                    && place_row(ui, c.icon(), c.text(l), false, list_w).clicked()
                 {
                     let p = crate::ribbon::prefill(app, c, None);
                     crate::ribbon::invoke(app, id, p);
@@ -1802,18 +1870,21 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
             .line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, t.separator));
         ui.add_space(24.0);
         ui.vertical(|ui| {
+            beside_list(ui);
             ui.label(RichText::new(bs.task.label(l)).font(theme::bold(16.0)));
             ui.add_space(8.0);
             match bs.task {
                 Task::SaveAs => {
                     dim(ui, l.t(
-                        "Saves the model and the report, unsaved edits included, to a new file that becomes the open one.",
-                        "Enregistre le modèle et le rapport, modifications comprises, dans un nouveau fichier qui devient le fichier ouvert.",
+                        "Saves the model and the report, unsaved edits included, as a .pbix, .pbit, .pbip or .bim file: the type you choose. The new file becomes the open one.",
+                        "Enregistre le modèle et le rapport, modifications comprises, en fichier .pbix, .pbit, .pbip ou .bim : le type que vous choisissez. Le nouveau fichier devient le fichier ouvert.",
                     ));
                     ui.add_space(8.0);
                     let ext = path.rsplit_once('.').map_or("pbip", |(_, e)| e).to_ascii_lowercase();
                     let ext = if ["pbix", "pbit", "pbip", "bim"].contains(&ext.as_str()) { ext } else { "pbip".into() };
-                    if let Some(to) = target(app, bs, ui, &default_name(&path, &ext, " (copy)"), &["pbix", "pbit", "pbip", "bim"]) {
+                    // a project is saved in one file to send it or to open it in Power BI Desktop
+                    let (ext, suffix) = if ext == "pbip" { ("pbix".to_string(), "") } else { (ext, " (copy)") };
+                    if let Some(to) = target(app, bs, ui, &default_name(&path, &ext, suffix), &["pbix", "pbit", "pbip", "bim"]) {
                         app.run(actions::file_save_as(&to), Then::Output(Task::SaveAs.id()));
                     }
                 }
@@ -1901,6 +1972,10 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                         "Compares the saved file with another one through the model: tables, measures, pages, visuals.",
                         "Compare le fichier enregistré avec un autre à travers le modèle : tables, mesures, pages, visuels.",
                     ));
+                    dim(ui, l.t(
+                        "Open the older version and choose the newer one: + is what the newer one adds, - what it no longer has.",
+                        "Ouvrez la version la plus ancienne et choisissez la plus récente : + est ce que la plus récente ajoute, - ce qu'elle n'a plus.",
+                    ));
                     ui.add_space(8.0);
                     let other = if app.shell.pick_file.is_some() {
                         let go = widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !path.is_empty(), l.t("Save the file first.", "Enregistrez d'abord le fichier.")).clicked();
@@ -1930,7 +2005,7 @@ fn redact(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str, dirty: boo
     let t = Tokens::of(app.prefs.theme);
     dim(ui, l.t(
         "Writes a copy of the saved file for a bug report: connection strings, credentials, server and database names, file paths and URLs become placeholders (the same value always gets the same one). Every byte of the copy is checked; the open file is not touched.",
-        "Écrit une copie du fichier enregistré pour un rapport de bogue : chaînes de connexion, identifiants, noms de serveurs et de bases, chemins de fichiers et URL deviennent des valeurs de remplacement (une même valeur reçoit toujours la même). Chaque octet de la copie est vérifié ; le fichier ouvert n'est pas modifié.",
+        "Écrit une copie du fichier enregistré pour un rapport de bogue : chaînes de connexion, informations d'identification, noms de serveurs et de bases, chemins de fichiers et URL deviennent des valeurs de remplacement (une même valeur reçoit toujours la même). Chaque octet de la copie est vérifié ; le fichier ouvert n'est pas modifié.",
     ));
     if dirty {
         ui.label(
@@ -2268,12 +2343,12 @@ fn print(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
     let what = if app.shell.view_exports {
         l.t(
             "Exports the pages as you see them to a PDF, then opens your browser's print dialog on it (the PDF is downloaded when the browser cannot print it).",
-            "Exporte les pages telles que vous les voyez dans un PDF, puis ouvre dessus la boîte d'impression de votre navigateur (le PDF est téléchargé quand le navigateur ne peut pas l'imprimer).",
+            "Exporte les pages telles que vous les voyez dans un PDF, puis ouvre dessus la boîte de dialogue d'impression de votre navigateur (le PDF est téléchargé quand le navigateur ne peut pas l'imprimer).",
         )
     } else if browser {
         l.t(
             "Writes the pages to a PDF in the workspace, then opens your browser's print dialog on it.",
-            "Écrit les pages dans un PDF de l'espace de travail, puis ouvre dessus la boîte d'impression de votre navigateur.",
+            "Écrit les pages dans un PDF de l'espace de travail, puis ouvre dessus la boîte de dialogue d'impression de votre navigateur.",
         )
     } else {
         l.t(
@@ -2454,7 +2529,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(l.t("Running…", "En cours…"));
+                    ui.label(l.t("Running…", "Exécution…"));
                 });
             }
             Some(Err(e)) => {
@@ -2472,6 +2547,16 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                             .and_then(|p| p.get("out").or_else(|| p.get("path")))
                             .and_then(Value::as_str)
                             .map(str::to_string)
+                    })
+                    // Save a copy as: the file now open
+                    .or_else(|| match (task, &app.origin) {
+                        (Task::SaveAs, Some(_)) => app
+                            .loaded
+                            .as_ref()
+                            .and_then(|x| x.snap.pointer("/source/path"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        _ => None,
                     });
                 if let Some(text) = v.get("text").and_then(Value::as_str) {
                     let identical = v.get("identical").and_then(Value::as_bool) == Some(true);
@@ -2509,7 +2594,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                                 crate::tr!(
                                     l,
                                     "✓ Sent to your browser's print dialog: {n}",
-                                    "✓ Envoyé à la boîte d'impression de votre navigateur : {n}",
+                                    "✓ Envoyé à la boîte de dialogue d'impression de votre navigateur : {n}",
                                     n = clip(n, 300)
                                 )
                             }
@@ -2634,7 +2719,7 @@ fn redacted_text(v: &Value, l: Lang) -> String {
 /// The kinds of values `file.redact` replaces, in the order listed: (id, English, French).
 const REDACTED_KINDS: [(&str, &str, &str); 10] = [
     ("connection", "Connection strings", "Chaînes de connexion"),
-    ("credential", "Credentials", "Identifiants de connexion"),
+    ("credential", "Credentials", "Informations d'identification"),
     ("account", "Accounts", "Comptes"),
     ("server", "Servers", "Serveurs"),
     ("database", "Databases", "Bases de données"),
@@ -2692,6 +2777,7 @@ fn redacted_places(ui: &mut Ui, v: &Value, l: Lang) {
 /// New project: the name, then (desktop) the folder dialog; the project opens in a new tab.
 fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
     let l = app.lang;
+    let focus = std::mem::take(&mut bs.new_name_focus);
     let Some(name) = &mut bs.new_name else { return };
     let mut go = false;
     let mut cancel = crate::keyboard::escape(ctx);
@@ -2701,7 +2787,7 @@ fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
             "Nouveau projet à partir d'un modèle",
         )
     } else {
-        l.t("New PBIP project", "Nouveau projet PBIP")
+        l.t("New report", "Nouveau rapport")
     };
     egui::Window::new(title)
         .collapsible(false)
@@ -2718,6 +2804,9 @@ fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
                         ui.label(l.t("Project name", "Nom du projet")).id
                     },
                 );
+                if focus {
+                    crate::text_box::focus_next(ui.ctx());
+                }
                 ui.add(
                     crate::text_box::TextEdit::singleline(name)
                         .char_limit(100)
@@ -2729,8 +2818,8 @@ fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
             ui.label(
                 RichText::new(if app.shell.pick_folder.is_some() {
                     l.t(
-                        "Next, choose the folder it goes in.",
-                        "Ensuite, choisissez son dossier.",
+                        "It is saved as a project (.pbip) in the folder you choose next. File › Save As makes a .pbix of it.",
+                        "Il est enregistré en projet (.pbip) dans le dossier choisi ensuite. Fichier › Enregistrer sous en fait un .pbix.",
                     )
                 } else {
                     l.t(
@@ -2772,8 +2861,8 @@ pub fn valid_project_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 100
         && !s.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
-        && s != "."
-        && s != ".."
+        && !s.ends_with('.')
+        && !bicraft_env::files::is_device_name(s)
 }
 
 #[cfg(test)]
@@ -2803,11 +2892,13 @@ mod tests {
         assert_eq!(fmt_date(4_107_542_399), "2100-02-28");
         assert_eq!(fmt_date(4_107_542_400), "2100-03-01");
         assert!(!fmt_date(u64::MAX).is_empty());
-        assert_eq!(fmt_bytes(10), "10 bytes");
-        assert_eq!(fmt_bytes(1536), "1.5 KB");
-        assert!(fmt_bytes(u64::MAX).ends_with("TB"));
+        assert_eq!(fmt_bytes(10, Lang::En), "10 bytes");
+        assert_eq!(fmt_bytes(1536, Lang::En), "1.5 KB");
+        assert_eq!(fmt_bytes(1536, Lang::Fr), "1,5 Ko");
+        assert_eq!(fmt_bytes(1536, Lang::from_tag("de")), "1,5 KB");
+        assert!(fmt_bytes(u64::MAX, Lang::En).ends_with("TB"));
         assert!(valid_project_name("Sales 2026"));
-        for bad in ["", " ", "a/b", "a:b", "..", "a\u{7}b"] {
+        for bad in ["", " ", "a/b", "a:b", "..", "a\u{7}b", "x.", "aux.x"] {
             assert!(!valid_project_name(bad), "{bad:?}");
         }
         assert_eq!(default_name("C:/x/Sales.pbix", "pbip", ""), "Sales.pbip");

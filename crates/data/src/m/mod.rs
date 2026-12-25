@@ -16,6 +16,7 @@
 //! [`crate::Limits`].
 
 mod ast;
+pub mod by_example;
 mod catalog;
 mod check;
 mod coded;
@@ -27,11 +28,13 @@ mod decimal;
 mod described;
 pub mod entered;
 mod eval;
+mod fastcombine;
 mod fastcsv;
 mod fastdb;
 pub use fastcsv::Sink;
 mod fastexcel;
 mod fastjson;
+mod fastliteral;
 mod fastload;
 mod fastparquet;
 mod fastremote;
@@ -48,9 +51,11 @@ pub mod navigate;
 pub mod odbc_drivers;
 pub mod oledb_providers;
 mod packed;
+mod parquetwork;
 mod parser;
 mod remote;
 pub mod scan;
+pub mod signature;
 pub mod sources;
 pub mod step_names;
 pub mod steps;
@@ -59,14 +64,16 @@ pub mod transform_more;
 pub mod transform_parse;
 mod value;
 mod wire;
-pub use wire::{ColumnChunk, ColumnChunks, Handed, ValueWriter};
+pub mod workbooks;
+pub use wire::{ChunkMaker, ColumnChunk, ColumnChunks, Handed, MadeChunks, ValueWriter};
+mod written;
 mod xml;
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 pub use catalog::{LibraryName, identifier, library_name};
-pub use check::{Analysis, Reference, SyntaxError, analyze, analyze_all};
+pub use check::{Analysis, Call, Parameter, Reference, SyntaxError, analyze, analyze_all};
 pub use eval::reuse::{CANCELLED, Cancel, Report as StepReport, StepReuse, StepStore};
 pub use format::{FormatError, FormatOptions, MAX_INDENT_WIDTH, format};
 
@@ -102,7 +109,13 @@ pub fn load_m_with(expression: &str, opts: &SourceOptions) -> Result<TableData, 
     }
     let expr = expression.to_string();
     let opts = opts.clone();
-    on_eval_thread(move || evaluate(&expr, &opts))
+    on_eval_thread(move || {
+        let data = evaluate(&expr, &opts)?;
+        if let Some(trace) = &opts.trace {
+            trace.unread(data.columns().iter().map(|c| c.name.as_str()), &data.errors);
+        }
+        Ok(data)
+    })
 }
 
 /// A foreign key among the queries given to [`source_keys`], by their index: the query whose
@@ -253,24 +266,51 @@ fn chunked(
             .check_bytes(e.len(), &format!("M expression `{name}`"))?;
     }
     let opts = opts.clone();
+    let until = bicraft_env::deadline::until();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(EVAL_STACK)
             .spawn_scoped(scope, move || {
+                let _until = bicraft_env::deadline::set(until);
+                if let Some(literal) = fastliteral::load(expression, &opts, packed) {
+                    return literal.map(Chunked::Whole);
+                }
                 let (main, shared) = parsed(expression, &opts)?;
                 let mut interp = eval::Interp::new(&opts, shared.clone());
-                let mut counted = |t: crate::Chunk, _: &[usize]| sink(t);
+                let mut errors = Vec::new();
+                let mut counted = |t: crate::Chunk, more: &[usize]| {
+                    crate::tally(&mut errors, more);
+                    sink(t)
+                };
+                let told = |columns: &TableData, errors: &[usize]| {
+                    if let Some(trace) = &opts.trace {
+                        trace.unread(columns.columns().iter().map(|c| c.name.as_str()), errors);
+                    }
+                };
                 if let Some(r) = try_fast(&main, &mut interp, &opts, Some(&mut counted), packed) {
                     let (columns, rows) = r?;
+                    told(&columns, &errors);
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
                 // a connector's folded query streams too
                 let mut interp = eval::Interp::new(&opts, shared);
+                let mut errors = Vec::new();
+                let mut counted = |t: crate::Chunk, more: &[usize]| {
+                    crate::tally(&mut errors, more);
+                    sink(t)
+                };
                 match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))? {
-                    fastremote::Outcome::Streamed(columns, rows) => Ok(Chunked::Streamed { columns, rows }),
+                    fastremote::Outcome::Streamed(columns, rows) => {
+                        told(&columns, &errors);
+                        Ok(Chunked::Streamed { columns, rows })
+                    }
                     fastremote::Outcome::Whole(t) => {
+                        if let Some(trace) = &opts.trace {
+                            let kept = t.columns.iter().filter(|c| !unloaded(c));
+                            trace.unread(kept.map(|c| &*c.name), &error_counts(&t));
+                        }
                         to_chunk(&t, !opts.strict_errors, packed && !opts.by_rows).map(Chunked::Whole)
                     }
                 }
@@ -333,11 +373,13 @@ pub fn load_m_streamed_counting(
             .check_bytes(e.len(), &format!("M expression `{name}`"))?;
     }
     let opts = opts.clone();
+    let until = bicraft_env::deadline::until();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(EVAL_STACK)
             .spawn_scoped(scope, move || {
+                let _until = bicraft_env::deadline::set(until);
                 let (main, shared) = parsed(expression, &opts)?;
                 // nothing is kept: the rows are not capped
                 let mut streamed = opts.clone();
@@ -406,6 +448,7 @@ fn without_rows(d: &TableData) -> Result<TableData, Error> {
 
 /// The error values of each column of `t` that a load keeps.
 fn error_counts(t: &Table) -> Vec<usize> {
+    t.rows.read_whole();
     if let Some(cols) = t.rows.held_cols() {
         let errors = |c: &cols::Cells| {
             let odd = c.odd().iter().zip(c.odd_rows());
@@ -470,6 +513,16 @@ fn try_fast(
     if parquet.is_some() {
         return parquet;
     }
+    let combined = fastcombine::try_load_into(
+        main,
+        interp,
+        opts,
+        sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
+        packed,
+    );
+    if combined.is_some() {
+        return combined;
+    }
     let paths: [FastPath; 3] = [
         fastexcel::try_load_into,
         fastjson::try_load_into,
@@ -485,10 +538,14 @@ fn try_fast(
 fn on_eval_thread<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
+    let until = bicraft_env::deadline::until();
     let handle = std::thread::Builder::new()
         .name("bicraft-m".into())
         .stack_size(EVAL_STACK)
-        .spawn(f);
+        .spawn(move || {
+            let _until = bicraft_env::deadline::set(until);
+            f()
+        });
     match handle {
         Ok(h) => h
             .join()
@@ -691,7 +748,7 @@ fn flow_error(f: Flow) -> Error {
         Flow::Fatal(e) => e,
         Flow::Err(e) => Error::Evaluation {
             reason: e.reason.clone(),
-            message: e.message.clone(),
+            message: e.told(),
         },
     }
 }
@@ -732,6 +789,9 @@ fn evaluate_parsed(
 /// [`evaluate`], with or without the fast paths (`fastcsv` and the others, the steps on columns);
 /// the tests compare both.
 fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<TableData, Error> {
+    if fast && let Some(literal) = fastliteral::load(expression, opts, false) {
+        return literal.and_then(crate::Chunk::into_table);
+    }
     let (main, shared) = parsed(expression, opts)?;
     if fast {
         let mut interp = eval::Interp::new(opts, shared.clone());
@@ -870,7 +930,7 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
         }
         Value::Time(t) => CellValue::DateTime(convert::ticks_to_ole(0, *t)),
         Value::Duration(t) => CellValue::Real(convert::ticks_to_days(*t)),
-        Value::Error(e) => return Err(format!("{}: {}", e.reason, e.message)),
+        Value::Error(e) => return Err(format!("{}: {}", e.reason, e.told())),
         Value::QueryRef(_) => {
             return Err(
                 "a query of `#shared` or `#sections` that no step read cannot be loaded into a column".into(),
@@ -886,6 +946,7 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
 }
 
 fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
+    t.rows.read_whole();
     let shape = Shape::of(t)?;
     let mut columns = Vec::with_capacity(t.columns.len());
     for (ci, c) in t.columns.iter().enumerate().filter(|(_, c)| !unloaded(c)) {
@@ -895,6 +956,9 @@ fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
     let mut data = TableData::new(columns)?;
     data.set_date_kinds(shape.kinds);
     data.set_left_out(shape.left_out);
+    if errors_as_null {
+        data.set_errors(error_counts(t));
+    }
     Ok(data)
 }
 
@@ -970,14 +1034,7 @@ impl Shape {
             .columns
             .iter()
             .filter(|c| !unloaded(c))
-            .map(|c| match c.ty.kind {
-                Kind::Date => Some(crate::DateKind::Date),
-                Kind::Time => Some(crate::DateKind::Time),
-                Kind::DateTime => Some(crate::DateKind::DateTime),
-                Kind::DateTimeZone => Some(crate::DateKind::DateTimeZone),
-                Kind::Duration => Some(crate::DateKind::Duration),
-                _ => None,
-            })
+            .map(|c| c.ty.date_kind())
             .collect();
         Ok(Self { kinds, left_out })
     }
@@ -1040,11 +1097,15 @@ mod tests;
 #[cfg(test)]
 mod tests_access;
 #[cfg(test)]
+mod tests_archives;
+#[cfg(test)]
 mod tests_check;
 #[cfg(test)]
 mod tests_columns;
 #[cfg(test)]
 mod tests_connect;
+#[cfg(test)]
+mod tests_countries;
 #[cfg(test)]
 mod tests_criteria;
 #[cfg(test)]
@@ -1056,6 +1117,8 @@ mod tests_desktop;
 #[cfg(test)]
 mod tests_duckdb;
 #[cfg(test)]
+mod tests_edges;
+#[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]
 mod tests_fastdb;
@@ -1063,6 +1126,8 @@ mod tests_fastdb;
 mod tests_fastexcel;
 #[cfg(test)]
 mod tests_fastjson;
+#[cfg(test)]
+mod tests_fastliteral;
 #[cfg(test)]
 mod tests_firewall;
 #[cfg(test)]
@@ -1106,6 +1171,8 @@ mod tests_prefix;
 #[cfg(test)]
 mod tests_rdata;
 #[cfg(test)]
+mod tests_real_shapes;
+#[cfg(test)]
 mod tests_reference;
 #[cfg(test)]
 mod tests_reuse;
@@ -1133,3 +1200,11 @@ mod tests_text_args;
 mod tests_transform_more;
 #[cfg(test)]
 mod tests_web_page;
+#[cfg(test)]
+mod tests_workbook_files;
+#[cfg(test)]
+mod tests_workbooks;
+#[cfg(test)]
+mod tests_written;
+#[cfg(test)]
+mod tests_zones;

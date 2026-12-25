@@ -237,9 +237,10 @@ fn column(r: &mut Rng, name: &str, rows: usize) -> Pq {
                 .collect(),
         ),
     };
-    let encoding = match r.below(4) {
+    let encoding = match r.below(5) {
         0 => Encoding::Plain,
         1 | 2 => Encoding::Dictionary,
+        3 => Encoding::DictionaryFirst,
         // (of the kinds of values that have it)
         _ if ["Int32", "Int64"].contains(&format!("{:?}", c.phys).as_str()) => Encoding::Delta,
         _ => Encoding::Plain,
@@ -382,12 +383,24 @@ fn same(x: &CellValue, y: &CellValue) -> bool {
     }
 }
 
+/// The column of a Parquet file an error says cannot be read.
+fn damaged(e: &str) -> Option<&str> {
+    let (_, at) = e.split_once("Parquet file")?.1.split_once(": column '")?;
+    at.split_once('\'').map(|(c, _)| c)
+}
+
 /// The first difference of two loads.
 fn difference(slow: &Loaded, fast: &Loaded) -> Option<String> {
     let (a, b) = match (slow, fast) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(a), Err(b)) if a == b => return None,
+        // two damaged columns, one of them not read: each way names the first it met
+        (Err(a), Err(b)) if damaged(a).is_some() && damaged(b).is_some_and(|c| damaged(a) != Some(c)) => {
+            return None;
+        }
         (Err(a), Err(b)) => return Some(format!("by value {a}\n  packed   {b}")),
+        // damage in a binary column, which a load leaves out and does not read
+        (Err(a), Ok(b)) if damaged(a).is_some_and(|c| b.iter().all(|(n, _, _)| n != c)) => return None,
         (Err(a), Ok(_)) => return Some(format!("by value {a}\n  packed   loads")),
         (Ok(_), Err(b)) => return Some(format!("by value loads\n  packed   {b}")),
     };
@@ -444,7 +457,43 @@ fn options(r: &mut Rng, dir: &TempDir) -> SourceOptions {
     }
 }
 
+/// `source` with some of its columns chosen or removed, by names that are not all there now and then;
+/// the names left.
+fn choice(r: &mut Rng, names: &[String], source: String) -> (Vec<String>, String) {
+    let list = |names: &[String]| {
+        let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+        quoted.join(", ")
+    };
+    if names.is_empty() || !r.chance(25) {
+        return (names.to_vec(), source);
+    }
+    let mut some: Vec<String> = names.iter().filter(|_| r.chance(60)).cloned().collect();
+    if r.chance(50) {
+        some.reverse();
+    }
+    if r.chance(3) {
+        some.push(r.pick(&["C0", "C9"]).into());
+    }
+    if r.chance(50) {
+        let made = format!("Table.SelectColumns({source}, {{{}}})", list(&some));
+        (some, made)
+    } else {
+        let left = names.iter().filter(|n| !some.contains(n)).cloned().collect();
+        (
+            left,
+            format!("Table.RemoveColumns({source}, {{{}}})", list(&some)),
+        )
+    }
+}
+
+/// A type step over `source`, columns chosen before and after it now and then.
 fn types_step(r: &mut Rng, names: &[String], source: &str) -> String {
+    let (names, source) = choice(r, names, source.to_string());
+    let typed = typed(r, &names, &source);
+    choice(r, &names, typed).1
+}
+
+fn typed(r: &mut Rng, names: &[String], source: &str) -> String {
     let mut types: Vec<String> = Vec::new();
     for n in names {
         if r.chance(60) {
@@ -510,12 +559,25 @@ fn a_parquet_file_packed_is_the_one_read_value_by_value() {
             &names,
             &format!("Parquet.Document(File.Contents(\"{p}\"))"),
         );
-        if let Some(d) = compare(&mut r, &expr, &opts, &mut taken) {
+        if let Some(d) = compare(&mut r, &expr, &opts, &mut taken)
+            && !damage_unread(&path, &d)
+        {
             failures.push(format!("seed {seed}: {expr}\n  {d}"));
         }
         std::fs::remove_file(&path).unwrap();
     }
     settle(&failures, taken, cases);
+}
+
+/// Whether what the evaluator refuses in difference `d` is the damage of a binary column: a model has no
+/// such column, so the packed load does not read it (`Reader::open_some`) and goes on to the next ones.
+fn damage_unread(path: &std::path::Path, d: &str) -> bool {
+    let caps = super::lib::parquet::caps(&crate::Limits::default());
+    let file = bicraft_parquet::FileSource::open(path).unwrap();
+    let left = bicraft_parquet::Reader::open_some(file, &caps, &super::lib::parquet::loaded)
+        .map_or_else(|_| Vec::new(), |r| r.left());
+    let slow = d.split("\n  packed ").next().unwrap_or_default();
+    left.iter().any(|n| slow.contains(&format!("column '{n}': ")))
 }
 
 /// A field of a CSV file.
@@ -640,6 +702,84 @@ fn a_csv_file_packed_is_the_one_read_value_by_value() {
     settle(&failures, taken, cases);
 }
 
+/// Files put one after the other by `Table.Combine`, of columns that are the same more often than not, typed
+/// in each table or after them all.
+#[test]
+fn files_combined_and_packed_are_those_read_value_by_value() {
+    let cases = var("BICRAFT_FUZZ_CASES", 150);
+    let start = var("BICRAFT_FUZZ_SEED", 0xC03B_0001);
+    let dir = TempDir::new("same-combined");
+    let mut failures = Vec::new();
+    let mut taken = 0;
+    for case in 0..cases {
+        let seed = start.wrapping_add(case);
+        let mut r = Rng(seed);
+        let names: Vec<String> = (0..1 + r.below(3)).map(|i| format!("C{i}")).collect();
+        let csv = r.chance(50);
+        let of = |r: &mut Rng| -> Vec<String> { names.iter().map(|_| r.pick(STEPS).to_string()).collect() };
+        let types = of(&mut r);
+        let inside = r.chance(50);
+        let typed = |source: &str, types: &[String]| {
+            let ops = names.iter().zip(types).map(|(n, t)| format!("{{\"{n}\", {t}}}"));
+            let ops: Vec<String> = ops.collect();
+            format!("Table.TransformColumnTypes({source}, {{{}}})", ops.join(", "))
+        };
+        let mut steps = Vec::new();
+        let mut paths = Vec::new();
+        for k in 0..1 + r.below(4) {
+            let rows = r.pick(&[0usize, 1, 9, 70, 300]);
+            let mut own = names.clone();
+            if r.chance(4) {
+                own.reverse();
+            }
+            let path = dir.join(format!("f{case}-{k}"));
+            let p = path.to_string_lossy().replace('\\', "/");
+            let source = if csv {
+                let mut text = own.join(",") + "\n";
+                for _ in 0..rows {
+                    let fields: Vec<String> = (0..own.len()).map(|i| field(&mut r, i as u64 % 5)).collect();
+                    text.push_str(&(fields.join(",") + "\n"));
+                }
+                std::fs::write(&path, text).unwrap();
+                format!(
+                    "Table.PromoteHeaders(Csv.Document(File.Contents(\"{p}\"), [Delimiter = \",\", Encoding = 65001]))"
+                )
+            } else {
+                let mut f = File::new().group_rows(r.pick(&[33, 1000]));
+                for n in &own {
+                    f = f.column(column(&mut r, n, rows));
+                }
+                std::fs::write(&path, f.to_bytes()).unwrap();
+                format!("Parquet.Document(File.Contents(\"{p}\"))")
+            };
+            paths.push(path);
+            // now and then one table has types of its own
+            let own_types = if r.chance(4) { of(&mut r) } else { types.clone() };
+            let source = if inside {
+                typed(&source, &own_types)
+            } else {
+                source
+            };
+            steps.push(format!("    T{k} = {source}"));
+        }
+        let all: Vec<String> = (0..steps.len()).map(|k| format!("T{k}")).collect();
+        let mut last = format!("Table.Combine({{{}}})", all.join(", "));
+        if !inside && r.chance(95) {
+            last = typed(&last, &types);
+        }
+        let last = choice(&mut r, &names, last).1;
+        let expr = format!("let\n{},\n    Source = {last}\nin\n    Source", steps.join(",\n"));
+        let opts = options(&mut r, &dir);
+        if let Some(d) = compare(&mut r, &expr, &opts, &mut taken) {
+            failures.push(format!("seed {seed}: {expr}\n  {d}"));
+        }
+        for path in paths {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    settle(&failures, taken, cases);
+}
+
 /// Whether the failures and the loads packed are what `cases` cases must give.
 fn settle(failures: &[String], taken: usize, cases: u64) {
     println!("{taken} loads packed in {cases} cases");
@@ -729,7 +869,7 @@ fn a_json_file_packed_is_the_one_read_value_by_value() {
         let p = path.to_string_lossy().replace('\\', "/");
         let opts = options(&mut r, &dir);
         let source = format!("Table.FromRecords(Json.Document(File.Contents(\"{p}\")))");
-        let expr = types_step(&mut r, &names, &source);
+        let expr = typed(&mut r, &names, &source);
         if let Some(d) = compare(&mut r, &expr, &opts, &mut taken) {
             failures.push(format!("seed {seed}: {expr}\n  {d}"));
         }
@@ -878,7 +1018,7 @@ fn a_workbook_packed_is_the_one_read_value_by_value() {
         };
         let item = tests_fastexcel::query(&p, headers, key, promote, &[], None);
         // (the type step is of the query itself: the fast path reads the steps of one `let`)
-        let expr = match types_step(&mut r, &names, "Last") {
+        let expr = match typed(&mut r, &names, "Last") {
             t if t == "Last" => item.clone(),
             t => {
                 let (steps, last) = item.rsplit_once("\nin\n    ").unwrap();

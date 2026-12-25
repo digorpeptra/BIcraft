@@ -1,7 +1,7 @@
 //! The Model explorer's objects in the Properties pane (G61) through the accessibility tree
 //! (egui_kittest, no GPU): a calculation item, a role, a shared expression, a culture and a
 //! hierarchy are selected in the tree and edited by their engine commands; the search box; a
-//! layout tab's Add related tables and Remove from layout.
+//! layout tab's Add related tables and Remove from layout; a long tree lays out the rows in view.
 
 use bicraft_engine::Session;
 use egui::accesskit::Role;
@@ -652,4 +652,99 @@ fn the_card_options_are_kept_with_the_layout() {
         Some(json!({"diagram": "All tables", "related_on_top": true}))
     );
     assert_eq!(snap(&h, "/model/diagram/layouts/0/show_database"), json!(true));
+}
+
+/// 200 tables `T000`… of one column.
+fn long() -> Session {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Long"})).unwrap();
+    for i in 0..200 {
+        let t = format!("T{i:03}");
+        s.execute("table.add", &json!({"name": t})).unwrap();
+        s.execute(
+            "column.add",
+            &json!({"table": t, "name": "Key", "data_type": "int64"}),
+        )
+        .unwrap();
+    }
+    s.dirty = false;
+    s
+}
+
+/// The explorer's table rows laid out: their names and places, from the top.
+fn laid_out(h: &Harness<'static, App>) -> Vec<(String, egui::Rect)> {
+    let left = h.get_by_label("Search the model").rect().min.x;
+    let mut rows: Vec<(String, egui::Rect)> = h
+        .get_all_by_role(Role::Button)
+        .filter_map(|n| Some((n.accesskit_node().label()?, n.rect())))
+        .filter(|(name, r)| {
+            r.min.x >= left - 8.0 && name.strip_prefix('T').is_some_and(|k| k.parse::<u32>().is_ok())
+        })
+        .collect();
+    rows.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+    rows
+}
+
+/// A tree longer than its pane lays out the rows in view and a few more; Tab still goes from row
+/// to row past them, the tree following, and the wheel shows the others in their places.
+#[test]
+fn a_long_tree_lays_out_the_rows_in_view() {
+    let mut h = app_with("en-US", long);
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    let first = laid_out(&h);
+    assert_eq!(first.first().map(|r| r.0.as_str()), Some("T000"));
+    assert!(first.len() < 100, "{} rows laid out", first.len());
+    // Shift+click's run of rows still knows them all
+    assert_eq!(h.state().model_view.explorer.order.len(), 200);
+    let pitch = first[1].1.min.y - first[0].1.min.y;
+
+    h.get_all_by_label("T000")
+        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .unwrap()
+        .focus();
+    steps(&mut h, 2);
+    let screen = h.ctx.content_rect();
+    for i in 1..=first.len() + 20 {
+        h.key_press(egui::Key::Tab);
+        steps(&mut h, 3);
+        let name = format!("T{i:03}");
+        let id = h.ctx.memory(|m| m.focused()).expect("a focused row");
+        let on = laid_out(&h).into_iter().find(|r| r.0 == name);
+        let on = on.unwrap_or_else(|| panic!("{name} is not laid out")).1;
+        let focused = h.ctx.viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.rect));
+        assert_eq!(focused.map(|r| r.min), Some(on.min), "the focus is on {name}");
+        assert!(screen.contains_rect(on), "{name} is out of sight");
+    }
+
+    // by the wheel, far from the focused row: other rows, each at its own place
+    let rows = laid_out(&h);
+    let at = rows[rows.len() / 2].1;
+    h.hover_at(at.center());
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1.0e6),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    steps(&mut h, 40);
+    let mut last = laid_out(&h);
+    last.retain(|r| r.1.min.y > 0.0);
+    assert_eq!(last.last().map(|r| r.0.as_str()), Some("T199"));
+    let number = |r: &(String, egui::Rect)| r.0[1..].parse::<f32>().unwrap();
+    for r in &last {
+        let rows = number(&last[last.len() - 1]) - number(r);
+        assert!((last[last.len() - 1].1.min.y - r.1.min.y - rows * pitch).abs() < 1.0);
+    }
+    // the focused row, out of sight, keeps the focus: Tab goes on from it
+    h.key_press(egui::Key::Tab);
+    steps(&mut h, 3);
+    let next = format!("T{:03}", first.len() + 21);
+    let id = h.ctx.memory(|m| m.focused()).expect("the focus is lost");
+    let focused = h
+        .ctx
+        .viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.rect.min));
+    let on = laid_out(&h).into_iter().find(|r| r.0 == next).map(|r| r.1.min);
+    assert!(on.is_some() && focused == on, "the focus is not on {next}");
 }

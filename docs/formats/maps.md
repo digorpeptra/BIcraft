@@ -105,20 +105,39 @@ SHA-256 checked (format in xtask/src/geo_regions.rs, read by `crates/render/src/
   abbreviations (`TX`, `Tex.`), label point, outline. 4,583 areas of Natural Earth, and 56 regions
   that group them where people name those: the regions of France and Italy, the autonomous
   communities of Spain, Flanders and Wallonia, the four countries of the United Kingdom. The groups' codes
-  and names are our own table (no Japanese or Chinese names).
+  and names are our own table.
 - **Borders** are kept once and shared by the regions on both sides, so simplifying them (by at
   most 0.014°) leaves no gap between neighbours; islands under 0.0012 square degree are left out.
 - **Countries**: the 258 of the 1:10m Admin 0 table with their names in the same languages, so
   that small ones (Singapore, Malta) are placed and filled too.
 
-The browser app asks its server for this file and for the 1:50m layers when a map first needs
+### Towns and continents (2026-12-23)
+
+`crates/render/geo/ne_10m_places.bin` (236,014 bytes, 156,331 in gzip; provenance and SHA-256 in
+`crates/render/geo/SOURCE-places.txt`) holds Natural Earth's 1:10m populated places (public domain),
+7,342 of them (71 in France), made by `cargo xtask geo-bundle --places DIR` from the GeoJSON files, each
+SHA-256 checked (format in xtask/src/geo_places.rs, read by `crates/render/src/towns.rs`). They took the
+place of the 1,251 of the 1:50m list, all of them among these, which left `ne_50m_basemap.bin`.
+
+- **Towns**: name, state, country, position to 0.01°, `SCALERANK`, national capital, population in
+  thousands; other names in ASCII, English, French, German, Spanish and Portuguese (`Londres`,
+  `Mailand`), and in Japanese and Chinese for the 1,130 larger ones (`SCALERANK` 4 or less), found with
+  or without the word for city (`京都市`). A translation that is another place's own name, or the name
+  of the town's country (Mexico City in French), is left out.
+- **Continents**: the one Natural Earth gives each country (Russia in Europe, Turkey in Asia); the nine
+  islands it puts in open ocean follow the United Nations' M49 standard. The names, the place of a
+  continent's bubble and what a map of it shows are our own table (`crates/render/src/continents.rs`).
+  The parts of a European country overseas are of the continent they are on: French Guiana is filled
+  with South America.
+
+The browser app asks its server for these files and for the 1:50m layers when a map first needs
 them ([webui.md](../webui.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
 
 ### The open basemap's detailed layers (2026-11-24)
 
 By the maintainers' decision of 2026-11-24, BIcraft draws maps on a free, open basemap instead
-of depending on Bing. `crates/render/geo/ne_50m_basemap.bin` (329,555 bytes; provenance and
-SHA-256 in `crates/render/geo/SOURCE-50m.txt`) holds four Natural Earth 1:50m layers of the same
+of depending on Bing. `crates/render/geo/ne_50m_basemap.bin` (286,024 bytes; provenance and
+SHA-256 in `crates/render/geo/SOURCE-50m.txt`) holds three Natural Earth 1:50m layers of the same
 commit, each source SHA-256 checked, encoded by `cargo xtask geo-bundle --basemap DIR` (format
 documented in xtask/src/geo_bundle.rs), coordinates quantized to 0.01°:
 
@@ -127,13 +146,12 @@ documented in xtask/src/geo_bundle.rs), coordinates quantized to 0.01°:
 | Countries | `ne_50m_admin_0_countries.geojson` | `ISO_A3_EH` / `ISO_A3` / `ADM0_A3`, `ADMIN`, polygons | 242 |
 | Lakes | `ne_50m_lakes.geojson` | polygons | 411 |
 | Admin-1 boundaries | `ne_50m_admin_1_states_provinces_lines.geojson` (Australia, Brazil, Canada, China, India, Indonesia, Russia, South Africa, United States) | lines | 591 |
-| Populated places | `ne_50m_populated_places_simple.geojson` | `name`, `nameascii`, `adm0_a3`, `adm1name`, position, `scalerank`, `adm0cap`, `pop_max` | 1,251 |
 
 132,318 points in all. The binary and the browser app's wasm grow by about the file's size
 (estimated: `include_bytes!`; the 1:110m file stays, 41 KB). `crates/render/src/geo.rs` decodes
 it once (bounded reads; a damaged asset gives empty layers, test-checked), maps each 1:50m
 country to its 1:110m country (ISO alpha-3, else name) so a filled country is filled at both
-scales, and finds cities by name (`cities_named`; which one is meant is settled [below](#which-place-a-name-means)).
+scales. City names come from the [towns](#towns-and-continents-2026-12-23).
 
 **Online tiles: not done.** An opt-in tile server (an OpenStreetMap-style URL template) was
 considered and left out: the renderer is synchronous and below the layers that may use the
@@ -162,12 +180,12 @@ section writes to the file.
   - With Latitude and Longitude: bubbles, the view 15 % around the points (at least 6° across),
     sized by the square root of Size, coloured by Legend (legend at the top).
   - With Location only, each location is placed as [below](#which-place-a-name-means): its bubble
-    goes to the label point of the country or region, or to the city. The view is 5 % around the
+    goes to the label point of the country or region, to the city, or to the middle of the continent. The view is 5 % around the
     main land of the countries and regions named (mainland France without French Guiana), 15 %
     around cities alone and at least 6° across.
   - **Filled map**: the countries and regions its locations name are filled with their Legend
     colour (else the first data colour), each a polygon hit; the other regions of the same country
-    and level are outlined. Locations that are cities are bubbles.
+    and level are outlined. A continent fills its countries, as one area. Locations that are cities are bubbles.
   - **Places not found**: the bottom left of the map counts the locations that are on no place and
     those to check; its tooltip and the render note name them (10 of each, then how many more) and
     say why.
@@ -199,22 +217,28 @@ are matched without case, Latin accents or repeated spaces.
 
 1. **The data category** of the column (TMSL `dataCategory`) says what its texts are: `Country`
    only countries; `StateOrProvince` and `County` only regions; `City` only cities; `Address` and
-   `PostalCode` nothing that can be placed offline; `Continent` nothing (no outline is bundled).
+   `PostalCode` nothing that can be placed offline; `Continent` only continents, by name or two-letter
+   code (`EU`; elsewhere `NA` is Namibia).
    Columns of category `Latitude` and `Longitude` place the points when the wells of those names
    are empty.
 2. **What stands beside the name** must hold it: the upper levels of a hierarchy shown together (the
-   lowest one is the location), the members drilled into, a legend that is a country or a state
+   lowest one is the location; a continent among them only tells namesakes apart, as people do not all
+   put Russia on the same one, and a town elsewhere is marked to check), the members drilled into, a legend that is a country or a state
    (by its category, or because every value is a country), and the parts after a comma (`Portland,
    Oregon`, `Paris, TX, USA`). A code of the country alone is read too (`75` in France).
    A text beside it that is no known place is not taken into account, and the location is marked to check.
 3. **The rest of the column**, without a category: the kind (country, city, region) that explains
    the most names; for regions, the names of one country count together, so `Georgia` is the state
    among `Texas` and `Ohio`. Alone it is the country, marked to check.
-4. **Namesakes**: the country where most of the column's names are. If none leads, a city is the most
-   populous one and marked to check, and a region is not placed (`Punjab` alone). In one country, the
+4. **Namesakes**: the country where most of the column's names are. A town with less than a twentieth of
+   the people of its largest namesake does not count there, nor makes a doubt: London, Athens and Rome
+   are not three towns of the United States, and `London` alone is not to check for the one of Kentucky.
+   With four towns of Ontario it is Ontario's. If none leads, a city is the most populous one and marked to check
+   when another is of its size, and a region is not placed (`Punjab` alone). In one country, the
    level most names are of (Madrid the province among provinces), else the wider one.
 
-A name found nowhere is counted as not found: `Paris` beside `Texas` is not put in France.
+A name found nowhere is counted as not found: `Paris` beside `Texas` (not in Natural Earth's list) is not
+put in France.
 
 ## Map keys
 
@@ -224,6 +248,11 @@ A name found nowhere is counted as not found: `Paris` beside `Texas` is not put 
   areas have each, how many values it takes and three of them (40 properties at most);
 - `matching`: the visual's distinct locations, how many match an area, those that do not and those that
   several areas have (20 of each), the areas and how many have data; null without data.
+
+`shape_map.properties` gives the same `properties` before the map is added, and writes nothing: each with
+`matched`, how many of the visual's locations are one of its values (without a map in its parameters,
+those of the map the visual has). The app's Add a map type form lists them under Property to match as
+soon as it names a map, the best first; a click on one takes it.
 
 `key` chooses one: the file is stored with it as the `id` and only property of each area, so no
 other property matches by accident. That is an ordinary TopoJSON or GeoJSON file, with no BIcraft

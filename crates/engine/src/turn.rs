@@ -151,7 +151,7 @@ fn marks(record: &str) -> Vec<Value> {
     parts.iter().enumerate().map(entry).collect()
 }
 
-/// What follows [`MARK`] in an entry's id.
+/// As `direction::mark_value` for its own mark: what follows [`MARK`] in an entry's id.
 fn mark_text(entry: &Value) -> Option<&str> {
     entry.get("selector")?.get("id")?.as_str()?.strip_prefix(MARK)
 }

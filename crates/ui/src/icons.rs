@@ -10,9 +10,12 @@
 
 use std::f32::consts::PI;
 
-use egui::epaint::{Mesh, PathShape};
+use std::cell::RefCell;
+
+use egui::epaint::{CircleShape, Mesh, PathShape, RectShape};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
+use crate::icon_cache::{self, What};
 use crate::theme;
 
 /// Accent blue.
@@ -175,15 +178,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, ink: Color32, disabled: 
         return;
     }
     let origin = rect.center() - vec2(size * 0.5, size * 0.5);
-    let pen = Pen {
-        p: painter,
-        o: origin,
-        k: size / 24.0,
-        sw: stroke_width(size),
-        ink,
-        dis: disabled,
-    };
-    draw(&pen, icon);
+    icon_cache::paint(painter, What::Icon(icon), origin, size, ink, disabled, || {
+        let pen = Pen::new(origin, size, ink, disabled);
+        draw(&pen, icon);
+        pen.shapes()
+    });
 }
 
 /// A logical colour, resolved against the ink and the disabled flag.
@@ -360,8 +359,9 @@ fn triangulate(pts: &[Pos2]) -> Vec<[u32; 3]> {
     tris
 }
 
-struct Pen<'a> {
-    p: &'a Painter,
+struct Pen {
+    /// What was drawn so far.
+    p: Ink,
     o: Pos2,
     /// Points per design unit.
     k: f32,
@@ -371,7 +371,36 @@ struct Pen<'a> {
     dis: bool,
 }
 
-impl Pen<'_> {
+/// The shapes a [`Pen`] draws, in order.
+#[derive(Default)]
+struct Ink(RefCell<Vec<Shape>>);
+
+impl Ink {
+    fn add(&self, s: impl Into<Shape>) {
+        self.0.borrow_mut().push(s.into());
+    }
+
+    fn circle_filled(&self, c: Pos2, r: f32, fill: Color32) {
+        self.add(CircleShape::filled(c, r, fill));
+    }
+}
+
+impl Pen {
+    fn new(origin: Pos2, size: f32, ink: Color32, disabled: bool) -> Pen {
+        Pen {
+            p: Ink::default(),
+            o: origin,
+            k: size / 24.0,
+            sw: stroke_width(size),
+            ink,
+            dis: disabled,
+        }
+    }
+
+    fn shapes(self) -> Vec<Shape> {
+        self.p.0.into_inner()
+    }
+
     fn pt(&self, (x, y): P2) -> Pos2 {
         pos2(self.o.x + x * self.k, self.o.y + y * self.k)
     }
@@ -500,18 +529,22 @@ impl Pen<'_> {
     #[allow(clippy::too_many_arguments)]
     fn rect(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, fill: C, stroke: C) {
         let rect = Rect::from_min_max(self.pt((x0, y0)), self.pt((x1, y1)));
-        self.p.rect(
+        self.p.add(RectShape::new(
             rect,
             r * self.k,
             self.col(fill),
             self.stroke(stroke, 1.0),
             StrokeKind::Middle,
-        );
+        ));
     }
 
     fn circle(&self, c: P2, r: f32, fill: C, stroke: C) {
-        self.p
-            .circle(self.pt(c), r * self.k, self.col(fill), self.stroke(stroke, 1.0));
+        self.p.add(CircleShape {
+            center: self.pt(c),
+            radius: r * self.k,
+            fill: self.col(fill),
+            stroke: self.stroke(stroke, 1.0),
+        });
     }
 
     fn dot(&self, c: P2, r: f32, fill: C) {
@@ -631,7 +664,7 @@ impl Pen<'_> {
     }
 }
 
-fn draw(p: &Pen<'_>, icon: Icon) {
+fn draw(p: &Pen, icon: Icon) {
     use Icon as I;
     match icon {
         // ----- from DeckCraft -----
@@ -1258,15 +1291,12 @@ pub fn paint_visual_type(painter: &Painter, rect: Rect, ty: &str, ink: Color32, 
         return;
     }
     let origin = rect.center() - vec2(size * 0.5, size * 0.5);
-    let pen = Pen {
-        p: painter,
-        o: origin,
-        k: size / 24.0,
-        sw: stroke_width(size),
-        ink,
-        dis: disabled,
-    };
-    draw_visual_type(&pen, ty);
+    let what = What::VisualType(ty.into());
+    icon_cache::paint(painter, what, origin, size, ink, disabled, || {
+        let pen = Pen::new(origin, size, ink, disabled);
+        draw_visual_type(&pen, ty);
+        pen.shapes()
+    });
 }
 
 /// A pie slice: the centre and the arc from `a0` to `a1` degrees.
@@ -1595,6 +1625,34 @@ fn draw_visual_type(p: &Pen, ty: &str) {
             }
         }
     }
+}
+
+/// [`paint`] without the icons kept from the frame before (what they are compared with).
+#[cfg(test)]
+pub(crate) fn paint_afresh(painter: &Painter, rect: Rect, icon: Icon, ink: Color32, disabled: bool) {
+    if icon == Icon::Logo {
+        theme::paint_logo(painter, rect);
+        return;
+    }
+    let size = rect.width().min(rect.height());
+    let pen = Pen::new(rect.center() - vec2(size * 0.5, size * 0.5), size, ink, disabled);
+    draw(&pen, icon);
+    painter.extend(pen.shapes());
+}
+
+/// [`paint_visual_type`], likewise.
+#[cfg(test)]
+pub(crate) fn paint_visual_type_afresh(
+    painter: &Painter,
+    rect: Rect,
+    ty: &str,
+    ink: Color32,
+    disabled: bool,
+) {
+    let size = rect.width().min(rect.height());
+    let pen = Pen::new(rect.center() - vec2(size * 0.5, size * 0.5), size, ink, disabled);
+    draw_visual_type(&pen, ty);
+    painter.extend(pen.shapes());
 }
 
 #[cfg(test)]

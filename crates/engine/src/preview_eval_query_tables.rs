@@ -65,8 +65,8 @@ impl Engine<'_, '_> {
                 }),
                 &keys,
             );
-            super::super::whole::one_kind(&mut values);
             let ty = c.ty.or_else(|| c.lin.and_then(|l| self.col_type(l)));
+            super::super::whole::one_kind_as(&mut values, ty);
             let data = ColData::from_stored(values).map_err(Fail::Miss)?;
             self.keep_charge(
                 &|| format!("the query's table {name} ({n} rows)"),
@@ -82,6 +82,7 @@ impl Engine<'_, '_> {
                 nums: None,
                 ranks: None,
                 dates: None,
+                date_codes: None,
             };
             added.push((info, ty));
         }
@@ -110,6 +111,7 @@ impl Engine<'_, '_> {
             // (a type that is not known is not the hidden table's column's: [`Engine::col_type`])
             if let Some(ty) = ty.or(hides.then_some(DataType::Unknown)) {
                 self.col_types.insert(c, ty);
+                self.measure_types.clear();
             }
             self.cols.push(info);
             ids.push(c);

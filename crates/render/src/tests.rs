@@ -2353,6 +2353,43 @@ fn high_contrast_rendering() {
     assert_eq!(Rgb(0x11, 0x8D, 0xFF).high_contrast(), blue);
 }
 
+/// In high contrast a visual's text takes black over the light picture or shape behind it, in a
+/// file as on screen: the visual is transparent, what is light is the page under it.
+#[test]
+fn high_contrast_text_reads_over_what_is_under_its_visual() {
+    let button = |name: &str, x: i32| {
+        json!({"name": name, "type": "actionButton", "x": x, "y": 40, "width": 120, "height": 40, "z": 2,
+               "button": {"text": name, "show_fill": false, "font_color": "#252423"}})
+    };
+    let mut s = snap(json!([button("Picture", 40), button("Page", 400)]));
+    let mut pm = tiny_skia::Pixmap::new(4, 4).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    let none = HashMap::<String, Vec<u8>>::new();
+    let id = "0123456789abcdef0123456789abcdef".to_string();
+    let images = HashMap::from([(id.clone(), pm.encode_png().unwrap())]);
+    let fonts = FontBook::bundled_only();
+    for (lcd_text, pictures) in [(false, &images), (true, &images), (false, &none)] {
+        let light = !pictures.is_empty();
+        s["report"]["pages"][0]["background_image"] = if light {
+            json!({"image": {"id": id, "mime": "image/png", "width": 4, "height": 4}, "fit": "fill"})
+        } else {
+            Value::Null
+        };
+        let o = RenderOptions {
+            text_dump: true,
+            high_contrast: true,
+            lcd_text,
+            ..opts()
+        };
+        let img = render_page(&s, 0, pictures, &fonts, &o).unwrap();
+        let want = if light { Rgb(0, 0, 0) } else { Rgb::WHITE };
+        assert_eq!(img.texts.len(), 2);
+        for r in &img.texts {
+            assert_eq!(r.color, want, "{} (subpixel text: {lcd_text})", r.text);
+        }
+    }
+}
+
 /// Data bars (conditional formatting): the bars' colours, the axis line in the axis colour, and
 /// Show bar only, which leaves the value's text out.
 #[test]
@@ -5162,6 +5199,39 @@ fn a_visual_in_error_draws_its_error_state_not_its_data() {
     assert!(pm.pixels().iter().any(|p| is_bar(*p)));
 }
 
+/// A visual one of whose measures DAX gives an error for says which and why, in the words of the UI
+/// where it has some, and draws no value.
+#[test]
+fn a_measure_in_error_is_named_with_its_reason() {
+    let said = |error: Value| {
+        let v = json!([{"name": "c", "type": "tableEx", "x": 0, "y": 0, "width": 700, "height": 240,
+            "format": {"title": {"show": false}},
+            "fields": [{"role": "Values", "field": "T[G]"}, {"role": "Values", "field": "[Margin]"}],
+            "data": {"status": "error", "reason": "r", "error": error}}]);
+        let mut s = snap(v);
+        s["ui"] = json!({"strings_language": "fr", "strings": {
+            "visual_error_measure": "La mesure {0} contient une erreur : {1}",
+            "visual_error_by_zero": "divisée par zéro."}});
+        assert_eq!(render(&s).visuals.first().map(|n| n.status), Some("error"));
+        let got: Vec<String> = texts(&s).into_iter().map(|r| r.text).collect();
+        got.join(" ")
+    };
+    let mut e =
+        json!({"kind": "measure", "name": "Margin {1}", "why": "division by zero", "cause": "by_zero"});
+    let all = said(e.clone());
+    assert!(
+        all.contains("La mesure Margin {1} contient une erreur : divisée par zéro."),
+        "{all}"
+    );
+    assert!(!all.contains("made-up") && !all.contains("Total"), "{all}");
+    // an error the UI has no words for is told as it is
+    e["cause"] = Value::Null;
+    e["why"] = json!("SQRT() of a negative number");
+    assert!(said(e.clone()).contains("SQRT() of a negative number"));
+    e["kind"] = json!("value");
+    assert!(said(e).contains("Margin {1} has an error: SQRT()"));
+}
+
 /// What Power BI Desktop 2.161.732.0 drew of the render test report (docs/render.md, "Desktop
 /// capture of the render test report").
 fn rendertest_rec() -> Value {
@@ -7060,6 +7130,176 @@ fn a_column_chart_of_5000_categories_scrolls_to_its_last_through_a_window() {
     assert_eq!(named(&text), named(&whole));
 }
 
+/// Window `d` cut from a result whose every item lies `by` later, among `all` of them.
+fn later(mut d: Value, by: usize, all: usize) -> Value {
+    let add = |v: &mut Value| {
+        if let Some(n) = v.as_u64() {
+            *v = json!(n + by as u64);
+        }
+    };
+    for p in ["/offset", "/categories/offset", "/categories/steps/offset"] {
+        if let Some(v) = d.pointer_mut(p) {
+            add(v);
+        }
+    }
+    for p in ["/categories/all", "/categories/steps/all", "/total_rows"] {
+        if let Some(v) = d.pointer_mut(p) {
+            *v = json!(all);
+        }
+    }
+    d
+}
+
+/// G165: a window past the 1,000,000th item is drawn there as one near the first is: the scroll
+/// range is the whole result's, and the items drawn are the window's.
+#[test]
+fn windows_past_a_million_items_are_drawn_at_their_place() {
+    let (all, by) = (3_000_000, 2_400_000);
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows: Vec<Value> = (0..5000)
+        .map(|i| json!([format!("K{i:04}"), 10 + i % 7]))
+        .collect();
+    let cats: Vec<usize> = (0..5000).collect();
+    let given = chart_window(&cols, &rows, &cats, None, 1000);
+    let held = |offset: usize| {
+        let place = (offset, 0, 1000, 5000, Value::Null, Value::Null);
+        chart_window(&cols, &rows, &cats, Some(place), 0)
+    };
+    for ty in ["clusteredColumnChart", "clusteredBarChart", "lineChart"] {
+        let page = snap(json!([vis("c", ty, 10.0, 400.0, given.clone())]));
+        let (near, near_text) = further_view(&page, "c", 2_300, Some(held(2_000)));
+        let far = later(held(2_000), by, all);
+        let (view, text) = further_view(&page, "c", by + 2_300, Some(far.clone()));
+        assert_eq!(view["first"], by + 2_300, "{ty}: {view}");
+        assert_eq!(view["count"], all, "{ty}: {view}");
+        assert_eq!(view["shown"], near["shown"], "{ty}");
+        assert!(named(&text).contains(&"K2300".into()), "{ty}: {text:?}");
+        assert_eq!(text, near_text, "{ty}");
+        // away from the window held: no category, the scroll bar where the reader is and the
+        // window's value axis
+        for first in [0, 1_500_000] {
+            let (view, text) = further_view(&page, "c", first, Some(far.clone()));
+            assert_eq!(
+                (&view["first"], &view["count"]),
+                (&json!(first), &json!(all)),
+                "{ty}"
+            );
+            assert_eq!(view["shown"], near["shown"], "{ty}");
+            assert_eq!(named(&text), Vec::<String>::new(), "{ty}");
+            assert!(text.contains(&"10".into()), "{ty}: {text:?}");
+        }
+        // the last item ends the range
+        let (view, _) = further_view(&page, "c", 5_000_000, Some(far));
+        let shown = view["shown"].as_u64().unwrap_or(0);
+        assert_eq!(view["first"], all as u64 - shown, "{ty}: {view}");
+    }
+    let cols = json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]);
+    let page = snap(json!([vis(
+        "c",
+        "tableEx",
+        10.0,
+        300.0,
+        rows_window(cols.clone(), "T", &[], 0, 1000)
+    )]));
+    let far = later(rows_window(cols, "T", &[], 1000, 2000), by, all);
+    let (view, text) = further_view(&page, "c", by + 1_200, Some(far));
+    assert_eq!(
+        (&view["first"], &view["count"]),
+        (&json!(by + 1_200), &json!(all))
+    );
+    assert!(text.contains(&"T1200".into()), "{text:?}");
+}
+
+/// G165: a visual whose rows past those drawn cannot be read says how many it shows and of how
+/// many, and its note why; one whose result is read up to a row ends its scroll range there.
+#[test]
+fn a_visual_says_the_rows_it_does_not_read() {
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows: Vec<Value> = (0..1000).map(|i| json!([format!("K{i:04}"), i])).collect();
+    let mut d = data(cols.clone(), json!(rows));
+    d["total_rows"] = json!(6_000_000);
+    d["truncated"] = json!(true);
+    let drawn = |ty: &str, d: &Value, o: RenderOptions| {
+        let page = snap(json!([vis("c", ty, 10.0, 400.0, d.clone())]));
+        let o = RenderOptions {
+            text_dump: true,
+            hits: true,
+            ..o
+        };
+        let none = HashMap::<String, Vec<u8>>::new();
+        let img = render_page(&page, 0, &none, &FontBook::bundled_only(), &o).unwrap();
+        let count = img.hits.iter().find_map(|h| match &h.action {
+            hits::HitAction::Menu(m) if m["kind"] == "scroll_view" => m["count"].as_u64(),
+            _ => None,
+        });
+        let texts: Vec<String> = img.texts.into_iter().map(|r| r.text).collect();
+        (texts, img.visuals[0].note.clone().unwrap_or_default(), count)
+    };
+    let refused = || RenderOptions {
+        unread: HashMap::from([("c".to_string(), "too many rows".to_string())]),
+        ..opts()
+    };
+    for ty in ["clusteredColumnChart", "tableEx", "pivotTable"] {
+        let mut d = d.clone();
+        if ty != "clusteredColumnChart" {
+            d["columns"][0]["role"] = json!(if ty == "tableEx" { "Values" } else { "Rows" });
+            d["columns"][1]["role"] = json!("Values");
+        }
+        let (texts, note, _) = drawn(ty, &d, refused());
+        assert!(
+            texts.iter().any(|t| t == "First rows only: 1,000 / 6,000,000"),
+            "{ty}: {texts:?}"
+        );
+        assert!(
+            note.contains("1000 rows of 6000000") && note.contains("too many rows"),
+            "{ty}: {note}"
+        );
+        let (texts, note, _) = drawn(ty, &d, opts());
+        assert!(
+            !texts.iter().any(|t| t.starts_with("First rows")),
+            "{ty}: {texts:?}"
+        );
+        assert_eq!(note, "", "{ty}");
+    }
+    // a slicer says it when it lists its items
+    for (mode, says) in [("list", true), ("dropdown", false)] {
+        let mut v = vis("c", "slicer", 10.0, 300.0, d.clone());
+        v["data"]["columns"][0]["role"] = json!("Values");
+        v["slicer"] = json!({"mode": mode});
+        let o = RenderOptions {
+            text_dump: true,
+            ..refused()
+        };
+        let none = HashMap::<String, Vec<u8>>::new();
+        let img = render_page(&snap(json!([v])), 0, &none, &FontBook::bundled_only(), &o).unwrap();
+        let said = img.texts.iter().any(|r| r.text.starts_with("First rows"));
+        assert_eq!(said, says, "{mode}");
+    }
+    // read up to row 2,500: what is past it is not in the scroll range
+    d["columns"][0]["role"] = json!("Values");
+    d["unread"] = json!({"from": 2_500, "why": "too many rows"});
+    let further = RenderOptions {
+        read_further: std::collections::HashSet::from(["c".to_string()]),
+        ..opts()
+    };
+    let (texts, note, count) = drawn("tableEx", &d, further);
+    assert_eq!(count, Some(2_500));
+    assert!(
+        texts.iter().any(|t| t == "First rows only: 2,500 / 6,000,000"),
+        "{texts:?}"
+    );
+    assert!(note.contains("2500 rows of 6000000"), "{note}");
+    assert!(crate::further::covers(
+        &json!({"rows": [[1], [2]], "truncated": true, "unread": {"from": 2_500}}),
+        2_498,
+        2_499,
+        201
+    ));
+    assert_eq!(crate::further::within(&d, 5_999_999), 2_499);
+}
+
 #[test]
 fn a_clustered_bar_chart_of_3000_categories_and_3_series_keeps_its_legend_and_colours_across_windows() {
     // #35: series A, B and C; past category 2,000 A has no value, so a window there gives B and
@@ -7152,8 +7392,12 @@ fn a_waterfalls_breakdown_scrolls_past_1000_categories_through_a_window() {
             cats.push(i);
         }
     }
-    let whole = data(cols.clone(), Value::Array(rows.clone()));
-    let steps = waterfall_steps(&whole, &Value::Null).unwrap_or_default();
+    let steps_of = |rows: &[Value]| {
+        let columns = cols.as_array().cloned().unwrap_or_default();
+        let value = |r: usize, c: usize| rows[r][c].clone();
+        waterfall_steps(&columns, rows.len(), &value, &Value::Null).unwrap_or_default()
+    };
+    let steps = steps_of(&rows);
     assert_eq!(steps.len(), 1500);
     let all: usize = steps.iter().sum();
     let page = |d: Value| {
@@ -7184,10 +7428,7 @@ fn a_waterfalls_breakdown_scrolls_past_1000_categories_through_a_window() {
     };
     // the renderer lays out the steps the engine counts: 300 categories drawn whole
     let small: Vec<Value> = rows.iter().take(900).cloned().collect();
-    let small_steps: usize = waterfall_steps(&data(cols.clone(), Value::Array(small.clone())), &Value::Null)
-        .unwrap_or_default()
-        .iter()
-        .sum();
+    let small_steps: usize = steps_of(&small).iter().sum();
     let (v, _) = further_view(&page(data(cols.clone(), Value::Array(small))), "wf", 0, None);
     assert_eq!(v["count"], small_steps, "{v}");
     // the end of the whole waterfall
@@ -7210,6 +7451,18 @@ fn a_waterfalls_breakdown_scrolls_past_1000_categories_through_a_window() {
     assert_eq!(wv["first"], at, "{wv}");
     assert!(named(&windowed).contains(&"K0450".into()), "{windowed:?}");
     assert_eq!(named(&windowed), named(&drawn));
+    // the same window past the 1,000,000th step (G165)
+    let mut w = window(400, 200);
+    w["categories"]["steps"]["all"] = json!(3_000_000);
+    let before = w["categories"]["steps"]["offset"].as_u64().unwrap_or(0) as usize;
+    w["categories"]["steps"]["offset"] = json!(before + 2_000_000);
+    let (wv, far) = further_view(&snapshot, "wf", 2_000_000 + at, Some(w));
+    assert_eq!(
+        (&wv["first"], &wv["count"]),
+        (&json!(2_000_000 + at), &json!(3_000_000)),
+        "{wv}"
+    );
+    assert_eq!(named(&far), named(&drawn));
 }
 
 #[test]
@@ -7519,4 +7772,38 @@ fn small_multiples_scroll_through_500_multiples_to_the_last() {
         text.contains(&"M499".into()) && text.contains(&"M498".into()),
         "{text:?}"
     );
+}
+
+/// The label of a negative bar moved inside its end (R50) reads on the bar, whatever colour it
+/// was given for the page around it.
+#[test]
+fn a_label_moved_inside_a_negative_bar_reads_on_it() {
+    let rows = json!([["North", -9.3], ["South", -10.0], ["East", -9.7]]);
+    for t in ["clusteredColumnChart", "clusteredBarChart"] {
+        for (ink, fill) in [
+            ("#222222", "#1F3A5F"),
+            ("#F0F0F0", "#DDE6F0"),
+            ("#222222", "#FFD54F"),
+        ] {
+            let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 480, "height": 260,
+                "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                                    {"name": "Total", "role": "Y", "kind": "measure", "format_string": "0.0"}]), rows.clone()),
+                "format": {"labels": {"show": true, "color": ink}}}]);
+            let mut s = snap(v);
+            s["report"]["theme"] =
+                json!({"data_colors": [fill], "background": "#FFFFFF", "foreground": "#222222"});
+            let labels: Vec<_> = texts(&s)
+                .into_iter()
+                .filter(|r| r.text.starts_with("-9.3"))
+                .collect();
+            assert_eq!(labels.len(), 1, "{t}");
+            let fill = Rgb::parse(fill).unwrap();
+            let best = labels[0].color.contrast(fill);
+            let kept = Rgb::parse(ink).unwrap().contrast(fill);
+            assert!(
+                best >= kept.max(Rgb::WHITE.contrast(fill)).min(4.5),
+                "{t}: {ink} on its bar"
+            );
+        }
+    }
 }

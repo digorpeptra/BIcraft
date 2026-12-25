@@ -1,0 +1,22 @@
+{"bicraft_recovery":1,"path":"/srv/samples/Shop.pbip","key":"6499beb0d34c84d3","base":{"kind":"project","size":68514,"mtime_ms":1798075764442,"files":53,"hash":"400c0a07fb0e4277"},"owner":null,"created_ms":1798075765149,"pid":12367,"started_ms":1798075764537,"view":{"ui_language":"fr","culture":null,"as_of":null,"page":null},"data":{"data_root":null,"cache_abf":null}}
+{"seq":1,"at_ms":1798075765149,"rev":2,"cmd":"measure.add","params":{"table":"Sales","name":"Kept","expression":"[Total] * 4","format_string":"0.0"},"guids":["caf83bac-4a09-40e4-860e-cb27935447f9"]}
+{"seq":2,"at_ms":1798075765212,"rev":3,"cmd":"measure.set","params":{"name":"Average","new_name":"Mean"},"guids":[]}
+{"seq":3,"at_ms":1798075765276,"rev":4,"cmd":"column.rename","params":{"table":"Csv","name":"k","new_name":"key"},"guids":[]}
+{"seq":4,"at_ms":1798075765350,"rev":5,"cmd":"table.enter_data","params":{"name":"Kept table","columns":["a",{"name":"n","type":"whole"}],"rows":[["x",1],["y",2]]},"guids":["4aac9f0a-937b-4d82-a2ac-875bdc941d3e","378ef5ad-7818-4105-a6f1-80ef87b61be1","17b6fca9-1692-4a7d-8e92-e46cde9e590d"]}
+{"seq":5,"at_ms":1798075765406,"rev":6,"cmd":"relationship.set","params":{"from":"Sales[Date]","to":"Date[Date]","cross_filter":"both"},"guids":[]}
+{"seq":6,"at_ms":1798075765472,"rev":7,"cmd":"parameter.what_if","params":{"name":"Discount","min":0,"max":20,"increment":5,"default":5,"page":"Home"},"guids":["ebe62f96-59df-44fd-b445-4a5a7cf84bac","32acd8b5-e69b-469f-bc9b-99f0ec4c60e5","ecf25251-c4ff-42a9-a776-0c1e7dce6457","7ab8acd1-6868-4c30-b8b1-27bbe5aaffb3"]}
+{"seq":7,"at_ms":1798075765528,"rev":8,"cmd":"column.group","params":{"table":"Sales","column":"Amount","bin_size":10},"guids":["0f91a626-8dbe-45d0-a7b5-6adc7bccade7"]}
+{"seq":8,"at_ms":1798075765584,"rev":9,"cmd":"parameter.fields","params":{"name":"Axis","fields":["Product[Name]","Product[Family]"],"add_slicer":false},"guids":["9d5f8d2a-2db6-4cb3-bd14-2ab65458e21a","905797f0-448b-42e0-9fc4-390c9c31e1d6","a34ba0ba-8cf4-457f-948c-8bdedfd4a213","c2a1e1c8-0f9f-4fde-a308-c01272ed3b31"]}
+{"seq":9,"at_ms":1798075765661,"rev":10,"cmd":"page.add","params":{"display_name":"Kept page"},"guids":["ef6c80b6-33b0-4f59-8f82-79cef9cf5a69"]}
+{"seq":10,"at_ms":1798075765691,"rev":10,"view":{"ui_language":"fr","culture":null,"as_of":null,"page":"ef6c80b633b0f59f8279"}}
+{"seq":11,"at_ms":1798075765736,"rev":11,"cmd":"visual.add","params":{"page":"Kept page","visual_type":"barChart","x":10,"y":10,"width":400,"height":300,"fields":[{"role":"Category","field":"Product[Name]"},{"role":"Y","field":"[Kept]"}]},"guids":["aa6b2a37-0aba-4d3f-8da7-954230272283"]}
+{"seq":12,"at_ms":1798075765812,"rev":12,"cmd":"visual.set_title","params":{"page":"Detail","visual":"fd06071f85f39ce7ccff","title":"Kept title"},"guids":[]}
+{"seq":13,"at_ms":1798075765878,"rev":13,"cmd":"bookmark.capture","params":{"display_name":"Kept view"},"guids":[]}
+{"seq":14,"at_ms":1798075765933,"rev":14,"cmd":"role.add","params":{"name":"Kept role"},"guids":[]}
+{"seq":15,"at_ms":1798075766082,"rev":15,"cmd":"theme.set_colors","params":{"bad":"#AA0000"},"guids":[]}
+{"seq":16,"at_ms":1798075766151,"rev":16,"cmd":"measure.add","params":{"table":"Sales","name":"Undone","expression":"1"},"guids":["d8940c56-bdec-4495-8b83-5be0a86be76e"]}
+{"seq":17,"at_ms":1798075766220,"rev":17,"cmd":"edit.undo","params":{},"guids":[]}
+{"seq":18,"at_ms":1798075766296,"rev":18,"cmd":"measure.remove","params":{"name":"Plus one"},"guids":[]}
+{"seq":19,"at_ms":1798075766357,"rev":19,"cmd":"edit.undo","params":{},"guids":[]}
+{"seq":20,"at_ms":1798075766415,"rev":20,"cmd":"edit.redo","params":{},"guids":[]}
+{"seq":21,"at_ms":1798075766490,"rev":21,"view":{"ui_language":"fr","culture":"fr-FR","as_of":null,"page":"ef6c80b633b0f59f8279"}}

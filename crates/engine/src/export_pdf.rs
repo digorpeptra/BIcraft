@@ -175,6 +175,7 @@ pub(crate) fn pdf_on(
             "as_of",
             "pdf_ua",
             "pdf_a",
+            "data_tables",
             "high_contrast",
             "scroll",
         ],
@@ -186,6 +187,8 @@ pub(crate) fn pdf_on(
     };
     let hidden = opt_bool(p, "hidden")?.unwrap_or(false);
     let ui_language = crate::ui_lang::param(p)?;
+    // a language nobody translated: said, not drawn in English without a word
+    let no_language = ui_language.as_ref().and_then(crate::UiLanguage::not_translated);
     let as_of = opt_str(p, "as_of")?
         .map(crate::preview::filters::parse_as_of)
         .transpose()?;
@@ -243,6 +246,9 @@ pub(crate) fn pdf_on(
             None => "Report".to_string(),
         },
     };
+    // a chart's values beside it are data: not where the report does not allow exporting data
+    let data_tables = opt_bool(p, "data_tables")?.unwrap_or(true)
+        && crate::export_data::mode_of(report) != crate::export_data::Mode::None;
     let active = report.active_page.clone();
 
     let limits = SnapshotLimits {
@@ -273,14 +279,16 @@ pub(crate) fn pdf_on(
         system_fonts: system,
         culture: format_culture,
         high_contrast,
+        data_tables,
         scroll,
         read_further: drawn.read_further,
         windows: drawn.windows,
+        unread: drawn.unread,
         ..RenderOptions::default()
     };
     let doc = bicraft_render::render_pdf_as(&snap, &picked, &assets, &fonts, &opts, &title, conf)
         .map_err(|e| e.to_string())?;
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = no_language.into_iter().collect();
     let not_embedded: Vec<&str> = doc
         .fonts
         .iter()
@@ -316,7 +324,7 @@ pub(crate) fn pdf_on(
             "display_name": pg.display_name,
             "width_pt": pg.width_pt,
             "height_pt": pg.height_pt,
-            "visuals": pg.visuals.iter().map(|v| json!({"name": v.name, "type": v.visual_type, "status": v.status})).collect::<Vec<_>>(),
+            "visuals": pg.visuals.iter().map(|v| json!({"name": v.name, "type": v.visual_type, "status": v.status, "note": v.note})).collect::<Vec<_>>(),
             "raster_parts": pg.raster_parts,
         })).collect::<Vec<_>>(),
         "fonts": doc.fonts.iter().map(|f| json!({"name": f.name, "embedded": f.embedded, "glyphs": f.glyphs})).collect::<Vec<_>>(),
@@ -354,7 +362,11 @@ fn safe_stem(title: &str) -> String {
         .take(60)
         .collect();
     let s = s.trim().to_string();
-    if s.is_empty() { "report".into() } else { s }
+    if s.is_empty() {
+        "report".into()
+    } else {
+        bicraft_env::files::no_device(s)
+    }
 }
 
 /// The folder of the printed PDFs. It stays, and so does each PDF for a day: the application that

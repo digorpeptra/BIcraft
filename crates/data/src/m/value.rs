@@ -1,5 +1,6 @@
 //! Runtime values of the M evaluator.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use super::ast::{Expr, Param};
@@ -103,6 +104,23 @@ pub(crate) struct MError {
     pub view: bool,
 }
 
+impl MError {
+    /// The message for a person reading it outside M: a value that is not of its format is named
+    /// after it, as M keeps it in the error's `Detail` only.
+    pub fn told(&self) -> String {
+        let shown = match &self.detail {
+            _ if self.reason != "DataFormat.Error" => None,
+            Value::Text(t) => Some(format!("\"{}\"", crate::value::truncate(t))),
+            Value::Number(n) => Some(n.f().to_string()),
+            _ => None,
+        };
+        match shown {
+            Some(shown) => format!("{} Details: {shown}", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
 /// Why an evaluation stopped: a catchable M error, or a fatal condition
 /// (unsupported function, cap hit, sandbox violation) that `try` does not catch.
 #[derive(Debug, Clone)]
@@ -114,10 +132,15 @@ pub(crate) enum Flow {
 pub(crate) type Res<T> = Result<T, Flow>;
 
 pub(crate) fn err<T>(reason: &str, message: impl Into<String>) -> Res<T> {
+    err_about(reason, message, Value::Null)
+}
+
+/// [`err`] about `detail`, the value its record's `Detail` gives.
+pub(crate) fn err_about<T>(reason: &str, message: impl Into<String>, detail: Value) -> Res<T> {
     Err(Flow::Err(Rc::new(MError {
         reason: reason.into(),
         message: message.into(),
-        detail: Value::Null,
+        detail,
         parameters: Value::Null,
         code: Value::Null,
         view: false,
@@ -230,6 +253,20 @@ impl MType {
             fields: None,
             ext: None,
         }
+    }
+
+    /// The type's name for [`crate::TableData::date_kind`]: a date/time type, a duration, a percentage.
+    pub fn date_kind(&self) -> Option<crate::DateKind> {
+        use crate::DateKind;
+        Some(match self.kind {
+            Kind::Number if self.facet == Facet::Percentage => DateKind::Percentage,
+            Kind::Date => DateKind::Date,
+            Kind::Time => DateKind::Time,
+            Kind::DateTime => DateKind::DateTime,
+            Kind::DateTimeZone => DateKind::DateTimeZone,
+            Kind::Duration => DateKind::Duration,
+            _ => return None,
+        })
     }
 
     /// The type's extra parts (all empty when it has none).
@@ -469,25 +506,135 @@ pub(crate) enum Func {
     Library(Rc<str>),
 }
 
-/// A file `Folder.Files` / `Folder.Contents` lists: read only when its content is used.
-#[derive(Debug)]
+/// How the bytes of a [`LazyFile`] are packed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Packing {
+    Gzip,
+    Deflate,
+}
+
+/// Most packings one in the other that are unpacked as they are read.
+const MAX_PACKINGS: usize = 4;
+/// A part of a file no longer than this is read when it is asked for: more than the end of a ZIP archive.
+const SMALL_PART: u64 = 128 << 10;
+
+/// A file `File.Contents` names or `Folder.Files` / `Folder.Contents` lists, or a part of one: read only
+/// when its content is used.
+#[derive(Debug, Clone)]
 pub(crate) struct LazyFile {
     /// The resolved path (checked to lie under an allowed root when listed).
     pub path: std::path::PathBuf,
     /// Size cap (`Limits::max_bytes`).
     pub max: usize,
+    /// The part of the file the bytes are (`Binary.Range`): where it starts and its length, within the
+    /// file. `None`: the whole file.
+    part: Option<(u64, u64)>,
+    /// What unpacks the bytes as they are read (`Binary.Decompress`), in order.
+    packings: Vec<Packing>,
 }
 
 impl LazyFile {
+    /// The whole file at `path`, at most `max` bytes of it held.
+    pub fn new(path: std::path::PathBuf, max: usize) -> Self {
+        Self {
+            path,
+            max,
+            part: None,
+            packings: Vec::new(),
+        }
+    }
+
+    /// These bytes unpacked, at most `max` of them held; `None` when they are packed too many times.
+    pub fn unpacked(&self, how: Packing, max: usize) -> Option<Self> {
+        let mut file = self.clone();
+        file.max = max;
+        file.packings.push(how);
+        (file.packings.len() <= MAX_PACKINGS).then_some(file)
+    }
+
+    /// Whether the bytes are those of the whole file, as it is.
+    pub fn is_whole(&self) -> bool {
+        self.part.is_none() && self.packings.is_empty()
+    }
+
+    pub fn packings(&self) -> &[Packing] {
+        &self.packings
+    }
+
+    /// Whether the bytes are a file of an archive: a part of the file, or deflated.
+    pub fn is_archived(&self) -> bool {
+        self.part.is_some() || self.packings.contains(&Packing::Deflate)
+    }
+
+    /// How many bytes of the file these are read from.
+    pub fn stored(&self) -> std::io::Result<u64> {
+        match self.part {
+            Some((_, len)) => Ok(len),
+            None => std::fs::metadata(&self.path).map(|m| m.len()),
+        }
+    }
+
+    /// The bytes as they are read, from the first `most` stored at most.
+    pub fn reader(&self, most: u64) -> std::io::Result<Box<dyn Read>> {
+        let mut file = std::fs::File::open(&self.path)?;
+        let len = match self.part {
+            Some((at, len)) => {
+                file.seek(SeekFrom::Start(at))?;
+                len.min(most)
+            }
+            None => most,
+        };
+        let mut from: Box<dyn Read> = match len {
+            u64::MAX => Box::new(file),
+            _ => Box::new(file.take(len)),
+        };
+        for how in &self.packings {
+            from = match how {
+                Packing::Gzip => Box::new(crate::gunzip::Gunzip::new(from)?),
+                Packing::Deflate => Box::new(crate::gunzip::Gunzip::bare(from)),
+            };
+        }
+        Ok(from)
+    }
+
+    /// The first `n` bytes, and one more when there are more.
+    fn start(&self, n: usize) -> Res<Vec<u8>> {
+        let most = (n as u64).saturating_add(1);
+        let mut out = Vec::new();
+        let read = self
+            .reader(u64::MAX)
+            .and_then(|f| f.take(most).read_to_end(&mut out));
+        match read {
+            Ok(_) => Ok(out),
+            Err(e) if !self.packings.is_empty() && e.kind() == std::io::ErrorKind::InvalidData => {
+                err("DataFormat.Error", "The data could not be decompressed.")
+            }
+            Err(e) => {
+                let shown = self.path.display();
+                err("DataSource.Error", format!("Could not read file '{shown}': {e}."))
+            }
+        }
+    }
+
     /// Checks the file as reading it does first: a file, within the size cap (its errors).
     fn check(&self) -> Res<()> {
+        let size = self.size()?;
+        if size > self.max as u64 {
+            let shown = self.path.display();
+            return fatal(crate::Error::LimitExceeded(format!(
+                "file `{shown}` is larger than {} bytes{}",
+                self.max,
+                crate::why_whole(self.max)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The bytes stored, of a file (the errors of reading one that is not there).
+    pub fn size(&self) -> Res<u64> {
         let shown = self.path.display().to_string();
         match std::fs::metadata(&self.path) {
-            Ok(m) if m.is_file() && m.len() > self.max as u64 => fatal(crate::Error::LimitExceeded(format!(
-                "file `{shown}` is larger than {} bytes",
-                self.max
-            ))),
-            Ok(m) if m.is_file() => Ok(()),
+            Ok(m) if m.is_file() => Ok(self.part.map_or(m.len(), |(_, len)| len)),
             Ok(_) => err("DataSource.Error", format!("'{shown}' is not a file.")),
             Err(e) => err("DataSource.Error", format!("Could not read file '{shown}': {e}.")),
         }
@@ -500,6 +647,8 @@ impl LazyFile {
 pub(crate) struct Bin {
     bytes: std::cell::OnceCell<Rc<Vec<u8>>>,
     file: Option<LazyFile>,
+    /// The file, kept open by the first small part read from it.
+    open: std::cell::OnceCell<std::fs::File>,
     remote: Option<(std::sync::Arc<dyn crate::connect::LazyContent>, usize)>,
     /// What `Value.Metadata` gives (a web answer's status and headers): a record.
     pub metadata: Option<Value>,
@@ -512,6 +661,7 @@ impl Bin {
         Self {
             bytes: cell,
             file: None,
+            open: std::cell::OnceCell::new(),
             remote: None,
             metadata,
         }
@@ -525,6 +675,7 @@ impl Bin {
         Some(Self {
             bytes: cell,
             file: None,
+            open: std::cell::OnceCell::new(),
             remote: None,
             metadata: None,
         })
@@ -534,6 +685,7 @@ impl Bin {
         Self {
             bytes: std::cell::OnceCell::new(),
             file: Some(file),
+            open: std::cell::OnceCell::new(),
             remote: None,
             metadata: None,
         }
@@ -544,6 +696,7 @@ impl Bin {
         Self {
             bytes: std::cell::OnceCell::new(),
             file: None,
+            open: std::cell::OnceCell::new(),
             remote: Some((content, max)),
             metadata: None,
         }
@@ -553,36 +706,96 @@ impl Bin {
     /// that streams it (the first rows of `Csv.Document`, `Parquet.Document`) reads it there
     /// instead of holding it whole.
     pub fn file_path(&self) -> Option<&std::path::Path> {
-        match (&self.file, self.bytes.get()) {
-            (Some(f), None) => Some(&f.path),
-            _ => None,
-        }
+        self.unread().filter(|f| f.is_whole()).map(|f| f.path.as_path())
+    }
+
+    /// The file, when its bytes are not read yet.
+    pub fn unread(&self) -> Option<&LazyFile> {
+        self.file.as_ref().filter(|_| self.bytes.get().is_none())
+    }
+
+    /// The file the bytes are from: one not read yet, or a part of one, read or not.
+    pub fn origin(&self) -> Option<&LazyFile> {
+        self.unread().or(self.file.as_ref().filter(|f| f.part.is_some()))
     }
 
     /// [`Bin::file_path`], checked as [`Bin::get`] checks the file before reading it (its
     /// errors): a reader that takes the file's parts from it (`Excel.Workbook`'s worksheets)
     /// instead of holding it whole.
     pub fn unread_file(&self) -> Res<Option<&std::path::Path>> {
-        match (&self.file, self.bytes.get()) {
-            (Some(f), None) => {
+        match self.unread().filter(|f| f.is_whole()) {
+            Some(f) => {
                 f.check()?;
                 Ok(Some(&f.path))
             }
-            _ => Ok(None),
+            None => Ok(None),
         }
+    }
+
+    /// How many bytes there are, when they are in a file not read yet and stored as they are: a file within
+    /// the size cap, or a part of one ([`Bin::buffered`]).
+    pub fn unread_size(&self) -> Res<Option<u64>> {
+        match self.unread().filter(|f| f.packings.is_empty()) {
+            Some(f) => {
+                if f.is_whole() {
+                    f.check()?;
+                }
+                f.size().map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// `Binary.Buffer` of a file past the size cap: a part of it that is all of it, whose bytes stay there
+    /// and whose own parts are read. `None`: the value is kept as it is.
+    pub fn buffered(&self) -> Option<Self> {
+        let f = self.unread().filter(|f| f.is_whole())?;
+        let size = f.size().ok().filter(|n| *n > f.max as u64)?;
+        Some(Self::file(LazyFile {
+            part: Some((0, size)),
+            ..f.clone()
+        }))
+    }
+
+    /// The part of the bytes from `offset`, `count` at most, of a file not read yet and stored as it is:
+    /// read now when it is small, else when it is used.
+    pub fn part(&self, offset: u64, count: Option<u64>) -> Res<Option<Self>> {
+        let Some(f) = self.unread().filter(|f| f.packings.is_empty()) else {
+            return Ok(None);
+        };
+        let size = f.size()?;
+        let offset = offset.min(size);
+        let len = count.unwrap_or(u64::MAX).min(size.saturating_sub(offset));
+        let at = f.part.map_or(0, |(at, _)| at).saturating_add(offset);
+        let part = Self::file(LazyFile {
+            part: Some((at, len)),
+            ..f.clone()
+        });
+        if len > SMALL_PART {
+            return Ok(Some(part));
+        }
+        if self.open.get().is_none()
+            && let Ok(file) = std::fs::File::open(&f.path)
+        {
+            let _ = self.open.set(file);
+        }
+        let mut out = Vec::new();
+        let read = self.open.get().map(|mut file| {
+            file.seek(SeekFrom::Start(at))?;
+            file.take(len).read_to_end(&mut out)
+        });
+        if !matches!(read, Some(Ok(_))) {
+            return Ok(None);
+        }
+        let _ = part.bytes.set(Rc::new(out));
+        Ok(Some(part))
     }
 
     /// The first `n` bytes at most, and whether they are all the bytes. A file not read yet is
     /// read only that far.
     pub fn head(&self, n: usize) -> Res<(Rc<Vec<u8>>, bool)> {
-        if let Some(path) = self.file_path() {
-            use std::io::Read;
-            let shown = path.display().to_string();
-            let mut buf = Vec::new();
-            let read = std::fs::File::open(path).and_then(|f| f.take(n as u64 + 1).read_to_end(&mut buf));
-            if let Err(e) = read {
-                return err("DataSource.Error", format!("Could not read file '{shown}': {e}."));
-            }
+        if let Some(file) = self.unread() {
+            let mut buf = file.start(n)?;
             let whole = buf.len() <= n;
             buf.truncate(n);
             return Ok((Rc::new(buf), whole));
@@ -615,11 +828,24 @@ impl Bin {
         let shown = f.path.display().to_string();
         let too_large = || {
             fatal(crate::Error::LimitExceeded(format!(
-                "file `{shown}` is larger than {} bytes",
-                f.max
+                "file `{shown}` is larger than {} bytes{}",
+                f.max,
+                crate::why_whole(f.max)
             )))
         };
-        f.check()?;
+        if f.part.is_none() || f.packings.is_empty() {
+            f.check()?;
+        }
+        if !f.is_whole() {
+            let data = f.start(f.max)?;
+            if data.len() > f.max {
+                return fatal(crate::Error::LimitExceeded(format!(
+                    "decompressed data is larger than {} bytes",
+                    f.max
+                )));
+            }
+            return Ok(Rc::clone(self.bytes.get_or_init(|| Rc::new(data))));
+        }
         let data = match std::fs::read(&f.path) {
             Ok(d) if d.len() <= f.max => Rc::new(d),
             Ok(_) => return too_large(),

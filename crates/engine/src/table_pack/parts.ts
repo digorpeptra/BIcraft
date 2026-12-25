@@ -5,7 +5,7 @@
 // (crates/engine/tests/report/table_pack_tests.rs). Nothing here touches the browser.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, dressed, fit, fmtAuto, langOf, localNum, optBool, r2, rect, textOpts, turnedInput, unitText } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, dressed, drawSaid, fit, fmtAuto, langOf, localNum, optBool, r2, rect, textOpts, turnedInput, unitText } from "./kit";
 import { TextOpts } from "./spec";
 import { mirror } from "./runtime/direction";
 import { formatNumber } from "./runtime/format";
@@ -83,9 +83,9 @@ export function scrollBar(out: Drawn, k: Look, s: { unit: string; across: boolea
     out.scroll.push(bar);
 }
 
-/** A text's settings in the flat options `<prefix>Family`, `<prefix>Size` and `<prefix>Color`, `size` and `ink` by default. */
+/** A text's settings in the flat options `<prefix>Family`, `<prefix>Size`, `<prefix>Color`, `<prefix>Bold`, `<prefix>Italic` and `<prefix>Underline`, `size` and `ink` by default. */
 export function optsOf(o: any, prefix: string, size: number, ink: string): TextOpts {
-    return textOpts({ t: { family: o[prefix + "Family"], size: o[prefix + "Size"], color: o[prefix + "Color"] } }, "t", size, ink);
+    return textOpts({ t: { family: o[prefix + "Family"], size: o[prefix + "Size"], color: o[prefix + "Color"], bold: o[prefix + "Bold"], italic: o[prefix + "Italic"], underline: o[prefix + "Underline"] } }, "t", size, ink);
 }
 
 /** A text option as set, on one line. */
@@ -167,6 +167,7 @@ export function widest(l: string[]): number {
 
 /** A finished layout in its input's reading direction: its scroll bars move with its primitives. */
 export function turnTable(input: any, out: Drawn, w: number): Drawn {
+    drawSaid(input, out, w);
     if (!turnedInput(input)) {
         return out;
     }

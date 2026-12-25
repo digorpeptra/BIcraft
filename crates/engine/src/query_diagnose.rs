@@ -16,6 +16,12 @@ use crate::query_folding::{PARAMS, Probing};
 /// Most source requests listed per step in a diagnosis.
 const MAX_REQUESTS: usize = 1_000;
 
+/// A request sent to a source, as the diagnostics' answers give it.
+pub(crate) fn request_json(r: &folding::SourceRequest) -> Value {
+    json!({"connector": r.connector, "kind": r.kind, "text": r.text, "rows": r.rows,
+        "elapsed_ms": r.millis})
+}
+
 /// `query.diagnose`: the query at one step (or each step) evaluated as a refresh does, with
 /// BIcraft's own time, the rows and the requests sent to its sources.
 pub(crate) fn query_diagnose(s: &Session, p: &Value) -> Result<Value, String> {
@@ -47,15 +53,7 @@ pub(crate) fn query_diagnose(s: &Session, p: &Value) -> Result<Value, String> {
         let d =
             folding::diagnose(&text, &opts).map_err(|e| crate::datasrc::describe(&e, pr.root.as_deref()))?;
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let requests: Vec<Value> = d
-            .requests
-            .iter()
-            .take(MAX_REQUESTS)
-            .map(|r| {
-                json!({"connector": r.connector, "kind": r.kind, "text": r.text, "rows": r.rows,
-                    "elapsed_ms": r.millis})
-            })
-            .collect();
+        let requests: Vec<Value> = d.requests.iter().take(MAX_REQUESTS).map(request_json).collect();
         let (rows, columns, error) = match &d.result {
             Ok(t) => {
                 let cols = t.columns();

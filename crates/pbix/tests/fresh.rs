@@ -98,6 +98,7 @@ fn values(name: &str, v: Vec<CellValue>) -> ColumnValues {
 fn data() -> StructuralData {
     use CellValue::*;
     StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![
             TableValues {
                 name: "Product".into(),
@@ -246,6 +247,7 @@ fn a_partition_of_several_segments_has_segment_map_type_1() {
         ),
     ];
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![
             TableValues {
                 name: "Small".into(),

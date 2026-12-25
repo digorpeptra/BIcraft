@@ -360,6 +360,14 @@ impl Parser<'_> {
         if let Some(v) = self.string() {
             return Some(v);
         }
+        if self.class(self.at) == Some(Class::String) {
+            // `dt"2024-02-03"`; one with a time is left to the DAX editor
+            let s = self.s(self.at);
+            let quoted = s.get(2..)?.strip_prefix('"')?.strip_suffix('"')?;
+            let (y, m, d) = ymd(quoted)?;
+            self.at += 1;
+            return Some(format!("{y:04}-{m:02}-{d:02}"));
+        }
         if self.call0("TRUE") {
             return Some("true".into());
         }
@@ -503,6 +511,9 @@ mod tests {
         ] {
             assert_eq!(from_dax(other, "Sales"), None, "{other}");
         }
+        let day = |v: &str| Some(vec![row(Join::And, "Day", Op::Lt, v)]);
+        assert_eq!(from_dax("[Day] < dt\"2024-2-03\"", "Sales"), day("2024-02-03"));
+        assert_eq!(from_dax("[Day] < dt\"2024-02-03T10:00:00\"", "Sales"), None);
         // any text: no panic
         for t in [
             "(((((((((((",
@@ -511,6 +522,8 @@ mod tests {
             "&&",
             "NOT",
             "DATE(1,",
+            "[a] = dt\"",
+            "[a] = dt\"é",
             "-",
             "CONTAINSSTRING([a],",
         ] {

@@ -14,7 +14,6 @@
 //! TMDL / model.bim / PBIR files where possible (`citest_loc.rs`).
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -479,11 +478,6 @@ pub(crate) fn read_file(path: &Path) -> Result<(Value, String), String> {
         crate::citest_yaml::parse(&text).map_err(|e| format!("{name}: not valid YAML: {e}"))?
     };
     Ok((doc, text))
-}
-
-/// Milliseconds since `t`.
-pub(crate) fn elapsed(t: Instant) -> u64 {
-    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

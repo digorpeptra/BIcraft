@@ -3,7 +3,7 @@
 //! through PBIX and PBIP, `objects.import` from them, and hostile inputs.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -16,7 +16,7 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(crate::ENGINE)
         .join("tests/fixtures/import-sources")
         .join(name)
 }
@@ -295,13 +295,10 @@ fn pqt_template_and_hostile_zips() {
     }
     let bomb = dir.join("bomb.pqt");
     std::fs::write(&bomb, &bytes).unwrap();
-    let t = Instant::now();
-    assert!(
-        Session::new()
-            .execute("file.open", &json!({"path": bomb}))
-            .is_err()
-    );
-    assert!(t.elapsed() < Duration::from_secs(5));
+    let opened = crate::pace::within(Duration::from_secs(5), || {
+        Session::new().execute("file.open", &json!({"path": bomb}))
+    });
+    assert!(opened.unwrap().is_err());
     // a template without an M document, garbage
     let empty = dir.join("empty.pqt");
     zip(&empty, &[("x.json", b"{}")]);

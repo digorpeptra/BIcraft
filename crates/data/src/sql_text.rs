@@ -6,7 +6,10 @@
 //!
 //! Role: write sql
 
-use crate::connect::{Branch, CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, SortKey};
+use crate::connect::{
+    Branch, Change, CmpOp, Grouping, Join, JoinKind, JoinRule, Literal, Pred, RemoteColumn, RemoteQuery,
+    RemoteType, SortKey,
+};
 
 /// How one SQL dialect writes names and constants.
 pub trait Dialect {
@@ -35,6 +38,57 @@ pub trait Dialect {
     fn trim_end(&self, operand: &str) -> String {
         format!("RTRIM({operand})")
     }
+    /// The constant `v` a condition compares `column` with: [`Dialect::literal`].
+    fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
+        let _ = column;
+        self.literal(v)
+    }
+    /// Whether `operand`, `column` as a list reads it, is one of `constants` (one or more):
+    /// `operand IN (…)`.
+    fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
+        let _ = column;
+        format!("{operand} IN ({})", constants.join(", "))
+    }
+    /// `columns`: those the conditions, keys and sorts written next name, for a dialect that writes
+    /// them by a column's type.
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let _ = columns;
+    }
+    /// `comparison`, the order comparison `op` of `column` with a constant, as it keeps the rows
+    /// M keeps: a dialect whose order puts a value that is no number after every number adds a
+    /// condition.
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        let _ = (column, op);
+        comparison
+    }
+    /// Whether `column` is null for M, or not null.
+    fn is_null(&self, column: &str, null: bool) -> String {
+        format!(
+            "{} IS {}",
+            self.ident(column),
+            if null { "NULL" } else { "NOT NULL" }
+        )
+    }
+    /// What a group key of `column` is, for a dialect that holds values M reads as null.
+    fn grouped_as(&self, column: &str) -> Option<String> {
+        let _ = column;
+        None
+    }
+    /// The value of `column` as M reads it, for a dialect that holds values M reads as null.
+    fn read(&self, column: &str) -> String {
+        self.ident(column)
+    }
+    /// Whether two values of the type `ty` are equal or both null, as M's keys match, written so
+    /// that the source need not compare every pair of rows.
+    fn same(&self, a: &str, b: &str, ty: RemoteType) -> String {
+        let _ = ty;
+        format!("({a} = {b} OR ({a} IS NULL AND {b} IS NULL))")
+    }
+    /// The sort by `column`, `word` being the dialect's words for its direction.
+    fn sort_key(&self, column: &str, descending: bool, word: &str) -> String {
+        let _ = descending;
+        format!("{} {word}", self.ident(column))
+    }
     /// A table's (or a schema's) quoted path: its names quoted and joined with `.`.
     fn path(&self, names: &[String]) -> String {
         names.iter().map(|n| self.ident(n)).collect::<Vec<_>>().join(".")
@@ -45,8 +99,8 @@ pub trait Dialect {
 /// matches M except for `<>`, where M keeps nulls.
 pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, String> {
     Ok(match p {
-        Pred::IsNull(c) => format!("{} IS NULL", d.ident(c)),
-        Pred::NotNull(c) => format!("{} IS NOT NULL", d.ident(c)),
+        Pred::IsNull(c) => d.is_null(c, true),
+        Pred::NotNull(c) => d.is_null(c, false),
         Pred::And(v) => {
             let parts: Vec<String> = v.iter().map(|p| predicate(d, p)).collect::<Result<_, _>>()?;
             format!("({})", parts.join(" AND "))
@@ -56,10 +110,13 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             format!("({})", parts.join(" OR "))
         }
         Pred::In { column, values } => {
-            let vs: Vec<String> = values.iter().map(|v| d.literal(v)).collect::<Result<_, _>>()?;
+            let vs: Vec<String> = values
+                .iter()
+                .map(|v| d.compared(column, v))
+                .collect::<Result<_, _>>()?;
             match values.first() {
                 None => d.never().to_string(),
-                Some(first) => format!("{} IN ({})", d.operand(column, first), vs.join(", ")),
+                Some(first) => d.one_of(column, &d.operand(column, first), &vs),
             }
         }
         Pred::Collated { collation, pred } => {
@@ -69,14 +126,14 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
         }
         Pred::Compare { column, op, value } => {
             let c = d.operand(column, value);
-            let v = d.literal(value)?;
+            let v = d.compared(column, value)?;
             match op {
                 CmpOp::Eq => format!("{c} = {v}"),
                 CmpOp::Ne => format!("({c} <> {v} OR {} IS NULL)", d.ident(column)),
-                CmpOp::Lt => format!("{c} < {v}"),
-                CmpOp::Le => format!("{c} <= {v}"),
-                CmpOp::Gt => format!("{c} > {v}"),
-                CmpOp::Ge => format!("{c} >= {v}"),
+                CmpOp::Lt => d.ordered(column, *op, format!("{c} < {v}")),
+                CmpOp::Le => d.ordered(column, *op, format!("{c} <= {v}")),
+                CmpOp::Gt => d.ordered(column, *op, format!("{c} > {v}")),
+                CmpOp::Ge => d.ordered(column, *op, format!("{c} >= {v}")),
             }
         }
     })
@@ -110,6 +167,18 @@ impl<D: Dialect + ?Sized> Dialect for Collating<'_, D> {
     }
     fn trim_end(&self, operand: &str) -> String {
         self.d.trim_end(operand)
+    }
+    fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
+        self.d.compared(column, v)
+    }
+    fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
+        self.d.one_of(column, operand, constants)
+    }
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        self.d.ordered(column, op, comparison)
+    }
+    fn is_null(&self, column: &str, null: bool) -> String {
+        self.d.is_null(column, null)
     }
     fn path(&self, names: &[String]) -> String {
         self.d.path(names)
@@ -159,22 +228,34 @@ pub fn left_join<D: Dialect + ?Sized>(
     from: &str,
     flatten: bool,
 ) -> Result<String, String> {
-    limited_join(d, i, j, from, flatten, None)
+    let (table, on) = joined_table(d, i, j, from, flatten, None, &[])?;
+    Ok(format!(" LEFT JOIN {table} ON {on}"))
 }
 
-/// [`left_join`] of a table cut to its first `limit` rows ([`RemoteQuery::join_limits`]).
-fn limited_join<D: Dialect + ?Sized>(
+/// The table and the condition of [`left_join`], of a table cut to its first `limit` rows
+/// ([`RemoteQuery::join_limits`]); `same` holds, for each key whose nulls match
+/// ([`JoinRule::nulls`]), its index, the left key as M reads it and its type.
+fn joined_table<D: Dialect + ?Sized>(
     d: &mut D,
     i: usize,
     j: &Join,
     from: &str,
     flatten: bool,
     limit: Option<u64>,
-) -> Result<String, String> {
+    same: &[(usize, String, RemoteType)],
+) -> Result<(String, String), String> {
+    let nulls = |at: usize| same.iter().find(|(k, ..)| *k == at);
     let mut items: Vec<String> = j
         .keys
         .iter()
-        .map(|k| format!("{} AS {}", key_operand(d, &k.right, k), d.ident(&k.alias)))
+        .enumerate()
+        .map(|(at, k)| {
+            let key = match nulls(at) {
+                Some(_) => d.read(&k.right),
+                None => key_operand(d, &k.right, k),
+            };
+            format!("{key} AS {}", d.ident(&k.alias))
+        })
         .collect();
     items.extend(
         j.columns
@@ -185,22 +266,167 @@ fn limited_join<D: Dialect + ?Sized>(
     let on: Vec<String> = j
         .keys
         .iter()
-        .map(|k| match k.collation {
-            Some(c) => format!(
+        .enumerate()
+        .map(|(at, k)| match (nulls(at), k.collation) {
+            (Some((_, left, ty)), _) => d.same(left, &d.ident(&k.alias), *ty),
+            (None, Some(c)) => format!(
                 "{} = {}",
                 d.collate(&key_operand(d, &k.left, k), c),
                 d.collate(&d.ident(&k.alias), c)
             ),
-            None => format!("{} = {}", key_operand(d, &k.left, k), d.ident(&k.alias)),
+            (None, None) => format!("{} = {}", key_operand(d, &k.left, k), d.ident(&k.alias)),
         })
         .collect();
-    Ok(format!(
-        " LEFT JOIN (SELECT {} FROM {from}{filter}{}) AS {} ON {}",
+    let table = format!(
+        "(SELECT {} FROM {from}{filter}{}) AS {}",
         items.join(", "),
         limit.map_or(String::new(), |n| format!(" LIMIT {n}")),
         d.ident(&format!("bicraft_join{i}")),
-        on.join(" AND ")
-    ))
+    );
+    Ok((table, on.join(" AND ")))
+}
+
+/// ` LIMIT n OFFSET m` of a query's [`RemoteQuery::limit`] and [`RemoteQuery::skip`], or nothing.
+fn cut(q: &RemoteQuery) -> String {
+    match (q.limit, q.skip) {
+        (None, 0) => String::new(),
+        (Some(n), 0) => format!(" LIMIT {n}"),
+        // (MySQL has no `OFFSET` without a `LIMIT`)
+        (n, skip) => format!(" LIMIT {} OFFSET {skip}", n.unwrap_or(i64::MAX as u64)),
+    }
+}
+
+/// The columns the rows of `q` have, `columns` being those of its table and `joined` its joined
+/// tables': what a query over them reads ([`RemoteQuery::rows`]).
+pub fn output(
+    q: &RemoteQuery,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+) -> Result<Vec<RemoteColumn>, String> {
+    let mut all = columns.to_vec();
+    for (j, (_, cols)) in q.joins.iter().zip(joined) {
+        for (c, n) in &j.columns {
+            let mut col = find_column(cols, c)?.clone();
+            col.name.clone_from(n);
+            all.push(col);
+        }
+    }
+    let find = |n: &String| find_column(&all, n).cloned();
+    if let Some(g) = &q.group {
+        if !g.aggregates.is_empty() {
+            return Err("the groups of a query are not read as a table".into());
+        }
+        return g.keys.iter().map(find).collect();
+    }
+    match &q.columns {
+        Some(names) if !names.is_empty() => {
+            let added = q.joins.iter().flat_map(|j| j.columns.iter().map(|(_, n)| n));
+            names.iter().chain(added).map(find).collect()
+        }
+        _ => Ok(all),
+    }
+}
+
+/// The rows of the statement `sql`, whose columns are `columns`, as the table of a `FROM`, after
+/// `change`; and the columns it has.
+pub fn rows<D: Dialect + ?Sized>(
+    d: &mut D,
+    sql: &str,
+    columns: &[RemoteColumn],
+    change: Option<&Change>,
+) -> Result<(String, Vec<RemoteColumn>), String> {
+    d.scope(columns);
+    let table = format!("({sql}) AS {}", d.ident("bicraft_rows"));
+    let mut items: Vec<String> = Vec::with_capacity(columns.len());
+    match change {
+        None => Ok((table, columns.to_vec())),
+        Some(Change::Unpivot {
+            columns: of,
+            attribute,
+            value,
+        }) => {
+            let (names, at, name) = (
+                d.ident("bicraft_names"),
+                d.ident("bicraft_at"),
+                d.ident("bicraft_name"),
+            );
+            let mut out: Vec<RemoteColumn> = columns
+                .iter()
+                .filter(|c| !of.contains(&c.name))
+                .cloned()
+                .collect();
+            items.extend(out.iter().map(|c| d.ident(&c.name)));
+            let mut listed = Vec::with_capacity(of.len());
+            let mut cases = String::new();
+            for (i, c) in of.iter().enumerate() {
+                let text = d.literal(&Literal::Text(c.clone()))?;
+                listed.push(format!("SELECT {i} AS {at}, {text} AS {name}"));
+                cases.push_str(&format!(" WHEN {i} THEN {}", d.read(c)));
+            }
+            let first = of.first().ok_or("an unpivot names no column")?;
+            let mut made = find_column(columns, first)?.clone();
+            made.name.clone_from(value);
+            let cases = format!("CASE {names}.{at}{cases} END");
+            items.push(format!("{names}.{name} AS {}", d.ident(attribute)));
+            items.push(format!("{cases} AS {}", d.ident(value)));
+            out.push(RemoteColumn {
+                name: attribute.clone(),
+                ty: RemoteType::Text,
+                comparable: false,
+                padded_text: false,
+                binary_collation: None,
+            });
+            out.push(made);
+            let sql = format!(
+                "(SELECT {} FROM {table} CROSS JOIN ({}) AS {names} WHERE {cases} IS NOT NULL) AS {}",
+                items.join(", "),
+                listed.join(" UNION ALL "),
+                d.ident("bicraft_unpivot")
+            );
+            Ok((sql, out))
+        }
+        Some(Change::Replace { columns: of, to }) => {
+            for c in columns {
+                let id = d.ident(&c.name);
+                items.push(match of.iter().find(|(n, _)| *n == c.name) {
+                    None => id,
+                    Some((_, when)) => {
+                        let when = predicate(d, when)?;
+                        let to = to.as_ref().map_or(Ok("NULL".into()), |v| d.literal(v))?;
+                        format!("CASE WHEN {when} THEN {to} ELSE {id} END AS {id}")
+                    }
+                });
+            }
+            let sql = format!(
+                "(SELECT {} FROM {table}) AS {}",
+                items.join(", "),
+                d.ident("bicraft_replaced")
+            );
+            Ok((sql, columns.to_vec()))
+        }
+        Some(Change::ReplaceText {
+            columns: of,
+            from,
+            to,
+        }) => {
+            let from = d.literal(&Literal::Text(from.clone()))?;
+            let to = d.literal(&Literal::Text(to.clone()))?;
+            for c in columns {
+                let id = d.ident(&c.name);
+                items.push(if of.contains(&c.name) {
+                    format!("REPLACE({id}, {from}, {to}) AS {id}")
+                } else {
+                    id
+                });
+            }
+            let sql = format!(
+                "(SELECT {} FROM {table}) AS {}",
+                items.join(", "),
+                d.ident("bicraft_replaced")
+            );
+            Ok((sql, columns.to_vec()))
+        }
+    }
 }
 
 /// The column `name` as key `k` compares it: its identifier, or, upper-cased, the dialect's
@@ -253,7 +479,7 @@ pub fn order_by<D: Dialect + ?Sized>(d: &D, sort: &[SortKey], asc: &str, desc: &
     }
     let keys: Vec<String> = sort
         .iter()
-        .map(|k| format!("{} {}", d.ident(&k.column), if k.descending { desc } else { asc }))
+        .map(|k| d.sort_key(&k.column, k.descending, if k.descending { desc } else { asc }))
         .collect();
     format!(" ORDER BY {}", keys.join(", "))
 }
@@ -263,15 +489,16 @@ pub fn order_by<D: Dialect + ?Sized>(d: &D, sort: &[SortKey], asc: &str, desc: &
 pub fn key<D: Dialect + ?Sized>(d: &D, c: &RemoteColumn) -> String {
     match c.binary_collation {
         Some(collation) => d.collate(&d.ident(&c.name), collation),
-        None => d.ident(&c.name),
+        None => d.grouped_as(&c.name).unwrap_or_else(|| d.ident(&c.name)),
     }
 }
 
 /// The select-list item of the group key `c`: [`key`], named after the column.
 pub fn key_item<D: Dialect + ?Sized>(d: &D, c: &RemoteColumn) -> String {
-    match c.binary_collation {
-        Some(_) => format!("{} AS {}", key(d, c), d.ident(&c.name)),
-        None => d.ident(&c.name),
+    if c.binary_collation.is_some() || d.grouped_as(&c.name).is_some() {
+        format!("{} AS {}", key(d, c), d.ident(&c.name))
+    } else {
+        d.ident(&c.name)
     }
 }
 
@@ -328,7 +555,7 @@ fn of_groups<D: Dialect + ?Sized>(
     groups: String,
     (asc, desc): (&str, &str),
 ) -> Result<String, String> {
-    if q.having.is_empty() && q.sort.is_empty() && q.limit.is_none() {
+    if q.having.is_empty() && q.sort.is_empty() && q.limit.is_none() && q.skip == 0 {
         return Ok(groups);
     }
     let items: Vec<String> = g
@@ -343,7 +570,7 @@ fn of_groups<D: Dialect + ?Sized>(
         d.ident("bicraft_groups"),
         where_clause(d, &q.having, true)?,
         order_by(d, &q.sort, asc, desc),
-        q.limit.map_or(String::new(), |n| format!(" LIMIT {n}")),
+        cut(q),
     ))
 }
 
@@ -375,7 +602,21 @@ pub fn select_limit<D: Dialect + ?Sized>(
     }
     let mut added: Vec<RemoteColumn> = Vec::new();
     let mut from = table.to_string();
+    let plain = JoinRule::default();
+    // the rows some row of a joined table matches, or none does
+    let mut matched: Vec<String> = Vec::new();
     for (i, (j, (name, cols))) in q.joins.iter().zip(joined).enumerate() {
+        let rule = q.join_rules.iter().find(|(at, _)| *at == i);
+        let rule = rule.map_or(&plain, |(_, r)| r);
+        let mut same = Vec::with_capacity(rule.nulls.len());
+        if !rule.nulls.is_empty() {
+            let left: Vec<RemoteColumn> = columns.iter().chain(&added).cloned().collect();
+            d.scope(&left);
+            for at in &rule.nulls {
+                let k = j.keys.get(*at).ok_or("a join names a key it does not have")?;
+                same.push((*at, d.read(&k.left), find_column(&left, &k.left)?.ty));
+            }
+        }
         for k in &j.keys {
             find_column(cols, &k.right)?;
         }
@@ -385,11 +626,51 @@ pub fn select_limit<D: Dialect + ?Sized>(
             added.push(col);
         }
         let limit = q.join_limits.iter().find(|(at, _)| *at == i).map(|(_, n)| *n);
-        from.push_str(&limited_join(d, i, j, name, true, limit)?);
+        d.scope(cols);
+        let (table, on) = joined_table(d, i, j, name, true, limit, &same)?;
+        let word = match rule.kind {
+            JoinKind::Left => "LEFT",
+            JoinKind::Inner => "INNER",
+            JoinKind::Right => "RIGHT",
+            JoinKind::Full => "FULL",
+            JoinKind::Anti | JoinKind::Semi => {
+                let not = if rule.kind == JoinKind::Anti { "NOT " } else { "" };
+                matched.push(format!("{not}EXISTS (SELECT 1 FROM {table} WHERE {on})"));
+                continue;
+            }
+        };
+        from.push_str(&format!(" {word} JOIN {table} ON {on}"));
     }
+    let filtered = |d: &mut D| -> Result<String, String> {
+        let mut text = where_clause(d, &q.filter, true)?;
+        for m in &matched {
+            text.push_str(if text.is_empty() { " WHERE " } else { " AND " });
+            text.push_str(m);
+        }
+        Ok(text)
+    };
     let all: Vec<RemoteColumn> = columns.iter().chain(&added).cloned().collect();
+    d.scope(&all);
     if let Some(g) = &q.group {
+        if !matched.is_empty() {
+            return Err("a grouping reads the rows of an anti join as a table".into());
+        }
         let groups = grouped(d, g, &from, &all)?;
+        // the groups' columns under their names: a key as it is, an aggregate of a column of
+        // its type (a sum of doubles may be no number too)
+        let of: Vec<RemoteColumn> = g
+            .keys
+            .iter()
+            .filter_map(|k| all.iter().find(|c| c.name == *k).cloned())
+            .chain(g.aggregates.iter().map(|a| RemoteColumn {
+                name: a.name.clone(),
+                ty: a.function.column_type(&all),
+                comparable: true,
+                padded_text: false,
+                binary_collation: None,
+            }))
+            .collect();
+        d.scope(&of);
         return of_groups(d, q, g, groups, (asc, desc));
     }
     let mut list: Vec<String> = match &q.columns {
@@ -411,11 +692,9 @@ pub fn select_limit<D: Dialect + ?Sized>(
             list.join(", ")
         }
     );
-    sql.push_str(&where_clause(d, &q.filter, true)?);
+    sql.push_str(&filtered(d)?);
     sql.push_str(&order_by(d, &q.sort, asc, desc));
-    if let Some(n) = q.limit {
-        sql.push_str(&format!(" LIMIT {n}"));
-    }
+    sql.push_str(&cut(q));
     Ok(sql)
 }
 

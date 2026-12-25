@@ -586,6 +586,8 @@ struct Run<'a> {
     chars: &'a [char],
     looks: HashMap<(usize, usize), bool>,
     look_depth: u32,
+    /// Instructions still allowed; at 0 every program stops, and the answer is not one.
+    left: u64,
 }
 
 impl Run<'_> {
@@ -673,6 +675,11 @@ impl Run<'_> {
             let Some(&c) = self.chars.get(pos) else {
                 return false;
             };
+            let threads = u64::try_from(clist.dense.len()).unwrap_or(u64::MAX);
+            self.left = self.left.saturating_sub(threads.saturating_add(1));
+            if self.left == 0 {
+                return false;
+            }
             let pcs = std::mem::take(&mut clist.dense);
             for &pc in &pcs {
                 let Some(inst) = self.regex.progs.get(prog).and_then(|p| p.get(pc)) else {
@@ -732,14 +739,25 @@ impl Regex {
 
     /// True when the pattern matches somewhere in `s`.
     pub fn is_match(&self, s: &str) -> bool {
+        let mut left = u64::MAX;
+        self.is_match_within(s, &mut left).unwrap_or(false)
+    }
+
+    /// [`Regex::is_match`] in at most `left` instructions, less those it took; `None` when they
+    /// run out. The time is linear in the text only without a lookahead, and a pattern may repeat
+    /// thousands of instructions for each character.
+    pub fn is_match_within(&self, s: &str, left: &mut u64) -> Option<bool> {
         let chars: Vec<char> = s.chars().collect();
         let mut run = Run {
             regex: self,
             chars: &chars,
             looks: HashMap::new(),
             look_depth: 0,
+            left: *left,
         };
-        run.exec(0, 0, false)
+        let found = run.exec(0, 0, false);
+        *left = run.left;
+        (run.left > 0).then_some(found)
     }
 }
 

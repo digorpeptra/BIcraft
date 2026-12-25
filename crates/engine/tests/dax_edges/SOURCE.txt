@@ -1,0 +1,14 @@
+cases.json: calls of DAX functions at their edges and the values expected of them, ours (G584,
+2026-12-24), made by `python oracles/dax-edges/make.py`, which shares no code with BIcraft. Its rules
+are read from the public reference (the page of each function under https://learn.microsoft.com/dax/,
+read 2026-12-24), and, where a page is silent on a blank argument, from the answers recorded in
+`tests/dax_coverage`. No case was asked of Power BI's engine for this file.
+
+groups    a function, a call with {0}, {1}… and its rows: the arguments, then the value
+asks      a function, an expression or a query, and its value or rows (in any order)
+measures  a function, a measure, and its value in each group of table D and in the total (*)
+tables    the columns of the tables the asks and the measures read
+
+Values: null (blank), true, 5 (whole number), 2.5 and {"n": 2} (decimal numbers), {"c": 15000}
+(fixed decimal, in ten thousandths), {"d": …} (date: a day number from 1899-12-30, or the text of an
+answer), "text", {"e": 1} (an error), {"?": "…"} (what the reference does not settle).

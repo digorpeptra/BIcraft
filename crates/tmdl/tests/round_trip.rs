@@ -304,7 +304,7 @@ fn expression_with_a_fence_line_round_trips() {
 
 /// Fuzz finding F5: JSON values can carry keys that are not TMDL keywords (`a b`, `""`, `-x`,
 /// U+FFFD). Inside a nested property block the writer wrote them as bare property lines, which
-/// do not read back. Such a block is now written as `key: <JSON>` and reads back as that text.
+/// do not read back. Such a block is written as `key = <JSON>` and reads back as that value.
 #[test]
 fn json_keys_that_are_not_keywords_read_back() {
     // An extended property under an unknown model block: its JSON value goes through the
@@ -335,11 +335,134 @@ fn json_keys_that_are_not_keywords_read_back() {
     });
     model.tables[0].columns[0].extra = extra.as_object().unwrap().clone();
     let written = write_documents(&model);
+    assert!(
+        written[2]
+            .1
+            .contains("\t\tx = {\"a b\":1,\"ok\":{\"\":[true,null]}}\r\n")
+    );
     let again = read_documents(&written).unwrap();
-    let back = &again.tables[0].columns[0].extra;
-    assert_eq!(back["x"], r#"{"a b":1,"ok":{"":[true,null]}}"#);
-    assert_eq!(back["items"], r#"[{"name":"n","-y":2}]"#);
+    assert_eq!(again.tables[0].columns[0].extra, model.tables[0].columns[0].extra);
     assert_eq!(write_documents(&again), written, "stable");
+}
+
+/// Found by the generated models (`generated.rs`): values of unknown properties that no property
+/// line or block gives back. `[]` was left out, `{}` read back as `true`, an array of texts as one
+/// text, objects without a name or under a key without a plural `s` as something else, and an
+/// unknown collection of the database moved to the model.
+#[test]
+fn values_of_unknown_properties_read_back() {
+    let model = |extra: &serde_json::Value| {
+        let mut m = read_documents(&[(
+            "tables/T.tmdl".to_string(),
+            "table T\n\tcolumn C\n\t\tdataType: string\n".to_string(),
+        )])
+        .unwrap();
+        m.tables[0].columns[0].extra = extra.as_object().unwrap().clone();
+        m.extra = m.tables[0].columns[0].extra.clone();
+        m.database_extra = m.extra.clone();
+        m
+    };
+    for extra in [
+        serde_json::json!({"x": []}),
+        serde_json::json!({"x": {}}),
+        serde_json::json!({"x": [1, "a", null]}),
+        serde_json::json!({"x": ["a", "b"]}),
+        serde_json::json!({"x": "[1]", "y": "{}"}),
+        serde_json::json!({"items": [{"name": "a"}, {"name": "b", "on": true}]}),
+        serde_json::json!({"items": [{"on": true}]}),
+        serde_json::json!({"item": [{"on": true}, {"on": false, "k": 1}]}),
+        serde_json::json!({"data": [{"name": "a"}]}),
+        serde_json::json!({"refs": [{"name": "a"}]}),
+        serde_json::json!({"items": [{"name": "a", "expression": {"k": 1}}]}),
+        serde_json::json!({"block": {"list": [], "none": {}, "items": [{"name": "a", "n": [[]]}]}}),
+        serde_json::json!({"dataAccessOptions": {}, "kpi": {}}),
+    ] {
+        let m = model(&extra);
+        let written = write_documents(&m);
+        assert_eq!(read_documents(&written).unwrap(), m, "{extra}\n{written:#?}");
+    }
+}
+
+/// Found by the generated models: of two blocks of one unknown kind the reader kept the last, an
+/// unknown object of a translation lost its value, one of the database moved to the model.
+#[test]
+fn unknown_blocks_are_all_kept() {
+    let read = |path: &str, text: &str| read_documents(&[(path.to_string(), text.to_string())]).unwrap();
+    let blocks = "\tfutureItem\n\t\ta: 1\n\n\tfutureItem\n\t\ta: 2\n";
+    let m = read("tables/T.tmdl", &format!("table T\n\n{blocks}"));
+    assert_eq!(
+        m.tables[0].extra["futureItem"],
+        serde_json::json!([{"a": 1}, {"a": 2}])
+    );
+    assert_eq!(read_documents(&write_documents(&m)).unwrap(), m);
+
+    let text = "cultureInfo fr\n\n\ttranslations\n\t\tmodel Model\n\t\t\tfutureItem X = y\n";
+    let m = read("cultures/fr.tmdl", text);
+    let culture = &write_documents(&m)[0];
+    assert!(
+        culture.1.contains("futureItem X\r\n\t\t\t\texpression: y\r\n"),
+        "{}",
+        culture.1
+    );
+    assert_eq!(read_documents(&write_documents(&m)).unwrap(), m);
+
+    let m = read("database.tmdl", "database D\n\n\tfutureItem X = y\n");
+    assert_eq!(m.database_extra["futureItems"][0]["expression"], "y");
+    assert_eq!(read_documents(&write_documents(&m)).unwrap(), m);
+}
+
+/// Found by the generated models: `source` alone is a partition without an expression, so an empty
+/// expression came back as none.
+#[test]
+fn an_empty_partition_expression_is_not_an_absent_one() {
+    let text = "table T\n\tpartition P = m\n\t\tmode: import\n\t\tsource = x\n";
+    let mut m = read_documents(&[("tables/T.tmdl".to_string(), text.to_string())]).unwrap();
+    for expression in [Some(String::new()), None] {
+        m.tables[0].partitions[0].expression = expression;
+        assert_eq!(read_documents(&write_documents(&m)).unwrap(), m);
+    }
+}
+
+/// Found by the generated models: names that differ only by letter case. Roles kept their two
+/// names but not their order; two tables were merged into one and two columns gave files that do
+/// not read back, so such a model is refused before anything is written.
+#[test]
+fn names_that_differ_by_letter_case() {
+    let role = |name: &str| bicraft_model::Role {
+        name: name.into(),
+        ..Default::default()
+    };
+    let mut m = bicraft_model::SemanticModel {
+        name: "M".into(),
+        roles: vec![role("a"), role("A"), role("b")],
+        ..Default::default()
+    };
+    assert_eq!(read_documents(&write_documents(&m)).unwrap(), m);
+
+    let (_tmp, dir) = temp_dir("same-name");
+    let table = |name: &str, columns: &[&str]| bicraft_model::Table {
+        name: name.into(),
+        columns: columns
+            .iter()
+            .map(|c| bicraft_model::Column {
+                name: (*c).into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for tables in [
+        vec![table("Sales", &[]), table("SALES", &[])],
+        vec![table("Sales", &["Amount", "amount"])],
+    ] {
+        m.tables = tables;
+        let refused = write_folder(&m, &dir).unwrap_err();
+        assert!(refused.to_string().contains("letter case"), "{refused}");
+        assert!(!dir.join("model.tmdl").exists(), "nothing is written");
+    }
+    m.tables = vec![table("Sales", &["Amount"]), table("Other", &["amount"])];
+    write_folder(&m, &dir).unwrap();
+    assert_eq!(read_folder(&dir).unwrap(), m);
 }
 
 /// G24: what Desktop's serializer writes reads into the TMSL shape Desktop's own reader gives
@@ -457,6 +580,22 @@ fn tom_fixture_reads_like_tom() {
         m.table("Product").unwrap().column("Category").unwrap().extra["stringIndexingBehavior"],
         "full"
     );
+}
+
+/// A calculation group whose items all went is still one.
+#[test]
+fn an_empty_calculation_group_reads_back() {
+    let mut m = read_documents(&fixture("contoso")).unwrap();
+    let i = m
+        .tables
+        .iter()
+        .position(|t| t.extra.contains_key("calculationGroup"))
+        .unwrap();
+    let none = serde_json::json!({});
+    m.tables[i].extra.insert("calculationGroup".into(), none.clone());
+    let back = read_documents(&write_documents(&m)).unwrap();
+    let table = back.table(&m.tables[i].name).unwrap();
+    assert_eq!(table.extra["calculationGroup"], none);
 }
 
 #[test]

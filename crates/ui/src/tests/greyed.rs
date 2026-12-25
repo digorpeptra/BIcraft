@@ -32,6 +32,17 @@ fn passive(role: Role) -> bool {
 
 /// The disabled controls of `nodes` that do not say why: role and name.
 fn silent(nodes: &[(NodeId, Node)]) -> Vec<String> {
+    // (most frames have none, and every frame of every UI test is read)
+    let mute = |n: &Node| {
+        n.is_disabled()
+            && !passive(n.role())
+            && !n
+                .description()
+                .is_some_and(|d| !d.is_empty() && Some(d) != n.label())
+    };
+    if !nodes.iter().any(|(_, n)| mute(n)) {
+        return Vec::new();
+    }
     let by_id: HashMap<NodeId, &Node> = nodes.iter().map(|(id, n)| (*id, n)).collect();
     let mut parent = HashMap::new();
     for (id, n) in nodes {
@@ -47,12 +58,8 @@ fn silent(nodes: &[(NodeId, Node)]) -> Vec<String> {
                 .find_map(|l| l.value().or(l.label()).map(str::to_string))
         })
     };
-    let explained = |id: NodeId, n: &Node| {
-        if n.description()
-            .is_some_and(|d| !d.is_empty() && Some(d) != n.label())
-        {
-            return true;
-        }
+    // by the part it is in
+    let explained = |id: NodeId| {
         let mut at = id;
         while let Some(p) = parent.get(&at) {
             at = *p;
@@ -67,7 +74,7 @@ fn silent(nodes: &[(NodeId, Node)]) -> Vec<String> {
     };
     nodes
         .iter()
-        .filter(|(id, n)| n.is_disabled() && !passive(n.role()) && !explained(*id, n))
+        .filter(|(id, n)| mute(n) && !explained(*id))
         .map(|(_, n)| format!("{:?} {:?}", n.role(), name(n).unwrap_or_default()))
         .collect()
 }

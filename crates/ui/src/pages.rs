@@ -256,6 +256,7 @@ pub fn render_at(
         scroll: scroll.clone(),
         read_further: further.visuals.clone(),
         windows: further.windows.clone(),
+        unread: further.unread.clone(),
         scale: key.scale(),
         hits: true,
         raw: true,
@@ -284,6 +285,8 @@ pub struct Pages {
     /// being drawn is the page asked for last (the one shown, or one drawn since on the way
     /// there), not the one drawn last.
     cache: Vec<(u64, Rendered)>,
+    /// The pictures in use, freed off the window's thread.
+    pub(crate) kept: crate::discard::Kept,
     /// The turn of the page asked for now: one more each time another page is asked for.
     turn: u64,
     asked: Option<Key>,
@@ -329,7 +332,8 @@ impl Pages {
                             &job.further,
                         )
                     }))
-                    .unwrap_or_else(|_| Err("internal error while rendering".into()));
+                    .unwrap_or_else(|_| Err("internal error while drawing this page: a fault of BIcraft; if it comes back, report it with \
+                             what File \u{203a} About, Copy diagnostics gives".into()));
                     timings::mark("page rendered");
                     if done.send((job.turn, (job.key, r.map(Arc::new)))).is_err() {
                         return;
@@ -342,6 +346,7 @@ impl Pages {
             tx: spawned.then_some(tx),
             rx: spawned.then_some(rx),
             cache: Vec::new(),
+            kept: crate::discard::Kept::default(),
             turn: 0,
             asked: None,
             in_flight: None,
@@ -357,6 +362,7 @@ impl Pages {
             tx: None,
             rx: None,
             cache: Vec::new(),
+            kept: crate::discard::Kept::default(),
             turn: 0,
             asked: None,
             in_flight: None,
@@ -366,7 +372,9 @@ impl Pages {
         }
     }
 
-    fn receive(&mut self) {
+    /// Takes in the pages drawn. The window does it at each frame, whatever view it shows: a page
+    /// asked for as the reader left the report was waited for without end, its spinner turning.
+    pub(crate) fn receive(&mut self) {
         let got: Vec<(u64, Rendered)> = match &self.rx {
             Some(rx) => rx.try_iter().collect(),
             None => return,
@@ -383,12 +391,20 @@ impl Pages {
     /// ago goes.
     fn store(&mut self, turn: u64, r: Rendered) {
         self.cache.retain(|(_, c)| c.0 != r.0);
+        if let Ok(img) = &r.1 {
+            self.kept.keep(img);
+        }
         self.cache.push((turn, r));
         if self.cache.len() > CACHE
             && let Some(oldest) = (0..self.cache.len()).min_by_key(|i| self.cache.get(*i).map(|c| c.0))
         {
             let _ = self.cache.remove(oldest);
         }
+    }
+
+    /// Lets go of the pages of every snapshot but `seqs`, those of the documents still open.
+    pub(crate) fn keep_only(&mut self, seqs: &[u64]) {
+        self.cache.retain(|(_, c)| seqs.contains(&c.0.seq));
     }
 
     /// The page asked for last among those kept that `of` takes.

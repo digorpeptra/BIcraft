@@ -6,10 +6,10 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, OWNER_GROUP, POD_MARGIN_MIB,
-    READER_GROUP, Reclaim, SCOPE_HEADER, USER_HEADER, VERSION,
+    AccessMode, Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, OWNER_GROUP,
+    POD_MARGIN_MIB, READER_GROUP, Reclaim, SCOPE_HEADER, USER_HEADER, VERSION,
 };
-use crate::spec::{Workspace, claim_name, object_name, recovery_claim_name};
+use crate::spec::{Workspace, claim_name, object_name, read_name, recovery_claim_name};
 
 /// Where `bicraft-cli serve` keeps its workspaces in the pod.
 pub const ROOT: &str = "/srv/bicraft";
@@ -20,11 +20,34 @@ pub const RECOVERY_DIR: &str = "/var/lib/bicraft/recovery";
 /// `bicraft` chart.
 pub const EMBED_DIR: &str = "/etc/bicraft/embed";
 
+/// Where `pod.viewerLogins` keeps the viewer's logins: in the recovery volume, under a name no
+/// workspace id can have.
+pub const LOGINS_DIR: &str = "/var/lib/bicraft/recovery/.viewer-logins";
+
+/// Which pods of a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The one that writes.
+    Main,
+    /// The read replicas (`spec.readReplicas`): `--read-only`, the volume mounted read-only.
+    Read,
+}
+
+impl Part {
+    /// The name of its Deployment, Service and NetworkPolicy.
+    fn name(self, ws: &str) -> String {
+        match self {
+            Part::Main => object_name(ws),
+            Part::Read => read_name(ws),
+        }
+    }
+}
+
 /// The labels of every object of workspace `ws`.
-pub fn labels(cfg: &Config, ws: &str) -> Value {
+fn labels(cfg: &Config, ws: &str, part: Part) -> Value {
     json!({
         "app.kubernetes.io/name": "bicraft",
-        "app.kubernetes.io/instance": object_name(ws),
+        "app.kubernetes.io/instance": part.name(ws),
         "app.kubernetes.io/component": "workspace",
         "app.kubernetes.io/managed-by": MANAGER,
         workspace_label(cfg): ws,
@@ -41,10 +64,10 @@ pub fn managed_selector() -> String {
     format!("app.kubernetes.io/managed-by={MANAGER}")
 }
 
-fn selector_labels(ws: &str) -> Value {
+fn selector_labels(ws: &str, part: Part) -> Value {
     json!({
         "app.kubernetes.io/name": "bicraft",
-        "app.kubernetes.io/instance": object_name(ws),
+        "app.kubernetes.io/instance": part.name(ws),
     })
 }
 
@@ -60,11 +83,11 @@ fn owner(cfg: &Config, w: &Workspace) -> Value {
     }])
 }
 
-fn metadata(cfg: &Config, w: &Workspace, name: String, owned: bool) -> Value {
+fn metadata(cfg: &Config, w: &Workspace, part: Part, name: String, owned: bool) -> Value {
     let mut m = json!({
         "name": name,
         "namespace": cfg.namespace,
-        "labels": labels(cfg, &w.name),
+        "labels": labels(cfg, &w.name, part),
     });
     if owned && let Some(o) = m.as_object_mut() {
         o.insert("ownerReferences".into(), owner(cfg, w));
@@ -98,9 +121,22 @@ fn env(name: &str, value: impl Into<String>) -> Value {
     json!({"name": name, "value": value.into()})
 }
 
-/// The Deployment, with `replicas` 0 or 1. `trusted` are the addresses the pod accepts the
-/// gateway's identity headers from.
+/// The Deployment of the workspace's own pod, with `replicas` 0 or 1. `trusted` are the addresses
+/// the pod accepts the gateway's identity headers from.
 pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String]) -> Value {
+    workload(cfg, w, Part::Main, u32::from(replicas), trusted)
+}
+
+/// The Deployment of the workspace's read replicas.
+pub fn read_deployment(cfg: &Config, w: &Workspace, replicas: u32, trusted: &[String]) -> Value {
+    workload(cfg, w, Part::Read, replicas, trusted)
+}
+
+fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[String]) -> Value {
+    // a read replica has nothing to journal, saves nothing, takes no control channel and issues or
+    // revokes no embed token
+    let main = part == Part::Main;
+    let recovery = main && cfg.recovery.enabled;
     let c = &w.class;
     let pod_mem = if c.memory_limit_mib > 0 {
         c.memory_limit_mib.saturating_add(POD_MARGIN_MIB)
@@ -147,14 +183,25 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
             args.push(n.to_string());
         }
     }
-    if cfg.recovery.enabled {
+    if !main {
+        args.push("--read-only".into());
+    }
+    if recovery {
         args.push("--recovery-dir".into());
         args.push(RECOVERY_DIR.into());
+        if p.viewer_logins {
+            args.push("--viewer-logins-dir".into());
+            args.push(LOGINS_DIR.into());
+        }
     }
-    if p.allow_autosave {
+    if let Some(q) = w.quota.filter(|_| main) {
+        args.push("--workspace-quota".into());
+        args.push(q.to_string());
+    }
+    if main && p.allow_autosave {
         args.push("--allow-autosave".into());
     }
-    if p.viewer_control.is_some() {
+    if main && p.viewer_control.is_some() {
         // agents reach it through the gateway, which forwards X-Bicraft-Control and the
         // /w/<id>/view/api/control routes as they are
         args.push("--viewer-control".into());
@@ -192,10 +239,12 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
     // The gateway has already checked the workspace's grants and says which access it granted in
     // a group; only it can reach the pod (NetworkPolicy) and only its address may send the identity
     // headers. Readers get the read-only command set (docs/auth.md "Roles").
-    envs.push(env(
-        "BICRAFT_AUTH_GRANTS",
-        format!("group:{EDITOR_GROUP}={}", w.name),
-    ));
+    if main {
+        envs.push(env(
+            "BICRAFT_AUTH_GRANTS",
+            format!("group:{EDITOR_GROUP}={}", w.name),
+        ));
+    }
     envs.push(env(
         "BICRAFT_AUTH_READER_GRANTS",
         format!("group:{READER_GROUP}={}", w.name),
@@ -204,7 +253,7 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
     // a flag: an older image ignores it (and is then sent no reader held by roles) instead of
     // failing to start.
     envs.push(env("BICRAFT_GATEWAY_SCOPE_HEADER", SCOPE_HEADER));
-    if p.embed_secret.is_some() {
+    if main && p.embed_secret.is_some() {
         // owners issue and revoke embed tokens: the gateway then names them in a group of their own
         envs.push(env(
             "BICRAFT_AUTH_OWNER_GRANTS",
@@ -219,7 +268,7 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
             "valueFrom": {"secretKeyRef": {"name": s.name, "key": s.key}},
         }));
     }
-    if let Some(s) = &p.viewer_control {
+    if let Some(s) = p.viewer_control.as_ref().filter(|_| main) {
         envs.push(json!({
             "name": "BICRAFT_VIEWER_CONTROL_TOKEN",
             "valueFrom": {"secretKeyRef": {"name": s.name, "key": s.key}},
@@ -253,22 +302,23 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
         "capabilities": {"drop": ["ALL"]},
         "seccompProfile": {"type": "RuntimeDefault"},
     });
-    let mut mounts = vec![
-        json!({"name": "workspace", "mountPath": format!("{ROOT}/{}", w.name)}),
-        json!({"name": "tmp", "mountPath": "/tmp"}),
-    ];
+    let mut files = json!({"name": "workspace", "mountPath": format!("{ROOT}/{}", w.name)});
+    if !main && let Some(m) = files.as_object_mut() {
+        m.insert("readOnly".into(), json!(true));
+    }
+    let mut mounts = vec![files, json!({"name": "tmp", "mountPath": "/tmp"})];
     let mut volumes = vec![
         json!({"name": "workspace", "persistentVolumeClaim": {"claimName": claim_name(&w.name)}}),
         // Disk-backed (never the Memory medium): spill files must not count against the pod's
         // memory.
         json!({"name": "tmp", "emptyDir": {"sizeLimit": c.spill_size}}),
     ];
-    if cfg.recovery.enabled {
+    if recovery {
         mounts.push(json!({"name": "recovery", "mountPath": RECOVERY_DIR}));
         volumes.push(json!({"name": "recovery",
                             "persistentVolumeClaim": {"claimName": recovery_claim_name(&w.name)}}));
     }
-    if let Some(s) = &p.embed_secret {
+    if let Some(s) = p.embed_secret.as_ref().filter(|_| main) {
         mounts.push(json!({"name": "embed-secret", "mountPath": EMBED_DIR, "readOnly": true}));
         volumes.push(json!({"name": "embed-secret", "secret": {
             "secretName": s.name, "items": [{"key": s.key, "path": "secret"}],
@@ -311,6 +361,17 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
         "volumes": volumes,
     });
     if let Some(o) = pod_spec.as_object_mut() {
+        if w.read_replicas > 0 && w.access_mode == AccessMode::ReadWriteOnce {
+            // the volume goes to one node at a time: every pod of the workspace, the first one
+            // wherever it can, the others beside it
+            o.insert(
+                "affinity".into(),
+                json!({"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                    "labelSelector": {"matchLabels": {workspace_label(cfg): w.name}},
+                    "topologyKey": "kubernetes.io/hostname",
+                }]}}),
+            );
+        }
         if !p.node_selector.is_empty() {
             o.insert("nodeSelector".into(), json!(p.node_selector));
         }
@@ -325,7 +386,7 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
             o.insert("imagePullSecrets".into(), Value::Array(secrets));
         }
     }
-    let mut template_meta = json!({"labels": labels(cfg, &w.name)});
+    let mut template_meta = json!({"labels": labels(cfg, &w.name, part)});
     if !p.annotations.is_empty()
         && let Some(o) = template_meta.as_object_mut()
     {
@@ -334,12 +395,12 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
     json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
-        "metadata": metadata(cfg, w, object_name(&w.name), true),
+        "metadata": metadata(cfg, w, part, part.name(&w.name), true),
         "spec": {
-            // One session per workspace: never two pods on one volume (ReadWriteOnce).
+            // One session per workspace: never two writing pods on one volume.
             "replicas": replicas,
-            "strategy": {"type": "Recreate"},
-            "selector": {"matchLabels": selector_labels(&w.name)},
+            "strategy": {"type": if main { "Recreate" } else { "RollingUpdate" }},
+            "selector": {"matchLabels": selector_labels(&w.name, part)},
             "template": {"metadata": template_meta, "spec": pod_spec},
         },
     })
@@ -349,17 +410,33 @@ pub fn service(cfg: &Config, w: &Workspace) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "Service",
-        "metadata": metadata(cfg, w, object_name(&w.name), true),
+        "metadata": metadata(cfg, w, Part::Main, object_name(&w.name), true),
         "spec": {
             "type": "ClusterIP",
-            "selector": selector_labels(&w.name),
+            "selector": selector_labels(&w.name, Part::Main),
+            "ports": [{"name": "http", "port": cfg.port, "targetPort": "http", "protocol": "TCP"}],
+        },
+    })
+}
+
+/// The read replicas' Service: headless, its name resolves to the addresses of the ready pods, among
+/// which the gateway chooses.
+pub fn read_service(cfg: &Config, w: &Workspace) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": metadata(cfg, w, Part::Read, read_name(&w.name), true),
+        "spec": {
+            "type": "ClusterIP",
+            "clusterIP": "None",
+            "selector": selector_labels(&w.name, Part::Read),
             "ports": [{"name": "http", "port": cfg.port, "targetPort": "http", "protocol": "TCP"}],
         },
     })
 }
 
 /// Ingress from the controller's pods only; egress DNS plus the workspace's egress profiles.
-pub fn network_policy(cfg: &Config, w: &Workspace) -> Value {
+pub fn network_policy(cfg: &Config, w: &Workspace, part: Part) -> Value {
     let mut egress = vec![json!({
         "to": [{
             "namespaceSelector": cfg.dns_namespace_selector,
@@ -382,9 +459,9 @@ pub fn network_policy(cfg: &Config, w: &Workspace) -> Value {
     json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
-        "metadata": metadata(cfg, w, object_name(&w.name), true),
+        "metadata": metadata(cfg, w, part, part.name(&w.name), true),
         "spec": {
-            "podSelector": {"matchLabels": selector_labels(&w.name)},
+            "podSelector": {"matchLabels": selector_labels(&w.name, part)},
             "policyTypes": ["Ingress", "Egress"],
             "ingress": [{
                 "from": [{"podSelector": {"matchLabels": cfg.controller_pod_labels}}],
@@ -398,7 +475,7 @@ pub fn network_policy(cfg: &Config, w: &Workspace) -> Value {
 /// The volume: owned by the workspace (deleted with it) only with `reclaimPolicy: Delete`.
 pub fn claim(cfg: &Config, w: &Workspace) -> Value {
     let mut spec = json!({
-        "accessModes": ["ReadWriteOnce"],
+        "accessModes": [w.access_mode.as_str()],
         "resources": {"requests": {"storage": w.volume_size}},
     });
     if !w.storage_class.is_empty()
@@ -409,7 +486,7 @@ pub fn claim(cfg: &Config, w: &Workspace) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
-        "metadata": metadata(cfg, w, claim_name(&w.name), w.reclaim == Reclaim::Delete),
+        "metadata": metadata(cfg, w, Part::Main, claim_name(&w.name), w.reclaim == Reclaim::Delete),
         "spec": spec,
     })
 }
@@ -439,7 +516,7 @@ pub fn recovery_claim(cfg: &Config, w: &Workspace) -> Option<Value> {
     Some(json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
-        "metadata": metadata(cfg, w, recovery_claim_name(&w.name), w.reclaim == Reclaim::Delete),
+        "metadata": metadata(cfg, w, Part::Main, recovery_claim_name(&w.name), w.reclaim == Reclaim::Delete),
         "spec": spec,
     }))
 }
@@ -560,7 +637,7 @@ mod tests {
         );
         assert_eq!(env_of(&d, "BICRAFT_AGG_THREADS").unwrap()["value"], "2");
         assert_eq!(env_of(&d, "BICRAFT_AGGREGATIONS").unwrap()["value"], "0");
-        let np = network_policy(&cfg, &w);
+        let np = network_policy(&cfg, &w, Part::Main);
         assert_eq!(
             np["spec"]["egress"][1]["to"][0]["ipBlock"]["cidr"],
             "203.0.113.0/24"
@@ -579,6 +656,25 @@ mod tests {
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn the_least_quota_reaches_the_pod_that_writes() {
+        let asked = |admin: &str, own: Option<&str>| {
+            let mut cfg = sample();
+            cfg.pod.workspace_quota = admin.into();
+            let mut spec = WorkspaceSpec::default();
+            spec.volume.quota = own.map(str::to_string);
+            let w = resolve(&cfg, "sales", "u", 1, &spec).unwrap();
+            let args = args_of(&deployment(&cfg, &w, 1, &[]));
+            let at = args.iter().position(|a| a == "--workspace-quota")?;
+            args.get(at + 1).cloned()
+        };
+        let half = (512u64 << 20).to_string();
+        assert_eq!(asked("", None), None);
+        assert_eq!(asked("", Some("512Mi")).as_ref(), Some(&half));
+        assert_eq!(asked("512Mi", Some("1Gi")).as_ref(), Some(&half));
+        assert_eq!(asked("8Gi", Some("512Mi")).as_ref(), Some(&half));
     }
 
     #[test]
@@ -653,6 +749,127 @@ mod tests {
             2
         );
         assert!(recovery_claim(&cfg, &w).is_none());
+    }
+
+    #[test]
+    fn a_read_replica_can_change_nothing() {
+        let mut cfg = sample();
+        let key = |name: &str| {
+            Some(crate::config::SecretKey {
+                name: name.into(),
+                key: "k".into(),
+            })
+        };
+        cfg.pod.allow_autosave = true;
+        cfg.pod.viewer_logins = true;
+        cfg.pod.viewer_control = key("ctl");
+        cfg.pod.embed_secret = key("embed");
+        let w = ws(WorkspaceSpec {
+            read_replicas: Some(3),
+            ..WorkspaceSpec::default()
+        });
+        let main = deployment(&cfg, &w, 1, &[]);
+        let read = read_deployment(&cfg, &w, 3, &[]);
+        assert_eq!(read["spec"]["replicas"], 3);
+        assert!(args_of(&read).contains(&"--read-only".to_string()));
+        assert!(!args_of(&main).contains(&"--read-only".to_string()));
+        for flag in [
+            "--recovery-dir",
+            "--viewer-logins-dir",
+            "--allow-autosave",
+            "--viewer-control",
+        ] {
+            assert!(args_of(&main).iter().any(|a| a == flag), "{flag}");
+            assert!(!args_of(&read).iter().any(|a| a == flag), "{flag}");
+        }
+        for name in [
+            "BICRAFT_AUTH_GRANTS",
+            "BICRAFT_AUTH_OWNER_GRANTS",
+            "BICRAFT_EMBED_SECRET_FILE",
+            "BICRAFT_VIEWER_CONTROL_TOKEN",
+        ] {
+            assert!(env_of(&main, name).is_some(), "{name}");
+            assert!(env_of(&read, name).is_none(), "{name}");
+        }
+        for name in ["BICRAFT_AUTH_READER_GRANTS", "BICRAFT_GATEWAY_SCOPE_HEADER"] {
+            assert_eq!(env_of(&read, name), env_of(&main, name), "{name}");
+        }
+        // of the workspace's volumes, its files alone, mounted read-only
+        let pod = &read["spec"]["template"]["spec"];
+        let claims: Vec<&Value> = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.pointer("/persistentVolumeClaim/claimName"))
+            .collect();
+        assert_eq!(claims, ["bws-sales-data"]);
+        assert_eq!(pod["containers"][0]["volumeMounts"][0]["readOnly"], true);
+        // neither Service nor Deployment takes the other's pods
+        let labels = |d: &Value| d["spec"]["template"]["metadata"]["labels"].clone();
+        let takes = |selector: &Value, pod: &Value| {
+            let l = labels(pod);
+            selector.as_object().unwrap().iter().all(|(k, v)| l[k] == *v)
+        };
+        for (selector, mine, other) in [
+            (&service(&cfg, &w)["spec"]["selector"], &main, &read),
+            (&read_service(&cfg, &w)["spec"]["selector"], &read, &main),
+            (&main["spec"]["selector"]["matchLabels"], &main, &read),
+            (&read["spec"]["selector"]["matchLabels"], &read, &main),
+            (
+                &network_policy(&cfg, &w, Part::Read)["spec"]["podSelector"]["matchLabels"],
+                &read,
+                &main,
+            ),
+        ] {
+            assert!(takes(selector, mine) && !takes(selector, other), "{selector}");
+        }
+        // on one node with a volume of one node, wherever they fit with a shared one, and nothing
+        // new for a workspace without replicas
+        let near = |d: &Value| {
+            let term =
+                "/spec/template/spec/affinity/podAffinity/requiredDuringSchedulingIgnoredDuringExecution/0";
+            d.pointer(term).cloned()
+        };
+        for d in [&main, &read] {
+            let t = near(d).unwrap();
+            assert_eq!(t["topologyKey"], "kubernetes.io/hostname");
+            for pod in [&main, &read] {
+                assert!(takes(&t["labelSelector"]["matchLabels"], pod));
+            }
+        }
+        let mut spec = WorkspaceSpec {
+            read_replicas: Some(3),
+            ..WorkspaceSpec::default()
+        };
+        spec.volume.access_mode = Some(AccessMode::ReadWriteMany);
+        let shared = ws(spec);
+        assert!(near(&deployment(&cfg, &shared, 1, &[])).is_none());
+        assert!(near(&read_deployment(&cfg, &shared, 3, &[])).is_none());
+        assert_eq!(
+            claim(&cfg, &shared)["spec"]["accessModes"],
+            json!(["ReadWriteMany"])
+        );
+        assert!(near(&deployment(&cfg, &ws(WorkspaceSpec::default()), 1, &[])).is_none());
+    }
+
+    #[test]
+    fn the_viewers_logins_go_to_the_recovery_volume() {
+        let mut cfg = sample();
+        let w = ws(WorkspaceSpec::default());
+        assert!(
+            !args_of(&deployment(&cfg, &w, 1, &[]))
+                .iter()
+                .any(|a| a == "--viewer-logins-dir")
+        );
+        cfg.pod.viewer_logins = true;
+        cfg.check().unwrap();
+        let args = args_of(&deployment(&cfg, &w, 1, &[]));
+        assert!(args.windows(2).any(|a| a == ["--viewer-logins-dir", LOGINS_DIR]));
+        // on the mounted volume, in no workspace's folder
+        let inside = LOGINS_DIR.strip_prefix(&format!("{RECOVERY_DIR}/")).unwrap();
+        assert!(!crate::spec::valid_name(inside));
+        cfg.recovery.enabled = false;
+        assert!(cfg.check().unwrap_err().contains("recovery"));
     }
 
     #[test]

@@ -6,17 +6,25 @@
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).
 
+/// The folder of `bicraft-engine`: the package of these tests is `crates/engine-tests`.
+const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine");
+
 #[path = "../../../../testsupport/tempdir.rs"]
 mod tempdir;
+#[path = "../../../../testsupport/viewer_page.rs"]
+mod viewer_page;
 
 mod analyze_point_tests;
+mod blank_member_tests;
 mod bound_values_tests;
 mod builtin_visuals_tests;
 mod bvis_tests;
+mod calc_groups_same_tests;
 mod canvas_edit_tests;
 mod chart_pack_tests;
 mod combo_secondary_axis_tests;
 mod custom_visual_tests;
+mod cuts_tests;
 mod direction_tests;
 mod dynamic_format_tests;
 mod filter_order_tests;
@@ -30,12 +38,15 @@ mod matrix_tests;
 mod ols_tests;
 mod optimize_tests;
 mod overflow_g165_tests;
+mod own_stress_tests;
 mod own_visual_interactions_tests;
+mod page_sql_tests;
 mod page_view_tests;
 mod report_lint_tests;
 mod report_look_checks_tests;
 mod report_settings_tests;
 mod report_tests;
+mod schemas_tests;
 mod shape_map_tests;
 mod spec_visual_tests;
 mod table_pack_tests;
@@ -43,6 +54,7 @@ mod templates_checks_tests;
 mod templates_tests;
 mod usage_tests;
 mod value_styles_tests;
+mod viewer_templates_tests;
 mod visual_contrast_tests;
 mod visual_languages_tests;
 mod visual_project_tests;

@@ -14,7 +14,7 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
 bicraft-sigv4.workspace = true
 # x-amz-date (ISO 8601 basic), as crates/amazons3 writes it.

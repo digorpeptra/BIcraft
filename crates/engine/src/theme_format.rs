@@ -586,6 +586,18 @@ fn collect(v: &Visual, theme: Option<&Theme>, object: &str, spec: &Spec) -> Opti
     (!o.is_empty()).then_some(o)
 }
 
+/// Whether a table or matrix shows its row totals (a table's total row), and its column totals:
+/// yes, unless its Totals switches say otherwise.
+pub(crate) fn totals_shown(v: &Visual, theme: Option<&Theme>) -> (bool, bool) {
+    let (object, spec) = match is_type(v, &["tableEx"]) {
+        true => ("total", TABLE_TOTALS),
+        false => ("subTotals", MATRIX_TOTALS),
+    };
+    let set = collect(v, theme, object, spec).unwrap_or_default();
+    let off = |k: &str| set.get(k) == Some(&Value::Bool(false));
+    (!off("totals") && !off("row_subtotals"), !off("column_subtotals"))
+}
+
 fn is_type(v: &Visual, names: &[&str]) -> bool {
     v.visual_type
         .as_deref()

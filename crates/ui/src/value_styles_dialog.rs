@@ -493,7 +493,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(760.0);
+            widgets::dialog_width(ui, 760.0);
             widgets::dialog_body(ui, "bicraft-value-styles-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });
@@ -610,7 +610,7 @@ fn icon_slot(
     let r = ui.add(
         crate::text_box::TextEdit::singleline(&mut row.icon)
             .desired_width(110.0)
-            .hint_text(l.t("Lucide name", "nom Lucide")),
+            .hint_text(l.t("Lucide name", "Nom Lucide")),
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
     let typed = row.icon.trim().to_string();
@@ -912,7 +912,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
                         ui.horizontal_wrapped(|ui| {
                             for (slot, en, fr, value) in [
                                 ("c", "Chart colour", "Couleur de graphique", &mut r.color),
-                                ("b", "Background", "Fond", &mut r.background),
+                                ("b", "Background", "Arrière-plan", &mut r.background),
                                 ("f", "Font colour", "Couleur de police", &mut r.font),
                             ] {
                                 let name = crate::tr!(
@@ -987,7 +987,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
         if d.use_fallback {
             for (slot, en, fr) in [
                 ("c", "Chart colour", "Couleur de graphique"),
-                ("b", "Background", "Fond"),
+                ("b", "Background", "Arrière-plan"),
                 ("f", "Font colour", "Couleur de police"),
             ] {
                 let name = crate::tr!(

@@ -16,7 +16,8 @@ use crate::inks::Ink;
 use crate::look::{mix, text_w};
 use crate::spec::{Prim, dressed, fmt_auto, local_num, styled, unit_text};
 
-/// Most nodes read.
+pub use crate::cuts::MAX_ROWS;
+/// Most nodes drawn.
 pub const MAX_NODES: usize = 1000;
 /// Most ids kept in the toggled list.
 pub const MAX_TOGGLED: usize = 500;
@@ -309,12 +310,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut nodes: Vec<Node> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut parents: Vec<String> = Vec::new();
-    for (i, r) in rows_of(input, MAX_NODES).into_iter().enumerate() {
+    let mut left: HashSet<String> = HashSet::new();
+    for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
         let id = cell_text(r.first());
         if id.is_empty() || index.contains_key(&id) {
             continue;
         }
-        let label = cell_label(input, 2, r.get(2));
+        if nodes.len() >= MAX_NODES {
+            left.insert(id);
+            continue;
+        }
+        let label = if cell_text(r.get(2)).is_empty() {
+            String::new()
+        } else {
+            cell_label(input, 2, r.get(2))
+        };
         index.insert(id.clone(), nodes.len());
         parents.push(cell_text(r.get(1)));
         nodes.push(Node {
@@ -336,7 +346,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             x: 0.0,
         });
     }
+    out.cuts.add("Nodes not drawn: {0}", left.len());
     if nodes.is_empty() {
+        out.cuts.nothing(false);
         return out;
     }
     for (i, p) in parents.iter().enumerate() {

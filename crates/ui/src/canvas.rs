@@ -198,6 +198,17 @@ pub struct CanvasUi {
     live_drawn: Vec<(u64, Vec<(String, Rect)>)>,
 }
 
+impl CanvasUi {
+    /// Lets go of what is drawn of the document shown (it closed); the clipboard stays.
+    pub(crate) fn forget(&mut self) {
+        self.gesture = None;
+        self.settle = None;
+        self.resized = None;
+        self.live = None;
+        self.live_drawn.clear();
+    }
+}
+
 /// The page drawn during a resize with the resized visuals at their outline: a view of the
 /// snapshot (no command, no undo step), rendered from its evaluated data (no new query).
 #[derive(Clone)]
@@ -365,7 +376,7 @@ pub fn page_items(app: &App) -> Option<(String, Vec2, Vec<Item>)> {
             Some(Item {
                 pickable: v.get("type").is_some_and(Value::is_string)
                     && v.get("hidden").and_then(Value::as_bool) != Some(true)
-                    && !hidden_above(&lower(&name)),
+                    && (parents.is_empty() || !hidden_above(&lower(&name))),
                 rect: Rect::from_min_size(pos2(x as f32, y as f32), vec2(w as f32, h as f32)),
                 z: n(v, "z").unwrap_or(0.0),
                 parent: v.get("parent_group").and_then(Value::as_str).map(str::to_string),
@@ -669,6 +680,7 @@ pub fn pointer(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .filter(|i| i.pickable && !g.items.iter().any(|(n, _)| *n == i.name))
             .map(|i| i.rect)
             .collect();
+        let before = (g.now.clone(), g.band, g.guides.clone());
         update(
             g,
             to_report(p),
@@ -678,7 +690,11 @@ pub fn pointer(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             grid.filter(|_| !free),
             mods,
         );
-        ui.ctx().request_repaint();
+        // the status bar, drawn before the canvas, shows the new place on the next frame; a visual
+        // held still asks for none
+        if before != (g.now.clone(), g.band, g.guides.clone()) {
+            ui.ctx().request_repaint();
+        }
     }
     if resp.drag_stopped_by(PointerButton::Primary)
         && let Some(g) = app.canvas.gesture.take()
@@ -1285,6 +1301,16 @@ pub(crate) fn live(app: &mut App, now: f64) -> Option<(crate::source::Loaded, u6
     app.canvas.live.as_ref().map(|lv| (lv.loaded.clone(), lv.view))
 }
 
+/// How long until [`live`] draws the resized visuals where their outline is, when the last drawing
+/// has them elsewhere (seconds): a handle held still asks for no other frame.
+pub(crate) fn live_behind(app: &App, now: f64) -> Option<f64> {
+    let (g, lv) = (app.canvas.gesture.as_ref()?, app.canvas.live.as_ref()?);
+    let there = |((n, r), (drawn, at)): (&(String, Rect), &(String, Rect))| n == drawn && round(*r) == *at;
+    let behind = matches!(g.kind, Kind::Resize(_))
+        && !(g.now.len() == lv.rects.len() && g.now.iter().zip(&lv.rects).all(there));
+    behind.then(|| (lv.at + LIVE_EVERY - now).clamp(0.01, LIVE_EVERY))
+}
+
 /// Whether `view` is one of the latest live drawings of a resize.
 pub(crate) fn is_live_view(app: &App, view: u64) -> bool {
     view & LIVE_VIEW != 0 && app.canvas.live_drawn.iter().any(|(v, _)| *v == view)
@@ -1423,9 +1449,17 @@ pub fn status(app: &App) -> Option<String> {
 // Keyboard and clipboard
 // ---------------------------------------------------------------------------------------------
 
+/// The arrows and the way each goes.
+const ARROWS: [(Key, Vec2); 4] = [
+    (Key::ArrowLeft, vec2(-1.0, 0.0)),
+    (Key::ArrowRight, vec2(1.0, 0.0)),
+    (Key::ArrowUp, vec2(0.0, -1.0)),
+    (Key::ArrowDown, vec2(0.0, 1.0)),
+];
+
 /// The canvas's keys on the Report view, when nothing else takes the keyboard (or a visual has
 /// the keyboard focus, `crate::visual_focus`): Ctrl+C and Ctrl+V (the shells' copy and paste
-/// events), Ctrl+A, the arrows (Shift: 10 px), Escape (drops a drag; on a focused visual, back
+/// events), Ctrl+A, the arrows (Shift: 10 px; Ctrl+Shift: the size, 10 px), Escape (drops a drag; on a focused visual, back
 /// to the page).
 pub fn keys(app: &mut App, ui: &Ui) {
     if let Some(text) = app.canvas.os_copy.take() {
@@ -1480,6 +1514,19 @@ pub fn keys(app: &mut App, ui: &Ui) {
         let names: Vec<String> = all.into_iter().map(|i| i.name.clone()).collect();
         select(app, &page, &names);
     }
+    // Ctrl+Shift and the arrows size the selection (before Ctrl+Right, which enters the points)
+    if app.cmd.visual.is_some() && app.canvas.gesture.is_none() {
+        let mut d = Vec2::ZERO;
+        for (key, v) in ARROWS {
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, key)) {
+                d += v * NUDGE_BIG;
+            }
+        }
+        if d != Vec2::ZERO {
+            resize(app, d);
+            return;
+        }
+    }
     // a table's or matrix's cells selected from its focused cell (Shift and the arrows, G190)
     if app.canvas.gesture.is_none() && crate::cell_select::keys(app, ui) {
         return;
@@ -1500,12 +1547,7 @@ pub fn keys(app: &mut App, ui: &Ui) {
         return;
     }
     let mut d = Vec2::ZERO;
-    for (key, v) in [
-        (Key::ArrowLeft, vec2(-1.0, 0.0)),
-        (Key::ArrowRight, vec2(1.0, 0.0)),
-        (Key::ArrowUp, vec2(0.0, -1.0)),
-        (Key::ArrowDown, vec2(0.0, 1.0)),
-    ] {
+    for (key, v) in ARROWS {
         // Shift first: a plain chord matches with Shift held too
         if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, key)) {
             d += v * NUDGE_BIG;
@@ -1592,16 +1634,38 @@ fn locked_text(l: Lang) -> &'static str {
     )
 }
 
-/// Moves the selection by `d` report pixels (kept on the page), one `visual.move`.
-pub fn nudge(app: &mut App, d: Vec2) {
+/// Why the keys cannot move or size the selection now, said in the status bar.
+fn refused(app: &mut App) -> bool {
     if !editable(app) {
         if let Err(why) = ribbon::state(app, "visual.move") {
             app.status = why;
         }
-        return;
+        return true;
     }
     if app.prefs.lock_objects {
         app.status = locked_text(app.lang).to_string();
+        return true;
+    }
+    false
+}
+
+/// Says where the selection is now: the drawing alone shows what a key press did.
+fn say_place(app: &mut App, r: Rect) {
+    let r = round(r);
+    app.status = crate::tr!(
+        app.lang,
+        "Position {x}, {y}; size {w} × {h}",
+        "Position {x}, {y} ; taille {w} × {h}",
+        x = r.min.x,
+        y = r.min.y,
+        w = r.width(),
+        h = r.height()
+    );
+}
+
+/// Moves the selection by `d` report pixels (kept on the page), one `visual.move`.
+pub fn nudge(app: &mut App, d: Vec2) {
+    if refused(app) {
         return;
     }
     let Some((page, size, items)) = page_items(app) else {
@@ -1616,6 +1680,7 @@ pub fn nudge(app: &mut App, d: Vec2) {
     if b.height() <= size.y {
         d.y = clampf(d.y, -b.min.y, size.y - b.max.y);
     }
+    say_place(app, b.translate(d));
     if d == Vec2::ZERO {
         return;
     }
@@ -1625,6 +1690,46 @@ pub fn nudge(app: &mut App, d: Vec2) {
         .map(|i| json!({"visual": i.name, "x": i.rect.min.x + d.x, "y": i.rect.min.y + d.y}))
         .collect();
     ribbon::invoke(app, "visual.move", json!({"page": page, "visuals": rows}));
+}
+
+/// Moves the right and bottom edges of each visual of the selection by `d` report pixels (kept
+/// on the page, no smaller than a drag makes it), one `visual.move`.
+pub fn resize(app: &mut App, d: Vec2) {
+    if refused(app) {
+        return;
+    }
+    let Some((page, size, items)) = page_items(app) else {
+        return;
+    };
+    let sel = selection(app);
+    let edge = |from: f32, len: f32, by: f32, end: f32| {
+        // a side the key does not move, or already past the page, keeps its length
+        let most = (end - from).max(len).max(MIN_SIZE);
+        if by == 0.0 {
+            len
+        } else {
+            clampf(len + by, MIN_SIZE.min(len), most)
+        }
+    };
+    let mut now: Option<Rect> = None;
+    let mut rows: Vec<Value> = Vec::new();
+    for i in items.iter().filter(|i| sel.contains(&i.name)) {
+        let r = i.rect;
+        let to = vec2(
+            edge(r.min.x, r.width(), d.x, size.x),
+            edge(r.min.y, r.height(), d.y, size.y),
+        );
+        let r2 = Rect::from_min_size(r.min, to);
+        now = Some(now.map_or(r2, |n| n.union(r2)));
+        if to != r.size() {
+            rows.push(json!({"visual": i.name, "width": to.x, "height": to.y}));
+        }
+    }
+    let Some(now) = now else { return };
+    say_place(app, now);
+    if !rows.is_empty() {
+        ribbon::invoke(app, "visual.move", json!({"page": page, "visuals": rows}));
+    }
 }
 
 /// Copies the selection (`visual.copy`); the answer goes to the clipboards.
@@ -2002,6 +2107,7 @@ pub fn page_options(app: &mut App, ui: &mut Ui) {
                     continue;
                 };
                 let r = crate::widgets::small_button(ui, icon, label, true, on).on_hover_text(tip);
+                crate::widgets::switches(&r, on);
                 if r.clicked() {
                     let p = &mut app.prefs;
                     match i {

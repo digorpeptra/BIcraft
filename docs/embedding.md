@@ -40,6 +40,9 @@ The secret is at least 32 bytes, read once at start (trailing whitespace dropped
 
 ```sh
 bicraft-cli serve token embed-secret > embed.secret   # 64 hex digits; keep the file owner-only
+```
+
+```sh needs-server
 bicraft-cli serve --root /srv/ws --api-tokens tokens.json --grant token:portal=sales \
   --embed-origin https://intranet.example.com --embed-secret-file embed.secret
 ```
@@ -148,8 +151,8 @@ with 401 and `embed token revoked` (with `WWW-Authenticate: Bearer error="invali
 the views it opened close at once: an open frame says that access has ended ("When access ends").
 
 The server keeps the revoked ids until each token's own expiry (a token named by its id alone: for
-the longest life of a token, 24 h), then forgets them; it keeps 4096 at most, and refuses a
-revocation past that with 409 (rotate the secret instead). With `--viewer-logins-dir`, the list is
+the longest life of a token, 24 h), then forgets them; it keeps 4096 at most for a workspace (and
+32,768 in all), and refuses a revocation past that with 409 (rotate the secret instead). With `--viewer-logins-dir`, the list is
 kept in that folder (`embed-revoked.json`, owner-only, ids and times only, never a token) and read
 back at start, so a revocation survives a restart; without it, a restart forgets the list. 
 **Replicas** given the same `--viewer-logins-dir`, on a volume they share, share the list: a token
@@ -162,7 +165,8 @@ why. The folder also holds the browser logins, which are not shared: each proces
 over the others', and a sign-out ends the login on the process that served it. So give replicas one
 folder only where nobody signs in through the viewer page, or keep each person on one replica. Without
 a shared folder each process keeps its own list, and rotating the secret is the way to cancel tokens
-early; the Helm charts mount no such folder.
+early. The Helm charts mount such a folder for a single pod (`viewer.logins.enabled`,
+`workspaces.pod.viewerLogins`), not for replicas.
 
 A token revoked in a frame that is being renewed (below) stays revoked: the site's new token is
 another token, with its own id.
@@ -357,7 +361,8 @@ The file holds only what the frame's reader sees: it is made under the token's m
 and custom data and the view's own slicers, selections and View as. Without the permission the
 server refuses the request (403, `this embed token does not allow this export`) whatever the page
 shows. A frame never gets the other viewer exports (a PNG of a page, the model's documentation,
-Convert, Redact a copy). The permissions are signed in the token and are part of its scope: a
+Convert, Redact a copy). A PDF asked for with a token that does not allow `data` leaves out the tables of its
+charts' values that screen readers are given ([render.md](render.md#pdf-reportexport_pdf-m1121)). The permissions are signed in the token and are part of its scope: a
 token with others opens a view of its own. A permission holds until the token expires or is
 revoked.
 
@@ -409,7 +414,12 @@ included, can still be copied from the screen.
 
 - **What the frame is sent.** Its report as drawn, and of the model the names, types and formats the
   drawing needs: no DAX or M text, no role or row filter, no saved query or script, no data source,
-  and nothing another caller of the workspace did (2026-12-23).
+  nor the service a thin report's model is on, and nothing another caller of the workspace did
+  (2026-12-23).
+- **Its one file.** The workspace's other reports are not named to a frame, their drillthrough pages
+  included, and it is refused a drillthrough to or from one (403, the same answer whether the file
+  exists or not): a page that drills through to another report does not offer it in a frame
+  (2026-12-23).
 
 ## The viewer for readers
 
@@ -443,6 +453,9 @@ Report only** (Esc leaves it). These are view settings of the window, not engine
   given back; a site that is not allowed; two readers with their roles on two replicas; Export to PDF
   and Print; the keyboard alone and the accessibility tree; a server without room; a workspace asleep
   behind the controller's gateway, then stopped under the frame.
+- The same tests pass in Firefox 162 and WebKitGTK 2.52 since 2026-12-24 (Linux; Safari itself not tried).
+  Two things differ there. Firefox opens a PDF it saves in a tab of its own, as its settings say. WebKit
+  refuses the page its own PDF in a frame, so Print saves the file, for the reader to print.
 - Screen readers read the report's page, visuals and values from a hidden copy in words, and
   work the report there: pages, slicers, data points and drill (docs/webui.md, "Screen readers"). Not
   tried with one.

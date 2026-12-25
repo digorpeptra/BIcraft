@@ -2594,6 +2594,8 @@ fn a_database_item_loads_under_desktops_table_name() {
         m: "let\n    Source = PostgreSQL.Database(\"h\", \"d\"),\n    t = Source{[Schema=\"s\",Item=\"t\"]}[Data]\nin\n    t".into(),
         hidden: false,
         error: None,
+        warnings: Vec::new(),
+        marks: None,
         view: None,
         open: None,
     }
@@ -2645,6 +2647,8 @@ fn nav_item(name: &str, steps: &[(&str, &str, &str)]) -> crate::get_data::Item {
         m,
         hidden: false,
         error: None,
+        warnings: Vec::new(),
+        marks: None,
         view: None,
         open: None,
     }
@@ -2894,6 +2898,8 @@ fn only_a_hierarchical_navigators_items_make_a_tree() {
         m: m.into(),
         hidden: false,
         error: None,
+        warnings: Vec::new(),
+        marks: None,
         view: None,
         open: None,
     };
@@ -2917,4 +2923,115 @@ fn only_a_hierarchical_navigators_items_make_a_tree() {
         tree_path(&deep),
         Some(vec!["SHOP".into(), "PUB#\"LIC\"".into(), "orders.2026\t".into()])
     );
+}
+
+/// Picks `choice` in the list labelled `label`.
+fn choose(h: &mut Harness<'_, App>, label: &str, choice: &str) {
+    h.get_by(|n| n.role() == Role::ComboBox && n.label().as_deref() == Some(label))
+        .click();
+    steps(h, 3);
+    h.get_by_label(choice).scroll_to_me();
+    steps(h, 3);
+    h.get_by_label(choice).click();
+    steps(h, 3);
+}
+
+#[test]
+fn a_file_of_another_country_says_so_and_is_read_in_the_culture_picked() {
+    let dir = crate::tempdir::TempDir::new("ui-get-data-country");
+    let file = dir.join("umsatz.csv");
+    std::fs::write(&file, b"Stadt;Tag\nK\xf6ln;05.01.2026\nUlm;06.02.2026\n").unwrap();
+    for (lang, get, source, path, back, connect, culture, said) in [
+        (
+            "en",
+            "Get data",
+            "Text/CSV",
+            "File path",
+            "Back",
+            "Connect",
+            "Culture",
+            "is read as 2026-05-01. It may be 2026-01-05",
+        ),
+        (
+            "fr",
+            "Obtenir des données",
+            "Texte/CSV",
+            "Chemin du fichier",
+            "Retour",
+            "Se connecter",
+            "Culture",
+            "est lu 2026-05-01. Ce peut être 2026-01-05",
+        ),
+    ] {
+        let mut h = app(lang);
+        click(&mut h, get);
+        click(&mut h, source);
+        type_into(&mut h, path, &file.display().to_string());
+        click(&mut h, connect);
+        let previewed = |a: &App| {
+            let nav = a.cmd.get_data.as_ref().and_then(|d| d.nav.as_ref());
+            nav.is_some_and(|n| n.preview.is_some())
+        };
+        until(&mut h, "the preview", previewed);
+        assert!(h.query_by_label_contains(said).is_some(), "{lang}");
+        click(&mut h, back);
+        choose(&mut h, culture, "de-DE");
+        click(&mut h, connect);
+        until(&mut h, "the second preview", previewed);
+        assert_eq!(last_sent(&h, "source.navigate").unwrap()["culture"], "de-DE");
+        assert!(h.query_by_label_contains(said).is_none(), "{lang}");
+    }
+}
+
+/// Marks for a missing value: told above the preview, and made blank by one button, which takes them back.
+#[test]
+fn marks_for_a_missing_value_are_made_blank_in_one_click() {
+    let dir = crate::tempdir::TempDir::new("ui-get-data-marks");
+    let file = dir.join("rain.csv");
+    std::fs::write(&file, "town,rain\nLyon,NA\nNice,3.5\n").unwrap();
+    for (lang, get, source, path, connect, blank, keep, said) in [
+        (
+            "en",
+            "Get data",
+            "Text/CSV",
+            "File path",
+            "Connect",
+            "Make the marks blank",
+            "Keep the marks as text",
+            "NA seems to stand for a missing value",
+        ),
+        (
+            "fr",
+            "Obtenir des données",
+            "Texte/CSV",
+            "Chemin du fichier",
+            "Se connecter",
+            "Vider les marques",
+            "Garder les marques en texte",
+            "NA semble marquer une valeur manquante",
+        ),
+    ] {
+        let mut h = app(lang);
+        click(&mut h, get);
+        click(&mut h, source);
+        type_into(&mut h, path, &file.display().to_string());
+        click(&mut h, connect);
+        // the type and the first value of `rain` in the preview shown
+        let shown = |a: &App| {
+            let nav = a.cmd.get_data.as_ref()?.nav.as_ref()?;
+            let p = nav.preview.as_ref()?.as_ref().ok()?;
+            Some((p.columns.get(1)?.1.clone(), p.rows.first()?.get(1)?.clone()))
+        };
+        let kept = |a: &App| shown(a) == Some(("string".into(), json!("NA")));
+        until(&mut h, "the marks", kept);
+        assert!(h.query_by_label_contains(said).is_some(), "{lang}");
+        click(&mut h, blank);
+        until(&mut h, "the numbers", |a: &App| {
+            shown(a) == Some(("double".into(), Value::Null))
+        });
+        assert!(h.query_by_label_contains(said).is_none(), "{lang}");
+        click(&mut h, keep);
+        until(&mut h, "the marks again", kept);
+        h.get_by_label(blank);
+    }
 }

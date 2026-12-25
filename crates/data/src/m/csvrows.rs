@@ -6,22 +6,30 @@
 //! or an ISO date is computed eight bytes at a time as its digits are recognised, with no slice
 //! or text made of the field first, and pushed as a machine number. These direct forms are the
 //! ones `value::fast_int`, `fast_fixed`, `fast_plain_number` and `fast_iso_day` accept, with the
-//! same values. Any other unquoted field goes through [`Shape::convert`], the evaluator's own
-//! conversion; a record with a quote it cannot take in one pass, too few or too many fields, or an
-//! end this block does not hold is read again by [`csvscan::scan`], which has the last word on
-//! where fields and records end.
+//! same values, numbers of more digits or with an exponent ([`long_int`], [`long_real`]), an ISO date
+//! with its time, and true and false. Any other field goes through [`Shape::convert`]: the plain forms
+//! of `written.rs`, then the evaluator's own conversion, whose answers a column keeps while its texts
+//! repeat ([`Memo`]); a record with a quote it cannot take in one pass, too few or too many fields, or
+//! an end this block does not hold is read again by [`csvscan::scan`], which has the last word on where
+//! fields and records end.
 
-use super::convert::CultureInfo;
-use super::fastcsv::{CellErr, Fast, Spec, convert_cell};
+use std::borrow::Cow;
+
+use super::convert::{self, CultureInfo};
+use super::fastcsv::{CellErr, Fast, Spec, general, plain};
+use super::written;
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
 use crate::value as cv;
 use crate::{CellValue, DataType, Values};
-use bicraft_vertipaq::CodedColumn;
+use bicraft_vertipaq::{CodedColumn, TextRows};
 
 /// What the records of a file are read into.
 pub(super) struct Shape<'p> {
     pub(super) dialect: Dialect<'p>,
     pub(super) specs: Vec<Spec>,
+    /// The places among them of the columns given back, in their order; the others are
+    /// [`Fast::Skip`].
+    pub(super) kept: Vec<usize>,
     pub(super) culture: &'p CultureInfo,
     /// The culture's decimal separator, when it is one ASCII byte.
     pub(super) sep: Option<u8>,
@@ -31,9 +39,38 @@ pub(super) struct Shape<'p> {
     pub(super) extra_error: bool,
     /// Columns are packed; else one cell per row.
     pub(super) packed: bool,
+    /// The replacements made in each column before its texts are converted, or after for a column of
+    /// texts; empty: none at all.
+    pub(super) edits: Vec<Vec<Edit>>,
 }
 
-/// The columns read from one block of text.
+/// A `Table.ReplaceValue` step on a column of texts, or on a column that is then converted. There, its
+/// text is none that [`Shape::direct`] reads (`fastcsv.rs` sees to it), so only the fields read as texts
+/// go through it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Edit {
+    /// `Replacer.ReplaceValue` of this text by null.
+    Blank(String),
+    /// `Replacer.ReplaceText` of this part of the texts by another.
+    Part(String, String),
+}
+
+/// `s` after `edits`, made in order; `None`: null.
+fn edited<'t>(s: &'t str, edits: &[Edit]) -> Option<Cow<'t, str>> {
+    let mut out = Cow::Borrowed(s);
+    for e in edits {
+        match e {
+            Edit::Blank(old) if *out == **old => return None,
+            Edit::Part(old, new) if out.contains(old.as_str()) => {
+                out = Cow::Owned(out.replace(old.as_str(), new));
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// The columns kept of one block of text.
 pub(super) struct Part {
     pub(super) cols: Vec<Values>,
     pub(super) records: usize,
@@ -47,6 +84,9 @@ pub(super) struct Part {
     pub(super) text_bytes: usize,
 }
 
+/// The longest text a direct form takes, below any cap on the length of a cell.
+const DIRECT: usize = 40;
+
 const LOW: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
@@ -55,6 +95,51 @@ const HIGH: u64 = 0x8080_8080_8080_8080;
 fn equal(w: u64, c: u8) -> u64 {
     let x = w ^ LOW.wrapping_mul(u64::from(c));
     x.wrapping_sub(LOW) & !x & HIGH
+}
+
+/// The high bit of each byte of `w` equal to `c`, exact for every byte.
+#[inline(always)]
+fn each(w: u64, c: u8) -> u64 {
+    let x = w ^ LOW.wrapping_mul(u64::from(c));
+    !((x & !HIGH).wrapping_add(!HIGH) | x) & HIGH
+}
+
+/// Where the last of `fields` fields from `at` ends, none of them read: at a `delim`, or with `rest` at the
+/// end of the line, however many fields are left there. `None` when a quote or, but for that end, a line
+/// break is met, or the end of `b`.
+#[inline]
+fn past(b: &[u8], at: usize, delim: u8, fields: usize, rest: bool) -> Option<usize> {
+    let mut i = at;
+    let mut left = fields;
+    while let Some(w) = b.get(i..).and_then(<[u8]>::first_chunk::<8>) {
+        let w = u64::from_le_bytes(*w);
+        // the breaks and the quotes, exact up to the first one
+        let stop = equal(w, b'\n') | equal(w, b'\r') | equal(w, b'"');
+        if rest {
+            if stop != 0 {
+                let end = i + (stop.trailing_zeros() / 8) as usize;
+                return (b.get(end) != Some(&b'"')).then_some(end);
+            }
+        } else {
+            let mut hits = each(w, delim);
+            if stop != 0 {
+                // those before it
+                hits &= (stop & stop.wrapping_neg()).wrapping_sub(1);
+            }
+            while hits != 0 {
+                left -= 1;
+                if left == 0 {
+                    return Some(i + (hits.trailing_zeros() / 8) as usize);
+                }
+                hits &= hits - 1;
+            }
+            if stop != 0 {
+                return None;
+            }
+        }
+        i += 8;
+    }
+    None
 }
 
 /// The first byte of `b` from `at` that is `a`, CR or LF (the end of `b` when none is).
@@ -153,6 +238,20 @@ fn int(b: &[u8]) -> Option<(i64, usize)> {
     (n > 0).then_some((if neg { -v } else { v }, at + n))
 }
 
+/// A whole number of 19 digits at the start of `b`, or of more with zeros first, and its length.
+#[inline(never)]
+fn long_int(b: &[u8]) -> Option<(i64, usize)> {
+    let (neg, at) = sign(b);
+    let mut v = 0i64;
+    let mut n = at;
+    while let Some(d) = b.get(n).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10) {
+        let d = i64::from(d);
+        v = v.checked_mul(10)?.checked_add(if neg { -d } else { d })?;
+        n += 1;
+    }
+    (n > at && n <= DIRECT).then_some((v, n))
+}
+
 /// The digits before and after the separator `sep` of a number at the start of `b`: whether it is
 /// negative, both parts with their digit counts, and its length.
 #[inline(always)]
@@ -185,20 +284,191 @@ pub(super) const POW10_F: [f64; 16] = [
     1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
 ];
 
-/// A number of at most 15 digits at the start of `b` and its length. Its digits and the power of
-/// ten are both exact doubles, so their quotient is the double nearest to the text's value: the
-/// one parsing the text gives.
+/// The powers of ten of 64 bits.
+const POW10_19: [u64; 20] = {
+    let mut table = [1u64; 20];
+    let mut n = 1;
+    while n < 20 {
+        table[n] = table[n - 1] * 10;
+        n += 1;
+    }
+    table
+};
+
+/// The double nearest to `w / 10^m`, `m` at most 18. The quotient of the two as doubles is one of the few
+/// around it; how far each is, in whole numbers, says which. `None` for one next to a power of two, whose
+/// neighbours are not equally far, and for one so large that it is a whole number.
+#[inline]
+fn nearest(w: u64, m: usize) -> Option<f64> {
+    let power = *POW10_19.get(m).filter(|_| m <= 18)?;
+    let mut bits = (w as f64 / power as f64).to_bits();
+    for _ in 0..3 {
+        // the double is `mantissa` × 2^−`shift`
+        let mantissa = bits & ((1 << 52) - 1) | 1 << 52;
+        let shift = 1075u32.checked_sub((bits >> 52) as u32).filter(|s| *s < 64)?;
+        if bits & ((1 << 52) - 1) == 0 || bits >> 52 == 0 {
+            return None;
+        }
+        // both below 2^113
+        let far =
+            (u128::from(w) << shift).cast_signed() - (u128::from(mantissa) * u128::from(power)).cast_signed();
+        let half = i128::from(power);
+        match (far * 2).cmp(&half) {
+            std::cmp::Ordering::Greater => bits += 1,
+            std::cmp::Ordering::Equal => return Some(f64::from_bits(bits + (bits & 1))),
+            std::cmp::Ordering::Less if far * 2 < -half => bits -= 1,
+            std::cmp::Ordering::Less if far * 2 == -half => return Some(f64::from_bits(bits - (bits & 1))),
+            std::cmp::Ordering::Less => return Some(f64::from_bits(bits)),
+        }
+    }
+    None
+}
+
+/// A number at the start of `b` and its length: the double nearest to the text's value, the one
+/// parsing the text gives. The digits, 15 at most, and the power of ten are both exact doubles, so it
+/// is their quotient; a longer number, as programs write doubles, is parsed when it has a point.
 #[inline(always)]
 fn real(b: &[u8], sep: u8) -> Option<(f64, usize)> {
     let (neg, (v, n), (f, m), end) = parts(b, sep)?;
     if n + m > 15 {
-        return None;
+        if n + m <= 19
+            && let Some(x) = nearest(v * POW10_19.get(m)? + f, m)
+        {
+            return Some((if neg { -x } else { x }, end));
+        }
+        // a number of more than 28 digits is a decimal rounded to them
+        if sep != b'.' || n + m > 28 {
+            return None;
+        }
+        let x = std::str::from_utf8(b.get(..end)?).ok()?.parse().ok()?;
+        return Some((x, end));
     }
     let scale = *POW10_F.get(m)?;
     // `m` is at most 14 here, and `v` has at most 15 − m digits
     let whole = v * pow10(m.min(8)) * pow10(m.saturating_sub(8)) + f;
     let x = whole as f64 / scale;
     Some((if neg { -x } else { x }, end))
+}
+
+/// A number at the start of `b` that [`real`] does not take: up to 28 digits, an exponent or not.
+/// `None` when a digit is past the 28th decimal, where the evaluator's decimals round. Up to there
+/// they hold the number as it is written, and give the double nearest to it.
+#[inline(never)]
+fn long_real(b: &[u8], sep: u8) -> Option<(f64, usize)> {
+    // `-`, the digits, the separator, `e`, its sign and three digits
+    let mut text = [0u8; DIRECT];
+    let (mut digits, mut decimals, mut exponent) = (0usize, None, None);
+    let mut n = 0usize;
+    loop {
+        let c = *b.get(n)?;
+        let kept = match c {
+            b'0'..=b'9' if exponent.is_some() => {
+                exponent = exponent.map(|(e, neg, n)| (e * 10 + i32::from(c - b'0'), neg, n + 1));
+                c
+            }
+            b'0'..=b'9' => {
+                digits += 1;
+                decimals = decimals.map(|d: i32| d + 1);
+                c
+            }
+            b'-' if n == 0 => c,
+            c if c == sep && decimals.is_none() && exponent.is_none() && digits > 0 => {
+                decimals = Some(0);
+                b'.'
+            }
+            b'e' | b'E' if exponent.is_none() && digits > 0 && decimals != Some(0) => {
+                exponent = Some((0i32, false, 0usize));
+                b'e'
+            }
+            b'-' | b'+' if exponent == Some((0, false, 0)) && matches!(b.get(n - 1), Some(b'e' | b'E')) => {
+                exponent = Some((0, c == b'-', 0));
+                c
+            }
+            _ => break,
+        };
+        if digits > 28 || exponent.is_some_and(|(_, _, n)| n > 3) {
+            return None;
+        }
+        *text.get_mut(n)? = kept;
+        n += 1;
+    }
+    let exponent = match exponent {
+        None => 0,
+        Some((_, _, 0)) => return None,
+        Some((e, true, _)) => -e,
+        Some((e, false, _)) => e,
+    };
+    if digits == 0 || decimals == Some(0) || decimals.unwrap_or(0) - exponent > 28 {
+        return None;
+    }
+    let x: f64 = std::str::from_utf8(text.get(..n)?).ok()?.parse().ok()?;
+    x.is_finite().then_some((x, n))
+}
+
+/// The texts of a column last converted the long way, with what each gave (a value, or the blank of an
+/// error): a date with its month's name, `NULL` or `n/a` comes back from row to row. It grows while new
+/// texts keep coming, and is given up when they do not come back.
+#[derive(Default)]
+struct Memo {
+    slots: Vec<Option<(Key, CellValue, bool)>>,
+    asked: usize,
+    missed: usize,
+    /// Texts missed since it grew.
+    fresh: usize,
+}
+
+/// A text of at most 24 bytes: its bytes, zeros after them, and its length.
+type Key = ([u64; 3], usize);
+
+impl Memo {
+    const MOST: usize = 1 << 14;
+
+    fn key(s: &str) -> Option<Key> {
+        let mut bytes = [0u8; 24];
+        bytes.get_mut(..s.len())?.copy_from_slice(s.as_bytes());
+        let (words, _) = bytes.as_chunks::<8>();
+        let mut key = [0u64; 3];
+        for (k, w) in key.iter_mut().zip(words) {
+            *k = u64::from_le_bytes(*w);
+        }
+        Some((key, s.len()))
+    }
+
+    fn slot(&mut self, ([a, b, c], len): &Key) -> Option<&mut Option<(Key, CellValue, bool)>> {
+        let mixed =
+            (a ^ b.rotate_left(23) ^ c.rotate_left(46) ^ *len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let last = self.slots.len().wrapping_sub(1);
+        self.slots.get_mut((mixed >> 40) as usize & last)
+    }
+
+    /// Whether the texts asked for so far came back too rarely to go on.
+    fn is_given_up(&self) -> bool {
+        self.asked >= 2 * Self::MOST && self.missed > self.asked / 2
+    }
+
+    fn get(&mut self, key: &Key) -> Option<(CellValue, bool)> {
+        self.asked += 1;
+        if let Some(Some((k, v, erred))) = self.slot(key)
+            && k == key
+        {
+            return Some((v.clone(), *erred));
+        }
+        self.missed += 1;
+        self.fresh += 1;
+        if self.slots.is_empty() || (self.fresh > self.slots.len() && self.slots.len() < Self::MOST) {
+            let size = (self.slots.len() * 4).max(16);
+            self.slots.clear();
+            self.slots.resize_with(size, || None);
+            self.fresh = 0;
+        }
+        None
+    }
+
+    fn keep(&mut self, key: Key, v: &CellValue, erred: bool) {
+        if let Some(slot) = self.slot(&key) {
+            *slot = Some((key, v.clone(), erred));
+        }
+    }
 }
 
 /// The months met, by the eight bytes of their `yyyy-mm-`: the day number of their first day
@@ -246,10 +516,6 @@ impl Months {
     }
 }
 
-/// From this many rows on, a text column with more distinct values than half its rows is kept one
-/// text per row.
-const MANY_ROWS: usize = if cfg!(test) { 4 } else { 4096 };
-
 fn blank_values(data_type: DataType, packed: bool) -> Values {
     let (values, blank) = (Vec::new(), Vec::new());
     match data_type {
@@ -263,7 +529,8 @@ fn blank_values(data_type: DataType, packed: bool) -> Values {
             values: Vec::new(),
             blank,
         },
-        DataType::String | DataType::Boolean if packed => Values::Coded(CodedColumn::default()),
+        DataType::String if packed => Values::Texts(TextRows::default()),
+        DataType::Boolean if packed => Values::Coded(CodedColumn::default()),
         _ => Values::Cells(Vec::new()),
     }
 }
@@ -301,7 +568,8 @@ impl Column {
             (Values::Real { values, blank } | Values::DateTime { values, blank }, CellValue::Null) => {
                 Self::number_blank(values, blank);
             }
-            (Values::Coded(_), CellValue::Text(t)) => self.push_text(&t),
+            (Values::Texts(_), CellValue::Text(t)) => self.push_text(&t),
+            (Values::Texts(rows), CellValue::Null) => rows.push_blank(),
             (Values::Coded(c), v @ (CellValue::Bool(_) | CellValue::Null)) => {
                 if c.push(v.clone()).is_err() {
                     self.spill();
@@ -320,14 +588,12 @@ impl Column {
     #[inline]
     pub(super) fn push_text(&mut self, t: &str) {
         match &mut self.values {
-            Values::Coded(c) => {
-                let many = c.len() >= MANY_ROWS && c.distinct().len() > c.len() / 2;
-                // more distinct values than a column holds: one text per row too
-                if !many && c.push_str(t).is_ok() {
-                    return;
+            Values::Texts(rows) => {
+                // texts of 4 GiB in all: one text per row
+                if !rows.push(t) {
+                    self.spill();
+                    self.push_text(t);
                 }
-                self.spill();
-                self.push_text(t);
             }
             Values::Cells(cells) => cells.push(CellValue::Text(t.to_string())),
             _ => self.push(CellValue::Text(t.to_string())),
@@ -346,27 +612,28 @@ impl Column {
         let (rows, blank) = match &mut self.values {
             Values::Int { values, blank } | Values::Decimal { values, blank } => (values.len(), blank),
             Values::Real { values, blank } | Values::DateTime { values, blank } => (values.len(), blank),
-            Values::Cells(_) | Values::Coded(_) => return,
+            Values::Cells(_) | Values::Coded(_) | Values::Texts(_) => return,
         };
         if !blank.is_empty() {
             blank.resize(rows, false);
         }
     }
 
-    fn reserve(&mut self, rows: usize) {
+    pub(super) fn reserve(&mut self, rows: usize) {
         match &mut self.values {
             Values::Int { values, .. } | Values::Decimal { values, .. } => values.reserve_exact(rows),
             Values::Real { values, .. } | Values::DateTime { values, .. } => values.reserve_exact(rows),
             Values::Cells(cells) => cells.reserve_exact(rows),
+            Values::Texts(texts) => texts.reserve(rows),
             Values::Coded(_) => {}
         }
     }
 
-    /// The bytes of its texts (a coded column's once each).
+    /// The bytes of its texts (those of packed ones once each).
     fn text_bytes(&self) -> usize {
         let texts = match &self.values {
             Values::Cells(cells) => cells.as_slice(),
-            Values::Coded(c) => c.distinct(),
+            Values::Texts(t) => return t.text_bytes() + t.texts().len() * csvscan::TEXT_OVERHEAD,
             _ => return 0,
         };
         texts
@@ -393,22 +660,127 @@ enum Field {
 const SAMPLE: usize = 256;
 
 impl Shape<'_> {
+    /// The value of the field `s` of the column `i`, of type `spec`.
     fn convert(
         &self,
         s: &str,
-        spec: &Spec,
-        buf: &mut String,
+        (i, spec): (usize, &Spec),
+        memo: &mut Memo,
         erred: &mut bool,
     ) -> Result<CellValue, CellErr> {
-        convert_cell(s, spec, self.culture, (self.sep, self.nulls), buf, erred)
+        if let Some(edits) = self.edits.get(i).filter(|e| !e.is_empty()) {
+            return match edited(s, edits) {
+                Some(s) => self.converted(&s, spec, memo, erred),
+                None => Ok(CellValue::Null),
+            };
+        }
+        self.converted(s, spec, memo, erred)
     }
 
-    /// The delimiter when fields can be read in place: one byte no number or date holds, and no
-    /// cap a plain number could be over.
+    #[inline]
+    fn converted(
+        &self,
+        s: &str,
+        spec: &Spec,
+        memo: &mut Memo,
+        erred: &mut bool,
+    ) -> Result<CellValue, CellErr> {
+        if let Some(v) = plain(s, spec, self.culture) {
+            return Ok(v);
+        }
+        let key = if memo.is_given_up() { None } else { Memo::key(s) };
+        if let Some((v, blank)) = key.as_ref().and_then(|key| memo.get(key)) {
+            *erred = blank;
+            return Ok(v);
+        }
+        let v = general(s, spec, self.culture, self.nulls, erred)?;
+        if let Some(key) = key {
+            memo.keep(key, &v, *erred);
+        }
+        Ok(v)
+    }
+
+    /// The delimiter when fields can be read in place: one byte no number or date holds, but the point or
+    /// comma before a fraction of a second ([`Shape::direct`] minds those), and no cap a plain number could
+    /// be over.
     fn direct_delim(&self) -> Option<u8> {
         let [d] = self.dialect.delim else { return None };
-        let part_of_a_number = d.is_ascii_digit() || *d == b'-' || Some(*d) == self.sep;
-        (!part_of_a_number && self.dialect.max_cell >= 64).then_some(*d)
+        let held = d.is_ascii_digit() || matches!(d, b'-' | b':') || Some(*d) == self.sep;
+        (!held && self.dialect.max_cell >= 2 * DIRECT).then_some(*d)
+    }
+
+    /// Reads a number, an ISO date or a truth value at the start of `b` into its column when `ends` says
+    /// that the field ends after it; its length. `b` goes on after the field: nothing past a `delim` is
+    /// read.
+    #[inline(always)]
+    fn direct(
+        &self,
+        b: &[u8],
+        delim: u8,
+        ends: impl Fn(usize) -> bool,
+        (column, spec): (&mut Column, &Spec),
+        months: &mut Months,
+    ) -> Option<usize> {
+        // letters and `+` are read only where none ends the field
+        let words = !(delim.is_ascii_alphabetic() || delim == b'+');
+        match (spec.fast, &mut column.values) {
+            (Fast::Int, Values::Int { values, .. }) => {
+                let whole = |read: Option<(i64, usize)>| read.filter(|(_, n)| ends(*n));
+                let (v, n) = whole(int(b)).or_else(|| whole(long_int(b)))?;
+                values.push(v);
+                Some(n)
+            }
+            (Fast::Number, Values::Real { values, .. }) => {
+                let sep = self.sep?;
+                let whole = |read: Option<(f64, usize)>| read.filter(|(_, n)| ends(*n));
+                let long = || words.then(|| long_real(b, sep)).flatten();
+                let (v, n) = whole(real(b, sep)).or_else(|| whole(long()))?;
+                values.push(v);
+                Some(n)
+            }
+            (Fast::Date, Values::DateTime { values, .. }) => {
+                let day = months.day(b)?;
+                if ends(10) {
+                    let alone = written::Moment {
+                        day,
+                        time: None,
+                        offset: None,
+                    };
+                    values.push(spec.serial(&alone)?);
+                    return Some(10);
+                }
+                let [b'T' | b' ', after @ ..] = b.get(10..)? else {
+                    return None;
+                };
+                let (time, rest) = written::clock(after, Some(delim))?;
+                let n = b.len() - rest.len();
+                let (offset, n) = match rest {
+                    [b'Z', ..] if words => (Some(0), n + 1),
+                    _ => (None, n),
+                };
+                let timed = written::Moment {
+                    day,
+                    time: Some(time),
+                    offset,
+                };
+                (n <= DIRECT && ends(n)).then_some(())?;
+                values.push(spec.serial(&timed)?);
+                Some(n)
+            }
+            (Fast::Currency, Values::Decimal { values, .. }) => {
+                let (v, n) = amount(b, self.sep?)?;
+                ends(n).then(|| values.push(v))?;
+                Some(n)
+            }
+            (Fast::Logical, Values::Coded(_)) if words => {
+                let word = |w: &[u8]| b.get(..w.len()).is_some_and(|b| b.eq_ignore_ascii_case(w));
+                let (v, n) = if word(b"true") { (true, 4) } else { (false, 5) };
+                ((v || word(b"false")) && ends(n)).then_some(())?;
+                column.push(CellValue::Bool(v));
+                Some(n)
+            }
+            _ => None,
+        }
     }
 
     /// Reads the field at `at` into its column.
@@ -418,52 +790,29 @@ impl Shape<'_> {
         text: &str,
         at: usize,
         delim: u8,
-        (column, spec): (&mut Column, &Spec),
+        (i, column, spec): (usize, &mut Column, &Spec),
         months: &mut Months,
-        buf: &mut String,
+        memo: &mut Memo,
     ) -> Field {
         let b = text.as_bytes();
         let Some(rest) = b.get(at..) else {
             return Field::Scan;
         };
         let ends = |n: usize| matches!(rest.get(n), Some(&c) if c == delim || c == b'\n' || c == b'\r');
-        match (spec.fast, &mut column.values) {
-            (Fast::Int, Values::Int { values, .. }) => {
-                if let Some((v, n)) = int(rest)
-                    && ends(n)
-                {
-                    values.push(v);
-                    return Field::At(at + n);
-                }
-            }
-            (Fast::Number, Values::Real { values, .. }) => {
-                if let Some((v, n)) = self.sep.and_then(|sep| real(rest, sep))
-                    && ends(n)
-                {
-                    values.push(v);
-                    return Field::At(at + n);
-                }
-            }
-            (Fast::Date, Values::DateTime { values, .. }) => {
-                if ends(10)
-                    && let Some(d) = months.day(rest)
-                {
-                    values.push(d as f64);
-                    return Field::At(at + 10);
-                }
-            }
-            (Fast::Currency, Values::Decimal { values, .. }) => {
-                if let Some((v, n)) = self.sep.and_then(|sep| amount(rest, sep))
-                    && ends(n)
-                {
-                    values.push(v);
-                    return Field::At(at + n);
-                }
-            }
-            _ => {}
+        // nothing between two delimiters: a blank, but for a text (as `plain` has it)
+        if ends(0)
+            && !matches!(spec.fast, Fast::Text | Fast::General | Fast::Skip)
+            && convert::empty_is_null(spec.kind())
+        {
+            column.push(CellValue::Null);
+            return Field::At(at);
         }
         // the field's text: up to the closing quote, or to the delimiter or the line's end
-        let (from, to, next) = if rest.first() == Some(&b'"') {
+        let (from, to, next) = if let [b'"', inside @ ..] = rest {
+            let closed = |n: usize| inside.get(n) == Some(&b'"') && ends(n + 2);
+            if let Some(n) = self.direct(inside, delim, closed, (column, spec), months) {
+                return Field::At(at + n + 2);
+            }
             let mut close = at + 1;
             loop {
                 close = field_end(b, close, b'"');
@@ -479,21 +828,31 @@ impl Shape<'_> {
             }
             (at + 1, close, close + 1)
         } else {
+            if let Some(n) = self.direct(rest, delim, ends, (column, spec), months) {
+                return Field::At(at + n);
+            }
             let end = field_end(b, at, delim);
             (at, end, end)
         };
         if next >= b.len() || to - from > self.dialect.max_cell {
             return Field::Scan;
         }
+        if spec.fast == Fast::Skip {
+            return Field::At(next);
+        }
         let Some(s) = text.get(from..to) else {
             return Field::Scan;
         };
         if spec.fast == Fast::Text {
-            column.push_text(s);
+            match self.edits.get(i).map(|edits| edited(s, edits)) {
+                None => column.push_text(s),
+                Some(Some(s)) => column.push_text(&s),
+                Some(None) => column.push(CellValue::Null),
+            }
             return Field::At(next);
         }
         let mut erred = false;
-        match self.convert(s, spec, buf, &mut erred) {
+        match self.convert(s, (i, spec), memo, &mut erred) {
             Ok(v) => {
                 column.push(v);
                 if erred {
@@ -505,6 +864,25 @@ impl Shape<'_> {
             // reported with the record's number once the tokenizer has read it
             Err(_) => Field::Scan,
         }
+    }
+
+    /// At each column that is not kept, how many follow one another from it on.
+    fn skips(&self) -> Vec<usize> {
+        let mut run = 0;
+        let mut runs: Vec<usize> = (self.specs.iter().rev())
+            .map(|spec| {
+                run = if spec.fast == Fast::Skip { run + 1 } else { 0 };
+                run
+            })
+            .collect();
+        runs.reverse();
+        runs
+    }
+
+    /// What `all` holds, one for each column of the file, for the columns kept.
+    fn kept<T: Default>(&self, all: &mut [T]) -> Vec<T> {
+        let at = self.kept.iter();
+        at.filter_map(|at| all.get_mut(*at).map(std::mem::take)).collect()
     }
 
     /// Reads the records of `text`, which starts at a record; `eof`: nothing follows it. Returns
@@ -528,7 +906,8 @@ impl Shape<'_> {
         let b = text.as_bytes();
         let delim = self.direct_delim();
         let mut months = Months::new();
-        let mut buf = String::new();
+        let skips = self.skips();
+        let mut memos: Vec<Memo> = self.specs.iter().map(|_| Memo::default()).collect();
         let mut rec = Rec::new();
         // the columns whose value in the record being read is an error loaded as a blank
         let mut erred: Vec<usize> = Vec::new();
@@ -545,16 +924,33 @@ impl Shape<'_> {
             let mut next = None;
             if let Some(delim) = delim {
                 let mut at = pos;
-                for (i, column) in cols.iter_mut().zip(&self.specs).enumerate() {
-                    match self.field(text, at, delim, column, &mut months, &mut buf) {
-                        Field::At(end) => at = end,
-                        Field::Erred(end) => {
-                            erred.push(i);
-                            at = end;
+                let mut columns = cols.iter_mut().zip(&self.specs).zip(&mut memos).enumerate();
+                while let Some((i, ((column, spec), memo))) = columns.next() {
+                    // columns that are not kept, all at once
+                    let mut columns_read = 1;
+                    let fields = skips.get(i).copied().unwrap_or(0);
+                    let rest = i + fields == width;
+                    if spec.fast == Fast::Skip
+                        && !(rest && self.extra_error)
+                        && let Some(end) = past(b, at, delim, fields, rest)
+                        && end - at <= self.dialect.max_cell
+                    {
+                        at = end;
+                        columns_read = fields;
+                        if fields > 1 {
+                            columns.nth(fields - 2);
                         }
-                        Field::Scan => break,
+                    } else {
+                        match self.field(text, at, delim, (i, column, spec), &mut months, memo) {
+                            Field::At(end) => at = end,
+                            Field::Erred(end) => {
+                                erred.push(i);
+                                at = end;
+                            }
+                            Field::Scan => break,
+                        }
                     }
-                    read = i + 1;
+                    read = i + columns_read;
                     let last = read == width;
                     match b.get(at) {
                         Some(&c) if c == delim && !last => at += 1,
@@ -605,10 +1001,14 @@ impl Shape<'_> {
                     *e += 1;
                 }
             }
-            for (i, (column, spec)) in cols.iter_mut().zip(&self.specs).enumerate().skip(read) {
+            let columns = cols.iter_mut().zip(&self.specs).zip(&mut memos);
+            for (i, ((column, spec), memo)) in columns.enumerate().skip(read) {
+                if spec.fast == Fast::Skip {
+                    continue;
+                }
                 let s = rec.field(text, i).map_or("", |f| f.0);
                 let mut erred = false;
-                let (errs, message) = match self.convert(s, spec, &mut buf, &mut erred) {
+                let (errs, message) = match self.convert(s, (i, spec), memo, &mut erred) {
                     Ok(v) => {
                         if erred && let Some(e) = part.errors.get_mut(i) {
                             *e += 1;
@@ -634,8 +1034,14 @@ impl Shape<'_> {
             pos = end;
         };
         part.text_bytes = cols.iter().map(Column::text_bytes).sum();
-        part.cols = cols
+        part.errors = self.kept(&mut part.errors);
+        part.cell_errs = self.kept(&mut part.cell_errs);
+        part.coerce_errs = self.kept(&mut part.coerce_errs);
+        let mut cols: Vec<Option<Column>> = cols.into_iter().map(Some).collect();
+        part.cols = self
+            .kept(&mut cols)
             .into_iter()
+            .flatten()
             .map(|mut c| {
                 c.finish();
                 if self.packed {
@@ -652,6 +1058,135 @@ impl Shape<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A memo gives back what was kept for the same text, never for one that only looks like it, and is
+    /// given up when texts do not come back.
+    #[test]
+    fn a_memo_answers_for_the_same_text_only() {
+        let mut memo = Memo::default();
+        let texts: Vec<String> = (0..200)
+            .flat_map(|i| {
+                let long = "x".repeat(i % 25);
+                [
+                    format!("{i}-Jan"),
+                    format!("{i}-Jan\0"),
+                    long.clone(),
+                    format!("{long}\0\0"),
+                ]
+            })
+            .collect();
+        let mut found = 0;
+        for round in 0..20 {
+            for (i, s) in texts.iter().enumerate() {
+                let Some(key) = Memo::key(s) else {
+                    assert!(s.len() > 24);
+                    continue;
+                };
+                let first = texts.iter().position(|t| t == s).unwrap_or(i) as i64;
+                let kept = (CellValue::Int(first), first % 2 == 0);
+                match memo.get(&key) {
+                    Some(got) => {
+                        assert_eq!(got, kept, "{s:?} in round {round}");
+                        found += 1;
+                    }
+                    None => memo.keep(key, &kept.0, kept.1),
+                }
+            }
+        }
+        assert!(found > 10 * texts.len(), "{found}");
+        assert!(!memo.is_given_up());
+        for i in 0..4 * Memo::MOST {
+            let key = Memo::key(&i.to_string()).unwrap();
+            assert_eq!(memo.get(&key), None);
+            memo.keep(key, &CellValue::Null, true);
+        }
+        assert!(memo.is_given_up() && memo.slots.len() <= Memo::MOST);
+    }
+
+    /// Fields passed over end where they do read one by one, unless a quote or a line break is met.
+    #[test]
+    fn fields_passed_over_end_where_they_do_one_by_one() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 20) % n as u64) as usize
+        };
+        let (mut found, mut refused) = (0, 0);
+        for _ in 0..50_000 {
+            // bytes that differ from the marks by one bit or by one among them
+            let marks = [
+                ";", ";", ";", ":", "<", "é", "\u{bb}", " ", "12", "text", "\n", "\r", "\"",
+            ];
+            let most = [10, marks.len()][below(2)];
+            let line: String = (0..below(40)).map(|_| marks[below(most)]).collect();
+            let b = [line.as_bytes(), &[b'x'; 8]].concat();
+            let (at, fields) = (below(line.len() + 1), 1 + below(6));
+            let stop = b[at..]
+                .iter()
+                .position(|c| matches!(c, b'\n' | b'\r' | b'"'))
+                .map(|n| at + n);
+            let ends = (at..b.len()).filter(|i| b[*i] == b';');
+            let nth = ends
+                .clone()
+                .nth(fields - 1)
+                .filter(|end| stop.is_none_or(|stop| *end < stop));
+            let line_end = stop.filter(|stop| b[*stop] != b'"');
+            // (the last seven bytes are not looked at)
+            let seen = |end: Option<usize>| end.filter(|end| *end < at + (b.len() - at) / 8 * 8);
+            assert_eq!(
+                past(&b, at, b';', fields, false),
+                seen(nth),
+                "{line:?} from {at}, {fields}"
+            );
+            assert_eq!(
+                past(&b, at, b';', fields, true),
+                seen(line_end),
+                "{line:?} from {at}"
+            );
+            found += usize::from(nth.is_some());
+            refused += usize::from(nth.is_none() && stop.is_some());
+        }
+        assert!(found > 5_000 && refused > 5_000, "{found} {refused}");
+    }
+
+    /// The double nearest to a quotient of whole numbers is the one parsing its digits gives, halfway ones
+    /// included.
+    #[test]
+    fn the_nearest_double_is_the_one_parsing_gives() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut read, mut half) = (0, 0);
+        for round in 0..400_000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let m = 1 + (seed >> 3) as usize % 18;
+            // any digits, those of a double, and those halfway between two
+            let w = match round % 3 {
+                0 => seed >> (seed % 14),
+                1 => ((seed >> 11) as f64 / 1e3 * POW10_19[m] as f64) as u64,
+                _ => {
+                    // an odd number of 54 bits over a power of two, written in full
+                    let k = m.min(4);
+                    half += 1;
+                    ((seed >> 14) | 1 | 1 << 49) * 5u64.pow(k as u32)
+                }
+            };
+            let m = if round % 3 == 2 { m.min(4) } else { m };
+            let Some(x) = nearest(w, m) else { continue };
+            let digits = format!("{w:020}");
+            let (whole, rest) = digits.split_at(20 - m);
+            let want: f64 = format!("{whole}.{rest}").parse().unwrap();
+            assert_eq!(x.to_bits(), want.to_bits(), "{w} / 10^{m}");
+            read += 1;
+        }
+        assert!(read > 300_000 && half > 100_000, "{read}");
+        // halfway between two: the even one
+        let even = ((1u64 << 52) + 2) as f64;
+        assert_eq!(nearest(((1 << 53) + 3) * 5, 1), Some(even));
+        assert_eq!(nearest(((1 << 53) + 5) * 5, 1), Some(even));
+    }
 
     /// Every number and date read in place is the one the general forms read in the same bytes,
     /// doubles bit for bit: digits of every length, both separators, bytes next to the digits in

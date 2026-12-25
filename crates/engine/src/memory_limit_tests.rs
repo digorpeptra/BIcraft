@@ -55,8 +55,9 @@ fn answers_under_a_memory_limit_are_the_answers_without_one() {
     let (reference, largest, total) = reference(&path);
     let spill = TempDir::new("limit-same-spill");
     with_spill_dir(spill.path(), || {
-        // a limit whose half (the default budget) holds the largest column, not all of them
-        let limit = usize::try_from(largest * 5 / 2).unwrap();
+        // a limit whose half (the default budget) holds the largest column with what queries make
+        // of it, not all of them even without that
+        let limit = usize::try_from(largest * 2).unwrap();
         assert!(total > largest * 5 / 4, "the columns must not all fit");
         let p = pool(Some(limit));
         let mut s = open_in(&path, p);
@@ -139,13 +140,46 @@ fn a_query_over_the_limit_is_refused_cleanly_and_the_session_goes_on() {
     assert_eq!(p.stats().used, 0);
 }
 
+/// An edited PBIX that becomes a project computes the rows its edits need within the session's limit.
+#[test]
+fn a_conversion_with_edits_is_counted_and_refused_over_the_limit() {
+    let dir = TempDir::new("limit-convert");
+    let path = dir.join("limit.pbix");
+    build(&path);
+    let p = pool(None);
+    let mut s = open_in(&path, p);
+    let model = s.model.as_ref().unwrap();
+    let table = model
+        .tables
+        .iter()
+        .find(|t| t.columns.iter().any(|c| c.expression.is_none()));
+    let table = table.unwrap().name.clone();
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": table, "name": "One more", "expression": "1", "data_type": "int64"}),
+    );
+    let before = p.stats().used;
+    // room for the stored part, not for what writing the edits into it takes
+    let part = usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap();
+    p.set_limit(Some(before + part));
+    let to = json!({"path": dir.join("P.pbip"), "cache": true});
+    let e = s.execute("file.save_as", &to).unwrap_err();
+    assert!(e.contains("memory limit"), "{e}");
+    assert_eq!(p.stats().used, before, "a refusal keeps nothing");
+    p.set_limit(Some(1 << 30));
+    run(&mut s, "file.save_as", to);
+    assert!(p.stats().peak > before, "the write was counted");
+}
+
 #[test]
 fn two_sessions_share_one_limit() {
     let dir = TempDir::new("limit-two");
     let path = dir.join("limit.pbix");
     build(&path);
-    let (reference, largest, _) = reference(&path);
-    let limit = usize::try_from(largest * 4).unwrap();
+    let (reference, _, total) = reference(&path);
+    // what both sessions keep, and as much again for one of them
+    let limit = usize::try_from(total * 3).unwrap();
     let p = pool(Some(limit));
     let spill = TempDir::new("limit-two-spill");
     let spill_path = spill.path().to_path_buf();
@@ -188,7 +222,7 @@ fn one_session_frees_what_it_keeps_for_another() {
     let dir = TempDir::new("limit-evict");
     let path = dir.join("limit.pbix");
     build(&path);
-    let (reference, largest, total) = reference(&path);
+    let (reference, _, total) = reference(&path);
     let p = pool(None);
     // A keeps every column (a budget of its own over all of them)
     let mut a = open_in(&path, p);
@@ -196,9 +230,15 @@ fn one_session_frees_what_it_keeps_for_another() {
     assert_eq!(answers(&mut a), reference);
     let held = memory(&mut a, json!({}))["columns"].as_u64().unwrap();
     assert!(held > 1);
-    // then a limit just over what A keeps: B's columns need A's to go
-    p.set_limit(Some(usize::try_from(total + largest).unwrap()));
+    // then a limit just over what A keeps, half of which is what one query may take (the columns no
+    // longer keep their codes unpacked: that half, too, shrank with them): B's columns need A's
+    // to go
+    p.set_limit(Some(usize::MAX / 2));
     memory(&mut a, json!({}));
+    let kept = p.stats().used;
+    assert!(kept as u64 >= total, "{:?}", p.stats());
+    let limit = kept + kept / 5;
+    p.set_limit(Some(limit));
     let mut b = open_in(&path, p);
     assert_eq!(answers(&mut b), reference);
     let ma = memory(&mut a, json!({}));
@@ -207,11 +247,7 @@ fn one_session_frees_what_it_keeps_for_another() {
         "A's columns were evicted for B: {ma}"
     );
     assert!(p.stats().evictions > 0);
-    assert!(
-        p.stats().peak <= usize::try_from(total + largest).unwrap(),
-        "{:?}",
-        p.stats()
-    );
+    assert!(p.stats().peak <= limit, "{:?}", p.stats());
     // A still answers (its columns read again)
     assert_eq!(answers(&mut a), reference);
     drop(a);
@@ -509,4 +545,40 @@ fn unpacked_codes_are_reserved_and_a_refusal_fails_the_evaluation() {
     assert_eq!(roomy.stats().used, 0);
     // outside an evaluation under a limit: unpacked as before
     assert_eq!(col.codes.plain().len(), 6000);
+}
+
+/// Under the machine's own limit, a model small beside it is not counted and one that is not is, with a
+/// budget, its backup left where it is; a limit someone set counts both. The answers are the same.
+#[test]
+fn the_machines_limit_counts_the_models_that_could_reach_it() {
+    let dir = TempDir::new("limit-machine");
+    let path = dir.join("machine.pbix");
+    build(&path);
+    let (reference, _, _) = reference(&path);
+    let backup = {
+        let pkg = bicraft_opc::Package::open(&path).unwrap();
+        let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+        usize::try_from(bicraft_pbix::structural::backup_size(&part.data).unwrap()).unwrap()
+    };
+    for (limit, counted) in [(backup * 100, false), (backup * 30, true)] {
+        let p = pool(None);
+        p.follow_environment();
+        p.set_fallback(Some(limit));
+        let mut s = open_in(&path, p);
+        assert_eq!(answers(&mut s), reference, "{limit}");
+        let m = memory(&mut s, json!({}));
+        assert_eq!(
+            m["budget"],
+            if counted { json!(limit / 2) } else { json!(null) },
+            "{m}"
+        );
+        assert_eq!(m["limit"]["limit"], json!(limit), "{m}");
+        assert_eq!(p.stats().class(bicraft_mem::Class::Kept) > 0, counted, "{m}");
+        assert_ne!(m["backup"]["where"], "file", "{m}");
+        // the same limit asked for: counted, whatever the model
+        let p = pool(Some(limit));
+        let mut s = open_in(&path, p);
+        assert_eq!(answers(&mut s), reference, "{limit}");
+        assert!(p.stats().class(bicraft_mem::Class::Kept) > 0);
+    }
 }

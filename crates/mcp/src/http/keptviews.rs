@@ -190,7 +190,7 @@ impl KeptViews {
 }
 
 /// The key a file of the folder is named by.
-fn key_of(path: &Path) -> Option<Key> {
+pub(super) fn key_of(path: &Path) -> Option<Key> {
     let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
     b64::unhex(name)?.try_into().ok()
 }

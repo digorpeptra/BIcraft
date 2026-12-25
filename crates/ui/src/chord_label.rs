@@ -3,11 +3,15 @@
 //! as the registry declares them (`Ctrl+Shift+P`, `Ctrl+click`, French `Ctrl+Maj+P`); `Ctrl` is
 //! egui's `command` modifier, Cmd on macOS, and `Control` the Control key itself on every
 //! platform. On macOS a chord reads with the system's symbols in its order, Control, Option,
-//! Shift, Command (`⇧⌘P`, `⌃Tab`); elsewhere it reads as written. Key names are not translated
-//! text: the catalogue's sentences carry them, this only swaps the modifiers.
+//! Shift, Command (`⇧⌘P`, `⌃Tab`); elsewhere it reads as written. A sentence of the catalogue has
+//! its keys in its language already, and [`label`] only swaps the modifiers; a chord of the
+//! registry is written in English, and [`keys`] gives its keys the names the language's keyboards
+//! have (`Strg+Umschalt+P`, `Suppr`).
 //! Role: format keyboard (ui)
 
 use egui::os::OperatingSystem;
+
+use crate::i18n::Lang;
 
 /// A modifier as the labels write it.
 #[derive(Clone, Copy, PartialEq)]
@@ -26,8 +30,44 @@ const MODS: &[(&str, Mod)] = &[
     ("Ctrl", Mod::Command),
     ("Shift", Mod::Shift),
     ("Maj", Mod::Shift),
+    ("Strg", Mod::Command),
+    ("Umschalt", Mod::Shift),
+    ("Mayús", Mod::Shift),
     ("Alt", Mod::Alt),
 ];
+
+/// The name on the keyboards of language `l` of a key the registry writes in English; `None` for
+/// a letter, a digit or a function key. (`Control` is gone: [`label`] wrote `Ctrl`.)
+fn key_name(key: &str, l: Lang) -> Option<&'static str> {
+    Some(match key {
+        "Ctrl" => l.t("Ctrl", "Ctrl"),
+        "Shift" => l.t("Shift", "Maj"),
+        "Alt" => l.t("Alt", "Alt"),
+        "Delete" => l.t("Delete", "Suppr##the key"),
+        "Enter" => l.t("Enter", "Entrée"),
+        "Escape" => l.t("Escape", "Échap"),
+        "Space" => l.t("Space", "Espace"),
+        "Tab" => l.t("Tab", "Tab"),
+        "Menu" => l.t("Menu", "Menu##the key"),
+        "Left" => l.t("Left", "Gauche##the key"),
+        "Right" => l.t("Right", "Droite##the key"),
+        "Arrows" => l.t("Arrows", "Flèches##the keys"),
+        _ => return None,
+    })
+}
+
+/// `chord` (a chord or a list of keys, in English as the registry declares them) in `os`'s and
+/// `l`'s names: `Ctrl+Shift+P` reads `Strg+Umschalt+P` in German, `⇧⌘P` on macOS.
+pub fn keys(chord: &str, l: Lang, os: OperatingSystem) -> String {
+    let chord = label(chord, os);
+    let mut out = String::with_capacity(chord.len());
+    for part in chord.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let word = part.trim_end_matches(|c: char| !c.is_alphanumeric());
+        out.push_str(key_name(word, l).unwrap_or(word));
+        out.push_str(part.get(word.len()..).unwrap_or(""));
+    }
+    out
+}
 
 /// Whether `os` names keys with the Apple symbols.
 pub fn is_mac(os: OperatingSystem) -> bool {
@@ -158,6 +198,10 @@ mod tests {
         let fr = "Palette de commandes (Ctrl+Maj+P), Ctrl+Entrée, Alt, F10";
         assert_eq!(label(fr, WIN), fr);
         assert_eq!(label(fr, MAC), "Palette de commandes (⇧⌘P), ⌘Entrée, ⌥, F10");
+        let de = "Befehlspalette (Strg+Umschalt+P), Strg+Klick";
+        assert_eq!(label(de, WIN), de);
+        assert_eq!(label(de, MAC), "Befehlspalette (⇧⌘P), ⌘Klick");
+        assert_eq!(label("Siguiente (Mayús+Enter)", MAC), "Siguiente (⇧Enter)");
         // words that only start like a modifier, and a lone `Control`, stay
         assert_eq!(
             label("Shifted Altitude Majority", MAC),
@@ -168,5 +212,22 @@ mod tests {
         assert_eq!(label("Ctrl+ x", MAC), "Ctrl+ x");
         assert_eq!(label("xCtrl+C", MAC), "xCtrl+C");
         assert_eq!(label("", MAC), "");
+    }
+
+    #[test]
+    fn a_declared_chord_reads_with_the_keys_of_the_language() {
+        let of = |tag: &str, chord: &str, os| keys(chord, Lang::from_tag(tag), os);
+        assert_eq!(of("en", "Ctrl+Shift+P", WIN), "Ctrl+Shift+P");
+        assert_eq!(of("fr", "Ctrl+Shift+P", WIN), "Ctrl+Maj+P");
+        assert_eq!(of("de", "Ctrl+Shift+P", WIN), "Strg+Umschalt+P");
+        assert_eq!(of("es", "Ctrl+Shift+P", WIN), "Ctrl+Mayús+P");
+        assert_eq!(of("de", "Control+Tab", WIN), "Strg+Tab");
+        assert_eq!(of("fr", "Delete", WIN), "Suppr");
+        assert_eq!(of("de", "Delete", MAC), "Entf");
+        // the symbols of macOS in every language, and a list of keys key by key
+        assert_eq!(of("de", "Ctrl+Shift+P", MAC), "⇧⌘P");
+        assert_eq!(of("fr", "Tab, Shift+Tab", WIN), "Tab, Maj+Tab");
+        assert_eq!(of("de", "Alt, F10", WIN), "Alt, F10");
+        assert_eq!(of("de", "Ctrl+/", WIN), "Strg+/");
     }
 }

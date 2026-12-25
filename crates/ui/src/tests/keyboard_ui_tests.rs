@@ -65,12 +65,12 @@ fn session() -> Session {
 }
 
 /// The app in `lang` on view `view` with ribbon tab `rtab`.
-fn app(lang: &str, view: Tab, rtab: RTab) -> Harness<'static, App> {
+pub(super) fn app(lang: &str, view: Tab, rtab: RTab) -> Harness<'static, App> {
     app_with(lang, view, rtab, session)
 }
 
 /// [`app`] over the session `make` builds.
-fn app_with(lang: &str, view: Tab, rtab: RTab, make: fn() -> Session) -> Harness<'static, App> {
+pub(super) fn app_with(lang: &str, view: Tab, rtab: RTab, make: fn() -> Session) -> Harness<'static, App> {
     let mut app = App::new(lang, engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1400.0, 900.0));
@@ -86,7 +86,7 @@ fn app_with(lang: &str, view: Tab, rtab: RTab, make: fn() -> Session) -> Harness
     h
 }
 
-fn press(h: &mut Harness<'_, App>, key: Key, modifiers: Modifiers) {
+pub(super) fn press(h: &mut Harness<'_, App>, key: Key, modifiers: Modifiers) {
     for pressed in [true, false] {
         h.event_modifiers(
             Event::Key {
@@ -117,7 +117,7 @@ fn tab(h: &mut Harness<'_, App>, back: bool) {
 }
 
 /// The focused control's rectangle.
-fn focused(h: &Harness<'_, App>) -> Option<Rect> {
+pub(super) fn focused(h: &Harness<'_, App>) -> Option<Rect> {
     keyboard::focused(&h.ctx).map(|(_, r)| r)
 }
 
@@ -270,7 +270,7 @@ fn tab_stays_inside_a_section() {
 #[test]
 fn arrows_unroll_and_roll_a_data_pane_table() {
     let mut h = app("en-US", Tab::Report, RTab::Home);
-    let sales = rect_of(&h, Role::Button, "Sales");
+    let sales = rect_of(&h, Role::TreeItem, "Sales");
     f6_to(&mut h, Section::Pane);
     // the Data pane is one of the panes: Ctrl+F6 to the one that holds Sales
     for _ in 0..6 {
@@ -563,7 +563,7 @@ fn shift_question_mark_lists_the_shortcuts() {
         h.event(Event::Text("F10".into()));
         steps(&mut h, 3);
         assert!(h.query_by_label("Ctrl+Z").is_none(), "filtered out");
-        h.get_by_label("Shift+F10");
+        h.get_by_label(if lang == "fr-FR" { "Maj+F10" } else { "Shift+F10" });
         press(&mut h, Key::Escape, Modifiers::NONE);
         steps(&mut h, 2);
         assert!(h.state().keyboard.shortcuts.is_none(), "Escape closes it");
@@ -579,7 +579,7 @@ fn menu_focused(h: &Harness<'_, App>) -> bool {
 fn shift_f10_opens_the_focused_items_context_menu() {
     let mut h = app("en-US", Tab::Report, RTab::Home);
     // a Data pane table: its right-click menu
-    let sales = rect_of(&h, Role::Button, "Sales");
+    let sales = rect_of(&h, Role::TreeItem, "Sales");
     f6_to(&mut h, Section::Pane);
     for _ in 0..6 {
         let in_pane = keyboard::sections(h.state()).into_iter().any(|(s, r)| {
@@ -909,7 +909,7 @@ fn f6_to_pane_holding(h: &mut Harness<'_, App>, inside: Rect) {
 #[test]
 fn the_menu_key_opens_the_focused_items_context_menu() {
     let mut h = app("en-US", Tab::Report, RTab::Home);
-    let sales = rect_of(&h, Role::Button, "Sales");
+    let sales = rect_of(&h, Role::TreeItem, "Sales");
     f6_to_pane_holding(&mut h, sales);
     tab_to(&mut h, sales);
     assert!(h.query_by_label("New quick measure").is_none());
@@ -953,7 +953,7 @@ fn shift_f10_opens_the_menu_when_pressed_and_released_within_one_frame() {
 fn the_live_region_names_the_section_ctrl_f6_moves_to() {
     for (lang, data) in [("en-US", "Focus: Data pane"), ("fr-FR", "Focus : Volet Données")] {
         let mut h = app(lang, Tab::Report, RTab::Home);
-        let sales = rect_of(&h, Role::Button, "Sales");
+        let sales = rect_of(&h, Role::TreeItem, "Sales");
         f6_to_pane_holding(&mut h, sales);
         assert_eq!(live_text(&h), data, "{lang}");
     }

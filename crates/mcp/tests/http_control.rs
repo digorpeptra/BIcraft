@@ -4,19 +4,16 @@
 //! stream, and the page's reply is the agent's answer. The page is played by raw HTTP, as the
 //! browser shell (`apps/bicraft-web`) talks to the server.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
 use bicraft_mcp::{ControlToken, HttpConfig, HttpServer};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 const CONTROL: &str = "c0ntrol-t0ken-of-thirty-two-chars-at-least";

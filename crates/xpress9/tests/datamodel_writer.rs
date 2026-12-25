@@ -8,8 +8,8 @@ use bicraft_xpress9::datamodel::{
     compress_with_plan, single_threaded_banner,
 };
 use bicraft_xpress9::{
-    CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, compress_datamodel,
-    decompress_datamodel, inspect_datamodel,
+    CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, NewBackup, compress_datamodel,
+    decompress_datamodel, decompress_datamodel_reference, inspect_datamodel, recompress_datamodel,
 };
 use common::{generate, manifest, read_vector, synthetic_banner};
 
@@ -300,6 +300,33 @@ fn fast_mode_does_not_depend_on_the_thread_count() {
     }
 }
 
+/// The fast mode looks for no matches where it finds few, and for them again after: texts between long
+/// stretches of noise take about what they take alone, and all reads back, whatever the lengths.
+#[test]
+fn fast_mode_finds_matches_after_noise() {
+    let text = generate("struct", 700_000, 31);
+    let alone = compress_datamodel(&text, None).unwrap().len();
+    for noise in [1, 40_000, 300_001, 1_100_000] {
+        let noise = generate("random", noise, 32);
+        let input = [
+            &noise[..],
+            &text,
+            &noise,
+            &text[..50_000],
+            &noise[..noise.len() / 2],
+        ]
+        .concat();
+        let part = compress_datamodel(&input, None).unwrap();
+        check_round_trip(&part, &input);
+        let rest = noise.len() * 5 / 2 + 50_000;
+        assert!(
+            part.len() < alone + alone / 5 + rest + rest / 50 + 5_000,
+            "{} bytes, {alone} for the texts alone and {rest} beside them",
+            part.len()
+        );
+    }
+}
+
 #[test]
 fn modes_agree_on_a_single_chunk() {
     // one chunk, no history: the balanced mode runs the very encoder of the exact mode
@@ -407,4 +434,186 @@ fn chunks_never_exceed_two_mebibytes() {
         h.chunk_uncompressed_size = 2 << 20;
     }
     assert_eq!(FramingPlan::new(Some(&two)).chunk_size, 2 << 20);
+}
+
+/// The ranges of `new` that hold the bytes `old` has at the same place, in steps of 1 KiB.
+fn same_ranges(old: &[u8], new: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut same: Vec<std::ops::Range<usize>> = Vec::new();
+    for at in (0..new.len()).step_by(1024) {
+        let end = (at + 1024).min(new.len());
+        if old.get(at..end) != Some(&new[at..end]) {
+            continue;
+        }
+        match same.last_mut() {
+            Some(r) if r.end == at => r.end = end,
+            _ => same.push(at..end),
+        }
+    }
+    same
+}
+
+/// The new version of `part` (which holds `old`), checked to decode to `new`; the chunks copied, of
+/// how many.
+fn recompressed(part: &[u8], old: &[u8], new: &[u8]) -> (Vec<u8>, (usize, usize)) {
+    let info = inspect_datamodel(part).unwrap();
+    let same = same_ranges(old, new);
+    let whole = recompress_datamodel(&part, &info, NewBackup::Whole(new), &same, None).unwrap();
+    let read = |r: std::ops::Range<usize>| Ok(new[r].to_vec());
+    let ranged = NewBackup::Ranges(new.len(), &read);
+    assert_eq!(
+        recompress_datamodel(&part, &info, ranged, &same, None).unwrap(),
+        whole
+    );
+    // what is said to be read no more is not
+    let gone = std::sync::atomic::AtomicUsize::new(0);
+    let read = |r: std::ops::Range<usize>| {
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst) <= r.start, "{r:?}");
+        Ok(new[r].to_vec())
+    };
+    let done = |at: usize| {
+        gone.fetch_max(at, std::sync::atomic::Ordering::SeqCst);
+    };
+    let once = NewBackup::Once {
+        len: new.len(),
+        read: &read,
+        done: &done,
+    };
+    assert_eq!(
+        recompress_datamodel(&part, &info, once, &same, None).unwrap(),
+        whole
+    );
+    // (the last chunk is said to be written too, but for the window before what would follow)
+    assert!(gone.into_inner() + bicraft_xpress9::datamodel::PARALLEL_HISTORY >= new.len());
+    check_round_trip(&whole.0, new);
+    // what every reader of the format sees: one session, read front to back
+    assert_one_session(&whole.0);
+    assert_eq!(decompress_datamodel_reference(&whole.0, new.len()).unwrap(), new);
+    whole
+}
+
+/// Versions of `old`: its start and end changed, its middle, cut short, grown, moved by a page.
+fn versions(old: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let n = old.len();
+    let mut out = vec![("nothing changed", old.to_vec())];
+    for (what, places) in [
+        ("the start", vec![0]),
+        ("the end", vec![n - 1]),
+        ("both ends", vec![7, n - 9]),
+        ("the middle", vec![n / 2, n / 2 + 1]),
+    ] {
+        let mut v = old.to_vec();
+        for p in places {
+            v[p] ^= 0x5a;
+        }
+        out.push((what, v));
+    }
+    out.push(("cut", old[..n - n / 5].to_vec()));
+    out.push(("grown", [old, &generate("text", 100_000, 99)].concat()));
+    out.push(("moved", [&[1; 4096], old].concat()));
+    out
+}
+
+#[test]
+fn a_new_version_copies_what_did_not_change() {
+    let old = generate("mixed", 1_500_000, 41);
+    let mut plan = FramingPlan::new(None);
+    plan.chunk_size = 64 << 10;
+    plan.params.window_size_log2 = 18;
+    let part = compress_with_plan(&old, &plan).unwrap();
+    let info = inspect_datamodel(&part).unwrap();
+    for (what, new) in versions(&old) {
+        let (out, (copied, chunks)) = recompressed(&part, &old, &new);
+        // the very part a compression of the whole writes
+        assert!(out == compress_datamodel(&new, Some(&info)).unwrap(), "{what}");
+        match what {
+            "nothing changed" => assert_eq!(copied, chunks),
+            "moved" => assert_eq!(copied, 0),
+            _ => assert!(
+                copied * 2 > chunks && copied < chunks,
+                "{what}: {copied} of {chunks}"
+            ),
+        }
+    }
+}
+
+/// Parts as other writers make them: one encoder over the whole, so that every chunk reaches back a
+/// window; groups of chunks, each its own session.
+#[test]
+fn chunks_of_other_writers_are_copied_into_one_session() {
+    let old = generate("struct", 1_500_000, 42);
+    let mut plan = FramingPlan::new(None).with_mode(CompressionMode::Exact);
+    plan.chunk_size = 64 << 10;
+    plan.params.window_size_log2 = 18;
+    let exact = compress_with_plan(&old, &plan).unwrap();
+
+    let mut multi = synthetic_banner(true);
+    let chunks: Vec<&[u8]> = old.chunks(64 << 10).collect();
+    let per = 4;
+    let threads = chunks.len() / per;
+    let old_multi = chunks[..threads * per].concat();
+    for x in [per, 0, 0, threads, 64 << 10] {
+        multi.extend((x as u64).to_le_bytes());
+    }
+    let mut encoder = Encoder::with_flags(18, plan.encoder_flags).unwrap();
+    for (i, group) in chunks[..threads * per].chunks(per).enumerate() {
+        encoder.start_session(&plan.params, i as u64).unwrap();
+        for c in group {
+            let body = encoder.compress(c, true).unwrap();
+            multi.extend((c.len() as u32).to_le_bytes());
+            multi.extend((body.len() as u32).to_le_bytes());
+            multi.extend(body);
+        }
+    }
+    check_round_trip(&multi, &old_multi);
+
+    for (part, old) in [(&exact, &old), (&multi, &old_multi)] {
+        for (what, new) in versions(old) {
+            let (_, (copied, chunks)) = recompressed(part, old, &new);
+            assert!(
+                what == "moved" || copied * 2 > chunks,
+                "{what}: {copied} of {chunks}"
+            );
+        }
+    }
+}
+
+/// Chunks that did not change but repeat one that did: as stored they would read back its new bytes.
+#[test]
+fn a_chunk_that_reaches_back_to_a_changed_one_is_compressed_again() {
+    let chunk = 64 << 10;
+    let old = generate("random", chunk, 44).repeat(12);
+    let mut plan = FramingPlan::new(None).with_mode(CompressionMode::Exact);
+    plan.chunk_size = chunk;
+    plan.params.window_size_log2 = 18;
+    let part = compress_with_plan(&old, &plan).unwrap();
+    assert!(
+        part.len() < chunk * 2,
+        "each chunk is a match into the one before"
+    );
+    let mut new = old.clone();
+    new[5 * chunk..6 * chunk].copy_from_slice(&generate("random", chunk, 45));
+    let (_, (copied, chunks)) = recompressed(&part, &old, &new);
+    // the changed one, and the window of four after it
+    assert_eq!((copied, chunks), (12 - 5, 12));
+}
+
+/// A part that is not the one inspected any more is an error, not a part of other bytes.
+#[test]
+fn a_stored_part_that_changed_is_an_error() {
+    let old = generate("mixed", 600_000, 43);
+    let mut plan = FramingPlan::new(None);
+    plan.chunk_size = 64 << 10;
+    plan.params.window_size_log2 = 16;
+    let part = compress_with_plan(&old, &plan).unwrap();
+    let info = inspect_datamodel(&part).unwrap();
+    let all = same_ranges(&old, &old);
+    let again = |part: &[u8]| recompress_datamodel(&part, &info, NewBackup::Whole(&old), &all, None);
+    assert_eq!(again(&part).unwrap().0, part);
+    let at = info.chunks[4].offset;
+    for place in [at, at + 5, at + 8 + 20] {
+        let mut other = part.clone();
+        other[place] ^= 1;
+        assert!(again(&other).is_err(), "{place}");
+    }
+    assert!(again(&part[..part.len() - 1]).is_err());
 }

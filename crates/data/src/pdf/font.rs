@@ -1,7 +1,8 @@
 //! Fonts as text needs them (ISO 32000-1 §9.5–§9.10): how a string splits into character codes,
 //! each code's Unicode text (a `ToUnicode` CMap first, else a simple font's encoding and its
 //! `Differences`) and its width. A code whose text cannot be known gives the reason instead:
-//! a CID font without `ToUnicode`, a symbolic font's built-in encoding, an unknown glyph name.
+//! a CID font without `ToUnicode`, an embedded symbolic font's built-in encoding, an unknown glyph
+//! name.
 //!
 //! Role: parse font
 
@@ -9,6 +10,7 @@ use std::collections::HashMap;
 
 use super::doc::Doc;
 use super::encoding::{Base, glyph_text};
+use super::metrics;
 use super::object::{Dict, Lexer, Obj, Tok, get};
 use super::{PdfError, R, bad};
 
@@ -51,29 +53,9 @@ pub(crate) struct Font {
     pub(crate) vertical: bool,
 }
 
-/// The standard 14 fonts' names, which need not be embedded nor carry widths.
-const STANDARD_14: &[&str] = &[
-    "Times-Roman",
-    "Times-Bold",
-    "Times-Italic",
-    "Times-BoldItalic",
-    "Helvetica",
-    "Helvetica-Bold",
-    "Helvetica-Oblique",
-    "Helvetica-BoldOblique",
-    "Courier",
-    "Courier-Bold",
-    "Courier-Oblique",
-    "Courier-BoldOblique",
-    "Symbol",
-    "ZapfDingbats",
-];
-
-/// A width estimate (glyph units) for a standard font without widths: Courier's is exact, the
-/// others BIcraft's guess, used only to place text that follows in the same string.
-fn estimated_width(base: &str) -> f64 {
-    if base.starts_with("Courier") { 600.0 } else { 500.0 }
-}
+/// The width (glyph units) given to a character of a font that carries no widths and is not a
+/// standard text font: BIcraft's guess, used only to place the text that follows in the same string.
+const UNKNOWN_WIDTH: f64 = 500.0;
 
 fn be(b: &[u8]) -> u32 {
     b.iter().fold(0u32, |acc, &x| (acc << 8) | u32::from(x))
@@ -210,9 +192,16 @@ impl Font {
     fn load_simple(&mut self, doc: &mut Doc<'_>, d: &Dict, subtype: &[u8], base: &str) -> R<()> {
         let descriptor = doc.dict(get(d, b"FontDescriptor"))?.unwrap_or_default();
         let flags = get(&descriptor, b"Flags").and_then(Obj::int).unwrap_or(0);
-        let standard = STANDARD_14.contains(&base);
-        let symbolic_name = base == "Symbol" || base == "ZapfDingbats";
-        let symbolic = symbolic_name || (flags & 4 != 0 && flags & 32 == 0);
+        // a standard symbol font has its own encoding, known when the file does not embed another
+        let embedded = [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"]
+            .iter()
+            .any(|k| get(&descriptor, k).is_some());
+        let own = match base {
+            "Symbol" => Some(Base::Symbol),
+            "ZapfDingbats" => Some(Base::ZapfDingbats),
+            _ => None,
+        };
+        let symbolic = own.is_some() || (flags & 4 != 0 && flags & 32 == 0);
         if subtype == b"Type3"
             && let Some(Obj::Array(m)) = get(d, b"FontMatrix").map(|o| doc.resolve(o)).transpose()?
         {
@@ -233,10 +222,19 @@ impl Font {
             }
             _ => (None, None),
         };
+        // the one encoding of Annex D BIcraft has no table of (small capitals, old-style figures)
+        let expert = match &encoding {
+            Some(Obj::Name(n)) => n == b"MacExpertEncoding",
+            Some(Obj::Dict(e)) => {
+                get(e, b"BaseEncoding").and_then(Obj::name) == Some(b"MacExpertEncoding".as_slice())
+            }
+            _ => false,
+        };
         let base_enc = match base_enc {
             Some(b) => Some(b),
+            None if expert => None,
             None if !symbolic && subtype != b"Type3" => Some(Base::Standard),
-            None => None,
+            None => own.filter(|_| !embedded),
         };
         self.simple = (0..=255u8)
             .map(|c| match base_enc.and_then(|b| b.char(c)) {
@@ -245,10 +243,17 @@ impl Font {
             })
             .collect();
         if base_enc.is_none() {
-            self.no_text = Some(format!(
-                "font {} uses its own built-in encoding, which BIcraft does not read",
-                self.name
-            ));
+            self.no_text = Some(if expert {
+                format!(
+                    "font {} uses MacExpertEncoding, which BIcraft does not read",
+                    self.name
+                )
+            } else {
+                format!(
+                    "font {} uses its own built-in encoding, which BIcraft does not read",
+                    self.name
+                )
+            });
         }
         if let Some(diffs) = differences {
             let mut code: Option<usize> = None;
@@ -284,8 +289,17 @@ impl Font {
         self.default_width = get(&descriptor, b"MissingWidth")
             .and_then(Obj::number)
             .unwrap_or(0.0);
-        if self.widths.is_empty() && self.default_width == 0.0 && (standard || subtype != b"Type3") {
-            self.default_width = estimated_width(base);
+        if self.widths.is_empty() && self.default_width == 0.0 && subtype != b"Type3" {
+            self.first_char = 0;
+            self.widths = self
+                .simple
+                .iter()
+                .map(|code| match code {
+                    Code::Text(t) => t.chars().next().and_then(|c| metrics::width(base, c)),
+                    _ => None,
+                })
+                .map(|w| w.unwrap_or(UNKNOWN_WIDTH))
+                .collect();
         }
         Ok(())
     }

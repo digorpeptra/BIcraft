@@ -182,6 +182,108 @@ fn power_query_editor_screenshots() {
     }
 }
 
+/// The Add column tab's Column from examples with its formula found, Invoke custom function, and
+/// the Tools tab with the diagnostics recorded (`pq-add-*`).
+#[test]
+fn power_query_examples_function_and_diagnostics_screenshots() {
+    use bicraft_ui::pq_forms::{Evaluation, Examples, FoundFormula, Invoke, Parameter, Recording};
+    let shots = bicraft_env::var_os("BICRAFT_DESKTOP_SHOTS").map(PathBuf::from);
+    let dir = Temp::new("pqadd-shots");
+    let path = project(dir.path());
+    for (lang, suffix, dark) in [
+        ("en-US", "en", false),
+        ("fr-FR", "fr", false),
+        ("en-US", "dark", true),
+    ] {
+        let mut app = crate::app(lang, None).with_sync_render();
+        app.open_path(&path);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 860.0))
+            .wgpu()
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        if dark {
+            h.state_mut().set_theme(bicraft_ui::theme::Brightness::Dark);
+        }
+        wait(&mut h, "the first snapshot", ready);
+        pq_editor::open(h.state_mut(), Vec::new(), None);
+        wait(&mut h, "the editor", settled);
+        let typed: Vec<String> = ["PEN", "", "", ""].map(String::from).to_vec();
+        let formula = "Text.Upper([Product])";
+        let found = FoundFormula {
+            formula: formula.into(),
+            step: json!({"kind": "add_column", "name": "UPPERCASE", "formula": formula, "type": "text"}),
+            values: ["PEN", "KITE", "BIKE", "CAR"].map(|v| json!(v)).to_vec(),
+            errors: 0,
+            ambiguous: true,
+        };
+        if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+            e.tab = pq_editor::EditorTab::AddColumn;
+            e.form = Some(Form::Examples(Examples {
+                name: "UPPERCASE".into(),
+                asked: typed.clone(),
+                typed,
+                found: Some(Ok(found)),
+                ..Examples::default()
+            }));
+        }
+        h.step();
+        h.step();
+        save(&mut h, &shots, &format!("pq-add-examples-{suffix}"));
+        let parameter = |name: &str, ty: &str, optional: bool| Parameter {
+            name: name.into(),
+            ty: ty.into(),
+            optional,
+        };
+        if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+            let parameters = vec![
+                parameter("product", "text", false),
+                parameter("unit", "text", true),
+            ];
+            e.form = Some(Form::Invoke(Invoke {
+                name: "Label".into(),
+                function: "Label it".into(),
+                functions: Some(Ok(vec![("Label it".into(), parameters)])),
+                ..Invoke::default()
+            }));
+        }
+        h.step();
+        h.step();
+        save(&mut h, &shots, &format!("pq-add-function-{suffix}"));
+        if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+            e.form = None;
+            e.tab = pq_editor::EditorTab::Tools;
+            let evaluation = |step: &str, error: Option<&str>| Evaluation {
+                query: "Sales".into(),
+                step: step.into(),
+                elapsed_ms: 12,
+                rows: error.is_none().then_some(4),
+                error: error.map(str::to_string),
+                requests: Vec::new(),
+                requests_total: 0,
+            };
+            e.recording = Recording {
+                shown: true,
+                elapsed_ms: 5_200,
+                evaluations: vec![
+                    evaluation("Kept", None),
+                    evaluation("Sorted Rows", Some("the column `Qty` is missing")),
+                ],
+                ..Recording::default()
+            };
+        }
+        h.step();
+        h.step();
+        save(&mut h, &shots, &format!("pq-add-diagnostics-{suffix}"));
+        h.state_mut().cmd.pq = None;
+    }
+}
+
 /// The View tab's data profiling (`pqprof-*`): column quality and distribution under the
 /// headers, the column profile of Qty in the bottom pane.
 #[test]

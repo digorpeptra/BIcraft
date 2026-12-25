@@ -187,7 +187,7 @@ pub(crate) fn write(report: &Report) -> Vec<(String, Vec<u8>)> {
         if paths::check_name(&format!("{}{}", b.name, paths::BOOKMARK_SUFFIX)).is_err() {
             continue;
         }
-        let document = match &b.document {
+        let document = match &*b.document {
             Value::Object(map) if !map.contains_key("$schema") => {
                 let mut doc = Map::new();
                 doc.insert("$schema".into(), bookmark_schema.clone());

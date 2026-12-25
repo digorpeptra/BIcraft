@@ -140,11 +140,17 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.ends_with(' ') || name.ends_with('.') || name.starts_with(' ') {
         return Err("name starts with a space or ends with a space or a dot".into());
     }
-    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    // Also before an extension or spaces, and with the superscript digits Windows takes for 1 to 3
+    // (Microsoft Learn, "Naming Files, Paths, and Namespaces").
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    let mut number = numbered.unwrap_or_default().chars();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes().get(3).is_some_and(|b| (b'1'..=b'9').contains(b)));
+        || matches!(
+            (number.next(), number.next()),
+            (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+        );
     if reserved {
         return Err(format!("`{name}` is a reserved device name on Windows"));
     }
@@ -246,6 +252,8 @@ mod tests {
             " lead",
             "CON",
             "com1.json",
+            "LPT\u{b2}",
+            "aux .png",
             "a\u{1}",
         ] {
             assert!(check_name(bad).is_err(), "{bad:?}");

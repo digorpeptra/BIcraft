@@ -15,10 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bicraft_locale::collation::TextOrder;
-use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
-use super::super::super::store::ColData;
+use super::super::super::store::{ColData, Kinds};
 use super::super::{Agg, ColId, Engine, FCtx, Fail, TabId};
 use super::{Acc, Entry, Lut, MAX_ENTRY_BYTES, PredSet, hist_card, scan};
 use crate::aggs_derive::{Derivation, derive};
@@ -230,9 +229,9 @@ impl Engine<'_, '_> {
     /// `count_grouping` adds for a sum's column); `None`: no blank value.
     fn not_blank_mask(&mut self, c: ColId) -> Result<Option<Vec<bool>>, Fail> {
         let d = self.col(c)?;
-        let blanks =
-            self.has_blank_code(&d)? || d.values.iter().skip(1).any(|v| matches!(v, CellValue::Null));
-        Ok(blanks.then(|| d.values.iter().map(|v| !matches!(v, CellValue::Null)).collect()))
+        let codes = d.values.len();
+        let blanks = self.has_blank_code(&d)? || (1..codes).any(|c| d.values.is_blank(c));
+        Ok(blanks.then(|| (0..codes).map(|c| !d.values.is_blank(c)).collect()))
     }
 }
 
@@ -246,14 +245,10 @@ fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
 /// it fits, `docs/storage-engine.md`).
 fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, d: &ColData, exact_sums: bool) -> bool {
     spread.contains(&c)
-        || (!exact_sums
-            && d.values.iter().all(|v| {
-                matches!(
-                    v,
-                    CellValue::Null | CellValue::Int(_) | CellValue::Decimal(_) | CellValue::Real(_)
-                )
-            })
-            && d.values.iter().any(|v| matches!(v, CellValue::Real(_))))
+        || (!exact_sums && {
+            let kinds = d.values.kinds();
+            kinds.numbers() && kinds.any(Kinds::REAL)
+        })
 }
 
 /// One column of the fact whose distinct values an aggregation keeps: per aggregation row, a
@@ -641,10 +636,12 @@ fn estimate(p: f64, rows: f64) -> f64 {
     p * (1.0 - (-rows / p).exp())
 }
 
+/// Why a plan fails, as a note of the plan: the bare reason, and no detail of missing data.
 fn fail_text(e: Fail) -> String {
     match e {
         Fail::Unsupported(m) => m,
         Fail::Miss(_) => "data unavailable".to_string(),
+        Fail::Dax(e) => e.why,
     }
 }
 
@@ -1464,14 +1461,17 @@ impl Engine<'_, '_> {
                         col: g.col,
                         map: Some(g.class.as_ref().clone()),
                         card: g.classes,
+                        ids: None,
+                        fp: 0,
+                        one_each: Default::default(),
                     }),
                 )
             })
             .collect();
         let any = match grain.first() {
             Some(g) => g.col,
-            None => match self.value_cols(t).first() {
-                Some(c) => *c,
+            None => match self.counted_col(t) {
+                Some(c) => c,
                 None => return Ok(None),
             },
         };
@@ -1521,19 +1521,13 @@ impl Engine<'_, '_> {
             };
             gate()?;
             let sums = match self.scan_entry(Agg::Sum, *c, &d, n, PredSet::all(n), &keys)? {
-                Some(Entry {
-                    acc: Acc::Cur { sums, counts },
-                    ..
-                }) => Some((true, sums, counts)),
-                Some(Entry {
-                    acc: Acc::Int { sums, counts },
-                    ..
-                }) => Some((false, sums, counts)),
+                Some(Entry { acc: Acc::Cur(s), .. }) => Some((true, s)),
+                Some(Entry { acc: Acc::Int(s), .. }) => Some((false, s)),
                 _ => None,
             }
-            .map(|(cur, s, k)| {
-                let s2: Vec<i128> = groups.iter().map(|g| s.get(*g).copied().unwrap_or(0)).collect();
-                Sums::new(cur, s2, pick(&k), &nonblank)
+            .map(|(cur, s)| {
+                let (sums, counts) = groups.iter().map(|g| s.get(*g)).unzip();
+                Sums::new(cur, sums, counts, &nonblank)
             });
             gate()?;
             let (min, max) = match self.scan_entry(Agg::Min, *c, &d, n, PredSet::all(n), &keys)? {
@@ -1573,7 +1567,7 @@ impl Engine<'_, '_> {
                     .flatten()
                 {
                     Some(Entry {
-                        acc: Acc::Hist(h), ..
+                        acc: Acc::Hist(h, _), ..
                     }) => {
                         let max_pairs = (n / MAX_FRACTION).min(room / 12);
                         let per_row = groups.iter().map(|g| {
@@ -1585,6 +1579,18 @@ impl Engine<'_, '_> {
                                 .collect()
                         });
                         let built = ValHist::from_rows(per_row, max_pairs);
+                        if let Some(x) = &built {
+                            room = room.saturating_sub(x.bytes());
+                        }
+                        built
+                    }
+                    Some(Entry {
+                        acc: Acc::Counts(k, _),
+                        ..
+                    }) if hist_card(k.groups(), k.card()).is_some() => {
+                        let max_pairs = (n / MAX_FRACTION).min(room / 12);
+                        let built =
+                            ValHist::from_rows(groups.iter().map(|g| k.group(*g).collect()), max_pairs);
                         if let Some(x) = &built {
                             room = room.saturating_sub(x.bytes());
                         }
@@ -1615,12 +1621,13 @@ impl Engine<'_, '_> {
             if let Some(w) = when
                 && let Some(mask) = self.not_blank_mask(*w)?
             {
-                p.codes.push((self.col(*w)?, Arc::new(mask)));
+                p.narrow(self.col(*w)?, Arc::new(mask));
             }
+            // (a range of groups, all of them: bitmaps of codes, kept from one session to the next)
             let Some(Entry {
                 acc: Acc::Distinct(s),
                 ..
-            }) = self.scan_entry(Agg::Distinct, *c, &d, n, p, &keys)?
+            }) = self.scan_entry_in(Agg::Distinct, *c, &d, n, &p, &keys, Some((0, usize::MAX)))?
             else {
                 return Ok(None);
             };
@@ -1870,7 +1877,8 @@ impl Engine<'_, '_> {
         if p.is_none() && keys.is_empty() && d.codes.affine().is_some() {
             return Ok(None);
         }
-        if p.is_some_and(|p| !p.masks.is_empty()) {
+        // (an aggregation knows neither the rows of a mask nor the numbers made for rows)
+        if p.is_some_and(|p| !p.masks.is_empty()) || keys.iter().any(|(_, l)| l.numbers_rows()) {
             return Ok(None);
         }
         let t = self.col_table(c)?;
@@ -2010,7 +2018,7 @@ impl Engine<'_, '_> {
         // scan when the column has no exact sums; the spread)
         let from_hist = match agg {
             Agg::Sum | Agg::Avg => val.is_some_and(|v| v.sums.is_none()),
-            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => true,
+            _ if agg.reads_every_value() => true,
             _ => false,
         };
         if from_hist && val.and_then(|v| v.hist.as_ref()).is_none() {
@@ -2025,7 +2033,7 @@ impl Engine<'_, '_> {
                 }
                 None
             }
-            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => None,
+            Agg::Median | Agg::Percentile(_) | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => None,
             Agg::Sum | Agg::Avg => {
                 if val.and_then(|v| v.sums.as_ref()).is_none() {
                     return Ok(None);
@@ -2163,7 +2171,7 @@ impl Engine<'_, '_> {
                         }
                     }
                 }
-                Acc::Hist(out)
+                Acc::Hist(out, Default::default())
             }
             Agg::CountRows => {
                 let mut v = vec![0u64; groups];
@@ -2210,9 +2218,9 @@ impl Engine<'_, '_> {
                     }
                 }
                 if sums.currency {
-                    Acc::Cur { sums: s, counts: k }
+                    Acc::Cur(scan::Sums::new(s, k))
                 } else {
-                    Acc::Int { sums: s, counts: k }
+                    Acc::Int(scan::Sums::new(s, k))
                 }
             }
             Agg::Min | Agg::Max => {
@@ -2293,7 +2301,7 @@ impl Engine<'_, '_> {
             }
             _ => return Ok(None),
         };
-        Ok(Some(Entry { cards, acc }))
+        Ok(Some(Entry { cards, by: None, acc }))
     }
 }
 
@@ -2304,6 +2312,7 @@ pub(in crate::preview) fn build(ctx: &mut super::super::super::Ctx<'_>) -> Resul
     eng.build_all_aggs().map_err(|e| match e {
         Fail::Unsupported(m) => m,
         Fail::Miss(_) => "the data is unavailable".to_string(),
+        Fail::Dax(e) => e.why,
     })
 }
 
@@ -2413,6 +2422,8 @@ fn run_job(i: JobIn) -> Option<JobOut> {
     };
     let model = s.model.as_ref()?;
     let lower = i.table.to_lowercase();
+    // nothing is kept of a build during which a part of a column could not be read
+    let failures = st.failures();
     {
         let mut ctx = super::super::super::Ctx {
             s: &s,
@@ -2481,6 +2492,9 @@ fn run_job(i: JobIn) -> Option<JobOut> {
                 bytes = bytes.saturating_add(tab.bytes());
             }
         }
+        if eng.ctx.st.failures() != failures {
+            return None;
+        }
         if let Some(path) = kept
             && !i.cancel.load(Ordering::Relaxed)
             && (eng.built_count(&lower) > 0 || !path.exists())
@@ -2488,7 +2502,7 @@ fn run_job(i: JobIn) -> Option<JobOut> {
             eng.save_kept(path, &lower, rows);
         }
     }
-    if i.cancel.load(Ordering::Relaxed) {
+    if i.cancel.load(Ordering::Relaxed) || st.memory.unpack_refused.is_some() {
         return None;
     }
     let fact = st.aggs.take()?.facts.remove(&lower)?;
@@ -2707,6 +2721,16 @@ pub(in crate::preview) fn wait_idle_for_tests(
     pool: &bicraft_mem::Pool,
 ) -> bool {
     a.wait_idle(cancel, pool)
+}
+
+/// Tests: whether every background job has ended (its result waits for the next query of the fact).
+#[cfg(test)]
+pub(in crate::preview) fn jobs_ended_for_tests(st: &State) -> bool {
+    st.aggs.as_ref().is_none_or(|a| {
+        a.jobs
+            .values()
+            .all(|j| j.result.lock().is_ok_and(|r| r.is_some()))
+    })
 }
 
 thread_local! {

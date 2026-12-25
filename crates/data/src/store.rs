@@ -175,6 +175,67 @@ pub fn is_snapshot(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
+/// What a snapshot file says before its tables.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Head {
+    pub refreshed_at: String,
+    pub producer: String,
+    pub notes: Vec<(String, String)>,
+}
+
+/// The most of a file's body [`read_head`] inflates.
+const MAX_HEAD: usize = 64 << 20;
+
+/// The head of the snapshot file `r`, without reading its rows; `None` when it is not one, is
+/// damaged there, or its notes are longer than [`MAX_HEAD`].
+pub fn read_head(mut r: impl std::io::Read) -> Option<Head> {
+    use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
+    use std::io::Read as _;
+    let mut start = [0u8; 28];
+    r.read_exact(&mut start).ok()?;
+    let mut h = Reader { b: &start, at: 0 };
+    if h.take(MAGIC.len()).ok()? != MAGIC || h.u32().ok()? != VERSION {
+        return None;
+    }
+    let mut packed = Vec::new();
+    let mut limit = 64usize << 10;
+    while limit <= MAX_HEAD {
+        // enough for `limit` bytes of body, even stored without compression
+        let want = limit.saturating_mul(2).saturating_sub(packed.len());
+        (&mut r).take(want as u64).read_to_end(&mut packed).ok()?;
+        let (body, whole) = match decompress_to_vec_with_limit(&packed, limit) {
+            Ok(b) => (b, true),
+            Err(e) if e.status == TINFLStatus::HasMoreOutput => (e.output, false),
+            Err(_) => return None,
+        };
+        match head_of(&mut Reader { b: &body, at: 0 }, MAX_HEAD) {
+            Ok(head) => return Some(head),
+            Err(_) if whole => return None,
+            Err(_) => limit = limit.saturating_mul(4),
+        }
+    }
+    None
+}
+
+/// The refresh time, the producer and the notes a body starts with.
+fn head_of(r: &mut Reader<'_>, cell: usize) -> Result<Head, Error> {
+    let refreshed_at = r.string(cell)?;
+    let producer = r.string(cell)?;
+    let notes_n = r.u32()? as usize;
+    if notes_n > 4096 {
+        return Err(bad("too many notes"));
+    }
+    let mut notes = Vec::with_capacity(notes_n);
+    for _ in 0..notes_n {
+        notes.push((r.string(cell)?, r.string(cell)?));
+    }
+    Ok(Head {
+        refreshed_at,
+        producer,
+        notes,
+    })
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -247,16 +308,11 @@ pub fn read_snapshot(bytes: &[u8], limits: &Limits) -> Result<Snapshot, Error> {
         })?;
     let mut r = Reader { b: &body, at: 0 };
     let cell = limits.max_cell_bytes;
-    let refreshed_at = r.string(cell)?;
-    let producer = r.string(cell)?;
-    let notes_n = r.u32()? as usize;
-    if notes_n > 4096 {
-        return Err(bad("too many notes"));
-    }
-    let mut notes = Vec::with_capacity(notes_n);
-    for _ in 0..notes_n {
-        notes.push((r.string(cell)?, r.string(cell)?));
-    }
+    let Head {
+        refreshed_at,
+        producer,
+        notes,
+    } = head_of(&mut r, cell)?;
     let tables_n = r.u32()? as usize;
     if tables_n > 100_000 {
         return Err(bad("too many tables"));
@@ -423,6 +479,29 @@ mod tests {
             }
         }
         assert_eq!(back.table("transactions").map(|t| t.origin.as_str()), Some("m"));
+    }
+
+    #[test]
+    fn the_head_is_read_without_the_rows() {
+        let mut s = sample();
+        // longer than the first piece inflated, and not compressible to nothing
+        let long: String = (0..60_000u64)
+            .map(|i| format!("{:x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        s.notes.push(("long".into(), long));
+        let bytes = write_snapshot(&s).unwrap();
+        let head = read_head(&bytes[..]).unwrap();
+        assert_eq!((&head.refreshed_at, &head.notes), (&s.refreshed_at, &s.notes));
+        for n in (0..bytes.len()).step_by(997) {
+            assert_eq!(read_head(&bytes[..n]), None, "truncated at {n}");
+        }
+        // damaged anywhere: an answer or none, never a panic
+        let small = write_snapshot(&sample()).unwrap();
+        for i in 0..small.len() {
+            let mut bad = small.clone();
+            bad[i] ^= 0x41;
+            let _ = read_head(&bad[..]);
+        }
     }
 
     #[test]

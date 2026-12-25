@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::super::super::super::crc_file::{In, Out};
 use super::super::super::super::store::ColData;
 use super::super::super::ColId;
 use super::{AggTable, DistAgg, Grain, GrainSet, ReuseKey, SumVals, Sums, ValAgg, ValHist};
@@ -135,10 +136,8 @@ fn write_file(
     names: &dyn Fn(ColId) -> Option<Names>,
 ) -> std::io::Result<()> {
     let f = std::fs::File::create(path)?;
-    let mut w = Out {
-        w: std::io::BufWriter::with_capacity(1 << 20, f),
-        crc: crc32fast::Hasher::new(),
-    };
+    // the folder is trimmed after the file is written: no limit here
+    let mut w = Out::new(std::io::BufWriter::with_capacity(1 << 20, f), u64::MAX);
     let name = |c: ColId| names(c).ok_or_else(|| std::io::Error::other("unknown column"));
     w.bytes(MAGIC)?;
     w.u64(fact_rows as u64)?;
@@ -255,9 +254,7 @@ fn write_file(
         w.str(&t.from)?;
         w.u64(t.build_ms.to_bits())?;
     }
-    let crc = w.crc.clone().finalize();
-    w.w.write_all(&crc.to_le_bytes())?;
-    let f = w.w.into_inner().map_err(|e| e.into_error())?;
+    let f = w.finish()?.into_inner().map_err(|e| e.into_error())?;
     f.sync_all()
 }
 
@@ -301,26 +298,7 @@ fn trim(folder: &Path, keep: &Path) {
     }
 }
 
-struct Out<W: Write> {
-    w: W,
-    crc: crc32fast::Hasher,
-}
-
 impl<W: Write> Out<W> {
-    fn bytes(&mut self, b: &[u8]) -> std::io::Result<()> {
-        self.crc.update(b);
-        self.w.write_all(b)
-    }
-
-    fn u64(&mut self, v: u64) -> std::io::Result<()> {
-        self.bytes(&v.to_le_bytes())
-    }
-
-    fn str(&mut self, s: &str) -> std::io::Result<()> {
-        self.u64(s.len() as u64)?;
-        self.bytes(s.as_bytes())
-    }
-
     fn names(&mut self, n: &Names) -> std::io::Result<()> {
         self.str(&n.0)?;
         self.str(&n.1)
@@ -363,18 +341,9 @@ pub(in crate::preview) fn load(
 ) -> Option<Vec<(ReuseKey, AggTable)>> {
     let f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    let mut r = In {
-        r: std::io::BufReader::with_capacity(1 << 20, f),
-        crc: crc32fast::Hasher::new(),
-        left: len.checked_sub(4)?,
-    };
+    let mut r = In::new(std::io::BufReader::with_capacity(1 << 20, f), len, MAX_STR);
     let got = read_file(&mut r, fact_rows, resolve);
-    let ok = got.is_some() && r.left == 0 && {
-        let want = r.crc.clone().finalize();
-        let mut tail = [0u8; 4];
-        r.r.read_exact(&mut tail).is_ok() && u32::from_le_bytes(tail) == want
-    };
-    if !ok {
+    if got.is_none() || !r.ends_well() {
         let _ = std::fs::remove_file(path);
         return None;
     }
@@ -667,51 +636,12 @@ fn read_col(r: &mut In<impl Read>, resolve: &mut Resolve<'_>) -> Option<(ColId, 
     resolve(&t, &c)
 }
 
-struct In<R: Read> {
-    r: R,
-    crc: crc32fast::Hasher,
-    /// Bytes left before the CRC.
-    left: u64,
-}
-
 /// Longest name read.
 const MAX_STR: usize = 1 << 16;
 
 impl<R: Read> In<R> {
-    fn bytes(&mut self, b: &mut [u8]) -> Option<()> {
-        self.left = self.left.checked_sub(b.len() as u64)?;
-        self.r.read_exact(b).ok()?;
-        self.crc.update(b);
-        Some(())
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        let mut b = [0u8; 8];
-        self.bytes(&mut b)?;
-        Some(u64::from_le_bytes(b))
-    }
-
     fn usize(&mut self) -> Option<usize> {
         usize::try_from(self.u64()?).ok()
-    }
-
-    /// A count of items of at least `size` bytes each, checked against the bytes left.
-    fn count(&mut self, size: u64) -> Option<usize> {
-        let n = self.u64()?;
-        if n.checked_mul(size)? > self.left {
-            return None;
-        }
-        usize::try_from(n).ok()
-    }
-
-    fn str(&mut self) -> Option<String> {
-        let n = self.count(1)?;
-        if n > MAX_STR {
-            return None;
-        }
-        let mut b = vec![0u8; n];
-        self.bytes(&mut b)?;
-        String::from_utf8(b).ok()
     }
 
     fn raw(&mut self, size: u64) -> Option<Vec<u8>> {

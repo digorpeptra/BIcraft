@@ -520,10 +520,12 @@ pub fn tmdl_merge(data: &[u8]) {
         .all(|t| bicraft_tmdl::parse("x.tmdl", t).is_ok());
     if let Ok(m) = bicraft_tmdl::merge("x.tmdl", &b, &o, &t)
         && readable
-        && m.conflicts.is_empty()
-        && let Err(e) = bicraft_tmdl::parse("x.tmdl", &m.text)
     {
-        panic!("a clean merge must parse: {e}");
+        for text in [m.ours(), m.theirs()] {
+            if let Err(e) = bicraft_tmdl::parse("x.tmdl", text) {
+                panic!("a merge must parse: {e}");
+            }
+        }
     }
 }
 
@@ -532,12 +534,40 @@ pub fn json_merge(data: &[u8]) {
     let valid = [&b, &o, &t]
         .iter()
         .all(|t| serde_json::from_str::<Value>(t).is_ok());
-    if let Ok(m) = bicraft_diff::merge::merge_json(&b, &o, &t)
-        && valid
-        && let Err(e) = serde_json::from_str::<Value>(&m.text)
-    {
-        panic!("a merge must be JSON: {e}");
+    let Ok(m) = bicraft_diff::merge::merge_json(&b, &o, &t) else {
+        return;
+    };
+    if !valid {
+        return;
     }
+    let read = |what: &str, text: &str| -> Value {
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .unwrap_or_else(|e| panic!("{what} must be JSON: {e}"))
+    };
+    let (ours, theirs) = (read("a merge", &m.text), read("theirs' way", m.theirs()));
+    if !m.conflicts.is_empty() {
+        assert_eq!(read("ours' part", &one_part(m.marked(), false)), ours);
+        assert_eq!(read("theirs' part", &one_part(m.marked(), true)), theirs);
+    }
+}
+
+/// A file with git's conflict markers, with ours' part, or theirs', of every conflict.
+fn one_part(marked: &str, theirs: bool) -> String {
+    use bicraft_diff::merge::{MARKER_OURS, MARKER_SPLIT, MARKER_THEIRS};
+    let (mut out, mut part) = (String::new(), None);
+    for l in marked.lines() {
+        match l {
+            MARKER_OURS => part = Some(false),
+            MARKER_SPLIT => part = Some(true),
+            MARKER_THEIRS => part = None,
+            _ if part.is_none_or(|p| p == theirs) => {
+                out.push_str(l);
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Input: documents (see [`docs`]), paths relative to the report root.
@@ -1137,8 +1167,9 @@ const ODATA_SHAPES: &str = r#"<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.o
 pub fn m_evaluate(data: &[u8]) {
     use bicraft_data::{Error, Limits, m::load_m};
     let text = String::from_utf8_lossy(data);
+    // An endless list runs to this limit, twice: well under libFuzzer's 10 s.
     let limits = Limits {
-        max_millis: 5_000,
+        max_millis: 1_000,
         ..Limits::default()
     };
     for expr in [text.to_string(), format!("#table({{\"A\"}}, {{{{{text}}}}})")] {
@@ -1155,6 +1186,23 @@ pub fn m_evaluate(data: &[u8]) {
 /// dialects and run over the engine's built-in tables.
 pub fn local_sql(data: &[u8]) {
     bicraft_data::m::local_sql::fuzz::exercise(&String::from_utf8_lossy(data));
+}
+
+/// An Excel 97-2003 workbook (`.xls`): a compound file, or the bare records.
+pub fn xls_read(data: &[u8]) {
+    bicraft_data::m::workbooks::fuzz::xls(data);
+}
+
+/// A ZIP archive as Get data lists it: its directory, then its files unpacked, 1 MiB in all.
+pub fn zip_read(data: &[u8]) {
+    bicraft_data::m::navigate::archive::exercise(data, 1 << 20);
+}
+
+/// The parts of an Excel binary workbook (`.xlsb`) or an OpenDocument sheet (`.ods`), documents.
+pub fn workbook_parts(data: &[u8]) {
+    let docs = docs(data);
+    let parts: Vec<(&str, &[u8])> = docs.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    bicraft_data::m::workbooks::fuzz::parts(&parts);
 }
 
 /// A Snowflake SQL API answer: three frames, the statement's HTTP 200 answer and partitions 1
@@ -1481,11 +1529,13 @@ pub fn data_snapshot(data: &[u8]) {
         ..bicraft_data::Limits::default()
     };
     let _ = bicraft_data::store::read_snapshot(data, &limits);
+    let _ = bicraft_data::store::read_head(data);
     let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
     let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
     file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
     file.extend_from_slice(&packed);
     let _ = bicraft_data::store::read_snapshot(&file, &limits);
+    let _ = bicraft_data::store::read_head(&file[..]);
 }
 
 const FILE_QUERIES: &[(&str, &str)] = &[
@@ -1560,8 +1610,14 @@ pub fn pdf_read(data: &[u8]) {
         max_cmap_entries: 100_000,
         ..bicraft_data::pdf::Caps::default()
     };
-    if let Ok(pages) = bicraft_data::pdf::pages(data, &caps, 1, None) {
-        let _ = bicraft_data::pdf::tables(&pages, true);
+    for enforce_border_lines in [false, true] {
+        let options = bicraft_data::pdf::Options {
+            enforce_border_lines,
+            ..bicraft_data::pdf::Options::default()
+        };
+        if let Ok(pages) = bicraft_data::pdf::pages(data, &caps, &options) {
+            let _ = bicraft_data::pdf::tables(&pages, true);
+        }
     }
 }
 
@@ -2034,7 +2090,9 @@ const EMBED_TOKEN: &str = "bce_eyJ3cyI6InNhbGVzIiwiZmlsZSI6ImEucGJpeCJ9.c2ln";
 pub fn viewer_answers(data: &[u8]) {
     use bicraft_ui::{control, remote};
     use bicraft_web::protocol as p;
-    let (cut, body) = data.split_first().map_or((1, data), |(c, b)| (usize::from(*c), b));
+    let (cut, body) = data
+        .split_first()
+        .map_or((1, data), |(c, b)| (usize::from(*c), b));
     let text = String::from_utf8_lossy(body);
     for status in [200, 400, 404, 503] {
         let _ = p::read_state(status, body).map(|snap| {
@@ -2065,7 +2123,12 @@ pub fn viewer_answers(data: &[u8]) {
     let _ = p::embed_token(&text).as_deref().map(p::embed_scope);
     let _ = p::workspace_of(&text);
     let _ = p::file_url("ws", &text);
-    let _ = p::renewal(EMBED_ORIGIN, &text, &p::embed_origins(&format!("{EMBED_ORIGIN} {text}")), Some(EMBED_TOKEN));
+    let _ = p::renewal(
+        EMBED_ORIGIN,
+        &text,
+        &p::embed_origins(&format!("{EMBED_ORIGIN} {text}")),
+        Some(EMBED_TOKEN),
+    );
     // the same events, however the network cuts the stream
     let whole = p::EventReader::default().push(body);
     let mut reader = p::EventReader::default();

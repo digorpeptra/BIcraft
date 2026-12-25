@@ -1,0 +1,331 @@
+{
+ "name": "calls",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Agent",
+    "columns": [
+     {
+      "name": "Agent",
+      "dataType": "string",
+      "sourceColumn": "Agent"
+     },
+     {
+      "name": "Name",
+      "dataType": "string",
+      "sourceColumn": "Name"
+     },
+     {
+      "name": "Team",
+      "dataType": "string",
+      "sourceColumn": "Team"
+     },
+     {
+      "name": "Site",
+      "dataType": "string",
+      "sourceColumn": "Site"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Agent",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"agents.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Agent\", Text.Trim, type text}, {\"Name\", Text.Trim, type text}, {\"Team\", Text.Trim, type text}, {\"Site\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Agent\", \"Name\", \"Team\", \"Site\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Agent\", type text}, {\"Name\", type text}, {\"Team\", type text}, {\"Site\", type text}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Shift",
+    "columns": [
+     {
+      "name": "Agent",
+      "dataType": "string",
+      "sourceColumn": "Agent"
+     },
+     {
+      "name": "Begins",
+      "dataType": "dateTime",
+      "sourceColumn": "Begins"
+     },
+     {
+      "name": "Ends",
+      "dataType": "dateTime",
+      "sourceColumn": "Ends"
+     },
+     {
+      "type": "calculated",
+      "name": "Work Day",
+      "dataType": "dateTime",
+      "expression": "DATE(YEAR(Shift[Begins]), MONTH(Shift[Begins]), DAY(Shift[Begins]))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Shift",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"shifts.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Agent\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Agent\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Agent\", type text}, {\"Begins\", type datetime}, {\"Ends\", type datetime}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Contact",
+    "columns": [
+     {
+      "name": "Call",
+      "dataType": "string",
+      "sourceColumn": "Call"
+     },
+     {
+      "name": "Queue",
+      "dataType": "string",
+      "sourceColumn": "Queue"
+     },
+     {
+      "name": "Agent",
+      "dataType": "string",
+      "sourceColumn": "Agent"
+     },
+     {
+      "name": "Caller",
+      "dataType": "string",
+      "sourceColumn": "Caller"
+     },
+     {
+      "name": "Begins",
+      "dataType": "dateTime",
+      "sourceColumn": "Begins"
+     },
+     {
+      "name": "Wait",
+      "dataType": "int64",
+      "sourceColumn": "Wait"
+     },
+     {
+      "name": "Talk",
+      "dataType": "int64",
+      "sourceColumn": "Talk"
+     },
+     {
+      "name": "Outcome",
+      "dataType": "string",
+      "sourceColumn": "Outcome"
+     },
+     {
+      "type": "calculated",
+      "name": "Day",
+      "dataType": "dateTime",
+      "expression": "DATE(YEAR(Contact[Begins]), MONTH(Contact[Begins]), DAY(Contact[Begins]))"
+     },
+     {
+      "type": "calculated",
+      "name": "Work Day",
+      "dataType": "dateTime",
+      "expression": "VAR T = Contact[Begins] - TIME(6, 0, 0) RETURN DATE(YEAR(T), MONTH(T), DAY(T))"
+     },
+     {
+      "type": "calculated",
+      "name": "Hour",
+      "dataType": "int64",
+      "expression": "HOUR(Contact[Begins])"
+     },
+     {
+      "type": "calculated",
+      "name": "Ends",
+      "dataType": "dateTime",
+      "expression": "Contact[Begins] + (Contact[Wait] + Contact[Talk]) / 86400"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Contact",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"calls.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Call\", Text.Trim, type text}, {\"Queue\", Text.Trim, type text}, {\"Agent\", Text.Trim, type text}, {\"Caller\", Text.Trim, type text}, {\"Outcome\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Call\", \"Queue\", \"Agent\", \"Caller\", \"Outcome\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Call\", type text}, {\"Queue\", type text}, {\"Agent\", type text}, {\"Caller\", type text}, {\"Begins\", type datetime}, {\"Wait\", Int64.Type}, {\"Talk\", Int64.Type}, {\"Outcome\", type text}}, \"en-US\"),\n    #\"Capital Letters\" = Table.TransformColumns(#\"Changed Type\", {{\"Queue\", Text.Upper, type text}}),\n    #\"No Call Twice\" = Table.Distinct(#\"Capital Letters\", {\"Call\"})\nin\n    #\"No Call Twice\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Calls",
+      "expression": "COUNTROWS(Contact)"
+     },
+     {
+      "name": "Calls by Calendar Day",
+      "expression": "CALCULATE([Calls], USERELATIONSHIP(Contact[Day], 'Date'[Date]))"
+     },
+     {
+      "name": "Lost Calls",
+      "expression": "DIVIDE(CALCULATE([Calls], Contact[Outcome] = \"Lost\"), [Calls])"
+     },
+     {
+      "name": "Service Level",
+      "expression": "DIVIDE(CALCULATE([Calls], Contact[Outcome] = \"Answered\", Contact[Wait] <= 20), [Calls])"
+     },
+     {
+      "name": "Talk Time",
+      "expression": "AVERAGE(Contact[Talk]) / 60"
+     },
+     {
+      "name": "Wait of Nine in Ten",
+      "expression": "PERCENTILE.INC(Contact[Wait], 0.9)"
+     },
+     {
+      "name": "Longest Wait",
+      "expression": "MAX(Contact[Wait])"
+     },
+     {
+      "name": "Calls across Midnight",
+      "expression": "COUNTROWS(FILTER(Contact, DATEDIFF(Contact[Begins], Contact[Ends], DAY) > 0))"
+     },
+     {
+      "name": "Occupancy",
+      "expression": "DIVIDE(SUM(Contact[Talk]) / 3600, SUMX(Shift, DATEDIFF(Shift[Begins], Shift[Ends], MINUTE) / 60))"
+     },
+     {
+      "name": "Answers per Hour",
+      "expression": "DIVIDE(CALCULATE([Calls], Contact[Outcome] = \"Answered\"), SUMX(Shift, DATEDIFF(Shift[Begins], Shift[Ends], MINUTE) / 60))"
+     },
+     {
+      "name": "Called Again",
+      "expression": "SUMX(Contact, VAR T = Contact[Begins] RETURN IF(CALCULATE(COUNTROWS(Contact), ALLEXCEPT(Contact, Contact[Caller]), Contact[Begins] > T, Contact[Begins] <= T + 1) > 0, 1))"
+     },
+     {
+      "name": "Callers",
+      "expression": "DISTINCTCOUNT(Contact[Caller])"
+     },
+     {
+      "name": "Busiest Hour",
+      "expression": "MINX(TOPN(1, VALUES(Contact[Hour]), [Calls]), Contact[Hour])"
+     },
+     {
+      "name": "Against the Team",
+      "expression": "DIVIDE(AVERAGE(Contact[Talk]), CALCULATE(AVERAGE(Contact[Talk]), ALLEXCEPT(Agent, Agent[Team])))"
+     },
+     {
+      "name": "Calls over Seven Days",
+      "expression": "DIVIDE(CALCULATE([Calls], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -7, DAY)), 7)"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Contact_Work Day",
+    "fromTable": "Contact",
+    "fromColumn": "Work Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Contact_Day",
+    "fromTable": "Contact",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   },
+   {
+    "name": "Contact_Agent",
+    "fromTable": "Contact",
+    "fromColumn": "Agent",
+    "toTable": "Agent",
+    "toColumn": "Agent"
+   },
+   {
+    "name": "Shift_Agent",
+    "fromTable": "Shift",
+    "fromColumn": "Agent",
+    "toTable": "Agent",
+    "toColumn": "Agent"
+   },
+   {
+    "name": "Shift_Work Day",
+    "fromTable": "Shift",
+    "fromColumn": "Work Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

@@ -1,0 +1,13 @@
+Product Code,Product,Family,Safety Stock
+00001,Glue 1,Fresh,200
+00002,Vaccine 2,Fresh,0
+00003,Milk 3,,0
+00004,Glue 4,Fresh,0
+00005,Glue 5,Fresh,0
+00006,Vaccine 6,Pharmacy,50
+00007,Glue 7,,0
+00008,Milk 8,Pharmacy,50
+00009,Vaccine 9,Fresh,500
+00010,Vaccine 10,,50
+00011,Paint 11,Fresh,50
+00012,Vaccine 12,Chemicals,200

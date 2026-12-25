@@ -269,7 +269,7 @@ Since 2026-12-13 (`crates/engine/src/hive.rs`; Hive LLAP the same day, later):
 - `source.navigate {kind: spark, server, protocol?: standard | http, hierarchical?}` writes
   `ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, HierarchicalNavigation=null,
   Implementation=null])` then a `Source{[Schema=…,Item=…]}[Data]` step per item; with
-  `hierarchical: true` (since 2026-12-14), `HierarchicalNavigation=true` then a `<db>_Schema` and
+  `hierarchical: true` (since 2026-12-14; refused by the command today, G476), `HierarchicalNavigation=true` then a `<db>_Schema` and
   a `<table>_Table` (or `_View`) step, the connector listing a hierarchical server's databases as
   `Schema` as Desktop does;
   `{kind: impala, server}` writes `Impala.Database(server, [Implementation=null,

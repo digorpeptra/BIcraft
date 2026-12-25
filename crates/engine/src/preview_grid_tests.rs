@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::tempdir::TempDir;
 
-fn run(s: &mut Session, id: &str, params: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params)
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
-fn add(s: &mut Session, page: &str, visual_type: &str, fields: Value) -> String {
+pub(super) fn add(s: &mut Session, page: &str, visual_type: &str, fields: Value) -> String {
     let r = run(
         s,
         "visual.add",
@@ -52,7 +52,7 @@ fn find(snap: &Value, visual: &str) -> Value {
 
 /// `Sales` of `rows` rows made by M (`Id`, `Product`, `Region` with blanks, `Day`, `Amount` with
 /// blanks, `Price` as currency, `Qty`) and `Product(Product, Category)` that lacks some products.
-fn model(rows: usize) -> Session {
+pub(super) fn model(rows: usize) -> Session {
     let mut s = Session::new();
     let sales = format!(
         "let n = List.Numbers(1, {rows}), t = Table.FromColumns({{n, \
@@ -506,7 +506,11 @@ fn margins_of_visuals_come_from_grouped_sums_shared_by_their_cells() {
     }
     run(&mut s, "perf.start", json!({}));
     run(&mut s, "dax.clear_cache", json!({}));
-    let out = run(&mut s, "perf.refresh", json!({"visual": names[0]}));
+    let out = run(
+        &mut s,
+        "perf.refresh",
+        json!({"visual": names[0], "requests": true}),
+    );
     super::set_cells_off(false);
     let requests = out["visuals"][0]["detail"]["requests"].as_array().cloned();
     let terms: Vec<Value> = requests

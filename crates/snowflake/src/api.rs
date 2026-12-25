@@ -248,16 +248,17 @@ enum Method {
 }
 
 fn agent(https_only: bool, settings: &Settings) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .https_only(https_only)
-        .max_redirects(0)
-        .proxy(None)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_global(Some(settings.request_timeout))
-        .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+    bicraft_data::reach::http_agent(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .https_only(https_only)
+            .max_redirects(0)
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_global(Some(settings.request_timeout))
+            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    )
 }
 
 /// What `call` returns: the status (200, 202 or 422) and the JSON body.

@@ -24,7 +24,7 @@
 //!   state, as before. Under the server's read lock no command can change the session while a
 //!   fork runs; the checks are for every other caller.
 //! - **Merge-back.** At the end, what the fork read that the main state lacks (decoded columns,
-//!   literal tables, viewer results) goes back to it: at once when the main state is free, else
+//!   literal tables; the viewer's answers are shared by all, `preview_answers.rs`) goes back to it: at once when the main state is free, else
 //!   in a short list that the next holder applies after synchronizing. An entry is applied only
 //!   to the same session revision and data generation it was computed for, and only where the
 //!   main state has nothing for that key; anything else is dropped (a reuse lost, never a stale
@@ -32,8 +32,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, MutexGuard, Weak};
-
-use serde_json::Value;
 
 use super::store::{ColData, LiteralTable, Miss, VertipaqStore};
 use super::{PreviewCache, State, general, memory, source_fingerprint};
@@ -51,8 +49,11 @@ type AggHarvest = (
     std::collections::BTreeMap<String, usize>,
 );
 
-/// How long an evaluation waits for a busy main state before it forks.
-pub(super) const FORK_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long an evaluation waits for a busy main state before it forks, whoever holds it.
+pub(crate) const FORK_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long an evaluation has held the main state when it is taken for a long one, which the
+/// others do not wait for.
+const HELD_LONG: std::time::Duration = std::time::Duration::from_millis(10);
 /// Longest wait between two tries for the main state while waiting for it.
 const FREED_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
 
@@ -71,6 +72,8 @@ pub(super) struct Seed {
     model_hash: Option<u64>,
     /// The opened backup (`None`: not opened yet).
     store: Option<Result<Weak<VertipaqStore>, String>>,
+    /// What unsaved edits changed of what it holds (`preview_stored.rs`).
+    view: Option<Arc<super::stored::View>>,
     own: Option<Option<Weak<crate::refresh::OwnData>>>,
     columns: Arc<HashMap<(String, String), Weak<ColData>>>,
     literal: HashMap<String, (u64, Weak<LiteralTable>)>,
@@ -82,8 +85,9 @@ pub(super) struct Seed {
     query_setting: Option<Option<u64>>,
     pool: &'static bicraft_mem::Pool,
     activity: Arc<general::storage::aggs::Activity>,
-    /// What the seed was built from: (columns, literal tables, store opened, own read).
-    shape: (usize, usize, bool, bool, Option<AggShape>),
+    /// What the seed was built from: (columns, columns let go under the budget, literal tables,
+    /// store opened, own read).
+    shape: (usize, u64, usize, bool, bool, Option<AggShape>),
     /// A read-only snapshot of the report-derived aggregations (plans and built tables, shared).
     aggs: Option<Arc<AggState>>,
 }
@@ -124,7 +128,6 @@ pub(super) struct Harvest {
     source_fp: Option<u64>,
     columns: Vec<((String, String), Arc<ColData>)>,
     literal: Vec<(String, LiteralEntry)>,
-    results: Vec<(u64, Value)>,
     /// What it counted on the aggregations' snapshot, and the facts it wished aggregations for.
     aggs: Option<AggHarvest>,
 }
@@ -168,6 +171,7 @@ impl Drop for StateRef<'_> {
             // what this evaluation read is offered to the forks to come
             StateRef::Main(cache, g) => {
                 cache.publish(g);
+                cache.hold(None);
                 // evaluations waiting a little for the main state try again
                 cache.freed.1.notify_all();
             }
@@ -178,10 +182,16 @@ impl Drop for StateRef<'_> {
                 cache.give_back(s, h);
             }
             // what a View as evaluation read stays in its own state, counted against the
-            // secured states' share of the budget
+            // secured states' share of the budget (unless it read who the caller is)
             StateRef::Secured(states, i, g) => states.settle(*i, g),
         }
     }
+}
+
+/// How much longer an evaluation that has waited `waited` waits for a main state held for `held`.
+fn patience(waited: std::time::Duration, held: Option<std::time::Duration>) -> std::time::Duration {
+    let for_this_one = HELD_LONG.saturating_sub(held.unwrap_or_default());
+    FORK_AFTER.saturating_sub(waited).min(for_this_one)
 }
 
 impl PreviewCache {
@@ -192,7 +202,7 @@ impl PreviewCache {
         // a short evaluation on the main state ends soon: waiting for it a little is faster than a
         // fork, whose result caches start empty (a warm query answered from them takes a few
         // ms); a long one is not waited for
-        let until = std::time::Instant::now().checked_add(FORK_AFTER);
+        let asked = std::time::Instant::now();
         loop {
             match self.state.0.try_lock() {
                 Ok(g) => return self.main(s, self.adopt(g)),
@@ -201,9 +211,7 @@ impl PreviewCache {
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {}
             }
-            let left = until.map_or(std::time::Duration::ZERO, |u| {
-                u.saturating_duration_since(std::time::Instant::now())
-            });
+            let left = patience(asked.elapsed(), self.held_for());
             if left.is_zero() {
                 break;
             }
@@ -239,8 +247,26 @@ impl PreviewCache {
         self.main(s, self.lock())
     }
 
+    /// How long the evaluation that holds the main state has held it (`None`: nobody said).
+    fn held_for(&self) -> Option<std::time::Duration> {
+        self.held_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|t| t.elapsed())
+    }
+
+    /// Says since when an evaluation holds the main state, for those that would wait for it.
+    fn hold(&self, since: Option<std::time::Instant>) {
+        *self
+            .held_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = since;
+    }
+
     fn main<'a>(&'a self, s: &Session, mut g: MutexGuard<'a, State>) -> StateRef<'a> {
+        self.hold(Some(std::time::Instant::now()));
         g.sync(s);
+        self.answers.follow(g.memory.budget(), g.memory.pool());
         self.drain(&mut g);
         // forks of this revision may start while this evaluation runs
         self.publish(&g);
@@ -252,6 +278,7 @@ impl PreviewCache {
         let Some(revision) = st.revision else { return };
         let shape = (
             st.columns.len(),
+            st.memory.let_go(),
             st.literal.len(),
             st.store.is_some(),
             st.own.is_some(),
@@ -280,6 +307,7 @@ impl PreviewCache {
                 .store
                 .as_ref()
                 .map(|r| r.as_ref().map(Arc::downgrade).map_err(Clone::clone)),
+            view: st.view.clone(),
             own: st.own.as_ref().map(|o| o.as_ref().map(Arc::downgrade)),
             columns: Arc::new(
                 st.columns
@@ -304,6 +332,17 @@ impl PreviewCache {
             shape,
         }));
         self.seeded_cv.notify_all();
+    }
+
+    /// The generation of the data and the hash of the model for the session as it is, without its
+    /// evaluation state; `None` when no evaluation of this revision has told them yet.
+    pub(super) fn data_now(&self, s: &Session) -> Option<(u64, u64)> {
+        let seed = self
+            .seed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seed = seed.as_ref().filter(|x| x.revision == s.revision)?;
+        Some((seed.generation, seed.model_hash?))
     }
 
     /// A fork for an evaluation of `s`, when the seed fits it (`None`: wait for the main state).
@@ -347,6 +386,7 @@ impl PreviewCache {
             source_fp: Some(seed.source_fp),
             generation: seed.generation,
             store,
+            view: seed.view.clone(),
             own,
             inherited: Some(Inherited {
                 columns: Arc::clone(&seed.columns),
@@ -365,6 +405,10 @@ impl PreviewCache {
             aggs: seed.aggs.as_ref().map(|a| a.snapshot()),
             aggs_config: seed.aggs_config,
             activity: Arc::clone(&seed.activity),
+            results: super::answers::Results {
+                answers: Arc::clone(&self.answers),
+                rows: None,
+            },
             memory,
             ..State::default()
         })
@@ -376,7 +420,7 @@ impl PreviewCache {
             .aggs
             .as_ref()
             .is_none_or(|(_, hits, misses, wanted)| *hits == 0 && *misses == 0 && wanted.is_empty());
-        if h.columns.is_empty() && h.literal.is_empty() && h.results.is_empty() && aggs_empty {
+        if h.columns.is_empty() && h.literal.is_empty() && aggs_empty {
             return;
         }
         let g = match self.state.0.try_lock() {
@@ -442,8 +486,6 @@ fn harvest(st: &mut State) -> Harvest {
             .drain()
             .filter(|(k, (_, t))| t.is_ok() && !inherited.literal_keys.contains(k))
             .collect(),
-        // a fork starts with no viewer results: all it has it computed
-        results: st.results.drain().collect(),
         aggs: st.aggs.as_mut().map(AggState::harvest),
     }
 }
@@ -466,9 +508,6 @@ fn apply(cache: &PreviewCache, st: &mut State, h: Harvest) {
     }
     for (k, t) in h.literal {
         st.literal.entry(k).or_insert(t);
-    }
-    for (k, v) in h.results {
-        st.results.entry(k).or_insert(v);
     }
     if let (Some((key, hits, misses, wanted)), Some(a)) = (h.aggs, st.aggs.as_mut())
         && a.absorb(key, hits, misses, wanted)
@@ -494,6 +533,14 @@ impl State {
         let c = inh.columns.get(key)?.upgrade()?;
         inh.held.insert(key.clone(), Arc::clone(&c));
         Some(c)
+    }
+
+    /// Whether a stored column is in memory, read before.
+    pub(super) fn has_read(&self, table: &str, column: &str) -> bool {
+        let key = (table.to_lowercase(), column.to_lowercase());
+        let inherited = self.inherited.as_ref();
+        self.columns.get(&key).is_some_and(Result::is_ok)
+            || inherited.is_some_and(|i| i.columns.get(&key).is_some_and(|c| c.strong_count() > 0))
     }
 }
 

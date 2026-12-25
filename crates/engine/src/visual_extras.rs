@@ -54,7 +54,7 @@ use crate::report::{
     KNOWN_VISUAL_TYPES, check_coordinate, check_size, opt_num, page_at_mut, page_index, parts, visual_index,
 };
 use crate::report_apply::stable_name;
-use crate::visual_props::{check_keys, insert_ordered, is_color};
+use crate::visual_props::{as_object, check_keys, insert_ordered, is_color};
 use crate::visual_series::Ctx;
 
 /// Most analytics lines one visual may be given.
@@ -195,6 +195,21 @@ enum Lit {
     Text(String),
 }
 
+/// The properties and the measure (its query reference) of an analytics entry that has nothing
+/// else and no property outside `allowed`.
+fn measure_entry<'a>(entry: &'a Value, allowed: &[&str]) -> Option<(&'a Map<String, Value>, &'a str)> {
+    let e = entry.as_object()?;
+    if e.keys().any(|k| k != "properties" && k != "selector") {
+        return None;
+    }
+    let props = e.get("properties")?.as_object()?;
+    if props.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return None;
+    }
+    let selector = e.get("selector")?.as_object().filter(|s| s.len() == 1)?;
+    Some((props, selector.get("metadata")?.as_str()?))
+}
+
 /// The text of `{"expr": {"Literal": {"Value": s}}}` exactly.
 fn literal_text(v: &Value) -> Option<&str> {
     let o = v.as_object().filter(|o| o.len() == 1)?;
@@ -274,10 +289,6 @@ fn describe(v: &Value) -> String {
 // ---------------------------------------------------------------------------------------------
 // Friendly parameter readers
 // ---------------------------------------------------------------------------------------------
-
-fn as_object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
-    v.as_object().ok_or_else(|| format!("`{what}` must be an object"))
-}
 
 fn get_bool(v: &Value, what: &str) -> Result<bool, String> {
     v.as_bool().ok_or_else(|| format!("{what} must be true or false"))
@@ -3133,9 +3144,10 @@ pub(crate) fn visual_rename_group(s: &mut Session, p: &Value) -> Result<Value, S
     let key = str_param(p, "page")?;
     let group = str_param(p, "group")?;
     let display = str_param(p, "display_name")?.trim();
-    if display.is_empty() || display.chars().count() > MAX_GROUP_NAME {
-        return Err(format!("`display_name` must be 1 to {MAX_GROUP_NAME} characters"));
+    if display.is_empty() {
+        return Err("`display_name` must not be empty".into());
     }
+    crate::edit::check_name_length("group", display, MAX_GROUP_NAME)?;
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
     let (page_name, group_name, changed) = {
@@ -3273,6 +3285,12 @@ pub(crate) fn visual_drill_filter(s: &mut Session, p: &Value) -> Result<Value, S
         .visuals
         .get_mut(vi)
         .ok_or("internal: visual index out of range")?;
+    if v.visual_type.is_none() {
+        return Err(format!(
+            "`{}` is a visual group; set its visuals one by one, a group does not drill",
+            v.name
+        ));
+    }
     let before = v.visual_extra.get("drillFilterOtherVisuals").cloned();
     match value {
         Some(b) => {

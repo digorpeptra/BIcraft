@@ -11,46 +11,123 @@
 //!
 //! (the Navigator's query; also as a nested call, over any binary value read from a file not
 //! read yet, such as a `Folder.Files` item, and followed by one
-//! `Table.TransformColumnTypes(…, {{name, type}, …}[, culture])` step). Instead of building an M row of values per
-//! record, the file is read row group by row group and each column's values are decoded straight
-//! into typed buffers (`bicraft_parquet::Reader::read_group_typed`: integers, doubles, dates,
-//! decimals, text as a dictionary and one code per row or as offsets and bytes) and converted
-//! straight into the loaded column, with the conversions `Parquet.Document` and the load make
-//! (`lib::parquet::m_value`, then `super::cell` and the coercion). A plain integer, double,
-//! text, date or currency is loaded without the M value, its cell the one the general path
-//! makes of it; a large text column loaded straight is made on several threads, row range by
-//! row range. When a row group's columns leave cores free, two row groups are decoded and
-//! converted on their own threads at once (up to five for packed chunks, `group_threads`), and
-//! with a sink each worker also builds the chunk the sink takes; the values come back in the
-//! file's order whatever order the threads finish in. A sink that takes packed chunks
-//! (`super::load_m_chunks`) gets a column whose rows all load straight packed (`pack`): a text
-//! column read as a dictionary as its distinct values and codes, whole numbers, doubles, dates
-//! and exact currency as one number per row, or as distinct values and codes too when the file
-//! has a small dictionary of them. With a sink, each row group goes to the sink and is
-//! dropped, so the file is never held whole (at most one row group per worker and the one the
-//! sink takes are held); without one, the rows are kept, one group at a time,
-//! under the evaluator's row and cell caps.
+//! `Table.TransformColumnTypes(…, {{name, type}, …}[, culture])` step, with columns chosen before or
+//! after it by `Table.SelectColumns` or `Table.RemoveColumns`: only those kept are read). Instead of
+//! building an M row of values per record, each range of rows of each column is decoded straight into
+//! typed buffers (`bicraft_parquet::Reader::read_piece`: integers, doubles, dates, decimals, text as a
+//! dictionary and one code per row or as offsets and bytes) and converted straight into the loaded
+//! column, with the conversions `Parquet.Document` and the load make (`lib::parquet::m_value`, then
+//! `super::cell` and the coercion), on whatever thread is free (`parquetwork.rs`). A plain integer,
+//! double, text, date or currency is loaded without the M value, its cell the one the general path
+//! makes of it. A sink that takes packed chunks (`super::load_m_chunks`) gets a column whose rows all
+//! load straight packed (`pack`): texts and truth values as distinct values and codes, whole numbers,
+//! doubles, dates, times, timestamps and exact currency as one number per row, or as distinct values
+//! and codes too when the file has a small dictionary of them. With a sink, each range goes to the
+//! sink and is dropped, so the file is never held whole; without one, the rows are kept, under the
+//! evaluator's row and cell caps.
 //!
 //! The result is the evaluator's: same names, types, values, error values loaded as blanks (or
 //! the first one with `strict_errors`), the same row cap. Anything else (another shape, a file in
 //! memory, a type step a thread cannot carry, an error the evaluator reports) returns `None` and
 //! the evaluator runs the query.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
 use bicraft_parquet::{
-    Budget, ColumnType, ColumnValues, FileSource, Reader, TextValues, Validity, Value as PqValue,
+    Budget, ColumnType, ColumnValues, FileSource, Reader, TextValues, Texts, Validity, Value as PqValue,
 };
 
 use super::convert::CultureInfo;
+use super::csvrows::Column;
 use super::eval::{Interp, MAX_DAY, MIN_DAY};
 use super::fastcsv::{CountSink, Steps};
-use super::fastload::{Conv, Step, Types, chunk, fail, table, types_step};
+use super::fastload::{Chosen, Columns, Conv, Step, Types, chosen_step, chunk, table};
 use super::lib::parquet as pq;
+use super::parquetwork::{self, Stop, Work};
 use super::value::{Facet, Flow, Kind, MType, Value};
 use crate::csvscan;
+use crate::value as cv;
 use crate::{CellValue, Chunk, DataType, DateKind, Error, SourceOptions, TableData, Values};
+use bicraft_vertipaq::TextRows;
+
+/// The columns `main` gives when it has the shape of a query read here and a load leaves none of them out.
+pub(super) fn columns(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Columns> {
+    let Query {
+        reader,
+        chosen,
+        types,
+        ..
+    } = query(main, interp, opts)?;
+    let (places, left) = picked(&reader, &chosen, types.as_ref())?;
+    let all = reader.columns();
+    let kept = places.iter().filter_map(|at| all.get(*at));
+    let typed = |(name, ty): &(String, ColumnType)| {
+        let to = Types::of(types.as_ref(), name).unwrap_or_else(|| pq::m_type(*ty));
+        (name.clone(), to.kind, to.facet)
+    };
+    left.is_empty().then(|| kept.map(typed).collect())
+}
+
+/// A query of the shape read here.
+struct Query {
+    reader: Reader<FileSource>,
+    path: std::path::PathBuf,
+    chosen: Chosen,
+    types: Option<Types>,
+}
+
+/// `main` when it has the shape: its file opened, and what the steps after it keep.
+fn query(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Query> {
+    let (steps, body) = Steps::of(main, interp, opts);
+    let top = steps.resolve(body);
+    let (chosen, types, source) = chosen_step(&steps, interp, top)?;
+    let args = steps.call(interp, source, "Parquet.Document")?;
+    let options = steps.value(interp, args.get(1))?;
+    pq::check_options(&options).ok()?;
+    let content = steps.value(interp, args.first())?;
+    let Value::Binary(bin) = &content else {
+        return None;
+    };
+    let path = bin.file_path()?;
+    // a file the evaluator would refuse or report on: it does
+    let reader = pq::open_file(interp, path).ok()?;
+    Some(Query {
+        reader,
+        path: path.to_path_buf(),
+        chosen,
+        types,
+    })
+}
+
+/// The places among [`Reader::columns`] of the columns the query keeps, and the names of those of them a
+/// load leaves out; `None` when the evaluator must read the file.
+fn picked(
+    reader: &Reader<FileSource>,
+    chosen: &Chosen,
+    types: Option<&Types>,
+) -> Option<(Vec<usize>, Vec<String>)> {
+    // two columns of one name: the evaluator reports them
+    let read = reader.columns();
+    let named = |c: &Result<usize, String>| match c {
+        Ok(at) => read.get(*at).map_or_else(String::new, |(name, _)| name.clone()),
+        Err(name) => name.clone(),
+    };
+    let all: Vec<(String, Result<usize, String>)> =
+        reader.order().into_iter().map(|c| (named(&c), c)).collect();
+    let mut names = std::collections::HashSet::with_capacity(all.len());
+    if !all.iter().all(|(name, _)| names.insert(name.clone())) {
+        return None;
+    }
+    let mut left: Vec<String> = Vec::new();
+    let mut places: Vec<usize> = Vec::new();
+    for (_, column) in chosen.of(all, Types::ops(types), |(name, _)| name)? {
+        match column {
+            Ok(at) => places.push(at),
+            Err(name) => left.push(name),
+        }
+    }
+    // a type step does not make a column loadable that the load leaves out: the evaluator reports it
+    let refused = Types::ops(types).iter().any(|(name, _)| left.contains(name));
+    (!refused).then_some((places, left))
+}
 
 /// Loads `main` by the fast path when it has the shape; `None` otherwise (the caller evaluates
 /// it). With a sink, the rows go to it row group by row group (see `fastcsv::try_load_into`);
@@ -62,97 +139,52 @@ pub(super) fn try_load_into(
     sink: Option<CountSink<'_>>,
     packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
-    let (steps, body) = Steps::of(main, interp, opts);
-    let top = steps.resolve(body);
-    let (types, source) = types_step(&steps, interp, top)?;
-    let args = steps.call(interp, source, "Parquet.Document")?;
-    let options = steps.value(interp, args.get(1))?;
-    pq::check_options(&options).ok()?;
-    let content = steps.value(interp, args.first())?;
-    let Value::Binary(bin) = &content else {
-        return None;
-    };
-    let path = bin.file_path()?;
-    // a file the evaluator would refuse or report on: it does
-    let reader = pq::open_file(interp, path).ok()?;
-    load(reader, path, types.as_ref(), interp, opts, sink, packed)
+    let query = query(main, interp, opts)?;
+    load(query, interp, opts, sink, packed)
 }
 
-/// The threads that decode and convert a row group at once: when its columns leave cores free,
-/// two groups (at most). Each group may decode with one thread per column and convert with one
-/// per column, so two groups keep about `2 × columns` threads busy. Packed chunks
-/// (`super::load_m_chunks`) leave the thread that takes them almost idle and their columns are
-/// mostly moved, not converted, so up to five groups are taken at once, about `3 × threads`
-/// columns in all (measured on 10 M rows of six columns, 20 threads: 0.214 s with two groups at
-/// once, 0.166 s with five, 0.163 s with six).
-fn group_threads(columns: usize, groups: usize, packed: bool) -> usize {
-    let threads = csvscan::threads();
-    let most = if packed {
-        threads.saturating_mul(3) / columns.max(1)
-    } else {
-        threads / columns.max(1)
-    };
-    most.clamp(1, if packed { 5 } else { 2 }).min(groups)
-}
-
-/// A row group's converted columns: in column order to keep (no sink), or the chunk the sink
-/// takes, built on the worker so the main thread only hands it over.
+/// The columns of some rows, converted: in column order to keep (no sink), or the chunk the sink
+/// takes, built on the thread that made the last one.
 enum Body {
     Columns(Vec<Vec<CellValue>>),
     Chunk(Chunk),
 }
 
-/// A row group a worker hands the main thread, with its index (the row group's).
-enum Ready {
-    /// Its columns converted, and the error values loaded as blanks in each column.
-    Cells {
-        index: usize,
-        rows: usize,
-        body: Body,
-        errors: Vec<usize>,
-    },
-    /// A value the evaluator reports: it runs the query.
-    Evaluator { index: usize },
-    /// A limit or a malformed file.
-    Failed { index: usize, error: Error },
-}
-
-impl Ready {
-    /// The row group's index.
-    fn index(&self) -> usize {
-        match self {
-            Ready::Cells { index, .. } | Ready::Evaluator { index } | Ready::Failed { index, .. } => *index,
-        }
-    }
-}
-
 fn load(
-    reader: Reader<FileSource>,
-    path: &std::path::Path,
-    types: Option<&Types>,
+    query: Query,
     interp: &mut Interp,
     opts: &SourceOptions,
     mut sink: Option<CountSink<'_>>,
     packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
+    let mut reader = query.reader;
+    let types = query.types.as_ref();
+    // the columns kept, and those of them a load leaves out
+    let (places, left) = picked(&reader, &query.chosen, types)?;
+    if !query.chosen.is_all() {
+        reader.select(&places);
+    }
     let mut cols: Vec<Conv> = Vec::new();
     let mut tys: Vec<ColumnType> = Vec::new();
     for (name, ty) in reader.columns() {
         let to = Types::of(types, &name);
-        let conv = Conv::new(name, &pq::m_type(ty), to)?;
+        let mut conv = Conv::new(name, &pq::m_type(ty), to)?;
+        if conv.to.as_ref().is_some_and(|to| loads_alike(ty, to)) {
+            conv.to = None;
+        }
         cols.push(conv);
         tys.push(ty);
     }
-    // a type step naming a column the file does not have: the evaluator reports it
-    if let Some(t) = types
-        && t.ops.iter().any(|(n, _)| !cols.iter().any(|c| c.name == *n))
-    {
+    if packed && sink.is_some() {
+        reader.tag_texts(bicraft_vertipaq::text_tag);
+    }
+    // the type of an untyped column comes from all its values, not from those of some rows: with a
+    // sink, the evaluator reads the file
+    if sink.is_some() && cols.iter().any(|c| c.declared.is_none()) {
         return None;
     }
-    // two columns of one name: the evaluator reports them. The type of an untyped column comes from
-    // all its values, not from those of each row group: with a sink, the evaluator reads the file
-    let twice = |(i, c): (usize, &Conv)| cols.iter().take(i).any(|d| d.name == c.name);
-    if cols.iter().enumerate().any(twice) || sink.is_some() && cols.iter().any(|c| c.declared.is_none()) {
+    // no column to load: the evaluator says so
+    if cols.is_empty() && !left.is_empty() {
         return None;
     }
     // the columns as a worker thread carries them: a type step's kind and facet, not its shared
@@ -174,296 +206,92 @@ fn load(
     let culture = types.map_or_else(|| interp.culture.clone(), |t| t.culture.clone());
     let caps = pq::caps(&interp.limits);
     let nulls = !opts.strict_errors;
-    let groups: Vec<usize> = reader.groups().to_vec();
-    // Without a sink the rows are kept, so their texts share the file's budget: one worker. With
-    // one, a group's texts are dropped with it, and several groups may be decoded and converted at
-    // once (a file on disk is read from one handle per worker).
-    let workers = if sink.is_some() {
-        group_threads(cols.len(), groups.len(), packed)
-    } else {
-        1
+    let chunks = sink.is_some();
+    let packed = packed && chunks;
+    // the texts held: without a sink the rows are kept, so those of the whole file; with one, a row
+    // group's are dropped with it
+    let whole = Budget::shared(caps.max_value_bytes, caps.max_value_total);
+    let budget = || {
+        if chunks {
+            Budget::shared(caps.max_value_bytes, caps.max_value_total)
+        } else {
+            whole.share()
+        }
     };
-    let mut readers = Vec::with_capacity(workers);
-    readers.push(reader);
-    for _ in 1..workers {
-        let src = FileSource::open(path).ok()?;
-        readers.push(Reader::open(src, &caps).ok()?);
-    }
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let resets = sink.is_some();
-    let mut kept: Vec<Vec<CellValue>> = cols.iter().map(|_| Vec::new()).collect();
-    // the groups in flight at once, one per worker and one handed over (three with two
-    // workers): a slow group cannot let the later ones pile up
-    let window = Window::new(workers.saturating_add(1));
+    let convert = |column: usize, values: ColumnValues| match jobs.get(column) {
+        Some(job) => match column_values(values, job, &culture, nulls, packed) {
+            Some(Ok(values)) => Ok(values),
+            Some(Err(e)) => Err(Stop::Failed(e)),
+            None => Err(Stop::Evaluator),
+        },
+        None => Err(Stop::Evaluator),
+    };
+    let finish = |columns: Vec<Values>| {
+        if !chunks {
+            let cells = columns.into_iter().map(Values::into_cells).collect();
+            return Ok(Body::Columns(cells));
+        }
+        let convs: Vec<Conv> = jobs.iter().map(Job::conv).collect();
+        let mut chunk = chunk(&convs, columns)?;
+        chunk.set_left_out(left.clone());
+        Ok(Body::Chunk(chunk))
+    };
     let work = Work {
-        jobs: &jobs,
-        groups: &groups,
-        caps: &caps,
-        culture: &culture,
-        window: &window,
-        nulls,
-        resets,
-        packed: packed && resets,
+        reader: &reader,
+        path: &query.path,
+        threads: csvscan::threads(),
+        budget: &budget,
+        coded: packed,
+        convert: &convert,
+        finish: &finish,
     };
-    let outcome: Option<Result<usize, Error>> = std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Ready>(0);
-        for reader in readers {
-            let tx = tx.clone();
-            let work = &work;
-            let next = &next;
-            let stop = &stop;
-            if std::thread::Builder::new()
-                .name("bicraft-parquet".into())
-                .spawn_scoped(scope, move || worker(reader, tx, next, stop, work))
-                .is_err()
-            {
-                return Some(Err(Error::LimitExceeded(
-                    "a thread to read the Parquet file could not be started".into(),
-                )));
-            }
+    let mut kept: Vec<Vec<CellValue>> = cols.iter().map(|_| Vec::new()).collect();
+    let mut failed = Vec::new();
+    let mut rows = 0usize;
+    let mut stopped: Option<Option<Error>> = None;
+    let done = parquetwork::each(&work, |(n, body, errors)| {
+        rows = rows.saturating_add(n);
+        let cells = (n as u64).saturating_mul(cols.len() as u64 + 1);
+        if let Err(e) = interp.check_rows(rows).and_then(|()| interp.tick(cells)) {
+            stopped = Some(match e {
+                Flow::Fatal(e) => Some(e),
+                Flow::Err(_) => None,
+            });
+            return false;
         }
-        drop(tx);
-        // The groups in the file's order, whatever order the workers finish them in; at most
-        // one group is held here beyond the workers' own.
-        let mut pending: BTreeMap<usize, Ready> = BTreeMap::new();
-        let mut want = 0usize;
-        let mut rows = 0usize;
-        let mut outcome: Option<Result<usize, Error>> = None;
-        while want < groups.len() {
-            let ready = match pending.remove(&want) {
-                Some(r) => Some(r),
-                None => loop {
-                    match rx.recv() {
-                        Ok(ready) if ready.index() == want => break Some(ready),
-                        Ok(ready) => {
-                            pending.insert(ready.index(), ready);
-                        }
-                        // every worker stopped before this group: the evaluator reads the file
-                        Err(_) => break None,
-                    }
-                },
-            };
-            let (n, body, errors) = match ready {
-                Some(Ready::Cells {
-                    rows: n,
-                    body,
-                    errors,
-                    ..
-                }) => (n, body, errors),
-                Some(Ready::Failed { error, .. }) => {
-                    stop.store(true, Ordering::Relaxed);
-                    outcome = Some(Err(error));
-                    break;
-                }
-                // a value the evaluator reports, or no worker left to read the group
-                _ => {
-                    stop.store(true, Ordering::Relaxed);
-                    outcome = None;
-                    break;
-                }
-            };
-            rows = rows.saturating_add(n);
-            if let Err(e) = interp.check_rows(rows) {
-                stop.store(true, Ordering::Relaxed);
-                outcome = fail(e);
-                break;
-            }
-            if let Err(e) = interp.tick((n as u64).saturating_mul(cols.len() as u64 + 1)) {
-                stop.store(true, Ordering::Relaxed);
-                outcome = fail(e);
-                break;
-            }
-            match (sink.as_mut(), body) {
-                (Some(sink), Body::Chunk(chunk)) => {
-                    if let Err(e) = sink(chunk, &errors) {
-                        stop.store(true, Ordering::Relaxed);
-                        outcome = Some(Err(e));
-                        break;
-                    }
-                }
-                (None, Body::Columns(columns)) => {
-                    for (k, mut c) in kept.iter_mut().zip(columns) {
-                        k.append(&mut c);
-                    }
-                }
-                // a worker builds the chunk exactly when there is a sink
-                _ => {
-                    stop.store(true, Ordering::Relaxed);
-                    outcome = None;
-                    break;
+        match (sink.as_mut(), body) {
+            (Some(sink), Body::Chunk(chunk)) => {
+                if let Err(e) = sink(chunk, &errors) {
+                    stopped = Some(Some(e));
+                    return false;
                 }
             }
-            window.leave();
-            want = want.saturating_add(1);
+            (_, Body::Columns(columns)) => {
+                crate::tally(&mut failed, &errors);
+                for (k, mut c) in kept.iter_mut().zip(columns) {
+                    k.append(&mut c);
+                }
+            }
+            // (a chunk is made when there is a sink only)
+            (None, Body::Chunk(_)) => {
+                stopped = Some(None);
+                return false;
+            }
         }
-        if outcome.is_none() && want == groups.len() {
-            outcome = Some(Ok(rows));
-        }
-        // a worker waiting for room (the load stopped before taking the groups it holds) is
-        // released, sees `stop` and returns
-        stop.store(true, Ordering::Relaxed);
-        for _ in 0..workers {
-            window.leave();
-        }
-        outcome
+        true
     });
-    let rows = match outcome {
-        Some(Ok(rows)) => rows,
-        Some(Err(e)) => return Some(Err(e)),
-        None => return None,
-    };
-    let t = match table(&cols, std::mem::take(&mut kept)) {
+    match (done, stopped) {
+        (Err(Stop::Failed(e)), _) | (Ok(()), Some(Some(e))) => return Some(Err(e)),
+        (Err(Stop::Evaluator), _) | (Ok(()), Some(None)) => return None,
+        (Ok(()), None) => {}
+    }
+    let mut t = match table(&cols, std::mem::take(&mut kept)) {
         Ok(t) => t,
         Err(e) => return Some(Err(e)),
     };
+    t.set_left_out(left);
+    t.set_errors(failed);
     Some(Ok((t, rows)))
-}
-
-/// The row groups in flight at once: a worker takes a slot before it starts a group and the
-/// main thread gives one back when it has taken the group, so a slow group cannot let the
-/// later ones pile up in memory.
-struct Window {
-    slots: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    back: std::sync::mpsc::SyncSender<()>,
-}
-
-impl Window {
-    /// A window of `slots` groups.
-    fn new(slots: usize) -> Self {
-        let (back, taken) = std::sync::mpsc::sync_channel(slots);
-        for _ in 0..slots {
-            let _ = back.send(());
-        }
-        Self {
-            slots: std::sync::Mutex::new(taken),
-            back,
-        }
-    }
-
-    /// Waits for a free slot; false when the main thread has stopped.
-    fn enter(&self) -> bool {
-        match self.slots.lock() {
-            Ok(taken) => taken.recv().is_ok(),
-            Err(_) => false,
-        }
-    }
-
-    /// Gives a slot back (ignored when the main thread is finishing, its slots free again).
-    fn leave(&self) {
-        let _ = self.back.try_send(());
-    }
-}
-
-/// What every worker reads: the columns' conversions, the row groups' rows, the caps, and
-/// whether each group starts a text budget of its own (with a sink).
-struct Work<'a> {
-    jobs: &'a [Job],
-    groups: &'a [usize],
-    caps: &'a bicraft_parquet::Caps,
-    culture: &'a CultureInfo,
-    window: &'a Window,
-    nulls: bool,
-    resets: bool,
-    /// The chunks may hold packed columns (with a sink only).
-    packed: bool,
-}
-
-/// One worker: takes the next row group not taken yet, decodes and converts it, hands it over.
-fn worker(
-    mut reader: Reader<FileSource>,
-    tx: std::sync::mpsc::SyncSender<Ready>,
-    next: &AtomicUsize,
-    stop: &AtomicBool,
-    work: &Work<'_>,
-) {
-    let mut index = 0usize;
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        read_groups(&mut reader, &tx, next, stop, work, &mut index);
-    }))
-    .is_err();
-    if panicked {
-        // a worker that panicked leaves the query to the evaluator
-        let _ = tx.send(Ready::Evaluator { index });
-    }
-}
-
-/// [`worker`]'s loop.
-fn read_groups(
-    reader: &mut Reader<FileSource>,
-    tx: &std::sync::mpsc::SyncSender<Ready>,
-    next: &AtomicUsize,
-    stop: &AtomicBool,
-    work: &Work<'_>,
-    index: &mut usize,
-) {
-    // the texts kept: the whole file's without a sink, one row group's with one
-    let mut budget = Budget::new(work.caps.max_value_bytes, work.caps.max_value_total);
-    loop {
-        if stop.load(Ordering::Relaxed) || !work.window.enter() || stop.load(Ordering::Relaxed) {
-            return;
-        }
-        *index = next.fetch_add(1, Ordering::Relaxed);
-        let Some(&rows) = work.groups.get(*index) else {
-            return;
-        };
-        if work.resets {
-            budget = Budget::new(work.caps.max_value_bytes, work.caps.max_value_total);
-        }
-        let ready = decode_group(reader, *index, rows, work, &mut budget);
-        let last = !matches!(ready, Ready::Cells { .. });
-        if tx.send(ready).is_err() || last {
-            return;
-        }
-    }
-}
-
-/// One row group decoded into typed buffers and converted, or why the evaluator must run the
-/// query.
-fn decode_group(
-    reader: &mut Reader<FileSource>,
-    index: usize,
-    rows: usize,
-    work: &Work<'_>,
-    budget: &mut Budget,
-) -> Ready {
-    let jobs = work.jobs;
-    let read = if work.packed {
-        reader.read_group_coded(index, rows, budget)
-    } else {
-        reader.read_group_typed(index, rows, budget)
-    };
-    let group = match read {
-        Ok(group) => group,
-        Err(e) => {
-            return match pq::pq_err::<()>(e) {
-                Err(Flow::Fatal(e)) => Ready::Failed { index, error: e },
-                _ => Ready::Evaluator { index },
-            };
-        }
-    };
-    let mut errors = vec![0usize; jobs.len()];
-    let columns = match convert_group(group, jobs, work, &mut errors) {
-        Some(Ok(columns)) => columns,
-        Some(Err(e)) => return Ready::Failed { index, error: e },
-        None => return Ready::Evaluator { index },
-    };
-    // with a sink, the chunk it takes is built here, on the worker
-    let body = if work.resets {
-        let convs: Vec<Conv> = jobs.iter().map(Job::conv).collect();
-        match chunk(&convs, columns) {
-            Ok(chunk) => Body::Chunk(chunk),
-            Err(e) => return Ready::Failed { index, error: e },
-        }
-    } else {
-        Body::Columns(columns.into_iter().map(Values::into_cells).collect())
-    };
-    Ready::Cells {
-        index,
-        rows,
-        body,
-        errors,
-    }
 }
 
 /// One column's conversion, as a thread carries it: the column's name and type in the table,
@@ -476,20 +304,27 @@ struct Job {
     ty: ColumnType,
 }
 
-/// The smallest row group whose columns are each worth a thread, in cells (in tests, so a small
-/// generated file takes the parallel path).
-#[cfg(not(test))]
-const MIN_CONVERT: usize = 4096;
-#[cfg(test)]
-const MIN_CONVERT: usize = 64;
-
-/// A column's values converted and how many were error values loaded as blanks; `None` when one
-/// needs the evaluator, `Err` when the cells cannot be held.
-type Converted = Option<Result<(Vec<CellValue>, usize), Error>>;
+/// Whether a column of type `ty` loads the same cells with a type step to `to` as without one: the
+/// step names the type the file gives, as Power Query's detected types do, or a wider one.
+fn loads_alike(ty: ColumnType, to: &MType) -> bool {
+    use ColumnType as T;
+    match (to.kind, to.facet) {
+        (Kind::Logical, _) => ty == T::Logical,
+        (Kind::Number, Facet::Int64) => {
+            matches!(ty, T::Int64 | T::Int32 | T::Int16 | T::Int8 | T::Byte)
+        }
+        (Kind::Number, Facet::None | Facet::Double) => matches!(ty, T::Double | T::Single),
+        (Kind::Date, _) => ty == T::Date,
+        (Kind::DateTime, _) => matches!(ty, T::DateTime | T::Date),
+        (Kind::Time, _) => ty == T::Time,
+        (Kind::Text, Facet::None) => ty == T::Text,
+        _ => false,
+    }
+}
 
 /// A column's cells while they are made, with where a value the typed path does not load goes.
 struct Cells<'a> {
-    out: Vec<CellValue>,
+    out: Column,
     errors: usize,
     c: &'a Conv,
     culture: &'a CultureInfo,
@@ -502,13 +337,22 @@ impl<'a> Cells<'a> {
         rows: usize,
         c: &'a Conv,
         ty: ColumnType,
-        culture: &'a CultureInfo,
-        nulls: bool,
+        (culture, nulls, packed): (&'a CultureInfo, bool, bool),
     ) -> Result<Self, Error> {
-        let mut out = Vec::new();
-        if out.try_reserve_exact(rows).is_err() {
+        let mut cells = Vec::new();
+        if !packed && cells.try_reserve_exact(rows).is_err() {
             return Err(Error::LimitExceeded(format!("cannot hold {rows} rows")));
         }
+        let out = match c.declared {
+            Some(t) if packed => {
+                let mut out = Column::new(t, true);
+                out.reserve(rows);
+                out
+            }
+            _ => Column {
+                values: Values::Cells(cells),
+            },
+        };
         Ok(Self {
             out,
             errors: 0,
@@ -570,21 +414,37 @@ fn compact<T>(
 }
 
 /// One typed column as the load holds it, with the values the typed path does not convert put
-/// through the general one: `None` when the evaluator must run the query, `Err` when the cells
-/// cannot be held.
+/// through the general one, `packed` as a CSV file's columns are or one cell per row, and how many
+/// were error values loaded as blanks: `None` when the evaluator must run the query, `Err` when the
+/// cells cannot be held.
 fn convert_column(
     column: ColumnValues,
     ty: ColumnType,
     c: &Conv,
-    culture: &CultureInfo,
-    nulls: bool,
-) -> Converted {
-    let column = column.decode();
+    how @ (culture, nulls, packed): (&CultureInfo, bool, bool),
+) -> Loaded {
+    if let ColumnValues::Coded { entries, codes } = &column
+        && packed
+        && let Some(Ok((values, 0))) = convert_column((**entries).clone(), ty, c, (culture, nulls, false))
+        && let Ok(coded) = bicraft_vertipaq::CodedColumn::from_codes(values.into_cells(), codes.clone())
+    {
+        // each entry converted once; with one that is an error, or the evaluator's to report, by
+        // the rows, which may not use it
+        return Some(Ok((Values::Coded(coded), 0)));
+    }
+    let column = match column.decode() {
+        ColumnValues::Text(text) => ColumnValues::Text(text.without_gaps().ok()?),
+        column => column,
+    };
     let rows = column.rows();
-    let mut cells = match Cells::new(rows, c, ty, culture, nulls) {
+    let mut cells = match Cells::new(rows, c, ty, how) {
         Ok(cells) => cells,
         Err(e) => return Some(Err(e)),
     };
+    // what the type step asks for, when it is one of the conversions made here
+    let step = c.to.as_ref().map(|to| (to.kind, to.facet));
+    let number = matches!(step, Some((Kind::Number, Facet::None | Facet::Double)));
+    let money = step == Some((Kind::Number, Facet::Currency));
     let ints = c.declared == Some(DataType::Int64) && c.to.is_none();
     let doubles = c.declared == Some(DataType::Double) && c.to.is_none();
     let texts = c.declared == Some(DataType::String) && c.to.is_none();
@@ -599,14 +459,27 @@ fn convert_column(
             Some(())
         }
         ColumnValues::Bool { values, valid } => {
-            compact(&mut cells, &values, &valid, rows, |_| None, |v| PqValue::Bool(*v))
+            let flags = c.declared == Some(DataType::Boolean) && c.to.is_none();
+            compact(
+                &mut cells,
+                &values,
+                &valid,
+                rows,
+                |v| flags.then_some(CellValue::Bool(*v)),
+                |v| PqValue::Bool(*v),
+            )
         }
         ColumnValues::Int { values, valid } => compact(
             &mut cells,
             &values,
             &valid,
             rows,
-            |v| if ints { Some(CellValue::Int(*v)) } else { None },
+            |v| match step {
+                None if ints => Some(CellValue::Int(*v)),
+                Some(_) if number => Some(CellValue::Real(*v as f64)),
+                Some(_) if money => v.checked_mul(10_000).map(CellValue::Decimal),
+                _ => None,
+            },
             |v| PqValue::Int(*v),
         ),
         ColumnValues::Double { values, valid } => compact(
@@ -617,6 +490,8 @@ fn convert_column(
             |v| {
                 if doubles {
                     Some(super::fastremote::number(*v, c.declared))
+                } else if money {
+                    cents(*v).map(CellValue::Decimal)
                 } else {
                     None
                 }
@@ -644,7 +519,7 @@ fn convert_column(
             &millis,
             &valid,
             rows,
-            |_| None,
+            |ms| dates.then(|| CellValue::DateTime(cv::ole_value(0, *ms))),
             |ms| PqValue::Time(*ms),
         ),
         ColumnValues::Timestamp { millis, valid } => compact(
@@ -652,7 +527,16 @@ fn convert_column(
             &millis,
             &valid,
             rows,
-            |_| None,
+            |ms| {
+                match step {
+                    None if dates => serial(*ms).map(CellValue::DateTime),
+                    // (one with an offset is read in the caller's time zone)
+                    Some((Kind::Date, _)) if ty == ColumnType::DateTime => {
+                        moment(*ms).map(|(day, _)| CellValue::DateTime(day as f64))
+                    }
+                    _ => None,
+                }
+            },
             |ms| PqValue::Timestamp(*ms),
         ),
         ColumnValues::Decimal {
@@ -669,10 +553,6 @@ fn convert_column(
             |_| None,
             |b| PqValue::Bytes(b.clone()),
         ),
-        ColumnValues::Text(text) if texts && rows >= PARALLEL_TEXT => {
-            // the texts straight into their cells, row ranges on their own threads
-            return parallel_text(&text, rows).map(|cells| Ok((cells, 0)));
-        }
         ColumnValues::Text(text) => match text {
             TextValues::Dictionary {
                 entries,
@@ -684,77 +564,35 @@ fn convert_column(
                 bytes,
                 valid,
             } => plain_text(&mut cells, &offsets, &bytes, &valid, rows, texts),
+            // put in the form above
+            TextValues::Pages { .. } => None,
         },
     };
-    match done {
-        Some(()) => Some(Ok((cells.out, cells.errors))),
-        None => None,
-    }
+    done?;
+    cells.out.finish();
+    Some(Ok((cells.out.values, cells.errors)))
 }
 
-/// The rows from which a text column loaded straight into its cells is made on several threads
-/// (in tests, so a small generated file takes that path).
-#[cfg(not(test))]
-const PARALLEL_TEXT: usize = 1 << 16;
-#[cfg(test)]
-const PARALLEL_TEXT: usize = 64;
-
-/// A text column's cells, each row's text as the typed path loads it straight (a column of
-/// declared text without a type step), made on several threads: every row owns its text, so
-/// making them is the column's cost. `None` when a row is out of its buffers (the evaluator
-/// reports the file).
-fn parallel_text(text: &TextValues, rows: usize) -> Option<Vec<CellValue>> {
-    let cell = |row: usize| -> Option<CellValue> {
-        if !text.validity().is_valid(row) {
-            return Some(CellValue::Null);
-        }
-        Some(CellValue::Text(match text {
-            TextValues::Dictionary { entries, codes, .. } => {
-                entries.get(usize::try_from(*codes.get(row)?).ok()?)?.clone()
-            }
-            TextValues::Plain { offsets, bytes, .. } => {
-                let start = usize::try_from(*offsets.get(row)?).ok()?;
-                let end = usize::try_from(*offsets.get(row.checked_add(1)?)?).ok()?;
-                String::from_utf8_lossy(bytes.get(start..end)?).into_owned()
-            }
-        }))
-    };
-    let mut out: Vec<CellValue> = Vec::new();
-    out.try_reserve_exact(rows).ok()?;
-    out.resize(rows, CellValue::Null);
-    let parts = (csvscan::threads() / 4).clamp(1, 8);
-    let size = rows.div_ceil(parts).max(1);
-    let cell = &cell;
-    let filled = std::thread::scope(|s| {
-        let handles: Vec<_> = out
-            .chunks_mut(size)
-            .enumerate()
-            .map(|(k, slots)| {
-                s.spawn(move || {
-                    let first = k.checked_mul(size)?;
-                    for (i, slot) in slots.iter_mut().enumerate() {
-                        *slot = cell(first.checked_add(i)?)?;
-                    }
-                    Some(())
-                })
-            })
-            .collect();
-        // a thread that panicked leaves the column to the evaluator
-        handles.into_iter().all(|h| h.join().ok().flatten().is_some())
-    });
-    filled.then_some(out)
+/// A double as a currency's ten-thousandths, when it is the double nearest to an amount of at most
+/// four decimals and 15 digits: the evaluator, which rounds it to 15 digits, then to four decimals,
+/// gives that amount.
+pub(super) fn cents(x: f64) -> Option<i64> {
+    let whole = (x * 10_000.0).round();
+    (whole.abs() < 1e15 && whole / 10_000.0 == x).then_some(whole as i64)
 }
 
 /// A text column held as a dictionary and one code per row: each cell owns a copy of its entry,
-/// as the `Value` decode's text does.
+/// as the `Value` decode's text does, or its conversion, made when a row first uses it.
 fn dictionary_text(
     cells: &mut Cells<'_>,
-    entries: &[String],
+    entries: &Texts,
     codes: &[u32],
     valid: &Validity,
     rows: usize,
     fast: bool,
 ) -> Option<()> {
+    // each entry's cell, and how many errors it is
+    let mut made: Vec<Option<(CellValue, usize)>> = vec![None; if fast { 0 } else { entries.len() }];
     for row in 0..rows {
         if !valid.is_valid(row) {
             cells.blank();
@@ -762,11 +600,21 @@ fn dictionary_text(
         }
         let code = usize::try_from(*codes.get(row)?).ok()?;
         let entry = entries.get(code)?;
-        let cell = if fast {
-            CellValue::Text(entry.clone())
-        } else {
-            cells.general(PqValue::Text(entry.clone()))?
+        if fast {
+            cells.push(CellValue::Text(entry.to_string()));
+            continue;
+        }
+        let slot = made.get_mut(code)?;
+        let (cell, errors) = match slot {
+            Some(made) => made.clone(),
+            None => {
+                let before = cells.errors;
+                let cell = cells.general(PqValue::Text(entry.to_string()))?;
+                let errors = std::mem::replace(&mut cells.errors, before).saturating_sub(before);
+                slot.insert((cell, errors)).clone()
+            }
         };
+        cells.errors = cells.errors.saturating_add(errors);
         cells.push(cell);
     }
     Some(())
@@ -787,10 +635,7 @@ fn plain_text(
             cells.blank();
             continue;
         }
-        let start = usize::try_from(*offsets.get(row)?).ok()?;
-        let end = usize::try_from(*offsets.get(row.checked_add(1)?)?).ok()?;
-        let b = bytes.get(start..end)?;
-        let text = String::from_utf8_lossy(b).into_owned();
+        let text = String::from_utf8_lossy(bicraft_parquet::plain_at(offsets, bytes, row)?).into_owned();
         let cell = if fast {
             CellValue::Text(text)
         } else {
@@ -839,78 +684,8 @@ fn decimals(
     Some(())
 }
 
-/// The row group's columns converted, in column order, each column's error count in `errors`.
-/// `None` when a value is one the evaluator raises on or refuses to load (the whole query then
-/// runs through the evaluator). The columns are independent, so each is converted on a thread of
-/// its own when the group is big enough (the CSV path's rule); the values come back in column
-/// order, whatever order the threads finish in.
-fn convert_group(
-    group: Vec<ColumnValues>,
-    jobs: &[Job],
-    work: &Work<'_>,
-    errors: &mut [usize],
-) -> Option<Result<Vec<Values>, Error>> {
-    let cells: usize = group.iter().map(ColumnValues::rows).sum();
-    let threads = csvscan::threads();
-    if threads <= 1 || group.len() <= 1 || cells < MIN_CONVERT {
-        return convert_serially(group, jobs, work, errors);
-    }
-    let (culture, nulls, packed) = (work.culture, work.nulls, work.packed);
-    let work =
-        |job: &Job, column: ColumnValues| -> Loaded { column_values(column, job, culture, nulls, packed) };
-    let work = &work;
-    let count = threads.saturating_sub(1).min(group.len() - 1);
-    let mut out: Vec<Loaded> = Vec::with_capacity(group.len());
-    std::thread::scope(|s| {
-        let mut columns = group.into_iter();
-        let first = columns.next();
-        let spawned: Vec<_> = columns
-            .by_ref()
-            .take(count)
-            .zip(jobs.iter().skip(1))
-            .map(|(v, job)| s.spawn(move || work(job, v)))
-            .collect();
-        out.push(first.and_then(|v| jobs.first().and_then(|job| work(job, v))));
-        for h in spawned {
-            // a worker that panicked leaves its column to the evaluator
-            out.push(h.join().ok().flatten());
-        }
-        for (v, job) in columns.zip(jobs.iter().skip(1 + count)) {
-            out.push(work(job, v));
-        }
-    });
-    let mut converted = Vec::with_capacity(out.len());
-    for (column, errs) in out.into_iter().zip(errors.iter_mut()) {
-        let (values, n) = match column? {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        *errs = n;
-        converted.push(values);
-    }
-    Some(Ok(converted))
-}
-
-/// The same conversion on this thread, column by column.
-fn convert_serially(
-    group: Vec<ColumnValues>,
-    jobs: &[Job],
-    work: &Work<'_>,
-    errors: &mut [usize],
-) -> Option<Result<Vec<Values>, Error>> {
-    let mut converted = Vec::with_capacity(jobs.len());
-    for ((job, column), errs) in jobs.iter().zip(group).zip(errors.iter_mut()) {
-        let (values, n) = match column_values(column, job, work.culture, work.nulls, work.packed)? {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        *errs = n;
-        converted.push(values);
-    }
-    Some(Ok(converted))
-}
-
-/// A column's loaded values and its error count, as [`Converted`].
+/// A column's loaded values and how many were error values loaded as blanks; `None` when one needs
+/// the evaluator, `Err` when the cells cannot be held.
 type Loaded = Option<Result<(Values, usize), Error>>;
 
 /// One column's values: packed when `packed` and every row loads straight ([`pack`]), else its
@@ -932,14 +707,26 @@ fn column_values(
     } else {
         column
     };
-    convert_column(column, job.ty, &c, culture, nulls).map(|r| r.map(|(cells, n)| (Values::Cells(cells), n)))
+    convert_column(column, job.ty, &c, (culture, nulls, packed))
+}
+
+/// The day and the millisecond of the day of a timestamp `millis` after 1970, in years 100 to 9999.
+fn moment(millis: i64) -> Option<(i64, i64)> {
+    let day = millis.div_euclid(cv::MS_PER_DAY).checked_add(pq::UNIX_DAY)?;
+    let time = millis.rem_euclid(cv::MS_PER_DAY);
+    (MIN_DAY..=MAX_DAY).contains(&day).then_some((day, time))
+}
+
+/// The date serial of a timestamp `millis` after 1970, in years 100 to 9999.
+fn serial(millis: i64) -> Option<f64> {
+    moment(millis).map(|(day, time)| cv::ole_value(day, time))
 }
 
 /// A column packed for the chunk when every row takes a branch of [`convert_column`] that loads
-/// the value straight, with the same cells: whole numbers, doubles and dates of a column
-/// loaded as they are, a currency's exact ten-thousandths, and a text column read as a
-/// dictionary, or a column of these numbers left as one, as its distinct values and one code per
-/// row. The column back when a row would go through the general path (or the evaluator); `Err`
+/// the value straight, with the same cells: whole numbers, doubles, dates, times and decimals of a
+/// column loaded as they are, a currency's exact ten-thousandths, and truth values and texts, or a
+/// column of these numbers left as a dictionary, as distinct values and one code per row. The column
+/// back when a row would go through the general path (or the evaluator); `Err`
 /// inside when the rows cannot be held.
 fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnValues> {
     let plain = |t: DataType| c.declared == Some(t) && c.to.is_none();
@@ -979,6 +766,38 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
                 .collect();
             Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
         }
+        ColumnValues::Timestamp { mut millis, valid }
+            if plain(DataType::DateTime) && enough(millis.len(), &valid) =>
+        {
+            millis.truncate(rows.saturating_sub(valid.nulls()));
+            // (those between two dates that are read are)
+            let ends = [millis.iter().min(), millis.iter().max()];
+            if ends.into_iter().flatten().any(|ms| serial(*ms).is_none()) {
+                return Err(ColumnValues::Timestamp { millis, valid });
+            }
+            let serials = millis.iter().map(|ms| {
+                let (day, time) = (ms.div_euclid(cv::MS_PER_DAY), ms.rem_euclid(cv::MS_PER_DAY));
+                cv::ole_value(day + pq::UNIX_DAY, time)
+            });
+            let serials = serials.collect();
+            Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
+        }
+        ColumnValues::Time { millis, valid } if plain(DataType::DateTime) && enough(millis.len(), &valid) => {
+            let serials = millis.into_iter().map(|ms| cv::ole_value(0, ms)).collect();
+            Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
+        }
+        ColumnValues::Bool { values, valid } if plain(DataType::Boolean) && enough(values.len(), &valid) => {
+            Ok(coded_flags(&values, &valid, rows))
+        }
+        ColumnValues::Decimal {
+            unscaled,
+            wide,
+            scale,
+            valid,
+        } if plain(DataType::Double) && wide.is_empty() && enough(unscaled.len(), &valid) => {
+            let doubles = pq::doubles(&unscaled, scale);
+            Ok(spread(doubles, &valid, rows).map(|(values, blank)| Values::Real { values, blank }))
+        }
         ColumnValues::Decimal {
             unscaled,
             wide,
@@ -1000,30 +819,190 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
                 .collect();
             Ok(spread(cents, &valid, rows).map(|(values, blank)| Values::Decimal { values, blank }))
         }
-        ColumnValues::Text(TextValues::Dictionary {
-            entries,
-            codes,
-            valid,
-        }) if plain(DataType::String)
-            && codes.len() >= rows
-            && (0..rows).all(|row| {
-                !valid.is_valid(row) || codes.get(row).is_some_and(|k| (*k as usize) < entries.len())
-            }) =>
-        {
-            let entries = entries.into_iter().map(CellValue::Text).collect();
-            let row_codes = codes
-                .iter()
-                .take(rows)
-                .enumerate()
-                .map(|(row, k)| valid.is_valid(row).then_some(*k));
-            let mut coded = bicraft_vertipaq::CodedColumn::with_capacity(rows);
-            Ok(coded
-                .extend_dictionary(entries, row_codes)
-                .map(|()| Values::Coded(coded))
-                .map_err(|e| Error::LimitExceeded(e.to_string())))
-        }
+        ColumnValues::Text(text) if plain(DataType::String) => match text_rows(text, rows) {
+            // (by the thread that decoded them: the column takes every thread's rows in turn)
+            Ok(rows) => Ok(Ok(Values::Texts(rows.shared()))),
+            Err(text) => Err(ColumnValues::Text(text)),
+        },
         other => Err(other),
     }
+}
+
+/// A text column's rows ([`TextRows`]): each distinct text once, or the column's own buffer when most rows
+/// have a text of their own. The column back when a row is out of its buffers (the evaluator reports the
+/// file) or the texts are too long to be held so.
+fn text_rows(text: TextValues, rows: usize) -> Result<TextRows, TextValues> {
+    let text = match text {
+        TextValues::Pages {
+            ends,
+            tags,
+            bytes,
+            valid,
+        } => match paged_rows((ends, tags), bytes, valid, rows) {
+            Ok(out) => return Ok(out),
+            Err(pages) => pages.clone().without_gaps().map_err(|_| pages)?,
+        },
+        other => other,
+    };
+    let TextValues::Plain {
+        offsets,
+        bytes,
+        valid,
+    } = text
+    else {
+        return coded_rows(&text, rows).ok_or(text);
+    };
+    // the whole buffer is checked at once; else each text, what is not UTF-8 replaced
+    let whole = String::from_utf8(bytes);
+    let looked = match &whole {
+        Ok(text) => looked_up((Some(text), text.as_bytes()), &offsets, &valid, rows),
+        Err(e) => looked_up((None, e.as_bytes()), &offsets, &valid, rows),
+    };
+    let (offsets, whole) = match (looked, whole) {
+        (Looked::Up(out), _) => return Ok(out),
+        (Looked::Apart, Ok(text)) => match TextRows::of_buffer(text, offsets, |row| valid.is_valid(row)) {
+            Ok(out) => return Ok(out),
+            Err((text, offsets)) => (offsets, Ok(text)),
+        },
+        (_, whole) => (offsets, whole),
+    };
+    Err(TextValues::Plain {
+        offsets,
+        bytes: whole.map_or_else(std::string::FromUtf8Error::into_bytes, String::into_bytes),
+        valid,
+    })
+}
+
+/// The rows of texts kept as the file's pages have them ([`TextValues::Pages`]), their buffer the column's
+/// when most have a text of their own. The column back when a text is not UTF-8 or out of its buffer.
+fn paged_rows(
+    (ends, tags): (Vec<u32>, Vec<u32>),
+    bytes: Vec<u8>,
+    valid: Validity,
+    rows: usize,
+) -> Result<TextRows, TextValues> {
+    const GAP: u32 = bicraft_parquet::GAP as u32;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            let bytes = e.into_bytes();
+            return Err(TextValues::Pages {
+                ends,
+                tags,
+                bytes,
+                valid,
+            });
+        }
+    };
+    let mut out = TextRows::with_capacity(rows);
+    let (mut from, mut next) = (0u32, ends.iter().zip(&tags));
+    for row in 0..rows {
+        if !valid.is_valid(row) {
+            out.push_blank();
+            continue;
+        }
+        let (to, tag) = next.next().map_or((0, 0), |(to, tag)| (*to, *tag));
+        let t = text.get(from.saturating_add(GAP) as usize..to as usize);
+        if !t.is_some_and(|t| out.push_tagged(tag, t)) || (out.is_apart() && row < rows / 4) {
+            break;
+        }
+        from = to;
+    }
+    if out.len() == rows {
+        return Ok(out);
+    }
+    let made = TextRows::of_pages(text, (ends, tags), GAP, rows, |row| valid.is_valid(row));
+    made.map_err(|(text, ends)| TextValues::Pages {
+        ends,
+        tags: Vec::new(),
+        bytes: text.into_bytes(),
+        valid,
+    })
+}
+
+/// What looking a column's texts up gave.
+enum Looked {
+    Up(TextRows),
+    /// Among the first rows, most have a text of their own.
+    Apart,
+    /// A row is out of the buffer, or the texts are too long.
+    Refused,
+}
+
+/// The rows of a buffer of texts, each looked up among those before it; `whole`: the buffer when it is
+/// all UTF-8.
+fn looked_up(
+    (whole, bytes): (Option<&str>, &[u8]),
+    offsets: &[u32],
+    valid: &Validity,
+    rows: usize,
+) -> Looked {
+    let mut out = TextRows::with_capacity(rows);
+    let held = whole.is_some() && offsets.first() == Some(&0) && offsets.len() == rows.saturating_add(1);
+    for (row, at) in offsets.windows(2).enumerate().take(rows) {
+        if !valid.is_valid(row) {
+            out.push_blank();
+            continue;
+        }
+        let &[start, end] = at else { return Looked::Refused };
+        let (start, end) = (start as usize, end as usize);
+        let pushed = match whole.and_then(|t| t.get(start..end)) {
+            Some(t) => out.push(t),
+            None => match bytes.get(start..end) {
+                Some(b) => out.push(&String::from_utf8_lossy(b)),
+                None => return Looked::Refused,
+            },
+        };
+        if !pushed {
+            return Looked::Refused;
+        }
+        if held && out.is_apart() && row < rows / 4 {
+            return Looked::Apart;
+        }
+    }
+    if out.len() == rows {
+        Looked::Up(out)
+    } else {
+        Looked::Refused
+    }
+}
+
+/// The rows of a text column given by a dictionary, each entry looked up once, when a row first uses it.
+fn coded_rows(text: &TextValues, rows: usize) -> Option<TextRows> {
+    let TextValues::Dictionary {
+        entries,
+        codes,
+        valid,
+    } = text
+    else {
+        return None;
+    };
+    let codes = codes.get(..rows)?;
+    TextRows::of_dictionary(
+        entries.len(),
+        |at| entries.get(at),
+        codes,
+        |row| valid.is_valid(row),
+    )
+}
+
+/// Compact flags (one per valid row) as their distinct values and one code per row.
+fn coded_flags(values: &[bool], valid: &Validity, rows: usize) -> Result<Values, Error> {
+    // the codes in the order the rows first use them
+    let first = values.first().copied().unwrap_or(false);
+    let code = |v: &bool| 1 + u32::from(*v != first);
+    let codes = if valid.nulls() == 0 {
+        values.iter().take(rows).map(code).collect()
+    } else {
+        let mut it = values.iter();
+        (0..rows)
+            .map(|row| valid.is_valid(row).then(|| it.next()).flatten().map_or(0, code))
+            .collect()
+    };
+    let entries = vec![CellValue::Bool(first), CellValue::Bool(!first)];
+    bicraft_vertipaq::CodedColumn::from_codes(entries, codes)
+        .map(Values::Coded)
+        .map_err(|e| Error::LimitExceeded(e.to_string()))
 }
 
 /// Compact values (one per valid row) spread over every row, a blank row's value the default
@@ -1043,11 +1022,16 @@ fn spread<T: Copy + Default>(
     out.try_reserve_exact(rows).map_err(|_| full())?;
     let mut blank = Vec::new();
     blank.try_reserve_exact(rows).map_err(|_| full())?;
-    let mut it = values.into_iter();
-    for row in 0..rows {
-        let v = if valid.is_valid(row) { it.next() } else { None };
-        blank.push(v.is_none());
-        out.push(v.unwrap_or_default());
+    let mut next = 0usize;
+    for (word, from) in valid.words().iter().zip((0..rows).step_by(64)) {
+        for row in 0..rows.saturating_sub(from).min(64) {
+            let held = word >> row & 1 == 1;
+            // (the next value is looked at whether it is this row's or not: no branch to guess)
+            let v = values.get(next).copied().unwrap_or_default();
+            out.push(if held { v } else { T::default() });
+            blank.push(!held);
+            next += usize::from(held);
+        }
     }
     Ok((out, blank))
 }

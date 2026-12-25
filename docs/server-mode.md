@@ -1,8 +1,9 @@
 # Server mode: workspace root and command policy
 
-Status: implemented 2026-10-26 (web stage 1, lot 1; `docs/web-deployment.md`, security review
-items 1 and 2). Code: `crates/engine/src/sandbox.rs`, tests in `sandbox_tests.rs`. No network
-code: this lot is what the HTTP transport (`bicraft-cli serve`) relies on before any exposure.
+What a session may reach when BIcraft runs as a server: the files of one folder, and the network only when
+the operator allows it. `bicraft-cli serve` relies on it for every caller; how to run that server is in
+[web-deployment.md](web-deployment.md), who may sign in in [auth.md](auth.md). Code:
+`crates/engine/src/sandbox.rs`, tests in `sandbox_tests.rs`.
 
 ## Local mode and server mode
 
@@ -10,11 +11,10 @@ code: this lot is what the HTTP transport (`bicraft-cli serve`) relies on before
 |---|---|---|
 | How | `Session::new()` | `Session::server(ServerConfig::new(root)?)`, or `Session::from_env()` with `BICRAFT_SERVER_ROOT` set |
 | Paths | as given, relative to the process' current directory | relative to the workspace root, checked (below) |
-| Commands | all | `file.open_in_desktop` refused; the Databricks connector needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
+| Commands | all | five refused: `file.open_in_desktop`, `source.credentials`, `source.sign_in`, `source.sign_out`, `source.proxy`; every connector that uses the network needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
 | Who uses it | the CLI, `bicraft-cli mcp` (stdio), `bicraft-cli view` | `bicraft-cli serve` (one session per workspace, rooted at the workspace folder) |
 
-The CLI and the stdio MCP server still call `Session::new()`: their behaviour is unchanged. The
-mode is fixed when the session is built (`Session::server` / `from_env`); the field is private and
+The CLI and the stdio MCP server call `Session::new()`: they are in local mode. The mode is fixed when the session is built (`Session::server` / `from_env`); the field is private and
 never changes afterwards. A private session a command opens itself (`file.convert`, `project.test {path}`) inherits it.
 
 ### Configuration
@@ -22,7 +22,7 @@ never changes afterwards. A private session a command opens itself (`file.conver
 | Variable | Meaning |
 |---|---|
 | `BICRAFT_SERVER_ROOT` | turns server mode on: the workspace root, an existing folder. Unset or empty: local mode. A missing folder or a file is an error (`Session::from_env` fails), never a silent local mode. |
-| `BICRAFT_SERVER_NETWORK` | `1`/`true`/`yes`/`on` allows network access (the Databricks connector of `model.refresh`); `0`/`false`/`no`/`off` or unset: refused. Anything else is an error. |
+| `BICRAFT_SERVER_NETWORK` | `1`/`true`/`yes`/`on` allows network access (the web, database and cloud connectors, DirectQuery included); `0`/`false`/`no`/`off` or unset: refused. Anything else is an error. |
 
 Both are read through `bicraft-env` (`ServerConfig::from_env`). `bicraft-cli serve` picks one root
 per workspace itself and reads only `BICRAFT_SERVER_NETWORK` (`ServerConfig::network_from_env`),
@@ -35,7 +35,7 @@ junctions resolved) and kept in plain form (`C:\…`, not `\\?\C:\…`) for join
 Every path parameter (the audit below) goes through `ServerConfig::resolve`:
 
 1. **Lexical checks**, refused with an error naming the class:
-   empty; longer than 4096 bytes or 256 components; a NUL byte; UNC or device paths
+   empty; longer than 4096 bytes or 256 components; a NUL byte or another control character; UNC or device paths
    (`\\server\share`, `//server/share`, `\\?\…`, `\\.\…`); a drive letter (`C:…`, also on
    Linux, so a workspace means the same everywhere); an absolute path (`/…`, `\…`); any `..`
    component (refused outright, not normalized away: no ambiguity with links).
@@ -102,36 +102,32 @@ Each row of the command table (`commands.rs`) carries `server: ServerPolicy`:
   failure is recorded in `last_command` like any other).
 - **Network** commands run, and check `ServerConfig::network_allowed` where they would connect.
 
-### Audit: process launch and network access (2026-10-26, 133 commands)
+### Process launch and network access
 
-Method: every command's `run` function and the modules it reaches were searched for process
-creation (`std::process::Command`, `spawn`), sockets (`TcpStream`, `TcpListener`, `UdpSocket`),
-HTTP/TLS clients and filesystem calls. In the whole workspace only `engine/desktop_open.rs`
-(process), `databricks/api.rs` (HTTPS), `view` (the viewer's HTTP server) and two CLI-only
-modules (`setup/doctor.rs`, `view_cmd.rs`) touch processes or sockets.
+The test `only_the_desktop_launch_credentials_and_sign_ins_are_denied_and_only_refresh_uses_the_network`
+pins the policies of this table.
 
 | Command | Process | Network | Server policy |
 |---|---|---|---|
 | `file.open_in_desktop` | launches the OS handler (`explorer.exe`, `open`, `xdg-open`) | no | **denied** |
-| `model.refresh` | no | Databricks (HTTPS to the workspace host, presigned links with `external_links`) when `allow_connectors` names it | **network**: refused unless `BICRAFT_SERVER_NETWORK` / `allow_network` |
-| `model.refresh_schema` | no | the connectors `allow_connectors` names, for the queries' columns | **network**: refused unless `BICRAFT_SERVER_NETWORK` / `allow_network` |
-| any command taking `allow_connectors` | the user's Python or R when it names `python` or `r` (2026-12-13, G108) | no | those two families always refused (`scripting.rs`), whatever the network setting |
-| the 131 others | no | no | allowed (paths sandboxed where they take one) |
+| `report.print` | in local mode, the system's PDF application | no | allowed: on a server it needs `out`, writes the file and opens nothing |
+| `source.credentials`, `source.sign_in`, `source.sign_out` | no | the sign-in page of the source's provider | **denied**: what a shared session holds would serve every user of the workspace |
+| `source.proxy` | no | none | **denied**: a server's proxy is its operator's (`--proxy`, [proxy.md](proxy.md)) |
+| `model.refresh`, `model.refresh_schema` | no | the connectors `allow_connectors` names | **network** |
+| any other command taking `allow_connectors` (previews of queries, `source.navigate`), and visuals over DirectQuery tables | the user's Python or R when it names `python` or `r` | the connectors it names | allowed; each connector refuses to connect unless `BICRAFT_SERVER_NETWORK` / `allow_network`, and `python` and `r` are always refused |
+| the others | no | no | allowed (paths sandboxed where they take one) |
 
 The viewer's `POST /api/open-in-desktop` launches through `Session::desktop_target`; in server
-mode that returns no path ("not available"), so the route answers 409 and launches nothing even
-before the viewer gets its own server mode (stage 2).
+mode that returns no path ("not available"), so the route answers 409 and launches nothing.
 
 Power Query evaluation (`table.import {m}`, structural saves, `model.refresh`, the viewer) reads
-files only under `data_root` (`bicraft-data`'s own canonical sandbox) and runs no database or web
-connector except Databricks through `model.refresh`; `data_root` itself is a sandboxed path.
+files only under `data_root` (`bicraft-data`'s own canonical sandbox) and runs a database or web
+connector only when `allow_connectors` names it and the network is allowed; `data_root` itself is a
+sandboxed path.
 
-### Audit: path parameters (2026-10-26)
+### Path parameters
 
-Method: every `str_param`/`opt_str`/`get` of the commands, every `PathBuf::from`/`Path::new`
-and every `std::fs` call in non-test engine code, and every params doc mentioning a path, file
-or folder. The test `every_path_parameter_is_declared_and_audited` pins this list against the
-command table.
+The test `every_path_parameter_is_declared_and_audited` pins this list against the command table.
 
 | Command | Parameter | Kind | Notes |
 |---|---|---|---|
@@ -139,11 +135,17 @@ command table.
 | `file.open` | `data_root` | path or null/"" | Power Query `File.Contents` root |
 | `file.open` | `cache_abf` | path or null/"" | read-only explicit `cache.abf` |
 | `file.set_cache_abf` | `cache_abf` | path or null/"" | |
+| `file.diff` | `a`, `b` | path or null/"" | read; null for a file added or deleted |
+| `file.merge` | `base`, `ours`, `theirs`, `out`, `report` | path | three files read, the merged one and its report written |
+| `file.textconv` | `file` | path | read |
+| `file.redact` | `path`, `out` | delegated | the file read and the copy written |
 | `file.save` | `data_root` | path or null/"" | writes back to the open file (inside the root) |
 | `file.save_as` | `path` | path | target; PBIP targets are tree-checked |
 | `file.save_as` | `data_root` | path or null/"" | |
 | `file.convert` | `from`, `to`, `data_root` | delegated | resolved by the private server-mode session (`file.open`, `file.save_as`) |
 | `project.new` | `dir` | path | target folder; tree-checked |
+| `objects.import` | `source` | delegated | the file copied from, opened by a private server-mode session |
+| `rdl.outline` | `path` | path | read |
 | `project.test` | `path` | delegated | opened by a private server-mode session (`file.open`); the open file is left alone |
 | `project.test` | `tests`, `base_dir` | path(s) | a test file (inline tests are not paths), the folder results are relative to; BPA rule files named inside the test file are resolved under the root relative to it, and the test file found next to a project must be under the root |
 | `env.apply`, `env.list`, `env.check` | `env_file` | path(s) | a profile file (inline profiles are not paths); the `bicraft.env.yaml` found next to a project must be under the root. `sources.rebase` takes no path: `from`, `to` and the mappings are text in M, not files of the server |
@@ -151,25 +153,33 @@ command table.
 | `model.export_vpax` | `path` | path | target |
 | `model.export_vpax` | `cache_abf` | path or null/"" | |
 | `query.export_template`, `source.export_pbids` | `path` | path | target |
+| `query.apply`, `query.check`, `query.column_from_examples`, `query.detect_types`, `query.diagnose`, `query.expand_columns`, `query.export`, `query.folding`, `query.native`, `query.preview`, `query.profile`, `query.set_load`, `query.step_diff`, `source.load`, `source.navigate` | `data_root` | path or null/"" | the folder the queries read from |
+| `query.export`, `perf.export`, `translations.export` | `out` | path | target |
+| `source.navigate`, `translations.import` | `path` | path | read |
+| `model.document` | `out`, `reports` | path; path or list of paths | target; reports read only, as for `model.usage` |
 | `model.analyze` | `rules` | path or list of paths | inline rule objects untouched |
 | `model.usage`, `model.unused`, `model.remove_unused` | `reports` | path or list of paths | read only (report parts); PBIP folders tree-checked like `file.open`; results name a report by its file name, never by its path |
 | `table.import`, `table.set_data` | `csv` | path or text | see above |
 | `table.import`, `table.set_data` | `data_root` | path or null/"" | |
 | `report.render` | `out` | path | a PNG file or a folder; page files are named from slugs (`[A-Za-z0-9_-]`) |
-| `report.render` | `font_dirs` | list of paths | |
+| `report.export_pdf`, `report.print`, `visual.export_data`, `visual.export_bicraft_visual` | `out` | path | target ("Exports from the viewer") |
+| `report.render`, `report.export_pdf` | `font_dirs` | list of paths | |
+| `image.add`, `image.set`, `shape_map.set_map`, `shape_map.properties` | `path` | path | read |
+| `page.format` | `background_image_path`, `wallpaper_image_path` | path or null/"" | read |
+| `visual.scaffold`, `visual.build`, `visual.pack` | `folder` | path | the visual's project |
+| `visual.build`, `visual.pack` | `out` | path or null/"" | target |
 | `report.render` | `cache_abf` | path or null/"" | |
 | `theme.import` | `path` | path | read |
 | `theme.export` | `path` | path | target |
 | `dax.evaluate` | `cache_abf` | path or null/"" | |
-| `model.refresh` | `data_root` | path or null/"" | writes `.pbi/bicraft-data.bin` inside the open project |
+| `model.refresh` | `data_root` | path or null/"" | writes `.pbi/bicraft-data.bin` inside the open project, and the line of its `.gitignore` when missing |
+| `model.forget_data` | none | | removes that file (editors only); `cache: true`, a user's own folder, is refused |
 | `model.refresh_schema` | `data_root` | path or null/"" | read (the queries' files) |
 | `visual.import_custom` | `path` | path | read (a `.pbiviz`; `data` takes its bytes instead) |
 | `view.interact` | `report` | delegated | cross-report `drillthrough`: resolved under the root by the action itself (a viewer's own state reaches it without `Session::execute`); only that report is read. The other reports the snapshot lists are the open file's folder's and the files opened before, kept under the root (`interact_cross.rs`) |
 
 Not path parameters, checked: `theme.set {theme}` (JSON), `report.custom_visuals` and the report's
-images (read from the open package or project only; `image.add`, `image.set` and
-`visual.import_custom` declare their `path` parameter), `file.open_in_desktop`
-(never a caller path), `dax.memory` (spill folder from the environment).
+images (read from the open package or project only), `file.open_in_desktop` (never a caller path), `dax.memory` (spill folder from the environment).
 
 ## Tests
 
@@ -187,10 +197,10 @@ images (read from the open package or project only; `image.add`, `image.set` and
   (`mklink /J`, no privilege needed) on Windows; a test prints a note and skips the part it
   cannot set up;
 - policy: `file.open_in_desktop` refused (nothing launched, also not with `dry_run`),
-  `desktop_target` empty, the Databricks connector refused without the network setting;
+  `desktop_target` empty, a connector refused without the network setting;
 - configuration parsing; local mode unchanged (no sandbox error for the same inputs).
 
-## Wired into `bicraft-cli serve` (2026-10-26)
+## In `bicraft-cli serve`
 
 `HttpConfig::session(dir)` (`crates/mcp/src/http.rs`) builds each workspace's session with
 `Session::server(ServerConfig::new(dir)?.allow_network(..))` and the caps below: the workspace
@@ -200,15 +210,14 @@ workspace folder must really be the server root's direct child named exactly as 
 (canonicalized: a link or junction named like a workspace that points to another workspace or
 outside the root, or another spelling of an id on a case-insensitive file system, is answered
 404). Network access follows `bicraft-cli serve --allow-network` or `BICRAFT_SERVER_NETWORK` (default
-off; the operator may enable the Databricks refresh). Over HTTP, `list_commands` and `tools/list`
+off). Over HTTP, `list_commands` and `tools/list`
 hide denied commands and calling one anyway returns the policy error. The stdio server and the
 CLI keep local sessions. Tests: `crates/mcp/tests/http.rs` (absolute paths, `..`, link escape,
 render output, batch, cross-workspace access, workspace alias links, denied command hidden and
 refused, Databricks refresh with the network setting off and on).
 
-Since the authentication lot (`docs/auth.md`), every request to a workspace is authenticated
-before the workspace folder is looked up, and the ACL decides which workspaces an identity may
-open (a closed one answers 404 like a missing one). The sandbox is unchanged: authentication says
+Every request to a workspace is authenticated ([auth.md](auth.md)) before the workspace folder is looked
+up, and the ACL decides which workspaces an identity may open (a closed one answers 404 like a missing one). Authentication says
 *who* may reach a workspace, the sandbox keeps every caller inside it.
 Each command's policy also carries an `effect` (`Effect::Mutating` by default, `ReadOnly`,
 `Opens`) that decides what a caller with a `reader` grant may run (`docs/auth.md` "Roles";
@@ -231,8 +240,8 @@ on itself (a deletion removes the link, an upload replaces it), never followed. 
 
 Over HTTP no answer names a server folder: tool results, tool errors, JSON-RPC and file-route
 errors and the viewer's snapshots carry paths relative to the workspace, as clients give them.
-The engine keeps reporting resolved paths (the CLI and stdio MCP, local mode, are unchanged:
-absolute paths are what a local user wants); the HTTP layer rewrites every string of an answer
+The engine itself reports resolved paths (the CLI and stdio MCP give absolute paths, which is
+what a local user wants); the HTTP layer rewrites every string of an answer
 (`crates/mcp/src/http/paths.rs`): the workspace folder in each spelling it can take (as given,
 canonical, without Windows' verbatim `\?\` prefix, with either separator) followed by a separator
 is removed, the folder alone becomes `.`, and the server root is removed the same way where a
@@ -248,7 +257,7 @@ answer containing the server's folder.
 written and the answer carries the file (`name`, `media_type`, `data` in base64, at most
 64 MB). Their policy is read-only unless `out` (`docs/auth.md`, "Roles"), so a reader may run
 them over MCP without `out`, never into the workspace; with `out` they write under the
-workspace root and are editor-only, as before.
+workspace root and are editor-only.
 
 The viewer page (`/w/<id>/view/`) offers a visual's More options › Export data and the page
 bar's Export to PDF to editors and readers. The page posts `{action: "export_data" |
@@ -344,9 +353,46 @@ a state of their own, so two readers never share a window. Test
 different slicer selections read different windows of the same table, the editor's state
 unchanged.
 
+## Where the connectors connect (2026-12-23)
+
+An editor's Power Query connects from the server, not from the editor's machine. With
+`--allow-network`, a connector therefore does not connect to:
+
+- the machine that serves: loopback, `0.0.0.0/8`, and every address of its own interfaces;
+- its link: `169.254.0.0/16`, `fe80::/10`, multicast and broadcast;
+- its cloud's metadata service, which hands out the machine's credentials: `169.254.169.254` (in the
+  link's range) and the addresses the providers document outside it (`crates/data/src/reach.rs`
+  cites each page).
+
+The machine's other ports, a sidecar, or an auth proxy's way in would take such a query for the
+server itself. The rule holds for every connector and every protocol (HTTP, the databases' own, the
+SQL Server Browser's port lookup), for a redirect as for the first request, and for an IPv4 address
+written in IPv6. It is checked on the addresses the name resolved to, and only those are connected
+to, so a name cannot resolve twice to two different places. The refusal says so and names the flag.
+
+**What the operator allows.** A database on the same machine is named with `--connect-near IP:PORT`
+(repeatable; an address and a port, not a name), which `bicraft-cli serve` takes together with
+`--allow-network`. The rule belongs to the process: it is set when `HttpServer::start` starts a
+server with the network allowed (`HttpConfig::connect_near`), and never by the desktop app, the
+command line or the MCP server on stdio, whose queries are their own user's.
+
+**What it leaves to the network.** Private addresses are not refused: that is where a company's
+databases are. Nor can a machine recognize itself behind an address that is not its own, such as the
+Service or the ingress in front of it. A `NetworkPolicy` or a firewall that lets the server out to
+its data sources only covers both ([kubernetes.md](kubernetes.md)).
+
+**Through a proxy** the rule holds as well: the proxy is asked for the address the server checked, not for the
+name, unless the operator says that the proxy keeps to the rule itself (`--proxy-resolves`; [proxy.md](proxy.md#on-a-server)).
+
+A new connector takes its HTTP client from `bicraft_data::reach::http_agent` and its sockets from
+`bicraft_data::wire::tcp`: a test reads the connectors' sources and fails on any other. Tests:
+`crates/mcp/tests/http_reach.rs` (over real sockets: the server's own port with a proxy's identity
+header, other ports, the link, a redirect, each protocol, and what the operator allows) and
+`crates/data/src/reach.rs`.
+
 ## Caps (2026-12-11)
 
-`bicraft-cli serve` refuses work over three limits, each with an error that names the cap and the
+`bicraft-cli serve` refuses work over these limits, each with an error that names the cap and the
 flag (security item 3 of `docs/web-deployment.md`):
 
 | Cap | Default | Flag | Over it |
@@ -354,15 +400,62 @@ flag (security item 3 of `docs/web-deployment.md`):
 | Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else three quarters of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
 | DAX query timeout: the longest `timeout_ms` of `dax.evaluate` (and the tools over it) | 120 s | `--max-dax-timeout SECS` (1 to 600) | ``"`timeout_ms` 600000 is over this server's cap of 120000 ms (bicraft-cli serve --max-dax-timeout); ask for 120000 or less"``; without `timeout_ms` a query gets the engine's default or the cap, whichever is shorter |
 | Batch length: the commands of one `batch` tool call | 500 | `--max-batch N` | the whole batch is refused before any step runs (`nothing ran: split it`) |
+| Time of a call: one command, or a whole `batch`, over MCP, or an export or an interaction of a viewer (2026-12-24) | 600 s | `--max-command-time SECS` (1 to 86400) | the call is stopped and fails, naming the flag; the files are as they were, and the workspace answers the next caller ("The time of a call") |
+| Time of a call that runs `model.refresh` or `model.refresh_schema`: it waits for the sources (2026-12-24) | 7200 s | `--max-refresh-time SECS` | the same; the data of the last refresh is kept |
+| Storage of a workspace (2026-12-24) | none: what the disk holds | `--workspace-quota SIZE` (`20G`; `none`) | an upload is refused by its length (507), an export or a copy whole; the open file can still be saved ("The storage of a workspace") |
 
-The startup log says the three values and where the memory limit came from. The caps live in the
-session's `ServerConfig` (`max_dax_timeout_ms`, `max_batch_steps`; `ServerConfig::dax_timeout_cap`,
+The memory limit covers what callers make the server build, too: what a DAX query or a Power
+Query evaluation allocates counts against it as it grows (a query is refused, the server goes on), the
+parts of a package held in memory take a quarter of it at most, and the texts of a model and a report
+half of it once read. Attacks and tests: [server-attacks.md](server-attacks.md).
+
+The startup log says the values and where the memory limit came from. The caps live in the
+session's `ServerConfig` (`max_dax_timeout_ms`, `max_batch_steps`, `max_time`, `with_quota`; `ServerConfig::dax_timeout_cap`,
 `batch_cap`), so a local session (the CLI, stdio MCP) has none. The library's
 `HttpConfig::default()` caps DAX at the command's own maximum (600 s); `bicraft-cli serve` always
 sets its cap, 120 s unless `--max-dax-timeout` says otherwise. Tests:
 `server_caps_on_dax_timeouts_and_batches` (`crates/mcp/tests/http_viewer.rs`, over real sockets) and
 `server_caps_and_limits` (`apps/bicraft-cli/src/serve_cmd.rs`: flags, the memory limit's sources and
 refusals).
+
+### The time of a call (2026-12-24)
+
+The clock starts with the outermost command, so the steps of a batch share one call's time. Work is
+stopped where it already looked whether its caller had left, between the pages and visuals of a render,
+the rules of an analysis, the columns and chunks of a file being written, the steps of a Power Query
+evaluation, and inside a connector's wait for its source, the opening of its connection included. Whatever does not look in time is caught at the
+end: no file takes its place once the time is over, and an answer that may lack what there was no time
+for is not given. A command that had finished its edit keeps it. A call can therefore run somewhat past
+its time, by the longest piece of work between two looks.
+
+Give refreshes the time your slowest source needs: Power BI's own service stops a refresh after 2 hours on
+shared capacity ([data refresh](https://learn.microsoft.com/en-us/power-bi/connect-data/refresh-data)),
+which is the default here. A client that waits for a plain JSON answer, and any proxy in front, must
+allow the longest call in silence; one that asks for an event stream gets a keepalive every 15 s.
+
+### The storage of a workspace (2026-12-24)
+
+What counts is everything in the workspace's folder (uploads in flight, projects, exports, the data a
+refresh keeps in `.pbi`, the `.bak` of the last save) and its recovery journals and copies
+(`--recovery-dir`); each file and folder for 4 KiB at least, and 200,000 of them fill any quota.
+
+- **From 80 %** the answers to uploads (`warning`) and to commands that write a file (`warnings`) say so,
+  and the server's log says it once per workspace, then once more when it is full. `GET …/files/` gives
+  `storage: {used, quota}`, and `/metrics`, with `--metrics-workspace-label`,
+  `bicraft_workspace_storage_bytes`.
+- **When it is full**, uploads (507, before a byte of the body is read; an archive as soon as what it
+  holds does not fit), exports, copies, new projects and the rows a refresh would add are refused
+  whole, and unsaved edits are no longer copied for recovery. A replacement needs only what it adds.
+- **The open file can be saved** past the quota, whole, as long as the rest of the workspace is within it, and
+  always when the save adds nothing. So a workspace holds its quota and one open file at most.
+
+Choose a quota below the size of the volume: a file is written beside the one it replaces, so a save
+needs the size of the largest file free on the disk itself. Spill files and the temporary copies of a
+download go to the process's temporary folder, outside the quota: give that folder a size of its own (the
+Helm charts do, `spill.sizeLimit` and the class's `spillSize`).
+
+Code: `crates/env/src/quota.rs`, `crates/env/src/deadline.rs`, `crates/engine/src/server_limits.rs`; tests:
+`crates/mcp/tests/http_attack/limits.rs`.
 
 ## Read-only servers (2026-12-12)
 

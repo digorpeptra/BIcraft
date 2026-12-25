@@ -11,6 +11,7 @@ use crate::binding::Binding;
 use crate::introspect::{Answer, IntrospectionConfig, Introspector};
 use crate::jwk::{self, Alg, Jwk};
 use crate::jwt::{self, JwtError, Parsed};
+use crate::logout::{self, Ended, EndedList, ProviderSession};
 use crate::{Identity, Secret, Source};
 
 /// Largest discovery or JWKS document read (bytes).
@@ -55,6 +56,12 @@ pub struct IssuerConfig {
     pub advertise: bool,
     /// Token introspection (RFC 7662) for this issuer's opaque access tokens (default none).
     pub introspection: Option<IntrospectionConfig>,
+    /// The client ids whose logout tokens the server takes from this issuer (OpenID Connect
+    /// Back-Channel Logout; default none: it takes none).
+    pub logout_clients: Vec<String>,
+    /// The certificates (DER) of the private authorities that sign this issuer's own (`ca_file`).
+    /// When there are some, the requests to this issuer trust them and no other authority.
+    pub ca: Vec<Vec<u8>>,
 }
 
 impl IssuerConfig {
@@ -78,6 +85,8 @@ impl IssuerConfig {
             jwks_min_refetch_secs: 30,
             advertise: true,
             introspection: None,
+            logout_clients: Vec::new(),
+            ca: Vec::new(),
         }
     }
 
@@ -176,6 +185,8 @@ struct KeyCache {
     /// The last failed refresh: an unreachable issuer is retried at most every
     /// `min(jwks_min_refetch_secs, 10)` seconds, not on every request.
     last_failure: Option<Instant>,
+    /// Why it failed, for the operator ([`Issuer::prefetch`]).
+    why: String,
 }
 
 /// An issuer at run time: its configuration and its key cache.
@@ -186,18 +197,45 @@ pub struct Issuer {
     loopback: ureq::Agent,
     /// The introspection client and its cache, when configured.
     pub introspector: Option<Introspector>,
+    ended: EndedList,
 }
 
-fn agent(https_only: bool) -> ureq::Agent {
-    ureq::Agent::config_builder()
+/// The certificates a PEM text holds, as DER.
+pub(crate) fn certificates(pem: &[u8]) -> Vec<Vec<u8>> {
+    ureq::tls::parse_pem(pem)
+        .filter_map(|item| match item {
+            Ok(ureq::tls::PemItem::Certificate(c)) => Some(c.der().to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How an issuer's certificate is checked: against `ca`, or, when it is empty, the bundled roots and
+/// the organization's own ([`bicraft_env::authority`]).
+pub(crate) fn tls(ca: &[Vec<u8>]) -> ureq::tls::TlsConfig {
+    let roots = if ca.is_empty() {
+        ureq::tls::RootCerts::WebPki
+    } else {
+        let certs: Vec<ureq::tls::Certificate<'static>> = ca
+            .iter()
+            .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
+            .collect();
+        ureq::tls::RootCerts::new_with_certs(&certs)
+    };
+    ureq::tls::TlsConfig::builder().root_certs(roots).build()
+}
+
+fn agent(https_only: bool, ca: &[Vec<u8>]) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .https_only(https_only)
         .max_redirects(if https_only { 3 } else { 0 })
         .proxy(None)
         .timeout_global(Some(FETCH_TIMEOUT))
+        .tls_config(tls(ca))
         .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+        .build();
+    bicraft_env::authority::http_agent(config)
 }
 
 impl Issuer {
@@ -207,70 +245,91 @@ impl Issuer {
                 jwks_uri: config.jwks_uri.clone(),
                 ..KeyCache::default()
             }),
-            introspector: config.introspection.clone().map(Introspector::new),
+            introspector: config
+                .introspection
+                .clone()
+                .map(|i| Introspector::new(i, &config.ca)),
+            https: agent(true, &config.ca),
+            loopback: agent(false, &[]),
+            ended: EndedList::default(),
             config,
-            https: agent(true),
-            loopback: agent(false),
         }
     }
 
-    /// GETs a JSON document (capped, 200 only).
-    fn fetch(&self, url: &str) -> Option<Value> {
+    /// GETs a JSON document (capped, 200 only); the error names the address and what went wrong.
+    fn fetch(&self, url: &str) -> Result<Value, String> {
         if !fetchable(url) {
-            return None;
+            return Err(format!("{url} is not an https address"));
         }
         let agent = if strip_scheme(url, "https://").is_some() {
             &self.https
         } else {
             &self.loopback
         };
-        let resp = agent.get(url).header("Accept", "application/json").call().ok()?;
+        let resp = agent
+            .get(url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
         if resp.status().as_u16() != 200 {
-            return None;
+            return Err(format!("{url} answered {}", resp.status().as_u16()));
         }
         let bytes = resp
             .into_body()
             .into_with_config()
             .limit(MAX_DOC_BYTES)
             .read_to_vec()
-            .ok()?;
-        serde_json::from_slice(&bytes).ok()
+            .map_err(|e| format!("{url}: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|_| format!("{url}: not JSON"))
     }
 
     /// The JWKS URL from the issuer's metadata: OpenID Connect discovery
     /// (`{issuer}/.well-known/openid-configuration`), then RFC 8414
     /// (`/.well-known/oauth-authorization-server{path}`). The document's `issuer` must be
     /// identical to the configured one.
-    fn discover(&self) -> Option<String> {
+    fn discover(&self) -> Result<String, String> {
         let issuer = &self.config.issuer;
         let base = issuer.trim_end_matches('/');
         let mut urls = vec![format!("{base}/.well-known/openid-configuration")];
         if let Some(rfc8414) = rfc8414_url(issuer) {
             urls.push(rfc8414);
         }
+        // the first address is the usual one: its failure is the one told
+        let mut why = None;
         for url in urls {
-            let Some(doc) = self.fetch(&url) else { continue };
-            if doc.get("issuer").and_then(Value::as_str) != Some(issuer.as_str()) {
-                continue;
-            }
-            if let Some(j) = doc.get("jwks_uri").and_then(Value::as_str)
-                && fetchable(j)
-            {
-                return Some(j.to_string());
-            }
+            let said = match self.fetch(&url) {
+                Err(e) => e,
+                Ok(doc) if doc.get("issuer").and_then(Value::as_str) != Some(issuer.as_str()) => {
+                    format!("{url} names another issuer")
+                }
+                Ok(doc) => match doc.get("jwks_uri").and_then(Value::as_str) {
+                    Some(j) if fetchable(j) => return Ok(j.to_string()),
+                    _ => format!("{url} gives no usable jwks_uri"),
+                },
+            };
+            why.get_or_insert(said);
         }
-        None
+        Err(why.unwrap_or_default())
     }
 
     /// Refreshes the cached keys (discovery first when needed). On failure the old keys stay.
     fn refresh(&self, cache: &mut KeyCache) -> bool {
-        if cache.jwks_uri.is_none() {
-            cache.jwks_uri = self.discover();
-        }
-        let doc = cache.jwks_uri.clone().and_then(|uri| self.fetch(&uri));
-        let Some(doc) = doc else {
-            cache.last_failure = Some(Instant::now());
-            return false;
+        let uri = match cache.jwks_uri.clone() {
+            Some(uri) => Ok(uri),
+            None => self.discover(),
+        };
+        let doc = uri.and_then(|uri| {
+            let doc = self.fetch(&uri);
+            cache.jwks_uri = Some(uri);
+            doc
+        });
+        let doc = match doc {
+            Ok(doc) => doc,
+            Err(why) => {
+                cache.last_failure = Some(Instant::now());
+                cache.why = why;
+                return false;
+            }
         };
         cache.keys = jwk::parse_set(&doc);
         cache.fetched = Some(Instant::now());
@@ -284,10 +343,16 @@ impl Issuer {
         cache.last_failure.is_none_or(|t| t.elapsed() >= backoff)
     }
 
-    /// Fetches the keys now (startup warm-up); whether keys are available.
-    pub fn prefetch(&self) -> bool {
+    /// Fetches the keys now (startup warm-up); why there are none.
+    pub fn prefetch(&self) -> Result<(), String> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        self.refresh(&mut cache) && !cache.keys.is_empty()
+        if !self.refresh(&mut cache) {
+            return Err(cache.why.clone());
+        }
+        if cache.keys.is_empty() {
+            return Err("the issuer publishes no usable key".into());
+        }
+        Ok(())
     }
 
     /// Verifies the signature of `parsed` with this issuer's keys.
@@ -347,13 +412,15 @@ impl Issuer {
 
     /// Validates a token whose unverified `iss` named this issuer: algorithm, signature, times,
     /// audience (one of `audiences`, or of the issuer's own list), required claims and the
-    /// certificate binding.
+    /// certificate binding. With the introspection's `jwt`, the issuer is then asked about the
+    /// token (`token`, the text `parsed` came from), and its answer's claims are the ones checked.
     pub fn validate(
         &self,
+        token: &str,
         parsed: &Parsed<'_>,
         audiences: &[String],
         binding: &Binding,
-    ) -> Result<Identity, JwtError> {
+    ) -> Result<(Identity, ProviderSession), JwtError> {
         let c = &self.config;
         let alg = jwt::algorithm(parsed, &c.algorithms)?;
         self.verify_signature(parsed, alg)?;
@@ -361,9 +428,15 @@ impl Issuer {
         if claims.get("iss").and_then(Value::as_str) != Some(c.issuer.as_str()) {
             return Err(JwtError::UnknownIssuer);
         }
-        let leeway = i64::try_from(c.leeway_secs).unwrap_or(300);
-        jwt::check_times(claims, now_secs(), leeway)?;
-        self.check_claims(claims, audiences, binding)
+        jwt::check_times(claims, now_secs(), self.leeway())?;
+        match self.introspector.as_ref().filter(|i| i.config.jwt) {
+            None => self.check_claims(claims, audiences, binding),
+            Some(i) => self.check_answer(i.introspect(token), Some(claims), audiences, binding),
+        }
+    }
+
+    fn leeway(&self) -> i64 {
+        i64::try_from(self.config.leeway_secs).unwrap_or(300)
     }
 
     /// An opaque token's identity through the issuer's introspection endpoint (RFC 7662): `None`
@@ -375,38 +448,52 @@ impl Issuer {
         token: &str,
         audiences: &[String],
         binding: &Binding,
-    ) -> Option<Result<Identity, JwtError>> {
+    ) -> Option<Result<(Identity, ProviderSession), JwtError>> {
         let i = self.introspector.as_ref()?;
-        Some(match i.introspect(token) {
-            None => Err(JwtError::IntrospectionFailed),
-            Some(Answer::Inactive) => Err(JwtError::Inactive),
-            Some(Answer::Active(claims)) => {
-                let c = &self.config;
-                if claims
-                    .get("iss")
-                    .is_some_and(|v| v.as_str() != Some(c.issuer.as_str()))
-                {
-                    return Some(Err(JwtError::UnknownIssuer));
-                }
-                let leeway = i64::try_from(c.leeway_secs).unwrap_or(300);
-                if claims.contains_key("exp")
-                    && let Err(e) = jwt::check_times(&claims, now_secs(), leeway)
-                {
-                    return Some(Err(e));
-                }
-                self.check_claims(&claims, audiences, binding)
+        Some(self.check_answer(i.introspect(token), None, audiences, binding))
+    }
+
+    /// Checks an introspection answer. `signed` holds the claims of a JWT whose signature was
+    /// verified: they stand where the answer is silent (its members are optional, RFC 7662 §2.2),
+    /// and the JWT's own certificate binding always holds.
+    fn check_answer(
+        &self,
+        answer: Option<Answer>,
+        signed: Option<&Map<String, Value>>,
+        audiences: &[String],
+        binding: &Binding,
+    ) -> Result<(Identity, ProviderSession), JwtError> {
+        let mut claims = match answer {
+            None => return Err(JwtError::IntrospectionFailed),
+            Some(Answer::Inactive) => return Err(JwtError::Inactive),
+            Some(Answer::Active(claims)) => claims,
+        };
+        if claims
+            .get("iss")
+            .is_some_and(|v| v.as_str() != Some(self.config.issuer.as_str()))
+        {
+            return Err(JwtError::UnknownIssuer);
+        }
+        if claims.contains_key("exp") {
+            jwt::check_times(&claims, now_secs(), self.leeway())?;
+        }
+        for (name, value) in signed.into_iter().flatten() {
+            if name == "cnf" || !claims.contains_key(name) {
+                claims.insert(name.clone(), value.clone());
             }
-        })
+        }
+        self.check_claims(&claims, audiences, binding)
     }
 
     /// The audience (one of `audiences`, or of the issuer's own list), the required claims and the
-    /// certificate binding of validated claims, then the identity they name.
+    /// certificate binding of validated claims, then the identity they name and its session at the
+    /// issuer, which has not ended ([`Issuer::logout`]).
     fn check_claims(
         &self,
         claims: &Map<String, Value>,
         audiences: &[String],
         binding: &Binding,
-    ) -> Result<Identity, JwtError> {
+    ) -> Result<(Identity, ProviderSession), JwtError> {
         let c = &self.config;
         let aud = jwt::audiences(claims);
         let accepted =
@@ -420,7 +507,34 @@ impl Issuer {
             }
         }
         binding.check(claims)?;
-        Ok(self.identity(claims))
+        if logout::is_logout(claims) {
+            return Err(JwtError::Logout);
+        }
+        let session = ProviderSession::of(&c.issuer, claims);
+        if self.ended.holds(&session) {
+            return Err(JwtError::Inactive);
+        }
+        Ok((self.identity(claims), session))
+    }
+
+    /// Whether `s` ended by a logout token since the server started.
+    pub fn has_ended(&self, s: &ProviderSession) -> bool {
+        self.ended.holds(s)
+    }
+
+    /// Takes a logout token whose unverified `iss` named this issuer: the tokens of the session it
+    /// ends are refused from now on.
+    pub fn logout(&self, parsed: &Parsed<'_>) -> Result<Ended, JwtError> {
+        let c = &self.config;
+        if c.logout_clients.is_empty() {
+            return Err(JwtError::UnknownIssuer);
+        }
+        let alg = jwt::algorithm(parsed, &c.algorithms)?;
+        self.verify_signature(parsed, alg)?;
+        jwt::check_times(&parsed.claims, now_secs(), self.leeway())?;
+        let ended = logout::check(&c.issuer, &c.logout_clients, &parsed.claims)?;
+        self.ended.add(ended.clone());
+        Ok(ended)
     }
 
     fn identity(&self, claims: &Map<String, Value>) -> Identity {

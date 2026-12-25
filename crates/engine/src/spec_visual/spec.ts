@@ -10,14 +10,15 @@ import { DIRECTIONS, mirror, turned } from "./runtime/direction";
 import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { cultureOf, langOf, word } from "./runtime/strings";
 import { Ink, inked } from "./runtime/contrast";
+import { nothing, roomOver, sayCuts, sayEmpty, unread, whyEmpty, withRows } from "./runtime/cuts";
 import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
-import { Look, PALETTES, PRESETS, bar, clipTo, dim, dot, lookOf, minimal, part, pushCard, radius, swatch, tile, valueLabel, widthUnits } from "./runtime/style";
+import { Look, PALETTES, PRESETS, bar, clipTo, dim, dot, estW, lookOf, minimal, part, pushCard, radius, swatch, tile, valueLabel, widthUnits } from "./runtime/style";
 
 export const SPEC_VERSION = 1;
 export const MAX_SPEC_BYTES = 32 * 1024;
 const MAX_MARKS = 16;
 const MAX_VALUES = 16;
-const MAX_ROWS = 1000;
+export const MAX_ROWS = 1000;
 const MAX_PALETTE = 32;
 const MAX_TEXT = 200;
 const MARK_TYPES = ["bar", "line", "point", "area", "text", "rule", "rect"];
@@ -129,7 +130,21 @@ export interface SpecData {
     legendFirst?: number;
     /** Each value's own format string, when its measure's is dynamic, by value column then row; absent or empty without one. */
     formats?: (string | null)[][];
+    /** How many rows are read, and of how many when that is known, when some are not. */
+    unread?: number[] | null;
 }
+
+/** A number short enough for an axis or a label, as `lang`'s culture writes it: in thousands from 10,000, in millions or billions with its suffix (`1.5M`, `1,5 Mio.`; one decimal when not whole), else with `d` decimals (null: 0 or 2, as fmtAuto). */
+export function compact(v: number, d: number | null, lang: string): string {
+    const a = Math.abs(v);
+    const u = a >= 1e9 ? 1e9 : a >= 1e6 ? 1e6 : a >= 1e4 ? 1e3 : 1;
+    if (u === 1) {
+        return numText(v, d, 1, lang);
+    }
+    const x = v / u;
+    return numText(v, Math.abs(x - Math.floor(x)) < 1e-9 ? 0 : 1, u, lang);
+}
+
 /** What a layout says besides its primitives and points: the legend whose entries overflow its row. */
 export interface Extra { legend?: LegendView | null; }
 export type Prim = { [key: string]: any };
@@ -721,6 +736,9 @@ export function dataFromJson(v: any): SpecData {
     const highlights = v && Array.isArray(v.highlights)
         ? v.highlights.slice(0, MAX_VALUES).map((c: any) => (Array.isArray(c) ? c.slice(0, MAX_ROWS).map(numCell) : []))
         : [];
+    // the rows given: the longest column's
+    const columns: any[] = [v ? v.categories : null].concat(v && Array.isArray(v.values) ? v.values : []);
+    const given = columns.reduce((a, c) => (Array.isArray(c) && c.length > a.length ? c : a), []);
     const name = (x: any) => (typeof x === "string" ? clip(x, MAX_TEXT) : "");
     const names = v && Array.isArray(v.names) ? v.names.slice(0, MAX_VALUES).map(name) : [];
     const facets = v && Array.isArray(v.facets) ? v.facets.slice(0, MAX_ROWS).map(catFromJson) : [];
@@ -730,7 +748,7 @@ export function dataFromJson(v: any): SpecData {
     const formats = someTexts(v && Array.isArray(v.formats)
         ? v.formats.slice(0, MAX_VALUES).map((c: any) => (Array.isArray(c) ? c.slice(0, MAX_ROWS).map(textCell) : []))
         : []);
-    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), locale: v && typeof v.locale === "string" ? v.locale : "", catName: name(v ? v.categoryName : ""), names, facets, texts, formats, legendFirst: legendFirst(v ? v.legendFirst : 0) };
+    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), locale: v && typeof v.locale === "string" ? v.locale : "", catName: name(v ? v.categoryName : ""), names, facets, texts, formats, legendFirst: legendFirst(v ? v.legendFirst : 0), unread: unread({ rows: given, unread: v ? v.unread : null }, MAX_ROWS) };
 }
 
 /** A format string as the layout reads it (its first 200 characters). */
@@ -1616,6 +1634,12 @@ export function resolve(spec: Spec, data: SpecData, pal: string[]): { spec: Spec
     return { spec: Object.assign({}, spec, { marks, x, y, y2, legend: lg !== null ? lg : spec.legend }), hidden };
 }
 
+/** Whether a value axis's labels, written in full, pass the 36 px beside the plot and the padding before them: they are then written short (`10bn`). */
+function tooWide(ticks: number[], d: number, lang: string, size: number, tick: number): boolean {
+    const room = (40 * size) / tick;
+    return ticks.some((v) => est(numText(v, d, 1, lang), size) > room);
+}
+
 /** The line saying how many bound measures the spec leaves undrawn. */
 function noticeText(hidden: number, cols: number, lang: string): string {
     return word(lang, "{0} of {1} measures not drawn: the spec does not read them", hidden, cols);
@@ -1629,7 +1653,25 @@ function noticeText(hidden: number, cols: number, lang: string): string {
  */
 export function layout(given: Spec, data: SpecData, w: number, h: number, hits?: Hit[], theme?: any, extra?: Extra): Prim[] {
     const more: Extra = extra || {};
-    const out = laidOut(given, data, w, h, hits, theme, more);
+    // the rows not read are said on a line under the drawing
+    const cuts = withRows([], data.unread);
+    if (rows(data) === 0) {
+        nothing(cuts, false);
+    }
+    const room = roomOver(cuts, h);
+    const out = laidOut(given, data, w, room, hits, theme, more);
+    const k = lookOf(given.style, theme);
+    if (room < h) {
+        sayCuts(cuts, out, k, data.lang, w, h);
+    }
+    const why = whyEmpty(cuts);
+    if (why !== null) {
+        // no row: the visual says so rather than draw an axis of nothing
+        out.length = 0;
+        (hits || []).length = 0;
+        more.legend = null;
+    }
+    sayEmpty(why, out, k, data.lang, w, h);
     if (!turned(given.style && given.style.direction, data.locale)) {
         return out;
     }
@@ -2092,8 +2134,9 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         const ty = spec.text.y || {};
         const u = percent ? 1 : unitOf(typeof ty.units === "number" ? ty.units : null, Math.max(Math.abs(f.y.lo), Math.abs(f.y.hi)));
         const d = typeof ty.decimals === "number" ? ty.decimals : tickDecimals(f.y.step / u);
+        const short = !percent && typeof ty.units !== "number" && tooWide(f.y.ticks, d, data.lang, TY.size, tick);
         for (const t of f.y.ticks) {
-            let s = numText(t, d, u, data.lang);
+            let s = short ? compact(t, null, data.lang) : numText(t, d, u, data.lang);
             if (percent) {
                 s = percentText(s, data.lang);
             }
@@ -2104,8 +2147,9 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         const ty = spec.text.y || {};
         const u = unitOf(typeof ty.units === "number" ? ty.units : null, Math.max(Math.abs(y2dom.lo), Math.abs(y2dom.hi)));
         const d = typeof ty.decimals === "number" ? ty.decimals : tickDecimals(y2dom.step / u);
+        const short = typeof ty.units !== "number" && tooWide(y2dom.ticks, d, data.lang, TY.size, tick);
         for (const t of y2dom.ticks) {
-            out.push(styled(text(right + 4, f.ysIn(y2dom, t), numText(t, d, u, data.lang), TY.size, TY.color, "start", 0), TY));
+            out.push(styled(text(right + 4, f.ysIn(y2dom, t), short ? compact(t, null, data.lang) : numText(t, d, u, data.lang), TY.size, TY.color, "start", 0), TY));
         }
     }
     if (spec.x.axis) {
@@ -2447,6 +2491,11 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
     const label = (i: number, x: number, y: number, side: string, gap: number) => {
         const s = f.labelText(m, i);
         if (s !== null) {
+            // the label of a mark at the right end stays inside the visual
+            if (side === "n" || side === "s") {
+                const half = estW(s, tl.size) / 2 + (f.look.pills ? 5 : 0);
+                x = Math.min(x, Math.max(f.right + 8 - half, half));
+            }
             const ps: Prim[] = [];
             const t = valueLabel(ps, f.look, x, y, s, side, gap, tl.size);
             if (tl.color !== "") {

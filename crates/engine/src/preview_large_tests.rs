@@ -1,0 +1,488 @@
+//! Results past the rows the engine writes one by one (G165): tables, matrices and charts of more
+//! rows give, window by window, the values, the order, the calculations and what dresses their
+//! rows that a smaller result gives, and what is past the rows read is said. The caps are lowered
+//! by the tests' own switches (`visual_rows::set_caps`).
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::grid_tests::{add, model, run};
+use crate::Session;
+use crate::visual_rows::set_caps;
+
+/// The rows of the tests' table: past the 1,000 the lowered cap writes, and the snapshot's.
+const ROWS: usize = 3_000;
+
+/// [`super::grid_tests::model`] on page `Main`, with `Sales[Key]` (a text per row), `[Marked]` (a
+/// measure whose format depends on its value) and the bounds of error bars.
+fn sales() -> Session {
+    let mut s = model(ROWS);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let marked = r##"IF(SUM(Sales[Qty]) > 6, "0.00", "#,0"" u""")"##;
+    for (id, p) in [
+        ("page.rename", json!({"page": page, "display_name": "Main"})),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Key", "data_type": "string",
+                   "expression": "\"K\" & FORMAT(Sales[Id], \"0000\")"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Marked", "expression": "SUM(Sales[Qty])"}),
+        ),
+        (
+            "measure.set",
+            json!({"name": "Marked", "format_string_definition": marked}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Low", "expression": "[Units] - 1"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "High", "expression": "[Units] * 2"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    s
+}
+
+/// A visual to compare: its type, its fields (`role: field`) and the commands run on it.
+struct Case {
+    kind: &'static str,
+    fields: &'static [(&'static str, &'static str)],
+    steps: Vec<(&'static str, Value)>,
+}
+
+fn case(
+    kind: &'static str,
+    fields: &'static [(&'static str, &'static str)],
+    steps: Vec<(&'static str, Value)>,
+) -> Case {
+    Case { kind, fields, steps }
+}
+
+/// Adds `c` to page `Main`: its name.
+fn made(s: &mut Session, c: &Case) -> String {
+    let fields: Vec<Value> = c
+        .fields
+        .iter()
+        .map(|(r, f)| json!({"role": r, "field": f}))
+        .collect();
+    let v = add(s, "Main", c.kind, json!(fields));
+    for (id, p) in &c.steps {
+        let mut p = p.clone();
+        p["page"] = json!("Main");
+        p["visual"] = json!(v);
+        run(s, id, p);
+    }
+    v
+}
+
+fn window(s: &mut Session, v: &str, offset: usize, limit: usize) -> Value {
+    let p = json!({"page": "Main", "visual": v, "offset": offset, "limit": limit});
+    run(s, "visual.rows", p)["data"].clone()
+}
+
+const LEAVES: [(&str, &str); 3] = [
+    ("Rows", "Product[Category]"),
+    ("Rows", "Sales[Id]"),
+    ("Values", "[Units]"),
+];
+
+fn expanded(mut steps: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
+    steps.insert(0, ("visual.expand", json!({"all": true})));
+    steps
+}
+
+fn calculation(name: &str, e: &str) -> (&'static str, Value) {
+    ("visual.calculation.add", json!({"name": name, "expression": e}))
+}
+
+fn share(role: &str, index: usize, of: &str) -> (&'static str, Value) {
+    (
+        "visual.show_value_as",
+        json!({"role": role, "index": index, "as": of}),
+    )
+}
+
+fn format(target: &str, series: &str, rule: Value) -> (&'static str, Value) {
+    let more = (target == "background").then_some("values_and_totals");
+    let p = json!({"target": target, "series": series, "rule": rule, "apply_to": more});
+    ("visual.conditional", p)
+}
+
+fn scale(field: &str) -> Value {
+    json!({"gradient": {"field": field, "min": "#ffffff", "mid": "#ffff00", "max": "#ff0000"}})
+}
+
+fn cases() -> Vec<Case> {
+    let bars = json!({"data_bars": {"positive": "#118dff", "negative": "#ff0000"}});
+    let icons = json!({"icons": {"field": "[Units]", "preset": "traffic", "thresholds": [3, 6]}});
+    let rules =
+        json!({"rules": {"field": "[Units]", "cases": [{"op": ">", "value": 5, "color": "#00ff00"}]}});
+    let grand = "percent_of_grand_total";
+    vec![
+        case("pivotTable", &LEAVES, expanded(vec![])),
+        // one member open, which the report spells otherwise than the model
+        case(
+            "pivotTable",
+            &LEAVES,
+            vec![("visual.expand", json!({"path": ["c2"]}))],
+        ),
+        case(
+            "pivotTable",
+            &[
+                ("Rows", "Product[Product]"),
+                ("Rows", "Sales[Id]"),
+                ("Columns", "Sales[Region]"),
+                ("Values", "[Units]"),
+                ("Values", "[Total]"),
+            ],
+            expanded(vec![
+                share("Values", 0, "percent_of_row_total"),
+                share("Values", 1, "percent_of_column_total"),
+            ]),
+        ),
+        case("pivotTable", &LEAVES, expanded(vec![share("Values", 0, grand)])),
+        case(
+            "pivotTable",
+            &LEAVES,
+            expanded(vec![
+                calculation("Running", "RUNNINGSUM([Units], ROWS, HIGHESTPARENT)"),
+                calculation("Of parent", "DIVIDE([Units], COLLAPSE([Units], ROWS))"),
+                calculation("Before", "PREVIOUS([Units])"),
+            ]),
+        ),
+        case(
+            "pivotTable",
+            &[
+                ("Rows", "Product[Category]"),
+                ("Rows", "Sales[Id]"),
+                ("Values", "[Units]"),
+                ("Values", "[Total]"),
+                ("Values", "[Marked]"),
+            ],
+            expanded(vec![
+                format("background", "[Total]", scale("[Total]")),
+                format("data_bars", "[Units]", bars.clone()),
+                format("icon", "[Marked]", icons.clone()),
+            ]),
+        ),
+        case(
+            "tableEx",
+            &[
+                ("Values", "Sales[Id]"),
+                ("Values", "Product[Category]"),
+                ("Values", "[Units]"),
+                ("Values", "[Marked]"),
+                ("Values", "[Total]"),
+            ],
+            vec![
+                share("Values", 4, grand),
+                calculation("Running", "RUNNINGSUM([Units])"),
+                calculation("Mean", "MOVINGAVERAGE([Units], 5)"),
+                calculation("Place", "RANK(DENSE, ORDERBY([Units], DESC))"),
+                format("background", "[Marked]", scale("[Units]")),
+                format("font_color", "[Units]", rules),
+                format("data_bars", "[Units]", bars),
+                format("icon", "[Marked]", icons),
+                (
+                    "visual.set_sort",
+                    json!({"field": "[Units]", "direction": "desc"}),
+                ),
+            ],
+        ),
+        case(
+            "clusteredColumnChart",
+            &[("Category", "Sales[Key]"), ("Y", "[Units]")],
+            vec![
+                format("data_color", "[Units]", scale("[Total]")),
+                (
+                    "visual.analytics",
+                    json!({"lines": [{"kind": "average"}, {"kind": "percentile", "percentile": 90},
+                                      {"kind": "error_bars", "measure": "[Units]", "upper": "[High]", "lower": "[Low]"}]}),
+                ),
+            ],
+        ),
+        case(
+            "barChart",
+            &[
+                ("Category", "Sales[Key]"),
+                ("Series", "Sales[Region]"),
+                ("Y", "[Marked]"),
+            ],
+            vec![share("Y", 0, grand)],
+        ),
+        case(
+            "columnChart",
+            &[("Category", "Sales[Key]"), ("Y", "[Units]"), ("Y", "[Total]")],
+            vec![calculation("Running", "RUNNINGSUM([Units])")],
+        ),
+        case(
+            "lineChart",
+            &[
+                ("Category", "Product[Product]"),
+                ("Category", "Sales[Key]"),
+                ("Y", "[Units]"),
+            ],
+            vec![],
+        ),
+        case(
+            "columnChart",
+            &[("Category", "Sales[Region]"), ("Y", "[Units]")],
+            vec![("visual.small_multiples", json!({"field": "Sales[Key]"}))],
+        ),
+        case(
+            "waterfallChart",
+            &[
+                ("Category", "Sales[Key]"),
+                ("Breakdown", "Sales[Region]"),
+                ("Y", "[Units]"),
+            ],
+            vec![],
+        ),
+        case(
+            "lineChart",
+            &[
+                ("Category", "Sales[Id]"),
+                ("Series", "Sales[Region]"),
+                ("Y", "[Units]"),
+            ],
+            vec![],
+        ),
+        case(
+            "slicer",
+            &[("Values", "Sales[Key]"), ("Values", "Sales[Region]")],
+            vec![],
+        ),
+    ]
+}
+
+/// Every kind of visual read in windows gives the same windows from a result held as columns past
+/// the rows written one by one as from the smaller result written: rows, order, totals and
+/// subtotals, percentages, visual calculations, conditional and dynamic formats, error bars and
+/// lines. Written, the windows past the cap were refused.
+#[test]
+fn results_past_the_rows_written_give_the_windows_of_a_smaller_one() {
+    let mut s = sales();
+    let mut refused = 0;
+    let mut other: Vec<String> = Vec::new();
+    let all = cases();
+    for (k, c) in all.iter().enumerate() {
+        let v = made(&mut s, c);
+        for (offset, limit) in [(0, 40), (990, 60), (1_700, 1_000), (2_980, 50), (50_000, 5)] {
+            let mut read = |columns: bool, caps: (Option<usize>, Option<usize>)| {
+                super::columns::set_columns_off(!columns);
+                set_caps(caps.0, caps.1);
+                let d = window(&mut s, &v, offset, limit);
+                super::columns::set_columns_off(false);
+                set_caps(None, None);
+                d
+            };
+            let written = read(false, (None, None));
+            let held = read(true, (Some(10_000), Some(1_000)));
+            let past = read(false, (Some(1_000), Some(1_000)));
+            refused += usize::from(past["status"] != "ok" || past.get("unread").is_some());
+            // (the keys in one order; no style written is no style)
+            let text = |d: &Value| {
+                let d = d.as_object().into_iter().flatten();
+                let keys: BTreeMap<&String, &Value> = d
+                    .filter(|(k, v)| *k != "cell_styles" || **v != json!([]))
+                    .collect();
+                json!(keys).to_string()
+            };
+            let (a, b) = (text(&written), text(&held));
+            if written["status"] != "ok" || a != b {
+                let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+                let near = |t: &str| {
+                    t.chars()
+                        .skip(at.saturating_sub(60))
+                        .take(200)
+                        .collect::<String>()
+                };
+                other.push(format!(
+                    "{k} {} from {offset}, at {at}:\n  written {}\n  held    {}",
+                    c.kind,
+                    near(&a),
+                    near(&b)
+                ));
+            }
+        }
+    }
+    assert!(other.is_empty(), "{}", other.join("\n"));
+    assert!(refused > all.len(), "{refused}");
+}
+
+/// The texts and each visual's note of page `Main` as `report.render` draws it, with the visuals
+/// scrolled to `scroll`.
+fn drawn(s: &mut Session, scroll: Value) -> (Vec<String>, Vec<(String, String)>) {
+    let p = json!({"page": "Main", "text_dump": true, "system_fonts": false, "scroll": scroll});
+    let r = run(s, "report.render", p);
+    let list = |k: &str| r["pages"][0][k].as_array().cloned().unwrap_or_default();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let notes = list("visuals")
+        .iter()
+        .map(|v| (text(&v["name"]), text(&v["note"])))
+        .collect();
+    (list("texts").iter().map(|t| text(&t["t"])).collect(), notes)
+}
+
+/// A matrix, a chart or a table with visual calculations of more rows than are held is refused with
+/// the reason, and drawn from its first rows says so on itself and in its note.
+#[test]
+fn a_visual_refused_past_the_rows_held_says_so() {
+    let mut s = sales();
+    let chart = made(
+        &mut s,
+        &case(
+            "clusteredColumnChart",
+            &[("Category", "Sales[Key]"), ("Y", "[Units]")],
+            vec![],
+        ),
+    );
+    let matrix = made(&mut s, &case("pivotTable", &LEAVES, expanded(vec![])));
+    let sums = made(
+        &mut s,
+        &case(
+            "tableEx",
+            &[("Values", "Sales[Id]"), ("Values", "[Units]")],
+            vec![calculation("Running", "RUNNINGSUM([Units])")],
+        ),
+    );
+    let all = [&chart, &matrix, &sums];
+    let (texts, notes) = drawn(&mut s, json!({}));
+    assert!(
+        !texts.iter().any(|t| t.starts_with("First rows only")),
+        "{texts:?}"
+    );
+    assert!(notes.iter().all(|(_, n)| n.is_empty()), "{notes:?}");
+    set_caps(Some(2_000), Some(2_000));
+    for v in all {
+        for offset in [0, 1_500] {
+            let d = window(&mut s, v, offset, 1_000);
+            assert_eq!(d["status"], "unsupported", "{d}");
+            assert!(d["reason"].as_str().is_some_and(|r| !r.is_empty()), "{d}");
+        }
+    }
+    let (texts, notes) = drawn(&mut s, json!({}));
+    set_caps(None, None);
+    let note = |v: &String| notes.iter().find(|(n, _)| n == v).map_or("", |(_, t)| t);
+    for v in [&chart, &matrix] {
+        assert!(note(v).contains("only the first 1000 rows"), "{notes:?}");
+    }
+    let said = texts
+        .iter()
+        .filter(|t| t.starts_with("First rows only: 1,000"))
+        .count();
+    assert_eq!(said, 2, "{texts:?}");
+    // (it has no first rows either: none is right without the others)
+    assert!(note(&sums).contains("more than 2000 rows"), "{notes:?}");
+}
+
+/// A table of more rows than the evaluators hold is read up to the last row written, says so, and
+/// is drawn there wherever the reader scrolled past it.
+#[test]
+fn a_table_past_the_evaluators_is_read_up_to_the_rows_written() {
+    let mut s = model(60_000);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": page, "display_name": "Main"}),
+    );
+    let v = made(
+        &mut s,
+        &case(
+            "tableEx",
+            &[("Values", "Sales[Id]"), ("Values", "[Units]")],
+            vec![],
+        ),
+    );
+    super::set_cells_off(true);
+    set_caps(None, Some(3_000));
+    let [near, at, past] = [2_000, 2_600, 50_000].map(|offset| window(&mut s, &v, offset, 1_000));
+    let (texts, notes) = drawn(&mut s, json!({&v: 50_000}));
+    set_caps(None, None);
+    super::set_cells_off(false);
+    for d in [&near, &at, &past] {
+        assert_eq!(d["status"], "ok", "{d}");
+    }
+    let ids = |d: &Value| -> Vec<i64> {
+        let rows = d["rows"].as_array().into_iter().flatten();
+        rows.filter_map(|r| r[0].as_f64()).map(|n| n as i64).collect()
+    };
+    assert_eq!(ids(&near), (2_001..=3_000).collect::<Vec<_>>());
+    assert_eq!(ids(&at), (2_601..=3_000).collect::<Vec<_>>());
+    assert_eq!(ids(&past), Vec::<i64>::new());
+    for d in [&at, &past] {
+        assert_eq!(d["unread"]["from"], 3_000, "{}", d["unread"]);
+        assert!(
+            d["unread"]["why"].as_str().is_some_and(|w| !w.is_empty()),
+            "{}",
+            d["unread"]
+        );
+    }
+    assert!(texts.iter().any(|t| t.replace(',', "") == "3000"), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.starts_with("First rows only: 3,000")),
+        "{texts:?}"
+    );
+    assert!(
+        notes.iter().any(|(_, n)| n.contains("only the first 3000 rows")),
+        "{notes:?}"
+    );
+}
+
+/// A matrix window's subtotals keep the dynamic formats of their own rows: the first row of a window
+/// is not the first of the result.
+#[test]
+fn a_matrix_windows_subtotals_keep_their_own_formats() {
+    let mut s = sales();
+    let v = made(
+        &mut s,
+        &case(
+            "pivotTable",
+            &[
+                ("Rows", "Sales[Id]"),
+                ("Rows", "Sales[Region]"),
+                ("Values", "[Marked]"),
+            ],
+            expanded(vec![]),
+        ),
+    );
+    for columns in [true, false] {
+        super::columns::set_columns_off(!columns);
+        let d = window(&mut s, &v, 3_001, 40);
+        super::columns::set_columns_off(false);
+        let levels = d["subtotals"].as_array().cloned().unwrap_or_default();
+        let at = levels.iter().position(|l| l["rows"] == 1).unwrap();
+        let rows = levels[at]["data"].as_array().cloned().unwrap_or_default();
+        assert!(rows.len() >= 20, "{d}");
+        let formats = &d["formats"];
+        let of = |list: &Value| -> Vec<String> {
+            let texts = |i: &Value| formats["texts"][i.as_u64().unwrap() as usize].clone();
+            let list = list.as_array().into_iter().flatten();
+            list.map(|i| texts(i).as_str().unwrap().to_string()).collect()
+        };
+        let want = |rows: &[Value]| -> Vec<&str> {
+            let units = rows.iter().map(|r| r[2].as_f64().unwrap_or(f64::NAN));
+            units
+                .map(|u| if u > 6.0 { "0.00" } else { "#,0\" u\"" })
+                .collect()
+        };
+        let column = &formats["columns"][0];
+        assert_eq!(column["c"], 2, "{formats}");
+        let got = of(&column["subtotals"][at]);
+        assert_eq!(got, want(&rows), "columns {columns}: {rows:?}");
+        assert!(got.iter().any(|f| *f != got[0]), "one format only: {got:?}");
+        let leaves = d["rows"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            of(&column["rows"]),
+            want(&leaves),
+            "columns {columns}: {leaves:?}"
+        );
+    }
+}

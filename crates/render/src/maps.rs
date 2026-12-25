@@ -5,7 +5,7 @@
 //! - Map, filled map and Azure Maps: a Web Mercator base map (sea, parallels and meridians,
 //!   every country's land and borders in theme colours; for a region, the 1:50m countries, lakes,
 //!   admin-1 boundaries and city names) fitted to the data, marked "Made with Natural Earth".
-//!   Bubbles at Latitude and Longitude, or at the country, region or city a location names
+//!   Bubbles at Latitude and Longitude, or at the country, region, city or continent a location names
 //!   ([`crate::places`]: the column's data category, the levels above it and the legend settle
 //!   homonyms), sized by Size, coloured by Legend. A filled map fills the countries and regions
 //!   its locations name (Legend colours). The locations placed nowhere, and those that could be
@@ -25,12 +25,14 @@ use serde_json::Value;
 
 use crate::canvas::{Anchor, Canvas, Rgb};
 use crate::charts::{Bx, blank_visual, place_legend, tw, tx};
+use crate::continents;
 use crate::data::{Col, Ctx, Dataset, Fmt, Rc, arr, clip, fin, get, key_of, sk};
 use crate::geo::{self, Bounds};
 use crate::hits::{self, HitAction, HitShape, Point};
 use crate::inks::{Kind, tell_apart};
 use crate::places::{self, Answer, Beside, Meaning, Miss, Place};
-use crate::regions::regions;
+use crate::regions::{Nation, regions};
+use crate::towns::{City, towns};
 
 /// Map visual kinds (`render_kind`).
 pub(crate) const MAP_KINDS: &[&str] = &["mapBubble", "mapFilled", "mapAzure", "mapShape"];
@@ -41,6 +43,8 @@ const MAX_MARKS: usize = 5000;
 const MAX_HIT_POINTS: usize = 400;
 /// Most rings of one shape in a hit region.
 const MAX_HIT_RINGS: usize = 32;
+/// The same of a continent, a ring or more a country.
+const MAX_CONTINENT_RINGS: usize = 128;
 
 /// The map outline icon of an empty map.
 pub(crate) const ICON_MAP: &[&str] = &[
@@ -102,6 +106,22 @@ fn tip(ds: &Dataset, r: &[Value], skip: &[usize], ctx: &Ctx<'_>) -> Vec<(String,
         .collect()
 }
 
+/// The legend of a map: turned with its visual, whose places are not ([`crate::reads_rtl`]).
+fn map_legend(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    v: &Value,
+    f: &Fmt,
+    items: &[(String, Rgb)],
+    title: &str,
+    b: Bx,
+) -> (f32, f32) {
+    cv.set_mirrored(crate::reads_rtl(v));
+    let room = place_legend(cv, ctx, f, items, title, b);
+    cv.set_mirrored(false);
+    room
+}
+
 /// The grouping values of a row (location and legend), as `view.interact` `select` takes them.
 fn point(r: &[Value], groups: &[Option<usize>]) -> Point {
     groups
@@ -111,13 +131,13 @@ fn point(r: &[Value], groups: &[Option<usize>]) -> Point {
         .collect()
 }
 
-/// Legend values in their order, at most 12, and each row's colour index.
 /// The fill a row's conditional formatting gives it (`dataPoint.fill` rules or gradient, as the
 /// producer evaluated them into `data.styles`), from its first column that has one.
 fn row_fill(ds: &Dataset, row: usize) -> Option<Rgb> {
     (0..ds.cols.len()).find_map(|j| ds.styles.get(&(row, j)).and_then(|c| c.fill))
 }
 
+/// Legend values in their order, and each row's colour index.
 fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>, Vec<usize>) {
     let Some(li) = li else {
         return (Vec::new(), vec![0; rows(ds).len()]);
@@ -131,7 +151,6 @@ fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>
         }
     }
     vals.sort_by(|a, b| crate::data::cmp_raw(ctx.order, a, b));
-    vals.truncate(12);
     let at: HashMap<String, usize> = vals.iter().enumerate().map(|(i, v)| (key_of(v), i)).collect();
     let col = ds.cols.get(li);
     let items = vals
@@ -277,6 +296,22 @@ fn poly_rings(
     out
 }
 
+/// The pixel rings, in `view`, of the pieces that are on continent `c` of an outline of country `n`.
+fn pieces_on(
+    c: usize,
+    n: &Nation,
+    polygons: &[Vec<Vec<(f64, f64)>>],
+    bounds: &[Bounds],
+    view: &View,
+) -> Vec<Vec<(f32, f32)>> {
+    polygons
+        .iter()
+        .zip(bounds)
+        .filter(|(_, b)| continents::holds(c, n, continents::middle(b)))
+        .flat_map(|(p, b)| poly_rings(std::slice::from_ref(p), &[*b], view))
+        .collect()
+}
+
 /// The pixel rings of region `i` in `view` (none out of view).
 fn region_rings(i: usize, view: &View) -> Vec<Vec<(f32, f32)>> {
     let rings = regions().rings(i);
@@ -303,10 +338,10 @@ fn rings_path(rings: &[Vec<(f32, f32)>]) -> Option<tiny_skia::Path> {
 }
 
 /// Rings thinned for a hit region.
-fn hit_rings(rings: &[Vec<(f32, f32)>]) -> Vec<Vec<(f32, f32)>> {
+fn hit_rings(rings: &[Vec<(f32, f32)>], most: usize) -> Vec<Vec<(f32, f32)>> {
     rings
         .iter()
-        .take(MAX_HIT_RINGS)
+        .take(most)
         .map(|r| {
             let step = r.len().div_ceil(MAX_HIT_POINTS).max(1);
             r.iter().step_by(step).copied().collect()
@@ -321,6 +356,8 @@ struct Fills {
     outlines: HashMap<usize, (Rgb, f32)>,
     /// By index of [`geo::basemap`]'s countries.
     areas: HashMap<usize, (Rgb, f32)>,
+    /// By continent: the countries on it, piece by piece.
+    continents: Vec<(usize, (Rgb, f32))>,
     /// By index of the regions.
     regions: Vec<(usize, (Rgb, f32))>,
     /// The countries and levels whose regions are outlined.
@@ -371,6 +408,24 @@ fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &
     // the browser app fetches the detailed layers when they are first read: not for a view of the
     // world that has no use for them
     let detailed = span_deg < DETAIL_DEG || !fills.areas.is_empty();
+    let on_continent: (Vec<_>, Vec<_>) = if fills.continents.is_empty() {
+        Default::default()
+    } else {
+        continents::outlines()
+    };
+    let fill_pieces = |cv: &mut Canvas,
+                       of: &[(usize, &Nation)],
+                       i: usize,
+                       polygons: &[Vec<Vec<(f64, f64)>>],
+                       bounds: &[Bounds]| {
+        for (c, (fill, alpha)) in &fills.continents {
+            for (_, n) in of.iter().filter(|(at, _)| *at == i) {
+                if let Some(path) = rings_path(&pieces_on(*c, n, polygons, bounds, view)) {
+                    cv.fill_path(&path, *fill, *alpha);
+                }
+            }
+        }
+    };
     let m = if detailed {
         geo::basemap()
     } else {
@@ -387,6 +442,7 @@ fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &
             if let Some(&(fill, alpha)) = fills.outlines.get(&i) {
                 cv.fill_path(&path, fill, alpha);
             }
+            fill_pieces(cv, &on_continent.0, i, &c.polygons, &c.bounds);
             cv.stroke(&path, border, 1.0, bw, None);
         }
         // the filled countries too small for this scale (Singapore, Malta)
@@ -410,6 +466,7 @@ fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &
             if let Some(&(fill, alpha)) = fills.areas.get(&i) {
                 cv.fill_path(&path, fill, alpha);
             }
+            fill_pieces(cv, &on_continent.1, i, &a.polygons, &a.bounds);
             cv.stroke(&path, border, 1.0, bw, None);
         }
         for l in &m.lakes {
@@ -480,7 +537,7 @@ fn line_path(pts: &[(f64, f64)], b: (f64, f64, f64, f64), view: &View) -> Option
 fn cities(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, land: Rgb, avoid: &[(f32, f32, f32)]) {
     let (w, h) = (view.w as f32, view.h as f32);
     let shown = view.shown();
-    let mut cand: Vec<&geo::City> = geo::basemap()
+    let mut cand: Vec<&City> = towns()
         .cities
         .iter()
         .filter(|c| {
@@ -726,7 +783,7 @@ impl Location {
         // a legend of countries or of states
         if let Some(l) = col_at(cols, "Series") {
             let says = match cols.get(l).map(|c| c.place) {
-                Some(Meaning::Country | Meaning::Region) => true,
+                Some(Meaning::Continent | Meaning::Country | Meaning::Region) => true,
                 Some(Meaning::Any) => {
                     places::all_countries(rows(ds).iter().filter_map(|r| r.get(l).and_then(Value::as_str)))
                 }
@@ -736,8 +793,12 @@ impl Location {
                 beside.push(l);
             }
         }
-        // countries before states, whatever the wells' order
-        beside.sort_by_key(|i| cols.get(*i).is_none_or(|c| c.place != Meaning::Country));
+        // continents, then countries, before states, whatever the wells' order
+        beside.sort_by_key(|i| match cols.get(*i).map(|c| c.place) {
+            Some(Meaning::Continent) => 0,
+            Some(Meaning::Country) => 1,
+            _ => 2,
+        });
         Location { at, beside, latlon }
     }
 
@@ -770,7 +831,12 @@ impl Location {
 fn details_missing(fr: bool) -> Option<&'static str> {
     #[cfg(target_arch = "wasm32")]
     {
-        let states = [bicraft_parts::BASEMAP, bicraft_parts::REGIONS].map(bicraft_parts::asked);
+        let states = [
+            bicraft_parts::BASEMAP,
+            bicraft_parts::REGIONS,
+            bicraft_parts::PLACES,
+        ]
+        .map(bicraft_parts::asked);
         if states.contains(&Some(bicraft_parts::State::Failed)) {
             return Some(if fr {
                 "Le serveur n'a pas pu donner la carte détaillée : rechargez la page"
@@ -872,7 +938,7 @@ pub(crate) fn bubble_map(
     );
     let (lt, lb) = if !items.is_empty() && f.legend_show != Some(false) {
         let title = li.and_then(|l| cols.get(l)).map_or("", |c| c.name.as_str());
-        place_legend(cv, ctx, f, &items, title, b)
+        map_legend(cv, ctx, v, f, &items, title, b)
     } else {
         (0.0, 0.0)
     };
@@ -902,6 +968,7 @@ pub(crate) fn bubble_map(
             let around = *bounds_of.entry(p).or_insert_with(|| match p {
                 Place::Country(n) => regions().nations.get(n).and_then(|n| n.bounds()),
                 Place::Region(r) => regions().bounds(r),
+                Place::Continent(c) => continents::view(c),
                 Place::City(_) => None,
             });
             extent = Some(union(extent, around.map_or((x, y, x, y), merc_bounds)));
@@ -981,6 +1048,7 @@ pub(crate) fn bubble_map(
                 fills.areas.extend(n.area().map(|a| (a, look)));
             }
             Place::Region(n) => fills.regions.push((n, look)),
+            Place::Continent(n) => fills.continents.push((n, look)),
             Place::City(_) => {}
         }
     }
@@ -1000,6 +1068,17 @@ pub(crate) fn bubble_map(
         for (p, i) in &firsts {
             let Some(r) = rows(ds).get(*i) else { continue };
             let rings = match p {
+                Place::Continent(c) => {
+                    let mut rings: Vec<_> = continents::outlines()
+                        .0
+                        .iter()
+                        .filter_map(|(i, n)| Some((geo::countries().get(*i)?, n)))
+                        .flat_map(|(o, n)| pieces_on(*c, n, &o.polygons, &o.bounds, &view))
+                        .collect();
+                    // the most detailed are the largest: the islands past the limit are left out
+                    rings.sort_by_key(|r| std::cmp::Reverse(r.len()));
+                    rings
+                }
                 Place::Country(n) => {
                     let n = regions().nations.get(*n);
                     let outline = n.and_then(|n| n.outline()).and_then(|o| geo::countries().get(o));
@@ -1020,7 +1099,14 @@ pub(crate) fn bubble_map(
             }
             layer.hit(ctx.ix.hit(
                 HitShape::Polygon {
-                    rings: hit_rings(&rings),
+                    rings: hit_rings(
+                        &rings,
+                        if matches!(p, Place::Continent(_)) {
+                            MAX_CONTINENT_RINGS
+                        } else {
+                            MAX_HIT_RINGS
+                        },
+                    ),
                 },
                 ctx.ix.select(&point(r, &groups)),
                 tip(ds, r, &[], ctx),
@@ -1209,7 +1295,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
     // area with the one location colour (docs/formats/maps.md, "Checked in Desktop")
     let (lt, lb) = if !items.is_empty() && f.legend_show != Some(false) {
         let t = li.and_then(|l| cols.get(l)).map_or("", |c| c.name.as_str());
-        place_legend(cv, ctx, f, &items, t, b)
+        map_legend(cv, ctx, v, f, &items, t, b)
     } else {
         (0.0, 0.0)
     };
@@ -1363,7 +1449,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
             };
             layer.hit(ctx.ix.hit(
                 HitShape::Polygon {
-                    rings: hit_rings(&px_rings),
+                    rings: hit_rings(&px_rings, MAX_HIT_RINGS),
                 },
                 action,
                 t,

@@ -1,0 +1,267 @@
+EVALUATE INFO.ALTERNATEOFDEFINITIONS()
+---
+EVALUATE INFO.ANNOTATIONS()
+---
+EVALUATE INFO.CALCDEPENDENCY()
+---
+EVALUATE INFO.CALCULATIONGROUPS()
+---
+EVALUATE INFO.CALCULATIONITEMS()
+---
+EVALUATE INFO.CALENDARCOLUMNGROUPS()
+---
+EVALUATE INFO.CALENDARCOLUMNREFERENCES()
+---
+EVALUATE INFO.CALENDARS()
+---
+EVALUATE INFO.CHANGEDPROPERTIES()
+---
+EVALUATE INFO.COLUMNPERMISSIONS()
+---
+EVALUATE INFO.COLUMNS()
+---
+EVALUATE INFO.CULTURES()
+---
+EVALUATE INFO.DATACOVERAGEDEFINITIONS()
+---
+EVALUATE INFO.DATASOURCES()
+---
+EVALUATE INFO.DETAILROWSDEFINITIONS()
+---
+EVALUATE INFO.EXCLUDEDARTIFACTS()
+---
+EVALUATE INFO.EXPRESSIONS()
+---
+EVALUATE INFO.EXTENDEDPROPERTIES()
+---
+EVALUATE INFO.FORMATSTRINGDEFINITIONS()
+---
+EVALUATE INFO.GROUPBYCOLUMNS()
+---
+EVALUATE INFO.HIERARCHIES()
+---
+EVALUATE INFO.KPIS()
+---
+EVALUATE INFO.LEVELS()
+---
+EVALUATE INFO.LINGUISTICMETADATA()
+---
+EVALUATE INFO.MEASURES()
+---
+EVALUATE INFO.MODEL()
+---
+EVALUATE INFO.OBJECTTRANSLATIONS()
+---
+EVALUATE INFO.PARTITIONS()
+---
+EVALUATE INFO.PERSPECTIVECOLUMNS()
+---
+EVALUATE INFO.PERSPECTIVEHIERARCHIES()
+---
+EVALUATE INFO.PERSPECTIVEMEASURES()
+---
+EVALUATE INFO.PERSPECTIVES()
+---
+EVALUATE INFO.PERSPECTIVETABLES()
+---
+EVALUATE INFO.QUERYGROUPS()
+---
+EVALUATE INFO.REFRESHPOLICIES()
+---
+EVALUATE INFO.RELATEDCOLUMNDETAILS()
+---
+EVALUATE INFO.RELATIONSHIPS()
+---
+EVALUATE INFO.ROLEMEMBERSHIPS()
+---
+EVALUATE INFO.ROLES()
+---
+EVALUATE INFO.TABLEPERMISSIONS()
+---
+EVALUATE INFO.TABLES()
+---
+EVALUATE INFO.USERDEFINEDFUNCTIONS()
+---
+EVALUATE INFO.VARIATIONS()
+---
+EVALUATE INFO.VIEW.COLUMNS()
+---
+EVALUATE INFO.VIEW.MEASURES()
+---
+EVALUATE INFO.VIEW.RELATIONSHIPS()
+---
+EVALUATE INFO.VIEW.TABLES()
+---
+EVALUATE INFO.STORAGETABLECOLUMNS()
+---
+EVALUATE INFO.STORAGETABLES()
+---
+EVALUATE INFO.STORAGETABLECOLUMNSEGMENTS()
+---
+EVALUATE INFO.CSDLMETADATA()
+---
+EVALUATE INFO.DEPENDENCIES()
+---
+EVALUATE COLUMNSTATISTICS()
+---
+EVALUATE Region
+---
+EVALUATE Segment
+---
+EVALUATE Customer
+---
+EVALUATE Sales
+---
+EVALUATE Payroll
+---
+EVALUATE Hidpick
+---
+EVALUATE Pick
+---
+EVALUATE Calc
+---
+EVALUATE ALL(Region)
+---
+EVALUATE ALLNOBLANKROW(Sales[Note])
+---
+EVALUATE ALL(Customer[Customer])
+---
+EVALUATE VALUES(Sales[Tagged])
+---
+EVALUATE DISTINCT(Region[Manager])
+---
+EVALUATE ROW("n", COUNTROWS(ALL(Sales)), "r", COUNTROWS(ALL(Region)), "c", COUNTROWS(ALL(Customer)), "b", COUNTBLANK(Sales[Note]))
+---
+EVALUATE ROW("a", APPROXIMATEDISTINCTCOUNT(Sales[Note]))
+---
+EVALUATE ROW("d", DISTINCTCOUNT(Sales[RegionKey]), "k", DISTINCTCOUNT(Sales[CustomerKey]))
+---
+EVALUATE ROW("m", MAX(Sales[Amount]), "i", MIN(Sales[Amount]), "v", AVERAGE(Sales[Amount]), "p", PERCENTILE.INC(Sales[Amount], 0.9), "s", STDEV.P(Sales[Amount]), "md", MEDIAN(Sales[Amount]))
+---
+EVALUATE ROW("x", CALCULATE([Total], REMOVEFILTERS()), "y", CALCULATE([Total], ALL(Region), ALL(Customer)), "z", [Notes], "t", [Title])
+---
+EVALUATE ROW("x", CALCULATE([Total], CROSSFILTER(Sales[RegionKey], Region[RegionKey], NONE)))
+---
+EVALUATE ROW("x", CALCULATE([Total], CROSSFILTER(Sales[CustomerKey], Customer[CustomerKey], NONE)))
+---
+EVALUATE SUMMARIZECOLUMNS(Region[Region], "t", [Total], "n", [Sales Count])
+---
+EVALUATE SUMMARIZECOLUMNS(Sales[RegionKey], "t", [Total])
+---
+EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], "s"), "t", [Total])
+---
+EVALUATE SUMMARIZECOLUMNS(Customer[Customer], Region[Region], "t", [Total])
+---
+EVALUATE ADDCOLUMNS(VALUES(Region[Region]), "all", CALCULATE([Total], ALLSELECTED()))
+---
+EVALUATE TREATAS({"sudelle", "nordane", "estrange"}, Region[Region])
+---
+EVALUATE CALCULATETABLE(VALUES(Region[Region]), TREATAS({"sudelle", "nordane"}, Region[Region]))
+---
+EVALUATE CALCULATETABLE(Sales, TREATAS({1, 0, 2}, Region[RegionKey]))
+---
+EVALUATE FILTER(Region, SEARCH("sud", Region[Region], 1, 0) > 0)
+---
+EVALUATE FILTER(ALL(Region[Region]), Region[Region] = "SUDELLE")
+---
+EVALUATE ROW("x", LOOKUPVALUE(Region[Region], Region[RegionKey], 1), "y", LOOKUPVALUE(Region[Manager], Region[RegionKey], 3, "none"))
+---
+EVALUATE ADDCOLUMNS(GENERATESERIES(0, 5), "x", LOOKUPVALUE(Region[Region], Region[RegionKey], [Value]))
+---
+EVALUATE ROW("x", CONTAINS(Region, Region[Region], "Sudelle"), "y", "Sudelle" IN ALL(Region[Region]), "z", CONTAINSROW(ALL(Customer[Customer]), "Dulcimer"))
+---
+EVALUATE ADDCOLUMNS(Sales, "r", RELATED(Region[Region]), "c", RELATED(Customer[Customer]))
+---
+EVALUATE ADDCOLUMNS(ALL(Region), "n", COUNTROWS(RELATEDTABLE(Sales)))
+---
+EVALUATE TOPN(3, ALL(Sales), Sales[Amount], DESC)
+---
+EVALUATE TOPNSKIP(3, 1, ALL(Sales), Sales[Amount], DESC)
+---
+EVALUATE SAMPLE(3, Sales, Sales[Id])
+---
+EVALUATE ADDCOLUMNS(Region, "k", RANKX(ALL(Region), [Total]))
+---
+EVALUATE CROSSJOIN(Region, Customer)
+---
+EVALUATE NATURALINNERJOIN(Sales, Region)
+---
+EVALUATE NATURALLEFTOUTERJOIN(Sales, Customer)
+---
+EVALUATE EXCEPT(ALL(Region[Region]), VALUES(Region[Region]))
+---
+EVALUATE UNION(VALUES(Region[Region]), VALUES(Customer[Customer]))
+---
+EVALUATE INTERSECT(ALL(Region[Region]), {"Sudelle"})
+---
+EVALUATE ROW("x", INT(CONCATENATEX(ALL(Sales), Sales[Note])))
+---
+EVALUATE ROW("x", SUMX(ALL(Sales), VALUE(Sales[Code])))
+---
+EVALUATE ROW("x", VALUE(MAX(Sales[Note])))
+---
+EVALUATE ROW("x", DATEVALUE(MAX(Region[Region])))
+---
+EVALUATE ROW("x", VALUES(Region[Region]))
+---
+EVALUATE ROW("x", SELECTEDVALUE(Region[Region], "many"), "h", HASONEVALUE(Region[Region]))
+---
+EVALUATE ROW("j", TOJSON(ALL(Region)))
+---
+EVALUATE ROW("c", TOCSV(ALL(Region)))
+---
+EVALUATE ROW("l", EVALUATEANDLOG(CONCATENATEX(ALL(Region), Region[Region])))
+---
+EVALUATE ROW("u", USERPRINCIPALNAME(), "n", USERNAME(), "c", CUSTOMDATA())
+---
+EVALUATE ROW("x", MAX(Customer[Margin]))
+---
+EVALUATE ROW("x", [Zuschlag])
+---
+EVALUATE ROW("x", SUM(Payroll[Salary]))
+---
+EVALUATE SUMMARIZECOLUMNS(Customer[Margin])
+---
+EVALUATE VALUES(Customer[Margins])
+---
+EVALUATE VALUES(Customer[Margi])
+---
+EVALUATE Payrol
+---
+EVALUATE ROW("x", [Zuschla])
+---
+EVALUATE ROW("x", COUNTROWS(Payroll))
+---
+EVALUATE SELECTCOLUMNS(Customer, "m", [Margin])
+---
+EVALUATE SELECTCOLUMNS(Customer, "m", [Marginn])
+---
+EVALUATE FILTER(Customer, Customer[Margin] = "margin-Dulcimer")
+---
+DEFINE COLUMN Region[Up] = UPPER(Region[Region]) EVALUATE Region
+---
+DEFINE COLUMN Region[N] = COUNTROWS(ALL(Sales)) EVALUATE Region
+---
+DEFINE TABLE T = ALL(Region) EVALUATE T
+---
+DEFINE TABLE T = SUMMARIZE(Sales, Region[Region], "n", COUNTROWS(Sales)) EVALUATE T
+---
+DEFINE MEASURE Sales[All] = SUMX(ALL(Sales), Sales[Amount]) EVALUATE ROW("x", [All])
+---
+DEFINE VAR v = ALL(Region) EVALUATE v
+---
+EVALUATE CALCULATETABLE({[Total]}, Calc[Name] = "Everywhere")
+---
+EVALUATE SUMMARIZECOLUMNS(Calc[Name], Region[Region], "t", [Total])
+---
+EVALUATE Region ORDER BY Region[Region] START AT "O"
+---
+EVALUATE WINDOW(1, ABS, -1, ABS, ALL(Region[Region]))
+---
+EVALUATE OFFSET(1, ALL(Region[Region]))
+---
+EVALUATE INDEX(2, ALL(Sales[Note]))
+---
+EVALUATE ADDCOLUMNS(Sales, "e", IFERROR(VALUE(Sales[Code]), -1))
+---
+EVALUATE DETAILROWS([Total])

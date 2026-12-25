@@ -9,11 +9,11 @@ import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { inked } from "./runtime/contrast";
 import { LegendView, SWATCH, legendRowOf, mirrorLegend } from "./runtime/legend";
 import { rowFormat } from "./runtime/data";
-import { langOf } from "./runtime/strings";
-import { Look, clipTo, swatch } from "./runtime/style";
+import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
+import { langOf, word } from "./runtime/strings";
+import { Look, clipTo, lookOf, swatch, textW } from "./runtime/style";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
-export const MAX_ROWS = 30000;
 export const MAX_COLUMNS = 16;
 const MAX_CELL = 200;
 
@@ -43,6 +43,10 @@ export interface Data {
     cols: Column[];
     /** Colours set row by row (`object.property` to one `#RRGGBB` or null per row): a conditional format's results, the data view's `categories[0].objects`. */
     fills?: Fills;
+    /** The host's locale (the reading direction). */
+    locale: string;
+    /** How many rows are read, and of how many when that is known, when some are not. */
+    unread?: number[] | null;
 }
 
 /** Row `i`'s colour of property `key` (`object.property`) when a conditional format set one, else null. */
@@ -72,6 +76,31 @@ export interface Out {
     faded?: number[];
     /** The legend whose entries overflow its row. */
     legend?: LegendView | null;
+    /** What the layout leaves out past its limits. */
+    cuts?: Cut[];
+}
+
+/** A visual's layout (`layout` of each visual's module). */
+export type Layout = (d: Data, o: any, w: number, h: number, out: Out) => Prim[];
+
+/** The layout `lay` of `d`, what it leaves out said on a line under it: laid out again a line lower (bvis.rs `layout_units`). */
+export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, out: Out): Prim[] {
+    const one = (room: number) => {
+        const u: Out = { units: [], hits: [], cuts: [] };
+        const prims = lay(d, o, w, room, u);
+        return { u, prims };
+    };
+    const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims);
+    const k = lookOf(o && o.style, o && o.$theme);
+    const why = whyEmpty(l.out.u.cuts);
+    if (why !== null) {
+        l.out.prims = [];
+    } else if (l.cuts.length > 0) {
+        sayCuts(l.cuts, l.out.prims, k, langIn(d), w, h);
+    }
+    sayEmpty(why, l.out.prims, k, langIn(d), w, h);
+    Object.assign(out, l.out.u);
+    return l.out.prims;
 }
 
 function cellText(s: string): string {
@@ -106,6 +135,11 @@ function formatOf(f: any): string {
     return typeof f === "string" ? cellText(f) : "";
 }
 
+/** The longest of the lists. */
+function longest(lists: any[]): any[] {
+    return lists.reduce((a, l) => (Array.isArray(l) && l.length > a.length ? l : a), []);
+}
+
 /** The golden tests' form: `{locale?, columns: [{role, name?, format?, values, formats?}]}`. */
 export function dataFromJson(v: any): Data {
     const list: any[] = v && Array.isArray(v.columns) ? v.columns.slice(0, MAX_COLUMNS) : [];
@@ -122,6 +156,8 @@ export function dataFromJson(v: any): Data {
             source: null,
         })),
         fills: fillsFromJson(v ? v.fills : undefined, MAX_ROWS),
+        locale: v && typeof v.locale === "string" ? v.locale : "",
+        unread: unread({ rows: longest(list.map((c) => (c ? c.values : null))), unread: v ? v.unread : null }, MAX_ROWS),
     };
 }
 
@@ -159,7 +195,8 @@ export function dataOf(dataView: any, locale?: string): Data {
     for (let k = 0; k < vals.length && k < MAX_COLUMNS; k++) {
         add(vals[k], true);
     }
-    return { cols, fills: fillsOf(cats, MAX_ROWS) };
+    const given = longest(cats.concat(Array.from(vals)).map((c) => (c ? c.values : null)));
+    return { cols, fills: fillsOf(cats, MAX_ROWS), locale: locale || "", unread: unread({ rows: given, unread: unreadOf(dataView) }, MAX_ROWS) };
 }
 
 export function rows(d: Data): number {
@@ -258,6 +295,9 @@ export function labelOf(c: Column | null, i: number): string {
     }
     if (c && typeof v === "number") {
         return localNum(textOf(c, i), c.lang);
+    }
+    if (c && v === null && i >= 0 && i < c.cells.length) {
+        return word(c.lang, "(Blank)");
     }
     return textOf(c, i);
 }
@@ -556,13 +596,19 @@ export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string, sfx?:
     if (!shownOr(t, true)) {
         return 0;
     }
+    // (the gutter is 36 px, 4 of them between the labels and the plot)
     let a = 0;
     let b = 0;
     for (const v of d.ticks) {
         a = Math.max(a, est(tickText(t, d, v, lang, sfx), t.set.size));
         b = Math.max(b, est(fmtFixed(v, tickDecimals(d.step)), k.tick));
     }
-    return Math.max(a - b, 0);
+    return Math.max(a - b, a - 32, 0);
+}
+
+/** How many rows of `least` pixels fit in `along` (one at least). */
+export function roomFor(along: number, least: number): number {
+    return Math.min(Math.max(Math.floor(along / least), 1), 1e6);
 }
 
 export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, lang: string, sfx?: string): void {
@@ -629,12 +675,18 @@ export function legendRow(k: Look, t: TextOpts): number {
     return 18 + Math.max(t.set.size - k.name, 0);
 }
 
-/** A legend row from `top`: the `items` (name, colour) from `first` with how many are out of view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows. */
-export function legend(out: Prim[], k: Look, items: string[][], top: number, w: number, t: TextOpts, hollow: number, first: number): LegendView | null {
+/** A legend row from `top`: its `title` ("": none), then the `items` (name, colour) from `first` with how many are out of view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows. */
+export function legend(out: Prim[], k: Look, title: string, items: string[][], top: number, w: number, t: TextOpts, hollow: number, first: number): LegendView | null {
     const size = t.set.size;
     const cy = top + 9 + Math.max(size - k.name, 0) / 2;
+    let x = PAD;
+    const s = title === "" ? "" : fit(title, 140, size);
+    if (s !== "" && PAD + est(s, size) <= w - PAD) {
+        out.push(dressed(textW(PAD, cy, s, size, k.label, "start", 0, 600), t));
+        x += est(s, size) + 14;
+    }
     const height = legendRow(k, t);
-    const at = { x0: PAD, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size };
+    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
     for (const e of row.entries) {
         const s = swatch(k, e.x, cy - 5, 10, items[e.i][1]);

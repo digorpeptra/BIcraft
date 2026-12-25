@@ -25,5 +25,7 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
+# the generated round trips compare with the diff too (tests/generated.rs)
+bicraft-diff.workspace = true
 bicraft-env.workspace = true
 zip.workspace = true

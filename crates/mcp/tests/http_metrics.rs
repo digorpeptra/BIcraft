@@ -3,18 +3,15 @@
 //! names it, file names, a path), `/metrics` lives on its own listener only and reports requests,
 //! commands, queue, workspaces, memory and drain state with bounded labels.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
 use bicraft_mcp::{HttpConfig, HttpServer, LogFormat, LogSink};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 /// Minutes of evaluation: only a cancel ends it.
@@ -324,15 +321,16 @@ fn metrics_follow_the_drain_and_running_calls() {
     wait_until("the long query runs", || {
         value(&scrape(&server), "bicraft_tool_calls_running") == Some(1.0)
     });
-    let drain = std::thread::spawn(move || server.drain(Duration::from_millis(800)));
+    let drain = std::thread::spawn(move || server.drain(Duration::from_secs(600)));
     // the metrics listener stays up while the server drains
     wait_until("the drain shows", || {
         let r = request(m, "GET", "/metrics", b"");
         r.status == 200 && value(&r.text(), "bicraft_draining") == Some(1.0)
     });
-    let report = drain.join().unwrap();
-    assert_eq!(report.cancelled, 1, "{report:?}");
+    // its last request goes (http_ops.rs has the drain that cancels one)
     drop(long);
+    let report = drain.join().unwrap();
+    assert!(report.finished_in_grace, "{report:?}");
     // after the drain the metrics listener is closed too
     assert!(
         TcpStream::connect_timeout(&m, Duration::from_secs(2)).is_err()

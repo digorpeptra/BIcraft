@@ -99,6 +99,13 @@ pub struct MobileUi {
     placing: Option<String>,
 }
 
+impl MobileUi {
+    /// Lets go of the snapshot last built (a document closed).
+    pub(crate) fn forget(&mut self) {
+        self.built = None;
+    }
+}
+
 /// Whether visual `visual` was just placed on the phone canvas (selected, its snapshot to come).
 pub fn placing(app: &App, visual: &str) -> bool {
     drawn(app) && app.mobile.placing.as_deref() == Some(visual)
@@ -782,7 +789,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     let (list, bottom) = rows(app, l);
     if list.is_empty() {
         ui.label(
-            egui::RichText::new(l.t("This page has no visuals.", "Cette page n'a pas de visuel."))
+            egui::RichText::new(l.t("This page has no visuals.", "Cette page n'a aucun visuel."))
                 .color(t.text_dim),
         );
         return;

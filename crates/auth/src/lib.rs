@@ -34,6 +34,7 @@ pub mod embed;
 pub mod introspect;
 pub mod jwk;
 pub mod jwt;
+pub mod logout;
 pub mod oidc;
 pub mod proxy;
 pub mod scope;
@@ -53,6 +54,7 @@ use serde_json::{Map, Value, json};
 pub use acl::{Access, Acl, Grant};
 pub use introspect::IntrospectionConfig;
 pub use jwk::Alg;
+pub use logout::{Ended, ProviderSession};
 pub use oidc::{Issuer, IssuerConfig};
 pub use proxy::{Cidr, ProxyConfig};
 pub use scope::GatewayScope;
@@ -397,6 +399,8 @@ fn issuer_from_json(v: &Value, base: &Path) -> Result<IssuerConfig, String> {
             "jwks_min_refetch_secs",
             "advertise",
             "introspection",
+            "backchannel_logout_clients",
+            "ca_file",
             "comment",
         ],
         "OIDC issuer",
@@ -484,6 +488,17 @@ fn issuer_from_json(v: &Value, base: &Path) -> Result<IssuerConfig, String> {
     if let Some(i) = o.get("introspection") {
         c.introspection = Some(introspection_from_json(i, base)?);
     }
+    if let Some(l) = o.get("backchannel_logout_clients") {
+        c.logout_clients = str_list(l, "backchannel_logout_clients")?;
+    }
+    if let Some(f) = o.get("ca_file") {
+        let path = base.join(as_str(f, "ca_file")?);
+        let bytes = std::fs::read(&path).map_err(|e| format!("ca_file {}: {e}", path.display()))?;
+        c.ca = oidc::certificates(&bytes);
+        if c.ca.is_empty() {
+            return Err(format!("ca_file {}: no PEM certificate in it", path.display()));
+        }
+    }
     Ok(c)
 }
 
@@ -499,6 +514,7 @@ fn introspection_from_json(v: &Value, base: &Path) -> Result<IntrospectionConfig
             "client_secret_file",
             "client_secret_env",
             "cache_secs",
+            "jwt",
             "comment",
         ],
         "introspection",
@@ -534,6 +550,10 @@ fn introspection_from_json(v: &Value, base: &Path) -> Result<IntrospectionConfig
         client_id: client_id.to_string(),
         client_secret: Secret(secret),
         cache_secs,
+        jwt: match o.get("jwt") {
+            Some(v) => v.as_bool().ok_or("introspection `jwt` is true or false")?,
+            None => false,
+        },
     })
 }
 
@@ -863,14 +883,15 @@ impl Authenticator {
         format!("{}; {} ACL grant(s)", parts.join(" + "), self.acl.grants.len())
     }
 
-    /// Fetches every issuer's keys now; the issuers whose keys are unavailable.
-    pub fn prefetch(&self) -> Vec<String> {
+    /// Fetches every issuer's keys now; the issuers whose keys are unavailable, each with why.
+    pub fn prefetch(&self) -> Vec<(String, String)> {
         self.issuers
             .iter()
             .filter(|i| {
-                !i.config.algorithms.iter().all(|a| a.is_hmac()) && i.introspector.is_none() && !i.prefetch()
+                !i.config.algorithms.iter().all(|a| a.is_hmac())
+                    && i.introspector.as_ref().is_none_or(|x| x.config.jwt)
             })
-            .map(|i| i.config.issuer.clone())
+            .filter_map(|i| i.prefetch().err().map(|why| (i.config.issuer.clone(), why)))
             .collect()
     }
 
@@ -895,6 +916,20 @@ impl Authenticator {
         header: impl Fn(&str) -> Option<&'h str>,
         resources: &[String],
     ) -> Result<Identity, Denial> {
+        self.authenticate_session(peer, cert, header, resources)
+            .map(|(id, _)| id)
+    }
+
+    /// [`Authenticator::authenticate_with`], with the session at its provider an OIDC caller's
+    /// token came from: what the caller is given for longer than the token ends with it
+    /// ([`Authenticator::has_ended`]).
+    pub fn authenticate_session<'h>(
+        &self,
+        peer: IpAddr,
+        cert: binding::ClientCert,
+        header: impl Fn(&str) -> Option<&'h str>,
+        resources: &[String],
+    ) -> Result<(Identity, Option<ProviderSession>), Denial> {
         if let Some(p) = &self.proxy
             && let Some(user) = header(&p.user_header)
         {
@@ -903,7 +938,7 @@ impl Authenticator {
                     "identity header from an untrusted address",
                 ));
             }
-            return proxy_identity(p, user, &header);
+            return proxy_identity(p, user, &header).map(|id| (id, None));
         }
         if self
             .proxy
@@ -934,7 +969,7 @@ impl Authenticator {
         {
             let list = self.tokens.read().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = tokens::find(&list, token) {
-                return Ok(Identity {
+                let id = Identity {
                     source: Source::Token,
                     subject: e.name.clone(),
                     email: None,
@@ -942,7 +977,8 @@ impl Authenticator {
                     roles: e.roles.clone(),
                     scopes: Vec::new(),
                     scope: None,
-                });
+                };
+                return Ok((id, None));
             }
         }
         if self.issuers.is_empty() || token.starts_with(tokens::PREFIX) {
@@ -965,14 +1001,14 @@ impl Authenticator {
         else {
             return Err(Denial::InvalidToken(jwt::JwtError::UnknownIssuer.description()));
         };
-        let id = issuer
-            .validate(&parsed, &audiences, &binding)
+        let (id, session) = issuer
+            .validate(token, &parsed, &audiences, &binding)
             .map_err(|e| Denial::InvalidToken(e.description()))?;
         let required = &issuer.config.required_scopes;
         if !required.iter().all(|s| id.scopes.contains(s)) {
             return Err(Denial::InsufficientScope(required.clone()));
         }
-        Ok(id)
+        Ok((id, Some(session)))
     }
 
     /// An opaque token through the introspection endpoints, issuer by issuer: the first active
@@ -984,22 +1020,58 @@ impl Authenticator {
         audiences: &[String],
         binding: &binding::Binding,
         not_jwt: jwt::JwtError,
-    ) -> Result<Identity, Denial> {
+    ) -> Result<(Identity, Option<ProviderSession>), Denial> {
         let mut why = not_jwt;
         for issuer in &self.issuers {
             match issuer.introspect(token, audiences, binding) {
                 None => {}
-                Some(Ok(id)) => {
+                Some(Ok((id, session))) => {
                     let required = &issuer.config.required_scopes;
                     if !required.iter().all(|s| id.scopes.contains(s)) {
                         return Err(Denial::InsufficientScope(required.clone()));
                     }
-                    return Ok(id);
+                    return Ok((id, Some(session)));
                 }
                 Some(Err(e)) => why = e,
             }
         }
         Err(Denial::InvalidToken(why.description()))
+    }
+
+    /// Why issuers cannot be asked about tokens (introspection), once for each new reason: what the
+    /// callers refused for it are not told.
+    pub fn take_troubles(&self) -> Vec<String> {
+        self.issuers
+            .iter()
+            .filter_map(|i| i.introspector.as_ref()?.take_trouble())
+            .collect()
+    }
+
+    /// Whether some issuer's logout tokens are taken ([`IssuerConfig::logout_clients`]).
+    pub fn takes_logouts(&self) -> bool {
+        self.issuers.iter().any(|i| !i.config.logout_clients.is_empty())
+    }
+
+    /// Takes a provider's logout token (OpenID Connect Back-Channel Logout): the access tokens of
+    /// what it ends are refused from now on, and the caller ends what it gave for them. `Err`: why
+    /// the token is refused.
+    pub fn logout(&self, token: &str) -> Result<Ended, &'static str> {
+        let taken = jwt::parse(token).and_then(|parsed| {
+            let iss = parsed.claims.get("iss").and_then(Value::as_str);
+            self.issuers
+                .iter()
+                .find(|i| Some(i.config.issuer.as_str()) == iss)
+                .ok_or(jwt::JwtError::UnknownIssuer)?
+                .logout(&parsed)
+        });
+        taken.map_err(|e| e.description())
+    }
+
+    /// Whether the session `s` ended at its provider since the server started.
+    pub fn has_ended(&self, s: &ProviderSession) -> bool {
+        self.issuers
+            .iter()
+            .any(|i| i.config.issuer == s.issuer && i.has_ended(s))
     }
 
     /// The client certificate's thumbprint the proxy's certificate header names. The header is
@@ -1064,6 +1136,11 @@ impl Authenticator {
             Some(s) => s.roles.clone(),
             None => self.acl.model_roles(id, workspace),
         }
+    }
+
+    /// The model roles the grants on `workspace` name ([`Acl::role_lists`]).
+    pub fn role_lists(&self, workspace: &str) -> Vec<&[String]> {
+        self.acl.role_lists(workspace)
     }
 
     /// The text `CUSTOMDATA()` returns for a reader `id` of `workspace` (its gateway's scope, else

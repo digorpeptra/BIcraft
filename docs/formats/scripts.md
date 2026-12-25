@@ -108,7 +108,7 @@ The step names are BIcraft's choice, not compared with Desktop.
   pandas (Learn); matplotlib's backend is set to `Agg` so no window opens. A home without an
   interpreter, or none on the PATH, is an error saying so.
 - **Limits.** A script runs at most 30 minutes (Learn's limit), and never past the evaluation's
-  own deadline (`timeout_ms`); past it the process is stopped and the step fails with a limit
+  own deadline (`timeout_ms`); past it the process is stopped (not the processes the script started itself) and the step fails with a limit
   error. The data frames read back are capped by the evaluation's row and byte limits. The
   script's standard output is read and dropped (its first megabyte), its error output kept (its
   first 16 KB).

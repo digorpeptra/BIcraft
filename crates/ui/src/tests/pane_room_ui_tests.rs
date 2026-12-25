@@ -286,3 +286,26 @@ fn greyed_controls_of_the_panes_say_why() {
         assert!(tip(&mut h, label), "`{label}` does not say why it is greyed");
     }
 }
+
+/// A long title in a narrow pane ends before the button that collapses the pane.
+#[test]
+fn a_panes_title_does_not_run_under_its_button() {
+    let title = "Datenschnitte synchronisieren";
+    let mut started = false;
+    let mut h = Harness::builder()
+        .with_size(vec2(400.0, 200.0))
+        .build_ui(move |ui| {
+            if !started {
+                started = true;
+                crate::fonts::install(ui.ctx());
+                ui.ctx().request_repaint();
+                return;
+            }
+            ui.set_max_width(160.0);
+            crate::panes::title_row(ui, title, "collapse");
+        });
+    h.run_steps(4);
+    let title = h.get_by_label(title).rect();
+    let button = h.get_by_label("collapse").rect();
+    assert!(title.right() <= button.left(), "{title:?} runs under {button:?}");
+}

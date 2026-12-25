@@ -31,7 +31,7 @@ pub(crate) enum DecError {
 }
 
 /// Doubles `1e0` … `1e80`, as the .NET conversions use them.
-fn pow10_f64(k: u32) -> f64 {
+pub(super) fn pow10_f64(k: u32) -> f64 {
     const T: [f64; 29] = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
         1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28,
@@ -45,7 +45,16 @@ fn pow10_f64(k: u32) -> f64 {
 
 /// `10^k` for `k <= 38`.
 fn pow10_u128(k: u32) -> Option<u128> {
-    10u128.checked_pow(k)
+    const T: [u128; 39] = {
+        let mut t = [1u128; 39];
+        let mut i = 1;
+        while i < 39 {
+            t[i] = t[i - 1] * 10;
+            i += 1;
+        }
+        t
+    };
+    T.get(k as usize).copied()
 }
 
 /// A 256-bit unsigned integer (eight 32-bit limbs, least significant first), wide enough for
@@ -251,6 +260,14 @@ impl Dec {
     pub fn from_parts(mant: u128, scale: u32, neg: bool) -> Option<Dec> {
         let scale = u8::try_from(scale).ok().filter(|s| *s <= 28)?;
         (mant < LIMIT).then_some(Dec::raw(mant, scale, neg && mant != 0))
+    }
+
+    /// The decimal `mant × 10^-scale` read from a text, which [`Dec::parse`] gives.
+    pub fn of_text(mant: u128, scale: u32, neg: bool) -> Option<Dec> {
+        Some(Dec {
+            parsed: true,
+            ..Dec::from_parts(mant, scale, neg)?.normalize()
+        })
     }
 
     /// An integer, if it fits.
@@ -507,6 +524,21 @@ impl Dec {
     /// `self + o`, exact when it fits, else rounded half to even.
     pub fn add(self, o: Dec) -> Result<Dec, DecError> {
         let s = self.scale.max(o.scale);
+        // what 128 bits hold needs no wider integer
+        let at = |d: &Dec| {
+            d.mant()
+                .checked_mul(pow10_u128(u32::from(s.saturating_sub(d.scale)))?)
+        };
+        if let (Some(a), Some(b)) = (at(&self), at(&o)) {
+            let sum = match (self.neg == o.neg, a >= b) {
+                (true, _) => a.checked_add(b).map(|m| (m, self.neg)),
+                (false, true) => Some((a - b, self.neg)),
+                (false, false) => Some((b - a, o.neg)),
+            };
+            if let Some((m, neg)) = sum.filter(|(m, _)| *m < LIMIT) {
+                return Ok(Dec::raw(m, s, neg));
+            }
+        }
         let a = self
             .wide()
             .mul_pow10(u32::from(s - self.scale))
@@ -531,6 +563,15 @@ impl Dec {
 
     /// `self × o`, exact when it fits, else rounded half to even.
     pub fn mul(self, o: Dec) -> Result<Dec, DecError> {
+        // what 96 bits hold at that scale needs no rounding
+        if let Some(m) = self.mant().checked_mul(o.mant()).filter(|m| *m < LIMIT)
+            && let Some(s) = self
+                .scale
+                .checked_add(o.scale)
+                .filter(|s| u32::from(*s) <= MAX_SCALE)
+        {
+            return Ok(Dec::raw(m, s, self.neg != o.neg));
+        }
         let w = Wide::mul(self.mant(), o.mant());
         let neg = self.neg != o.neg;
         let s = i64::from(self.scale) + i64::from(o.scale);
@@ -554,6 +595,21 @@ impl Dec {
         }
         let s0 = i64::from(self.scale) - i64::from(o.scale);
         let t0 = s0.max(0);
+        // by a power of ten the point moves: the quotient is exact
+        if let Some(k) = o
+            .mant()
+            .checked_ilog10()
+            .filter(|k| pow10_u128(*k) == Some(o.mant()))
+            && let Ok(mut t) = u8::try_from(s0.saturating_add(i64::from(k)))
+            && u32::from(t) <= MAX_SCALE
+        {
+            let mut m = self.mant();
+            while i64::from(t) > t0 && m.is_multiple_of(10) {
+                m /= 10;
+                t -= 1;
+            }
+            return Ok(Dec::raw(m, t, neg));
+        }
         // Mantissa at scale t: self.mant() × 10^(t - s0) / o.mant().
         let at = |t: i64| -> Option<(Wide, u128)> {
             let k = u32::try_from(t - s0).ok()?;
@@ -738,6 +794,14 @@ impl Dec {
                 Err(_) => format!("{sign}{}", self.mant()),
             };
         }
+        if let (Ok(m), Some(unit)) = (
+            u64::try_from(self.mant()),
+            10u64.checked_pow(u32::from(self.scale)),
+        ) {
+            let sign = if self.is_negative() { "-" } else { "" };
+            let places = usize::from(self.scale);
+            return format!("{sign}{}{decimal}{:0places$}", m / unit, m % unit);
+        }
         let (d, point) = self.digits();
         let mut s = String::new();
         if self.is_negative() {
@@ -764,6 +828,66 @@ mod tests {
 
     fn t(x: Dec) -> String {
         x.to_text('.')
+    }
+
+    /// What 128 bits hold is computed there: the same as with wider integers.
+    #[test]
+    fn narrow_arithmetic_is_the_wide_one() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let wide_add = |x: Dec, y: Dec| {
+            let s = x.scale.max(y.scale);
+            let a = x.wide().mul_pow10(u32::from(s - x.scale)).unwrap();
+            let b = y.wide().mul_pow10(u32::from(s - y.scale)).unwrap();
+            let (w, neg) = match (x.neg == y.neg, a.cmp(&b).is_lt()) {
+                (true, _) => (a.add(b).unwrap(), x.neg),
+                (false, false) => (a.sub(b), x.neg),
+                (false, true) => (b.sub(a), y.neg),
+            };
+            fit(w, i64::from(s), neg, false)
+        };
+        for i in 0..40_000 {
+            let mut one = |power: bool| {
+                let scale = (next() % 29) as u8;
+                let mant = match next() % 4 {
+                    _ if power => 10u128.pow((next() % 29) as u32),
+                    0 => u128::from(next() % 1000),
+                    1 => u128::from(next()),
+                    2 => u128::from(next()) * u128::from(next()) % LIMIT,
+                    _ => u128::from(next() % 1_000_000) * 10u128.pow((next() % 20) as u32),
+                };
+                Dec::raw(mant, scale, next().is_multiple_of(2))
+            };
+            let (x, y) = (one(false), one(i % 2 == 0));
+            assert_eq!(x.add(y).ok(), wide_add(x, y), "{x:?} + {y:?}");
+            let product = fit(
+                Wide::mul(x.mant(), y.mant()),
+                i64::from(x.scale) + i64::from(y.scale),
+                x.neg != y.neg,
+                false,
+            );
+            assert_eq!(x.mul(y).ok(), product, "{x:?} * {y:?}");
+            // three times both: the same quotient, not by a power of ten
+            let thrice = |d: Dec| Dec::from_parts(d.mant() * 3, d.scale(), d.neg);
+            if y.mant() > 0
+                && x.mant() > 0
+                && let (Some(x3), Some(y3)) = (thrice(x), thrice(y))
+            {
+                assert_eq!(x.div(y).ok(), x3.div(y3).ok(), "{x:?} / {y:?}");
+            }
+            let (digits, point) = x.digits();
+            let mut text: String = digits.iter().map(|c| char::from(b'0' + c)).collect();
+            if x.scale > 0 {
+                text.insert(usize::try_from(point).unwrap(), '.');
+            }
+            let sign = if x.is_negative() { "-" } else { "" };
+            assert_eq!(x.to_text('.'), format!("{sign}{text}"));
+        }
     }
 
     #[test]

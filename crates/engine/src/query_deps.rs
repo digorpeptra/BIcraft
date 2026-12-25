@@ -41,7 +41,7 @@ fn is_parameter(m: &str) -> bool {
 
 /// The model's queries.
 fn model_queries(s: &Session) -> Result<Vec<Q>, String> {
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let mut out = Vec::new();
     for t in &model.tables {
         if let Some(m) = t

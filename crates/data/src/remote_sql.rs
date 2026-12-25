@@ -95,12 +95,14 @@ pub struct TestEndpoint {
 }
 
 impl TestEndpoint {
-    /// `base` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`.
+    /// `base` must be `http://127.0.0.1:<port>`, `http://localhost:<port>` or
+    /// `https://localhost:<port>`.
     pub fn new(host: &str, base: &str) -> Result<Self, String> {
         let b = base.trim_end_matches('/').to_ascii_lowercase();
         let rest = b
             .strip_prefix("http://127.0.0.1:")
             .or_else(|| b.strip_prefix("http://localhost:"))
+            .or_else(|| b.strip_prefix("https://localhost:"))
             .ok_or("a test endpoint must be http://127.0.0.1:<port> or http://localhost:<port>")?;
         if rest.is_empty() || !rest.bytes().all(|c| c.is_ascii_digit()) {
             return Err("a test endpoint must be http://127.0.0.1:<port> or http://localhost:<port>".into());

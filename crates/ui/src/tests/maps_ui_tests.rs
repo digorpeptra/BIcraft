@@ -226,6 +226,60 @@ fn map_settings_add_a_map_type_opens_its_form_and_draws_the_map() {
     );
 }
 
+/// The form lists what the chosen map can be matched by before it is added, with how many of the
+/// visual's locations each property matches; a click on one fills the property to match.
+#[test]
+fn the_add_a_map_type_form_lists_the_maps_properties_beforehand() {
+    let mut h = open(true);
+    let sm = visual_named(&h, "shapeMap");
+    let pre = json!({"page": sm.page, "visual": sm.visual});
+    crate::form::open(h.state_mut(), "shape_map.set_map", pre);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Built-in map").is_some());
+    assert!(
+        h.query_by_label_contains("Properties of this map").is_none(),
+        "no map chosen"
+    );
+    let topo = TOPO.replace("\"name\":\"Paris\"", "\"name\":\"Paris\",\"code\":\"75\"");
+    h.state_mut()
+        .form
+        .as_mut()
+        .unwrap()
+        .input_mut("data")
+        .unwrap()
+        .text = topo;
+    // once the map has not changed for a moment
+    for _ in 0..200 {
+        h.step();
+        if h.query_by_label_contains("Properties of this map").is_some() {
+            break;
+        }
+    }
+    // the list's height settles on the frames after it comes
+    steps(&mut h, 3);
+    h.get_by_label_contains("code · 0 of 3");
+    h.get_by_label_contains("name · 2 of 3 · Paris, Lyon").click();
+    steps(&mut h, 2);
+    let form = h.state().form.as_ref().unwrap();
+    assert_eq!(form.input("key").unwrap().text, "name");
+    assert_eq!(
+        snap_visual(&h, &sm.visual)["shape_map"]["source"],
+        "builtin",
+        "nothing is written yet"
+    );
+    // another map: the old list goes
+    h.state_mut()
+        .form
+        .as_mut()
+        .unwrap()
+        .input_mut("data")
+        .unwrap()
+        .text = "{".into();
+    h.step();
+    h.step();
+    assert!(h.query_by_label_contains("name · 2 of 3").is_none());
+}
+
 #[test]
 fn map_settings_world_countries_writes_the_built_in_map_and_draws_it() {
     let mut h = open(true);

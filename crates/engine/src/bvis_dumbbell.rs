@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftDumbbell6F1A8C3E9D2B7F4A0C5E",
     name: "bicraftDumbbell",
     display_name: "BIcraft Dumbbell",
-    version: "1.11.0.0",
+    version: "1.12.0.0",
     description: "Two values per category as dumbbells or a slope chart (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -111,8 +111,20 @@ pub(super) const DEF: Def = Def {
         Prop {
             object: "legend",
             property: "position",
-            kind: PropKind::Enum(&["Top", "Bottom"]),
+            kind: PropKind::Enum(&["Top", "Bottom", "Left", "Right"]),
             display: "Position",
+        },
+        Prop {
+            object: "legend",
+            property: "showTitle",
+            kind: PropKind::Bool,
+            display: "Title",
+        },
+        Prop {
+            object: "legend",
+            property: "titleText",
+            kind: PropKind::Text,
+            display: "Title text",
         },
     ],
     mappings,
@@ -126,7 +138,7 @@ fn mappings() -> Value {
     json!([{
         "conditions": [{"category": {"max": 1}, "start": {"max": 1}, "end": {"max": 1}, "tooltips": {"max": 5}}],
         "categorical": {
-            "categories": {"for": {"in": "category"}, "dataReductionAlgorithm": {"top": {"count": 200}}},
+            "categories": {"for": {"in": "category"}, "dataReductionAlgorithm": {"top": {"count": bicraft_render::cuts::MAX_ROWS}}},
             "values": {"select": [{"bind": {"to": "start"}}, {"bind": {"to": "end"}}, {"bind": {"to": "tooltips"}}]}
         }
     }])

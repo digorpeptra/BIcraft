@@ -2,7 +2,8 @@
 //! columns: two rows are in one group when each column's values are one stored value
 //! ([`super::tables::stored_row_key`]), which is found once per value of the column, not once per
 //! row, and only a group's first row is read as values. A related column's value is found once per
-//! value of the key that leads to it.
+//! value of the key that leads to it, and a column an iterator added (`ADDCOLUMNS`) has its values
+//! numbered as they are met.
 //! Role: group table row (fast-path)
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use bicraft_scan::pool;
 use super::super::store::{ColData, Key};
 use super::Mix;
 use super::tables::GroupCol;
-use super::{Engine, Fail, NONE, Scope, Tab, V};
+use super::{Engine, Ext, Fail, NONE, Scope, Tab, V};
 
 /// Rows or values read between two checks of the time limit.
 const BLOCK: usize = 65_536;
@@ -38,6 +39,16 @@ pub(super) struct GroupCodes {
     class: Vec<u32>,
     /// How many of them there are, the blank included.
     classes: usize,
+    added: Option<Added>,
+}
+
+/// A column added to the rows.
+struct Added {
+    ext: Arc<Ext>,
+    /// Its place among those added.
+    at: usize,
+    /// The number of each row's value, by the row's position.
+    class: Vec<u32>,
 }
 
 impl GroupCodes {
@@ -50,7 +61,11 @@ impl GroupCodes {
         }
     }
 
-    pub(super) fn class(&self, row: u32) -> u32 {
+    /// The number of the value of the row `row`, at the position `i` of the rows summarized.
+    pub(super) fn class(&self, i: usize, row: u32) -> u32 {
+        if let Some(a) = &self.added {
+            return a.class.get(i).copied().unwrap_or(0);
+        }
         self.code(row)
             .and_then(|c| self.class.get(c as usize))
             .copied()
@@ -61,16 +76,24 @@ impl GroupCodes {
         self.classes
     }
 
-    fn value(&self, row: u32) -> V {
+    fn value(&self, i: usize, row: u32) -> V {
+        if let Some(a) = &self.added {
+            return a
+                .ext
+                .vals
+                .get(i)
+                .and_then(|v| v.get(a.at))
+                .cloned()
+                .unwrap_or(V::Blank);
+        }
         self.code(row)
-            .and_then(|c| self.data.values.get(c as usize))
-            .map_or(V::Blank, V::of_cell)
+            .map_or(V::Blank, |c| V::of_code(&self.data.values, c))
     }
 }
 
 impl Engine<'_, '_> {
-    /// How each of `groups` is read from the rows of `t`; `None` for a column that is not (one
-    /// added to the rows, a relationship without its keys' rows, a column that fails to load).
+    /// How each of `groups` is read from the rows of `t`; `None` for a column that is not (a
+    /// relationship without its keys' rows, a column that fails to load).
     /// `most`: the most values worth numbering for it.
     pub(super) fn group_codes(
         &mut self,
@@ -79,9 +102,13 @@ impl Engine<'_, '_> {
         s: &Scope,
         most: usize,
     ) -> Result<Option<GroupCodes>, Fail> {
-        let Tab::Rows { table, .. } = t else {
+        let Tab::Rows { table, ext, .. } = t else {
             return Ok(None);
         };
+        let own = self.value_cols(*table).len();
+        if let (Some(ext), Some(at)) = (ext, g.pos.and_then(|p| p.checked_sub(own))) {
+            return self.added_codes(ext, at);
+        }
         let (c, hops) = match g.pos {
             Some(p) => (self.value_cols(*table).get(p).copied(), Some(Vec::new())),
             None => (
@@ -145,6 +172,41 @@ impl Engine<'_, '_> {
             data,
             class,
             classes,
+            added: None,
+        }))
+    }
+
+    /// How the column `at` of those `ext` added to rows is read.
+    fn added_codes(&mut self, ext: &Arc<Ext>, at: usize) -> Result<Option<GroupCodes>, Fail> {
+        let n = ext.vals.len();
+        self.tick(n)?;
+        let _held = self.charge_bytes(
+            &|| format!("the values of a column added to {n} rows"),
+            n.saturating_mul(4),
+        )?;
+        let texts = self.text_keys();
+        let keys = pool::map(n.div_ceil(BLOCK), |b| {
+            let rows = ext.vals.iter().skip(b.saturating_mul(BLOCK)).take(BLOCK);
+            rows.map(|v| v.get(at).and_then(|v| v.stored_key(&texts)))
+                .collect::<Vec<Option<Key>>>()
+        });
+        let Some((class, classes)) = keys.and_then(|k| numbered(k.into_iter().flatten(), n)) else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        ADDED.with(|h| h.set(h.get() + 1));
+        let none = Arc::new(ColData::from_stored(Vec::new()).map_err(Fail::Miss)?);
+        Ok(Some(GroupCodes {
+            from: Arc::clone(&none),
+            to: None,
+            data: none,
+            class: Vec::new(),
+            classes,
+            added: Some(Added {
+                ext: Arc::clone(ext),
+                at,
+                class,
+            }),
         }))
     }
 
@@ -152,26 +214,18 @@ impl Engine<'_, '_> {
     /// blank), and how many numbers there are; `None` when a worker failed.
     fn stored_classes(&self, d: &ColData) -> Option<(Vec<u32>, usize)> {
         let texts = self.text_keys();
-        let keys = pool::map(d.values.len().div_ceil(BLOCK), |b| {
-            d.values
-                .iter()
-                .skip(b.saturating_mul(BLOCK))
-                .take(BLOCK)
-                .map(|v| V::of_cell(v).stored_key(&texts))
+        let codes = d.values.len();
+        // (read here, for the threads that make the keys; each reads its own values alone)
+        if !d.values.ready() {
+            return None;
+        }
+        let keys = pool::map(codes.div_ceil(BLOCK), |b| {
+            let from = b.saturating_mul(BLOCK);
+            (from..from.saturating_add(BLOCK).min(codes))
+                .map(|code| V::of_cell(&d.values.cell(code)).stored_key(&texts))
                 .collect::<Vec<Option<Key>>>()
         })?;
-        let mut numbers: HashMap<Key, u32> = HashMap::with_capacity(d.values.len());
-        let mut class = Vec::with_capacity(d.values.len());
-        for key in keys.into_iter().flatten() {
-            class.push(match key {
-                None => 0,
-                Some(k) => {
-                    let next = u32::try_from(numbers.len()).ok()?.checked_add(1)?;
-                    *numbers.entry(k).or_insert(next)
-                }
-            });
-        }
-        Some((class, numbers.len().saturating_add(1)))
+        numbered(keys.into_iter().flatten(), d.values.len())
     }
 
     /// The rows `rows` in groups, in the order of their first rows, the columns `rolled` (positions
@@ -202,10 +256,11 @@ impl Engine<'_, '_> {
         for (b, block) in rows.chunks(BLOCK).enumerate() {
             self.tick(block.len().saturating_mul(cols.len().max(1)))?;
             for (i, row) in block.iter().enumerate() {
+                let i = b.saturating_mul(BLOCK).saturating_add(i);
                 // (below `span`: no overflow)
                 let id = kept.iter().fold(0u64, |n, c| {
                     n.wrapping_mul(c.classes as u64)
-                        .wrapping_add(u64::from(c.class(*row)))
+                        .wrapping_add(u64::from(c.class(i, *row)))
                 });
                 let next = found.len();
                 let at = *index.entry(id).or_insert(next);
@@ -213,12 +268,12 @@ impl Engine<'_, '_> {
                     full(next.saturating_add(1))?;
                     let value = |(gi, c): (usize, &GroupCodes)| match rolled.contains(&gi) {
                         true => V::Blank,
-                        false => c.value(*row),
+                        false => c.value(i, *row),
                     };
                     found.push((cols.iter().enumerate().map(value).collect(), Vec::new()));
                 }
                 if members && let Some((_, m)) = found.get_mut(at) {
-                    m.push(b.saturating_mul(BLOCK).saturating_add(i));
+                    m.push(i);
                 }
             }
         }
@@ -237,13 +292,13 @@ impl Engine<'_, '_> {
             self.tick(rows.len())?;
             let mut met = vec![false; c.classes];
             let mut first = FirstRows::new();
-            for row in rows {
-                if let Some(m) = met.get_mut(c.class(*row) as usize)
+            for (i, row) in rows.iter().enumerate() {
+                if let Some(m) = met.get_mut(c.class(i, *row) as usize)
                     && !*m
                 {
                     *m = true;
                     let n = first.len();
-                    first.insert(c.value(*row).stored_key(&texts), n);
+                    first.insert(c.value(i, *row).stored_key(&texts), n);
                     if first.len() == c.classes {
                         break;
                     }
@@ -253,4 +308,33 @@ impl Engine<'_, '_> {
         }
         Ok(out)
     }
+}
+
+/// The number of each key, from 1 in the order they are met (0: none), of about `n`, and how many
+/// numbers there are.
+fn numbered(keys: impl Iterator<Item = Option<Key>>, n: usize) -> Option<(Vec<u32>, usize)> {
+    let mut numbers: HashMap<Key, u32> = HashMap::with_capacity(n.min(1 << 20));
+    let mut class = Vec::with_capacity(n);
+    for key in keys {
+        class.push(match key {
+            None => 0,
+            Some(k) => {
+                let next = u32::try_from(numbers.len()).ok()?.checked_add(1)?;
+                *numbers.entry(k).or_insert(next)
+            }
+        });
+    }
+    Some((class, numbers.len().saturating_add(1)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Columns added to rows whose values were numbered, for the tests.
+    static ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Columns added to rows numbered so far on this thread.
+#[cfg(test)]
+pub(super) fn added_hits() -> usize {
+    ADDED.with(std::cell::Cell::get)
 }

@@ -140,7 +140,7 @@ fn shop() -> Session {
             "LongMonths",
             "COUNTROWS(FILTER(VALUES('Calendar'[YearMonth]), COUNTROWS(DATESMTD('Calendar'[Date])) > 30))",
         ),
-        ("Hard", "RAND()"),
+        ("Hard", "USEROBJECTID()"),
     ] {
         steps.push((
             "measure.add",
@@ -355,7 +355,7 @@ fn unsupported_functions_are_named() {
     let v = add_visual(&mut s, "card", &["[Hard]"]);
     let d = data(&s, &v);
     assert_eq!(d["status"], "unsupported", "{d}");
-    assert!(d["reason"].as_str().unwrap().contains("RAND"), "{d}");
+    assert!(d["reason"].as_str().unwrap().contains("USEROBJECTID"), "{d}");
 }
 
 #[test]
@@ -1277,4 +1277,24 @@ fn calculated_tables_read_the_local_clock() {
         .unwrap();
     assert_eq!(num(&t.columns[0].2[0]), 0.0);
     assert_eq!(num(&t.columns[1].2[0]), serial(2026, 3, 10) as f64);
+}
+
+/// The value filters the expression of `FIRSTNONBLANKVALUE` and `LASTNONBLANKVALUE`, an aggregation
+/// written in place as a measure (Learn, FIRSTNONBLANKVALUE); `LASTNONBLANK`'s only a measure's.
+#[test]
+fn the_value_of_a_non_blank_function_filters_its_expression() {
+    let mut s = shop();
+    let mut one = |e: &str| {
+        let r = run(
+            &mut s,
+            "dax.evaluate",
+            json!({"query": format!("EVALUATE ROW(\"v\", {e})")}),
+        );
+        r["results"][0]["rows"][0]["[v]"].clone()
+    };
+    for f in ["FIRSTNONBLANKVALUE", "LASTNONBLANKVALUE"] {
+        let inline = one(&format!("{f}('Calendar'[Date], SUM(Sales[Amount]))"));
+        assert_eq!(inline, one(&format!("{f}('Calendar'[Date], [Total])")));
+        assert_ne!(inline, one("[Total]"));
+    }
 }

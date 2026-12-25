@@ -23,6 +23,7 @@ use bicraft_render::phone::{GRID_X, GRID_Y, HEIGHT as PHONE_HEIGHT, WIDTH as PHO
 use bicraft_report::Position;
 
 use super::*;
+use crate::visual_props::num_json;
 
 /// Most visuals one `visual.mobile` call places.
 const MAX_ITEMS: usize = 2000;
@@ -135,15 +136,6 @@ pub(crate) fn merged_visual(v: &Visual, doc: &Value) -> Visual {
         out.visual_extra.insert(k.into(), Value::Object(base));
     }
     out
-}
-
-/// A JSON number, integral when it can be (as Desktop writes positions).
-fn num_json(v: f64) -> Value {
-    if v.fract() == 0.0 && v.abs() < 9.0e15 {
-        json!(v as i64)
-    } else {
-        json!(v)
-    }
 }
 
 fn to_bytes(v: &Value) -> Vec<u8> {

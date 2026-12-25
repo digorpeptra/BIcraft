@@ -10,12 +10,17 @@ use bicraft_pbix::{DATA_MODEL, DataModelLimits, read_model};
 
 const NOW: i64 = 134_116_992_000_000_000;
 
-fn editor(pkg: &Package) -> DataModelEditor {
+fn editor(pkg: &Package) -> DataModelEditor<'static> {
     DataModelEditor::open(&pkg.get(DATA_MODEL).unwrap().data, &DataModelLimits::default()).unwrap()
 }
 
 fn write(pkg: &Package, model: &SemanticModel, data: &StructuralData) -> Package {
     let bytes = editor(pkg).write_at(model, data, Some(NOW + 10)).unwrap();
+    // the backup read by ranges, never held: the same part
+    let source = &pkg.get(DATA_MODEL).unwrap().data.as_slice();
+    let stored = DataModelEditor::open_stored(source, &DataModelLimits::default()).unwrap();
+    assert!(!stored.holds_backup());
+    assert!(stored.write_at(model, data, Some(NOW + 10)).unwrap() == bytes);
     let mut next = pkg.clone();
     next.put(DATA_MODEL, bytes, true);
     next
@@ -122,6 +127,7 @@ fn synthetic_pbix_structural_round_trip() {
         ],
     };
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![dim.clone(), fact.clone()],
         columns: vec![],
     };
@@ -168,6 +174,7 @@ fn synthetic_pbix_structural_round_trip() {
         &p1,
         &m2,
         &StructuralData {
+            replaced_columns: Vec::new(),
             tables: vec![fact2],
             columns: vec![],
         },
@@ -220,6 +227,10 @@ fn synthetic_pbix_large_tables() {
             .zip(0..)
             .map(|((n, ty), i)| col(n, ty, 10 * by as u32 + i));
         m.tables.push(table(name, by as u32, columns.collect()));
+        // (a column asked for again once it is encoded)
+        if let Some(c) = m.tables.last_mut().and_then(|t| t.columns.get_mut(1)) {
+            c.sort_by_column = Some("Key".into());
+        }
         let rows = || 0..5000i64;
         data.tables.push(TableValues {
             name: (*name).into(),
@@ -246,8 +257,16 @@ fn synthetic_pbix_large_tables() {
                 t.name,
                 c.name
             );
+            let coded = written.column_coded(&t.name, &c.name).unwrap();
+            assert!(coded == c.values, "{}[{}] coded", t.name, c.name);
         }
     }
+    // the values freed as they are written, one column at a time: the same part
+    let freed = editor(&pkg)
+        .with_encoding_room(0)
+        .into_refreshed(&m, data.clone(), &[], &[], Some(NOW))
+        .unwrap();
+    assert!(freed == editor(&pkg).write_at(&m, &data, Some(NOW)).unwrap());
 
     data.tables[1].columns[2].values = values("Amount", vec![text("x"); 5000]).values;
     let e = editor(&pkg)
@@ -267,6 +286,7 @@ fn synthetic_pbix_structural_refusals() {
         .push(table("Fact", 2, vec![col("Key", DataType::Int64, 2)]));
     m.relationships.push(relationship("Fact", "Dim"));
     let data = |dim: Vec<Cell>| StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![
             TableValues {
                 name: "Dim".into(),
@@ -333,6 +353,7 @@ fn synthetic_pbix_text_relationship_keys() {
         .push(table("Fact", 2, vec![col("Key", DataType::String, 2)]));
     m.relationships.push(relationship("Fact", "Dim"));
     let data = |dim: Vec<Cell>, fact: Vec<Cell>| StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![
             TableValues {
                 name: "Dim".into(),
@@ -452,6 +473,7 @@ fn synthetic_pbix_canonical_columns_write_the_same_bytes() {
         };
         let labels = (0..n).map(|i| text(&format!("L{i} "))).collect();
         let raw = StructuralData {
+            replaced_columns: Vec::new(),
             tables: vec![
                 TableValues {
                     name: "Dim".into(),
@@ -480,6 +502,7 @@ fn synthetic_pbix_canonical_columns_write_the_same_bytes() {
         let parts = [PartitionRows {
             table: "Fact".into(),
             rows: vec![13, rows as u64 - 13],
+            ..PartitionRows::default()
         }];
         let write = |data: &StructuralData| {
             ed.write_partitioned(&m, data, &parts, Some(NOW + 10))
@@ -508,6 +531,7 @@ fn synthetic_pbix_columns_of_blanks() {
     ));
     let rows = 6;
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "Blanks".into(),
             columns: vec![
@@ -622,6 +646,7 @@ fn synthetic_pbix_relationship_cardinalities() {
             .collect::<Vec<_>>()
     };
     let data = |d: Vec<Cell>| StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![
             TableValues {
                 name: "A".into(),
@@ -719,6 +744,7 @@ fn synthetic_pbix_user_hierarchies() {
         (Some("france"), Some("Nice"), 2021),
     ];
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "G".into(),
             columns: vec![
@@ -834,6 +860,7 @@ fn synthetic_pbix_table_of_several_partitions() {
     t.partitions.push(p2);
     m.tables.push(t);
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "P".into(),
             columns: vec![
@@ -850,6 +877,7 @@ fn synthetic_pbix_table_of_several_partitions() {
         [PartitionRows {
             table: "P".into(),
             rows: r,
+            ..PartitionRows::default()
         }]
     };
     assert!(
@@ -961,6 +989,7 @@ fn synthetic_pbix_tables_of_several_segments() {
         m.tables.push(t);
     }
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: sizes
             .iter()
             .map(|(name, n)| TableValues {
@@ -973,6 +1002,7 @@ fn synthetic_pbix_tables_of_several_segments() {
     let parts = [PartitionRows {
         table: "Parts".into(),
         rows: vec![1000, 1501],
+        ..PartitionRows::default()
     }];
     let bytes = editor(&pkg)
         .with_segment_rows(SEGMENT)
@@ -1003,5 +1033,362 @@ fn synthetic_pbix_tables_of_several_segments() {
     // One partition: 2 and 3 segments (type 1); the two partitions: 1 + 2 segments.
     for want in [(2000, 2, 1), (2501, 3, 1), (1000, 1, 3), (1501, 2, 1)] {
         assert!(maps.contains(&want), "{want:?} not in {maps:?}");
+    }
+}
+
+/// How a stored column is written: 1 with a dictionary, 2 as offsets from its smallest value.
+fn dictionary_type(pkg: &Package, table: &str, column: &str) -> i64 {
+    let (columns, _) = storage(pkg, "Column", "-");
+    let (tables, _) = storage(pkg, "Table", "-");
+    let (stored, _) = storage(pkg, "ColumnStorage", "-");
+    let (dictionaries, _) = storage(pkg, "DictionaryStorage", "-");
+    let named = |r: &bicraft_metadata::MetaRow, c: &str, name: &str| matches!(r.get(c), Some(bicraft_metadata::MetaValue::Text(s)) if s == name);
+    let id = int_of(tables.iter().find(|t| named(t, "Name", table)).unwrap(), "ID");
+    let column = columns
+        .iter()
+        .find(|c| int_of(c, "TableID") == id && named(c, "ExplicitName", column))
+        .unwrap();
+    let of = |rows: &[bicraft_metadata::MetaRow], id: i64| {
+        rows.iter().find(|r| int_of(r, "ID") == id).unwrap().clone()
+    };
+    let column = of(&stored, int_of(column, "ColumnStorageID"));
+    int_of(&of(&dictionaries, int_of(&column, "DictionaryStorageID")), "Type")
+}
+
+/// The model of a dimension and a fact table by `keys` (each three times in the fact, and `more`),
+/// and its data.
+fn keyed(base: &SemanticModel, keys: &[i64], more: &[Cell]) -> (SemanticModel, StructuralData) {
+    let mut m = base.clone();
+    m.tables
+        .push(table("Dim", 1, vec![col("Key", DataType::Int64, 1)]));
+    m.tables.push(table(
+        "Fact",
+        2,
+        vec![col("Key", DataType::Int64, 3), col("Ref", DataType::Int64, 4)],
+    ));
+    let one: Vec<Cell> = keys.iter().map(|k| Cell::Int(*k)).collect();
+    let many: Vec<Cell> = (0..3)
+        .flat_map(|_| one.iter().rev().cloned())
+        .chain(more.to_vec())
+        .collect();
+    let data = StructuralData {
+        tables: vec![
+            TableValues {
+                name: "Dim".into(),
+                columns: vec![values("Key", one)],
+            },
+            TableValues {
+                name: "Fact".into(),
+                columns: vec![values("Key", many.clone()), values("Ref", many)],
+            },
+        ],
+        columns: vec![],
+        replaced_columns: vec![],
+    };
+    (m, data)
+}
+
+/// The relationship's index: the row of the dimension, from 1, of each data id of the fact's key.
+fn index_of(pkg: &Package) -> Vec<u32> {
+    let (_, system) = storage(pkg, "Table", "R$");
+    let [(_, _, index)] = system.as_slice() else {
+        panic!("{} indexes", system.len());
+    };
+    index.clone()
+}
+
+/// G652: the many side of a relationship gets a dictionary when its whole-number keys lie far apart,
+/// so that the index is as long as the keys, not as the largest; keys near one another are stored as
+/// before, and so is a column of no relationship. The same whether the relationship comes with the
+/// tables or is added to stored ones, whose rows are then written again.
+#[test]
+fn synthetic_pbix_keys_far_apart_get_a_dictionary() {
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let base = read_model(&pkg).unwrap();
+    let spread = |step: i64, first: i64| (0..60).map(|i| first + i * step).collect::<Vec<i64>>();
+    let more = [Cell::Null, Cell::Int(77), Cell::Null];
+    for (keys, far) in [
+        (spread(1, 40), false),
+        (spread(100, -3_000), false),
+        (spread(20_011, 1_000), true),
+        (spread(17_000_003, 1_000), true),
+        (spread(34_000_001, -1_000_000_007), true),
+    ] {
+        let (mut m, data) = keyed(&base, &keys, &more);
+        let alone = write(&pkg, &m, &data);
+        m.relationships.push(relationship("Fact", "Dim"));
+        let together = write(&pkg, &m, &data);
+        // a relationship over stored columns (the unique end needs a dictionary too)
+        let mut stored = read_model(&alone).unwrap();
+        stored.relationships.push(relationship("Fact", "Dim"));
+        let after = write(&alone, &stored, &StructuralData::default());
+        assert_eq!(dictionary_type(&alone, "Fact", "Key"), 2);
+        for p in [&together, &after] {
+            let e = editor(p);
+            for (t, c) in [("Dim", 0), ("Fact", 1)].map(|(t, i)| (t, &data.tables[i].columns[0])) {
+                assert_eq!(e.column_values(t, "Key").unwrap(), c.values.to_vec(), "{keys:?}");
+            }
+            assert_eq!(dictionary_type(p, "Dim", "Key"), 1);
+            assert_eq!(
+                dictionary_type(p, "Fact", "Key"),
+                if far { 1 } else { 2 },
+                "{keys:?}"
+            );
+            assert_eq!(
+                dictionary_type(p, "Fact", "Ref"),
+                2,
+                "a column of no relationship"
+            );
+            let index = index_of(p);
+            // every key finds its row, the one that has none does not
+            let mut rows: Vec<u32> = index.iter().copied().filter(|r| *r != 0).collect();
+            rows.sort_unstable();
+            assert_eq!(rows, (1..=60).collect::<Vec<u32>>(), "{keys:?}");
+            assert_eq!(relationship_flags(p), 1);
+            if far {
+                assert!(index.len() < 100, "{} entries for {keys:?}", index.len());
+            }
+        }
+    }
+}
+
+/// Tables encoded one by one before the write, their rows let go of, make the part that values given
+/// whole make: relationships, a user hierarchy, a column sorted by another, texts of several spellings,
+/// a table of two partitions. What the write does not ask for again is not kept, and each encoded column
+/// reads back as the rows it was given.
+#[test]
+fn tables_encoded_before_the_write_make_the_same_part() {
+    use bicraft_pbix::structural::PartitionRows;
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let mut m = read_model(&pkg).unwrap();
+    let mut dim = table(
+        "Dim",
+        1,
+        vec![
+            col("Key", DataType::Int64, 1),
+            col("Name", DataType::String, 2),
+            col("Rank", DataType::Int64, 3),
+            col("Group", DataType::String, 4),
+        ],
+    );
+    dim.columns[1].sort_by_column = Some("Rank".into());
+    let levels = serde_json::json!({"name": "Groups", "levels": [
+        {"name": "Group", "ordinal": 0, "column": "Group"},
+        {"name": "Rank", "ordinal": 1, "column": "Rank"}]});
+    dim.extra
+        .insert("hierarchies".into(), serde_json::json!([levels]));
+    let mut fact = table(
+        "Fact",
+        2,
+        vec![
+            col("Key", DataType::Int64, 5),
+            col("Amount", DataType::Double, 6),
+            col("Note", DataType::String, 7),
+        ],
+    );
+    let mut second = fact.partitions[0].clone();
+    second.name = "Second".into();
+    fact.partitions.push(second);
+    m.tables.extend([dim, fact]);
+    m.relationships.push(relationship("Fact", "Dim"));
+    let (keys, rows) = (5_000i64, 20_000i64);
+    let of = |n: i64, f: &dyn Fn(i64) -> Cell| (0..n).map(f).collect::<Vec<Cell>>();
+    let tables = vec![
+        TableValues {
+            name: "Dim".into(),
+            columns: vec![
+                values("Key", of(keys, &|i| Cell::Int(i * 7 % keys))),
+                values("Name", of(keys, &|i| text(&format!("Name {i}")))),
+                values("Rank", of(keys, &|i| Cell::Int(keys - i))),
+                values("Group", of(keys, &|i| text(["a", "A", "b"][i as usize % 3]))),
+            ],
+        },
+        TableValues {
+            name: "Fact".into(),
+            columns: vec![
+                values("Key", of(rows, &|i| Cell::Int(i * 31 % (keys + 9)))),
+                values(
+                    "Amount",
+                    of(rows, &|i| match i % 11 {
+                        0 => Cell::Null,
+                        1 => Cell::Real(-0.0),
+                        n => Cell::Real((i % 900 + n) as f64 / 4.0),
+                    }),
+                ),
+                values("Note", of(rows, &|i| text(["x ", "x", "Y", "y"][i as usize % 4]))),
+            ],
+        },
+    ];
+    let partitions = [PartitionRows {
+        table: "Fact".into(),
+        rows: vec![12_345, rows as u64 - 12_345],
+        ..PartitionRows::default()
+    }];
+    let data = StructuralData {
+        tables: tables.clone(),
+        columns: vec![],
+        ..StructuralData::default()
+    };
+    let whole = editor(&pkg)
+        .into_refreshed(&m, data, &partitions, &[], Some(NOW))
+        .unwrap();
+
+    let ed = editor(&pkg);
+    let (mut encoded, mut left) = (Vec::new(), Vec::new());
+    for t in tables {
+        let counts = match t.name.as_str() {
+            "Fact" => partitions[0].rows.as_slice(),
+            _ => &[],
+        };
+        let (e, rest) = ed.encode_table(&m, t.clone(), counts, 0);
+        assert_eq!(e.rows(), t.columns[0].values.len());
+        for c in &t.columns {
+            let back = e.column(&c.name).unwrap().unwrap();
+            for (b, v) in back.iter().zip(c.values.iter()) {
+                match (b, v) {
+                    // (one spelling a value, without the blanks at its end)
+                    (Cell::Text(b), Cell::Text(v)) => assert!(b.eq_ignore_ascii_case(v.trim_end())),
+                    (b, v) => assert_eq!(b, v),
+                }
+            }
+            assert_eq!(back.len(), c.values.len());
+        }
+        left.push(rest);
+        encoded.push(e);
+    }
+    let held = |t: &TableValues| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(held(&left[0]), ["Key", "Rank", "Group"]);
+    assert!(held(&left[1]).is_empty(), "{:?}", held(&left[1]));
+    let data = StructuralData {
+        tables: left,
+        columns: vec![],
+        ..StructuralData::default()
+    };
+    let early = ed
+        .with_encoded(encoded)
+        .into_refreshed(&m, data, &partitions, &[], Some(NOW))
+        .unwrap();
+    assert!(early == whole, "the tables encoded before make another part");
+}
+
+/// A relationship over stored columns writes these again, with their dictionaries, and leaves the files
+/// of the other columns of their tables as they are.
+#[test]
+fn a_new_relationship_leaves_the_other_columns_as_stored() {
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let base = read_model(&pkg).unwrap();
+    let keys: Vec<i64> = (0..60).map(|i| 1_000 + i * 17_000_003).collect();
+    let (m, data) = keyed(&base, &keys, &[]);
+    let alone = write(&pkg, &m, &data);
+    let mut related = read_model(&alone).unwrap();
+    related.relationships.push(relationship("Fact", "Dim"));
+    let after = write(&alone, &related, &StructuralData::default());
+    let files = |pkg: &Package, column: &str| -> Vec<(String, Vec<u8>)> {
+        let part = &pkg.get(DATA_MODEL).unwrap().data;
+        let (_, bytes) = bicraft_pbix::read_data_model_keeping(part, &DataModelLimits::default()).unwrap();
+        let bytes = bytes.unwrap();
+        let abf = bicraft_abf::Abf::parse(&bytes).unwrap();
+        let of = |f: &&bicraft_abf::FileEntry| f.path.contains("Fact") && f.path.contains(column);
+        let files = abf.files().iter().filter(of);
+        files
+            .map(|f| (f.path.clone(), abf.data(f).unwrap().to_vec()))
+            .collect()
+    };
+    assert!(!files(&alone, "Ref").is_empty());
+    assert_eq!(files(&alone, "Ref"), files(&after, "Ref"));
+    assert_ne!(files(&alone, "Key"), files(&after, "Key"));
+}
+
+/// Keys of each spread (G652) under a relationship drawn in the save that also renames the fact and its
+/// key, adds a column and gives another new values, the fact in two partitions: every column reads back,
+/// and only those the writer reads again by itself are counted, by the names they have now.
+#[test]
+fn keys_written_again_beside_other_edits_are_counted_and_read_back() {
+    use bicraft_pbix::structural::{NewColumnValues, PartitionRows};
+    use std::sync::Mutex;
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let base = read_model(&pkg).unwrap();
+    for (step, first, far) in [
+        (1, 40, false),
+        (100, -3_000, false),
+        (20_011, 1_000, true),
+        (17_000_003, 1_000, true),
+        (34_000_001, -1_000_000_007, true),
+    ] {
+        let keys: Vec<i64> = (0..60).map(|i| first + i * step).collect();
+        let (mut m, data) = keyed(&base, &keys, &[Cell::Null, Cell::Int(77)]);
+        let fact = &mut m.tables[1];
+        let mut second = fact.partitions[0].clone();
+        second.name = "Second".into();
+        fact.partitions.push(second);
+        let counts = [PartitionRows {
+            table: "Fact".into(),
+            rows: vec![70, 112],
+            ..PartitionRows::default()
+        }];
+        let bytes = editor(&pkg)
+            .write_partitioned(&m, &data, &counts, Some(NOW))
+            .unwrap();
+        let mut stored = pkg.clone();
+        stored.put(DATA_MODEL, bytes, true);
+
+        let mut m = read_model(&stored).unwrap();
+        let fact = m.tables.iter_mut().find(|t| t.name == "Fact").unwrap();
+        fact.name = "Orders".into();
+        let named = |t: &Table, name: &str| t.columns.iter().position(|c| c.name == name).unwrap();
+        let (key, other) = (named(fact, "Key"), named(fact, "Ref"));
+        fact.columns[key].name = "Customer".into();
+        fact.columns[other].data_type = DataType::String;
+        fact.columns.push(col("Row", DataType::Int64, 5));
+        m.relationships.push(Relationship {
+            from_column: "Customer".into(),
+            ..relationship("Orders", "Dim")
+        });
+        let new = |column: &str, cell: fn(i64) -> Cell| NewColumnValues {
+            table: "Orders".into(),
+            column: column.into(),
+            values: values(column, (0..182).map(cell).collect()).values,
+        };
+        let edit = StructuralData {
+            columns: vec![new("Row", |i| Cell::Int(i * 7))],
+            replaced_columns: vec![new("Ref", |i| Cell::Text(format!("r{}", i % 11)))],
+            ..StructuralData::default()
+        };
+        let told = Mutex::new(Vec::new());
+        let count = |t: &str, c: &str, values: &bicraft_vertipaq::CodedColumn| {
+            told.lock().unwrap().push((format!("{t}[{c}]"), values.len()));
+            Ok(())
+        };
+        let bytes = editor(&stored)
+            .with_count(&count)
+            .write_at(&m, &edit, Some(NOW + 10))
+            .unwrap();
+        let mut told = told.into_inner().unwrap();
+        told.sort();
+        let mut again = vec![("Dim[Key]".to_string(), 60)];
+        if far {
+            again.push(("Orders[Customer]".to_string(), 182));
+        }
+        assert_eq!(told, again, "{step}");
+        let refused = |_: &str, _: &str, _: &bicraft_vertipaq::CodedColumn| Err("no room".to_string());
+        let e = editor(&stored).with_count(&refused).write_at(&m, &edit, None);
+        assert_eq!(e.unwrap_err().to_string(), "no room");
+
+        let mut p = stored.clone();
+        p.put(DATA_MODEL, bytes, true);
+        let e = editor(&p);
+        assert!(e.changes(&m).is_empty(), "{:?}", e.changes(&m));
+        assert_eq!(e.partition_rows("Orders").unwrap(), Some(vec![70, 112]));
+        let read = |t: &str, c: &str| e.column_values(t, c).unwrap();
+        assert_eq!(read("Dim", "Key"), data.tables[0].columns[0].values.to_vec());
+        assert_eq!(
+            read("Orders", "Customer"),
+            data.tables[1].columns[0].values.to_vec()
+        );
+        assert_eq!(read("Orders", "Row"), edit.columns[0].values.to_vec());
+        assert_eq!(read("Orders", "Ref"), edit.replaced_columns[0].values.to_vec());
+        let mut rows: Vec<u32> = index_of(&p).into_iter().filter(|r| *r != 0).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (1..=60).collect::<Vec<u32>>(), "{step}");
     }
 }

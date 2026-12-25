@@ -1,8 +1,8 @@
 //! Page codecs. Snappy follows Google's *format description* (google/snappy,
 //! `format_description.txt`, the raw block format Parquet uses), LZ4 the *block format*
 //! description (lz4/lz4, `doc/lz4_Block_format.md`) and, for Parquet's deprecated `LZ4` codec, the
-//! Hadoop framing (big-endian sizes before each block). GZIP goes through `flate2`, ZSTD through
-//! `ruzstd`. Every decoder writes at most the size the page header announces, which the caller
+//! Hadoop framing (big-endian sizes before each block). GZIP goes through [`crate::inflate`] and ZSTD
+//! through [`crate::zstd`], and what they do not read through `flate2` and `ruzstd`; Brotli (RFC 7932) through `brotli-decompressor`. Every decoder writes at most the size the page header announces, which the caller
 //! has already capped.
 
 use std::borrow::Cow;
@@ -51,6 +51,15 @@ pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize, spare: Vec<u8>) 
         }
         return Ok(Cow::Borrowed(input));
     }
+    let mut spare = spare;
+    let read = match codec {
+        GZIP => crate::inflate::gzip(input, size, std::mem::take(&mut spare)),
+        ZSTD => crate::zstd::frame(input, size, std::mem::take(&mut spare)),
+        _ => None,
+    };
+    if let Some(out) = read {
+        return Ok(Cow::Owned(out));
+    }
     let out = match codec {
         SNAPPY => snappy(input, size, spare)?,
         GZIP => {
@@ -68,6 +77,15 @@ pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize, spare: Vec<u8>) 
                 .map_err(|e| bad("ZSTD", &e.to_string()))?;
             out
         }
+        BROTLI => {
+            let mut out = spare;
+            out.clear();
+            brotli_decompressor::Decompressor::new(input, 4096)
+                .take(size as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| bad("Brotli", &e.to_string()))?;
+            out
+        }
         LZ4_RAW => lz4_block(input, size, spare)?,
         LZ4_HADOOP => match lz4_hadoop(input, size) {
             Ok(out) => out,
@@ -76,7 +94,7 @@ pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize, spare: Vec<u8>) 
         },
         other => {
             return Err(Error::Unsupported(format!(
-                "pages compressed with {} are not read (Snappy, GZIP, ZSTD, LZ4 and LZ4_RAW are)",
+                "pages compressed with {} are not read (Snappy, GZIP, Brotli, ZSTD, LZ4 and LZ4_RAW are)",
                 name(other)
             )));
         }
@@ -210,54 +228,107 @@ const SNAPPY_COPIES: [u32; 256] = {
     table
 };
 
+/// The bytes a short element may read after its tag, and write: the longest copy and the words past it.
+const NEAR: usize = 32;
+const ROOM: usize = 88;
+
+#[inline(always)]
+fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..)?.first_chunk::<N>().copied()
+}
+
+#[inline(always)]
+fn put<const N: usize>(buf: &mut [u8], at: usize, word: [u8; N]) -> Option<()> {
+    *buf.get_mut(at..)?.first_chunk_mut::<N>()? = word;
+    Some(())
+}
+
+/// Writes at `to` the `len` bytes (at most 64) that start `offset` before it, in whole words that may
+/// run past their end; `None` when the offset is not one, or there is no room for them. Most copies are
+/// of at most sixteen bytes: these are made without a loop, whose length no processor can predict.
+#[inline(always)]
+fn near_copy(buf: &mut [u8], to: usize, offset: usize, len: usize) -> Option<()> {
+    let from = to.checked_sub(offset)?;
+    if offset >= 16 {
+        put(buf, to, word::<16>(buf, from)?)?;
+        if len > 16 {
+            for done in [16, 32, 48] {
+                put(buf, to + done, word::<16>(buf, from + done)?)?;
+            }
+        }
+        return Some(());
+    }
+    if offset >= 8 {
+        let mut done = 0;
+        loop {
+            // (the second word may be what the first one wrote)
+            put(buf, to + done, word::<8>(buf, from + done)?)?;
+            put(buf, to + done + 8, word::<8>(buf, from + done + 8)?)?;
+            done += 16;
+            if done >= len {
+                return Some(());
+            }
+        }
+    }
+    // the bytes repeated in a whole word, written every so many whole repeats
+    let step = *[0usize, 8, 8, 6, 8, 5, 6, 7]
+        .get(offset)
+        .filter(|step| **step > 0)?;
+    let bits = 8 * offset;
+    let mut seen = u64::from_le_bytes(word::<8>(buf, from)?) & ((1 << bits) - 1);
+    seen |= seen << bits;
+    if offset < 4 {
+        seen |= seen << (2 * bits);
+    }
+    if offset < 2 {
+        seen |= seen << 32;
+    }
+    let mut done = 0;
+    while done < len {
+        put(buf, to + done, seen.to_le_bytes())?;
+        done += step;
+    }
+    Some(())
+}
+
 /// Appends the elements at `pos` that lie well inside both buffers, up to the first one that does
-/// not or is of a rarer form (a long literal, a copy of bytes less than eight back): the caller
+/// not or is of a rarer form (a long literal, a copy of four offset bytes, a damaged one): the caller
 /// reads that one with every check. Numbers written in full alternate short literals with copies
 /// of one and two offset bytes in no order a processor can predict, so both kinds of copy are read
 /// the same way, from a table.
 fn snappy_short(input: &[u8], pos: &mut usize, out: &mut Out) {
     let buf = out.buf.as_mut_slice();
     let (mut at, mut to) = (*pos, out.at);
-    // a tag and the most bytes a short literal has; the longest copy and the word past its end
-    while let Some(next) = input.get(at..).and_then(<[u8]>::first_chunk::<17>) {
-        let Some(room) = buf.get_mut(to..).and_then(<[u8]>::first_chunk_mut::<72>) else {
-            break;
-        };
-        let [tag, literal @ ..] = next;
+    let (last, end) = (input.len().saturating_sub(NEAR), buf.len().saturating_sub(ROOM));
+    let mut tag = input.get(at).copied().unwrap_or(0);
+    while at < last && to < end {
         if tag & 3 == 0 {
             let len = usize::from(tag >> 2) + 1;
-            if len > 16 {
+            let Some(literal) = word::<16>(input, at + 1).filter(|_| len <= 16) else {
                 break;
-            }
-            if let Some(room) = room.first_chunk_mut::<16>() {
-                *room = *literal;
+            };
+            if put(buf, to, literal).is_none() {
+                break;
             }
             at += 1 + len;
             to += len;
+            tag = input.get(at).copied().unwrap_or(0);
             continue;
         }
-        let copy = SNAPPY_COPIES[usize::from(*tag)];
-        let (len, bytes) = ((copy & 0xff) as usize, ((copy >> 8) & 0xff) as usize);
-        let [b0, b1, ..] = *literal;
-        let low = usize::from(u16::from_le_bytes([b0, b1])) & ((1 << (8 * bytes)) - 1);
-        let offset = low | ((copy >> 24) << 8) as usize;
-        // zero for a copy of four offset bytes
-        if offset < 8 || offset > to {
+        let Some(element) = word::<4>(input, at) else {
+            break;
+        };
+        let element = u32::from_le_bytes(element);
+        // zero for a copy of four offset bytes, whose offset is then zero too
+        let copy = SNAPPY_COPIES.get(usize::from(tag)).copied().unwrap_or(0);
+        let (len, bytes) = ((copy & 0xff) as usize, (copy >> 8) & 0xff);
+        let low = (element >> 8) & ((1 << (8 * bytes)) - 1);
+        let offset = (low | ((copy >> 24) << 8)) as usize;
+        if near_copy(buf, to, offset, len).is_none() {
             break;
         }
-        let from = to - offset;
-        let mut done = 0;
-        while done < len {
-            let Some(word) = buf.get(from + done..).and_then(<[u8]>::first_chunk::<8>) else {
-                break;
-            };
-            let word = *word;
-            if let Some(room) = buf.get_mut(to + done..).and_then(<[u8]>::first_chunk_mut::<8>) {
-                *room = word;
-            }
-            done += 8;
-        }
-        at += 1 + bytes;
+        tag = (element >> (8 * (1 + bytes))) as u8;
+        at += 1 + bytes as usize;
         to += len;
     }
     (*pos, out.at) = (at, to);
@@ -317,6 +388,36 @@ pub fn snappy(input: &[u8], max: usize, spare: Vec<u8>) -> Result<Vec<u8>> {
     Ok(out.finish())
 }
 
+/// Appends the sequences of an LZ4 block at `pos` that lie well inside both buffers, up to the first one
+/// that does not or has a length of more than its token: the caller reads that one with every check.
+fn lz4_short(input: &[u8], pos: &mut usize, out: &mut Out) {
+    let buf = out.buf.as_mut_slice();
+    let (mut at, mut to) = (*pos, out.at);
+    let (last, end) = (input.len().saturating_sub(NEAR), buf.len().saturating_sub(ROOM));
+    while at < last && to < end {
+        let Some(token) = input.get(at).copied() else {
+            break;
+        };
+        let (run, len) = (usize::from(token >> 4), usize::from(token & 15) + 4);
+        if run == 15 || len == 19 {
+            break;
+        }
+        let next = at + 1 + run;
+        let (Some(literal), Some(offset)) = (word::<16>(input, at + 1), word::<2>(input, next)) else {
+            break;
+        };
+        // (nothing counts as written until both are)
+        if put(buf, to, literal).is_none()
+            || near_copy(buf, to + run, usize::from(u16::from_le_bytes(offset)), len).is_none()
+        {
+            break;
+        }
+        at = next + 2;
+        to += run + len;
+    }
+    (*pos, out.at) = (at, to);
+}
+
 /// One LZ4 block, appended to `out`.
 fn lz4_into(input: &[u8], out: &mut Out) -> Result<()> {
     let mut pos = 0;
@@ -338,6 +439,7 @@ fn lz4_into(input: &[u8], out: &mut Out) -> Result<()> {
         Ok(len)
     };
     loop {
+        lz4_short(input, &mut pos, out);
         let token = byte(&mut pos)?;
         let lit = long(&mut pos, token >> 4)?;
         out.literal(input, pos, lit)?;
@@ -458,9 +560,16 @@ mod tests {
                 literals.extend(&lit);
                 let far = below(3) == 0;
                 let offset = 1 + below(if far { want.len() } else { want.len().min(40) });
-                let len = 4 + below(60);
-                elements.push((((len - 1) << 2) | 2) as u8);
-                elements.extend((offset as u16).to_le_bytes());
+                let most = [8, 14, 60][below(3)];
+                let len = 4 + below(most);
+                if len < 12 && below(2) == 0 {
+                    // one offset byte, the high bits in the tag
+                    elements.push((offset >> 8 << 5 | (len - 4) << 2 | 1) as u8);
+                    elements.push(offset as u8);
+                } else {
+                    elements.push((((len - 1) << 2) | 2) as u8);
+                    elements.extend((offset as u16).to_le_bytes());
+                }
                 for _ in 0..len {
                     want.push(want[want.len() - offset]);
                 }

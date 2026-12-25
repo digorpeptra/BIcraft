@@ -225,7 +225,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(460.0);
+            widgets::dialog_width(ui, 460.0);
             widgets::dialog_body(ui, "bicraft-param-edit-list", |ui| body(ui, &mut d, l));
             go = footer(ui, &mut d, l, &mut close);
         });
@@ -253,7 +253,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
     }
     for (i, r) in rows.iter_mut().enumerate() {
         ui.label(RichText::new(&r.name).strong());
-        let mut detail = r.ty.clone();
+        let mut detail = type_name(&r.ty, l).to_string();
         if let Some(desc) = &r.description {
             detail.push_str(" · ");
             detail.push_str(&clip(desc, 120));
@@ -340,6 +340,21 @@ fn footer(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call
     }
     *close |= footer.cancel.clicked();
     go
+}
+
+/// The type of a parameter as the reader names it (its code when it has no name here).
+fn type_name(ty: &str, l: Lang) -> &str {
+    match ty.to_ascii_lowercase().as_str() {
+        "text" => l.t("Text", "Texte"),
+        "number" => l.t("Number", "Nombre"),
+        "logical" => l.t("True/False", "Vrai/Faux"),
+        "date" => l.t("Date", "Date"),
+        "datetime" => l.t("Date/Time", "Date/Heure"),
+        "time" => l.t("Time", "Heure"),
+        "duration" => l.t("Duration", "Durée"),
+        "any" => l.t("Any", "Quelconque"),
+        _ => ty,
+    }
 }
 
 #[cfg(test)]

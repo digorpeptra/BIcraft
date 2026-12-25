@@ -7,7 +7,7 @@
 //! moves into a typed field only when the writer emits it again the same way, so explicit
 //! defaults (`isHidden: false`, `isActive`) stay in `extra`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bicraft_model::{
     Annotation, Column, DataType, Measure, NamedExpression, Partition, Properties, Relationship, Role,
@@ -18,8 +18,9 @@ use serde_json::{Map, Value};
 use crate::Error;
 use crate::parse::{Document, MAX_DEPTH, Node, ValueKind, object_name, reference};
 use crate::schema::{
-    CREDENTIAL_PROPS, DATE_KEYS, DEFAULT_IDENTITY_PROVIDER, DOTTED_KEYS, DefaultMode, JSON_OBJECT_KEYS, Kind,
-    LIST_PROPS, NAME_KEYS, STRING_KEYS, TRANSLATION_PROPS, canonical_key, kind_by_keyword, plural,
+    CREDENTIAL_PROPS, DATE_KEYS, DEFAULT_IDENTITY_PROVIDER, DOTTED_KEYS, DefaultMode, EXPRESSION_KEYS,
+    JSON_OBJECT_KEYS, Kind, LIST_PROPS, NAME_KEYS, NESTED_PROPS, STRING_KEYS, TRANSLATION_PROPS,
+    canonical_key, is_known_key, kind_by_keyword, plural,
 };
 use crate::write::{CALCULATED_TABLE_COLUMN, CALCULATION_GROUP_PARTITION};
 
@@ -41,7 +42,7 @@ struct Builder {
     /// Lowercased table name -> index in `tables` (names compare case-insensitively).
     table_index: HashMap<String, usize>,
     /// (table index, "column" | "measure", lowercased name) already declared.
-    members: HashSet<(usize, &'static str, String)>,
+    members: HashMap<(usize, &'static str, String), String>,
     relationships: Vec<Obj>,
     expressions: Vec<Obj>,
     roles: Vec<Obj>,
@@ -137,11 +138,19 @@ impl Builder {
                 _ => continue,
             };
             let member = required_name(file, child)?;
-            if !self.members.insert((index, what, member.to_ascii_lowercase())) {
+            let key = (index, what, member.to_ascii_lowercase());
+            if let Some(first) = self.members.insert(key, file.to_string()) {
                 return Err(Error::Syntax {
                     file: file.to_string(),
                     line: child.line,
-                    message: format!("{what} `{member}` is declared twice"),
+                    message: if first == file {
+                        format!("{what} `{member}` is declared twice")
+                    } else {
+                        format!(
+                            "{what} `{member}` is declared in {first} too: one of the two files may be the \
+                             copy a synchronised folder kept of a conflict"
+                        )
+                    },
                 });
             }
         }
@@ -200,11 +209,15 @@ impl Builder {
 }
 
 /// Splits a `database`/`model` node's children into nested objects (visited like top-level
-/// entries) and its own properties.
+/// entries) and its own properties. An object TMDL does not know below `database` is the
+/// database's own.
 fn split_children(doc: &Document, node: &Node) -> (Vec<usize>, Vec<usize>) {
+    let any_object = node.kind != "database";
     node.children.iter().partition(|&&id| {
         doc.node(id).is_some_and(|c| {
-            c.is_ref || c.name.is_some() || matches!(c.kind.as_str(), "model" | "createorreplace")
+            c.is_ref
+                || (c.name.is_some() && (any_object || kind_by_keyword(&c.kind).is_some()))
+                || matches!(c.kind.as_str(), "model" | "createorreplace")
         })
     })
 }
@@ -225,19 +238,23 @@ fn value_name(v: &Value) -> &str {
     v.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Moves the items named in `order` (case-insensitively) to the front, in that order.
+/// Moves the items named in `order` to the front, in that order: the item of that very name, else
+/// the first one of that name without letter case.
 fn reorder<T>(items: &mut Vec<T>, name: fn(&T) -> &str, order: Option<&Vec<String>>) {
     let Some(order) = order else { return };
-    // First item per lowercased name; linear in items + refs, whatever the input.
-    let mut first: HashMap<String, usize> = HashMap::new();
+    // Items by name and by lowercased name; linear in items + refs, whatever the input.
+    let mut exact: HashMap<String, usize> = HashMap::new();
+    let mut alike: HashMap<String, usize> = HashMap::new();
     for (i, t) in items.iter().enumerate() {
-        first.entry(name(t).to_ascii_lowercase()).or_insert(i);
+        exact.entry(name(t).to_string()).or_insert(i);
+        alike.entry(name(t).to_ascii_lowercase()).or_insert(i);
     }
     let mut slots: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
     for wanted in order {
-        if let Some(i) = first.remove(&wanted.to_ascii_lowercase())
-            && let Some(t) = slots.get_mut(i).and_then(Option::take)
-        {
+        let found = exact
+            .get(wanted)
+            .or_else(|| alike.get(&wanted.to_ascii_lowercase()));
+        if let Some(t) = found.and_then(|&i| slots.get_mut(i)).and_then(Option::take) {
             items.push(t);
         }
     }
@@ -369,8 +386,12 @@ impl Conv<'_> {
                 o.insert(key, Value::Object(self.translations(child, next)));
                 continue;
             }
+            // a single object is one even when nothing is written under it (a `calculationGroup` whose
+            // items all went): its keyword alone, like a boolean
             if let Some(ck) = child_kind.filter(|k| k.name_key.is_none())
-                && (child.value_kind == ValueKind::Expression || !child.children.is_empty())
+                && (child.value_kind == ValueKind::Expression
+                    || !child.children.is_empty()
+                    || (ck.single && child.value.is_none()))
             {
                 let item = Value::Object(self.object(child, Some(ck), next));
                 if ck.single {
@@ -381,21 +402,32 @@ impl Conv<'_> {
                 continue;
             }
             let value = match (&child.value, child.value_kind) {
-                (Some(v), ValueKind::Expression) => Value::String(v.clone()),
+                (Some(v), ValueKind::Expression) => match json_line(&key, v) {
+                    // TOM writes the unknown keys of `dataAccessOptions` after its `=` and the
+                    // known ones as properties below.
+                    Some(Value::Object(mut m)) => {
+                        self.fill(&mut m, &child.children, child_kind, next);
+                        Value::Object(m)
+                    }
+                    Some(json) => json,
+                    None => Value::String(v.clone()),
+                },
                 // Names and references are read from the text as written.
                 (Some(_), _) if is_reference_key(&key) => {
                     scalar(&key, child.raw.as_deref().unwrap_or_default())
                 }
                 (Some(v), ValueKind::QuotedText) => Value::String(v.clone()),
                 (Some(v), _) => scalar(&key, v),
-                (None, _) if child.children.is_empty() => Value::Bool(true),
+                (None, _) if child.children.is_empty() && !NESTED_PROPS.iter().any(|(k, _)| *k == key) => {
+                    Value::Bool(true)
+                }
                 (None, _) => {
                     let mut nested = Obj::new();
                     self.fill(&mut nested, &child.children, child_kind, next);
                     Value::Object(nested)
                 }
             };
-            o.insert(key, value);
+            put_value(o, key, value);
         }
         // Level and calculation item order is their ordinal; TMDL leaves it implied.
         for key in ["levels", "calculationItems"] {
@@ -448,6 +480,9 @@ impl Conv<'_> {
             if let Some(name) = &child.name {
                 let mut item = Obj::new();
                 item.insert("name".into(), Value::String(name.clone()));
+                if let Some(v) = &child.value {
+                    item.insert("expression".into(), Value::String(v.clone()));
+                }
                 item.extend(self.translations(child, depth.saturating_add(1)));
                 if child.kind == "model" {
                     o.insert("model".into(), Value::Object(item));
@@ -470,7 +505,7 @@ impl Conv<'_> {
                 None if child.children.is_empty() => Value::Bool(true),
                 None => Value::Object(self.translations(child, depth.saturating_add(1))),
             };
-            o.insert(key, value);
+            put_value(&mut o, key, value);
         }
         o
     }
@@ -505,6 +540,22 @@ fn tmsl_member(mut o: Obj) -> Obj {
     }
     out.extend(o);
     out
+}
+
+/// Sets a property. Of a block TMDL is not known to have, found several times, each one is kept,
+/// in an array.
+fn put_value(o: &mut Obj, key: String, value: Value) {
+    if value.is_object() && !is_known_key(&key) {
+        match o.get_mut(&key) {
+            Some(Value::Array(blocks)) => return blocks.push(value),
+            Some(first @ Value::Object(_)) => {
+                *first = Value::Array(vec![first.take(), value]);
+                return;
+            }
+            _ => {}
+        }
+    }
+    o.insert(key, value);
 }
 
 fn push_item(o: &mut Obj, key: String, item: Value) {
@@ -572,6 +623,18 @@ fn name_value(v: &str) -> String {
         return name;
     }
     v.to_string()
+}
+
+/// The array or object the writer put on one line after `key =` because no other form reads back
+/// as that value. A text is never written so: on one line it follows a colon, and the properties
+/// that are expressions (`EXPRESSION_KEYS`) hold text whatever it looks like.
+fn json_line(key: &str, v: &str) -> Option<Value> {
+    if !v.starts_with(['{', '[']) || EXPRESSION_KEYS.contains(&key) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(v).ok()?;
+    let spelling = parsed.to_string();
+    (spelling == v).then_some(parsed)
 }
 
 /// Pretty-printed JSON (as the writer prints it) becomes a JSON value; anything else is text.

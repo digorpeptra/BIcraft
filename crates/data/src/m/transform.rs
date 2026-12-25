@@ -97,7 +97,7 @@ fn duration_m(ms: i64) -> String {
 pub use super::sources::text_literal as text;
 
 /// A list of texts: `{"A", "B"}`.
-fn texts(items: &[String]) -> String {
+pub(super) fn texts(items: &[String]) -> String {
     format!(
         "{{{}}}",
         items.iter().map(|s| text(s)).collect::<Vec<_>>().join(", ")

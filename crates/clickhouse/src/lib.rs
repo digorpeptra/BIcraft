@@ -14,9 +14,9 @@
 //!   `DataSource.Error`s ("ClickHouse: Code: 60. DB::Exception: …"), a refused sign-in a
 //!   credentials error.
 //!
-//! The answers are read as they arrive, each bounded in time, bytes and rows. No real ClickHouse
-//! server has been reached yet: the interface is implemented from ClickHouse's public
-//! documentation and tested against the fake server of [`fake`]. See
+//! The answers are read as they arrive, each bounded in time, bytes and rows. The interface is
+//! implemented from ClickHouse's public documentation, tested against the fake server of [`fake`]
+//! and, when one is named, against a real server (`tests/fake_clickhouse/real_server.rs`). See
 //! `docs/formats/clickhouse.md`.
 //!
 //! Role: connect connector
@@ -43,8 +43,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteValue, Source,
+    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, Literal, NavEntry, Pred, RemoteColumn,
+    RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
 };
 
 pub use client::FORMAT;
@@ -494,6 +494,11 @@ impl Source for ChSource {
         true
     }
 
+    /// Not a comparison with a date its dates do not hold ([`sql::holds_date`]).
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        !pred.compares(&|v| matches!(v, Literal::Date { year, .. } if !sql::holds_date(*year)))
+    }
+
     fn folds_group(&self) -> bool {
         true
     }
@@ -504,6 +509,13 @@ impl Source for ChSource {
 
     fn folds_join(&self) -> bool {
         true
+    }
+
+    /// Not a `Float64` key with a `Decimal` or an `Int64` one: ClickHouse has no type for both
+    /// (code 386).
+    fn joins_types(&self, a: RemoteType, b: RemoteType) -> bool {
+        let wide = |t: RemoteType| matches!(t, RemoteType::Decimal | RemoteType::Int64);
+        !matches!((a, b), (RemoteType::Double, x) | (x, RemoteType::Double) if wide(x))
     }
 }
 

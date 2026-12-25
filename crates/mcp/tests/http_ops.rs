@@ -4,21 +4,18 @@
 //! authentication and ACL on the file routes, uploads against an open session, the probes, the
 //! graceful drain, and the idle close with lazy reopen.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{AuthConfig, Authenticator, Grant};
-use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, SHUTTING_DOWN, UNAUTHORIZED};
+use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, IdleClock, SHUTTING_DOWN, UNAUTHORIZED};
 use bicraft_mcp::{HttpConfig, HttpServer, ZipLimits};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 use zip::write::SimpleFileOptions;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
@@ -719,6 +716,58 @@ fn drain_lets_running_requests_finish_and_refuses_new_ones() {
     );
 }
 
+/// An upload waits for its workspace's running tool call; the other workspaces' uploads do not wait
+/// with it.
+#[test]
+fn an_upload_waits_for_its_own_workspace_only() {
+    // `a` runs a query that only its client's leaving ends
+    let busy = |name: &str, commit_wait: Duration| {
+        let config = HttpConfig {
+            commit_wait,
+            ..HttpConfig::default()
+        };
+        let f = fixture(name, config);
+        std::fs::write(f.ws("a").join("model.bim"), MODEL).unwrap();
+        call(f.addr, "a", "open_file", json!({"path": "model.bim"}));
+        let mut long = connect(f.addr);
+        long.write_all(&call_bytes(
+            "a",
+            "evaluate_dax_query",
+            json!({"query": LONG, "timeout_ms": 600_000}),
+        ))
+        .unwrap();
+        wait_until("the long query", || {
+            f.server()
+                .metrics_text()
+                .contains("\nbicraft_concurrent_reads 1\n")
+        });
+        (f, long)
+    };
+    let (f, long) = busy("ops-commit-share", Duration::from_secs(600));
+    let a = f.addr;
+    let waiting = std::thread::spawn(move || put(a, "/w/a/files/x.txt", &[], b"x").status);
+    // its body has arrived: what is left is to put the file in its place
+    wait_until("the upload", || {
+        f.ws("a").join(".bicraft-tmp").read_dir().is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.metadata().is_ok_and(|m| m.is_file() && m.len() == 1))
+        })
+    });
+    let r = put(a, "/w/b/files/x.txt", &[], b"x");
+    assert_eq!(r.status, 201, "{}", r.text());
+    // (an upload that had waited with it would have been answered after it)
+    assert!(!waiting.is_finished(), "workspace b waited for workspace a");
+    assert!(!f.ws("a").join("x.txt").exists());
+    drop(long);
+    assert_eq!(waiting.join().unwrap(), 201);
+
+    // the wait has an end
+    let (f, long) = busy("ops-commit-wait", Duration::from_millis(50));
+    assert_eq!(put(f.addr, "/w/a/files/x.txt", &[], b"x").status, 503);
+    assert_eq!(put(f.addr, "/w/b/files/x.txt", &[], b"x").status, 201);
+    drop(long);
+}
+
 #[test]
 fn drain_cancels_long_queries_and_never_saves() {
     let mut f = fixture("ops-drain-cancel", HttpConfig::default());
@@ -741,7 +790,11 @@ fn drain_cancels_long_queries_and_never_saves() {
         json!({"query": LONG, "timeout_ms": 600_000}),
     ))
     .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    wait_until("the long query", || {
+        f.server()
+            .metrics_text()
+            .contains("\nbicraft_concurrent_reads 1\n")
+    });
     let server = f.take();
     let start = Instant::now();
     let report = server.drain(Duration::from_millis(500));
@@ -766,8 +819,10 @@ fn drain_cancels_long_queries_and_never_saves() {
 
 #[test]
 fn idle_workspaces_close_and_reopen_lazily() {
+    let clock = IdleClock::default();
     let config = HttpConfig {
         idle_timeout: Some(Duration::from_millis(300)),
+        idle_clock: Some(clock.clone()),
         ..HttpConfig::default()
     };
     let mut f = fixture("ops-idle", config);
@@ -784,9 +839,15 @@ fn idle_workspaces_close_and_reopen_lazily() {
         json!({"table": "Product", "name": "Kept", "expression": "3"}),
     );
     assert_eq!(f.server().open_workspaces(), 2);
+    clock.advance(Duration::from_millis(300));
     wait_until("a closes", || f.server().open_workspaces() == 1);
-    std::thread::sleep(Duration::from_millis(800));
-    assert_eq!(f.server().open_workspaces(), 1, "b has unsaved changes");
+    // the pass that closed a has seen b, as long unused: one more has too once a, opened again, closes
+    let summary = tool_text(&call(a, "a", "model_summary", json!({})));
+    assert!(summary.contains("Avg Price"), "{summary}");
+    clock.advance(Duration::from_millis(300));
+    wait_until("a closes again", || f.server().open_workspaces() == 1);
+    let summary_b = tool_text(&call(a, "b", "model_summary", json!({})));
+    assert!(summary_b.contains("Kept"), "b has unsaved changes: {summary_b}");
     // the next call reopens a's file
     let summary = tool_text(&call(a, "a", "model_summary", json!({})));
     assert!(summary.contains("Avg Price"), "{summary}");

@@ -196,7 +196,7 @@ fn shift_f10_on_a_date_cell_filters_by_that_date_in_french() {
     press(&mut h, Key::F10, Modifiers::SHIFT);
     // the main window has a Filters pane: the menu's is drawn last
     last(&mut h, "Filtres");
-    click(&mut h, "est différent de “2024-01-31”");
+    click(&mut h, "n'est pas égal à “2024-01-31”");
     assert_eq!(
         last_step_sent(&h),
         json!({"kind": "filter_rows", "column": "Day", "op": "not_equals",
@@ -204,4 +204,24 @@ fn shift_f10_on_a_date_cell_filters_by_that_date_in_french() {
     );
     let (_, rows) = preview(&mut h);
     assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn a_columns_menu_moves_it_and_makes_a_query_of_its_values() {
+    let mut h = opened("en-US");
+    let (before, _) = preview(&mut h);
+    assert_eq!(before.first().map(String::as_str), Some("Product"));
+    right_click(&mut h, "City");
+    last(&mut h, "Move to beginning");
+    let (cols, _) = preview(&mut h);
+    assert_eq!(cols.first().map(String::as_str), Some("City"));
+    // the new query stops at the step shown, and is the one selected
+    right_click(&mut h, "City");
+    last(&mut h, "Add as new query");
+    let (cols, rows) = preview(&mut h);
+    let e = editor(&h);
+    let q = e.selected.and_then(|i| e.queries.get(i)).expect("a query");
+    assert_eq!(q.name, "City");
+    assert_eq!(cols, ["List"]);
+    assert_eq!(rows, [[json!("Paris")], [json!("Lyon")], [json!("Paris")]]);
 }

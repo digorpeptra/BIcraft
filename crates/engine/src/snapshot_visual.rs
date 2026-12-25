@@ -6,6 +6,7 @@
 use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
+use crate::bound_values::object_entry;
 use crate::preview::filters;
 use crate::refs::{field_text, resolve_field, same_field};
 use bicraft_model::SemanticModel;
@@ -21,12 +22,14 @@ const MAX_COLORS: usize = 500;
 /// Most reference lines carried.
 const MAX_LINES: usize = 50;
 
-/// Adds the fields of `v` to its snapshot object `o`; theme colours resolve under `theme`.
+/// Adds the fields of `v` to its snapshot object `o`; theme colours resolve under `theme`, relative dates
+/// from `today` (the session's, [`filters::clock`]).
 pub(super) fn add(
     o: &mut Map<String, Value>,
     v: &Visual,
     model: Option<&SemanticModel>,
     theme: Option<&crate::theme::Theme>,
+    today: f64,
 ) {
     let ty = v.visual_type.as_deref().unwrap_or("");
     if ty.eq_ignore_ascii_case("textbox")
@@ -52,7 +55,7 @@ pub(super) fn add(
         o.insert("action".into(), a);
     }
     if filters::is_slicer(v) {
-        o.insert("slicer".into(), slicer(v));
+        o.insert("slicer".into(), slicer(v, today));
     }
     let mut extra = Map::new();
     let colors = series_colors(v, theme);
@@ -271,26 +274,6 @@ fn gantt_layout(v: &Visual) -> Map<String, Value> {
     out
 }
 
-/// The first entry of `objects.<object>` (`visual_extra.objects`) whose selector is
-/// `{"id": state}`, else the one without a selector.
-fn entry<'a>(v: &'a Visual, object: &str, state: Option<&str>) -> Option<&'a Map<String, Value>> {
-    let list = v.visual_extra.get("objects")?.get(object)?.as_array()?;
-    let props = |e: &'a Value| e.get("properties").and_then(Value::as_object);
-    if let Some(s) = state
-        && let Some(e) = list.iter().find(|e| {
-            e.get("selector")
-                .and_then(|x| x.get("id"))
-                .and_then(Value::as_str)
-                == Some(s)
-        })
-    {
-        return props(e);
-    }
-    list.iter()
-        .find(|e| e.get("selector").is_none_or(Value::is_null))
-        .and_then(props)
-}
-
 /// A literal property: (text, number, bool) forms.
 fn lit<'a>(props: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     props
@@ -472,9 +455,9 @@ fn text(v: &Visual) -> Option<Value> {
 /// (`docs/formats/buttons.md`). The fill images and custom icons per state are added by
 /// `images::visual_fields` (`fill_image`, `icon_image`).
 fn button(v: &Visual) -> Option<Value> {
-    let mut o = button_props(|object| entry(v, object, Some("default")));
+    let mut o = button_props(|object| object_entry(v, object, Some("default")));
     let mut shape = Map::new();
-    if let Some(s) = entry(v, "shape", Some("default")) {
+    if let Some(s) = object_entry(v, "shape", Some("default")) {
         tile_shape(s, &mut shape);
     }
     if !shape.is_empty() {
@@ -706,18 +689,18 @@ fn tile_shape(s: &Map<String, Value>, o: &mut Map<String, Value>) {
 /// also from the entry without selector).
 fn shape(v: &Visual) -> Option<Value> {
     let mut o = Map::new();
-    if let Some(s) = entry(v, "shape", None) {
+    if let Some(s) = object_entry(v, "shape", None) {
         tile_shape(s, &mut o);
         if let Some(t) = lit_text(s, "linecapType") {
             o.insert("cap".into(), json!(t.chars().take(30).collect::<String>()));
         }
     }
-    if let Some(r) = entry(v, "rotation", None)
+    if let Some(r) = object_entry(v, "rotation", None)
         && let Some(a) = lit_num(r, "shapeAngle").or_else(|| lit_num(r, "angle"))
     {
         o.insert("angle".into(), number(a.rem_euclid(360.0)));
     }
-    let plain_show = |object: &str| entry(v, object, None).and_then(|e| lit_bool(e, "show"));
+    let plain_show = |object: &str| object_entry(v, object, None).and_then(|e| lit_bool(e, "show"));
     let fill = default_state(v, "fill");
     if let Some(b) = fill
         .and_then(|f| lit_bool(f, "show"))
@@ -753,7 +736,7 @@ fn shape(v: &Visual) -> Option<Value> {
     }
     // the text inside the shape (Format > Style > Text), from the default state, else the entry
     // without selector
-    if let Some(t) = default_state(v, "text").or_else(|| entry(v, "text", None)) {
+    if let Some(t) = default_state(v, "text").or_else(|| object_entry(v, "text", None)) {
         let mut text = Map::new();
         shape_text(t, &mut text);
         if !text.is_empty() {
@@ -774,16 +757,16 @@ fn shape(v: &Visual) -> Option<Value> {
 }
 
 /// Slicer: `{mode, selected?: [values], inverted?: true, range?: {from?, to?}}`.
-fn slicer(v: &Visual) -> Value {
+fn slicer(v: &Visual, today: f64) -> Value {
     let ty = v.visual_type.as_deref().unwrap_or("").to_ascii_lowercase();
-    let data = entry(v, "data", None);
+    let data = object_entry(v, "data", None);
     let mode = match ty.as_str() {
         "listslicer" => "list".to_string(),
         "advancedslicervisual" | "buttonslicer" => "tile".to_string(),
         "textslicer" => "text".to_string(),
         _ => {
             let m = data.and_then(|d| lit_text(d, "mode")).unwrap_or_default();
-            let horizontal = entry(v, "general", None)
+            let horizontal = object_entry(v, "general", None)
                 .and_then(|g| lit_num(g, "orientation"))
                 .is_some_and(|x| x == 1.0);
             match m.to_ascii_lowercase().as_str() {
@@ -801,12 +784,12 @@ fn slicer(v: &Visual) -> Value {
     };
     let mut o = Map::new();
     o.insert("mode".into(), json!(mode));
-    if let Some(sel) = filters::selection_json(v)
+    if let Some(sel) = filters::selection_json(v, today)
         && let Some(m) = sel.as_object()
     {
         o.extend(m.clone());
     }
-    if let Some(sel) = entry(v, "selection", None) {
+    if let Some(sel) = object_entry(v, "selection", None) {
         if let Some(b) = lit_bool(sel, "singleSelect") {
             o.insert("single_select".into(), json!(b));
         }
@@ -817,14 +800,14 @@ fn slicer(v: &Visual) -> Value {
             o.insert("select_all".into(), json!(b));
         }
     }
-    slicer_display(v, data, &mut o);
+    slicer_display(v, data, today, &mut o);
     Value::Object(o)
 }
 
 /// What Desktop displays beyond the filter: the range bounds stored in `data`
 /// (`numericStart`/`numericEnd`, `startDate`/`endDate` win over the filter's), the relative-date
 /// settings, the search box and the header switch.
-fn slicer_display(v: &Visual, data: Option<&Map<String, Value>>, o: &mut Map<String, Value>) {
+fn slicer_display(v: &Visual, data: Option<&Map<String, Value>>, today: f64, o: &mut Map<String, Value>) {
     if let Some(d) = data {
         let mut range = o
             .get("range")
@@ -879,7 +862,6 @@ fn slicer_display(v: &Visual, data: Option<&Map<String, Value>>, o: &mut Map<Str
             rel.get("period").and_then(Value::as_str),
         ) {
             let n = rel.get("duration").and_then(Value::as_f64).unwrap_or(1.0);
-            let today = filters::today();
             if let Some((a, b)) = filters::relative_days(r, n, p, today) {
                 rel.insert("from".into(), json!(filters::iso_day(a)));
                 rel.insert("to".into(), json!(filters::iso_day(b)));
@@ -889,13 +871,13 @@ fn slicer_display(v: &Visual, data: Option<&Map<String, Value>>, o: &mut Map<Str
             o.insert("relative".into(), Value::Object(rel));
         }
     }
-    if let Some(b) = entry(v, "general", None).and_then(|g| lit_bool(g, "selfFilterEnabled")) {
+    if let Some(b) = object_entry(v, "general", None).and_then(|g| lit_bool(g, "selfFilterEnabled")) {
         o.insert("search_box".into(), json!(b));
     }
-    if let Some(b) = entry(v, "header", None).and_then(|h| lit_bool(h, "show")) {
+    if let Some(b) = object_entry(v, "header", None).and_then(|h| lit_bool(h, "show")) {
         o.insert("header_show".into(), json!(b));
     }
-    if let Some(t) = entry(v, "header", None).and_then(|h| lit_text(h, "text")) {
+    if let Some(t) = object_entry(v, "header", None).and_then(|h| lit_text(h, "text")) {
         o.insert(
             "header_text".into(),
             json!(t.chars().take(1000).collect::<String>()),
@@ -915,8 +897,10 @@ pub(super) fn add_domain(o: &mut Map<String, Value>, v: &Visual, s: &crate::Sess
         && v.visual_type
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("slicer"))
-        && entry(v, "data", None).and_then(|d| lit_text(d, "mode")).is_none()
-        && entry(v, "general", None).and_then(|g| lit_num(g, "orientation")) != Some(1.0)
+        && object_entry(v, "data", None)
+            .and_then(|d| lit_text(d, "mode"))
+            .is_none()
+        && object_entry(v, "general", None).and_then(|g| lit_num(g, "orientation")) != Some(1.0)
         && let Some(FieldRef::Column { table, column }) = v.fields.first().map(|b| &b.field)
         && s.model
             .as_ref()
@@ -940,7 +924,9 @@ pub(super) fn add_domain(o: &mut Map<String, Value>, v: &Visual, s: &crate::Sess
             && v.visual_type
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case("slicer"))
-            && entry(v, "data", None).and_then(|d| lit_text(d, "mode")).is_none()
+            && object_entry(v, "data", None)
+                .and_then(|d| lit_text(d, "mode"))
+                .is_none()
         {
             sl.insert("mode".into(), json!("single"));
         }
@@ -1252,7 +1238,7 @@ pub(crate) fn small_multiples(v: &Visual, props: &Value, model: Option<&Semantic
 /// `show_tooltip_pages` (`objects.pages`). Property names and values: the report theme schema
 /// (`crates/visuals/schemas/`).
 fn navigator(v: &Visual) -> Value {
-    let layout = entry(v, "layout", None);
+    let layout = object_entry(v, "layout", None);
     let orientation = layout
         .and_then(|p| lit_num(p, "orientation"))
         .and_then(|n| match n as i64 {
@@ -1267,9 +1253,9 @@ fn navigator(v: &Visual) -> Value {
             .filter(|n| *n >= 1.0)
             .map(|n| n.min(100.0) as u64)
     };
-    let bm = entry(v, "bookmarks", None);
+    let bm = object_entry(v, "bookmarks", None);
     let text = |k: &str| bm.and_then(|p| lit_text(p, k)).filter(|s| !s.is_empty());
-    let pages = entry(v, "pages", None);
+    let pages = object_entry(v, "pages", None);
     let flag = |k: &str| pages.and_then(|p| lit_bool(p, k)).unwrap_or(false);
     let padding = layout
         .and_then(|p| lit_num(p, "cellPadding"))

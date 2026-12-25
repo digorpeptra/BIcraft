@@ -23,6 +23,7 @@ use bicraft_templates::{Dates, Lang, Template};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::date_table_gen::iso_text;
 use crate::params::{allow, opt_str, str_param};
 
 /// Longest batch read (the largest template is under 2 MB).
@@ -115,7 +116,7 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
     }
     let today = match opt_str(p, "as_of")? {
         Some(d) => parse_date(d).ok_or("`as_of` must be a date YYYY-MM-DD")?,
-        None => s.as_of.unwrap_or_else(crate::preview::filters::today).floor() as i64,
+        None => crate::preview::filters::clock(s).floor() as i64,
     };
     let anchor = parse_date(&t.as_of).ok_or("the template has no as-of date")?;
     let months = shift_months(anchor, today);
@@ -129,7 +130,7 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         return Err("the template's batch is too long".into());
     }
     let mut steps = Vec::with_capacity(raw.len());
-    for step in raw {
+    for mut step in raw {
         let cmd = step
             .get("command")
             .and_then(Value::as_str)
@@ -138,7 +139,7 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         if REFUSED.iter().any(|r| cmd.starts_with(r)) {
             return Err(format!("the template's batch runs `{cmd}`"));
         }
-        let mut params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mut params = step.get_mut("params").map_or_else(|| json!({}), Value::take);
         if let Some(o) = params.as_object_mut() {
             embed_images(id, &cmd, o)?;
             if cmd == "model.new" {
@@ -182,7 +183,7 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         "steps": count,
         "ran": results.len(),
         "shifted_months": months,
-        "as_of": format_date(plan.as_of(anchor)),
+        "as_of": iso_text(plan.as_of(anchor)),
     }))
 }
 
@@ -280,11 +281,6 @@ fn parse_date(s: &str) -> Option<i64> {
     calendar::serial_of_valid(y, m, dd)
 }
 
-fn format_date(x: i64) -> String {
-    let (y, m, d) = calendar::civil_from_serial(x);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
 const FR_MONTHS: [&str; 12] = [
     "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
 ];
@@ -359,8 +355,8 @@ fn derive(name: &str, typ: &str, d: i64, old: &Value, start: i64, fr: bool) -> V
                     .unwrap_or("")
             )
         }
-        "MonthStart" => json!(format_date(calendar::serial_from_civil(y, m, 1))),
-        "WeekStart" => json!(format_date(d - (wd - 1))),
+        "MonthStart" => json!(iso_text(calendar::serial_from_civil(y, m, 1))),
+        "WeekStart" => json!(iso_text(d - (wd - 1))),
         "WeekNo" => json!((d - start).div_euclid(7) + 1),
         "Week" if typ == "text" => {
             let prefix = old.as_str().and_then(|s| s.chars().next()).unwrap_or('W');
@@ -619,7 +615,7 @@ pub(crate) fn shift_table(p: &mut Map<String, Value>, by: Move) {
         while d <= e && new.len() < 100_000 {
             let mut row: Vec<Value> = tmpl.as_array().cloned().unwrap_or_default();
             if let Some(c) = row.get_mut(first) {
-                *c = json!(format_date(d));
+                *c = json!(iso_text(d));
             }
             for &i in &derived {
                 let v = derive(col(i).0, col(i).1, d, &cell(&tmpl, i), s, fr);
@@ -641,7 +637,7 @@ pub(crate) fn shift_table(p: &mut Map<String, Value>, by: Move) {
                 && let Some(d) = parse_date(text)
             {
                 let rest = text.get(10..).unwrap_or("");
-                *c = json!(format!("{}{rest}", format_date(by.of(d))));
+                *c = json!(format!("{}{rest}", iso_text(by.of(d))));
             }
         }
     }

@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use super::{EncodeOptions, Runner, SegmentStatsOut};
 use crate::bitpack;
+use crate::codes::Codes;
 use crate::compression::{Compression, InnerCompression};
 use crate::idf::{FIRST_DATA_ID, NULL_DATA_ID};
 use crate::idfmeta::{
@@ -25,33 +26,41 @@ type Entry = (u32, u32);
 /// `original_min_segment_data_id` of a hash-encoded segment holding only blanks (observed).
 pub(crate) const ONLY_BLANKS_ORIGINAL_MIN: u32 = 0x8000_0000;
 
-/// Encodes rows, given by the code of each and the data id of each code, as hybrid RLE segments:
-/// one task a segment on `run`, put together in order.
+/// Encodes the rows `from..from + rows` of those given by the code of each and the data id of each code,
+/// as hybrid RLE segments: one task a segment on `run`, put together in order.
 pub(super) fn encode_hybrid(
-    codes: &[u32],
+    (codes, from, rows): (&Codes, usize, usize),
     by_code: &[u32],
     value_encoded: bool,
     options: &EncodeOptions,
     run: Runner<'_>,
 ) -> Result<Encoded, Error> {
-    let seg_rows = usize::try_from(options.segment_rows).unwrap_or(usize::MAX);
-    let mut chunks: Vec<&[u32]> = codes.chunks(seg_rows.max(1)).collect();
-    if chunks.is_empty() {
-        chunks.push(&[]);
-    }
-    let done: Vec<OnceLock<Result<Writer, Error>>> = chunks.iter().map(|_| OnceLock::new()).collect();
-    let finished = run(chunks.len(), &|i| {
-        let (Some(chunk), Some(slot)) = (chunks.get(i), done.get(i)) else {
+    let seg_rows = usize::try_from(options.segment_rows).unwrap_or(usize::MAX).max(1);
+    // (a column without rows has one segment)
+    let segments = rows.div_ceil(seg_rows).max(1);
+    let done: Vec<OnceLock<Result<Writer, Error>>> = (0..segments).map(|_| OnceLock::new()).collect();
+    let finished = run(segments, &|i| {
+        let Some(slot) = done.get(i) else {
             return;
         };
-        let ids: Vec<u32> = chunk
-            .iter()
-            .map(|&c| by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID))
-            .collect();
+        let first = i.saturating_mul(seg_rows);
+        let here = seg_rows.min(rows.saturating_sub(first));
+        let ids: Vec<u32> = codes.map_range(from.saturating_add(first), here, |c| {
+            by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID)
+        });
         let mut w = Writer::default();
         let _ = slot.set(w.hybrid(&ids, value_encoded, options).map(|()| w));
     });
     let mut w = Writer::default();
+    // (grown by doubling, a long column's file would be held twice, and keep the room it did not fill)
+    let bytes = done
+        .iter()
+        .filter_map(|s| s.get()?.as_ref().ok())
+        .map(|w| w.idf.len());
+    let bytes = bytes.fold(0, usize::saturating_add);
+    if done.len() > 1 {
+        w.idf.reserve_exact(bytes);
+    }
     for slot in done {
         let part = slot.into_inner().filter(|_| finished);
         w.append(part.ok_or_else(|| Error::LimitExceeded("a segment was not encoded".into()))??);
@@ -96,7 +105,7 @@ impl Writer {
     /// Adds the segments of `next` after these.
     fn append(&mut self, next: Writer) {
         let at = self.idf.len() as u64;
-        if self.idf.is_empty() {
+        if self.idf.capacity() == 0 {
             self.idf = next.idf;
         } else {
             self.idf.extend_from_slice(&next.idf);

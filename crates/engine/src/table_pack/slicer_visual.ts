@@ -37,6 +37,7 @@ export function targetOf(source: any): { table: string; column: string } | null 
 }
 
 export class Visual extends TableVisual implements IVisual {
+    protected bare = true;
     private column: RoleColumn | null = null;
     /** The chosen values as the host takes them, or the left out ones (`inverted`). */
     private chosen: any[] = [];
@@ -125,18 +126,19 @@ export class Visual extends TableVisual implements IVisual {
             options: {
                 slicerMode: this.value("items", "mode", "list"),
                 slicerColumns: this.value("items", "columns", 0),
-                itemFamily: this.value("items", "fontFamily", ""),
-                itemSize: this.value("items", "fontSize", NaN),
-                itemColor: this.value("items", "color", ""),
+                ...this.font("item", "items"),
                 itemFill: this.value("items", "chosen", ""),
+                itemChosenText: this.value("items", "chosenText", ""),
+                itemBack: this.value("items", "background", ""),
+                itemEdge: this.value("items", "borderColor", ""),
+                itemGap: this.value("items", "spacing", NaN),
+                itemPadding: this.value("items", "rowPadding", NaN),
                 single: this.single(),
                 selectAll: this.value("selection", "selectAllCheckboxEnabled", false),
                 searchBox: this.value("search", "show", false),
                 headingShow: this.value("heading", "show", true),
                 headingText: this.value("heading", "text", ""),
-                headingFamily: this.value("heading", "fontFamily", ""),
-                headingSize: this.value("heading", "fontSize", NaN),
-                headingColor: this.value("heading", "color", ""),
+                ...this.font("heading", "heading"),
             },
         };
     }
@@ -284,10 +286,16 @@ export class Visual extends TableVisual implements IVisual {
     }
 
     protected cards(k: Look): Card[] {
-        const items = this.textCard("items", this.say("Items"), null, k.name, k.label, [
+        const buttons = String(this.value("items", "mode", "list")) === "buttons";
+        const items = this.textCard("items", this.say("Items"), null, false, k.name, k.label, [
             dropdown("items", "mode", this.say("Shown as"), this.value("items", "mode", "list"), this.items([["list", "List"], ["buttons", "Buttons"]])),
             number("items", "columns", this.say("Buttons per row (0: automatic)"), this.value("items", "columns", 0), 0, 50),
             color("items", "chosen", this.say("Color of the chosen items"), this.value("items", "chosen", ink(k, 0))),
+            color("items", "chosenText", this.say("Text color of the chosen items"), this.value("items", "chosenText", k.label)),
+            color("items", "background", this.say("Background color"), this.value("items", "background", k.surface)),
+            color("items", "borderColor", this.say("Border color"), this.value("items", "borderColor", k.text)),
+            number("items", "spacing", this.say("Spacing"), this.value("items", "spacing", buttons ? 6 : 0), 0, 40),
+            number("items", "rowPadding", this.say("Row padding"), this.value("items", "rowPadding", buttons ? 16 : 14), 0, 60),
         ]);
         return [
             card("selection", this.say("Selection"), [
@@ -299,7 +307,7 @@ export class Visual extends TableVisual implements IVisual {
             ]),
             items,
             card("search", this.say("Search box"), [group("search_group", this.say("Search box"), [toggle("search", "show", this.say("Show"), this.value("search", "show", false))])]),
-            this.textCard("heading", this.say("Title"), true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
+            this.textCard("heading", this.say("Title"), true, true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
         ];
     }
 }

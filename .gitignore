@@ -5,6 +5,7 @@
 *.pbit
 *.abf
 !crates/**/tests/vectors/**
+!crates/**/tests/fixtures/**
 *~
 /plan/
 /dist
@@ -12,3 +13,4 @@
 /target-*/
 /.claude/*
 !/.claude/skills
+__pycache__/

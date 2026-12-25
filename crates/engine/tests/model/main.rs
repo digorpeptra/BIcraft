@@ -6,6 +6,11 @@
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).
 
+/// The folder of `bicraft-engine`: the package of these tests is `crates/engine-tests`.
+const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine");
+
+#[path = "../../../../testsupport/policy_years.rs"]
+mod policy_years;
 #[path = "../../../../testsupport/tempdir.rs"]
 mod tempdir;
 
@@ -20,16 +25,20 @@ mod autodetect_tests;
 mod azstorage_tests;
 mod bigquery_tests;
 mod bulk_dax_tests;
+mod businesses_tests;
 mod clickhouse_tests;
 mod cosmosdb_tests;
 mod data_view_tests;
 mod date_table_tests;
 mod dax_false_alarms_tests;
+mod dax_functions_tests;
 mod dax_queries_tests;
 mod db2_tests;
+mod deep_tests;
 mod deltasharing_tests;
 mod edit_tests;
 mod editor_settings_tests;
+mod everyday_tests;
 mod exasol_tests;
 mod fhir_tests;
 mod get_data_tests;
@@ -59,6 +68,8 @@ mod privacy_firewall_tests;
 mod query_folding_tests;
 mod quick_tests;
 mod refresh_policy_tests;
+mod refresh_ranges_tests;
+mod renames_tests;
 mod resourcegraph_tests;
 mod salesforce_tests;
 mod scripts_tests;
@@ -71,9 +82,15 @@ mod starburst_tests;
 mod storage_mode_tests;
 mod table_labels_tests;
 mod tmdl_view_tests;
+mod two_editors_tests;
 mod udf_tests;
 mod webdata_tests;
 mod xmla_tests;
+
+#[path = "../calendar_bench.rs"]
+mod calendar_bench;
+#[path = "../calendar_golden.rs"]
+mod calendar_golden;
 
 #[path = "."]
 mod commands {
@@ -141,3 +158,4 @@ mod preview {
         }
     }
 }
+mod wide_tests;

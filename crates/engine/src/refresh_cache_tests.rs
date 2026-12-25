@@ -227,3 +227,39 @@ fn a_pbix_keeps_the_storage_of_an_unchanged_query_and_is_not_written_when_nothin
     let out = run(&mut s, "model.refresh", json!({"full": true}));
     assert!(reused(&out).is_empty(), "full: {out}");
 }
+
+/// A refresh whose caller has gone writes nothing: the project's snapshot and the PBIX keep the
+/// last good data (G518).
+#[test]
+fn a_cancelled_refresh_leaves_the_last_data() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let dir = TempDir::new("refresh-cancelled");
+    let (mut s, data) = fixture(&dir);
+    let pbix = dir.join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": pbix}));
+    for path in [dir.join("Shop.pbip"), pbix.clone()] {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+        let stored = if path == pbix {
+            pbix.clone()
+        } else {
+            dir.join("Shop.SemanticModel")
+                .join(".pbi")
+                .join(crate::refresh::SNAPSHOT_FILE)
+        };
+        let before = std::fs::read(&stored).unwrap();
+        s.set_cancel(Some(Arc::new(AtomicBool::new(true))));
+        let e = s
+            .execute("model.refresh", &json!({"full": true}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("nothing was refreshed") && e.contains(crate::CANCELLED),
+            "{e}"
+        );
+        assert!(std::fs::read(&stored).unwrap() == before, "{}", path.display());
+        s.set_cancel(None);
+        run(&mut s, "model.refresh", json!({"full": true}));
+    }
+}

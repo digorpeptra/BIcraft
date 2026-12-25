@@ -15,7 +15,7 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
 # The shared tables' files, read in memory (the reader of Parquet.Document).
 bicraft-parquet.workspace = true

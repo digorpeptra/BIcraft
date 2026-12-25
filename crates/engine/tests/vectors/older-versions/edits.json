@@ -1,0 +1,22 @@
+[
+  {"command": "measure.add", "params": {"table": "Sales", "name": "Kept", "expression": "[Total] * 4", "format_string": "0.0"}},
+  {"command": "measure.set", "params": {"name": "Average", "new_name": "Mean"}},
+  {"command": "column.rename", "params": {"table": "Csv", "name": "k", "new_name": "key"}},
+  {"command": "table.enter_data", "params": {"name": "Kept table", "columns": ["a", {"name": "n", "type": "whole"}], "rows": [["x", 1], ["y", 2]]}},
+  {"command": "relationship.set", "params": {"from": "Sales[Date]", "to": "Date[Date]", "cross_filter": "both"}},
+  {"command": "parameter.what_if", "params": {"name": "Discount", "min": 0, "max": 20, "increment": 5, "default": 5, "page": "Home"}},
+  {"command": "column.group", "params": {"table": "Sales", "column": "Amount", "bin_size": 10}},
+  {"command": "parameter.fields", "params": {"name": "Axis", "fields": ["Product[Name]", "Product[Family]"], "add_slicer": false}},
+  {"command": "page.add", "params": {"display_name": "Kept page"}},
+  {"command": "visual.add", "params": {"page": "Kept page", "visual_type": "barChart", "x": 10, "y": 10, "width": 400, "height": 300, "fields": [{"role": "Category", "field": "Product[Name]"}, {"role": "Y", "field": "[Kept]"}]}},
+  {"command": "visual.set_title", "params": {"page": "Detail", "visual": "fd06071f85f39ce7ccff", "title": "Kept title"}},
+  {"command": "bookmark.capture", "params": {"display_name": "Kept view"}},
+  {"command": "role.add", "params": {"name": "Kept role"}},
+  {"command": "theme.set_colors", "params": {"bad": "#AA0000"}},
+  {"command": "measure.add", "params": {"table": "Sales", "name": "Undone", "expression": "1"}},
+  {"command": "edit.undo", "params": {}},
+  {"command": "measure.remove", "params": {"name": "Plus one"}},
+  {"command": "edit.undo", "params": {}},
+  {"command": "edit.redo", "params": {}},
+  {"command": "view.set_culture", "params": {"culture": "fr-FR"}}
+]

@@ -1,0 +1,589 @@
+//! Replacing one file whole: the new content goes to a temporary sibling, reaches the disk, then
+//! takes the file's place in one rename. A crash, a full disk or a refused write leaves the file
+//! as it was, and a sibling a killed process left is removed by the next replacement.
+//!
+//! [`lock`] makes the processes of one machine wait for each other when they write the same path.
+//!
+//! Role: write path
+
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::quota;
+
+/// Suffix of the temporary sibling a file is written to before it takes its place.
+pub const TMP_SUFFIX: &str = ".bicraft-tmp";
+/// How long a writer waits for another one on the same path.
+pub const WAIT: Duration = Duration::from_secs(30);
+
+/// A path held while it is written (or read whole). Let go when dropped, or with the process.
+#[derive(Debug)]
+pub struct Lock(Option<File>);
+
+impl Lock {
+    /// Whether the path is really held: `false` where the lock file cannot be made (a temporary
+    /// folder of another user, a file system without locks), which never stops a save.
+    pub fn held(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Whether Windows takes `name` for a device (`CON`, `aux.txt`, `NUL .x`, `COM1`), not for a file:
+/// also before an extension or spaces, and with the superscript digits it takes for 1 to 3 (Microsoft
+/// Learn, "Naming Files, Paths, and Namespaces").
+pub fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let port = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    let mut number = port.unwrap_or_default().chars();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            (number.next(), number.next()),
+            (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+        )
+}
+
+/// `stem`, a file name made from a title, with a `_` before it when Windows would take it for a
+/// device ([`is_device_name`]).
+pub fn no_device(stem: String) -> String {
+    if is_device_name(&stem) {
+        format!("_{stem}")
+    } else {
+        stem
+    }
+}
+
+/// FNV-1a, 64 bits: the same on every platform and run.
+pub fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Lock files, at most: two paths may share one, and then their writers wait for each other.
+const LOCK_FILES: u64 = 1024;
+
+/// The lock file of `path`: in the temporary folder, never next to the user's file, and never
+/// removed (removing it would let two processes hold two files of one name).
+fn lock_file(path: &Path) -> Option<File> {
+    let absolute = std::path::absolute(path).ok()?;
+    let real = std::fs::canonicalize(&absolute).ok().or_else(|| {
+        let parent = std::fs::canonicalize(absolute.parent()?).ok()?;
+        Some(parent.join(absolute.file_name()?))
+    });
+    let text = real.unwrap_or(absolute).to_string_lossy().into_owned();
+    let text = if cfg!(windows) { text.to_lowercase() } else { text };
+    let dir = std::env::temp_dir().join("bicraft-locks");
+    std::fs::create_dir_all(&dir).ok()?;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("{:03x}", fnv(text.as_bytes()) % LOCK_FILES)))
+        .ok()
+}
+
+fn take(path: &Path, wait: Duration, shared: bool) -> io::Result<Lock> {
+    let Some(file) = lock_file(path) else {
+        return Ok(Lock(None));
+    };
+    let start = Instant::now();
+    loop {
+        let got = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match got {
+            Ok(()) => return Ok(Lock(Some(file))),
+            Err(TryLockError::Error(_)) => return Ok(Lock(None)),
+            Err(TryLockError::WouldBlock) if start.elapsed() >= wait => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "another BIcraft process is writing it; try again once it is done",
+                ));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Holds `path` for writing: waits up to `wait` for the process that holds it, then
+/// [`io::ErrorKind::ResourceBusy`]. Not for a thread that already holds a path.
+pub fn lock(path: &Path, wait: Duration) -> io::Result<Lock> {
+    take(path, wait, false)
+}
+
+/// Holds `path` for reading: with other readers, never with a writer.
+pub fn lock_shared(path: &Path, wait: Duration) -> io::Result<Lock> {
+    take(path, wait, true)
+}
+
+/// Makes the names in `dir` survive a power cut (Unix; elsewhere the file system does it alone).
+pub(crate) fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Renames `from` over `to`. On Windows a scanner or a synchronising client can hold a file for a
+/// moment, so a refused rename is tried again for a second.
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = if cfg!(windows) { 20 } else { 0 };
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if tries > 0 && e.kind() == io::ErrorKind::PermissionDenied => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// `path` with `suffix` added to its file name.
+fn sibling(path: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let mut name: OsString = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?
+        .to_os_string();
+    name.push(suffix);
+    Ok(path.with_file_name(name))
+}
+
+/// A file being replaced: write to [`Replacement::file`], then [`Replacement::commit`]. Dropped
+/// before that, the temporary sibling goes and the file stays as it was.
+#[derive(Debug)]
+pub struct Replacement {
+    target: PathBuf,
+    tmp: PathBuf,
+    file: Option<File>,
+    _lock: Lock,
+}
+
+impl Replacement {
+    /// Starts replacing (or creating) `path`; the target of a symbolic link when it is one.
+    pub fn begin(path: &Path) -> io::Result<Replacement> {
+        let target = match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
+            _ => path.to_path_buf(),
+        };
+        let lock = lock(&target, WAIT)?;
+        let tmp = sibling(&target, TMP_SUFFIX)?;
+        // what a killed process left; never written through, it could be a link
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let r = Replacement {
+            target,
+            tmp,
+            file: Some(file),
+            _lock: lock,
+        };
+        // the owner's access to the file stays what it was
+        #[cfg(unix)]
+        if let (Ok(m), Some(f)) = (std::fs::metadata(&r.target), &r.file) {
+            let _ = f.set_permissions(m.permissions());
+        }
+        Ok(r)
+    }
+
+    /// The file to write to.
+    pub fn file(&self) -> io::Result<&File> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the temporary file is closed"))
+    }
+
+    /// Where the new content is until the commit.
+    pub fn temp_path(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Puts the written file in place, once it is on the disk. With `backup`, the file replaced
+    /// is kept there (it costs no room: the old file gets that name).
+    pub fn commit(mut self, backup: Option<&Path>) -> io::Result<()> {
+        let len = |p: &Path| p.symlink_metadata().map_or(0, |m| quota::size(m.len()));
+        // the file replaced goes, or takes the place of the backup before it
+        let gone = len(backup.filter(|_| self.target.exists()).unwrap_or(&self.target));
+        crate::deadline::check()?;
+        let _permit = quota::permit(&[&self.target], len(&self.tmp), gone, &self.tmp)?;
+        self.file()?.sync_all()?;
+        self.file = None;
+        if let Some(bak) = backup.filter(|_| self.target.exists()) {
+            keep_backup(&self.target, bak)?;
+        }
+        rename(&self.tmp, &self.target)?;
+        if let Some(dir) = self.target.parent() {
+            sync_dir(dir);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        // closed first: Windows does not remove an open file
+        self.file = None;
+        // gone already after a commit
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Gives the file at `path` the second name `bak`, whole at every moment: a link to it, or a copy
+/// where the file system has none.
+fn keep_backup(path: &Path, bak: &Path) -> io::Result<()> {
+    let tmp = sibling(bak, TMP_SUFFIX)?;
+    let _ = std::fs::remove_file(&tmp);
+    let r = std::fs::hard_link(path, &tmp)
+        .or_else(|_| {
+            std::fs::copy(path, &tmp)?;
+            File::options().write(true).open(&tmp)?.sync_all()
+        })
+        .and_then(|()| rename(&tmp, bak));
+    // a rename between two names of one file does nothing, and leaves the first
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
+/// Makes `dir` and the folders above it that are missing, which count against a workspace's quota as
+/// files do.
+pub fn create_dirs(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let missing = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .fold(0u64, |n, _| n.saturating_add(quota::BLOCK));
+    let _permit = quota::permit(&[dir], missing, 0, Path::new(""))?;
+    std::fs::create_dir_all(dir)
+}
+
+/// Replaces (or creates) the file at `path` with `bytes`, whole or not at all. What is not a
+/// regular file (a device, a pipe) is written to directly.
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return std::fs::write(path, bytes);
+    }
+    let r = Replacement::begin(path)?;
+    r.file()?.write_all(bytes)?;
+    r.commit(None)
+}
+
+/// Copies the file at `from` over `to` (or to a new file), whole or not at all.
+pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let r = Replacement::begin(to)?;
+    io::copy(&mut File::open(from)?, &mut r.file()?)?;
+    r.commit(None)
+}
+
+/// [`replace`] for a file only its owner may read (0600 on Linux and macOS, the one it replaces
+/// too; on Windows the folder's permissions apply).
+pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let r = Replacement::begin(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        r.file()?
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    r.file()?.write_all(bytes)?;
+    r.commit(None)
+}
+
+/// Removes the temporary siblings a killed process left next to `path` (its own and its
+/// backup's), unless a process is writing it now. Whether there were any.
+pub fn remove_left(path: &Path) -> bool {
+    let mut left = Vec::new();
+    for suffix in [TMP_SUFFIX, ".bak.bicraft-tmp"] {
+        if let Ok(p) = sibling(path, suffix)
+            && p.symlink_metadata().is_ok_and(|m| !m.is_dir())
+        {
+            left.push(p);
+        }
+    }
+    if left.is_empty() || !lock(path, Duration::ZERO).is_ok_and(|l| l.held()) {
+        return false;
+    }
+    let mut any = false;
+    for p in left {
+        any |= std::fs::remove_file(p).is_ok();
+    }
+    any
+}
+
+/// What a failed write means for the user: a full disk and a folder nobody may write to are named.
+pub fn explain(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::QuotaExceeded if quota::is_full(e) => e.to_string(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => FULL.into(),
+        io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied => {
+            "it cannot be written, the file or its folder is read-only or in use: choose another folder, or \
+             close the program that has it open"
+                .into()
+        }
+        _ => plain(&e.to_string()).into_owned(),
+    }
+}
+
+const FULL: &str = "the disk is full: free some space, then try again";
+
+/// The words for the system's error `code`, for the ones people meet; the system's own have a number
+/// in place of what to do, in the system's language.
+fn words(code: i32) -> Option<&'static str> {
+    // Windows: ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION, which have no kind of their own
+    if cfg!(windows) && (code == 32 || code == 33) {
+        return Some("another program has it open: close it there, or work on a copy");
+    }
+    Some(match io::Error::from_raw_os_error(code).kind() {
+        io::ErrorKind::NotFound => "no such file or folder",
+        io::ErrorKind::PermissionDenied => {
+            "access is denied: check who may use the file or folder, and that no other program has it open"
+        }
+        io::ErrorKind::ReadOnlyFilesystem => "the disk is read-only: choose another folder",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => FULL,
+        io::ErrorKind::AlreadyExists => "it already exists",
+        io::ErrorKind::IsADirectory => "it is a folder, not a file",
+        io::ErrorKind::NotADirectory => "a part of the path is a file, not a folder",
+        io::ErrorKind::InvalidFilename => "the name is too long or has a character the disk refuses",
+        io::ErrorKind::ConnectionRefused => {
+            "nothing answers at this address: check the server's name and port, and that it is running"
+        }
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => {
+            "the connection was closed by the other side: try again"
+        }
+        io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => {
+            "the network does not lead to this address: check the connection, the VPN and the server's name"
+        }
+        io::ErrorKind::TimedOut => "no answer in time: check the address and the network, then try again",
+        io::ErrorKind::AddrInUse => {
+            "another program uses this address: choose another port, or stop that program"
+        }
+        io::ErrorKind::AddrNotAvailable => "this machine does not have this address",
+        _ => return None,
+    })
+}
+
+/// `text` as somebody reads it: the system's errors in it (`… (os error 2)`) said in words ([`words`];
+/// one BIcraft has no words for stays as it is), and its large counts of bytes in MB or GB.
+pub fn plain(text: &str) -> std::borrow::Cow<'_, str> {
+    let said = system_errors(text);
+    match sizes(&said) {
+        Some(sized) => sized.into(),
+        None => said,
+    }
+}
+
+/// `text` with its counts of 1 MB and more (`104857600 bytes`, `104857600-byte`) in MB or GB.
+fn sizes(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    let mut any = false;
+    let mut named = false;
+    while let Some(at) = rest.find(" bytes").into_iter().chain(rest.find("-byte")).min() {
+        let (before, after) = rest.split_at_checked(at)?;
+        let digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
+        let start = before.len().saturating_sub(digits);
+        let size = before
+            .get(start..)
+            .and_then(|d| d.parse::<u64>().ok())
+            .filter(|n| *n >= 1 << 20);
+        let unit = if after.starts_with(' ') { " bytes" } else { "-byte" };
+        // (a name is between backquotes, whatever it says)
+        let quotes = |t: &str| t.matches('`').count();
+        named ^= quotes(before) % 2 != 0;
+        match size.filter(|_| !named) {
+            Some(n) => {
+                out.push_str(before.get(..start)?);
+                out.push_str(&quota::size_text(n));
+                any = true;
+            }
+            None => {
+                out.push_str(before);
+                out.push_str(unit);
+            }
+        }
+        rest = after.get(unit.len()..)?;
+    }
+    out.push_str(rest);
+    any.then_some(out)
+}
+
+fn system_errors(text: &str) -> std::borrow::Cow<'_, str> {
+    const MARK: &str = "(os error ";
+    let mut out = std::borrow::Cow::Borrowed(text);
+    let mut from = 0usize;
+    while let Some(at) = out.get(from..).and_then(|t| t.find(MARK)) {
+        let after = from.saturating_add(at).saturating_add(MARK.len());
+        from = after;
+        let digits = out
+            .get(after..)
+            .and_then(|t| t.split(')').next())
+            .and_then(|d| d.parse::<i32>().ok());
+        let Some((code, said)) = digits.and_then(|c| Some((c, words(c)?))) else {
+            continue;
+        };
+        let system = io::Error::from_raw_os_error(code).to_string();
+        let end = after.saturating_add(code.to_string().len()).saturating_add(1);
+        let Some(start) = end
+            .checked_sub(system.len())
+            .filter(|s| out.get(*s..end) == Some(system.as_str()))
+        else {
+            continue;
+        };
+        out.to_mut().replace_range(start..end, said);
+        from = start.saturating_add(said.len());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir::TempDir;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_systems_error_is_said_in_words() {
+        let gone = std::fs::read(TempDir::new("env-plain").join("x")).unwrap_err();
+        let said = plain(&format!("a.txt: {gone}; b.txt: {gone}")).into_owned();
+        assert!(
+            !said.contains("os error") && said.starts_with("a.txt: ") && said.contains("; b.txt: "),
+            "{said}"
+        );
+        assert_eq!(said.matches("no such file or folder").count(), 2, "{said}");
+        // what is not the system's text of that code, or has no words, stays
+        for kept in [
+            "(os error 2)",
+            "é (os error x)",
+            "odd (os error 99999)",
+            "(os error ",
+        ] {
+            assert_eq!(plain(kept), kept);
+        }
+        assert_eq!(
+            plain("104857601 bytes, over the 1048576-byte limit; 12 bytes; 7 bytesize"),
+            "100 MB, over the 1 MB limit; 12 bytes; 7 bytesize"
+        );
+        // a name is no size
+        let named = "no table named `Files of 5000000 bytes`; did you mean `5000000-byte`? 5242880 bytes";
+        let read = "no table named `Files of 5000000 bytes`; did you mean `5000000-byte`? 5 MB";
+        assert_eq!(plain(named), read);
+        let full = explain(&io::Error::from(io::ErrorKind::StorageFull));
+        assert!(full.contains("the disk is full"), "{full}");
+    }
+
+    #[test]
+    fn a_replacement_not_committed_leaves_the_file_and_nothing_else() {
+        let dir = TempDir::new("env-replace");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        // left by a killed process
+        std::fs::write(dir.join("a.txt.bicraft-tmp"), "half").unwrap();
+        {
+            let r = Replacement::begin(&f).unwrap();
+            r.file().unwrap().write_all(b"ne").unwrap();
+        }
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        assert_eq!(names(&dir), ["a.txt"]);
+        replace(&f, b"new").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        assert_eq!(names(&dir), ["a.txt"]);
+    }
+
+    #[test]
+    fn the_backup_is_the_file_replaced_and_is_replaced_whole() {
+        let dir = TempDir::new("env-backup");
+        let (f, bak) = (dir.join("a.txt"), dir.join("a.txt.bak"));
+        for (i, text) in ["one", "two", "three"].iter().enumerate() {
+            let r = Replacement::begin(&f).unwrap();
+            r.file().unwrap().write_all(text.as_bytes()).unwrap();
+            r.commit(Some(&bak)).unwrap();
+            if i > 0 {
+                assert_eq!(std::fs::read(&bak).unwrap(), ["one", "two"][i - 1].as_bytes());
+            }
+        }
+        // stopped between the backup and the rename: both names are one file, the next save works
+        std::fs::remove_file(&bak).unwrap();
+        std::fs::hard_link(&f, &bak).unwrap();
+        let r = Replacement::begin(&f).unwrap();
+        r.file().unwrap().write_all(b"four").unwrap();
+        r.commit(Some(&bak)).unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), b"three");
+        assert_eq!(std::fs::read(&f).unwrap(), b"four");
+        assert_eq!(names(&dir), ["a.txt", "a.txt.bak"]);
+    }
+
+    #[test]
+    fn a_writer_waits_for_another_and_leaves_its_temporary_file() {
+        let dir = TempDir::new("env-lock");
+        let f = dir.join("a.txt");
+        let first = Replacement::begin(&f).unwrap();
+        let busy = lock(&f, Duration::ZERO).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy);
+        assert!(!remove_left(&f), "in use");
+        assert!(first.temp_path().is_file());
+        let waiting = std::thread::scope(|s| {
+            let t = s.spawn(|| replace(&f, b"second"));
+            first.file().unwrap().write_all(b"first").unwrap();
+            first.commit(None).unwrap();
+            t.join().unwrap()
+        });
+        waiting.unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"second");
+        std::fs::write(dir.join("a.txt.bicraft-tmp"), "half").unwrap();
+        assert!(remove_left(&f));
+        assert_eq!(names(&dir), ["a.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_access_and_its_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new("env-mode");
+        let (f, link) = (dir.join("a.txt"), dir.join("link"));
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        replace(&link, b"new").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn device_names_are_told_from_file_names() {
+        for device in ["CON", "aux.txt", "nul .x", "com1", "LPT\u{b2}.x"] {
+            assert!(is_device_name(device), "{device}");
+        }
+        for file in ["", "Console", "COM10", "x.CON", "COM", "\u{e9}"] {
+            assert!(!is_device_name(file), "{file}");
+        }
+    }
+}

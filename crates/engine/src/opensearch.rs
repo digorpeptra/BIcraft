@@ -21,7 +21,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bicraft_data::{Limits, SourceOptions};
 use bicraft_opensearch::{
     AccessKey, Credential, ElasticsearchConnector, OpenSearchConnector, Password, Settings, elastic,
 };
@@ -335,13 +334,7 @@ pub(crate) fn navigate(s: &Session, p: &Value, amazon: bool) -> Result<Value, St
             .ok_or("`port` must be a whole number from 1 to 65535")?,
     };
     let use_ssl = opt_bool(p, "use_ssl")?.unwrap_or(true);
-    let (connectors, _) = crate::refresh::connectors(s, &["opensearch".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "opensearch")?;
     let function = if amazon {
         bicraft_opensearch::AMAZON_FUNCTION
     } else {
@@ -351,10 +344,7 @@ pub(crate) fn navigate(s: &Session, p: &Value, amazon: bool) -> Result<Value, St
     let (items, stopped) = bicraft_data::m::navigate::opensearch(source, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     Ok(json!({
         "kind": if amazon { "amazon_opensearch" } else { "opensearch" },
         "server": host,
@@ -380,21 +370,12 @@ pub(crate) fn elastic_navigate(s: &Session, p: &Value) -> Result<Value, String> 
             "`key_column` must be a column name of at most {MAX_KEY_COLUMN} characters, with no control character"
         ));
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["elasticsearch".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "elasticsearch")?;
     let source = bicraft_data::m::navigate::elasticsearch_source(url, key_column);
     let (items, stopped) = bicraft_data::m::navigate::elasticsearch(source, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     let mut v = json!({
         "kind": "elasticsearch",
         "url": url,

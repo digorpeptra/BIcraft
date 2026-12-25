@@ -4,7 +4,7 @@
 //!
 //! Role: evaluate date
 
-use super::{Builtin, arg, b, conv_err, culture_arg, int, number, opt_number, opt_text};
+use super::{Builtin, arg, b, conv_err, culture_arg, int, number, opt_number, opt_text, text_read};
 use crate::m::convert::{self, CultureInfo, days_in_month, make_date, split_ticks, weekday, ymd};
 use crate::m::eval::{
     Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_MS, TICKS_PER_SECOND, date_ticks,
@@ -130,7 +130,7 @@ pub(crate) fn local_ticks(interp: &Interp) -> Option<i64> {
 }
 
 /// Hours, minutes and (fractional) seconds → ticks of the day.
-fn clock_ticks(h: f64, mi: f64, s: f64) -> Res<i64> {
+pub(in crate::m) fn clock_ticks(h: f64, mi: f64, s: f64) -> Res<i64> {
     let (Some(h), Some(mi)) = (whole(h), whole(mi)) else {
         return expr_err("Hours and minutes must be whole numbers.");
     };
@@ -151,26 +151,28 @@ fn hash_date(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::Date(make_date(y, m, d)?))
 }
 
+/// The time of day of a `#datetime` or a `#datetimezone`, whose hour 24 no day has.
+fn moment_ticks(a: &[Value]) -> Res<i64> {
+    let ticks = clock_ticks(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
+    if ticks >= TICKS_PER_DAY {
+        return expr_err("The hour must be from 0 to 23.");
+    }
+    Ok(ticks)
+}
+
 fn hash_datetime(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let (y, m, d) = ints3(a)?;
     let day = make_date(y, m, d)?;
-    let ticks = clock_ticks(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
+    let ticks = moment_ticks(a)?;
     Ok(Value::DateTime(date_ticks(day)? + ticks))
 }
 
 fn hash_datetimezone(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let (y, m, d) = ints3(a)?;
     let day = make_date(y, m, d)?;
-    let ticks = clock_ticks(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
-    let oh = int(arg(a, 6))?;
-    let om = int(arg(a, 7))?;
-    if oh.abs() > 14 || om.abs() > 59 {
-        return expr_err(format!("The time zone offset {oh}:{om} is out of range."));
-    }
-    Ok(Value::DateTimeZone(
-        date_ticks(day)? + ticks,
-        (oh * 60 + om) as i32,
-    ))
+    let ticks = moment_ticks(a)?;
+    let offset = offset_minutes(int(arg(a, 6))?, int(arg(a, 7))?)?;
+    Ok(Value::DateTimeZone(date_ticks(day)? + ticks, offset))
 }
 
 fn hash_time(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -514,10 +516,6 @@ fn date_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn datetime_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    // a time is on the day 0 of OLE Automation dates
-    if let Value::Time(ticks) = arg(a, 0) {
-        return Ok(Value::DateTime(*ticks));
-    }
     convert_value(interp, arg(a, 0), Kind::DateTime, arg(a, 1))
 }
 
@@ -545,7 +543,7 @@ fn dtz_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             );
         }
     };
-    match offset.or_else(|| super::clock::local_offset(interp)) {
+    match offset.or_else(|| super::clock::local_offset(interp).and(interp.culture.offset_of_local(ticks))) {
         Some(o) => super::super::eval::in_range(Value::DateTimeZone(ticks, o)),
         None => unsupported(
             "a conversion to datetimezone without an explicit offset (depends on the machine's time zone)",
@@ -735,7 +733,7 @@ type Parsed = Option<(i64, Option<i32>)>;
 
 /// `None` for a null input; `Some(None)` when the text does not parse.
 fn text_to_ticks(interp: &Interp, a: &[Value]) -> Res<Option<Parsed>> {
-    let Some(s) = opt_text(arg(a, 0))? else {
+    let Some(s) = text_read(arg(a, 0))? else {
         return Ok(None);
     };
     let (fmt, c) = options(interp, a, true)?;
@@ -768,7 +766,7 @@ fn datetime_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn time_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let Some(s) = opt_text(arg(a, 0))? else {
+    let Some(s) = text_read(arg(a, 0))? else {
         return Ok(Value::Null);
     };
     let (fmt, c) = options(interp, a, true)?;
@@ -819,10 +817,15 @@ fn datetime_time(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn offset_arg(a: &[Value]) -> Res<i32> {
     let h = int(arg(a, 1))?;
     let m = opt_number(arg(a, 2))?.map_or(Ok(0), |_| int(arg(a, 2)))?;
-    if h.abs() > 14 || m.abs() > 59 {
-        return expr_err(format!("The time zone offset {h}:{m} is out of range."));
+    offset_minutes(h, m)
+}
+
+/// Hours and minutes as minutes, which must not pass 14 hours either way.
+fn offset_minutes(h: i64, m: i64) -> Res<i32> {
+    match h.checked_mul(60).and_then(|h| h.checked_add(m)) {
+        Some(offset @ -840..=840) if m.abs() <= 59 => Ok(offset as i32),
+        _ => expr_err(format!("The time zone offset {h}:{m} is out of range.")),
     }
-    Ok((h * 60 + m) as i32)
 }
 
 fn add_zone(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -932,7 +935,7 @@ fn end_of_hour(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn duration_from_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    match opt_text(arg(a, 0))? {
+    match text_read(arg(a, 0))? {
         None => Ok(Value::Null),
         Some(s) => match convert::duration_from_text(s) {
             Some(ticks) => Ok(Value::Duration(ticks)),

@@ -794,7 +794,7 @@ fn localize(c: Option<&Captions>, v: &mut Value, path: &[(&str, &str)]) {
 }
 
 fn find_table<'m>(m: &'m SemanticModel, name: &str) -> Result<&'m Table, String> {
-    m.table(name).ok_or_else(|| format!("no table named '{name}'"))
+    m.table(name).ok_or_else(|| crate::not_found::table(m, name))
 }
 
 pub(crate) fn table_get(s: &Session, params: &Value) -> Result<Value, String> {
@@ -821,9 +821,7 @@ pub(crate) fn column_get(s: &Session, params: &Value) -> Result<Value, String> {
     let captions = captions_param(m, params)?;
     let t = find_table(m, str_param(params, "table")?)?;
     let name = str_param(params, "name")?;
-    let c = t
-        .column(name)
-        .ok_or_else(|| format!("no column '{}'[{name}]", t.name))?;
+    let c = t.column(name).ok_or_else(|| crate::not_found::column(t, name))?;
     let mut v = column_json(&t.name, c);
     // The relationships using the column, as relationship.list returns them.
     let used: Vec<Value> = m
@@ -856,13 +854,19 @@ pub(crate) fn measure_get(s: &Session, params: &Value) -> Result<Value, String> 
             let t = find_table(m, table)?;
             (
                 t,
-                t.measure(name)
-                    .ok_or_else(|| format!("no measure '{}'[{name}]", t.name))?,
+                t.measure(name).ok_or_else(|| {
+                    crate::not_found::with_names(
+                        format!("table `{}` has no measure `{name}`", t.name),
+                        name,
+                        "measures",
+                        t.measures.iter().map(|x| x.name.as_str()),
+                    )
+                })?,
             )
         }
         None => m
             .measure(name)
-            .ok_or_else(|| format!("no measure named '{name}'"))?,
+            .ok_or_else(|| crate::not_found::measure(m, name))?,
     };
     let mut v = measure_json(&t.name, x);
     localize(

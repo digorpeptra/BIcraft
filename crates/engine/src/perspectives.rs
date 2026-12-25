@@ -5,6 +5,7 @@
 //! [`drop_dangling`] drops the members a removal left behind, since a perspective that names a
 //! missing object does not load. Every model edit runs it ([`crate::edit::apply`]).
 
+use crate::translations::name_str;
 use std::collections::{HashMap, HashSet};
 
 use bicraft_model::SemanticModel;
@@ -19,10 +20,6 @@ struct Members {
 
 fn lower(s: &str) -> String {
     s.to_ascii_lowercase()
-}
-
-fn name_of(o: &Map<String, Value>) -> &str {
-    o.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 
 fn names(v: Option<&Value>) -> HashSet<String> {
@@ -48,7 +45,7 @@ fn retain(
     };
     list.retain(|e| match e.as_object() {
         Some(e) => {
-            let name = name_of(e);
+            let name = name_str(e);
             let ok = keep.contains(&lower(name));
             if !ok {
                 dropped.push(format!("{what} `{name}`"));
@@ -97,7 +94,7 @@ pub(crate) fn drop_dangling(m: &mut SemanticModel) -> Vec<Value> {
         .flatten()
     {
         let Some(po) = p.as_object_mut() else { continue };
-        let perspective = name_of(po).to_string();
+        let perspective = name_str(po).to_string();
         let mut dropped = Vec::new();
         let mut inner = Vec::new();
         if let Some(list) = po.get_mut("tables").and_then(Value::as_array_mut) {
@@ -105,7 +102,7 @@ pub(crate) fn drop_dangling(m: &mut SemanticModel) -> Vec<Value> {
                 let Some(t) = t.as_object_mut() else {
                     return true;
                 };
-                let tname = name_of(t).to_string();
+                let tname = name_str(t).to_string();
                 let Some(members) = tables.get(&lower(&tname)) else {
                     dropped.push(format!("table `{tname}`"));
                     return false;

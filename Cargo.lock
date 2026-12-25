@@ -129,13 +129,14 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -148,6 +149,27 @@ checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
 
 [[package]]
 name = "allocator-api2"
@@ -220,7 +242,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -534,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-abf"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "thiserror 2.0.21",
@@ -542,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-access"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "jiff",
  "thiserror 2.0.21",
@@ -550,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-amazons3"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-amazons3",
@@ -565,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-athena"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-athena",
@@ -580,12 +602,13 @@ dependencies = [
 
 [[package]]
 name = "bicraft-auth"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-auth",
  "bicraft-env",
  "keyring-core",
+ "rustls",
  "serde_json",
  "ureq",
  "windows-native-keyring-store",
@@ -593,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-azstorage"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -609,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-bigquery"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "bicraft-bigquery",
@@ -622,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-bpa"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-env",
@@ -635,29 +658,60 @@ dependencies = [
 
 [[package]]
 name = "bicraft-cli"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "aws-lc-rs",
+ "bicraft-amazons3",
+ "bicraft-athena",
  "bicraft-auth",
+ "bicraft-azstorage",
+ "bicraft-bigquery",
+ "bicraft-clickhouse",
  "bicraft-controller",
+ "bicraft-cosmosdb",
+ "bicraft-data",
+ "bicraft-databricks",
+ "bicraft-db2",
+ "bicraft-deltasharing",
  "bicraft-engine",
  "bicraft-env",
+ "bicraft-exasol",
+ "bicraft-fhir",
+ "bicraft-hana",
+ "bicraft-hive",
  "bicraft-http",
+ "bicraft-kusto",
+ "bicraft-ldap",
  "bicraft-locale",
  "bicraft-lsp",
  "bicraft-mcp",
  "bicraft-mem",
+ "bicraft-mysql",
+ "bicraft-opensearch",
+ "bicraft-oracle",
+ "bicraft-postgres",
  "bicraft-render",
+ "bicraft-resourcegraph",
+ "bicraft-salesforce",
+ "bicraft-snowflake",
+ "bicraft-sqlserver",
+ "bicraft-trino",
  "bicraft-view",
+ "bicraft-visuals",
+ "bicraft-webdata",
+ "bicraft-xmla",
  "ctrlc",
  "epaint_default_fonts",
+ "mimalloc",
  "rpassword",
+ "rustls",
  "serde_json",
  "ureq",
 ]
 
 [[package]]
 name = "bicraft-clickhouse"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-clickhouse",
  "bicraft-data",
@@ -668,14 +722,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-collation"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "bicraft-controller"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-env",
@@ -688,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-cosmosdb"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -702,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-data"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-access",
  "bicraft-duckdb",
@@ -717,18 +771,22 @@ dependencies = [
  "bicraft-scan",
  "bicraft-sqlite",
  "bicraft-vertipaq",
+ "crc32fast",
+ "encoding_rs",
+ "jiff",
+ "mimalloc",
  "miniz_oxide 0.9.1",
  "roxmltree",
  "rusqlite",
  "rustls",
  "serde_json",
  "thiserror 2.0.21",
- "webpki-roots",
+ "ureq",
 ]
 
 [[package]]
 name = "bicraft-databricks"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -739,21 +797,23 @@ dependencies = [
 
 [[package]]
 name = "bicraft-dax"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
+ "bicraft-locale",
  "bicraft-model",
+ "bicraft-visuals",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "bicraft-daxlang"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "bicraft-db2"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-db2",
@@ -763,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-deltasharing"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-deltasharing",
@@ -776,9 +836,10 @@ dependencies = [
 
 [[package]]
 name = "bicraft-desktop"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arboard",
+ "aws-lc-rs",
  "bicraft-abf",
  "bicraft-auth",
  "bicraft-engine",
@@ -786,6 +847,7 @@ dependencies = [
  "bicraft-http",
  "bicraft-locale",
  "bicraft-mcp",
+ "bicraft-mem",
  "bicraft-metadata",
  "bicraft-opc",
  "bicraft-pbix",
@@ -796,8 +858,10 @@ dependencies = [
  "eframe",
  "egui",
  "egui_kittest",
+ "mimalloc",
  "resvg",
  "rfd",
+ "rustls",
  "serde_json",
  "sys-locale",
  "tiny-skia",
@@ -812,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-diff"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-env",
@@ -824,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-duckdb"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "miniz_oxide 0.9.1",
@@ -834,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-engine"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-abf",
@@ -845,6 +909,7 @@ dependencies = [
  "bicraft-bigquery",
  "bicraft-bpa",
  "bicraft-clickhouse",
+ "bicraft-collation",
  "bicraft-cosmosdb",
  "bicraft-data",
  "bicraft-databricks",
@@ -864,6 +929,7 @@ dependencies = [
  "bicraft-locale",
  "bicraft-lucide",
  "bicraft-mem",
+ "bicraft-metadata",
  "bicraft-mlang",
  "bicraft-model",
  "bicraft-mysql",
@@ -898,24 +964,101 @@ dependencies = [
  "bicraft-webdata",
  "bicraft-xmla",
  "bicraft-xpress9",
+ "cap",
  "crc32fast",
  "flate2",
+ "jiff",
  "memchr",
  "regex",
  "roxmltree",
  "serde",
  "serde_json",
+ "stacker",
  "tiny-skia",
  "yaml-rust2",
 ]
 
 [[package]]
+name = "bicraft-engine-tests"
+version = "0.15.0"
+dependencies = [
+ "allocation-counter",
+ "aws-lc-rs",
+ "bicraft-abf",
+ "bicraft-amazons3",
+ "bicraft-athena",
+ "bicraft-auth",
+ "bicraft-azstorage",
+ "bicraft-bigquery",
+ "bicraft-clickhouse",
+ "bicraft-cosmosdb",
+ "bicraft-data",
+ "bicraft-dax",
+ "bicraft-db2",
+ "bicraft-deltasharing",
+ "bicraft-diff",
+ "bicraft-engine",
+ "bicraft-env",
+ "bicraft-exasol",
+ "bicraft-fhir",
+ "bicraft-hana",
+ "bicraft-hive",
+ "bicraft-kusto",
+ "bicraft-layout",
+ "bicraft-ldap",
+ "bicraft-locale",
+ "bicraft-metadata",
+ "bicraft-mlang",
+ "bicraft-model",
+ "bicraft-mysql",
+ "bicraft-opc",
+ "bicraft-opensearch",
+ "bicraft-oracle",
+ "bicraft-parquet",
+ "bicraft-pbip",
+ "bicraft-pbir",
+ "bicraft-pbix",
+ "bicraft-pbixwriter",
+ "bicraft-postgres",
+ "bicraft-render",
+ "bicraft-report",
+ "bicraft-resourcegraph",
+ "bicraft-salesforce",
+ "bicraft-scan",
+ "bicraft-sqlite",
+ "bicraft-sqlserver",
+ "bicraft-templates",
+ "bicraft-tmdl",
+ "bicraft-tmsl",
+ "bicraft-trino",
+ "bicraft-versions",
+ "bicraft-vertipaq",
+ "bicraft-visuals",
+ "bicraft-webdata",
+ "bicraft-xmla",
+ "bicraft-xpress9",
+ "flate2",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+]
+
+[[package]]
 name = "bicraft-env"
-version = "0.14.0"
+version = "0.15.0"
+dependencies = [
+ "base64 0.22.1",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-webpki",
+ "ureq",
+ "webpki-roots",
+]
 
 [[package]]
 name = "bicraft-exasol"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -929,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-fhir"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -940,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-hana"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-data",
@@ -952,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-hive"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "bicraft-data",
@@ -965,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-http"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-env",
@@ -975,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-kusto"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -987,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-layout"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-report",
@@ -998,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-ldap"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1008,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-locale"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-collation",
  "bicraft-env",
@@ -1018,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-lsp"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-daxlang",
@@ -1034,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-lucide"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-parts",
  "flate2",
@@ -1043,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mcp"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-auth",
@@ -1062,11 +1205,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mem"
-version = "0.14.0"
+version = "0.15.0"
+dependencies = [
+ "memory-stats",
+]
 
 [[package]]
 name = "bicraft-metadata"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-env",
@@ -1082,14 +1228,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mlang"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "bicraft-model"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1097,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mysql"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "bicraft-data",
@@ -1108,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-opc"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "crc32fast",
@@ -1119,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-opensearch"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "bicraft-data",
@@ -1133,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-oracle"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -1147,8 +1293,9 @@ dependencies = [
 
 [[package]]
 name = "bicraft-parquet"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "brotli-decompressor",
  "flate2",
  "ruzstd",
  "thiserror 2.0.21",
@@ -1156,12 +1303,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-parts"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "bicraft-pbip"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "bicraft-diff",
+ "bicraft-env",
  "bicraft-layout",
  "bicraft-model",
  "bicraft-opc",
@@ -1177,11 +1326,12 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbir"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-report",
  "bicraft-versions",
+ "flate2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1190,9 +1340,10 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbix"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-abf",
+ "bicraft-diff",
  "bicraft-env",
  "bicraft-layout",
  "bicraft-locale",
@@ -1214,8 +1365,9 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbixwriter"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "bicraft-diff",
  "bicraft-env",
  "bicraft-model",
  "bicraft-opc",
@@ -1230,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-postgres"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1244,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-powerpivot"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-model",
@@ -1259,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-rdata"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
@@ -1267,18 +1419,17 @@ dependencies = [
 
 [[package]]
 name = "bicraft-rdl"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-opc",
  "roxmltree",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bicraft-render"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-locale",
@@ -1300,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-report"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1308,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-resourcegraph"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1320,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-salesforce"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1332,16 +1483,18 @@ dependencies = [
 
 [[package]]
 name = "bicraft-scan"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-mem",
+ "bytemuck",
+ "fearless_simd",
  "rayon-core",
 ]
 
 [[package]]
 name = "bicraft-scripts"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1350,14 +1503,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-sigv4"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-lc-rs",
 ]
 
 [[package]]
 name = "bicraft-snowflake"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1369,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-sqlite"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "rusqlite",
@@ -1379,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-sqlserver"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1392,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-templates"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-parts",
  "flate2",
@@ -1401,8 +1554,9 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tmdl"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "bicraft-collation",
  "bicraft-env",
  "bicraft-model",
  "serde_json",
@@ -1411,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tmsl"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -1421,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-trino"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "bicraft-data",
@@ -1433,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tsbuild"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "bicraft-env",
@@ -1452,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-ui"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-amazons3",
  "bicraft-athena",
@@ -1504,11 +1658,11 @@ dependencies = [
 
 [[package]]
 name = "bicraft-versions"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "bicraft-vertipaq"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-collation",
  "bicraft-env",
@@ -1518,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-view"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-http",
@@ -1526,12 +1680,11 @@ dependencies = [
  "bicraft-render",
  "flate2",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bicraft-visuals"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-versions",
  "serde",
@@ -1540,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-web"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "bicraft-parts",
@@ -1557,8 +1710,9 @@ dependencies = [
 
 [[package]]
 name = "bicraft-webdata"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "aws-lc-rs",
  "bicraft-data",
  "bicraft-env",
  "bicraft-locale",
@@ -1566,13 +1720,14 @@ dependencies = [
  "bicraft-webdata",
  "flate2",
  "roxmltree",
+ "rustls",
  "serde_json",
  "ureq",
 ]
 
 [[package]]
 name = "bicraft-xmla"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "bicraft-data",
@@ -1585,14 +1740,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-xpress8"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bicraft-xpress9"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bicraft-env",
  "thiserror 2.0.21",
@@ -1675,6 +1830,16 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -1780,6 +1945,12 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
 ]
+
+[[package]]
+name = "cap"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f125eb85b84a24c36b02ed1d22c9dd8632f53b3cde6e4d23512f94021030003"
 
 [[package]]
 name = "castaway"
@@ -1923,6 +2094,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1935,7 +2116,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c07782be35f9e1140080c6b96f0d44b739e2278479f64e02fdab4e32dfd8b081"
 dependencies = [
  "bitflags 1.3.2",
- "core-foundation",
+ "core-foundation 0.9.4",
  "core-graphics-types",
  "foreign-types",
  "libc",
@@ -1948,7 +2129,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45390e6114f68f718cc7a830514a96f903cccd70d02a8f6d9f643ac4ba45afaf"
 dependencies = [
  "bitflags 1.3.2",
- "core-foundation",
+ "core-foundation 0.9.4",
  "libc",
 ]
 
@@ -2364,6 +2545,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2435,7 +2625,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2730,18 +2920,6 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
-dependencies = [
- "cfg-if",
- "libc",
- "r-efi 5.3.0",
- "wasip2",
-]
-
-[[package]]
-name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
@@ -2749,7 +2927,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi",
  "wasm-bindgen",
 ]
 
@@ -3395,6 +3573,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "3.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c332fe7553efa50a4235f786c4d1c4f84c7d22ad125e0d5eeaaaf2bea28bbd2"
+dependencies = [
+ "cc",
+ "rustversion",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3490,6 +3678,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "memory-stats"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c73f5c649995a115e1a0220b35e4df0a1294500477f97a91d0660fb5abeb574a"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "mimalloc"
+version = "3.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e946aba5f3f43cc5637f603fb533f7506a17908d3a0a23a9c034892fb6602217"
+dependencies = [
+ "libmimalloc-sys",
+ "rustversion",
 ]
 
 [[package]]
@@ -4032,6 +4240,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openssl-probe"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4067,7 +4281,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4396,12 +4610,6 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
-
-[[package]]
-name = "r-efi"
-version = "5.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
@@ -4734,7 +4942,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4750,6 +4958,18 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-native-certs"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
 ]
 
 [[package]]
@@ -4795,6 +5015,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "schannel"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4805,6 +5031,29 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
 
 [[package]]
 name = "self_cell"
@@ -5569,10 +5818,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6014,15 +6263,6 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
-
-[[package]]
-name = "wasip2"
-version = "1.0.4+wasi-0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
-dependencies = [
- "wit-bindgen",
-]
 
 [[package]]
 name = "wasm-bindgen"
@@ -6471,7 +6711,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6748,7 +6988,7 @@ dependencies = [
  "calloop 0.13.0",
  "cfg_aliases",
  "concurrent-queue",
- "core-foundation",
+ "core-foundation 0.9.4",
  "core-graphics",
  "cursor-icon",
  "dpi",
@@ -6802,12 +7042,6 @@ dependencies = [
  "toml",
  "version_check",
 ]
-
-[[package]]
-name = "wit-bindgen"
-version = "0.57.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wl-clipboard-rs"
@@ -6910,12 +7144,14 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "backhand",
+ "bicraft-auth",
  "bicraft-data",
  "bicraft-dax",
  "bicraft-db2",
  "bicraft-engine",
  "bicraft-env",
  "bicraft-hive",
+ "bicraft-http",
  "bicraft-locale",
  "bicraft-model",
  "bicraft-mysql",

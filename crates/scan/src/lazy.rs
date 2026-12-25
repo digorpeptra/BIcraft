@@ -706,7 +706,7 @@ mod tests {
         let source: Arc<dyn SegSource> = Arc::clone(&mem) as Arc<dyn SegSource>;
         let lazy = Packed::new_lazy(
             placeholders,
-            p.lut().to_vec(),
+            p.lut().to_vec().into(),
             stats,
             Lazy::new(source, p.segments().len(), cache),
         )
@@ -767,6 +767,7 @@ mod tests {
                     }],
                     masks: vec![],
                     none: false,
+                    ..Selection::default()
                 };
                 let key = Key::new(vec![KeyPart {
                     codes: col,

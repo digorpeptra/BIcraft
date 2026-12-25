@@ -1,0 +1,13 @@
+Account,Name,Type
+1010,Capital,Equity
+2150,Machines,Asset
+4010,Suppliers,Liability
+4110,Customers,Asset
+5120,Bank,Asset
+6010,Materials,Expense
+6130,Rent,Expense
+6410,Wages,Expense
+6610,Interest,Expense
+7010,Sales,Income
+7060,Services,Income
+7580,Other income,Income

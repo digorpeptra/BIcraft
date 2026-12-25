@@ -273,7 +273,7 @@ fn the_properties_pane_sets_a_columns_and_a_measures_properties() {
         .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Summarize by")
         .rect();
     click(&mut h, r.center(), false);
-    let r = h.get_by_label("average").rect();
+    let r = h.get_by_label("Average").rect();
     click(&mut h, r.center(), false);
     wait(&mut h, "summarize by", |a| col(a, "summarize_by") == "average");
 
@@ -356,7 +356,7 @@ fn the_properties_pane_sets_a_tables_and_a_relationships_properties() {
     click(&mut h, p, false);
     h.step();
     assert_eq!(h.state().model_view.sel, Some(Sel::Rel(rel)));
-    h.get_by_label("Relation active").click();
+    h.get_by_label("Rendre cette relation active").click();
     wait(&mut h, "the active relationship", |a| {
         model(a)["relationships"][rel]["active"] == true
     });

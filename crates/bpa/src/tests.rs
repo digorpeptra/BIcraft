@@ -409,3 +409,38 @@ fn step_budget_stops_runaway_rules() {
     assert_eq!(r.status, "not_evaluated", "{:?}", r.reason);
     assert!(r.reason.as_deref().is_some_and(|w| w.contains("steps")));
 }
+
+/// A text and a pattern that together take the matcher hours, and a file of thousands of heavy
+/// rules, end at the step budgets, and say so.
+#[test]
+fn step_budget_stops_runaway_patterns_and_rule_files() {
+    let long = "a".repeat(200_000);
+    let m = bicraft_tmsl::read(&format!(
+        r#"{{"name": "M", "model": {{"tables": [{{"name": "T", "measures": [{{"name": "x", "expression": "{long}"}}]}}]}}}}"#
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    for pattern in ["(a(?=a*b))*c", "(a{1000}){15}b"] {
+        let rule = serde_json::json!([{"ID": "HEAVY", "Severity": 1, "Scope": "Measure",
+            "Expression": format!("RegEx.IsMatch(Expression, \"{pattern}\")")}]);
+        let set = crate::parse_rules_value(&rule, "heavy").unwrap_or_else(|e| panic!("{e}"));
+        let r = analyze(&m, &set.rules, &Options::default());
+        let r = &r.rules[0];
+        assert!(
+            r.reason.as_deref().is_some_and(|w| w.contains("steps")),
+            "{pattern}: {} {:?}",
+            r.status,
+            r.reason
+        );
+    }
+    let heavy: Vec<serde_json::Value> = (0..2_000)
+        .map(|i| {
+            serde_json::json!({"ID": format!("H{i}"), "Severity": 1, "Scope": "Measure",
+                "Expression": "RegEx.IsMatch(Expression, \"a{20}b\")"})
+        })
+        .collect();
+    let set =
+        crate::parse_rules_value(&serde_json::Value::Array(heavy), "heavy").unwrap_or_else(|e| panic!("{e}"));
+    let a = analyze(&m, &set.rules, &Options::default());
+    assert_eq!(a.rules.len(), 2_000);
+    assert_eq!(a.rules[1_999].status, "not_evaluated");
+}

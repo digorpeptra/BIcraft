@@ -13,11 +13,14 @@ categories = ["parser-implementations"]
 
 [features]
 # The wire-protocol SQL connectors' TLS client (`wire::tls`).
-tls = ["dep:rustls", "dep:webpki-roots"]
+tls = ["dep:rustls", "bicraft-env/authority"]
+# The HTTP connectors' client (`reach::http_agent`).
+http = ["dep:ureq", "bicraft-env/authority"]
 # The TLS server and listener of their scripted test servers (`wire::fake`).
 fake-server = ["tls"]
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-locale.workspace = true
 bicraft-mem.workspace = true
 bicraft-model.workspace = true
@@ -37,12 +40,18 @@ bicraft-vertipaq.workspace = true
 # Raw DEFLATE for Desktop's "Enter data" tables (`Binary.Decompress`); already in the
 # dependency tree through `zip`/`flate2`.
 miniz_oxide = "0.9"
+# the checksum of a file in a ZIP archive (`m::navigate::archive`); already in the dependency tree
+# through `bicraft-opc`
+crc32fast.workspace = true
 # the Power Query editor's step settings (`m::transform_parse`), as `query.apply_step` takes
 # them; already in the dependency tree through `bicraft-model`
 serde_json.workspace = true
 # the M catalogue of the language services, checked against the evaluator (tests_library.rs)
 bicraft-mlang.workspace = true
 thiserror.workspace = true
+# the East Asian code pages of text files (`codepage`), of the WHATWG Encoding Standard. Licence:
+# (Apache-2.0 OR MIT) AND BSD-3-Clause; THIRD_PARTY_NOTICES.md.
+encoding_rs = "0.8"
 # `Xml.Tables` and `Xml.Document` (`m::lib::xmldoc`): no DTD, a node cap; already in the
 # dependency tree through `bicraft-engine` and `bicraft-webdata`
 roxmltree = "0.21"
@@ -51,16 +60,17 @@ roxmltree = "0.21"
 # Licences: Apache-2.0/ISC/MIT (rustls), ISC AND Apache-2.0 (aws-lc-rs), CDLA-Permissive-2.0
 # (webpki-roots); THIRD_PARTY_NOTICES.md.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
-webpki-roots = { version = "1", optional = true }
+# `reach::http_agent`, feature `http`: the HTTPS client the web connectors use, with a resolver of
+# our own. Licence: MIT/Apache-2.0; THIRD_PARTY_NOTICES.md.
+ureq = { version = "3.6", default-features = false, features = ["rustls"], optional = true }
 
 [dev-dependencies]
+# time zones by their POSIX rules (testsupport/zones.rs)
+jiff.workspace = true
 # SQLite itself writes the databases `Odbc.DataSource` reads in tests (m/tests_sqlite.rs)
 rusqlite.workspace = true
-# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
-bicraft-env.workspace = true
-# DuckDB's recorded answers hold doubles that must read back to the same bits
-# (m/tests_local_sql.rs); serde_json's default reader may miss by one unit in the last place
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# the allocator of the programs, for the measures of `examples/load_bench.rs` (MIT)
+mimalloc = "3.7"
 
 [lints]
 workspace = true

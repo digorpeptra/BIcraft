@@ -10,9 +10,11 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
-use super::storage::Ranked;
+use super::once::inside;
+use super::storage::{Ranked, pure_function};
 use super::{
-    Agg, Bind, ColId, Combos, Engine, Env, FCtx, FKind, Scope, Tab, V, keyword, place_of, rank_among,
+    Agg, Bind, ColId, Combos, Engine, Env, FCtx, FKind, Filter, MAX_EXPR_DEPTH, Scope, Tab, V, agg_function,
+    keyword, place_of, rank_among,
 };
 
 /// Ranks per task.
@@ -116,7 +118,7 @@ impl Engine<'_, '_> {
                 Ok(None)
             }
             Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("CALCULATE") => {
-                self.each_calculate(t, cols, args, s)
+                self.each_calculate(t, cols, args, s, depth > 0)
             }
             Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("RANKX") => {
                 let Some(by) = self.ranking(args, cols, s) else {
@@ -134,16 +136,18 @@ impl Engine<'_, '_> {
     }
 
     /// `CALCULATE(agg, filters…)` for each row of `t`, one model column of distinct values, when
-    /// no filter reads the row: the context of a row is then that of any other with its own code
-    /// in place of the other's. Two rows' contexts are built by the reference's own code: each
-    /// must filter the column by its row's code alone and be the same otherwise, else `None` (a
-    /// filter replaces or removes the row's own).
+    /// no filter reads the row ([`Engine::alike_filter`]): the context of a row is then that of any
+    /// other with its own code in place of the other's. Two rows' contexts are built by the
+    /// reference's own code: both must filter the column by their row's code alone, or neither by it
+    /// (a filter replaces or removes the row's own), and be the same otherwise, else `None`.
+    /// `measure`: the call is a measure's, whose filters are evaluated once the row is a filter.
     fn each_calculate(
         &mut self,
         t: &Tab,
         cols: &[ColId],
         args: &[Option<Expr>],
         s: &Scope,
+        measure: bool,
     ) -> Result<Option<Vec<V>>, Fail> {
         let Some(Some(body)) = args.first() else {
             return Ok(None);
@@ -159,7 +163,14 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         for f in filters {
-            if !f.as_ref().is_some_and(|f| self.rowless_filter(f, s.env)) {
+            // (`ALLEXCEPT(Customer, Customer[Id])` names the row's column, but does not read it)
+            let Some(f) = f else {
+                return Ok(None);
+            };
+            if self.rowless_filter(f, s.env) {
+                continue;
+            }
+            if !self.alike_filter(f, cols, 0) || measure && self.sees_filter(f, *k, s)? {
                 return Ok(None);
             }
         }
@@ -173,20 +184,40 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         let last = codes.len().saturating_sub(1);
-        let (Some(fc), Some(other)) = (
+        let (Some((fc, own)), Some((other, same))) = (
             self.context_without(t, 0, *k, a, args, s),
             self.context_without(t, last, *k, b, args, s),
         ) else {
             return Ok(None);
         };
-        if self.context_fps(&fc)? != self.context_fps(&other)? {
+        if own != same || self.context_fps(&fc)? != self.context_fps(&other)? {
             return Ok(None);
+        }
+        // (the filters replace the row's: the same value in every row)
+        if !own {
+            let v = self.aggregate(agg, c, &fc)?;
+            return Ok(Some(vec![v; t.len()]));
         }
         self.each_agg(t, cols, agg, c, &Scope { fc: &fc, ..*s })
     }
 
-    /// The context `CALCULATE(…, args…)` evaluates in for row `i` of `t`, without its filter on
-    /// `k`; `None` unless that filter is the row's own code `code`, alone.
+    /// Whether `f` may read a table a filter on the column `k` reaches.
+    fn sees_filter(&mut self, f: &Expr, k: ColId, s: &Scope) -> Result<bool, Fail> {
+        let Some(tables) = self.tables_read(f, s.env) else {
+            return Ok(true);
+        };
+        let of = self.col_table(k)?;
+        for t in tables {
+            if self.reach(s.fc, t)?.get(of).copied().unwrap_or(true) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The context `CALCULATE(…, args…)` evaluates in for row `i` of `t`, without the row's own
+    /// filter on `k` (its code `code` alone), and whether it had it; `None`: it is one of several
+    /// filters on `k`.
     fn context_without(
         &mut self,
         t: &Tab,
@@ -195,29 +226,31 @@ impl Engine<'_, '_> {
         code: u32,
         args: &[Option<Expr>],
         s: &Scope,
-    ) -> Option<FCtx> {
+    ) -> Option<(FCtx, bool)> {
         let mut rc = s.rc.to_vec();
         super::push_row(t, i, &mut rc);
         let mut fc = self.calc_ctx(args, &Scope { rc: &rc, ..*s }).ok()?;
-        let mut on = fc
-            .filters
-            .iter()
-            .filter(|f| f.cols.is_empty() || f.cols.contains(&k));
-        let (Some(own), None) = (on.next(), on.next()) else {
-            return None;
-        };
-        if own.cols.as_slice() != [k] || !matches!(own.kind, FKind::Code(x) if x == code) {
+        let on = |f: &Filter| f.cols.is_empty() || f.cols.contains(&k);
+        let own = |f: &Filter| f.cols.as_slice() == [k] && matches!(f.kind, FKind::Code(x) if x == code);
+        if !fc.filters.iter().any(own) {
+            return Some((fc, false));
+        }
+        // (another filter on `k`, kept beside the row's)
+        if fc.filters.iter().filter(|f| on(f)).count() > 1 {
             return None;
         }
-        fc.filters.retain(|f| !f.cols.contains(&k));
-        Some(fc)
+        fc.filters.retain(|f| !on(f));
+        Some((fc, true))
     }
 
     /// Whether the `CALCULATE` filter `a` gives the same filter for every row: `ALL`,
     /// `ALLNOBLANKROW`, `REMOVEFILTERS` or `ALLEXCEPT` of tables and columns, or a comparison of a
-    /// model column with a constant or a scalar variable.
+    /// model column with a constant or a scalar variable, in `KEEPFILTERS` or not.
     pub(super) fn rowless_filter(&mut self, a: &Expr, env: &Env) -> bool {
         match a {
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("KEEPFILTERS") => {
+                matches!(args.as_slice(), [Some(f)] if self.rowless_filter(f, env))
+            }
             Expr::Call { name, args, .. } => {
                 ["ALL", "ALLNOBLANKROW", "REMOVEFILTERS", "ALLEXCEPT"]
                     .iter()
@@ -233,6 +266,70 @@ impl Engine<'_, '_> {
                         || (fixed(lhs, env) && self.col_ref(rhs).is_some()))
             }
             _ => false,
+        }
+    }
+
+    /// Whether the `CALCULATE` filter `f` is evaluated the same in every row of a table of values of
+    /// the columns `own`: it holds no measure or `CALCULATE`, which would turn the row into filters,
+    /// no `ALLSELECTED`, which the rows restore, and none of these columns. The filter context it
+    /// reads (`MAX('Date'[Date])`, `DATESYTD('Date'[Date])`) is that around the rows.
+    pub(super) fn alike_filter(&mut self, f: &Expr, own: &[ColId], depth: usize) -> bool {
+        const TABLES: &[&str] = &[
+            "FILTER",
+            "KEEPFILTERS",
+            "ALL",
+            "ALLNOBLANKROW",
+            "ALLEXCEPT",
+            "REMOVEFILTERS",
+            "VALUES",
+            "DISTINCT",
+            "TREATAS",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "DATESYTD",
+            "DATESQTD",
+            "DATESMTD",
+            "DATESBETWEEN",
+            "DATESINPERIOD",
+            "DATEADD",
+            "SAMEPERIODLASTYEAR",
+            "PARALLELPERIOD",
+            "PREVIOUSDAY",
+            "PREVIOUSMONTH",
+            "PREVIOUSQUARTER",
+            "PREVIOUSYEAR",
+            "NEXTDAY",
+            "NEXTMONTH",
+            "NEXTQUARTER",
+            "NEXTYEAR",
+            "FIRSTDATE",
+            "LASTDATE",
+            "COUNTROWS",
+            "ISEMPTY",
+            "SELECTEDVALUE",
+            "HASONEVALUE",
+            "USERELATIONSHIP",
+        ];
+        if depth > MAX_EXPR_DEPTH {
+            return false;
+        }
+        match f {
+            Expr::Column { table, name, .. } => {
+                self.measure_def(table.as_deref(), name).is_none()
+                    && self.col_ref(f).is_some_and(|c| !own.contains(&c))
+            }
+            Expr::Call { name, args, .. }
+                if !TABLES.iter().any(|t| name.eq_ignore_ascii_case(t))
+                    && agg_function(&name.to_ascii_uppercase(), args.len()).is_none()
+                    && !pure_function(&name.to_ascii_uppercase(), args.len()) =>
+            {
+                false
+            }
+            _ => {
+                let d = depth.saturating_add(1);
+                inside(f).into_iter().all(|x| self.alike_filter(x, own, d))
+            }
         }
     }
 
@@ -315,13 +412,13 @@ impl Engine<'_, '_> {
 /// Whether `e` is a constant or a scalar variable of `env`.
 fn fixed(e: &Expr, env: &Env) -> bool {
     match e {
-        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => true,
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
         Expr::Unary { op, operand, .. } => op == "-" && matches!(**operand, Expr::Number { .. }),
         Expr::Name { name, .. } => {
             let lower = name.to_lowercase();
             matches!(
                 env.iter().rev().find(|(n, _)| *n == lower),
-                Some((_, Bind::S(_) | Bind::C(_)))
+                Some((_, Bind::S(_) | Bind::C(_) | Bind::D(_)))
             )
         }
         _ => false,

@@ -648,9 +648,10 @@ fn validate_a_thousand_stacked_visuals_stays_bounded() {
             });
         }
     }
-    let started = std::time::Instant::now();
-    let v = s.report_validation_for_tests();
-    assert!(started.elapsed().as_secs() < 30);
+    let v = crate::pace::within(std::time::Duration::from_secs(30), || {
+        s.report_validation_for_tests()
+    })
+    .unwrap();
     // 1000 overlaps plus a summary (past the capped issue list, but counted).
     assert_eq!(v["warning_count"].as_u64().unwrap(), base + 1001);
     assert!(v["issues"].as_array().unwrap().len() <= 500);

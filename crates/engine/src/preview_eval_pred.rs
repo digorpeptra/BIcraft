@@ -17,7 +17,9 @@
 //!   [`Engine::row_deps`], evaluated once); values that read no row, such as `MAX(Date[Date])`
 //!   (`preview_eval_once.rs`, evaluated when a row first reaches them); `=`, `==`, `<>`, `<`,
 //!   `<=`, `>`, `>=`; `&&`, `||`
-//!   (short-circuit, as the evaluator); `AND`, `OR`, `NOT`; `x IN { constants }`. The column
+//!   (short-circuit, as the evaluator); `AND`, `OR`, `NOT`; `x IN { constants }`; `ISAFTER` and
+//!   `ISONORAFTER`; `ISBLANK`; the functions of a text of [`TextOf`] (`CONTAINSSTRING`, `SEARCH`,
+//!   `LEFT`…) with constants beside the text. The column
 //!   against a text constant (`=`, `==`, `<>`, `IN`) matches texts as the column stores them,
 //!   as the evaluator does ([`super::same_value`]); against a value computed from data, also held
 //!   by a variable, by `=` ([`reads_data`]).
@@ -28,6 +30,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::{Arc, OnceLock};
 
@@ -38,10 +41,12 @@ use bicraft_vertipaq::CellValue;
 use bicraft_vertipaq::system::TextStorage;
 
 use super::once::Rows;
+use super::textof::TextOf;
 use super::{
-    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, equal_vals, internal, reads_data, same_value,
-    strictly_equal, subset, truth,
+    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, currency, equal_vals, internal, reads_data,
+    same_value, strictly_equal, subset, truth,
 };
+use crate::preview::limit;
 
 /// The blank value a measure gives a row it has no value for.
 static BLANK: V = V::Blank;
@@ -49,8 +54,17 @@ static BLANK: V = V::Blank;
 /// Most nested operators compiled.
 const MAX_DEPTH: usize = 64;
 
+/// Values of a column from which the codes a condition keeps are kept for the next cells.
+#[cfg(not(test))]
+const MANY_VALUES: usize = 1 << 16;
+#[cfg(test)]
+const MANY_VALUES: usize = 64;
+
 /// Fewest values for which the compiled path is taken (below, the reference is as fast).
 const MIN_ROWS: usize = 64;
+
+/// The same over the rows of a grouping by several columns.
+const MIN_GROUPS: usize = limit(64, 2);
 
 /// A compiled predicate (or value) over a row: its value `x` of the column, its position `i`.
 #[derive(Debug, Clone)]
@@ -65,16 +79,21 @@ pub(super) enum P {
     /// `&&` / `||`: the right side only when the left side does not decide.
     AndThen(Box<P>, Box<P>),
     OrElse(Box<P>, Box<P>),
-    /// `AND()` / `OR()`: both sides evaluated.
+    /// `AND()`: both sides evaluated (`OR()` stops at the first TRUE).
     And(Box<P>, Box<P>),
-    Or(Box<P>, Box<P>),
     Not(Box<P>),
+    /// `ISONORAFTER` (`true`) or `ISAFTER`: pairs of values, and whether each sorts from its last
+    /// value down.
+    After(Vec<(P, P, bool)>, bool, TextOrder),
     /// `x IN { constants }`; with the column's text storage when `x` is the column: a text
     /// constant then matches as the column stores texts ([`same_value`]).
     In(Box<P>, Vec<V>, Option<TextStorage>),
     /// The column against a text constant by `=`, `==` or `<>`: two texts are equal when the
     /// column stores them as one value ([`same_value`]; Desktop 2.161.732.0).
     Stored(Cmp, Box<P>, V, TextStorage),
+    /// A text function of a value, its other arguments constant.
+    Text(TextOf, Box<P>),
+    IsBlank(Box<P>),
 }
 
 /// A value of the predicate that reads no row, computed after a row reached it.
@@ -123,6 +142,18 @@ impl Cmp {
             Cmp::Eq | Cmp::StrictEq | Cmp::Ne => self,
         }
     }
+
+    /// Whether it holds between two values (none blank) in the order `o`.
+    fn holds(self, o: Ordering) -> bool {
+        match self {
+            Cmp::Eq | Cmp::StrictEq => o == Ordering::Equal,
+            Cmp::Ne => o != Ordering::Equal,
+            Cmp::Lt => o == Ordering::Less,
+            Cmp::Le => o != Ordering::Greater,
+            Cmp::Gt => o == Ordering::Greater,
+            Cmp::Ge => o != Ordering::Less,
+        }
+    }
 }
 
 impl P {
@@ -142,16 +173,19 @@ impl P {
                 }
             },
             P::Each(v) => Cow::Borrowed(v.get(i).unwrap_or(&BLANK)),
+            P::Text(f, a) => Cow::Owned(f.of(a.operand(i, x)?.as_ref())?),
             other => Cow::Owned(V::Bool(other.holds(i, x)?)),
         })
     }
 
     /// Whether the predicate holds for row `i` (its value's truth), as the evaluator computes it:
-    /// comparisons with `compare_vals` / `strictly_equal`, `&&` and `||` short-circuit, `AND`
-    /// and `OR` evaluate both sides.
+    /// comparisons with `compare_vals` / `strictly_equal`, `&&`, `||` and `OR` short-circuit,
+    /// `AND` evaluates both sides.
     pub(super) fn holds(&self, i: usize, x: &V) -> Result<bool, Fail> {
         match self {
-            P::Col | P::Const(_) | P::Part(_) | P::Each(_) => truth(self.operand(i, x)?.as_ref()),
+            P::Col | P::Const(_) | P::Part(_) | P::Each(_) | P::Text(..) => {
+                truth(self.operand(i, x)?.as_ref())
+            }
             P::Cmp(op, a, b, lang) => {
                 let (a, b) = (a.operand(i, x)?, b.operand(i, x)?);
                 cmp(*lang, *op, &a, &b)
@@ -162,11 +196,18 @@ impl P {
                 let (a, b) = (a.holds(i, x)?, b.holds(i, x)?);
                 Ok(a && b)
             }
-            P::Or(a, b) => {
-                let (a, b) = (a.holds(i, x)?, b.holds(i, x)?);
-                Ok(a || b)
-            }
             P::Not(a) => Ok(!a.holds(i, x)?),
+            P::IsBlank(a) => Ok(a.operand(i, x)?.is_blank()),
+            P::After(pairs, on, lang) => {
+                for (a, b, descending) in pairs {
+                    let o =
+                        super::outer::sorted(*lang, a.operand(i, x)?.as_ref(), b.operand(i, x)?.as_ref())?;
+                    if o != Ordering::Equal {
+                        return Ok((o == Ordering::Greater) != *descending);
+                    }
+                }
+                Ok(*on)
+            }
             P::In(a, set, keys) => {
                 let a = a.operand(i, x)?;
                 for v in set {
@@ -192,15 +233,115 @@ impl P {
         }
     }
 
+    /// An operand that is a plain number ([`plain`]) for row `i`, whose column value is `x`.
+    fn number(&self, i: usize, x: f64) -> Option<f64> {
+        match self {
+            P::Col => Some(x),
+            P::Const(v) => plain(v),
+            P::Part(p) => p.value.get().and_then(plain),
+            P::Each(v) => v.get(i).and_then(plain),
+            _ => None,
+        }
+    }
+
+    /// What `test` says of the comparisons, joined as [`P::holds`] joins them; `None` where it says
+    /// nothing of one that is reached.
+    fn joined(&self, test: &impl Fn(&P) -> Option<bool>) -> Option<bool> {
+        Some(match self {
+            P::AndThen(a, b) => a.joined(test)? && b.joined(test)?,
+            P::OrElse(a, b) => a.joined(test)? || b.joined(test)?,
+            P::And(a, b) => {
+                let (a, b) = (a.joined(test)?, b.joined(test)?);
+                a && b
+            }
+            P::Not(a) => !a.joined(test)?,
+            _ => test(self)?,
+        })
+    }
+
+    /// [`P::holds`] for row `i` whose column value is the plain number `x`, when the predicate
+    /// compares plain numbers alone: the same comparison, without a value made for each operand.
+    fn holds_number(&self, i: usize, x: f64) -> Option<bool> {
+        self.joined(&|p| match p {
+            P::Cmp(op, a, b, _) => {
+                let (a, b) = (a.number(i, x)?, b.number(i, x)?);
+                // (as `compare_vals`: a NaN compares equal)
+                Some(op.holds(a.partial_cmp(&b).unwrap_or(Ordering::Equal)))
+            }
+            _ => None,
+        })
+    }
+
+    /// The value of a text function of the text `x` of the column.
+    fn of_text(&self, x: &str) -> Option<V> {
+        match self {
+            P::Text(f, a) => match a.as_ref() {
+                P::Col => f.of_text(x).ok(),
+                a => f.of(&a.of_text(x)?).ok(),
+            },
+            _ => None,
+        }
+    }
+
+    /// [`P::holds`] for the text `x` of the column, when the predicate matches the column with
+    /// constant texts, or a text function of it with constants: the same, without a copy of the text.
+    fn holds_text(&self, x: &str) -> Option<bool> {
+        self.joined(&|p| match p {
+            P::Stored(op, a, V::Text(v), keys) if matches!(**a, P::Col) => {
+                Some(keys.equivalent(x, v) != matches!(op, Cmp::Ne))
+            }
+            P::In(a, set, Some(keys)) if matches!(**a, P::Col) => {
+                let mut texts = set.iter().map(|v| match v {
+                    V::Text(v) => Some(keys.equivalent(x, v)),
+                    _ => None,
+                });
+                texts.find(|same| *same != Some(false)).unwrap_or(Some(false))
+            }
+            P::Cmp(op, a, b, lang) => match (a.as_ref(), b.as_ref()) {
+                (a @ P::Text(..), P::Const(v)) => cmp(*lang, *op, &a.of_text(x)?, v).ok(),
+                (P::Const(v), b @ P::Text(..)) => cmp(*lang, *op, v, &b.of_text(x)?).ok(),
+                _ => None,
+            },
+            P::Text(..) => truth(&p.of_text(x)?).ok(),
+            P::IsBlank(a) if matches!(**a, P::Col) => Some(false),
+            _ => None,
+        })
+    }
+
+    /// Whether it holds for a value of the column, read by no other operand than
+    /// the column itself; `None`: an evaluation error.
+    fn holds_cell(&self, cell: &CellValue) -> Option<bool> {
+        let direct = match cell {
+            CellValue::Text(x) => self.holds_text(x),
+            _ => plain_cell(cell).and_then(|x| self.holds_number(0, x)),
+        };
+        direct.or_else(|| self.holds(0, &V::of_cell(cell)).ok())
+    }
+
+    /// Whether it says all that a value's result depends on: it holds no value of its own per row,
+    /// and none computed from data.
+    fn alone(&self) -> bool {
+        match self {
+            P::Each(_) | P::Part(_) => false,
+            P::Col | P::Const(_) => true,
+            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) => a.alone() && b.alone(),
+            P::After(pairs, _, _) => pairs.iter().all(|(a, b, _)| a.alone() && b.alone()),
+            P::Not(a) | P::IsBlank(a) | P::In(a, _, _) | P::Stored(_, a, _, _) | P::Text(_, a) => a.alone(),
+        }
+    }
+
     /// Whether the column's own value is read.
     fn reads_value(&self) -> bool {
         match self {
             P::Col => true,
             P::Const(_) | P::Part(_) | P::Each(_) => false,
-            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) | P::Or(a, b) => {
+            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) => {
                 a.reads_value() || b.reads_value()
             }
-            P::Not(a) | P::In(a, _, _) | P::Stored(_, a, _, _) => a.reads_value(),
+            P::After(pairs, _, _) => pairs.iter().any(|(a, b, _)| a.reads_value() || b.reads_value()),
+            P::Not(a) | P::IsBlank(a) | P::In(a, _, _) | P::Stored(_, a, _, _) | P::Text(_, a) => {
+                a.reads_value()
+            }
         }
     }
 
@@ -209,10 +350,13 @@ impl P {
         match self {
             P::Col | P::Each(_) => true,
             P::Const(_) | P::Part(_) => false,
-            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) | P::Or(a, b) => {
+            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) => {
                 a.reads_row() || b.reads_row()
             }
-            P::Not(a) | P::In(a, _, _) | P::Stored(_, a, _, _) => a.reads_row(),
+            P::After(pairs, _, _) => pairs.iter().any(|(a, b, _)| a.reads_row() || b.reads_row()),
+            P::Not(a) | P::IsBlank(a) | P::In(a, _, _) | P::Stored(_, a, _, _) | P::Text(_, a) => {
+                a.reads_row()
+            }
         }
     }
 }
@@ -225,14 +369,27 @@ pub(super) fn cmp(lang: TextOrder, op: Cmp, a: &V, b: &V) -> Result<bool, Fail> 
         Cmp::Ne => return equal_vals(a, b).map(|x| !x),
         _ => compare_vals(lang, a, b)?,
     };
-    Ok(match op {
-        Cmp::Eq | Cmp::StrictEq => o == Ordering::Equal,
-        Cmp::Ne => o != Ordering::Equal,
-        Cmp::Lt => o == Ordering::Less,
-        Cmp::Le => o != Ordering::Greater,
-        Cmp::Gt => o == Ordering::Greater,
-        Cmp::Ge => o != Ordering::Less,
-    })
+    Ok(op.holds(o))
+}
+
+/// The number a value other than a blank is compared as, when that is the whole of it: not a whole
+/// number past the doubles' ([`V::Whole`]), a text or a boolean.
+fn plain(v: &V) -> Option<f64> {
+    match v {
+        V::Num(x) | V::Date(x) => Some(*x),
+        V::Cur(n) => Some(currency::to_f64(*n)),
+        _ => None,
+    }
+}
+
+/// [`plain`] of the value of a column's cell.
+fn plain_cell(c: &CellValue) -> Option<f64> {
+    match c {
+        CellValue::Real(x) | CellValue::DateTime(x) => Some(*x),
+        CellValue::Decimal(n) => Some(currency::to_f64(*n)),
+        CellValue::Int(n) => plain(&V::whole(*n)),
+        _ => None,
+    }
 }
 
 /// Values per task of [`picks`].
@@ -264,6 +421,21 @@ fn picks(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<u
     Some(out)
 }
 
+/// Whether `holds` is true at each position of `0..n`, on the worker pool for many; `None` when it fails
+/// somewhere.
+fn held(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<bool>> {
+    let failed = AtomicBool::new(false);
+    let out = bicraft_scan::pool::table(n, |i| {
+        // (once one failed, the others do not matter)
+        !failed.load(Atomic::Relaxed)
+            && holds(i).unwrap_or_else(|| {
+                failed.store(true, Atomic::Relaxed);
+                false
+            })
+    });
+    (!failed.load(Atomic::Relaxed)).then_some(out)
+}
+
 /// What a predicate is compiled against.
 struct On<'t, 'e> {
     /// The table filtered (`None`: the column's codes, without a table of values).
@@ -285,14 +457,22 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let mut from_model = cols.iter().enumerate().filter(|(_, c)| c.lin.is_some());
-        let (Some((at, col)), None) = (from_model.next(), from_model.next()) else {
+        let (Some((at, col)), other) = (from_model.next(), from_model.next()) else {
             return Ok(None);
         };
         let (Some(c), None) = (col.lin, &col.name) else {
             return Ok(None);
         };
-        if rows.len() < MIN_ROWS || self.store.is_none() {
+        let least = if other.is_some() { MIN_GROUPS } else { MIN_ROWS };
+        if rows.len() < least || self.store.is_none() {
             return Ok(None);
+        }
+        // the rows of a grouping: by their computed values alone
+        if other.is_some() {
+            let mut read = Vec::new();
+            if self.predicate_cols(pred, &mut read, 0).is_err() || !read.is_empty() {
+                return Ok(None);
+            }
         }
         let on = On {
             tab: Some(tab),
@@ -307,11 +487,17 @@ impl Engine<'_, '_> {
         // an error is left to the reference (its own message, or none when it stops earlier)
         let reads_value = p.reads_value();
         let picked = self.pick_rows(&on, s, rows.len(), |i| {
+            if !reads_value && let Some(h) = p.holds_number(i, 0.0) {
+                return Some(h);
+            }
             let x = if reads_value {
                 rows.cell(i, at)?
             } else {
                 Cow::Borrowed(&BLANK)
             };
+            if let Some(h) = plain(&x).and_then(|x| p.holds_number(i, x)) {
+                return Some(h);
+            }
             p.holds(i, &x).ok()
         });
         Ok(picked.map(|picked| subset(tab, &picked)))
@@ -326,8 +512,14 @@ impl Engine<'_, '_> {
         n: usize,
         holds: impl Fn(usize) -> Option<bool> + Sync,
     ) -> Option<Vec<usize>> {
+        self.look(on, s, || picks(n, &holds))
+    }
+
+    /// What `look` finds in the rows, looked at again once a value that reads no row, which one reached, is
+    /// computed. `None`: an evaluation error.
+    fn look<T>(&mut self, on: &On<'_, '_>, s: &Scope, look: impl Fn() -> Option<T>) -> Option<T> {
         loop {
-            if let Some(picked) = picks(n, &holds) {
+            if let Some(picked) = look() {
                 return Some(picked);
             }
             let mut computed = false;
@@ -458,8 +650,52 @@ impl Engine<'_, '_> {
                         let (Some(a), Some(b)) = (arg(0), arg(1)) else {
                             return Ok(None);
                         };
-                        return Ok(two(self, a, b)?
-                            .map(|(a, b)| if up == "AND" { P::And(a, b) } else { P::Or(a, b) }));
+                        return Ok(two(self, a, b)?.map(|(a, b)| {
+                            if up == "AND" {
+                                P::And(a, b)
+                            } else {
+                                P::OrElse(a, b)
+                            }
+                        }));
+                    }
+                    ("ISBLANK", 1) => {
+                        let Some(a) = arg(0) else { return Ok(None) };
+                        return Ok(self.compile(a, on, s, d)?.map(|a| match a {
+                            P::Const(v) => P::Const(V::Bool(v.is_blank())),
+                            a => P::IsBlank(Box::new(a)),
+                        }));
+                    }
+                    (f, n) if let Some(at) = TextOf::text_at(f, n) => {
+                        let Some(a) = arg(at) else { return Ok(None) };
+                        let mut with = vec![None; n];
+                        for (i, slot) in with.iter_mut().enumerate().filter(|(i, _)| *i != at) {
+                            let Some(e) = arg(i) else { continue };
+                            *slot = self.constant(e, on.t, s)?;
+                            if slot.is_none() {
+                                return Ok(None);
+                            }
+                        }
+                        let Some(f) = TextOf::new(f, &with) else {
+                            return Ok(None);
+                        };
+                        return Ok(match self.compile(a, on, s, d)? {
+                            // (a constant's is one, which the column matches as it stores texts)
+                            Some(P::Const(v)) => f.of(&v).ok().map(P::Const),
+                            a => a.map(|a| P::Text(f, Box::new(a))),
+                        });
+                    }
+                    ("ISAFTER" | "ISONORAFTER", _) => {
+                        let Ok(pairs) = super::outer::pairs(&up, args) else {
+                            return Ok(None);
+                        };
+                        let mut out = Vec::with_capacity(pairs.len());
+                        for (a, b, descending) in pairs {
+                            let Some((a, b)) = two(self, a, b)? else {
+                                return Ok(None);
+                            };
+                            out.push((*a, *b, descending));
+                        }
+                        return Ok(Some(P::After(out, up == "ISONORAFTER", self.lang)));
                     }
                     ("CALCULATE" | "RANKX", _) => {
                         let Some(tab) = on.tab else {
@@ -592,30 +828,114 @@ impl Engine<'_, '_> {
         let Some(p) = self.compile(pred, &on, s, 0)?.filter(P::reads_row) else {
             return Ok(None);
         };
+        // the same condition in the next cell or query (large columns, and values that no other context
+        // changes): under the values it is asked of, which the filters leave
+        let kept_as = if d.values.len() >= MANY_VALUES && p.alone() {
+            let of = match domain_fc {
+                // (a filter that does not reach the table changes none of them)
+                Some(fc) => {
+                    let reach = self.reach(fc, on.t)?;
+                    let mut fps = Vec::new();
+                    for f in &fc.filters {
+                        if reach.get(f.table).copied().unwrap_or(true) {
+                            fps.push(self.filter_fp(f)?);
+                        }
+                    }
+                    fps.sort_unstable();
+                    (fps, super::storage::rel_key(fc))
+                }
+                None => Default::default(),
+            };
+            let blank = (blank_row, self.show_hidden_blank);
+            Some(format!("{c}\u{0}{of:?}\u{0}{blank:?}\u{0}{p:?}"))
+        } else {
+            None
+        };
+        if let Some(k) = &kept_as
+            && let Some(f) = self.kept_condition(k)?
+        {
+            return Ok(Some(f));
+        }
         // every value has its own key: the reference's lookup by key gives back its code
-        let index = self.index(c)?;
-        let keyed = d
-            .values
-            .iter()
-            .skip(1)
-            .filter(|v| !matches!(v, CellValue::Null))
-            .count();
-        if index.len() != keyed {
+        if self.different_keys(c)? != d.values.present() {
             return Ok(None);
         }
         let none = super::FCtx::default();
         let domain = self.values_codes(domain_fc.unwrap_or(&none), c, blank_row)?;
         self.tick(domain.len())?;
-        let kept = self.pick_rows(&on, s, domain.len(), |i| {
+        // (read here, for the threads that compare them)
+        if !d.values.ready() {
+            return Ok(None);
+        }
+        let holds = |i: usize| {
             let code = domain.get(i).copied().unwrap_or(0);
-            let x = d.values.get(code as usize).map_or(V::Blank, V::of_cell);
-            p.holds(0, &x).ok()
-        });
-        let Some(kept) = kept else {
+            d.values.with(code as usize, |v| p.holds_cell(v))
+        };
+        let Some(kept) = self.look(&on, s, || held(domain.len(), holds)) else {
             return Ok(None);
         };
-        let codes: Vec<u32> = kept.iter().filter_map(|i| domain.get(*i).copied()).collect();
-        self.codes_filter(c, &codes).map(Some)
+        let mut codes = domain
+            .iter()
+            .zip(&kept)
+            .filter(|(_, held)| **held)
+            .map(|(c, _)| *c);
+        let f = match (codes.next(), codes.next()) {
+            (Some(one), None) => self.codes_filter(c, &[one])?,
+            _ => {
+                let mut allowed = vec![false; d.values.len()];
+                for (code, held) in domain.iter().zip(&kept) {
+                    if let Some(a) = allowed.get_mut(*code as usize) {
+                        *a = *held;
+                    }
+                }
+                super::Filter {
+                    table: self.col_table(c)?,
+                    cols: Arc::new(vec![c]),
+                    kind: super::FKind::Codes(Arc::new(allowed)),
+                }
+            }
+        };
+        #[cfg(test)]
+        CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
+        if let Some(k) = kept_as {
+            self.keep_condition(k, &f, d.values.len())?;
+        }
+        Ok(Some(f))
+    }
+
+    /// The codes of `c`, the one column of `t` the row condition `e` reads, for whose value it holds
+    /// (the blank's among them, whether a row holds it or not); `None`: another way.
+    pub(super) fn codes_holding(
+        &mut self,
+        t: TabId,
+        c: ColId,
+        e: &Expr,
+        s: &Scope,
+    ) -> Result<Option<Vec<u32>>, Fail> {
+        let d = self.col(c)?;
+        if d.values.len() < MIN_ROWS {
+            return Ok(None);
+        }
+        self.with_parts(e, s, &Rows::of_table(t), |eng| {
+            let on = On {
+                tab: None,
+                c,
+                t,
+                parts: RefCell::default(),
+            };
+            let Some(p) = eng.compile(e, &on, s, 0)?.filter(P::reads_row) else {
+                return Ok(None);
+            };
+            eng.tick(d.values.len())?;
+            // (read here, for the threads that compare them)
+            if !d.values.ready() {
+                return Ok(None);
+            }
+            let kept = eng.pick_rows(&on, s, d.values.len(), |code| {
+                d.values.with(code, |v| p.holds_cell(v))
+            });
+            Ok(kept.map(|k| k.into_iter().filter_map(|c| u32::try_from(c).ok()).collect()))
+        })
     }
 
     /// The model column a qualified column reference names (not a measure).
@@ -644,8 +964,38 @@ impl Engine<'_, '_> {
     /// gives back its code.
     pub(super) fn own_keys(&mut self, c: ColId) -> Result<bool, Fail> {
         let d = self.col(c)?;
-        // (a blank kept under another code than 0 has no key: such a column does not qualify)
-        Ok(self.index(c)?.len().saturating_add(1) == d.values.len())
+        // (a column read from a file lists its blank among the values its rows meet: that slot is
+        // no row's, whose blanks have code 0)
+        Ok(self.different_keys(c)? == d.nonblank())
+    }
+
+    /// How many different keys the values of `c` have: the size of [`Engine::index`], which is not made
+    /// for this (a hundred bytes a value and more). A hash of each key is sorted instead; two keys of
+    /// the same hash count as one, which only sends the caller the way of values that share a key.
+    fn different_keys(&mut self, c: ColId) -> Result<usize, Fail> {
+        let d = self.col_values(c)?;
+        let dv = d.derived.get();
+        if let Some(n) = dv.index.get().map(|i| i.len()).or(dv.keys.get().copied()) {
+            return Ok(n);
+        }
+        let _hashes = self.charge_bytes(
+            &|| "the keys of a column's values".into(),
+            d.values.len().saturating_mul(size_of::<u64>()),
+        )?;
+        self.tick(d.values.len())?;
+        let keys = self.text_keys();
+        let mut hashes = d.values.each(|v| {
+            // (0: a blank)
+            super::Key::related(v, &keys).map_or(0u64, |k| {
+                let mut h = std::hash::DefaultHasher::new();
+                k.hash(&mut h);
+                h.finish().max(1)
+            })
+        });
+        hashes.sort_unstable();
+        let blanks = hashes.partition_point(|h| *h == 0);
+        let different = hashes.get(blanks..).unwrap_or_default().chunk_by(|a, b| a == b);
+        Ok(*dv.keys.get_or_init(|| different.count()))
     }
 
     /// The code of each row's value in the first column of `t` that comes from `c`, when that
@@ -667,4 +1017,46 @@ impl Engine<'_, '_> {
         }
         Ok(Some(Arc::clone(codes)))
     }
+
+    /// The codes column `c` has for the values of column `at` of `rows`, held as another column's codes
+    /// (`TREATAS(VALUES(Target[Key]), Sales[Key])`), those it does not hold left out: the codes of one are
+    /// matched with the other's once, as a relationship's are, whatever the cells that ask.
+    pub(super) fn codes_there(
+        &mut self,
+        rows: &super::tuples::Tuples,
+        at: usize,
+        c: ColId,
+    ) -> Result<Option<Vec<u32>>, Fail> {
+        let Some((from, codes)) = rows.held_codes(at).filter(|(_, codes)| codes.len() >= MIN_ROWS) else {
+            return Ok(None);
+        };
+        if self.store.is_none() {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        super::lookup::count(false);
+        let to = self.col_values(c)?;
+        let map = self.rel_map_of(from, &to)?.map;
+        self.tick_scan(codes.len())?;
+        let there = |code: &u32| match code {
+            0 => Some(0),
+            code => map.get(*code as usize).copied().filter(|m| *m != super::NONE),
+        };
+        Ok(Some(codes.iter().filter_map(there).collect()))
+    }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Conditions looked at value by value to filter a column (tests).
+    static CONDITIONS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn conditions_made() -> usize {
+    CONDITIONS_MADE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+#[path = "preview_eval_pred_tests.rs"]
+mod tests;

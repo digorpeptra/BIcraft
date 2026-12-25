@@ -328,6 +328,48 @@ fn rel_indexes_follow_relationship_edits() {
     assert_same(&results(&mut s), &fresh(&mm), "many-to-many relationship");
 }
 
+/// The row-by-row evaluator, which knows no blank member, left it out of a value every segment has when the
+/// only relationship of the customers is inactive (G687).
+#[test]
+fn the_row_reader_leaves_a_blank_member_to_the_general_evaluator() {
+    let mut s = session(&Spec {
+        active: false,
+        ..Spec::default()
+    });
+    let steps = [
+        (
+            "measure.add",
+            json!({"table": "Client", "name": "Always", "expression": "COALESCE(SUM(Client[ClientKey]), 0)"}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+        (
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 300,
+                   "fields": [{"role": "Values", "field": "Client[Segment]"},
+                              {"role": "Values", "field": "[Always]"}]}),
+        ),
+    ];
+    for (id, p) in steps {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    }
+    for by_row in [true, false] {
+        super::super::set_row_by_row_first(by_row);
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let snap = s.snapshot();
+        super::super::set_row_by_row_first(false);
+        let pages = snap["report"]["pages"].as_array().unwrap();
+        let visual = pages
+            .iter()
+            .find_map(|p| p["visuals"].as_array()?.first())
+            .unwrap();
+        let rows = visual["data"]["rows"].as_array().unwrap();
+        let blank = rows.iter().find(|r| r[0].is_null());
+        let value = blank.and_then(|r| r[1].as_f64());
+        assert_eq!(value, Some(0.0), "by row {by_row}: {rows:?}");
+    }
+}
+
 #[test]
 fn rel_indexes_after_a_culture_change() {
     let spec = Spec::default();

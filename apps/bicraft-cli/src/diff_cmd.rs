@@ -143,7 +143,10 @@ fn run(
     params.insert("format".into(), json!(format));
     let v = Session::new()
         .execute("file.diff", &Value::Object(params))
-        .map_err(|e| (USAGE_ERROR, e))?;
+        .map_err(|e| {
+            let paths: Vec<&str> = [a, b].into_iter().flatten().collect();
+            (USAGE_ERROR, crate::files::explain(&paths, e))
+        })?;
     match opts.output {
         Output::Json => print_json(&v),
         Output::Text | Output::Markdown => {
@@ -181,7 +184,7 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, Failure> {
     Ok(out.stdout)
 }
 
-fn git_line(dir: Option<&Path>, args: &[&str]) -> Result<String, Failure> {
+pub(crate) fn git_line(dir: Option<&Path>, args: &[&str]) -> Result<String, Failure> {
     let out = git(dir, args)?;
     Ok(String::from_utf8_lossy(&out)
         .trim_end_matches(['\n', '\r'])
@@ -190,7 +193,7 @@ fn git_line(dir: Option<&Path>, args: &[&str]) -> Result<String, Failure> {
 
 /// `PATH` (relative to the current folder, or absolute inside the repository) as a path from
 /// the repository root, `/`-separated, without `.` or `..`.
-fn repo_path(top: &str, prefix: &str, path: &str) -> Result<String, Failure> {
+pub(crate) fn repo_path(top: &str, prefix: &str, path: &str) -> Result<String, Failure> {
     let p = path.replace('\\', "/");
     let top_slash = format!("{}/", top.trim_end_matches('/'));
     let joined = if Path::new(path).is_absolute() || p.starts_with('/') {
@@ -260,7 +263,7 @@ fn git_diff(rev1: &str, rev2: Option<&str>, path: &str, opts: &Opts) -> Result<u
 
 /// Writes what `full` is at `rev` under `out` (with the project's sibling folders for a .pbip
 /// file); `None` when it does not exist at that revision.
-fn materialize(top: &Path, rev: &str, full: &str, out: &Path) -> Result<Option<PathBuf>, Failure> {
+pub(crate) fn materialize(top: &Path, rev: &str, full: &str, out: &Path) -> Result<Option<PathBuf>, Failure> {
     let commit = git_line(
         Some(top),
         &[

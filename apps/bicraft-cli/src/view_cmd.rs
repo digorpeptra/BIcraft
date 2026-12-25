@@ -153,10 +153,10 @@ fn start_viewer(
         )
     })?;
     if let Some(note) = note {
-        eprintln!("bicraft: {note}");
+        errln!("bicraft: {note}");
     }
     let url = handle.page_url();
-    eprintln!("bicraft: live viewer at {url}");
+    errln!("bicraft: live viewer at {url}");
     if let (Some(file), Some(token)) = (control, handle.control_token()) {
         let text = json!({
             "kind": "view",
@@ -165,7 +165,7 @@ fn start_viewer(
             "pid": std::process::id(),
         });
         bicraft_http_write(file, &text)?;
-        eprintln!(
+        errln!(
             "bicraft: UI control channel at {}/api/control for the app page (token in {})",
             handle.url().trim_end_matches('/'),
             file.display()
@@ -212,7 +212,7 @@ fn open_browser(url: &str) {
                 .name("open-browser".into())
                 .spawn(move || child.wait());
         }
-        Err(e) => eprintln!("bicraft: cannot open a browser ({e}); open the URL above"),
+        Err(e) => errln!("bicraft: cannot open a browser ({e}); open the URL above"),
     }
 }
 
@@ -242,7 +242,11 @@ fn publish(handle: &ViewHandle, session: &Session) -> bool {
 
 /// `--lang TAG`: the UI language of the generated visual text (M10.2).
 fn parse_lang(text: &str) -> Result<UiLanguage, Failure> {
-    UiLanguage::parse(text).map_err(|e| usage(format!("--lang: {e}")))
+    let lang = UiLanguage::parse(text).map_err(|e| usage(format!("--lang: {e}")))?;
+    if let Some(note) = lang.not_translated() {
+        errln!("bicraft: --lang: {note}");
+    }
+    Ok(lang)
 }
 
 /// `bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]
@@ -269,7 +273,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
             other => return Err(usage(format!("mcp: unexpected argument `{other}`"))),
         }
     }
-    eprintln!("bicraft {}: MCP server on stdio", env!("CARGO_PKG_VERSION"));
+    errln!("bicraft {}: MCP server on stdio", env!("CARGO_PKG_VERSION"));
     let handle = Arc::new(start_viewer(
         port,
         open,
@@ -363,7 +367,11 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     }
     let mut path = PathBuf::from(path.ok_or_else(|| usage("view needs a PATH"))?);
     if !path.exists() {
-        return Err((USAGE_ERROR, format!("{}: no such file or folder", path.display())));
+        let given = path.display().to_string();
+        return Err((
+            USAGE_ERROR,
+            crate::files::explain(&[&given], "no such file or folder".into()),
+        ));
     }
     if let Some(d) = data_root
         && !Path::new(d).is_dir()
@@ -388,10 +396,13 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     // `data_root`: the only folder the tables' Power Query sources may read (none by default).
     // `cache_abf`: a PBIP's data read from that file (read-only) instead of its .pbi/cache.abf.
     let mut params = json!({"path": path, "data_root": data_root, "cache_abf": cache_abf});
-    if let Err(e) = session.execute("file.open", &params) {
+    // (made before the read: what another program writes meanwhile is read again)
+    let mut watcher = Watcher::new(&path, &session);
+    if let Err((_, e)) = super::execute_open(&mut session, &params) {
         // Keep serving: the file may be half-written; the next change re-reads it.
-        eprintln!("bicraft: {e} (watching for changes)");
+        errln!("bicraft: {e} (watching for changes)");
     }
+    watcher.reloaded(&path, &session);
     // The state as opened is revision 0; every re-read bumps it.
     session.revision = 0;
     let control_file = match (control, control_file) {
@@ -422,19 +433,20 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     )?;
     // republished until every visual has its data (each snapshot computes for a bounded time)
     let mut data_left = publish(&handle, &session);
-    eprintln!("bicraft: watching {} (Ctrl+C to stop)", path.display());
+    errln!("bicraft: watching {} (Ctrl+C to stop)", path.display());
 
-    let mut watcher = Watcher::new(&path, &session);
     let mut follow = Follow {
         data_root: data_root.map(str::to_string),
         ..Follow::default()
     };
     loop {
         // waits for the next poll, answering the page's reader actions meanwhile
-        if let Some(left) = serve_interactions(&handle, &mut session, POLL, Some(&mut follow)) {
+        let wait = if data_left { POLL } else { watcher.wait() };
+        if let Some(left) = serve_interactions(&handle, &mut session, wait, Some(&mut follow)) {
+            watcher.used();
             // a cross-report drillthrough opened another report: watch that one now
             if let Some(other) = follow.opened.take() {
-                eprintln!("bicraft: drilled through to {}", other.display());
+                errln!("bicraft: drilled through to {}", other.display());
                 params = json!({"path": other, "data_root": data_root});
                 watcher = Watcher::new(&other, &session);
                 path = other;
@@ -449,12 +461,16 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             continue;
         }
         match session.execute("file.open", &params) {
-            Ok(_) => eprintln!(
+            Ok(_) => errln!(
                 "bicraft: re-read {} (revision {})",
                 path.display(),
                 session.revision
             ),
-            Err(e) => eprintln!("bicraft: cannot re-read {}: {e}", path.display()),
+            Err(e) => errln!(
+                "bicraft: cannot re-read {}: {}",
+                path.display(),
+                bicraft_env::files::plain(&e.to_string())
+            ),
         }
         data_left = publish(&handle, &session);
         watcher.reloaded(&path, &session);

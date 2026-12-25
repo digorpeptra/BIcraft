@@ -50,6 +50,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
 use bicraft_locale::collation::TextOrder;
@@ -60,8 +61,8 @@ use super::super::store::Key;
 use super::tables::sort_cmp;
 use super::tuples::Tuples;
 use super::{
-    Bind, ColId, Engine, Env, RowB, Scope, TCol, Tab, V, arg, dax_error, fiscal_year, keyword, month_end,
-    month_index, month_start, need, num, quarter_index, subset, unsupported,
+    Bind, ColId, Engine, Env, Narrowed, RowB, Scope, TCol, Tab, V, arg, dax_error, keyword, need, num,
+    subset, unsupported,
 };
 
 /// The environment name `CURRENTGROUP()` reads (not a name DAX can spell).
@@ -203,6 +204,24 @@ struct Sorted {
     lang: TextOrder,
     /// The rows that are current rows.
     current: Vec<usize>,
+}
+
+/// A column two joined tables have in common.
+#[derive(Clone, PartialEq)]
+enum Common {
+    /// The same column of the model.
+    Of(ColId),
+    /// Columns made in the query, of one name (in lower case).
+    Named(String),
+}
+
+impl Common {
+    fn is(&self, c: &TCol) -> bool {
+        match self {
+            Common::Of(id) => c.lin == Some(*id),
+            Common::Named(n) => c.lin.is_none() && c.name.as_ref().is_some_and(|x| x.to_lowercase() == *n),
+        }
+    }
 }
 
 /// A row's values as keys (blank: `None`).
@@ -350,17 +369,32 @@ impl Engine<'_, '_> {
         Ok(())
     }
 
-    /// `ALLSELECTED(columns)`, as the evaluator computes it (the relation a window function
-    /// defaults to).
-    fn allselected_cols(&mut self, cols: &[ColId]) -> Result<Tab, Fail> {
-        if let [c] = cols
-            && !self.outer.filters.is_empty()
-        {
-            let outer = self.outer.child();
+    /// `ALLSELECTED(columns)`, columns of one table (also the relation a window function defaults
+    /// to): their values, or existing combinations, that the visual's or the query's outer filters leave.
+    pub(super) fn allselected_cols(&mut self, cols: &[ColId]) -> Result<Tab, Fail> {
+        self.check_told(None)?;
+        if self.outer.filters.is_empty() {
+            return self.all_tuples(cols);
+        }
+        let outer = self.outer.child();
+        if let [c] = cols {
             let codes = self.values_codes(&outer, *c, true)?;
             return Ok(Tab::of_codes(*c, self.col(*c)?, codes));
         }
-        self.all_tuples(cols)
+        let Some(t) = cols.first().map(|c| self.col_table(*c)).transpose()? else {
+            return unsupported("ALLSELECTED() without columns");
+        };
+        for c in cols {
+            if self.col_table(*c)? != t {
+                return dax_error("ALLSELECTED() takes columns of one table");
+            }
+        }
+        let combos = self.combos(&outer, cols, Narrowed::All, None)?;
+        let code = |i: usize| move |k: &[u32]| k.get(i).copied().unwrap_or(0);
+        let codes = (0..cols.len())
+            .map(|i| Arc::new(combos.iter().map(code(i)).collect()))
+            .collect();
+        self.codes_tab(cols, codes)
     }
 
     /// The model column `T[c]` names (not a measure).
@@ -376,22 +410,10 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// The values of `e` for each row of `tab` (columns `cols`, values `vals`): a column of the
+    /// The values of `e` for each row of `tab` (columns `cols`): a column of the
     /// relation (by lineage, or by name for `[c]`), a column of a table the rows reach through
     /// many-to-one relationships, or any expression in the row context of each row.
-    fn clause_col(
-        &mut self,
-        e: &Expr,
-        tab: &Tab,
-        cols: &[TCol],
-        vals: &[Vec<V>],
-        s: &Scope,
-    ) -> Result<ClauseCol, Fail> {
-        let from_pos = |pos: usize| -> Vec<V> {
-            vals.iter()
-                .map(|r| r.get(pos).cloned().unwrap_or(V::Blank))
-                .collect()
-        };
+    fn clause_col(&mut self, e: &Expr, tab: &Tab, cols: &[TCol], s: &Scope) -> Result<ClauseCol, Fail> {
         if let Expr::Column {
             table,
             name,
@@ -407,7 +429,7 @@ impl Engine<'_, '_> {
                     {
                         let lin = cols.get(pos).and_then(|c| c.lin);
                         return Ok(ClauseCol {
-                            vals: from_pos(pos),
+                            vals: self.tab_column(tab, pos)?,
                             lin,
                         });
                     }
@@ -416,7 +438,7 @@ impl Engine<'_, '_> {
                     if let Some(c) = self.col_id(t, name) {
                         if let Some(pos) = cols.iter().position(|x| x.lin == Some(c)) {
                             return Ok(ClauseCol {
-                                vals: from_pos(pos),
+                                vals: self.tab_column(tab, pos)?,
                                 lin: Some(c),
                             });
                         }
@@ -432,7 +454,7 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        let vals = self.each_with(tab, s, |eng, inner| eng.scalar(e, inner))?;
+        let vals = self.each_scalar(tab, e, s)?;
         Ok(ClauseCol { vals, lin: None })
     }
 
@@ -507,7 +529,7 @@ impl Engine<'_, '_> {
         // clause values
         let mut part = Vec::with_capacity(c.partition.len());
         for e in &c.partition {
-            part.push(self.clause_col(e, &tab, &cols, &vals, s)?);
+            part.push(self.clause_col(e, &tab, &cols, s)?);
         }
         let mut order = Vec::new();
         let mut dirs = Vec::new();
@@ -518,23 +540,20 @@ impl Engine<'_, '_> {
                     continue;
                 }
                 order.push(ClauseCol {
-                    vals: vals
-                        .iter()
-                        .map(|r| r.get(pos).cloned().unwrap_or(V::Blank))
-                        .collect(),
+                    vals: self.tab_column(&tab, pos)?,
                     lin: col.lin,
                 });
                 dirs.push((false, c.blanks));
             }
         } else {
             for k in &c.order {
-                order.push(self.clause_col(k.expr, &tab, &cols, &vals, s)?);
+                order.push(self.clause_col(k.expr, &tab, &cols, s)?);
                 dirs.push((k.desc, k.blanks.unwrap_or(c.blanks)));
             }
         }
         let mut matchby = Vec::with_capacity(c.matchby.len());
         for e in &c.matchby {
-            let m = self.clause_col(e, &tab, &cols, &vals, s)?;
+            let m = self.clause_col(e, &tab, &cols, s)?;
             if m.lin.is_none() && !matches!(e, Expr::Column { .. }) {
                 return dax_error(format!("{f}() MATCHBY takes columns"));
             }
@@ -921,20 +940,7 @@ impl Engine<'_, '_> {
             return dax_error(format!("{up}() takes at most 3 arguments"));
         }
         let ye = self.year_end(year_end, s)?;
-        let period = |x: i64| -> (i64, i64) {
-            if up.ends_with("MONTH") {
-                let m = month_index(x);
-                (month_start(m), month_end(m))
-            } else if up.ends_with("QUARTER") {
-                let q = quarter_index(x);
-                (
-                    month_start(q.saturating_mul(3)),
-                    month_end(q.saturating_mul(3).saturating_add(2)),
-                )
-            } else {
-                fiscal_year(x, ye)
-            }
-        };
+        let period = |x: i64| super::period_around(up, x, ye);
         let dates = if up.starts_with("OPENING") {
             match days.first() {
                 Some(x) => {
@@ -947,13 +953,12 @@ impl Engine<'_, '_> {
             match days.last() {
                 Some(x) => {
                     let (lo, hi) = period(*x);
-                    match self.dates_in(c, &[(lo, hi)])? {
-                        Tab::Tuples { cols, rows, .. } => Tab::Tuples {
-                            cols,
-                            rows: rows.last().cloned().into_iter().collect::<Vec<_>>().into(),
-                            levels: None,
-                        },
-                        other => other,
+                    // the period's last day that the column has, with all its times of day
+                    let all = self.all_dates(c)?;
+                    let end = all.partition_point(|(d, _)| *d <= hi);
+                    match end.checked_sub(1).and_then(|i| all.get(i)) {
+                        Some((day, _)) if *day >= lo => self.dates_in(c, &[(*day, *day)])?,
+                        _ => Tab::empty_of(c),
                     }
                 }
                 None => Tab::empty_of(c),
@@ -974,8 +979,12 @@ impl Engine<'_, '_> {
         let f = "GROUPBY";
         let tab = self.table(need(args, 0, f)?, s)?;
         let cols = self.tab_cols(&tab);
-        let vals = self.tab_values(&tab)?;
-        let n = vals.len();
+        let n = tab.len();
+        let width = args
+            .iter()
+            .skip(1)
+            .take_while(|a| matches!(a, Some(Expr::Column { .. })));
+        let _read = self.charge_values(&tab, width.count())?;
         let mut i = 1usize;
         let mut group_cols: Vec<TCol> = Vec::new();
         let mut group_vals: Vec<Vec<V>> = Vec::new();
@@ -986,7 +995,7 @@ impl Engine<'_, '_> {
             if !matches!(e, Expr::Column { .. }) {
                 return dax_error("GROUPBY() group-by arguments must be columns");
             }
-            let cc = self.clause_col(e, &tab, &cols, &vals, s)?;
+            let cc = self.clause_col(e, &tab, &cols, s)?;
             let tcol = match (cc.lin, e) {
                 (Some(c), _) => cols
                     .iter()
@@ -1089,12 +1098,22 @@ impl Engine<'_, '_> {
         };
         let llin = lin_of(&lcols, &lreach);
         let rlin = lin_of(&rcols, &rreach);
-        let common: Vec<ColId> = llin.iter().copied().filter(|c| rlin.contains(c)).collect();
+        let named = |c: &TCol| match (c.lin, &c.name) {
+            (None, Some(n)) => Some(Common::Named(n.to_lowercase())),
+            _ => None,
+        };
+        let made: Vec<Common> = rcols.iter().filter_map(named).collect();
+        let common: Vec<Common> = llin
+            .iter()
+            .filter(|c| rlin.contains(c))
+            .map(|c| Common::Of(*c))
+            .chain(lcols.iter().filter_map(named).filter(|c| made.contains(c)))
+            .collect();
         if common.is_empty() {
             return dax_error(format!("{up}() needs at least one common join column"));
         }
-        let value = |cols: &[TCol], vals: &[Vec<V>], reach: &[(ColId, Vec<V>)], c: ColId, r: usize| -> V {
-            match cols.iter().position(|x| x.lin == Some(c)) {
+        let value = |cols: &[TCol], vals: &[Vec<V>], reach: &[(ColId, Vec<V>)], c: &Common, r: usize| -> V {
+            match cols.iter().position(|x| c.is(x)) {
                 Some(p) => vals
                     .get(r)
                     .and_then(|row| row.get(p))
@@ -1102,7 +1121,7 @@ impl Engine<'_, '_> {
                     .unwrap_or(V::Blank),
                 None => reach
                     .iter()
-                    .find(|(x, _)| *x == c)
+                    .find(|(x, _)| Common::Of(*x) == *c)
                     .and_then(|(_, v)| v.get(r))
                     .cloned()
                     .unwrap_or(V::Blank),
@@ -1112,7 +1131,7 @@ impl Engine<'_, '_> {
         let key = |cols: &[TCol], vals: &[Vec<V>], reach: &[(ColId, Vec<V>)], r: usize| -> Vec<Option<Key>> {
             common
                 .iter()
-                .map(|c| value(cols, vals, reach, *c, r).stored_key(&text_keys))
+                .map(|c| value(cols, vals, reach, c, r).stored_key(&text_keys))
                 .collect()
         };
         let mut index: HashMap<Vec<Option<Key>>, Vec<usize>> = HashMap::new();
@@ -1124,15 +1143,14 @@ impl Engine<'_, '_> {
         // side's other own columns
         let extra: Vec<ColId> = common
             .iter()
-            .copied()
-            .filter(|c| !lcols.iter().any(|x| x.lin == Some(*c)))
+            .filter(|c| !lcols.iter().any(|x| c.is(x)))
+            .filter_map(|c| match c {
+                Common::Of(c) => Some(*c),
+                Common::Named(_) => None,
+            })
             .collect();
         let rkeep: Vec<usize> = (0..rcols.len())
-            .filter(|p| {
-                rcols
-                    .get(*p)
-                    .is_none_or(|c| c.lin.is_none_or(|l| !common.contains(&l)))
-            })
+            .filter(|p| rcols.get(*p).is_none_or(|c| !common.iter().any(|x| x.is(c))))
             .collect();
         let mut out_cols: Vec<TCol> = lcols.clone();
         out_cols.extend(extra.iter().map(|c| TCol::of(*c)));
@@ -1146,7 +1164,11 @@ impl Engine<'_, '_> {
                 continue;
             }
             let mut base = lrow.clone();
-            base.extend(extra.iter().map(|c| value(&lcols, &lvals, &lreach, *c, l)));
+            base.extend(
+                extra
+                    .iter()
+                    .map(|c| value(&lcols, &lvals, &lreach, &Common::Of(*c), l)),
+            );
             if matches.is_empty() {
                 base.extend(rkeep.iter().map(|_| V::Blank));
                 rows.push(base);
@@ -1179,7 +1201,7 @@ fn outer_in(eng: &mut Engine<'_, '_>, b: &RowB, c: ColId) -> Option<V> {
             }
             let d = eng.col(c).ok()?;
             let code = d.codes.get(*row as usize).unwrap_or(0);
-            Some(d.values.get(code as usize).map_or(V::Blank, V::of_cell))
+            Some(V::of_code(&d.values, code))
         }
         RowB::Tuple { cols, vals } => cols
             .iter()

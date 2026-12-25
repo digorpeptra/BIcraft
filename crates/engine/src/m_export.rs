@@ -31,17 +31,8 @@ pub(crate) fn write_new_file(path: &Path, bytes: &[u8], overwrite: bool) -> Resu
             path.display()
         ));
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{}: not a file path", path.display()))?;
-    let tmp = path.with_file_name(format!("{name}.bicraft-tmp"));
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {e}", path.display())
-        })
+    bicraft_env::files::replace(path, bytes)
+        .map_err(|e| format!("{}: {}", path.display(), bicraft_env::files::explain(&e)))
 }
 
 /// A query name as a section member (`Sales`, `#"My query"`).

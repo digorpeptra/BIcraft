@@ -2,7 +2,10 @@
 //!
 //! Dictionary index `i` holds the value of data id [`FIRST_DATA_ID`]` + i`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::cursor::Cursor;
+use crate::encode::dictionary::on_threads;
 use crate::huffman::HuffmanCode;
 use crate::idf::FIRST_DATA_ID;
 use crate::{Error, FileKind};
@@ -129,9 +132,8 @@ impl Dictionary {
     }
 }
 
-/// Parses a `.dictionary` file and decodes all its values.
-pub fn parse_dictionary(bytes: &[u8]) -> Result<Dictionary, Error> {
-    let mut c = Cursor::new(bytes, FileKind::Dictionary);
+/// Reads the header every dictionary starts with: its type tag and its hash elements.
+pub(crate) fn read_header(c: &mut Cursor<'_>) -> Result<(i32, HashHeader), Error> {
     let type_tag = c.i32("dictionary type")?;
     let hash = HashHeader {
         algorithm: c.i32("hash algorithm")?,
@@ -143,6 +145,13 @@ pub fn parse_dictionary(bytes: &[u8]) -> Result<Dictionary, Error> {
     if hash.bin_count != INVALID_BIN_COUNT {
         return Err(c.malformed("dictionary carries a hash table (bin count is not -1)"));
     }
+    Ok((type_tag, hash))
+}
+
+/// Parses a `.dictionary` file and decodes all its values.
+pub fn parse_dictionary(bytes: &[u8]) -> Result<Dictionary, Error> {
+    let mut c = Cursor::new(bytes, FileKind::Dictionary);
+    let (type_tag, hash) = read_header(&mut c)?;
     let (element_size, values, string_store) = match type_tag {
         XM_TYPE_LONG | XM_TYPE_REAL => {
             let count = c.u64("value count")?;
@@ -177,9 +186,7 @@ pub fn parse_dictionary(bytes: &[u8]) -> Result<Dictionary, Error> {
             });
         }
     };
-    if !bytes.get(c.pos()..).unwrap_or(&[]).iter().all(|&b| b == 0) {
-        return Err(c.malformed("trailing bytes after the dictionary"));
-    }
+    check_end(&c, bytes)?;
     Ok(Dictionary {
         type_tag,
         hash,
@@ -189,13 +196,44 @@ pub fn parse_dictionary(bytes: &[u8]) -> Result<Dictionary, Error> {
     })
 }
 
-/// Raw bytes of a page's store, kept for the decoding pass.
-struct PageData<'a> {
-    buffer: &'a [u8],
-    code: Option<HuffmanCode>,
+/// Only zeros may follow what was read.
+pub(crate) fn check_end(c: &Cursor<'_>, bytes: &[u8]) -> Result<(), Error> {
+    if !bytes.get(c.pos()..).unwrap_or(&[]).iter().all(|&b| b == 0) {
+        return Err(c.malformed("trailing bytes after the dictionary"));
+    }
+    Ok(())
 }
 
-fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Vec<String>), Error> {
+/// Raw bytes of a page's store, kept for the decoding pass.
+pub(crate) struct PageData<'a> {
+    pub(crate) buffer: &'a [u8],
+    /// Where `buffer` starts in the file.
+    pub(crate) at: usize,
+    pub(crate) code: Option<HuffmanCode>,
+}
+
+/// A string dictionary's stores as they are in the file, no string decoded yet.
+pub(crate) struct RawStrings<'a> {
+    pub(crate) string_count: u64,
+    store_compressed: u8,
+    longest_string: u64,
+    pub(crate) pages: Vec<PageInfo>,
+    pub(crate) data: Vec<PageData<'a>>,
+    /// The record handles, 8 bytes each, and where they start in the file.
+    pub(crate) handles: &'a [u8],
+    pub(crate) handles_at: usize,
+}
+
+/// The record handle in its 8 bytes.
+pub(crate) fn record_handle(h: &[u8; 8]) -> RecordHandle {
+    RecordHandle {
+        offset: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
+        page: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
+    }
+}
+
+/// Reads the pages and the record handles of a string dictionary (after its header).
+pub(crate) fn read_raw_strings<'a>(c: &mut Cursor<'a>) -> Result<RawStrings<'a>, Error> {
     let string_count = c.u64("string count")?;
     let store_compressed = c.u8("store compressed flag")?;
     let longest_string = c.u64("longest string")?;
@@ -220,6 +258,7 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
                 if used_chars.checked_mul(2).is_none_or(|n| n > allocation_bytes) {
                     return Err(c.malformed("used characters exceed the page allocation"));
                 }
+                let at = c.pos();
                 let buffer = c.take_array(allocation_bytes, 1, "character buffer")?;
                 let used = buffer.get(..(used_chars as usize) * 2).unwrap_or(buffer);
                 let store = PageStore::Uncompressed {
@@ -227,7 +266,7 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
                     used_chars,
                     allocation_bytes,
                 };
-                (store, used, None)
+                (store, (used, at), None)
             }
             1 => {
                 let total_bits = c.u32("store total bits")?;
@@ -247,6 +286,7 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
                 let encode_array = c.take(128, "encode array")?;
                 let code = HuffmanCode::from_encode_array(encode_array).map_err(|m| c.malformed(m))?;
                 let buffer_bytes = c.u64("buffer size")?;
+                let at = c.pos();
                 let buffer = c.take_array(buffer_bytes, 1, "compressed strings")?;
                 if u64::from(total_bits) > buffer_bytes.saturating_mul(8) {
                     return Err(c.malformed("store total bits exceed the buffer"));
@@ -260,7 +300,7 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
                     allocation_bytes,
                     buffer_bytes,
                 };
-                (store, buffer, Some(code))
+                (store, (buffer, at), Some(code))
             }
             other => return Err(c.malformed(format!("page compressed flag {other}"))),
         };
@@ -272,7 +312,8 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
             string_count: page_strings,
             store,
         });
-        data.push(PageData { buffer, code });
+        let (buffer, at) = buffer;
+        data.push(PageData { buffer, at, code });
     }
     let handle_count = c.u64("record handle count")?;
     let handle_size = c.u32("record handle size")?;
@@ -284,16 +325,30 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
             "{handle_count} record handles for {string_count} strings"
         )));
     }
-    let raw = c.take_array(handle_count, 8, "record handles")?;
-    let handles: Vec<RecordHandle> = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|h| RecordHandle {
-            offset: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
-            page: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
-        })
-        .collect();
+    let handles_at = c.pos();
+    let handles = c.take_array(handle_count, 8, "record handles")?;
+    Ok(RawStrings {
+        string_count,
+        store_compressed,
+        longest_string,
+        pages,
+        data,
+        handles,
+        handles_at,
+    })
+}
+
+fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Vec<String>), Error> {
+    let RawStrings {
+        string_count,
+        store_compressed,
+        longest_string,
+        pages,
+        data,
+        handles: raw,
+        ..
+    } = read_raw_strings(c)?;
+    let handles: Vec<RecordHandle> = raw.as_chunks::<8>().0.iter().map(record_handle).collect();
     // Strings are stored in handle order, so a compressed string ends where the next
     // handle of the same page starts (equal offsets: an empty string).
     let mut next_on_page: Vec<Option<usize>> = vec![None; handles.len()];
@@ -310,34 +365,7 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
         }
         *last = Some(k);
     }
-    // Decoded output is bounded by the input: codes are at least 1 bit long (the engine gives a
-    // dominant symbol a 1-bit code), so at most 8 symbols per compressed byte.
-    let mut budget = input_len.saturating_mul(8).saturating_add(1024);
-    let mut strings = Vec::with_capacity(handles.len());
-    for (k, h) in handles.iter().enumerate() {
-        let (Some(info), Some(page)) = (pages.get(h.page as usize), data.get(h.page as usize)) else {
-            return Err(c.malformed("record handle names a missing page"));
-        };
-        let next = next_on_page
-            .get(k)
-            .copied()
-            .flatten()
-            .and_then(|n| handles.get(n))
-            .map(|n| n.offset);
-        let units = decode_string(info, page, h.offset, next).map_err(|m| Error::Malformed {
-            kind: FileKind::Dictionary,
-            offset: 0,
-            message: format!("string at page {} offset {}: {m}", h.page, h.offset),
-        })?;
-        let (len, string) = match units {
-            Units::Ascii(s) => (s.len(), s),
-            Units::Utf16(u) => (u.len(), String::from_utf16_lossy(&u)),
-        };
-        budget = budget
-            .checked_sub(len)
-            .ok_or_else(|| Error::LimitExceeded("decoded strings exceed the input bound".into()))?;
-        strings.push(string);
-    }
+    let strings = decode_strings(&handles, &next_on_page, (&pages, &data), input_len)?;
     let store = StringStore {
         string_count,
         store_compressed,
@@ -348,33 +376,86 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
     Ok((store, strings))
 }
 
-/// A decoded string.
-enum Units {
-    Ascii(String),
-    Utf16(Vec<u16>),
+/// The error of a string that cannot be decoded.
+pub(crate) fn bad_string(h: RecordHandle, m: &str) -> Error {
+    Error::Malformed {
+        kind: FileKind::Dictionary,
+        offset: 0,
+        message: format!("string at page {} offset {}: {m}", h.page, h.offset),
+    }
 }
 
-/// UTF-16 code units of the string starting at `offset` on `page`; `next` is the offset of
-/// the following string on the same page.
-fn decode_string(
+/// Strings decoded by one thread at a time.
+#[cfg(not(test))]
+const SHARE: usize = 1 << 14;
+#[cfg(test)]
+const SHARE: usize = 1 << 8;
+
+/// The string of each handle, on several threads for a column of many texts.
+fn decode_strings(
+    handles: &[RecordHandle],
+    next_on_page: &[Option<usize>],
+    (pages, data): (&[PageInfo], &[PageData<'_>]),
+    input_len: usize,
+) -> Result<Vec<String>, Error> {
+    let malformed = |message: String| Error::Malformed {
+        kind: FileKind::Dictionary,
+        offset: 0,
+        message,
+    };
+    // Decoded output is bounded by the input: codes are at least 1 bit long (the engine gives a
+    // dominant symbol a 1-bit code), so at most 8 symbols per compressed byte.
+    let budget = AtomicUsize::new(input_len.saturating_mul(8).saturating_add(1024));
+    let share = |from: usize| -> Result<Vec<String>, Error> {
+        let shared = handles.iter().zip(next_on_page).skip(from).take(SHARE);
+        let mut strings = Vec::with_capacity(shared.len());
+        let (mut symbols, mut text) = (Vec::new(), String::new());
+        for (h, next) in shared {
+            let (Some(info), Some(page)) = (pages.get(h.page as usize), data.get(h.page as usize)) else {
+                return Err(malformed("record handle names a missing page".into()));
+            };
+            let next = next.and_then(|n| handles.get(n)).map(|n| n.offset);
+            let at = (h.offset, next);
+            let code = page.code.as_ref();
+            let len = decode_string(info, page.buffer, code, at, &mut symbols, &mut text)
+                .map_err(|m| bad_string(*h, m))?;
+            budget
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(len))
+                .map_err(|_| Error::LimitExceeded("decoded strings exceed the input bound".into()))?;
+            // (its own memory is the text's length, the one decoded into doubles)
+            strings.push(text.as_str().to_owned());
+        }
+        Ok(strings)
+    };
+    let parts = on_threads(handles.len().div_ceil(SHARE), |i| share(i.saturating_mul(SHARE)));
+    let mut strings = Vec::with_capacity(handles.len());
+    for part in parts {
+        strings.append(&mut part?);
+    }
+    Ok(strings)
+}
+
+/// Puts in `out` the string starting at `offset` in `buffer`, the store of page `info` (`code`: its
+/// Huffman code), and returns its length in UTF-16 code units; `next` is the offset of the following
+/// string on the same page, `symbols` a scratch.
+pub(crate) fn decode_string(
     info: &PageInfo,
-    page: &PageData<'_>,
-    offset: u32,
-    next: Option<u32>,
-) -> Result<Units, &'static str> {
-    let units = match (&info.store, &page.code) {
+    buffer: &[u8],
+    code: Option<&HuffmanCode>,
+    (offset, next): (u32, Option<u32>),
+    symbols: &mut Vec<u8>,
+    out: &mut String,
+) -> Result<usize, &'static str> {
+    out.clear();
+    match (&info.store, code) {
         (PageStore::Uncompressed { .. }, _) => {
             let start = (offset as usize)
                 .checked_mul(2)
-                .filter(|&s| s <= page.buffer.len())
+                .filter(|&s| s <= buffer.len())
                 .ok_or("character offset past the used characters")?;
-            let rest = page.buffer.get(start..).unwrap_or(&[]);
-            rest.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b))
-                .take_while(|&u| u != 0)
-                .collect()
+            let rest = buffer.get(start..).unwrap_or(&[]);
+            let units = rest.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
+            Ok(push_units(units.take_while(|&u| u != 0), out))
         }
         (
             PageStore::Compressed {
@@ -383,26 +464,30 @@ fn decode_string(
             Some(code),
         ) => {
             let end = next.unwrap_or(*total_bits);
-            let bytes = code.decode(page.buffer, u64::from(offset), u64::from(end))?;
-            if *charset == Some(0) && bytes.is_ascii() {
-                return String::from_utf8(bytes)
-                    .map(Units::Ascii)
-                    .map_err(|_| "not a text");
-            }
-            match charset {
-                Some(cs) => bytes
-                    .iter()
-                    .map(|&b| (u16::from(*cs) << 8) | u16::from(b))
-                    .collect(),
-                None => bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes(*b))
-                    .collect(),
-            }
+            code.decode_into(buffer, u64::from(offset), u64::from(end), symbols)?;
+            Ok(match charset {
+                Some(0) if symbols.is_ascii() => {
+                    out.push_str(std::str::from_utf8(symbols).map_err(|_| "not a text")?);
+                    symbols.len()
+                }
+                Some(cs) => {
+                    let high = u16::from(*cs) << 8;
+                    push_units(symbols.iter().map(|&b| high | u16::from(b)), out)
+                }
+                None => {
+                    let units = symbols.as_chunks::<2>().0.iter();
+                    push_units(units.map(|b| u16::from_le_bytes(*b)), out)
+                }
+            })
         }
-        (PageStore::Compressed { .. }, None) => return Err("compressed page without a code"),
-    };
-    Ok(Units::Utf16(units))
+        (PageStore::Compressed { .. }, None) => Err("compressed page without a code"),
+    }
+}
+
+/// Appends UTF-16 `units` to `out` (U+FFFD for a surrogate alone); how many they are.
+fn push_units(units: impl Iterator<Item = u16>, out: &mut String) -> usize {
+    let mut n = 0usize;
+    let counted = units.inspect(|_| n = n.saturating_add(1));
+    out.extend(char::decode_utf16(counted).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    n
 }

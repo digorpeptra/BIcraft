@@ -38,7 +38,9 @@ pub(crate) const KINDS: &[(&str, &[&str])] = &[
             "calculation item",
             "calculation item format string",
             "multiple or empty selection expression",
+            "multiple or empty selection format string",
             "no selection expression",
+            "no selection format string",
         ],
     ),
     ("kpi", &["kpi target", "kpi status", "kpi trend"]),
@@ -354,6 +356,16 @@ struct Change {
     after: Replaced,
     valid: bool,
     diagnostics: Vec<bicraft_dax::Diagnostic>,
+    /// The errors left are all errors the expression had before.
+    was_broken: bool,
+}
+
+/// The errors of `ds`, by code and message (their places move with the replacement).
+fn errors(ds: &[bicraft_dax::Diagnostic]) -> Vec<(&str, &str)> {
+    ds.iter()
+        .filter(|d| d.severity == bicraft_dax::Severity::Error)
+        .map(|d| (d.code, d.message.as_str()))
+        .collect()
 }
 
 impl Change {
@@ -375,14 +387,27 @@ impl Change {
     }
 }
 
-/// Validates each new expression against `next` (the model with every change made).
-fn validate(next: &SemanticModel, changes: &mut [Change]) {
+/// The rules `model.validate` holds an object of `kind` to.
+fn expr_kind(kind: &str) -> bicraft_dax::ExprKind {
+    match kind {
+        "measure" => bicraft_dax::ExprKind::Measure,
+        "calculated column" => bicraft_dax::ExprKind::CalculatedColumn,
+        "calculated table" => bicraft_dax::ExprKind::CalculatedTable,
+        _ => bicraft_dax::ExprKind::Expression,
+    }
+}
+
+/// Validates each new expression against `next` (the model with every change made), and says of
+/// an invalid one whether it was already so in `before`, with no error it did not have.
+fn validate(before: &SemanticModel, next: &SemanticModel, changes: &mut [Change]) {
     let mut checker = bicraft_dax::Validator::new(next);
+    let mut old = bicraft_dax::Validator::new(before);
     for c in changes.iter_mut() {
+        let kind = expr_kind(c.site.kind());
         let v = if c.site.is_function() {
             bicraft_dax::udf::validate_function(c.site.name(), &c.after.text, Some(next))
         } else {
-            let mut v = checker.validate(&c.after.text, c.site.home());
+            let mut v = checker.validate_as(&c.after.text, c.site.home(), kind);
             // a model object's DAX refuses the query-only INFO functions, as `edit::apply` does
             let info = bicraft_dax::query_only_info_calls(&c.after.text);
             if !info.is_empty() {
@@ -393,12 +418,18 @@ fn validate(next: &SemanticModel, changes: &mut [Change]) {
         };
         c.valid = v.valid;
         c.diagnostics = v.diagnostics;
+        if !c.valid && !c.site.is_function() {
+            let had = old.validate_as(c.site.text(), c.site.home(), kind).diagnostics;
+            let had = errors(&had);
+            let left = errors(&c.diagnostics);
+            c.was_broken = !left.is_empty() && left.iter().all(|e| had.contains(e));
+        }
     }
 }
 
 /// The refusal of an apply whose new expressions do not all validate.
 fn refusal(changes: &[Change]) -> String {
-    let bad: Vec<&Change> = changes.iter().filter(|c| !c.valid).collect();
+    let bad: Vec<&Change> = changes.iter().filter(|c| !c.valid && !c.was_broken).collect();
     let listed: Vec<String> = bad
         .iter()
         .take(MAX_IN_MESSAGE)
@@ -462,6 +493,7 @@ pub(crate) fn replace_dax(s: &mut Session, p: &Value) -> Result<Value, String> {
                 after,
                 valid: true,
                 diagnostics: Vec::new(),
+                was_broken: false,
             });
         }
     }
@@ -471,7 +503,7 @@ pub(crate) fn replace_dax(s: &mut Session, p: &Value) -> Result<Value, String> {
             return Err(format!("internal: {} could not be written", c.site.label()));
         }
     }
-    validate(&next, &mut changes);
+    validate(m, &next, &mut changes);
     let total: usize = changes.iter().map(|c| c.after.matches).sum();
     let invalid = changes.iter().filter(|c| !c.valid).count();
     let objects: Vec<Value> = changes.iter().map(Change::to_json).collect();
@@ -485,17 +517,22 @@ pub(crate) fn replace_dax(s: &mut Session, p: &Value) -> Result<Value, String> {
     if preview || changes.is_empty() {
         return Ok(result);
     }
-    if invalid > 0 && !force {
+    if changes.iter().any(|c| !c.valid && !c.was_broken) && !force {
         return Err(refusal(&changes));
     }
     let mut warnings: Vec<Value> = Vec::new();
     if invalid > 0 {
-        warnings.extend(
-            changes
-                .iter()
-                .filter(|c| !c.valid)
-                .map(|c| json!(format!("applied with invalid DAX (force): {}", c.site.label()))),
-        );
+        warnings.extend(changes.iter().filter(|c| !c.valid).map(|c| {
+            if c.was_broken {
+                json!(format!(
+                    "still invalid, for errors it had before: {}: {}",
+                    c.site.label(),
+                    summarize(&c.diagnostics)
+                ))
+            } else {
+                json!(format!("applied with invalid DAX (force): {}", c.site.label()))
+            }
+        }));
     }
     let out = apply(s, &json!({}), |m| {
         *m = next;

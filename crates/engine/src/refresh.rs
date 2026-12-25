@@ -33,6 +33,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use crate::params::{allow, opt_bool};
+use crate::refresh_ranges::{Asked, Decision, Job, Piece, State};
 use crate::{Session, Source};
 
 /// File name of the snapshot in the semantic model's `.pbi` folder.
@@ -93,6 +94,25 @@ pub const CONNECTORS: &[&str] = &[
     "python",
     "r",
 ];
+
+/// The failures of a refresh as one text: the advice several tables share is said once, after them.
+fn said_once(failures: &[String]) -> String {
+    const ADVICE: &str = "; this query reads local files: ";
+    let advice: Vec<&str> = failures
+        .iter()
+        .filter_map(|f| f.split_once(ADVICE).map(|(_, a)| a))
+        .collect();
+    match advice.as_slice() {
+        [first, _, ..] if advice.iter().all(|a| a == first) => {
+            let said: Vec<&str> = failures
+                .iter()
+                .map(|f| f.split_once(ADVICE).map_or(f.as_str(), |(what, _)| what))
+                .collect();
+            format!("{}; these queries read local files: {first}", said.join("; "))
+        }
+        _ => failures.join("; "),
+    }
+}
 
 /// The `allow_connectors` family that runs M function `function`. Scripts (`Python.Execute`,
 /// `R.Execute`) have none on purpose: callers allow the families this finds on their own (the
@@ -283,12 +303,53 @@ pub(crate) struct OwnData {
     pub snapshot: Snapshot,
 }
 
+/// The snapshot note with the refresh time of the tables whose rows are older than the snapshot's
+/// own `refreshed_at`: `{table: ISO time}`.
+pub(crate) const OLDER_NOTE: &str = "older_tables";
+/// The longest such note written (a snapshot's reader takes texts up to 1 MiB).
+pub(crate) const MAX_NOTE_BYTES: usize = 512 * 1024;
+
+/// When the rows of a snapshot's tables were read from their sources.
+pub(crate) struct TableTimes<'a> {
+    all: &'a str,
+    older: Value,
+}
+
+impl<'a> TableTimes<'a> {
+    pub(crate) fn of(snap: &'a Snapshot) -> Self {
+        Self::new(&snap.refreshed_at, &snap.notes)
+    }
+
+    /// From the refresh time and the notes of a snapshot.
+    pub(crate) fn new(refreshed_at: &'a str, notes: &[(String, String)]) -> Self {
+        let older = notes
+            .iter()
+            .find(|(k, _)| k == OLDER_NOTE)
+            .and_then(|(_, v)| serde_json::from_str(v).ok());
+        Self {
+            all: refreshed_at,
+            older: older.unwrap_or(Value::Null),
+        }
+    }
+
+    /// The time of `table`, as ISO text.
+    pub(crate) fn get(&self, table: &str) -> &str {
+        self.older.get(table).and_then(Value::as_str).unwrap_or(self.all)
+    }
+}
+
 impl OwnData {
     /// The stored rows of `t`, when they were produced by its current definition.
     pub(crate) fn fresh(&self, model: &SemanticModel, t: &Table) -> Option<&StoredTable> {
         self.snapshot
             .table(&t.name)
-            .filter(|st| st.fingerprint == table_fingerprint(model, t))
+            .filter(|st| st.fingerprint == stored_fingerprint(model, t, st.origin == RANGES))
+    }
+
+    /// The ranges of `t`'s refresh policy its rows were read by, those of an older definition too.
+    pub(crate) fn ranges(&self, t: &Table) -> Option<State> {
+        let st = self.snapshot.table(&t.name).filter(|st| st.origin == RANGES)?;
+        State::of(&self.snapshot.notes, &st.name, st.data.row_count())
     }
 }
 
@@ -316,10 +377,15 @@ pub(crate) fn open_snapshot(s: &Session) -> Result<Option<Arc<OwnData>>, String>
     let Some(path) = active_snapshot(s) else {
         return Ok(None);
     };
-    let bytes = read_capped(&path)?;
+    read_own(&path).map(|own| Some(Arc::new(own)))
+}
+
+/// The snapshot of the file `path`.
+pub(crate) fn read_own(path: &Path) -> Result<OwnData, String> {
+    let bytes = read_capped(path)?;
     let snapshot =
         read_snapshot(&bytes, &snapshot_limits()).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(Arc::new(OwnData { snapshot })))
+    Ok(OwnData { snapshot })
 }
 
 fn snapshot_limits() -> Limits {
@@ -340,40 +406,53 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Whether a `.gitignore` from the snapshot's folder up to the repository root (a folder with
-/// `.git`, at most 32 levels) has a line that ignores it: the file name, `.pbi/` or `*.bin`
-/// patterns. A heuristic for a warning only: git's full matching rules are not reimplemented.
-fn git_ignores_snapshot(snapshot: &Path, stop: Option<&Path>) -> bool {
-    const PATTERNS: &[&str] = &[
-        "**/.pbi/bicraft-data.bin",
-        ".pbi/bicraft-data.bin",
-        "bicraft-data.bin",
-        "**/bicraft-data.bin",
-        "**/.pbi/",
-        "**/.pbi",
-        ".pbi/",
-        ".pbi",
-        "*.bin",
-        "**/*.bin",
-    ];
-    let mut dir = snapshot.parent();
-    for _ in 0..32 {
-        let Some(d) = dir else { break };
-        // server mode: never read above the workspace root
-        if stop.is_some_and(|r| !d.starts_with(r)) {
-            break;
-        }
-        if let Ok(text) = std::fs::read_to_string(d.join(".gitignore"))
-            && text.lines().any(|l| PATTERNS.contains(&l.trim()))
-        {
-            return true;
-        }
-        if d.join(".git").exists() {
-            return false;
-        }
-        dir = d.parent();
+/// What a refresh says of a table whose policy it left aside.
+pub(crate) fn not_applied(table: &str) -> String {
+    format!(
+        "table '{table}' has an incremental refresh policy that was not applied (its rows are those from \
+         RangeStart to RangeEnd, as in Power BI Desktop): apply_refresh_policy: true applies it, and the next \
+         refreshes then follow it"
+    )
+}
+
+/// The origin of a stored table read by the ranges of its refresh policy (`refresh_ranges.rs`).
+pub(crate) const RANGES: &str = "ranges";
+
+/// [`table_fingerprint`], or for a table read by `ranges` that of its query: the partitions and the
+/// policy's periods may change, `RangeStart` and `RangeEnd` too, its rows stay those of the query.
+pub(crate) fn stored_fingerprint(model: &SemanticModel, t: &Table, ranges: bool) -> u64 {
+    if !ranges {
+        return table_fingerprint(model, t);
     }
-    false
+    let query = t
+        .extra
+        .contains_key("refreshPolicy")
+        .then(|| crate::refresh_policy::query_of(t))
+        .flatten();
+    let mut one = Table {
+        name: t.name.clone(),
+        columns: t.columns.clone(),
+        ..Table::default()
+    };
+    one.partitions.push(bicraft_model::Partition {
+        source_type: "policyRange".into(),
+        ..bicraft_model::Partition::default()
+    });
+    let mut parts = vec![format!("{:016x}", table_fingerprint(model, &one))];
+    if let Some(q) = query {
+        for (name, text) in crate::datasrc::shared_for(model, &t.name, &q) {
+            if name != "RangeStart" && name != "RangeEnd" {
+                parts.push(name);
+                parts.push(text);
+            }
+        }
+        parts.push(q);
+    } else {
+        // no policy any more: never the rows' definition
+        parts.clear();
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    fingerprint(&refs)
 }
 
 /// What a table's stored rows depend on: its partitions, columns, the model's cultures and the
@@ -411,9 +490,7 @@ pub(crate) fn table_fingerprint(model: &SemanticModel, t: &Table) -> u64 {
 
 /// Milliseconds since 1899-12-30T00:00 UTC now, and the ISO text of that instant.
 pub(crate) fn now() -> (i64, String) {
-    let unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    let unix_ms = crate::clock::utc_now_ms();
     let ms = unix_ms.saturating_add(25_569 * 86_400_000);
     let days = unix_ms.div_euclid(86_400_000);
     let secs = unix_ms.rem_euclid(86_400_000) / 1000;
@@ -576,6 +653,10 @@ struct Loaded {
     statements: Vec<Value>,
     /// Its rows are the previous refresh's, its sources unchanged (`refresh_cache.rs`).
     reused: bool,
+    /// The ranges of its refresh policy its rows were read by (`refresh_ranges.rs`).
+    ranges: Option<(Box<Job>, State)>,
+    /// The rows of each of its partitions, when known.
+    parts: Vec<usize>,
 }
 
 /// Values converted to the column type, as Analysis Services stores them.
@@ -595,19 +676,42 @@ fn stored_column(
     })
 }
 
+/// Calculated table `t` as evaluated (`r`): its columns named and typed as the model's.
+pub(crate) fn calculated_data(
+    model: &SemanticModel,
+    t: &Table,
+    r: crate::preview::EvalTable,
+) -> Result<TableData, String> {
+    let mut cols = Vec::with_capacity(r.columns.len());
+    for (name, ty, values) in r.columns {
+        cols.push(stored_column(
+            model,
+            &name,
+            ty.unwrap_or(DataType::Unknown),
+            values,
+            false,
+        )?);
+    }
+    let data = TableData::new(cols).map_err(|e| e.to_string())?;
+    bicraft_data::conform(data, &t.columns).map_err(|e| e.to_string())
+}
+
 /// The rows of an import table's M partitions, concatenated in partition order and stored as the
 /// model stores them; an M error says where it starts (the step, the cell, the value it read):
-/// only a failing table pays for finding it (G124).
+/// only a failing table pays for finding it (G124). With the rows of each partition.
 fn load_query(
     model: &SemanticModel,
     t: &Table,
     part_opts: &[bicraft_data::SourceOptions],
     root: Option<&Path>,
-) -> Result<TableData, String> {
+    halt: &crate::refresh_parallel::Halt,
+) -> Result<(TableData, Vec<usize>), String> {
     let mut merged: Vec<ColumnData> = Vec::new();
+    let mut counts = Vec::with_capacity(t.partitions.len());
     for (part, opts) in t.partitions.iter().zip(part_opts) {
         match bicraft_data::load_partition_opts(part, &t.columns, opts) {
             Ok(data) => {
+                counts.push(data.row_count());
                 for c in data.into_columns() {
                     match merged.iter_mut().find(|m| m.name == c.name) {
                         Some(m) => m.values.extend(c.values),
@@ -616,6 +720,7 @@ fn load_query(
                 }
             }
             Err(e) => {
+                halt.note(&e);
                 return Err(crate::m_error_context::load_failure(
                     &e,
                     part.expression.as_deref().unwrap_or_default(),
@@ -630,7 +735,90 @@ fn load_query(
         let values = crate::datasrc::stored_values(model, true, &c.values);
         cols.push(ColumnData { values, ..c });
     }
-    TableData::new(cols).map_err(|e| e.to_string())
+    let data = TableData::new(cols).map_err(|e| e.to_string())?;
+    Ok((data, counts))
+}
+
+/// The rows of a table read by the ranges of its refresh policy: those held in `previous`, and
+/// those `job` reads from the source, partition after partition; with each partition's rows.
+fn load_ranges(
+    model: &SemanticModel,
+    t: &Table,
+    job: &Job,
+    opts: &bicraft_data::SourceOptions,
+    previous: Option<&StoredTable>,
+    root: Option<&Path>,
+    halt: &crate::refresh_parallel::Halt,
+) -> Result<(TableData, Vec<usize>), String> {
+    let query = bicraft_model::Partition {
+        name: t.name.clone(),
+        source_type: "m".into(),
+        expression: Some(job.source.clone()),
+        ..bicraft_model::Partition::default()
+    };
+    let data_columns: Vec<&str> = t
+        .columns
+        .iter()
+        .filter(|c| c.expression.is_none())
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut merged: Vec<ColumnData> = Vec::new();
+    let mut counts = Vec::new();
+    for (name, pieces) in job.pieces() {
+        let mut rows = 0usize;
+        for piece in pieces {
+            let columns = match piece {
+                Piece::Held(first, n) => {
+                    let st = previous.ok_or("internal: no rows are held")?;
+                    let end = first.saturating_add(*n);
+                    st.data
+                        .columns()
+                        .iter()
+                        .filter(|c| data_columns.iter().any(|d| d.eq_ignore_ascii_case(&c.name)))
+                        .map(|c| {
+                            Ok(ColumnData {
+                                name: c.name.clone(),
+                                data_type: c.data_type,
+                                values: c.values.get(*first..end).ok_or("internal: rows held")?.to_vec(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()?
+                }
+                Piece::Read(start, end) => {
+                    if halt.stops() {
+                        return Err(format!("partition `{name}`: not read"));
+                    }
+                    let mut opts = opts.clone();
+                    crate::refresh_ranges::bind(&mut opts, *start, *end);
+                    bicraft_data::load_partition_opts(&query, &t.columns, &opts)
+                        .map_err(|e| {
+                            halt.note(&e);
+                            let why = crate::m_error_context::load_failure(&e, &job.source, &opts, root);
+                            format!("partition `{name}`: {why}")
+                        })?
+                        .into_columns()
+                }
+            };
+            rows = rows.saturating_add(columns.first().map_or(0, |c| c.values.len()));
+            for c in columns {
+                match merged.iter_mut().find(|m| m.name == c.name) {
+                    Some(m) => m.values.extend(c.values),
+                    None => merged.push(c),
+                }
+            }
+        }
+        counts.push(rows);
+    }
+    let mut cols = Vec::with_capacity(merged.len());
+    for c in merged {
+        let values = crate::datasrc::stored_values(model, true, &c.values);
+        cols.push(ColumnData { values, ..c });
+    }
+    let data = TableData::new(cols).map_err(|e| e.to_string())?;
+    if data.row_count() > MAX_ROWS {
+        return Err(format!("more than {MAX_ROWS} rows"));
+    }
+    Ok((data, counts))
 }
 
 /// `model.refresh`; see the module docs. A refresh that succeeds also makes the session read its
@@ -670,6 +858,10 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
     // no autodetect after load here: Desktop 2.160.1233.0's refresh adds no relationship, even
     // with the option on; Get data's Load and Close & Apply do (editor_settings.rs)
     if r.is_ok() {
+        // the folder allowed for this refresh stays allowed, as the one of an import
+        if let Ok(Some(Some(root))) = crate::datasrc::data_root_param(p) {
+            s.data_root = Some(root);
+        }
         s.direct_query.invalidate();
         s.preview.dq_clear();
         // the report's aggregations are built over the new data while the session is idle
@@ -688,7 +880,7 @@ fn project_schema(s: &mut Session, p: &Value) -> Result<Value, String> {
         connectors,
         privacy: s.privacy.clone(),
     };
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let plan = crate::refresh_scope::read(model, wanted.as_deref(), &r)?;
     let mut next = model.clone();
     let (changed, unchanged) = crate::refresh_scope::apply_plan(&mut next, &plan)?;
@@ -712,6 +904,9 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             "backup",
             "utc_offset_minutes",
             "full",
+            "apply_refresh_policy",
+            "effective_date",
+            "partitions",
         ],
     )?;
     // `full`: every query runs again, none is reused from the previous refresh (G126)
@@ -736,6 +931,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
         let (conns, logs) = connectors(s, &allow_list, external_links)?;
         let (clock, refreshed_at) = now();
+        let policy = Asked::of(p, clock, offset_minutes)?;
         let connector_names = conns.names().into_iter().map(str::to_string).collect();
         return crate::refresh_pbix::refresh(
             s,
@@ -753,6 +949,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                 backup,
                 schema,
                 full,
+                policy,
             },
         );
     }
@@ -764,7 +961,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         );
     };
     let path = snapshot_path(project).ok_or("the project has no semantic model folder")?;
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let wanted = string_list(p, "tables")?;
     let allow_list = string_list(p, "allow_connectors")?.unwrap_or_default();
     let external_links = opt_bool(p, "external_links")?.unwrap_or(false);
@@ -773,7 +970,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     if let Some(w) = &wanted {
         for name in w {
             if !model.tables.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
-                return Err(format!("table '{name}' is not in the model"));
+                return Err(crate::not_found::table(model, name));
             }
         }
     }
@@ -784,6 +981,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     };
     let (conns, logs) = connectors(s, &allow_list, external_links)?;
     let (clock, refreshed_at) = now();
+    let policy = Asked::of(p, clock, offset_minutes)?;
     let started = Instant::now();
     // the previous refresh's rows: kept for the tables out of scope, reused for the queries
     // whose definition, options and sources did not change (refresh_cache.rs)
@@ -805,6 +1003,14 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         _ => Vec::new(),
     };
     let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
+    // where the rows of the tables not read again came from (kept_rows.rs)
+    let rows_of = previous
+        .as_ref()
+        .map(|p| crate::kept_rows::entries(&p.snapshot.notes))
+        .unwrap_or_default();
+    let held_parts = |table: &str, rows: usize| {
+        crate::kept_rows::partition_rows(rows_of.get(table), rows).unwrap_or_default()
+    };
 
     // 1. Import tables (M partitions): each table's options here, then the queries in parallel
     //    (refresh_parallel.rs), the results taken in model order.
@@ -819,16 +1025,37 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     }
     /// A table of step 1: loaded already (its previous rows reused), or a query to run.
     enum Slot<'m> {
-        Reused(Loaded, crate::refresh_cache::Entry),
+        Reused(Box<Loaded>, crate::refresh_cache::Entry),
         Query {
             t: &'m Table,
             definition: u64,
             options: Vec<String>,
             trace: bicraft_data::stamp::Trace,
         },
+        Ranges(&'m Table, Box<Job>, bicraft_data::stamp::Trace),
     }
+    /// What a job of the pool loads: a table's partitions, or the ranges of its refresh policy.
+    enum Query<'m> {
+        Partitions(&'m Table, Vec<bicraft_data::SourceOptions>),
+        Ranges(&'m Table, Box<Job>, Box<bicraft_data::SourceOptions>),
+    }
+    let halt = crate::refresh_parallel::Halt::of(s);
     let mut slots: Vec<Slot<'_>> = Vec::new();
-    let mut queries: Vec<(&Table, Vec<bicraft_data::SourceOptions>)> = Vec::new();
+    let mut queries: Vec<Query<'_>> = Vec::new();
+    let mut policy_warnings: Vec<String> = Vec::new();
+    let options_of = |t: &Table, expr: &str| {
+        let limits = Limits {
+            max_rows: MAX_ROWS,
+            max_millis: 0,
+            ..Limits::default()
+        };
+        let mut opts =
+            crate::datasrc::source_options(Some(model), &s.privacy, &t.name, expr, root.as_deref(), limits);
+        opts.connectors = conns.clone();
+        crate::clock::set_on(&mut opts, clock, offset_minutes);
+        opts.cancel = Some(halt.cancel());
+        opts
+    };
     for t in model.tables.iter().filter(|t| in_scope(t)) {
         if t.partitions.is_empty() {
             skipped.push(json!({"table": t.name, "reason": "no partition"}));
@@ -840,6 +1067,45 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         {
             calculated.push(t);
             continue;
+        }
+        let own = previous.as_ref().and_then(|p| p.ranges(t));
+        let applied = own.is_some();
+        let held = own
+            .filter(|_| previous.as_ref().is_some_and(|p| p.fresh(model, t).is_some()))
+            .map(|o| o.parts);
+        let poll = |source: &str, polling: &str, start: i64, end: i64| {
+            if halt.stops() {
+                return Err("not tried after another table's failure".to_string());
+            }
+            crate::refresh_ranges::poll(model, t, (source, polling), (start, end), |e| options_of(t, e))
+                .map_err(|e| {
+                    halt.note(&e);
+                    format!(
+                        "its polling expression: {}",
+                        crate::datasrc::describe(&e, root.as_deref())
+                    )
+                })
+        };
+        match crate::refresh_ranges::decide(t, held, applied, &policy, poll) {
+            Ok(Decision::Plain) => {}
+            Ok(Decision::NotApplied) => policy_warnings.push(not_applied(&t.name)),
+            Ok(Decision::Ranges(job)) => {
+                policy_warnings.extend_from_slice(job.warnings());
+                let mut opts = options_of(t, &job.source);
+                let trace = bicraft_data::stamp::Trace::new();
+                opts.trace = Some(trace.clone());
+                queries.push(Query::Ranges(t, job.clone(), Box::new(opts)));
+                slots.push(Slot::Ranges(t, job, trace));
+                continue;
+            }
+            Ok(Decision::Skip(reason)) => {
+                skipped.push(json!({"table": t.name, "reason": reason}));
+                continue;
+            }
+            Err(e) => {
+                failures.push(format!("table '{}': {e}", t.name));
+                continue;
+            }
         }
         if let Some(p) = t
             .partitions
@@ -863,23 +1129,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         let mut part_opts = Vec::with_capacity(t.partitions.len());
         for part in &t.partitions {
             let expr = part.expression.as_deref().unwrap_or_default();
-            let limits = Limits {
-                max_rows: MAX_ROWS,
-                max_millis: 0,
-                ..Limits::default()
-            };
-            let mut opts = crate::datasrc::source_options(
-                Some(model),
-                &s.privacy,
-                &t.name,
-                expr,
-                root.as_deref(),
-                limits,
-            );
-            opts.connectors = conns.clone();
-            opts.clock_utc_ms = Some(clock);
-            opts.clock_local_offset_minutes =
-                Some(offset_minutes.unwrap_or_else(|| crate::clock::offset_at_serial_ms(clock)));
+            let mut opts = options_of(t, expr);
             options.push(crate::refresh_cache::options_text(expr, &opts));
             opts.trace = Some(trace.clone());
             part_opts.push(opts);
@@ -907,25 +1157,30 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                 .collect();
             let data = TableData::new(cols).map_err(|e| format!("table '{}': {e}", t.name))?;
             slots.push(Slot::Reused(
-                Loaded {
+                Box::new(Loaded {
                     name: t.name.clone(),
                     origin: "m",
                     data,
                     millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                     statements: Vec::new(),
                     reused: true,
-                },
+                    ranges: None,
+                    parts: held_parts(&t.name, st.data.row_count()),
+                }),
                 e,
             ));
             continue;
         }
-        queries.push((t, part_opts));
+        queries.push(Query::Partitions(t, part_opts));
         slots.push(Slot::Query {
             t,
             definition,
             options,
             trace,
         });
+    }
+    if failures.is_empty() {
+        policy.named(slots.iter().any(|x| matches!(x, Slot::Ranges(..))))?;
     }
     // a connector that logs its statements logs them for the whole session: its tables load one
     // at a time, so that each table reports its own
@@ -934,33 +1189,77 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     } else {
         crate::refresh_parallel::width(model)
     };
-    let load = |(t, part_opts): (&Table, Vec<bicraft_data::SourceOptions>)| {
+    let load = |query: &Query<'_>| {
+        if halt.stops() {
+            return Ok(None);
+        }
         let t0 = Instant::now();
-        let data = load_query(model, t, &part_opts, root.as_deref());
+        let data = match query {
+            Query::Partitions(t, opts) => load_query(model, t, opts, root.as_deref(), &halt),
+            Query::Ranges(t, job, opts) => {
+                let held = previous.as_ref().and_then(|p| p.fresh(model, t));
+                load_ranges(model, t, job, opts, held, root.as_deref(), &halt)
+            }
+        };
         // a failing table's statements are its own too
         let statements = if width == 1 { logs.take() } else { Vec::new() };
-        data.map(|d| {
-            (
+        data.map(|(d, rows)| {
+            Some((
                 d,
+                rows,
                 u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                 statements,
-            )
+            ))
         })
     };
-    let mut results = crate::refresh_parallel::run(width, queries, load).into_iter();
+    let mut results = crate::refresh_parallel::run(width, &queries, load).into_iter();
+    if s.is_cancelled() {
+        return Err(format!("nothing was refreshed: {}", crate::CANCELLED));
+    }
+    let mut not_tried: Vec<String> = Vec::new();
+    let failed = |t: &Table, e: &str| {
+        let hint = if e.contains("external source, not evaluated") && allow_list.is_empty() {
+            " (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)"
+        } else {
+            ""
+        };
+        format!("table '{}': {e}{hint}", t.name)
+    };
+    let mut unread: Vec<String> = Vec::new();
     for slot in slots {
         match slot {
             Slot::Reused(l, e) => {
                 entries.push(e);
-                loaded.push(l);
+                loaded.push(*l);
             }
+            Slot::Ranges(t, job, trace) => match results.next() {
+                Some(Ok(None)) => not_tried.push(t.name.clone()),
+                Some(Ok(Some((data, rows, millis, statements)))) => {
+                    let state = job.state(&rows, &refreshed_at);
+                    unread.extend(crate::refresh_cache::unread_remark(&t.name, &trace));
+                    loaded.push(Loaded {
+                        name: t.name.clone(),
+                        origin: "m",
+                        data,
+                        millis,
+                        statements,
+                        reused: false,
+                        ranges: Some((job, state)),
+                        parts: rows,
+                    });
+                }
+                Some(Err(e)) => failures.push(failed(t, &e)),
+                None => failures.push(format!("table '{}': its load did not run", t.name)),
+            },
             Slot::Query {
                 t,
                 definition,
                 options,
                 trace,
             } => match results.next() {
-                Some(Ok((data, millis, statements))) => {
+                Some(Ok(None)) => not_tried.push(t.name.clone()),
+                Some(Ok(Some((data, rows, millis, statements)))) => {
+                    unread.extend(crate::refresh_cache::unread_remark(&t.name, &trace));
                     if let Some(e) =
                         crate::refresh_cache::Entry::recorded(&t.name, definition, &options, &trace)
                     {
@@ -973,24 +1272,20 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                         millis,
                         statements,
                         reused: false,
+                        ranges: None,
+                        parts: rows,
                     });
                 }
-                Some(Err(e)) => {
-                    let hint = if e.contains("external source, not evaluated") && allow_list.is_empty() {
-                        " (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)"
-                    } else {
-                        ""
-                    };
-                    failures.push(format!("table '{}': {e}{hint}", t.name));
-                }
+                Some(Err(e)) => failures.push(failed(t, &e)),
                 None => failures.push(format!("table '{}': its load did not run", t.name)),
             },
         }
     }
+    failures.extend(crate::refresh_parallel::not_tried(&not_tried));
     if !failures.is_empty() {
         return Err(format!(
             "nothing was refreshed (every import table must load): {}",
-            failures.join("; ")
+            said_once(&failures)
         ));
     }
     // The tables loaded for the first time (the result's `new_tables` and the relationships from
@@ -1021,8 +1316,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                     privacy: &s.privacy,
                     root: root.as_deref(),
                     clock,
-                    offset_minutes: offset_minutes
-                        .unwrap_or_else(|| crate::clock::offset_at_serial_ms(clock)),
+                    offset_minutes,
                 },
             );
             crate::relationship_source::plan(
@@ -1070,7 +1364,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             "not_computed": [],
             "connectors": conns.names(),
             "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "warnings": [],
+            "warnings": policy_warnings,
         }));
     }
 
@@ -1138,20 +1432,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                         .first()
                         .and_then(|p| p.expression.clone())
                         .unwrap_or_default();
-                    let result = ev.table(&expr).and_then(|r| {
-                        let mut cols = Vec::with_capacity(r.columns.len());
-                        for (name, ty, values) in r.columns {
-                            cols.push(stored_column(
-                                model,
-                                &name,
-                                ty.unwrap_or(DataType::Unknown),
-                                values,
-                                false,
-                            )?);
-                        }
-                        let data = TableData::new(cols).map_err(|e| e.to_string())?;
-                        bicraft_data::conform(data, &t.columns).map_err(|e| e.to_string())
-                    });
+                    let result = ev.table(&expr).and_then(|r| calculated_data(model, t, r));
                     match result {
                         Ok(data) => {
                             progressed = true;
@@ -1163,6 +1444,8 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                                 millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 statements: Vec::new(),
                                 reused: false,
+                                ranges: None,
+                                parts: Vec::new(),
                             });
                             for c in t.columns.iter().filter(|c| c.expression.is_some()) {
                                 next.push(Work::Column(t, c));
@@ -1188,11 +1471,13 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                     let expr = c.expression.clone().unwrap_or_default();
                     let result = ev
                         .column(&t.name, &expr)
-                        .and_then(|v| stored_column(model, &c.name, c.data_type, v, false));
+                        .and_then(|v| stored_column(model, &c.name, c.data_type, v.to_vec(), false));
                     match result {
                         Ok(col) => {
                             progressed = true;
-                            ev.provide_column(&t.name, &c.name, col.values.clone())?;
+                            let coded = bicraft_vertipaq::CodedColumn::from_slice(&col.values)
+                                .map_err(|e| e.to_string())?;
+                            ev.provide_column(&t.name, &c.name, &coded)?;
                             let mut cols = std::mem::take(&mut owner.data).into_columns();
                             cols.retain(|x| !x.name.eq_ignore_ascii_case(&c.name));
                             cols.push(col);
@@ -1217,18 +1502,6 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     }
 
     // 3. Write the snapshot (atomically).
-    let mut tables: Vec<StoredTable> = kept;
-    for l in &loaded {
-        let Some(t) = model.tables.iter().find(|t| t.name == l.name) else {
-            continue;
-        };
-        tables.push(StoredTable {
-            name: l.name.clone(),
-            fingerprint: table_fingerprint(model, t),
-            origin: l.origin.into(),
-            data: l.data.clone(),
-        });
-    }
     let mut notes = vec![("refresh".to_string(), "model.refresh".to_string())];
     for c in conns.names() {
         notes.push(("connector".into(), c.into()));
@@ -1251,6 +1524,74 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             .iter()
             .map(crate::relationship_source::Link::note),
     );
+    // the ranges the rows of a table with a refresh policy were read by (refresh_ranges.rs)
+    if let Some(prev) = &previous {
+        for k in &kept {
+            if let Some(st) = State::of(&prev.snapshot.notes, &k.name, k.data.row_count()) {
+                notes.push(st.note(&k.name)?);
+            }
+        }
+    }
+    for l in &loaded {
+        if let Some((_, state)) = &l.ranges {
+            notes.push(state.note(&l.name)?);
+        }
+    }
+    // the tables whose rows were read back, not from their source: they keep their own time
+    if let Some(prev) = &previous {
+        let times = TableTimes::of(&prev.snapshot);
+        let older: serde_json::Map<String, Value> = kept
+            .iter()
+            .map(|k| k.name.as_str())
+            .chain(loaded.iter().filter(|l| l.reused).map(|l| l.name.as_str()))
+            .map(|n| (n.to_string(), json!(times.get(n))))
+            .collect();
+        let text = Value::Object(older).to_string();
+        if text != "{}" && text.len() <= MAX_NOTE_BYTES {
+            notes.push((OLDER_NOTE.into(), text));
+        }
+    }
+    let mut came = serde_json::Map::new();
+    for t in &model.tables {
+        let (ranges, parts) = match loaded.iter().find(|l| l.name == t.name) {
+            Some(l) if l.origin == "m" => (l.ranges.is_some(), l.parts.clone()),
+            Some(_) => continue,
+            None => match kept.iter().find(|k| k.name == t.name && k.origin != "dax") {
+                Some(k) => (k.origin == RANGES, held_parts(&k.name, k.data.row_count())),
+                None => continue,
+            },
+        };
+        came.insert(t.name.clone(), crate::kept_rows::entry(model, t, ranges, &parts));
+    }
+    notes.extend(crate::kept_rows::note(came));
+    let mut tables: Vec<StoredTable> = kept;
+    for l in &loaded {
+        let Some(t) = model.tables.iter().find(|t| t.name == l.name) else {
+            continue;
+        };
+        tables.push(StoredTable {
+            name: l.name.clone(),
+            fingerprint: stored_fingerprint(model, t, l.ranges.is_some()),
+            origin: if l.ranges.is_some() { RANGES } else { l.origin }.into(),
+            data: l.data.clone(),
+        });
+    }
+    // what `model.data_state` says of the tables without reading their rows (kept_data.rs)
+    let mut sign_ins =
+        crate::kept_data::SignIns::of(previous.as_ref().map_or(&[], |p| p.snapshot.notes.as_slice()))?;
+    for l in loaded.iter().filter(|l| !l.reused) {
+        if let Some(t) = model.tables.iter().find(|t| t.name == l.name) {
+            sign_ins.record(s, &l.name, &crate::kept_data::families(s, t));
+        }
+    }
+    notes.extend(
+        [
+            crate::kept_data::tables_note(tables.iter().map(|t| (t.name.as_str(), t.fingerprint))),
+            sign_ins.note(|n| tables.iter().any(|t| t.name == n)),
+        ]
+        .into_iter()
+        .filter(|(_, v)| v.len() <= MAX_NOTE_BYTES),
+    );
     let snap = Snapshot {
         refreshed_at: refreshed_at.clone(),
         producer: format!("bicraft {}", env!("CARGO_PKG_VERSION")),
@@ -1259,22 +1600,28 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     };
     let bytes = write_snapshot(&snap).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let tmp = path.with_extension("bin.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
+    if s.is_cancelled() {
+        return Err(format!("nothing was refreshed: {}", crate::CANCELLED));
+    }
+    // never without a .gitignore that covers it, and readable by its owner only
+    let git = crate::kept_data::keep_out_of_git(&path, s.server_config().map(crate::ServerConfig::root))?;
+    // up to 0.14 the temporary file had this name: a refresh that was stopped left it
+    let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    bicraft_env::files::replace_private(&path, &bytes).map_err(|e| {
+        format!(
+            "{}: {}; the data of the last refresh is kept",
+            path.display(),
+            bicraft_env::files::explain(&e)
+        )
     })?;
 
     let queried = loaded.iter().filter(|l| l.origin == "m");
     let mut warnings = crate::pbix_struct::binary_columns_blank(model, queried.map(|l| l.name.as_str()));
-    if !git_ignores_snapshot(&path, s.server_config().map(crate::ServerConfig::root)) {
-        warnings.push(format!(
-            "no .gitignore between the project and its git repository ignores the snapshot, which              holds the source's rows: add `**/.pbi/{SNAPSHOT_FILE}` (as `**/.pbi/cache.abf` is)"
-        ));
-    }
+    warnings.extend(policy_warnings);
+    warnings.extend(unread);
+    warnings.extend(git);
     if s.dirty {
         warnings.push(
             "the model has unsaved edits: the refreshed data matches them, save the project so it matches \
@@ -1285,7 +1632,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     let report: Vec<Value> = loaded
         .iter()
         .map(|l| {
-            json!({
+            let mut v = json!({
                 "table": l.name,
                 "origin": l.origin,
                 "rows": l.data.row_count(),
@@ -1293,7 +1640,11 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                 "ms": l.millis,
                 "statements": l.statements,
                 "reused": l.reused,
-            })
+            });
+            if let Some((job, state)) = &l.ranges {
+                v["policy"] = job.report(state);
+            }
+            v
         })
         .collect();
     let reused: Vec<&str> = loaded

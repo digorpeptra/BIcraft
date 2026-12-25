@@ -12,6 +12,7 @@ keywords = ["power-bi", "pbir", "pbip", "report"]
 categories = ["parser-implementations"]
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-versions.workspace = true
 bicraft-report.workspace = true
 serde.workspace = true
@@ -19,8 +20,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bicraft-env.workspace = true
 zip.workspace = true
+# names the deflate backend `zip` leaves to its user, so that this crate's tests build alone
+flate2.workspace = true
 
 [lints]
 workspace = true

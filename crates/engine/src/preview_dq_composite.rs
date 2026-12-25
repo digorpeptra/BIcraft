@@ -245,6 +245,16 @@ struct At<'a> {
     depth: usize,
 }
 
+/// Whether `a op b` is blank, its sides being blank or not.
+fn blank_result(op: &str, a: bool, b: bool) -> bool {
+    match op {
+        "+" | "-" => a && b,
+        "*" => a || b,
+        "/" => a,
+        _ => false,
+    }
+}
+
 impl<'m> Composite<'m> {
     /// The leaf measure `name` is, when it is one aggregate and nothing else.
     pub(super) fn lone(&self, name: &str) -> Option<usize> {
@@ -333,7 +343,7 @@ impl<'m> Composite<'m> {
         let mut below = at.clone();
         below.depth = at.depth.saturating_add(1);
         match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => Some(false),
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => Some(false),
             Expr::Unary { op, operand, .. } => {
                 let blank = self.walk(model, operand, &below)?;
                 Some(blank && op == "-")
@@ -341,24 +351,13 @@ impl<'m> Composite<'m> {
             Expr::Binary { op, lhs, rhs, .. } => {
                 let a = self.walk(model, lhs, &below)?;
                 let b = self.walk(model, rhs, &below)?;
-                Some(match op.as_str() {
-                    "+" | "-" => a && b,
-                    "*" => a || b,
-                    "/" => a,
-                    _ => false,
-                })
+                Some(blank_result(op, a, b))
             }
-            // as the tree of its operators, from left to right
-            Expr::Chain { operands, ops, .. } => {
+            Expr::Chain { ops, operands, .. } => {
                 let mut rest = operands.iter();
                 let mut a = self.walk(model, rest.next()?, &below)?;
-                for (op, x) in ops.iter().zip(rest) {
-                    let b = self.walk(model, x, &below)?;
-                    a = match *op {
-                        "+" | "-" => a && b,
-                        "*" => a || b,
-                        _ => a,
-                    };
+                for (op, rhs) in ops.iter().zip(rest) {
+                    a = blank_result(op, a, self.walk(model, rhs, &below)?);
                 }
                 Some(a)
             }
@@ -442,6 +441,10 @@ impl<'m> Composite<'m> {
         at: &At<'_>,
     ) -> Option<bool> {
         if !FUNCTIONS.contains(&func) {
+            return None;
+        }
+        // `COUNTROWS()` counts the measure's own table, which its text does not name
+        if func == "COUNTROWS" && args.iter().all(Option::is_none) {
             return None;
         }
         let modifies = matches!(func, "CALCULATE" | "CALCULATETABLE");

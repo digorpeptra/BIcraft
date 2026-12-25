@@ -191,12 +191,12 @@ impl TlsAcceptor {
         ));
         let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert)
             .collect::<Result<_, _>>()
-            .map_err(|e| PemError::Cert(format!("not a PEM certificate chain ({e:?})")))?;
+            .map_err(|_| PemError::Cert("not a PEM certificate chain, or a damaged one".to_string()))?;
         if chain.is_empty() {
             return Err(PemError::Cert("no certificate in the file".into()));
         }
         let key = PrivateKeyDer::from_pem_slice(key)
-            .map_err(|e| PemError::Key(format!("not a PEM private key ({e:?})")))?;
+            .map_err(|_| PemError::Key("not a PEM private key, or a damaged one".to_string()))?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = || {
             ServerConfig::builder_with_provider(Arc::clone(&provider))
@@ -216,8 +216,9 @@ impl TlsAcceptor {
                 let mut roots = RootCertStore::empty();
                 let mut ca_certs = Vec::new();
                 for c in CertificateDer::pem_slice_iter(pem) {
-                    let c =
-                        c.map_err(|e| PemError::ClientCa(format!("not a PEM certificate bundle ({e:?})")))?;
+                    let c = c.map_err(|_| {
+                        PemError::ClientCa("not a PEM certificate bundle, or a damaged one".to_string())
+                    })?;
                     ca_certs.push(c.clone());
                     roots
                         .add(c)
@@ -333,8 +334,13 @@ impl TlsAcceptor {
     pub(crate) fn with_checker(mut self, checker: Arc<Checker>) -> Result<TlsAcceptor, String> {
         let (cert, key, ca, crls) = &*self.source;
         let crls: Vec<&[u8]> = crls.iter().map(Vec::as_slice).collect();
-        let fresh = TlsAcceptor::build(cert, key, ca.as_deref(), &crls, Some(&checker))
-            .map_err(|e| format!("{e:?}"))?;
+        let fresh =
+            TlsAcceptor::build(cert, key, ca.as_deref(), &crls, Some(&checker)).map_err(|e| match e {
+                PemError::Cert(why)
+                | PemError::Key(why)
+                | PemError::ClientCa(why)
+                | PemError::ClientCrl(_, why) => why,
+            })?;
         self.config = Arc::new(RwLock::new(fresh.configs()));
         self.ocsp = Some(checker);
         Ok(self)
@@ -421,6 +427,7 @@ impl TlsAcceptor {
         Ok(Conn {
             tcp,
             tls: Some(Arc::new(Mutex::new(tls))),
+            pace: crate::Pace::new(crate::Patience::default()),
         })
     }
 }
@@ -493,7 +500,7 @@ fn parse_crl(bytes: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>,
     }
     let lists: Vec<_> = CertificateRevocationListDer::pem_slice_iter(bytes)
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("not a PEM revocation list ({e:?})"))?;
+        .map_err(|_| "not a PEM revocation list, or a damaged one".to_string())?;
     if lists.is_empty() {
         return Err("no revocation list (X509 CRL) in the file".into());
     }
@@ -543,12 +550,24 @@ fn process(tls: &mut ServerConnection, tcp: &mut TcpStream) -> io::Result<rustls
 
 /// Reads decrypted bytes: `Ok(0)` once the client sent its `close_notify` (or closed the
 /// connection after one), an error when it closed without one.
+/// The socket's read timeout bounds the whole call, not each read of the socket: a record sent a
+/// byte at a time would otherwise outlast every deadline.
 pub(crate) fn read(tls: &mut ServerConnection, tcp: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    let deadline = tcp.read_timeout()?.and_then(|t| Instant::now().checked_add(t));
+    let mut waited = false;
     loop {
         match tls.reader().read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             r => return r,
         }
+        if let Some(deadline) = deadline.filter(|_| waited) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            tcp.set_read_timeout(Some(left))?;
+        }
+        waited = true;
         let n = tls.read_tls(tcp)?;
         process(tls, tcp)?;
         // answers rustls owes the client (a key update), sent before reading on
@@ -565,7 +584,7 @@ pub(crate) fn read(tls: &mut ServerConnection, tcp: &mut TcpStream, buf: &mut [u
 }
 
 /// Encrypts `buf` and sends it.
-pub(crate) fn write(tls: &mut ServerConnection, tcp: &mut TcpStream, buf: &[u8]) -> io::Result<usize> {
+pub(crate) fn write(tls: &mut ServerConnection, tcp: &mut impl Write, buf: &[u8]) -> io::Result<usize> {
     let n = tls.writer().write(buf)?;
     while tls.wants_write() {
         tls.write_tls(tcp)?;
@@ -573,7 +592,7 @@ pub(crate) fn write(tls: &mut ServerConnection, tcp: &mut TcpStream, buf: &[u8])
     Ok(n)
 }
 
-pub(crate) fn flush(tls: &mut ServerConnection, tcp: &mut TcpStream) -> io::Result<()> {
+pub(crate) fn flush(tls: &mut ServerConnection, tcp: &mut impl Write) -> io::Result<()> {
     tls.writer().flush()?;
     while tls.wants_write() {
         tls.write_tls(tcp)?;

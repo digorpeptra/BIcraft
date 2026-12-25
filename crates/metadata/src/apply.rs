@@ -6,14 +6,20 @@
 //! is refused. Row positions found while indexing the base stay valid until [`Editor::finish`],
 //! which bumps modification times, drops deleted rows and appends new ones.
 
+mod expressions;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use bicraft_model::{Annotation, Column, Measure, Properties, Relationship, Role, SemanticModel, Table};
+use bicraft_model::{
+    Annotation, Column, Measure, Partition, Properties, Relationship, Role, SemanticModel, Table,
+};
 use serde_json::Value;
 
 use crate::codes::{self, measure_data_type as mdt, object_type as ot};
 use crate::input::{MetaRow, MetaValue, MetadataTables, Row, column_key};
 use crate::nested::{Lookups, PendingTranslation, WOwner, Writer, add_translation, handles};
+use crate::row_shape::RowShape;
+use crate::scalars::{self, Scalar};
 use crate::spec::{self, Child};
 use crate::{Error, UnsupportedChange};
 
@@ -120,16 +126,24 @@ impl Index {
             (Some(a), Some(b)) => a == b,
             _ => true,
         };
-        let children = |table: &str, fk: &str, parent: Option<i64>| -> Vec<At> {
-            match parent {
-                Some(p) => sorted(t, table)
-                    .into_iter()
-                    .filter(|(_, r)| r.int(fk) == Some(p))
-                    .map(|(pos, r)| at(pos, r))
-                    .collect(),
-                None => Vec::new(),
+        // the rows of `table` by the object they belong to, each owner's in ID order
+        let children = |table: &str, fk: &str| -> HashMap<i64, Vec<(usize, Row<'_>)>> {
+            let mut out: HashMap<i64, Vec<(usize, Row<'_>)>> = HashMap::new();
+            for (pos, r) in sorted(t, table) {
+                if let Some(owner) = r.int(fk) {
+                    out.entry(owner).or_default().push((pos, r));
+                }
             }
+            out
         };
+        let of = |rows: &HashMap<i64, Vec<(usize, Row<'_>)>>, id: Option<i64>| -> Vec<At> {
+            id.and_then(|id| rows.get(&id))
+                .map(|rows| rows.iter().map(|(pos, r)| at(*pos, *r)).collect())
+                .unwrap_or_default()
+        };
+        let columns = children("Column", "TableID");
+        let measures = children("Measure", "TableID");
+        let table_permissions = children("TablePermission", "RoleID");
 
         let mut tables = Vec::new();
         let mut user_tables = HashSet::new();
@@ -141,8 +155,8 @@ impl Index {
                 }
                 tables.push(TableAt {
                     at: a,
-                    columns: children("Column", "TableID", a.id),
-                    measures: children("Measure", "TableID", a.id),
+                    columns: of(&columns, a.id),
+                    measures: of(&measures, a.id),
                 });
             }
         }
@@ -151,17 +165,13 @@ impl Index {
         for (pos, r) in sorted(t, "Role") {
             if in_model(&r) {
                 let a = at(pos, r);
-                let permissions = match a.id {
-                    Some(id) => sorted(t, "TablePermission")
+                let permissions =
+                    a.id.and_then(|id| table_permissions.get(&id))
                         .into_iter()
-                        .filter(|(_, p)| {
-                            p.int("RoleID") == Some(id)
-                                && p.int("TableID").is_some_and(|x| user_tables.contains(&x))
-                        })
-                        .map(|(pos, p)| at(pos, p))
-                        .collect(),
-                    None => Vec::new(),
-                };
+                        .flatten()
+                        .filter(|(_, p)| p.int("TableID").is_some_and(|x| user_tables.contains(&x)))
+                        .map(|(pos, p)| at(*pos, *p))
+                        .collect();
                 roles.push(RoleAt { at: a, permissions });
             }
         }
@@ -231,6 +241,8 @@ pub(crate) struct Editor<'b> {
     touched: BTreeMap<(String, usize), bool>,
     deleted: BTreeSet<(String, usize)>,
     added: Vec<(String, MetaRow)>,
+    /// The columns of the base tables rows were added to.
+    shapes: HashMap<String, RowShape>,
 }
 
 impl<'b> Editor<'b> {
@@ -262,6 +274,7 @@ impl<'b> Editor<'b> {
             touched: BTreeMap::new(),
             deleted: BTreeSet::new(),
             added: Vec::new(),
+            shapes: HashMap::new(),
         })
     }
 
@@ -335,6 +348,16 @@ impl<'b> Editor<'b> {
             .collect()
     }
 
+    /// The rows of `table` as edited so far, the added ones included, the deleted ones left out.
+    fn rows_now(&self, table: &str) -> impl Iterator<Item = Row<'_>> {
+        let kept = self.out.rows(table).iter().enumerate();
+        let added = self.added.iter().filter(move |(t, _)| t == table);
+        kept.filter(move |(pos, _)| !self.is_deleted(table, *pos))
+            .map(|(_, r)| r)
+            .chain(added.map(|(_, r)| r))
+            .map(Row)
+    }
+
     /// Deletes the rows that hang off object (`kind`, `id`) through `ObjectType`/`ObjectID`.
     pub(crate) fn delete_dependents(&mut self, kind: i64, id: i64) {
         for table in [
@@ -357,41 +380,20 @@ impl<'b> Editor<'b> {
     /// NULL), and columns the template does not know get the value every existing row shares if
     /// it is an integer, else NULL.
     pub(crate) fn add(&mut self, table: &str, cells: Vec<(&str, Cell)>) {
-        let existing = self.base.rows(table);
-        let mut row = MetaRow::new();
-        if existing.is_empty() {
-            for (k, c) in cells {
-                let (Cell::User(v) | Cell::Engine(v)) = c;
-                row.insert(k.to_string(), v);
-            }
-        } else {
-            let mut columns: Vec<&str> = Vec::new();
-            for r in existing {
-                for k in r.keys() {
-                    if !columns.iter().any(|c| c == k) {
-                        columns.push(k);
-                    }
-                }
-            }
-            let mut cells: Vec<(&str, Option<Cell>)> = cells.into_iter().map(|(k, c)| (k, Some(c))).collect();
-            for col in &columns {
-                let v = match cells.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(col)) {
-                    Some((_, c)) => match c.take() {
-                        Some(Cell::User(v) | Cell::Engine(v)) => v,
-                        None => MetaValue::Null,
-                    },
-                    None => shared_integer(existing, col),
-                };
-                row.insert((*col).to_string(), v);
-            }
-            for (k, c) in cells {
-                if let Some(Cell::User(v)) = c
-                    && v != MetaValue::Null
-                {
-                    row.insert(k.to_string(), v);
-                }
-            }
-        }
+        let rows = self.base.rows(table);
+        let row = self
+            .shapes
+            .entry(table.to_string())
+            .or_insert_with(|| RowShape::of(rows))
+            .row(
+                rows,
+                cells,
+                |(Cell::User(v) | Cell::Engine(v))| v,
+                |c| match c {
+                    Cell::User(v) => Some(v),
+                    Cell::Engine(_) => None,
+                },
+            );
         self.added.push((table.to_string(), row));
     }
 
@@ -444,15 +446,6 @@ fn is_maxid(r: &MetaRow) -> bool {
 
 fn maxid_row(rows: &[MetaRow]) -> Option<&MetaRow> {
     rows.iter().find(|r| is_maxid(r))
-}
-
-/// The integer every row holds in `col`, or NULL.
-fn shared_integer(rows: &[MetaRow], col: &str) -> MetaValue {
-    let mut values = rows.iter().map(|r| Row(r).get(col));
-    match values.next().flatten() {
-        Some(v @ MetaValue::Integer(_)) if values.all(|x| x == Some(v)) => v.clone(),
-        _ => MetaValue::Null,
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -538,6 +531,14 @@ pub(crate) fn guid(seed: &[u8]) -> String {
     )
 }
 
+/// The lineage tag of a new object that has none.
+fn new_tag(now: i64, id: i64, name: &str) -> String {
+    let mut seed = now.to_le_bytes().to_vec();
+    seed.extend_from_slice(&id.to_le_bytes());
+    seed.extend_from_slice(name.as_bytes());
+    guid(&seed)
+}
+
 fn splitmix(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -582,6 +583,33 @@ impl<'a> Differ<'a> {
             }
         }
         nested
+    }
+
+    /// Writes the properties of `list` that differ in the row `table[pos]`.
+    fn scalars(
+        &mut self,
+        table: &str,
+        pos: usize,
+        list: &[Scalar],
+        (old, new): (&Properties, &Properties),
+        object: &str,
+    ) -> Result<(), Error> {
+        for s in list {
+            if old.get(s.key) == new.get(s.key) {
+                continue;
+            }
+            // a file older than the column cannot hold the property
+            let row = self.base.rows(table).get(pos);
+            if table == "Model" && row.is_none_or(|r| column_key(r, s.col).is_none()) {
+                self.unsupported(object, format!("property `{}` changed", s.key));
+                continue;
+            }
+            match s.cell(new.get(s.key)) {
+                Ok(v) => self.ed.set(table, pos, s.col, v)?,
+                Err(why) => self.unsupported(object, why),
+            }
+        }
+        Ok(())
     }
 
     /// A typed base object as the owner of nested collections.
@@ -645,52 +673,27 @@ impl<'a> Differ<'a> {
         // New measures first: perspectives and translations may name them (a measure of a table
         // given new data comes back as a new row).
         let added = self.new_measures(model)?;
-        // Model scalars `model.set` changes (M9.1): plain columns of the Model row.
-        let scalars = [
-            "discourageImplicitMeasures",
-            "sourceQueryCulture",
-            "maxParallelismPerRefresh",
-        ];
-        for key in scalars {
-            let (old, new) = (orig.extra.get(key), model.extra.get(key));
-            if old == new {
-                continue;
-            }
-            let value = match (key, new) {
-                ("discourageImplicitMeasures", v) => Some(flag(v.and_then(Value::as_bool).unwrap_or(false))),
-                // absent is the column's default, -1 (as build.rs reads it)
-                ("maxParallelismPerRefresh", None) => Some(MetaValue::Integer(-1)),
-                ("maxParallelismPerRefresh", Some(v)) => v.as_i64().map(MetaValue::Integer),
-                (_, None) => Some(MetaValue::Null),
-                (_, Some(Value::String(s))) => Some(MetaValue::Text(s.clone())),
-                _ => None,
-            };
-            let column = match key {
-                "sourceQueryCulture" => "SourceQueryCulture",
-                "maxParallelismPerRefresh" => "MaxParallelismPerRefresh",
-                _ => "DiscourageImplicitMeasures",
-            };
-            // a file older than the column cannot hold the property
-            let present = key != "maxParallelismPerRefresh"
-                || self
-                    .ed
-                    .base
-                    .rows("Model")
-                    .get(ix.model.pos)
-                    .is_some_and(|row| column_key(row, column).is_some());
-            match value {
-                Some(v) if present => self.ed.set("Model", ix.model.pos, column, v)?,
-                _ => self.unsupported("model", format!("property `{key}` changed")),
-            }
-        }
-        if self.extra_split(spec::MODEL_CHILDREN, &orig.extra, &model.extra, "model", &scalars) {
+        self.scalars(
+            "Model",
+            ix.model.pos,
+            scalars::MODEL,
+            (&orig.extra, &model.extra),
+            "model",
+        )?;
+        let extra = expressions::with_groups(orig, model);
+        let allowed: Vec<&str> = scalars::MODEL
+            .iter()
+            .map(|s| s.key)
+            .chain(["defaultMeasure"])
+            .collect();
+        if self.extra_split(spec::MODEL_CHILDREN, &orig.extra, &extra, "model", &allowed) {
             self.update_nested(
                 spec::MODEL_CHILDREN,
                 "Model",
                 ix.model,
                 ot::MODEL,
                 None,
-                (&orig.extra, &model.extra),
+                (&orig.extra, &extra),
                 false,
                 "model",
             )?;
@@ -712,14 +715,40 @@ impl<'a> Differ<'a> {
         )?;
 
         self.tables(model)?;
-        for (at, object) in self.measures(model, &added)? {
+        let removed = self.measures(model, &added)?;
+        self.default_measure(model)?;
+        for (at, object) in removed {
             self.remove_measure(at, &object)?;
         }
         self.relationships(model)?;
         self.expressions(model)?;
+        self.drop_groups(model);
         self.roles(model)?;
         self.write_pending_translations()?;
         Ok(())
+    }
+
+    /// The model's default measure, `{table, measure}`.
+    fn default_measure(&mut self, model: &SemanticModel) -> Result<(), Error> {
+        const KEY: &str = "defaultMeasure";
+        let new = model.extra.get(KEY);
+        if self.orig.extra.get(KEY) == new {
+            return Ok(());
+        }
+        let id = new.map_or(Some(0), |v| {
+            let part = |k: &str| v.get(k).and_then(Value::as_str);
+            let table = part("table").and_then(|t| self.look.table_id(t));
+            self.look.measure_id(table, part("measure")?)
+        });
+        match id {
+            Some(id) => self
+                .ed
+                .set("Model", self.ix.model.pos, "DefaultMeasureID", id.into()),
+            None => {
+                self.unsupported("model", "defaultMeasure names no measure of the model");
+                Ok(())
+            }
+        }
     }
 
     /// Writes the translations of objects added by this edit, now that every row exists; a name
@@ -861,23 +890,11 @@ impl<'a> Differ<'a> {
         if o.name != t.name {
             self.unsupported(object, "table renamed");
         }
-        if o.lineage_tag != t.lineage_tag {
-            self.unsupported(object, "lineageTag changed");
-        }
         if o.partitions != t.partitions {
-            self.unsupported(object, "partitions changed");
+            self.partitions(o, t, at.at, object)?;
         }
-        if self.extra_split(
-            spec::TABLE_CHILDREN,
-            &o.extra,
-            &t.extra,
-            object,
-            &[
-                "dataCategory",
-                "excludeFromModelRefresh",
-                "alternateSourcePrecedence",
-            ],
-        ) {
+        let allowed: Vec<&str> = scalars::TABLE.iter().map(|s| s.key).collect();
+        if self.extra_split(spec::TABLE_CHILDREN, &o.extra, &t.extra, object, &allowed) {
             self.stored_ok = self.fresh.iter().any(|f| f.eq_ignore_ascii_case(&t.name));
             let written = self.update_nested(
                 spec::TABLE_CHILDREN,
@@ -900,49 +917,11 @@ impl<'a> Differ<'a> {
         if o.is_hidden != t.is_hidden {
             self.ed.set("Table", pos, "IsHidden", flag(t.is_hidden))?;
         }
-        // The data category (`Time`: a date table) is metadata.
-        let category = |x: &Table| {
-            x.extra
-                .get("dataCategory")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        if category(o) != category(t) {
-            if t.extra.get("dataCategory").is_some_and(|v| !v.is_string()) {
-                self.unsupported(object, "dataCategory is not text");
-            } else {
-                self.ed
-                    .set("Table", pos, "DataCategory", text(category(t).as_deref()))?;
-            }
+        if o.lineage_tag != t.lineage_tag {
+            self.ed
+                .set("Table", pos, "LineageTag", text(t.lineage_tag.as_deref()))?;
         }
-        // Include in report refresh (the Power Query editor's per-query flag) is metadata.
-        let excluded =
-            |x: &Table| x.extra.get("excludeFromModelRefresh").and_then(Value::as_bool) == Some(true);
-        if excluded(o) != excluded(t) {
-            if t.extra
-                .get("excludeFromModelRefresh")
-                .is_some_and(|v| !v.is_boolean())
-            {
-                self.unsupported(object, "excludeFromModelRefresh is not a boolean");
-            } else {
-                self.ed
-                    .set("Table", pos, "ExcludeFromModelRefresh", flag(excluded(t)))?;
-            }
-        }
-        // An aggregation table's precedence (Manage aggregations) is metadata.
-        let precedence = |x: &Table| x.extra.get("alternateSourcePrecedence").cloned();
-        if precedence(o) != precedence(t) {
-            let n = match precedence(t) {
-                None => Some(0),
-                Some(v) => v.as_i64().filter(|n| i32::try_from(*n).is_ok()),
-            };
-            match n {
-                Some(n) => self
-                    .ed
-                    .set("Table", pos, "AlternateSourcePrecedence", MetaValue::Integer(n))?,
-                None => self.unsupported(object, "alternateSourcePrecedence is not a whole number"),
-            }
-        }
+        self.scalars("Table", pos, scalars::TABLE, (&o.extra, &t.extra), object)?;
         self.annotations(ot::TABLE, at.at.id, &o.annotations, &t.annotations, object)?;
 
         let mut matched = vec![false; o.columns.len()];
@@ -985,6 +964,70 @@ impl<'a> Differ<'a> {
         Ok(())
     }
 
+    /// The name, the query group, the plain properties, the annotations and the nested objects of the
+    /// partitions are metadata; any other difference is new data.
+    fn partitions(&mut self, o: &Table, t: &Table, at: At, object: &str) -> Result<(), Error> {
+        let nested = |k: &str| {
+            k == "annotations"
+                || k == "queryGroup"
+                || handles(spec::PARTITION_CHILDREN, k)
+                || scalars::find(scalars::PARTITION, k).is_some()
+        };
+        let plain = |p: &Partition| {
+            let mut p = p.clone();
+            p.extra.retain(|k, _| !nested(k));
+            p.name.clear();
+            p
+        };
+        let rows: Vec<At> = sorted(self.base, "Partition")
+            .into_iter()
+            .filter(|(_, r)| at.id.is_some() && r.int("TableID") == at.id)
+            .map(|(pos, r)| self::at(pos, r))
+            .collect();
+        let same = rows.len() == o.partitions.len()
+            && o.partitions.len() == t.partitions.len()
+            && o.partitions
+                .iter()
+                .zip(&t.partitions)
+                .all(|(a, b)| plain(a) == plain(b));
+        if !same {
+            self.unsupported(object, "partitions changed");
+            return Ok(());
+        }
+        for ((a, b), row) in o.partitions.iter().zip(&t.partitions).zip(rows) {
+            if a != b {
+                let object = format!("{object} partition '{}'", b.name);
+                let extras = (&a.extra, &b.extra);
+                if a.name != b.name {
+                    self.ed
+                        .set("Partition", row.pos, "Name", b.name.as_str().into())?;
+                }
+                self.scalars("Partition", row.pos, scalars::PARTITION, extras, &object)?;
+                let group = |p: &Partition| {
+                    p.extra
+                        .get("queryGroup")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                };
+                if group(a) != group(b) {
+                    let id = self.group_id(group(b).as_deref());
+                    self.ed.set("Partition", row.pos, "QueryGroupID", id.into())?;
+                }
+                self.update_nested(
+                    spec::PARTITION_CHILDREN,
+                    "Partition",
+                    row,
+                    ot::PARTITION,
+                    at.id,
+                    extras,
+                    true,
+                    &object,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn column(
         &mut self,
         table: &Table,
@@ -1009,15 +1052,14 @@ impl<'a> Differ<'a> {
         if o.source_column != c.source_column && !table_column {
             self.unsupported(object, "sourceColumn changed");
         }
-        if o.lineage_tag != c.lineage_tag {
-            self.unsupported(object, "lineageTag changed");
-        }
-        let allowed: &[&str] = if table_column {
-            &["isNameInferred", "isKey", "isDefaultLabel"]
-        } else {
-            &["isKey", "isDefaultLabel"]
-        };
-        if self.extra_split(spec::COLUMN_CHILDREN, &o.extra, &c.extra, object, allowed) {
+        let computed = table_column || c.expression.is_some();
+        let allowed: Vec<&str> = scalars::COLUMN
+            .iter()
+            .map(|s| s.key)
+            .chain(table_column.then_some("isNameInferred"))
+            .chain(computed.then_some("isDataTypeInferred"))
+            .collect();
+        if self.extra_split(spec::COLUMN_CHILDREN, &o.extra, &c.extra, object, &allowed) {
             self.update_nested(
                 spec::COLUMN_CHILDREN,
                 "Column",
@@ -1031,6 +1073,9 @@ impl<'a> Differ<'a> {
         }
         let pos = at.pos;
         let set = |d: &mut Self, col: &str, v: MetaValue| d.ed.set("Column", pos, col, v);
+        if o.lineage_tag != c.lineage_tag {
+            set(self, "LineageTag", text(c.lineage_tag.as_deref()))?;
+        }
         if table_column && o.source_column != c.source_column {
             set(self, "SourceColumn", text(c.source_column.as_deref()))?;
         }
@@ -1043,6 +1088,22 @@ impl<'a> Differ<'a> {
                 set(self, "ExplicitName", MetaValue::Text(c.name.clone()))?;
             }
         }
+        // the type is the same: only who says it changes
+        let typed = |x: &Column| x.extra.get("isDataTypeInferred").and_then(Value::as_bool) != Some(true);
+        if computed && typed(o) != typed(c) {
+            let code = if typed(c) {
+                crate::structural::data_type_code(c.data_type)
+            } else {
+                Some(codes::DATA_TYPE_AUTOMATIC)
+            };
+            match code {
+                Some(code) => set(self, "ExplicitDataType", code.into())?,
+                None => self.unsupported(object, "column without a storable data type"),
+            }
+        }
+        if o.lineage_tag != c.lineage_tag {
+            set(self, "LineageTag", text(c.lineage_tag.as_deref()))?;
+        }
         if o.format_string != c.format_string {
             set(self, "FormatString", text(c.format_string.as_deref()))?;
         }
@@ -1052,16 +1113,7 @@ impl<'a> Differ<'a> {
         if o.data_category != c.data_category {
             set(self, "DataCategory", text(c.data_category.as_deref()))?;
         }
-        // `isKey`: a date table's date column (metadata only).
-        let key = |x: &Column| x.extra.get("isKey").and_then(Value::as_bool) == Some(true);
-        if key(o) != key(c) {
-            set(self, "IsKey", flag(key(c)))?;
-        }
-        // `isDefaultLabel`: the table's row label (metadata only).
-        let label = |x: &Column| x.extra.get("isDefaultLabel").and_then(Value::as_bool) == Some(true);
-        if label(o) != label(c) {
-            set(self, "IsDefaultLabel", flag(label(c)))?;
-        }
+        self.scalars("Column", pos, scalars::COLUMN, (&o.extra, &c.extra), object)?;
         if o.description != c.description {
             set(self, "Description", text(c.description.as_deref()))?;
         }
@@ -1422,10 +1474,10 @@ impl<'a> Differ<'a> {
             .find("PerspectiveMeasure", |r| r.int("MeasureID") == Some(id))
             .into_iter()
             .any(|pos| !self.ed.is_deleted("PerspectiveMeasure", pos));
-        let is_default = !self
+        let is_default = self
             .ed
-            .find("Model", |r| r.reference("DefaultMeasureID") == Some(id))
-            .is_empty();
+            .rows_now("Model")
+            .any(|r| r.reference("DefaultMeasureID") == Some(id));
         if in_perspective || is_default {
             self.unsupported(
                 object,
@@ -1503,11 +1555,7 @@ impl<'a> Differ<'a> {
             "relyOnReferentialIntegrity",
             "joinOnDateBehavior",
         ];
-        for k in extra_diff(&o.extra, &r.extra) {
-            if !SCALARS.contains(&k) {
-                self.unsupported(object, format!("property `{k}` changed"));
-            }
-        }
+        let nested = self.extra_split(&[], &o.extra, &r.extra, object, &SCALARS);
         let positions = self
             .ed
             .find("Relationship", |row| row.text("Name") == Some(o.name.as_str()));
@@ -1521,6 +1569,19 @@ impl<'a> Differ<'a> {
             .rows("Relationship")
             .get(pos)
             .and_then(|row| Row(row).id());
+        if nested {
+            // its extended and changed properties
+            self.update_nested(
+                &[],
+                "Relationship",
+                At { pos, id },
+                ot::RELATIONSHIP,
+                None,
+                (&o.extra, &r.extra),
+                false,
+                object,
+            )?;
+        }
         if o.name != r.name {
             self.ed
                 .set("Relationship", pos, "Name", text(Some(r.name.as_str())))?;
@@ -1565,70 +1626,6 @@ impl<'a> Differ<'a> {
                 .set("Relationship", pos, "RelyOnReferentialIntegrity", flag(rely(r)))?;
         }
         self.annotations(ot::RELATIONSHIP, id, &o.annotations, &r.annotations, object)
-    }
-
-    fn expressions(&mut self, model: &SemanticModel) -> Result<(), Error> {
-        let orig = self.orig;
-        let ix = self.ix;
-        let mut matched = vec![false; orig.expressions.len()];
-        for e in &model.expressions {
-            let object = format!("expression '{}'", e.name);
-            let Some(i) = find_name(&orig.expressions, &e.name, |x| &x.name) else {
-                self.unsupported(object, "expression added");
-                continue;
-            };
-            if matched.get(i).copied().unwrap_or(true) {
-                self.unsupported(object, "duplicate expression name");
-                continue;
-            }
-            if let Some(x) = matched.get_mut(i) {
-                *x = true;
-            }
-            let (Some(o), Some(at)) = (orig.expressions.get(i), ix.expressions.get(i)) else {
-                continue;
-            };
-            if o.name != e.name {
-                self.unsupported(&object, "expression renamed");
-            }
-            if o.kind != e.kind {
-                self.unsupported(&object, "kind changed");
-            }
-            if o.lineage_tag != e.lineage_tag {
-                self.unsupported(&object, "lineageTag changed");
-            }
-            if self.extra_split(spec::EXPRESSION_CHILDREN, &o.extra, &e.extra, &object, &[]) {
-                self.update_nested(
-                    spec::EXPRESSION_CHILDREN,
-                    "Expression",
-                    *at,
-                    ot::EXPRESSION,
-                    None,
-                    (&o.extra, &e.extra),
-                    false,
-                    &object,
-                )?;
-            }
-            if o.expression != e.expression {
-                self.ed
-                    .set("Expression", at.pos, "Expression", e.expression.as_str().into())?;
-                self.ed.structural("Expression", at.pos);
-            }
-            if o.description != e.description {
-                self.ed.set(
-                    "Expression",
-                    at.pos,
-                    "Description",
-                    text(e.description.as_deref()),
-                )?;
-            }
-            self.annotations(ot::EXPRESSION, at.id, &o.annotations, &e.annotations, &object)?;
-        }
-        for (i, m) in matched.iter().enumerate() {
-            if !m && let Some(o) = orig.expressions.get(i) {
-                self.unsupported(format!("expression '{}'", o.name), "expression removed");
-            }
-        }
-        Ok(())
     }
 
     // --- roles -------------------------------------------------------------------------------
@@ -1951,22 +1948,35 @@ impl<'a> Differ<'a> {
 /// is gone from `model` and that has the same lineage tag or, without tags, is the only such
 /// measure of the same table (facing the only new one).
 fn renamed_measures(orig: &SemanticModel, model: &SemanticModel) -> Vec<((usize, usize), String)> {
-    let has = |m: &SemanticModel, name: &str| m.measure(name).is_some();
+    let names = |m: &SemanticModel| -> HashSet<String> {
+        m.tables
+            .iter()
+            .flat_map(|t| t.measures.iter())
+            .map(|x| x.name.to_ascii_lowercase())
+            .collect()
+    };
+    let (old, new) = (names(orig), names(model));
+    let has = |names: &HashSet<String>, name: &str| names.contains(&name.to_ascii_lowercase());
+    // the measures whose name is gone, by lineage tag: the first of each in model order
+    let mut gone_tags: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (ti, t) in orig.tables.iter().enumerate() {
+        for (mi, o) in t.measures.iter().enumerate() {
+            if let Some(tag) = o.lineage_tag.as_deref()
+                && !has(&new, &o.name)
+            {
+                gone_tags.entry(tag).or_insert((ti, mi));
+            }
+        }
+    }
     let mut out: Vec<((usize, usize), String)> = Vec::new();
     for m in model.tables.iter().flat_map(|t| t.measures.iter()) {
         let Some(tag) = m.lineage_tag.as_deref() else {
             continue;
         };
-        if has(orig, &m.name) {
+        if has(&old, &m.name) {
             continue;
         }
-        let found = orig.tables.iter().enumerate().find_map(|(ti, t)| {
-            t.measures
-                .iter()
-                .position(|o| o.lineage_tag.as_deref() == Some(tag) && !has(model, &o.name))
-                .map(|mi| (ti, mi))
-        });
-        if let Some(at) = found
+        if let Some(&at) = gone_tags.get(tag)
             && !out.iter().any(|(k, _)| *k == at)
         {
             out.push((at, m.name.clone()));
@@ -1980,13 +1990,13 @@ fn renamed_measures(orig: &SemanticModel, model: &SemanticModel) -> Vec<((usize,
             .filter(|&mi| {
                 o.measures
                     .get(mi)
-                    .is_some_and(|x| !has(model, &x.name) && !out.iter().any(|(k, _)| *k == (ti, mi)))
+                    .is_some_and(|x| !has(&new, &x.name) && !out.iter().any(|(k, _)| *k == (ti, mi)))
             })
             .collect();
         let new: Vec<&Measure> = t
             .measures
             .iter()
-            .filter(|x| !has(orig, &x.name) && !out.iter().any(|(_, n)| n.eq_ignore_ascii_case(&x.name)))
+            .filter(|x| !has(&old, &x.name) && !out.iter().any(|(_, n)| n.eq_ignore_ascii_case(&x.name)))
             .collect();
         if let ([mi], [x]) = (gone.as_slice(), new.as_slice()) {
             out.push(((ti, *mi), x.name.clone()));

@@ -1,12 +1,12 @@
 //! The ZIP container. Parts are kept in archive order so a read → write round trip preserves
 //! layout; each part remembers whether it was stored or deflated.
 
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use zip::{CompressionMethod, ZipArchive};
 
-use crate::deferred::{ArchiveSource, Deferred, FileSource, ReadSeek};
+use crate::deferred::{ArchiveSource, Deferred, FileSource, MemorySource, ReadSeek};
 use crate::{Error, Result, WriteOptions};
 
 /// Default per-part size cap. Input files are hostile: a ZIP bomb must not exhaust memory.
@@ -137,7 +137,8 @@ impl Part {
         }
         let n = usize::try_from(d.size).map_err(|_| too_large())?;
         let mut data: Vec<u8> = Vec::new();
-        data.try_reserve_exact(n).map_err(|_| too_large())?;
+        data.try_reserve_exact(n.min(d.most_bytes()))
+            .map_err(|_| too_large())?;
         self.reader()?
             .take(d.size.saturating_add(1))
             .read_to_end(&mut data)?;
@@ -370,7 +371,31 @@ impl Package {
             None => self.parts.push(Part::new(name, data, stored)),
         }
     }
+
+    /// [`Package::put`] of a stored part of many bytes, held once however many copies of the package
+    /// are made: a deferred part whose source is memory, until [`Package::rebind_deferred`] points
+    /// it at the file the package was saved to. A small part is [`Package::put`].
+    pub fn put_shared(&mut self, name: &str, data: Vec<u8>) {
+        if data.len() < SHARED_MIN {
+            return self.put(name, data, true);
+        }
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let deferred = Deferred {
+            data_offset: 0,
+            compressed_size: size,
+            size,
+            crc32: crc32fast::hash(&data),
+            source: Arc::new(MemorySource::new(data)),
+        };
+        self.put(name, Vec::new(), true);
+        if let Some(p) = self.parts.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+            p.deferred = Some(deferred);
+        }
+    }
 }
+
+/// The size from which [`Package::put_shared`] shares a part.
+const SHARED_MIN: usize = 1 << 20;
 
 /// Where the bytes of `file` start in the archive: known once its local header was read, which
 /// `by_index` and `by_index_raw` do.
@@ -415,11 +440,12 @@ fn read_stored_parallel<R: Read>(
 
 /// Reads every entry; with a `source`, entries over the part cap are deferred instead.
 fn read_parts<R: Read + Seek>(
-    reader: R,
+    mut reader: R,
     limits: &ReadLimits,
     source: Option<Arc<dyn ArchiveSource>>,
     defer: &dyn Fn(&str, u64) -> bool,
 ) -> Result<Package> {
+    let archive_len = reader.seek(SeekFrom::End(0))?;
     let mut zip = ZipArchive::new(reader)?;
     let mut parts = Vec::with_capacity(zip.len().min(4096));
     let mut total: u64 = 0;
@@ -438,12 +464,22 @@ fn read_parts<R: Read + Seek>(
         };
         let method = file.compression();
         let stored = method == CompressionMethod::Stored;
+        // The sizes an entry declares, compressed too, may lie: what the archive holds of it.
+        let held = file
+            .compressed_size()
+            .min(archive_len.saturating_sub(data_start(&file)?));
         // The declared size is checked first; it may lie, so the read is bounded too.
         let chosen = defer(&name, if stored { file.size() } else { 0 });
         if file.size() > limits.max_part_bytes || (chosen && source.is_some()) {
             let deferrable = stored || method == CompressionMethod::Deflated;
             match &source {
                 Some(src) if deferrable => {
+                    if held < file.compressed_size() {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("part `{name}`: its data runs past the end of the archive"),
+                        )));
+                    }
                     let deferred = Deferred {
                         source: Arc::clone(src),
                         data_offset: data_start(&file)?,
@@ -469,6 +505,7 @@ fn read_parts<R: Read + Seek>(
         let cap = limits.max_part_bytes.min(room);
         // A large stored part (the `DataModel`) of a file: read on several threads, CRC checked.
         if let Some(src) = &source
+            && held >= file.size()
             && let Some(data) = read_stored_parallel(src.as_ref(), &file, stored, cap)?
         {
             total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
@@ -477,10 +514,9 @@ fn read_parts<R: Read + Seek>(
         }
         let mut data = Vec::new();
         // A stored part (the `DataModel`): one allocation of its declared size, already checked
-        // against the caps, instead of a doubling series and its copies. Its bytes are in the
-        // archive as they are, so the declared size cannot exceed what the entry holds by more
-        // than a lying header; a short read only leaves capacity unused.
-        if stored && let Ok(declared) = usize::try_from(file.size().min(file.compressed_size()).min(cap)) {
+        // against the caps, instead of a doubling series and its copies, and no more than the
+        // archive holds: its bytes are in there as they are.
+        if stored && let Ok(declared) = usize::try_from(file.size().min(held).min(cap)) {
             let _ = data.try_reserve_exact(declared);
         }
         (&mut file).take(cap.saturating_add(1)).read_to_end(&mut data)?;
@@ -829,6 +865,38 @@ mod tests {
 
     /// A part left in the file by choice reads back the same bytes, and the package writes the
     /// same archive.
+    /// A part held once in memory reads and writes as one put the usual way, its bytes shared by the
+    /// copies of the package, then read from the file the package was saved to.
+    #[test]
+    fn a_shared_part_reads_and_writes_as_any_other() {
+        let bytes: Vec<u8> = (0..SHARED_MIN + 7).map(|i| (i % 251) as u8).collect();
+        let (mut shared, mut plain) = (sample(), sample());
+        shared.put_shared("DataModel", bytes.clone());
+        plain.put("DataModel", bytes.clone(), true);
+        let copy = shared.clone();
+        let part = copy.get("DataModel").unwrap();
+        assert!(part.is_deferred() && part.data.is_empty() && part.stored);
+        assert_eq!(part.bytes().unwrap().as_ref(), bytes.as_slice());
+        let written = plain.to_bytes().unwrap();
+        assert!(copy.to_bytes().unwrap() == written);
+
+        let dir = crate::tempdir::TempDir::new("opc-shared");
+        let path = dir.join("a.pbix");
+        std::fs::write(&path, &written).unwrap();
+        shared
+            .rebind_deferred(Arc::new(FileSource::new(&path).unwrap()))
+            .unwrap();
+        assert!(shared.to_bytes().unwrap() == written);
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(
+            shared.get("DataModel").unwrap().bytes().is_err(),
+            "read from the file"
+        );
+        // a small part is an ordinary one
+        shared.put_shared("DataModel", vec![1, 2, 3]);
+        assert_eq!(shared.get("DataModel").unwrap().data, [1, 2, 3]);
+    }
+
     #[test]
     fn parts_deferred_by_choice_read_and_write_the_same() {
         let dir = crate::tempdir::TempDir::new("opc-defer");
@@ -856,6 +924,46 @@ mod tests {
         // the file changed under the package: an error, not other bytes
         std::fs::write(&path, b"changed").unwrap();
         assert!(open.get("DataModel").unwrap().bytes().is_err());
+    }
+
+    /// A header that declares 4 GB over a few bytes does not get 4 GB of memory.
+    #[test]
+    fn a_part_is_given_the_room_its_compressed_bytes_can_fill() {
+        let dir = crate::tempdir::TempDir::new("opc-declared");
+        let path = dir.join("a.pbix");
+        let mut pkg = sample();
+        pkg.put("Report/Layout", vec![9; 100_000], false);
+        std::fs::write(&path, pkg.to_bytes().unwrap()).unwrap();
+        let open = Package::open_deferring(&path, &ReadLimits::default(), &["Report/Layout"]).unwrap();
+        let mut part = open.get("Report/Layout").unwrap().clone();
+        assert_eq!(part.bytes().unwrap().len(), 100_000);
+        let d = part.deferred.as_mut().unwrap();
+        d.size = 4_000_000_000;
+        assert!(d.most_bytes() >= 100_000 && d.most_bytes() < 10_000_000);
+        assert!(part.bytes().is_err());
+    }
+
+    /// An entry that declares more compressed bytes than the file has: refused when it would be
+    /// left in the file, read to where the file ends otherwise.
+    #[test]
+    fn a_part_past_the_end_of_the_archive_is_refused() {
+        let dir = crate::tempdir::TempDir::new("opc-past-end");
+        let path = dir.join("a.pbix");
+        let mut pkg = Package::default();
+        pkg.put("DataModel", vec![9; 5000], true);
+        let mut zip = pkg.to_bytes().unwrap();
+        // both sizes, in the local header and in the central directory
+        let n = 5000u32.to_le_bytes();
+        let at: Vec<usize> = (0..zip.len() - 4).filter(|&i| zip[i..i + 4] == n).collect();
+        assert_eq!(at.len(), 4);
+        for i in at {
+            zip[i..i + 4].copy_from_slice(&4_000_000_000u32.to_le_bytes());
+        }
+        std::fs::write(&path, &zip).unwrap();
+        let open = |defer: &[&str]| Package::open_deferring(&path, &ReadLimits::default(), defer);
+        let past = open(&["DataModel"]).unwrap_err().to_string();
+        assert!(past.contains("past the end"), "{past}");
+        assert!(open(&[]).is_err() && Package::read_bytes(&zip).is_err());
     }
 
     /// A part streamed from the file reads its bytes; a part whose bytes changed in the archive

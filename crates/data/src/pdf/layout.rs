@@ -4,12 +4,15 @@
 //!
 //! Role: group text layout
 
-use super::text::Glyph;
+use super::turn::{Glyph, Upright, turned_lines};
 
 /// A gap wider than this many font sizes separates words.
 const WORD_GAP: f64 = 0.15;
 /// A gap at least this many font sizes wide separates cells.
 const CELL_GAP: f64 = 1.0;
+/// A gap at least this many font sizes wide separates the cells of a line of one run of words where
+/// a table's column ends in it; on a line of several, any gap between words does.
+const EDGE_GAP: f64 = 0.75;
 /// Baselines closer than this many font sizes are one row.
 const ROW_TOLERANCE: f64 = 0.35;
 
@@ -17,6 +20,8 @@ const ROW_TOLERANCE: f64 = 0.35;
 pub(crate) struct Cell {
     pub(crate) x0: f64,
     pub(crate) x1: f64,
+    /// The middle of its first glyph.
+    pub(crate) first: f64,
     pub(crate) text: String,
 }
 
@@ -27,15 +32,51 @@ pub(crate) struct Line {
     pub(crate) cells: Vec<Cell>,
 }
 
-/// The page's text as rows of cells, every row as wide as the widest (`None`: no text there).
-pub(crate) fn grid(glyphs: &[Glyph]) -> Vec<Vec<Option<String>>> {
-    let rows = lines(glyphs.iter().collect());
+/// The page's text as rows of cells, every row as wide as the widest (`None`: no text there);
+/// each line of text that runs another way than the page's is a row at the end.
+pub(crate) fn grid(text: &Upright) -> Vec<Vec<Option<String>>> {
+    let rows = lines(text.glyphs.iter().collect());
     let bands = bands(&rows);
-    place(rows, &bands)
+    let mut out = place(rows, &bands);
+    for line in turned_lines(text.turned.iter()) {
+        let mut row = vec![None; bands.len().max(1)];
+        if let Some(first) = row.first_mut() {
+            *first = Some(line);
+        }
+        out.push(row);
+    }
+    out
 }
 
 /// The glyphs as rows by baseline, top to bottom, each row's cells left to right.
-pub(crate) fn lines(mut order: Vec<&Glyph>) -> Vec<Line> {
+pub(crate) fn lines(glyphs: Vec<&Glyph>) -> Vec<Line> {
+    cut_lines(glyphs, &[])
+}
+
+/// [`lines`], whose cells also end at a smaller gap around one of the column edges `edges`
+/// (left to right).
+pub(crate) fn cut_lines(glyphs: Vec<&Glyph>, edges: &[f64]) -> Vec<Line> {
+    baselines(glyphs)
+        .into_iter()
+        .filter_map(|line| {
+            let y = line.first()?.y;
+            let size = line.iter().map(|g| g.size).fold(0.0, f64::max);
+            let mut found = cells(&line, &[], CELL_GAP);
+            if !edges.is_empty() {
+                let gap = if found.len() > 1 { WORD_GAP } else { EDGE_GAP };
+                found = cells(&line, edges, gap);
+            }
+            (!found.is_empty()).then_some(Line {
+                y,
+                size,
+                cells: found,
+            })
+        })
+        .collect()
+}
+
+/// The glyphs grouped by baseline, top to bottom, left to right in each group.
+pub(crate) fn baselines(mut order: Vec<&Glyph>) -> Vec<Vec<&Glyph>> {
     order.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.x0.total_cmp(&b.x0)));
     let mut lines: Vec<Vec<&Glyph>> = Vec::new();
     let mut base: Option<(f64, f64)> = None;
@@ -50,16 +91,10 @@ pub(crate) fn lines(mut order: Vec<&Glyph>) -> Vec<Line> {
             }
         }
     }
+    for line in &mut lines {
+        line.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    }
     lines
-        .into_iter()
-        .filter_map(|mut line| {
-            let y = line.first()?.y;
-            let size = line.iter().map(|g| g.size).fold(0.0, f64::max);
-            line.sort_by(|a, b| a.x0.total_cmp(&b.x0));
-            let cells = cells(&line);
-            (!cells.is_empty()).then_some(Line { y, size, cells })
-        })
-        .collect()
 }
 
 /// The horizontal bands the cells of rows with several cells cover, left to right
@@ -110,14 +145,19 @@ pub(crate) fn place(rows: Vec<Line>, bands: &[(f64, f64)]) -> Vec<Vec<Option<Str
         .collect()
 }
 
-/// One row's glyphs, left to right, as cells; white space separates words and is not kept, a
-/// glyph drawn again over itself (a bold effect) is read once.
-fn cells(line: &[&Glyph]) -> Vec<Cell> {
+/// One row's glyphs, left to right, as cells, which a gap of `edge_gap` font sizes ends around one of
+/// `edges`; white space separates words and is not kept, a glyph drawn again over itself (a bold
+/// effect) is read once.
+fn cells(line: &[&Glyph], edges: &[f64], edge_gap: f64) -> Vec<Cell> {
+    let at_edge = |a: f64, b: f64| {
+        let i = edges.partition_point(|e| *e < a);
+        edges.get(i).is_some_and(|e| *e <= b)
+    };
     let mut out: Vec<Cell> = Vec::new();
     let mut prev: Option<&Glyph> = None;
     let mut space_before = false;
     for &g in line {
-        if g.text.chars().all(char::is_whitespace) {
+        if g.is_blank() {
             space_before = true;
             continue;
         }
@@ -129,8 +169,11 @@ fn cells(line: &[&Glyph]) -> Vec<Cell> {
             continue;
         }
         let gap = prev.map_or(f64::INFINITY, |p| g.x0 - p.x1);
+        let middle = g.middle().0;
+        let same = gap < edge_gap * size
+            || (gap < CELL_GAP * size && !prev.is_some_and(|p| at_edge(p.middle().0, middle)));
         match out.last_mut() {
-            Some(cell) if gap < CELL_GAP * size => {
+            Some(cell) if same => {
                 if space_before || gap > WORD_GAP * size {
                     cell.text.push(' ');
                 }
@@ -140,6 +183,7 @@ fn cells(line: &[&Glyph]) -> Vec<Cell> {
             _ => out.push(Cell {
                 x0: g.x0,
                 x1: g.x1,
+                first: middle,
                 text: g.text.clone(),
             }),
         }
@@ -166,6 +210,13 @@ mod tests {
             .collect()
     }
 
+    fn page(glyphs: Vec<Glyph>) -> Vec<Vec<Option<String>>> {
+        grid(&Upright {
+            glyphs,
+            ..Upright::default()
+        })
+    }
+
     #[test]
     fn rows_by_baseline_and_columns_by_gaps() {
         let mut g = Vec::new();
@@ -178,7 +229,7 @@ mod tests {
         g.extend(word(72.0, 672.0, "Pear"));
         g.extend(word(97.0 + 1.0, 672.0, "tree"));
         g.extend(word(72.0, 658.0, "Plum"));
-        let t = grid(&g);
+        let t = page(g);
         let s = |v: &str| Some(v.to_string());
         assert_eq!(
             t,
@@ -196,7 +247,7 @@ mod tests {
     fn a_page_without_several_cells_is_one_column() {
         let mut g = word(72.0, 700.0, "One line");
         g.extend(word(72.0, 680.0, "Another"));
-        assert_eq!(grid(&g).iter().map(Vec::len).max(), Some(1));
-        assert!(grid(&[]).is_empty());
+        assert_eq!(page(g).iter().map(Vec::len).max(), Some(1));
+        assert!(page(Vec::new()).is_empty());
     }
 }

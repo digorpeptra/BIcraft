@@ -170,8 +170,6 @@ pub fn draw(app: &mut App, ui: &Ui, page: Rect, zoom: f32) {
         resp.widget_info(|| WidgetInfo::selected(Role::Figure, true, selected, &s.label));
         ctx.accesskit_node_builder(wid, |node| {
             node.set_selected(selected);
-            node.set_position_in_set(k + 1);
-            node.set_size_of_set(n);
             if read_only {
                 node.set_read_only();
             }
@@ -179,6 +177,7 @@ pub fn draw(app: &mut App, ui: &Ui, page: Rect, zoom: f32) {
                 node.set_description(alt.clone());
             }
         });
+        crate::keyboard::place(&ctx, ui.unique_id(), wid, k, n);
         app.keyboard.visuals.push((wid, s.name.clone()));
     }
     // the focused visual went away (removed, cut, hidden): the focus goes to the page

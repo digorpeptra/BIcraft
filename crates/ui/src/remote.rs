@@ -125,10 +125,30 @@ pub fn message(body: &[u8]) -> String {
     text.chars().take(300).collect()
 }
 
+/// What the window says when command `id` ended in `failure`, worded `said`: when the network lost the
+/// answer of one that changes something, the server may have done it all the same.
+pub fn command_failure(id: &str, failure: &Failure, said: String) -> String {
+    let reads = crate::registry::find(id).is_some_and(|c| c.effect == crate::registry::Effect::ReadOnly);
+    if reads || !matches!(failure, Failure::Network(_)) {
+        return said;
+    }
+    format!("{said}. The change may have been made all the same: look before you make it again")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_lost_answer_does_not_say_that_nothing_was_done() {
+        let say = |id: &str, f: Failure| command_failure(id, &f, f.to_string());
+        let lost = || Failure::Network("no route".into());
+        assert!(say("measure.add", lost()).contains("may have been made"));
+        assert_eq!(say("measure.get", lost()), lost().to_string());
+        let refused = || Failure::Forbidden("readers".into());
+        assert_eq!(say("measure.add", refused()), refused().to_string());
+    }
 
     #[test]
     fn urls_ids_and_messages() {

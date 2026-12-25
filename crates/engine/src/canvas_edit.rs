@@ -1043,10 +1043,11 @@ pub(crate) fn visual_group(s: &mut Session, p: &Value) -> Result<Value, String> 
     let key = str_param(p, "page")?;
     let names = listed_names(p, MAX_LIST)?;
     let display = opt_str(p, "display_name")?;
-    if let Some(d) = display
-        && (d.trim().is_empty() || d.chars().count() > MAX_NAME)
-    {
-        return Err(format!("`display_name` must be 1 to {MAX_NAME} characters"));
+    if let Some(d) = display {
+        if d.trim().is_empty() {
+            return Err("`display_name` must not be empty".into());
+        }
+        crate::edit::check_name_length("group", d, MAX_NAME)?;
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;

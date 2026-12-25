@@ -170,6 +170,9 @@ the same shell for the ALP and ALPRD reader.
   each value.
 - collated.duckdb (added 2026-12-23 by the v1.5.6 Linux shell, from the package `duckdb-cli` on PyPI, from
   make-collated.sql): a VARCHAR column declared COLLATE NOCASE and one without.
+- windows.duckdb (added 2026-12-24 by the v1.5.6 Linux shell, from the package `duckdb-cli` on PyPI, from
+  make-windows.sql, which testsupport/folding.rs writes; 16 KiB blocks): the three tables of difficult values the
+  folding tests make on real servers (160, 40 and 50 rows), for crates/data/tests/window_steps.rs.
 - localsql-queries8.sql and localsql-answers8.json (written by hand and recorded on 2026-12-23 by the
   v1.5.6 Linux shell, from the package `duckdb-cli` on PyPI, with the same commands as
   localsql-answers.json, over localsql.duckdb; recording localsql-queries7.sql the same way gave its

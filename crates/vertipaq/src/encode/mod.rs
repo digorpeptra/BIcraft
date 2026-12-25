@@ -13,7 +13,7 @@
 //! than 2^19 units, Huffman-coded from 8 192 units, and 1 048 576-row segments. Every
 //! choice can be overridden through [`EncodeOptions`].
 
-mod dictionary;
+pub(crate) mod dictionary;
 mod hidx;
 mod huffman;
 mod ids;
@@ -24,7 +24,19 @@ use crate::column::{CellValue, EncodingKind, LogicalType, StorageType};
 use crate::idf::NULL_DATA_ID;
 use crate::{DEFAULT_MAX_ROWS, Error};
 
-pub(crate) use dictionary::on_threads;
+pub(crate) use dictionary::{on_threads, threads};
+
+/// The `.dictionary` file of `values` (tests of its readers).
+#[cfg(test)]
+pub(crate) fn dictionary_file(values: &crate::DictionaryValues, options: &EncodeOptions) -> Vec<u8> {
+    use crate::DictionaryValues as D;
+    let entries = match values {
+        D::Long(v) => ids::Entries::Long(v.clone()),
+        D::Real(v) => ids::Entries::Real(v.clone()),
+        D::Text(v) => ids::Entries::Text(v.iter().map(String::as_str).collect()),
+    };
+    dictionary::write(&entries, options).unwrap().bytes
+}
 pub use huffman::limited_code_lengths;
 
 /// Default rows per segment (`SegmentMapStorage.RecordsPerSegment`): 2^20, the Power BI
@@ -103,8 +115,24 @@ pub struct EncodeOptions {
     /// `CS.base_id` of hybrid segments: observed 1 on calculated-table columns and 0 on
     /// calculated columns; meaning unknown.
     pub segment_base_id: u64,
+    /// The column's ids number the entries of an index (the many side of a relationship):
+    /// [`EncodingRequest::Auto`] then gives a dictionary to numbers [`far_apart`].
+    pub indexes_ids: bool,
     /// Cap on the rows of one column.
     pub max_rows: u64,
+}
+
+/// Longest index made whatever the number of keys.
+const NEAR_IDS: u64 = 1 << 16;
+
+/// Entries of an index for each of its keys from which a dictionary takes less: one takes a key's
+/// value (4 or 8 bytes) and its place in the sort order, an entry the bits of a row number.
+const FAR: u64 = 4;
+
+/// Whether value-encoded ids up to `last_id`, `distinct` of them used, lie too far apart to number the
+/// entries of a relationship's index, which has one for each number up to the largest.
+pub fn far_apart(last_id: u32, distinct: u64) -> bool {
+    u64::from(last_id) > distinct.saturating_mul(FAR).max(NEAR_IDS)
 }
 
 impl Default for EncodeOptions {
@@ -119,6 +147,7 @@ impl Default for EncodeOptions {
             build_hidx: true,
             wide_long_dictionary: false,
             segment_base_id: 1,
+            indexes_ids: false,
             max_rows: DEFAULT_MAX_ROWS,
         }
     }
@@ -280,11 +309,12 @@ pub fn encode_coded_on(
     options: &EncodeOptions,
     run: Runner<'_>,
 ) -> Result<EncodedColumn, Error> {
+    bicraft_env::deadline::check().map_err(|e| Error::LimitExceeded(e.to_string()))?;
     check_common(values.len() as u64, options)?;
     let assigned = ids::assign(values, logical_type, options)?;
     let value_encoded = assigned.kind == EncodingKind::Value;
-    let (idf, idfmeta, segs) =
-        segments::encode_hybrid(values.codes(), &assigned.by_code, value_encoded, options, run)?;
+    let rows = (values.codes(), 0, values.len());
+    let (idf, idfmeta, segs) = segments::encode_hybrid(rows, &assigned.by_code, value_encoded, options, run)?;
     // A hash-encoded column holding only blanks has no `.dictionary` (engine-written:
     // `DictionaryStorage.StorageFileID` 0).
     let only_blanks = assigned.kind == EncodingKind::Hash && assigned.distinct == 0 && !values.is_empty();
@@ -315,6 +345,38 @@ pub fn encode_coded_on(
         ids: assigned.by_code,
         stats,
     })
+}
+
+/// The segments of some rows of a column already encoded: a partition, whose dictionary is the column's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedRows {
+    pub idf: Vec<u8>,
+    pub idfmeta: Vec<u8>,
+    pub segments: Vec<SegmentStatsOut>,
+}
+
+/// The segments of the rows `from..from + rows` of `values`, whose data ids `ids` are those the whole
+/// column was given ([`EncodedColumn::ids`]) in the encoding `kind`. `None`: it has fewer rows.
+pub fn encode_rows(
+    values: &CodedColumn,
+    (from, rows): (usize, usize),
+    ids: &[u32],
+    kind: EncodingKind,
+    options: &EncodeOptions,
+) -> Result<Option<EncodedRows>, Error> {
+    bicraft_env::deadline::check().map_err(|e| Error::LimitExceeded(e.to_string()))?;
+    check_common(rows as u64, options)?;
+    if from.checked_add(rows).is_none_or(|end| end > values.len()) {
+        return Ok(None);
+    }
+    let rows = (values.codes(), from, rows);
+    let value_encoded = kind == EncodingKind::Value;
+    let (idf, idfmeta, segments) = segments::encode_hybrid(rows, ids, value_encoded, options, &in_turn)?;
+    Ok(Some(EncodedRows {
+        idf,
+        idfmeta,
+        segments,
+    }))
 }
 
 /// Encodes the RowNumber column of a table with `rows` rows: value encoding with
@@ -452,7 +514,7 @@ fn string_dictionary_size(d: &dictionary::Written) -> Option<u64> {
 }
 
 fn column_stats(
-    a: &ids::Assigned,
+    a: &ids::Assigned<'_>,
     rows: u64,
     logical: LogicalType,
     dictionary: &Option<dictionary::Written>,

@@ -23,7 +23,7 @@
 //! - **Caps**: `Content-Length` is required (411) and at most
 //!   [`HttpConfig::max_upload_bytes`](super::HttpConfig::max_upload_bytes) (413, refused before
 //!   reading); an archive's extraction under [`ZipLimits`](super::ZipLimits) (413 past a cap).
-//! - **Sessions**: the final step (checks and renames) runs under one server-wide lock and the
+//! - **Sessions**: the final step (checks and renames) runs under one lock per workspace and the
 //!   workspace's session lock, so it never interleaves with a tool call. When it would replace
 //!   or remove a file the session has open (the workspace's or a document view's): when the
 //!   session is clean, it is closed (`session_closed: true` in the answer) and the next tool call
@@ -42,6 +42,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bicraft_auth::Access;
 use bicraft_engine::{PendingEdits, Refusal, ServerConfig, Session};
+use bicraft_env::quota::{self, Full, Reserved};
 use bicraft_http::{Conn, CopyError, Head, Status};
 use serde_json::{Value, json};
 
@@ -223,7 +224,11 @@ fn read(
     let meta = std::fs::metadata(&path).map_err(|_| err(Status::NotFound, "no such file"))?;
     if meta.is_dir() {
         let (entries, truncated) = list(&path, rel);
-        let body = json!({"path": rel, "entries": entries, "truncated": truncated});
+        let mut body = json!({"path": rel, "entries": entries, "truncated": truncated});
+        if let Some(q) = state.quota_of(cfg.root()).filter(|_| rel.is_empty()) {
+            let u = q.used();
+            body["storage"] = json!({"used": u.used, "quota": u.quota});
+        }
         if head.method == "HEAD" {
             let len = serde_json::to_vec(&body).map_or(0, |b| b.len());
             let _ = bicraft_http::write_head(
@@ -396,6 +401,8 @@ fn list(dir: &Path, rel: &str) -> (Vec<Value>, bool) {
 struct Temp {
     path: PathBuf,
     dir: bool,
+    /// Its place in the workspace's quota, held until it is moved or removed.
+    room: Option<Reserved>,
 }
 
 impl Temp {
@@ -429,14 +436,23 @@ impl Temp {
             .create_new(true)
             .open(&path)
             .map_err(|e| err(Status::InternalError, format!("cannot create a temp file: {e}")))?;
-        Ok((Self { path, dir: false }, file))
+        let temp = Self {
+            path,
+            dir: false,
+            room: None,
+        };
+        Ok((temp, file))
     }
 
     fn folder(ws: &Path) -> Result<Self, Reject> {
         let path = Self::base(ws)?.join(format!("extract-{}", bicraft_http::random_token()));
         std::fs::create_dir(&path)
             .map_err(|e| err(Status::InternalError, format!("cannot create a temp folder: {e}")))?;
-        Ok(Self { path, dir: true })
+        Ok(Self {
+            path,
+            dir: true,
+            room: None,
+        })
     }
 }
 
@@ -478,6 +494,10 @@ fn upload_length(head: &Head, state: &State) -> Result<u64, Reject> {
     Ok(length)
 }
 
+fn full(e: &Full) -> Reject {
+    err(Status::InsufficientStorage, e.to_string())
+}
+
 fn sink_error(e: &io::Error) -> Reject {
     if e.kind() == io::ErrorKind::StorageFull {
         err(Status::InsufficientStorage, "the workspace volume is full")
@@ -486,9 +506,23 @@ fn sink_error(e: &io::Error) -> Reject {
     }
 }
 
-/// Streams the body into a new temp file, synced.
-fn receive(stream: &mut Conn, state: &State, rest: &[u8], length: u64, ws: &Path) -> Result<Temp, Reject> {
-    let (temp, mut file) = Temp::file(ws, "upload")?;
+/// Streams the body into a new temp file, synced. The workspace's quota has room for it, before a
+/// byte of it is read: `replaces` is the file it takes the place of.
+fn receive(
+    stream: &mut Conn,
+    state: &State,
+    rest: &[u8],
+    length: u64,
+    ws: &Path,
+    replaces: Option<&Path>,
+) -> Result<Temp, Reject> {
+    let room = state
+        .quota_of(ws)
+        .map(|q| q.reserve(length, replaces))
+        .transpose()
+        .map_err(|e| full(&e))?;
+    let (mut temp, mut file) = Temp::file(ws, "upload")?;
+    temp.room = room;
     bicraft_http::copy_body(
         stream,
         rest,
@@ -566,10 +600,7 @@ fn before_act(
     let revision = session.revision;
     let journal = session.recovery_config().cloned();
     let gauge = session.secured_gauge();
-    *session = state
-        .config
-        .session(ws)
-        .map_err(|e| err(Status::InternalError, e))?;
+    *session = state.session(ws).map_err(|e| err(Status::InternalError, e))?;
     session.set_recovery(journal);
     session.set_secured_gauge(gauge);
     // revisions keep going up: an `expected_revision` of the old session never matches
@@ -607,7 +638,7 @@ fn merge_into(
     let Some(reopen) = Reopen::of(session) else {
         return fail("the open file is not a workspace file".into());
     };
-    let mut fresh = match state.config.session(ws) {
+    let mut fresh = match state.session(ws) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
@@ -631,8 +662,8 @@ fn merge_into(
     out
 }
 
-/// The final step of an upload or a deletion, under the server-wide commit lock and the
-/// workspace's session lock (module docs): `check` validates the targets, then `act` writes.
+/// The final step of an upload or a deletion, under the workspace's commit lock and its session
+/// lock (module docs): `check` validates the targets, then `act` writes.
 /// `targets` are the resolved paths the step writes or removes; `keep_reopen` says whether a
 /// closed session should reopen its file on the next call (not after a deletion); `merge`
 /// whether a session with unsaved edits to a replaced file gets them replayed onto the new
@@ -648,7 +679,8 @@ fn commit(
     act: impl FnOnce() -> Result<usize, Reject>,
 ) -> Result<Committed, Reject> {
     let merge = merge && keep_reopen;
-    let _commit = state.commit.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = state.commit_lock(id);
+    let _commit = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut session_closed = false;
     let workspace = state.checkout_open(id);
     let _queued = workspace.as_ref().map(|w| Queued(&w.pending));
@@ -812,7 +844,7 @@ fn put(
     // fail fast, before reading the body; checked again under the commit lock
     let target = entry_path(cfg, rel)?;
     check_targets(std::slice::from_ref(&target), overwrite)?;
-    let temp = receive(stream, state, rest, length, ws)?;
+    let temp = receive(stream, state, rest, length, ws, Some(&target))?;
     let done = commit(state, id, ws, std::slice::from_ref(&target), true, merge, || {
         // resolved again: the folders on the way may have changed while the body arrived
         let target = entry_path(cfg, rel)?;
@@ -820,23 +852,20 @@ fn put(
         place(&temp.path, &target).map_err(|e| sink_error(&e))?;
         Ok(replaced)
     })?;
+    drop(temp);
     let status = if done.replaced > 0 {
         Status::Ok
     } else {
         Status::Created
     };
-    write_json(
-        stream,
-        status,
-        &json!({
-            "path": rel,
-            "size": length,
-            "replaced": done.replaced > 0,
-            "session_closed": done.session_closed,
-            "merged": done.merged,
-        }),
-        &[],
-    );
+    let answer = json!({
+        "path": rel,
+        "size": length,
+        "replaced": done.replaced > 0,
+        "session_closed": done.session_closed,
+        "merged": done.merged,
+    });
+    write_json(stream, status, &state.with_storage(id, ws, answer), &[]);
     Ok(Done::Answered)
 }
 
@@ -882,8 +911,16 @@ fn extract(
             return Err(err(Status::Conflict, "the destination is a file"));
         }
     }
-    let archive = receive(stream, state, rest, length, ws)?;
-    let staging = Temp::folder(ws)?;
+    let archive = receive(stream, state, rest, length, ws, None)?;
+    let mut staging = Temp::folder(ws)?;
+    staging.room = state
+        .quota_of(ws)
+        .map(|q| q.reserve(0, None))
+        .transpose()
+        .map_err(|e| full(&e))?;
+    let room = &mut staging.room;
+    // why the archive does not fit
+    let mut past: Option<Full> = None;
     let staged = ServerConfig::new(&staging.path).map_err(|e| err(Status::InternalError, e))?;
     let mut files: Vec<(PathBuf, String)> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
@@ -902,6 +939,17 @@ fn extract(
             let path = staged
                 .resolve(&entry.name)
                 .map_err(|r| format!("`{}`: {r}", entry.name))?;
+            // what is written, not what the archive says: the copy below stops at the first byte past
+            // the workspace's quota
+            let mut take = |bytes: u64| match room.as_mut().map(|r| r.grow(bytes)) {
+                Some(Err(e)) => {
+                    let why = e.to_string();
+                    past = Some(e);
+                    Err(why)
+                }
+                _ => Ok(()),
+            };
+            take(quota::BLOCK)?;
             if entry.is_dir {
                 std::fs::create_dir_all(&path).map_err(|e| format!("`{}`: {e}", entry.name))?;
                 dirs.push(target);
@@ -915,13 +963,30 @@ fn extract(
                 .create_new(true)
                 .open(&path)
                 .map_err(|e| format!("`{}`: {e}", entry.name))?;
-            io::copy(data, &mut out).map_err(|e| format!("`{}`: {e}", entry.name))?;
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut written = 0u64;
+            loop {
+                let n = match data.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("`{}`: {e}", entry.name)),
+                };
+                let before = quota::size(written);
+                written = written.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                take(quota::size(written).saturating_sub(before))?;
+                out.write_all(chunk.get(..n).unwrap_or_default())
+                    .map_err(|e| format!("`{}`: {e}", entry.name))?;
+            }
             out.sync_all().map_err(|e| format!("`{}`: {e}", entry.name))?;
             files.push((path, target));
             Ok(())
         },
-    )
-    .map_err(|e| match e {
+    );
+    if let Some(e) = past {
+        return Err(full(&e));
+    }
+    let stats = stats.map_err(|e| match e {
         bicraft_opc::ExtractError::Invalid(_) | bicraft_opc::ExtractError::Refused(_) => {
             err(Status::BadRequest, e.to_string())
         }
@@ -963,20 +1028,16 @@ fn extract(
         Ok(replaced)
     })?;
     drop(staging);
-    write_json(
-        stream,
-        Status::Created,
-        &json!({
-            "path": dest,
-            "files": stats.files,
-            "dirs": stats.dirs,
-            "bytes": stats.bytes,
-            "replaced": done.replaced,
-            "session_closed": done.session_closed,
-            "merged": done.merged,
-        }),
-        &[],
-    );
+    let answer = json!({
+        "path": dest,
+        "files": stats.files,
+        "dirs": stats.dirs,
+        "bytes": stats.bytes,
+        "replaced": done.replaced,
+        "session_closed": done.session_closed,
+        "merged": done.merged,
+    });
+    write_json(stream, Status::Created, &state.with_storage(id, ws, answer), &[]);
     Ok(Done::Answered)
 }
 
@@ -1030,6 +1091,9 @@ fn delete(
         })?;
         Ok(1)
     })?;
+    if let Some(q) = state.quota_of(ws) {
+        q.changed();
+    }
     let _ = bicraft_http::write_empty(stream, Status::NoContent, &[]);
     Ok(Done::Answered)
 }

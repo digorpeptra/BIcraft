@@ -312,12 +312,15 @@ fn every_commands_form_opens_and_draws() {
             assert_eq!(f.id, c.id);
             for field in c.form {
                 if field.kind == registry::Kind::Bool {
-                    let label = form::field_label(field.name, crate::i18n::Lang::En);
+                    let label = form::field_label(c.id, field.name, crate::i18n::Lang::En);
                     assert!(h.query_all_by_label(&label).next().is_some(), "{label}");
                     continue;
                 }
                 let star = if field.required { " *" } else { "" };
-                let label = format!("{}{star}", form::field_label(field.name, crate::i18n::Lang::En));
+                let label = format!(
+                    "{}{star}",
+                    form::field_label(c.id, field.name, crate::i18n::Lang::En)
+                );
                 assert!(h.query_all_by_label(&label).next().is_some(), "{label}");
             }
             if form::FREE_KEYS.contains(&c.id) {

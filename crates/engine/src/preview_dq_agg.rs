@@ -118,10 +118,12 @@ use serde_json::{Value, json};
 
 use super::super::filters::{Applied, Cond, Item, Operand};
 use super::super::store::{ColData, LiteralTable, literal_key, model_table};
-use super::super::{PreviewLimits, State, compute_visual, field_params, format, plan, sparks, viscalc};
+use super::super::{
+    PreviewLimits, State, compute_visual, field_params, format, listed_table, plan, sparks, viscalc,
+};
 use super::{
-    Fetched, Meta, Pushed, Shape, cache, computed_over, isolated, key_of, m_text, note, options, pushable,
-    run, wrap,
+    Fetched, Meta, Pushed, Shape, cache, computed_over, isolated, key_of, learn, m_text, note, options,
+    pushable, run, runs_whole, wrap,
 };
 use crate::Session;
 
@@ -132,7 +134,7 @@ pub(super) mod formats;
 #[path = "preview_dq_having.rs"]
 pub(super) mod having;
 #[path = "preview_dq_others.rs"]
-mod others;
+pub(super) mod others;
 #[path = "preview_dq_row.rs"]
 mod row;
 
@@ -395,6 +397,12 @@ fn numeric(t: DataType) -> bool {
     matches!(t, DataType::Int64 | DataType::Double | DataType::Decimal)
 }
 
+/// The connectors whose sources hold NaN and give it as a column's maximum, where a NaN makes
+/// DAX's minimum and maximum NaN and no comparison with it holds: those that order it after every other
+/// number (PostgreSQL's "Numeric Types", Snowflake's "Data types for floating-point numbers",
+/// Databricks' "NaN semantics"), and those whose connector asks for it (ClickHouse, Trino).
+const NAN_GREATEST: &[&str] = &["postgresql", "snowflake", "databricks", "clickhouse", "starburst"];
+
 /// A table the fact reaches through a many-to-one relationship, joined at the source, or
 /// through a chain of them (`via`), each table of a chain the visual reads keyed.
 struct Dim<'m> {
@@ -493,6 +501,49 @@ struct Swap {
     data_type: &'static str,
 }
 
+/// Whether visual `v` has a value beside its columns.
+fn valued(v: &Visual) -> bool {
+    v.fields
+        .iter()
+        .any(|f| matches!(f.field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
+}
+
+/// Whether visual `v` shows the items of a field that have no data.
+pub(super) fn shows_all(v: &Visual) -> bool {
+    let query = v.visual_extra.get("query");
+    v.fields
+        .iter()
+        .any(|b| bicraft_report::query::show_all(query, &b.role))
+}
+
+/// Whether visual `v` has values, and none where the rows of the tables they aggregate give none
+/// ([`composite::Composite::strict`]).
+pub(in crate::preview) fn valued_by_rows(model: &SemanticModel, v: &Visual, applied: &Applied) -> bool {
+    let p = plan(applied);
+    let text = serde_json::to_string(v).unwrap_or_default();
+    let filtered = |m: &Measure| {
+        p.items
+            .iter()
+            .filter_map(|it| match it {
+                Item::TopN(t) => Some(&t.by),
+                Item::Cond(_) => None,
+            })
+            .chain(p.values.iter().flat_map(Cond::operands))
+            .any(|o| matches!(o, Operand::Measure { name, .. } if name.eq_ignore_ascii_case(&m.name)))
+    };
+    let named: Vec<(&str, &str)> = model
+        .tables
+        .iter()
+        .flat_map(|t| t.measures.iter())
+        .filter(|m| text.contains(&serde_json::to_string(&m.name).unwrap_or_default()) || filtered(m))
+        .map(|m| (m.name.as_str(), m.expression.as_str()))
+        .collect();
+    valued(v)
+        && !having::blank_passes(model, &p.values)
+        && !shows_all(v)
+        && composite::read(model, &named, &[], None).is_some_and(|c| c.strict)
+}
+
 /// What a visual needs of its DirectQuery table, grouped.
 struct Grouped<'m> {
     table: &'m Table,
@@ -512,6 +563,9 @@ struct Grouped<'m> {
     /// Hidden aggregate columns counting the rows whose row expression the source would not
     /// compute as DAX does (`row::Bound::guards`): any count takes the visual to the rows.
     guards: Vec<String>,
+    /// Hidden maximums of the double columns whose NaN the source compares otherwise than DAX does
+    /// ([`NAN_GREATEST`]): a NaN in one takes the visual to the rows.
+    nans: Vec<String>,
     /// Which of the visual's `passes` this is: the measures of one set of relationships (those
     /// that activate one inactive relationship by `USERELATIONSHIP`, or those that activate
     /// none), answered by a query of their own whose groups the copy stacks with the others'.
@@ -674,7 +728,22 @@ impl<'m> Grouped<'m> {
         c: &'m Column,
     ) -> Option<Option<(String, &'static str, &'static str)>> {
         let ordered = numeric(c.data_type) || c.data_type == DataType::DateTime;
+        // the relationship's column of a dimension joined holds the dimension's key in the copy
+        let related = self
+            .dims
+            .iter()
+            .any(|d| d.keyed && d.after.is_none() && std::ptr::eq(d.fk, c));
+        let (func, what) = match function {
+            "Sum" => (Func::Sum, "Sum"),
+            "Min" => (Func::Min, "Min"),
+            _ => (Func::Max, "Max"),
+        };
         match function {
+            "Sum" | "Min" | "Max" if related && ordered && (func != Func::Sum || numeric(c.data_type)) => {
+                let column = dax_ref(&self.table.name, &self.hidden(func, Some(c)));
+                let expr = format!("{}({column})", what.to_ascii_uppercase());
+                return Some(Some((expr, what, c.data_type.as_tmsl()?)));
+            }
             "Sum" if numeric(c.data_type) => self.implicit(Func::Sum, c)?,
             "Min" if ordered => self.implicit(Func::Min, c)?,
             "Max" if ordered => self.implicit(Func::Max, c)?,
@@ -976,7 +1045,7 @@ fn upper_agrees(
                 met.get(v.as_str()).is_some_and(|got| got.as_slice() == [want])
             })
     });
-    cache(s).upper.insert(cache_key, agrees);
+    learn(s, |c| c.upper.insert(cache_key, agrees));
     agrees
 }
 
@@ -1286,7 +1355,12 @@ const MEASURES: &str = "a measure or field that is not made of aggregates of the
                         groups answer: the rows are read";
 
 /// Why: aggregates of several tables that are not facts apart ([`apart_facts`]).
-const SEVERAL: &str = "measures of several DirectQuery tables, one of which filters another, or in a                        model where a relationship filters both ways or is not many-to-one: the rows                        are read";
+const SEVERAL: &str = "measures of several DirectQuery tables, one of which filters another, or in a \
+                       model where a relationship filters both ways or is not many-to-one: the rows are read";
+
+/// Why: the combinations of the columns listed are another table's than the one a filter aggregates.
+const LISTED: &str = "columns of several tables alone, whose combinations are the rows of another table \
+                      than the one a top N filter aggregates: the rows are read";
 
 /// Why: a filter that is not a condition on columns.
 const FILTERS: &str = "a filter the groups cannot test (not a condition on columns): the rows are read";
@@ -1319,6 +1393,10 @@ const ROW: &str = "an iterator whose row expression the source cannot compute as
 /// Why: a joined dimension's key is not unique at the source.
 const UNIQUE: &str = "a dimension whose key is not unique at the source (the join would repeat the \
                       fact's rows): the rows are read";
+
+/// Why: the blank member an inactive relationship may give is not known ([`others::of`]).
+const UNTOLD: &str = "a value every item has, beside an inactive relationship whose keys the source does \
+                      not tell (its rows without a match give the \"(Blank)\" item): the rows are read";
 
 /// Why: the groups would be about as many as the rows ([`spread`]).
 const SPREAD: &str = "the measures need about as many groups as the table has rows (each customer's \
@@ -1513,6 +1591,8 @@ fn grouped<'m>(
     if let Some(Some(t)) = top {
         parts = composite::read(model, &named, &shown, Some(t))?;
     }
+    // a filter on a value that a blank passes keeps what no group holds, and so do items with no data
+    parts.strict &= !having::blank_passes(model, &p.values) && !shows_all(v);
     // `[a]` names a measure before a column: such a name is not read as a column
     let is_measure = |c: &str| {
         model
@@ -1602,6 +1682,11 @@ fn grouped<'m>(
         ([_, _, ..], _) => *facts.get(pass)?,
         _ => return None,
     };
+    // columns alone, listed from the rows of another table than the one a top N filter reads
+    if listed_table(model, v, applied).is_some_and(|x| !x.eq_ignore_ascii_case(&t.name)) {
+        *why = Some(LISTED);
+        return None;
+    }
     // the groups are not the table's rows
     if parts
         .rows
@@ -1670,10 +1755,12 @@ fn grouped<'m>(
         dims: Vec::new(),
         reads: Vec::new(),
         guards: Vec::new(),
+        nans: Vec::new(),
         pass,
         passes: if several { facts.len() } else { overs.len() },
         several,
-        strict: parts.strict && !several,
+        // (a column alone lists the rows of its table, the blank one as its keys give it)
+        strict: parts.strict && !several && (valued(v) || read.iter().all(|x| std::ptr::eq(*x, t))),
         operands: Vec::new(),
         after: having::After::default(),
     };
@@ -1869,6 +1956,7 @@ fn grouped<'m>(
         column(&mut g, &x.name, name)?;
     }
     *why = Some(MEASURES);
+    let mut nan_reads: Vec<String> = Vec::new();
     for ((leaf, m), a) in measures.iter().enumerate().zip(&activations) {
         if !same(*a, over) || !t.name.eq_ignore_ascii_case(&m.table) {
             continue;
@@ -1993,7 +2081,8 @@ fn grouped<'m>(
                 }
                 _ => return None,
             };
-            let mut fatal: Vec<&String> = b.guards.iter().collect();
+            let past = (m.func == "COUNT").then(|| row::uncounted(value, &b)).flatten();
+            let mut fatal: Vec<&String> = b.guards.iter().chain(&past).collect();
             let expr = if b.resolved.is_empty() {
                 expr
             } else {
@@ -2028,7 +2117,31 @@ fn grouped<'m>(
                     g.guards.push(alias);
                 }
             }
+            // (an `if` holds the comparisons of a condition or of a branch)
+            let compares = matches!(m.func.as_str(), "MIN" | "MAX") || b.m.contains("if ");
+            // the same of a column `RELATED` reads: what is no number is not 0 when taken from itself
+            if compares && runs_on(s, t, NAN_GREATEST) {
+                let double = |c: &&Column| c.data_type == DataType::Double;
+                let mut doubles: Vec<String> = Vec::new();
+                for (j, d) in g.dims.iter().enumerate() {
+                    let cols = d.cols.iter().enumerate().filter(|(_, c)| double(c));
+                    doubles.extend(cols.map(|(k, _)| dim_col(d.pass, j, k)));
+                    let vals = d.vals.iter().enumerate().filter(|(_, c)| double(c));
+                    doubles.extend(vals.map(|(k, _)| dim_val(d.pass, j, k)));
+                }
+                for c in doubles.iter().filter(|c| b.m.contains(c.as_str())) {
+                    let c = format!("[#{}]", super::m_text(c));
+                    let guard = format!("if ((List.Sum({{{c}, (-{c})}})) ?? 0) <> 0 then 1 else null");
+                    let alias = g.hidden_row(Func::Count, &guard, row::Kind::Whole);
+                    if !g.guards.contains(&alias) {
+                        g.guards.push(alias);
+                    }
+                }
+            }
             for c in b.reads {
+                if compares {
+                    nan_reads.push(c.source_column.clone().unwrap_or_else(|| c.name.clone()));
+                }
                 g.reads
                     .push(c.source_column.clone().unwrap_or_else(|| c.name.clone()));
             }
@@ -2065,6 +2178,28 @@ fn grouped<'m>(
     if g.settle().is_none() {
         *why = Some(COLUMNS);
         return None;
+    }
+    // a minimum or a comparison passes over a NaN at the source, and its maximum tells there is one
+    if runs_on(s, t, NAN_GREATEST) {
+        let double = |c: &&Column| c.data_type == DataType::Double;
+        let source = |c: &Column| c.source_column.clone().unwrap_or_else(|| c.name.clone());
+        let compared: Vec<&Column> = t
+            .columns
+            .iter()
+            .filter(double)
+            .filter(|c| {
+                nan_reads.contains(&source(c))
+                    || g.aggs.iter().any(|a| {
+                        matches!(a.func, Func::Min | Func::Max)
+                            && a.row.is_none()
+                            && a.source.as_deref() == Some(source(c).as_str())
+                    })
+            })
+            .collect();
+        for c in compared {
+            let alias = g.hidden(Func::Max, Some(c));
+            g.nans.push(alias);
+        }
     }
     // names the copy adds: never one the model has
     let taken = |n: &str| {
@@ -2505,7 +2640,7 @@ fn fact_rows(
         return n;
     }
     let n = first_column(s, model, g.table, &text).and_then(|n| n.first().and_then(counted));
-    cache(s).counts.insert(key, n);
+    learn(s, |c| c.counts.insert(key, n));
     n
 }
 
@@ -2549,7 +2684,7 @@ fn unique_key(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> Option<usize> 
         }
         _ => None,
     };
-    cache(s).unique.insert(cache_key, unique);
+    learn(s, |c| c.unique.insert(cache_key, unique));
     unique
 }
 
@@ -2603,9 +2738,8 @@ fn dim_rows(d: &Dim<'_>, j: usize, groups: &LiteralTable) -> Option<LiteralTable
 fn cell(c: &ColData, r: usize) -> CellValue {
     c.codes
         .get(r)
-        .and_then(|k| c.values.get(usize::try_from(k).ok()?))
-        .cloned()
-        .unwrap_or(CellValue::Null)
+        .and_then(|k| usize::try_from(k).ok())
+        .map_or(CellValue::Null, |k| c.values.cell(k).into_owned())
 }
 
 /// The rows of `parts` one after the other, each column blank in a part that lacks it.
@@ -2802,22 +2936,9 @@ fn answer(
     let expr = crate::direct_query::source_query(t)?;
     let expr = expr.as_str();
     let text = g.after.wrap(joined_query(g, &read, pushed, &group)?);
-    let key = key_of(s, t, &text);
 
     // only a query the source runs whole: else the rows, as before
-    let known = cache(s).folds.get(&key).copied();
-    let folds = match known {
-        Some(f) => f,
-        None => {
-            let f = options(s, model, t, expr, &text).ok().is_some_and(|opts| {
-                bicraft_data::m::folding::probe(&text, &opts)
-                    .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded)
-            });
-            cache(s).folds.insert(key, f);
-            f
-        }
-    };
-    if !folds {
+    if !runs_whole(s, model, t, &text) {
         return None;
     }
     // two visuals may send one statement and read a column of it by two names: an implicit sum as
@@ -2849,8 +2970,32 @@ fn answer(
         let counted = data.columns.get(&alias.to_lowercase())?;
         if counted
             .values
+            .cells()
+            .any(|v| !matches!(v.as_ref(), CellValue::Null | CellValue::Int(0)))
+        {
+            return None;
+        }
+    }
+    // MySQL's cast of a sum past 64 bits is the nearest of its bounds, which other sources refuse;
+    // ClickHouse's connector gives that bound for any value of a row past them too
+    let counts = |a: &&Agg| matches!(a.func, Func::Count | Func::Rows);
+    for a in g
+        .aggs
+        .iter()
+        .filter(|a| a.func == Func::Sum || (a.row.is_some() && !counts(a)))
+    {
+        let sums = data.columns.get(&a.target.to_lowercase())?;
+        let bound = |v: &CellValue| matches!(v, CellValue::Int(i64::MIN | i64::MAX));
+        if sums.values.iter().any(bound) {
+            return None;
+        }
+    }
+    for alias in &g.nans {
+        let most = data.columns.get(&alias.to_lowercase())?;
+        if most
+            .values
             .iter()
-            .any(|v| !matches!(v, CellValue::Null | CellValue::Int(0)))
+            .any(|v| matches!(v, CellValue::Real(x) if x.is_nan()))
         {
             return None;
         }
@@ -3056,7 +3201,10 @@ fn from_groups(
     if several {
         same_keys(&mut gs);
     }
-    let others = others::of(s, model, &mut gs, &pushed);
+    let Some(mut others) = others::of(s, model, &mut gs, &pushed) else {
+        *why = Some(UNTOLD);
+        return None;
+    };
     if let [g] = gs.as_mut_slice() {
         g.after = having::of(s, model, v, applied, g);
     }
@@ -3077,8 +3225,12 @@ fn from_groups(
         }
     }
     let mut copy = model.clone();
-    for i in &others.left_out {
-        copy.relationships.get_mut(*i)?.is_active = false;
+    // (an inactive one would still give a blank row)
+    others.left_out.sort_unstable();
+    for i in others.left_out.iter().rev() {
+        if *i < copy.relationships.len() {
+            copy.relationships.remove(*i);
+        }
     }
     for t in &facts {
         // the copied fact: the columns some pass returns, then the model's others (blank)
@@ -3207,6 +3359,25 @@ fn from_groups(
                 table: t.name.clone(),
                 measure: sw.measure.clone(),
             };
+        }
+        // it sorts by the same fields
+        for x in w
+            .visual_extra
+            .get_mut("query")
+            .and_then(|q| q.pointer_mut("/sortDefinition/sort"))
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let by = bicraft_report::query::field_ref(x.get("field"));
+            if let Some((_, sw)) = swaps.iter().find(|(_, sw)| {
+                v.fields
+                    .get(sw.field)
+                    .is_some_and(|b| crate::refs::same_field(&b.field, &by))
+            }) && let Some(b) = w.fields.get(sw.field)
+            {
+                x["field"] = bicraft_report::query::field_json(&b.field);
+            }
         }
         swapped = w;
         &swapped

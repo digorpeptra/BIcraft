@@ -37,7 +37,7 @@
 //! Export to PDF run `visual.export_data` and `report.export_pdf` under the view's own state (its
 //! slicers, selections and View as) on the session it reads, through `Session::export_view`: the
 //! file comes back to the server, never into the workspace, and is offered to that view only at
-//! `api/download/<id>` (10 minutes, a few files per workspace). A reader's export passes the
+//! `api/download/<id>` (10 minutes, a few files per view). A reader's export passes the
 //! commands' reader policy first
 //! (`Session::reader_check`: read-only without `out`), and the report's Export data setting
 //! holds for every role (docs/server-mode.md, "Exports from the viewer").
@@ -61,7 +61,7 @@
 //! **CSRF.** `POST` routes need the page's interaction token in `X-Bicraft-Token`, and, when the
 //! browser sends them, `Origin` equal to the public origin and `Sec-Fetch-Site: same-origin`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -70,9 +70,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_auth::embed::Exports;
-use bicraft_auth::{Access, Authenticator, Denial, Identity};
-use bicraft_engine::watch::data_pending;
-use bicraft_engine::{Interactions, ServedRoles, Session, SnapshotStamp, Source};
+use bicraft_auth::{Access, Authenticator, Denial, Identity, ProviderSession};
+use bicraft_engine::watch::{data_pending, short_of_memory};
+use bicraft_engine::{Interactions, ServedRoles, Session, SnapshotLimits, SnapshotStamp, Source};
 use bicraft_http::{Conn, Head, Status};
 use serde_json::{Value, json};
 
@@ -88,9 +88,13 @@ const CODE_TTL: Duration = Duration::from_secs(60);
 /// A login lasts at most this long, and ends after this long unused.
 const LOGIN_TTL: Duration = Duration::from_secs(12 * 3600);
 const LOGIN_IDLE: Duration = Duration::from_secs(2 * 3600);
-/// Pending login codes and logins at most.
+/// Largest body of a provider's logout (a token is at most 16 KiB).
+const MAX_LOGOUT_BODY: usize = 32 * 1024;
+/// Pending login codes and logins at most, and one identity's among them (its oldest go first).
 const MAX_CODES: usize = 1024;
 const MAX_LOGINS: usize = 4096;
+const MAX_CODES_EACH: usize = MAX_CODES / 8;
+const MAX_LOGINS_EACH: usize = MAX_LOGINS / 8;
 /// Persisted logins: a login's newer idle deadline is written at most this often (a new or
 /// ended login is written at once).
 const LOGINS_SAVE_EVERY: Duration = Duration::from_secs(60);
@@ -98,6 +102,11 @@ const LOGINS_SAVE_EVERY: Duration = Duration::from_secs(60);
 const PENDING_POLL: Duration = Duration::from_millis(250);
 /// How often an event stream checks for a stop.
 const STREAM_TICK: Duration = Duration::from_millis(250);
+/// How often an open stream looks again at what let its caller in ([`still_in`]).
+const STREAM_RECHECK: Duration = Duration::from_secs(1);
+/// How long a stream lasts when only a new request can check its caller (an OIDC token, a
+/// proxy's headers): the page opens the next one.
+const STREAM_LIFE: Duration = Duration::from_secs(3600);
 /// A view unused for this long may be dropped when the workspace has too many.
 const VIEW_IDLE_MS: u64 = 3_600_000;
 
@@ -136,6 +145,8 @@ struct Kept {
 #[derive(Clone, PartialEq, Eq)]
 struct SnapKey {
     stamp: SnapshotStamp,
+    /// The minute, when a filter of the view changes within the day.
+    minute: Option<i64>,
     seq: u64,
     served: &'static str,
     editor: bool,
@@ -250,6 +261,9 @@ pub(super) struct Viewer {
     turn: Arc<Mutex<()>>,
     /// The last state left visuals without data (the stream asks for a refetch).
     pending: bool,
+    /// The interaction count at which the page shown was sent before the others: the next state
+    /// with that count computes what was left.
+    first_sent: Option<u64>,
     /// Which session's assets the last state referenced.
     source: String,
     last_used: u64,
@@ -308,18 +322,25 @@ struct Pending {
     workspace: String,
     /// The SHA-256 of the API token a token identity asked with ([`current_identity`]).
     credential: Option<[u8; 32]>,
+    /// The provider's session an OIDC identity asked with.
+    session: Option<ProviderSession>,
     expires: Instant,
 }
 
 /// The identity a browser login stands for now; `None` when the credential it was made with is
 /// gone. A login made with an API token lasts only while that token (same name, same secret) is
-/// configured, and takes the token's current groups and roles; the other modes are checked when
-/// the login is made, and the ACL on every request.
+/// configured, and takes the token's current groups and roles; one made with an OIDC token lasts
+/// until its provider says that the session ended; the other modes are checked when the login is
+/// made, and the ACL on every request.
 fn current_identity(
     auth: &Authenticator,
     identity: &Identity,
     credential: Option<[u8; 32]>,
+    session: Option<&ProviderSession>,
 ) -> Option<Identity> {
+    if session.is_some_and(|s| auth.has_ended(s)) {
+        return None;
+    }
     if identity.source != bicraft_auth::Source::Token {
         return Some(identity.clone());
     }
@@ -338,6 +359,20 @@ impl Logins {
     fn purge(&mut self, now: Instant) {
         self.codes.retain(|_, p| p.expires > now);
         self.sessions.retain(|_, l| l.expires > now && l.idle_until > now);
+    }
+
+    /// Drops the oldest pending codes of `identity` until one more is within its share.
+    fn code_room(&mut self, identity: &Identity) {
+        make_share(&mut self.codes, MAX_CODES_EACH, identity, |p| {
+            (&p.identity, p.expires)
+        });
+    }
+
+    /// The same of its logins.
+    fn login_room(&mut self, identity: &Identity) {
+        make_share(&mut self.sessions, MAX_LOGINS_EACH, identity, |l| {
+            (&l.identity, l.expires)
+        });
     }
 
     /// The logins kept in `dir` (`--viewer-logins-dir`) by an earlier run, the expired ones
@@ -374,6 +409,27 @@ impl Logins {
     }
 }
 
+/// Drops from `map` the entries of `identity` that expire first until it holds fewer than `share`.
+fn make_share<T>(
+    map: &mut HashMap<[u8; 32], T>,
+    share: usize,
+    identity: &Identity,
+    of: impl Fn(&T) -> (&Identity, Instant),
+) {
+    let key = identity_key(identity);
+    let mut own: Vec<(Instant, [u8; 32])> = map
+        .iter()
+        .map(|(k, v)| (of(v), k))
+        .filter(|((i, _), _)| identity_key(i) == key)
+        .map(|((_, t), k)| (t, *k))
+        .collect();
+    own.sort_unstable();
+    let extra = own.len().saturating_add(1).saturating_sub(share.max(1));
+    for (_, k) in own.iter().take(extra) {
+        map.remove(k);
+    }
+}
+
 /// Writes the logins (see [`Logins::persist`]) and logs a failure: the logins stay in memory.
 fn persist_logins(state: &State, logins: &mut Logins, now: Instant, force: bool) {
     if let Some(e) = logins.persist(now, force) {
@@ -404,6 +460,45 @@ pub(super) struct Caller {
     /// The key names one person or credential: neither a server without authentication, whose
     /// callers are all the same, nor an embed token's frame.
     pub(super) signed_in: bool,
+    /// What let a signed-in caller in ([`still_in`]).
+    held: Option<Held>,
+}
+
+/// What let a signed-in caller in, looked at again while a stream it opened lasts.
+struct Held {
+    identity: Identity,
+    /// The SHA-256 of an API token identity's token ([`current_identity`]).
+    credential: Option<[u8; 32]>,
+    /// The provider's session of an OIDC identity.
+    session: Option<ProviderSession>,
+    /// The key of the browser login its cookie names.
+    login: Option<[u8; 32]>,
+}
+
+/// Whether what let `caller` in to workspace `id` still does, for a stream open for `open`: its
+/// login has not ended, its API token is still configured, and the ACL still lets it in. What only a
+/// new request can say (an OIDC token, a proxy's headers) holds for [`STREAM_LIFE`].
+fn still_in(state: &State, caller: &Caller, id: &str, open: Duration) -> bool {
+    let (Some(auth), Some(held)) = (&state.config.auth, &caller.held) else {
+        return true;
+    };
+    match held.login {
+        Some(key) => {
+            let now = Instant::now();
+            let logins = state.logins.lock().unwrap_or_else(|e| e.into_inner());
+            let lasts = logins
+                .sessions
+                .get(&key)
+                .is_some_and(|l| l.expires > now && l.idle_until > now && l.workspace == id);
+            if !lasts {
+                return false;
+            }
+        }
+        None if held.identity.source != bicraft_auth::Source::Token && open >= STREAM_LIFE => return false,
+        None => {}
+    }
+    current_identity(auth, &held.identity, held.credential, held.session.as_ref())
+        .is_some_and(|identity| auth.access(&identity, id).is_some())
 }
 
 /// Whether `caller`'s views keep what they leave in a report between visits: a signed-in
@@ -475,6 +570,10 @@ fn busy(state: &State, why: &str) -> Reject {
 fn view_error(state: &State, e: ViewError) -> Reject {
     match e {
         ViewError::Busy(why) => busy(state, why),
+        ViewError::Gone => {
+            super::reqlog::outcome("cancelled", Some("cancelled"));
+            err(Status::Unavailable, "the reader left")
+        }
         ViewError::Failed(why) => err(Status::Conflict, &why),
     }
 }
@@ -521,6 +620,7 @@ pub(super) fn authenticate(
             embed_expires: None,
             embed_exports: None,
             signed_in: false,
+            held: None,
         });
     };
     let base = public_base(state, auth, host);
@@ -528,20 +628,26 @@ pub(super) fn authenticate(
     super::reqlog::caller("unauthenticated");
     let not_found = || Reject::plain(Status::NotFound, super::WORKSPACE_NOT_FOUND, "no such workspace");
     state.admit_peer(peer).map_err(Reject::for_files)?;
-    let identity = match auth.authenticate_with(
+    let held = match auth.authenticate_session(
         peer,
         super::client_cert(),
         |n| head.header(n),
         &[resource, base.clone()],
     ) {
-        Ok(identity) => {
+        Ok((identity, session)) => {
             super::reqlog::caller(match identity.label().split(':').next() {
                 Some("oidc") => "oidc",
                 Some("proxy") => "proxy",
                 Some("token") => "token",
                 _ => "other",
             });
-            identity
+            let credential = token_hash(&identity, head);
+            Held {
+                identity,
+                credential,
+                session,
+                login: None,
+            }
         }
         Err(Denial::Missing) if allow_cookie && cookie(head).is_some() => {
             let value = cookie(head).unwrap_or_default();
@@ -554,8 +660,11 @@ pub(super) fn authenticate(
                     if login.expires <= now || login.idle_until <= now || login.workspace != id {
                         return None;
                     }
-                    let Some(identity) = current_identity(auth, &login.identity, login.credential) else {
-                        // the token it was made with is gone, and so is the login
+                    let credential = login.credential;
+                    let session = login.session.clone();
+                    let current = current_identity(auth, &login.identity, credential, session.as_ref());
+                    let Some(identity) = current else {
+                        // what it was made with is gone, and so is the login
                         logins.sessions.remove(&key);
                         persist_logins(state, &mut logins, now, true);
                         return None;
@@ -563,10 +672,15 @@ pub(super) fn authenticate(
                     login.idle_until = now.checked_add(LOGIN_IDLE).unwrap_or(now);
                     logins.dirty = true;
                     persist_logins(state, &mut logins, now, false);
-                    Some(identity)
+                    Some(Held {
+                        identity,
+                        credential,
+                        session,
+                        login: Some(key),
+                    })
                 })
                 .flatten();
-            let Some(identity) = found else {
+            let Some(held) = found else {
                 state.auth_failed(peer);
                 return Err(unauthorized(
                     auth,
@@ -576,7 +690,7 @@ pub(super) fn authenticate(
                 .for_files());
             };
             super::reqlog::caller("cookie");
-            identity
+            held
         }
         Err(d) => {
             state.auth_failed(peer);
@@ -588,10 +702,10 @@ pub(super) fn authenticate(
             .for_files());
         }
     };
-    let key = identity_key(&identity);
+    let key = identity_key(&held.identity);
     state.admit_identity(&key).map_err(Reject::for_files)?;
-    let access = state.served_access(auth.access(&identity, id).ok_or_else(not_found)?);
-    let roles = served_roles(auth, &identity, id)?;
+    let access = state.served_access(auth.access(&held.identity, id).ok_or_else(not_found)?);
+    let roles = served_roles(auth, &held.identity, id)?;
     Ok(Caller {
         key,
         access,
@@ -601,7 +715,15 @@ pub(super) fn authenticate(
         embed_expires: None,
         embed_exports: None,
         signed_in: true,
+        held: Some(held),
     })
+}
+
+/// The SHA-256 of the API token the request of a token identity carries.
+fn token_hash(identity: &Identity, head: &Head) -> Option<[u8; 32]> {
+    (identity.source == bicraft_auth::Source::Token)
+        .then(|| head.header("authorization").and_then(bicraft_auth::bearer_hash))
+        .flatten()
 }
 
 /// The viewer routes an embed token reaches (docs/embedding.md): its view's API, nothing else.
@@ -692,6 +814,8 @@ fn embed_caller(
             embed_expires: Some(grant.expires),
             embed_exports: Some(grant.exports),
             signed_in: false,
+            // its expiry and its revocation end its views
+            held: None,
         })
     })())
 }
@@ -834,12 +958,8 @@ fn close_embed_views(state: &State, id: &str, token_id: &str) {
                 .map(|(k, _)| k.clone())
                 .collect();
             let gone = ids.iter().filter_map(|k| map.remove(k)).collect();
+            forget_gone(&views, &map);
             drop(map);
-            let mut assets = views.assets.lock().unwrap_or_else(|e| e.into_inner());
-            for k in &ids {
-                assets.remove(&format!("view:{k}"));
-            }
-            drop(assets);
             views.wake();
             gone
         }
@@ -1222,6 +1342,7 @@ pub(super) fn serve(
     };
     // a reader's model roles hold for every snapshot, interaction and export of this request
     let _served = bicraft_engine::served_roles(caller.roles.clone());
+    super::rwgate::set_caller(super::rwgate::Caller::named(&caller.key, None));
     let Some(dir) = state.workspace_dir(id) else {
         return Err(Reject::plain(
             Status::NotFound,
@@ -1252,6 +1373,7 @@ pub(super) fn serve(
                 bicraft_view::webui::write_to_app(stream, &format!("/w/{id}/view/app/"));
                 return Ok(Done::Answered);
             }
+            opened_as_a_page(head)?;
             page(stream, state, &views, &caller)
         }
         "/app" => {
@@ -1274,6 +1396,7 @@ pub(super) fn serve(
                 let _ = bicraft_view::webui::write_not_bundled(stream);
                 return Ok(Done::Answered);
             }
+            opened_as_a_page(head)?;
             let (vid, token) = new_view(state, &views, &caller)?;
             let mut html = bicraft_view::webui::app_page(Some(&token), None, Some(&vid));
             // the control channel's slot: the page takes relayed requests and answers them with
@@ -1317,6 +1440,18 @@ pub(super) fn serve(
             };
             // with a body naming a file: a document view, a session of its own on that file
             let mut open = doc_params(state, stream, head, body, host)?;
+            // model roles filter the file's own data
+            if caller.roles.is_some()
+                && caller.embed.is_none()
+                && let Some(param) = open.as_ref().and_then(crate::tools::other_data)
+            {
+                return Err(err(
+                    Status::Forbidden,
+                    &format!(
+                        "model roles apply to this identity: it opens a file with its own data, without `{param}`"
+                    ),
+                ));
+            }
             // an embed token opens its own file, and no other
             if let Some(file) = &caller.embed {
                 let asked = open.as_ref().and_then(|p| p.get("path")).and_then(Value::as_str);
@@ -1393,7 +1528,7 @@ pub(super) fn serve(
             if let Some(r) = only(stream, "GET") {
                 return r;
             }
-            events(stream, state, &views, &caller, head)
+            events(stream, state, &views, &caller, head, id, peer)
         }
         "/api/interact" => {
             super::reqlog::view("interact");
@@ -1403,7 +1538,7 @@ pub(super) fn serve(
             interact(stream, state, &views, &caller, head, body, host, id, &dir)
         }
         CONTROL_ROUTE | CONTROL_EVENTS_ROUTE | CONTROL_REPLY_ROUTE => {
-            control(stream, state, &views, &caller, head, body, host, rest)
+            control(stream, state, &views, &caller, head, body, host, id, rest)
         }
         r if r.starts_with(DOWNLOAD_ROUTE) => {
             super::reqlog::view("download");
@@ -1465,6 +1600,19 @@ pub(super) fn serve(
 // ---------------------------------------------------------------------------------------------
 // The page and the views
 
+/// A page opened as a page. Another site can ask for it as an image or in a frame, signed by the
+/// caller's cookie or their auth proxy's: nobody sees the answer, but each would make a view and push
+/// out the caller's own. Browsers say what they ask it for (`Sec-Fetch-Dest`); other clients say nothing.
+fn opened_as_a_page(head: &Head) -> Result<(), Reject> {
+    match head.header("sec-fetch-dest") {
+        Some(d) if !d.trim().eq_ignore_ascii_case("document") => Err(err(
+            Status::Forbidden,
+            "the viewer's page opens in a tab of its own",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Creates a private view for `caller`; returns its id and interaction token.
 fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, String), Reject> {
     let (Ok(token), Ok(vid)) = (
@@ -1477,12 +1625,23 @@ fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, St
     {
         let mut map = views.viewers.lock().unwrap_or_else(|e| e.into_inner());
         let cap = state.config.max_viewers.max(1);
+        let before = map.len();
+        map.retain(|_, v| {
+            v.doc.is_some() || now.saturating_sub(v.last_used) < VIEW_IDLE_MS.saturating_mul(12)
+        });
         // document views have their own caps and expiry (`new_doc_view`, `purge_doc_views`)
         while map.values().filter(|v| v.doc.is_none()).count() >= cap {
-            // the least recently used view goes (its page asks to be reloaded)
+            // the least recently used view of the identity that holds the most goes (its page asks to
+            // be reloaded): one identity loading pages does not push out the others'
+            let mut held: HashMap<&str, usize> = HashMap::new();
+            for v in map.values().filter(|v| v.doc.is_none()) {
+                let n = held.entry(v.owner.as_str()).or_default();
+                *n = n.saturating_add(1);
+            }
+            let most = held.values().copied().max().unwrap_or(0);
             let Some(oldest) = map
                 .iter()
-                .filter(|(_, v)| v.doc.is_none())
+                .filter(|(_, v)| v.doc.is_none() && held.get(v.owner.as_str()) == Some(&most))
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone())
             else {
@@ -1490,9 +1649,9 @@ fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, St
             };
             map.remove(&oldest);
         }
-        map.retain(|_, v| {
-            v.doc.is_some() || now.saturating_sub(v.last_used) < VIEW_IDLE_MS.saturating_mul(12)
-        });
+        if map.len() < before {
+            forget_gone(views, &map);
+        }
         map.insert(vid.clone(), Viewer::new(caller, &token, now, None));
     }
     state.metrics.viewer_pages.fetch_add(1, Ordering::Relaxed);
@@ -1554,6 +1713,7 @@ fn view_of(views: &Views, caller: &Caller, head: &Head, now: u64) -> Result<Foun
         token: v.token.clone(),
         doc: v.doc.clone(),
         kept: v.kept,
+        rest: v.first_sent == Some(v.seq),
     })
 }
 
@@ -1567,6 +1727,8 @@ struct Found {
     token: String,
     doc: Option<DocView>,
     kept: Option<Return>,
+    /// The page shown was sent: the other pages and the checks are next.
+    rest: bool,
 }
 
 impl Viewer {
@@ -1578,6 +1740,7 @@ impl Viewer {
             seq: 0,
             turn: Arc::default(),
             pending: false,
+            first_sent: None,
             source: String::new(),
             last_used: now,
             doc,
@@ -1610,9 +1773,13 @@ struct Built {
     snap: Value,
     assets: AssetMap,
     pending: bool,
+    /// It may be kept: nothing in it is over by itself.
+    lasts: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
+    id: &str,
     s: &Session,
     ix: &Interactions,
     served: &Served,
@@ -1620,8 +1787,14 @@ fn build(
     state: &State,
     doc: bool,
     roles: Option<&ServedRoles>,
+    limits: &SnapshotLimits,
 ) -> Built {
-    let mut snap = s.snapshot_view(ix);
+    let refused = roles.and_then(|r| {
+        let why = s.roles_refused()?;
+        state.roles_refused(id, &r.roles, &why);
+        Some(why)
+    });
+    let mut snap = s.snapshot_view_with(ix, limits);
     s.background_work();
     let assets: HashMap<String, (&'static str, Arc<[u8]>)> = s
         .snapshot_assets()
@@ -1633,6 +1806,7 @@ fn build(
         .take(bicraft_view::MAX_ASSETS)
         .collect();
     let pending = data_pending(&snap);
+    let lasts = !pending && !short_of_memory(&snap);
     rewrite_source(s, &mut snap);
     let file = snap.pointer("/source/path").cloned().unwrap_or(Value::Null);
     if let Some(o) = snap.as_object_mut() {
@@ -1640,7 +1814,7 @@ fn build(
         // document view; `limits`: the server's caps on document views (the UI's tab cap)
         let session = if doc && editor { "view" } else { served.name() };
         let mut view = json!({"role": if editor { "editor" } else { "reader" }, "session": session,
-                              "doc": doc, "limits": limits(state)});
+                              "doc": doc, "limits": self::limits(state)});
         if doc {
             view["file"] = file;
         }
@@ -1653,6 +1827,13 @@ fn build(
         // the reader's model roles; the saved file holds every row, so it is not offered
         if let Some(r) = roles {
             view["model_roles"] = json!(r.roles);
+            // said once, over a report without its pages, rather than in each visual
+            if let Some(why) = refused {
+                view["roles_refused"] = json!(why);
+                if let Some(pages) = o.get_mut("report").and_then(|r| r.get_mut("pages")) {
+                    *pages = json!([]);
+                }
+            }
             if let Some(src) = o.get_mut("source").and_then(Value::as_object_mut) {
                 src.insert(
                     "download".into(),
@@ -1667,6 +1848,28 @@ fn build(
         snap,
         assets: Arc::new(assets),
         pending,
+        lasts,
+    }
+}
+
+/// Drops what is kept for views that are gone: the images no view's snapshot refers to, and the
+/// serialized snapshots of closed views (`map`: the workspace's views, locked).
+fn forget_gone(views: &Views, map: &HashMap<String, Viewer>) {
+    let shown: HashSet<&str> = map.values().map(|v| v.source.as_str()).collect();
+    views
+        .assets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|source, _| shown.contains(source.as_str()));
+    let mut kept = views.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<String> = kept
+        .by_view
+        .keys()
+        .filter(|k| !map.contains_key(*k))
+        .cloned()
+        .collect();
+    for vid in gone {
+        kept.drop_view(&vid);
     }
 }
 
@@ -1675,7 +1878,9 @@ fn build(
 /// of an imported file left out) and the
 /// conditions of the filter cards the author hid from readers. A frame (`embed`) shows its report to people the workspace
 /// does not know, so it gets no text of how the model is made either: DAX, M, roles and their
-/// filters, saved queries and scripts.
+/// filters, saved queries and scripts, nor the name of what lies outside its file: the service a
+/// thin report's model is on, the sources its rows are read from, the folder's other reports its
+/// visuals drill through to.
 fn readers_part(snap: &mut Value, embed: bool) {
     if let Some(o) = snap.as_object_mut() {
         for k in ["last_command", "recovery", "import"] {
@@ -1691,6 +1896,27 @@ fn readers_part(snap: &mut Value, embed: bool) {
     }
     if !embed {
         return;
+    }
+    if let Some(live) = snap.pointer_mut("/source/live_connection") {
+        *live = Value::Null;
+    }
+    if let Some(error) = snap.get_mut("model_error").filter(|e| !e.is_null()) {
+        *error = json!("the report's model cannot be read here");
+    }
+    if let Some(report) = snap.get_mut("report") {
+        for page in items(report, "pages") {
+            for visual in items(page, "visuals") {
+                let Some(o) = visual.get_mut("interaction").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if let Some(list) = o.get_mut("drillthrough").and_then(Value::as_array_mut) {
+                    list.retain(|t| t.get("report").is_none_or(Value::is_null));
+                    if list.is_empty() {
+                        o.remove("drillthrough");
+                    }
+                }
+            }
+        }
     }
     for k in ["dax_queries", "tmdl_scripts"] {
         clear(snap.get_mut(k), &["tabs"]);
@@ -1712,6 +1938,10 @@ fn readers_part(snap: &mut Value, embed: bool) {
             "data_sources",
         ],
     );
+    // when the rows were read, as under model roles (kept_data.rs)
+    if let Some(state) = model.get_mut("data_state") {
+        *state = json!({"read_at": state.get("read_at")});
+    }
     for table in items(model, "tables") {
         for (list, texts) in [
             ("measures", &["expression"][..]),
@@ -1780,6 +2010,29 @@ fn shown_state(result: &mut Value) {
     }
 }
 
+/// See records tells a reader how many filters it applied and left out, not what they say: a
+/// condition may be a card the author hid from readers, or a formula of the model.
+pub(super) fn readers_records(records: &mut Value) {
+    if let Some(query) = records.get_mut("query") {
+        *query = json!("");
+    }
+    for k in ["filters", "not_applied"] {
+        for text in items(records, k) {
+            *text = json!("");
+        }
+    }
+}
+
+/// Whether `action` is about another report of the workspace: a drillthrough to one, or the arrival
+/// of one from there.
+fn leaves_the_report(action: &Value) -> bool {
+    match action.get("action").and_then(Value::as_str) {
+        Some("drillthrough") => action.get("report").is_some_and(|r| !r.is_null()),
+        Some("drillthrough_apply") => true,
+        _ => false,
+    }
+}
+
 /// The workspace-relative path of the file `s` has open.
 fn source_file(s: &Session) -> Option<String> {
     let root = s.server_config()?.root();
@@ -1822,6 +2075,30 @@ fn source_key(served: &Served, snap: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default();
     format!("{}:{path}", served.name())
+}
+
+/// A reader waiting for an answer: once their connection is closed, their place in line is left and
+/// the visuals evaluated for them stop ([`super::departures`]).
+struct Attended {
+    watch: Option<super::departures::Watch>,
+    _cancel: Option<bicraft_engine::CancelScope>,
+}
+
+impl Attended {
+    fn new(state: &State, caller: &Caller, stream: &Conn) -> Self {
+        let watch = state.departures.watch(stream);
+        let gone = watch.as_ref().map(|w| Arc::clone(&w.gone));
+        super::rwgate::set_caller(super::rwgate::Caller::named(&caller.key, gone.clone()));
+        Attended {
+            watch,
+            _cancel: gone.map(bicraft_engine::cancel_with),
+        }
+    }
+
+    /// The reader left: what was evaluated for them may be cut short, and nobody is to be given it.
+    fn left(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.gone.load(Ordering::SeqCst))
+    }
 }
 
 /// Runs `f` on the session `caller` views: the editor session for an editor, the read view for
@@ -1877,8 +2154,16 @@ fn state_route(
         mut seq,
         doc,
         kept,
+        rest,
         ..
     } = view_of(views, caller, head, state.now_ms())?;
+    let reader = Attended::new(state, caller, stream);
+    // the page shown first; what it left is computed when the stream asks again
+    let first = SnapshotLimits {
+        shown_page_only: !rest,
+        validate: rest,
+        ..SnapshotLimits::default()
+    };
     let mut back = None;
     let editor = match &doc {
         Some(DocView::Edit(_)) => true,
@@ -1893,6 +2178,8 @@ fn state_route(
             .auth
             .as_ref()
             .is_some_and(|a| a.embed_key().is_some());
+    // Undo and Redo are offered for the caller's own steps
+    let _author = bicraft_engine::author(Some(&caller.key));
     // the view's kept snapshot while nothing it shows changed, with the last command now; else
     // a new one
     let (answer, served) = on_view(state, views, caller, id, dir, &doc, |s, served| {
@@ -1902,6 +2189,7 @@ fn state_route(
         }
         let key = s.snapshot_stamp().map(|stamp| SnapKey {
             stamp,
+            minute: s.snapshot_minute(&ix),
             seq,
             served: served.name(),
             editor,
@@ -1925,6 +2213,7 @@ fn state_route(
             }
             None => {
                 let built = build(
+                    id,
                     s,
                     &ix,
                     served,
@@ -1932,6 +2221,7 @@ fn state_route(
                     state,
                     doc.is_some(),
                     caller.roles.as_ref(),
+                    &first,
                 );
                 // kept only when nothing moved while it was built (a shared call starting the
                 // Performance analyzer, midnight)
@@ -1941,6 +2231,10 @@ fn state_route(
         }
     })
     .map_err(|e| view_error(state, e))?;
+    if reader.left() {
+        return Ok(Done::Cancelled);
+    }
+    drop(reader);
     let (bytes, source, assets, pending) = match answer {
         Answer::Kept(hit, last) => {
             state
@@ -1988,7 +2282,7 @@ fn state_route(
                 Some((before, last, after)) => {
                     let bytes = [&before[..], &last, &after[..]].concat();
                     // visuals still waiting for their data are asked for again
-                    if let Some(key) = key.filter(|_| !built.pending) {
+                    if let Some(key) = key.filter(|_| built.lasts) {
                         let kept = Kept {
                             key,
                             head: before.into(),
@@ -2010,27 +2304,27 @@ fn state_route(
             (bytes, source, built.assets, built.pending)
         }
     };
-    views
-        .assets
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(source.clone(), assets);
-    if let Some(v) = views
-        .viewers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&vid)
     {
-        v.pending = pending;
-        v.source = source;
-        // (another request of the view may have looked meanwhile)
-        if let Some(restored) = back.filter(|_| v.kept == Some(Return::Awaited)) {
-            v.kept = Some(Return::Done(restored));
-            if restored {
-                v.ix = ix;
-                v.seq = seq;
+        let mut map = views.viewers.lock().unwrap_or_else(|e| e.into_inner());
+        views
+            .assets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(source.clone(), assets);
+        if let Some(v) = map.get_mut(&vid) {
+            v.pending = pending;
+            v.first_sent = Some(seq);
+            v.source = source;
+            // (another request of the view may have looked meanwhile)
+            if let Some(restored) = back.filter(|_| v.kept == Some(Return::Awaited)) {
+                v.kept = Some(Return::Done(restored));
+                if restored {
+                    v.ix = ix;
+                    v.seq = seq;
+                }
             }
         }
+        forget_gone(views, &map);
     }
     let _ = bicraft_http::write_response(
         stream,
@@ -2048,6 +2342,8 @@ fn events(
     views: &Views,
     caller: &Caller,
     head: &Head,
+    id: &str,
+    peer: IpAddr,
 ) -> Result<Done, Reject> {
     let Found { vid, doc, .. } = view_of(views, caller, head, state.now_ms())?;
     let doc = doc.is_some();
@@ -2055,6 +2351,16 @@ fn events(
     let Some(_slot) = bicraft_http::Slot::acquire(&state.viewer_streams, cap) else {
         return Err(busy(state, "too many viewer streams; try again"));
     };
+    // a page holds its stream for as long as it is open: readers behind one proxy would fill the
+    // cap of its address and leave no connection for their requests, so a stream counts for its
+    // reader instead
+    let Some(_own) = StreamsOf::enter(views, caller) else {
+        return Err(busy(
+            state,
+            "you have too many pages of this workspace open; close one",
+        ));
+    };
+    let _address = state.conns.exempt(peer);
     // a document view with an open stream is in use (never idle-closed)
     let _open = StreamOpen::enter(views, &vid);
     if bicraft_http::write_sse_head(stream, &[("X-Accel-Buffering", "no")]).is_err() {
@@ -2066,8 +2372,9 @@ fn events(
     let mut last_write = Instant::now();
     let mut counter: u64 = 0;
     let mut ws_seq = views.seq();
+    let lasts = Lasts::new(state, caller, id);
     loop {
-        if state.stop.load(Ordering::SeqCst) || state.draining.load(Ordering::SeqCst) {
+        if state.stop.load(Ordering::SeqCst) || state.draining.load(Ordering::SeqCst) || !lasts.check() {
             break;
         }
         // an embed token's stream ends with the token: the frame asks again, with its renewed
@@ -2120,6 +2427,76 @@ fn events(
     Ok(Done::Answered)
 }
 
+/// An open stream's look at its caller, every [`STREAM_RECHECK`] ([`still_in`]): what let it in may end
+/// while the page sends nothing.
+struct Lasts<'a> {
+    state: &'a State,
+    caller: &'a Caller,
+    id: &'a str,
+    opened: Instant,
+    checked: std::cell::Cell<Instant>,
+}
+
+impl<'a> Lasts<'a> {
+    fn new(state: &'a State, caller: &'a Caller, id: &'a str) -> Self {
+        let now = Instant::now();
+        Lasts {
+            state,
+            caller,
+            id,
+            opened: now,
+            checked: std::cell::Cell::new(now),
+        }
+    }
+
+    fn check(&self) -> bool {
+        if self.checked.get().elapsed() < STREAM_RECHECK {
+            return true;
+        }
+        self.checked.set(Instant::now());
+        still_in(self.state, self.caller, self.id, self.opened.elapsed())
+    }
+}
+
+/// Event streams one signed-in reader, or one embed token, may hold on a workspace (without
+/// authentication every caller is the same one: only the total is capped).
+const MAX_STREAMS_PER_READER: usize = 32;
+
+/// An event stream counted for its reader while it is open.
+struct StreamsOf<'a> {
+    views: &'a Views,
+    reader: Option<String>,
+}
+
+impl<'a> StreamsOf<'a> {
+    fn enter(views: &'a Views, caller: &Caller) -> Option<Self> {
+        let known = caller.signed_in || caller.embed.is_some();
+        let reader = known.then(|| caller.key.clone());
+        if let Some(who) = &reader {
+            let mut map = views.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let n = map.entry(who.clone()).or_insert(0);
+            if *n >= MAX_STREAMS_PER_READER {
+                return None;
+            }
+            *n = n.saturating_add(1);
+        }
+        Some(StreamsOf { views, reader })
+    }
+}
+
+impl Drop for StreamsOf<'_> {
+    fn drop(&mut self) {
+        let Some(who) = self.reader.take() else { return };
+        let mut map = self.views.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&who) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&who);
+            }
+        }
+    }
+}
+
 /// Pages drawn (in high contrast, or report-page tooltips) kept per workspace (each view asks
 /// again for a new snapshot).
 const KEEP_DRAWN: usize = 16;
@@ -2162,8 +2539,10 @@ fn contrast(
         Some(DocView::Read(_)) => false,
         None => caller.access >= Access::Editor,
     };
+    let reader = Attended::new(state, caller, stream);
     let (built, _) = on_view(state, views, caller, id, dir, &doc, |s, served| {
         build(
+            id,
             s,
             &ix,
             served,
@@ -2171,9 +2550,17 @@ fn contrast(
             state,
             doc.is_some(),
             caller.roles.as_ref(),
+            &SnapshotLimits {
+                validate: false,
+                ..SnapshotLimits::default()
+            },
         )
     })
     .map_err(|e| view_error(state, e))?;
+    if reader.left() {
+        return Ok(Done::Cancelled);
+    }
+    drop(reader);
     let assets: HashMap<String, Arc<[u8]>> = built
         .assets
         .iter()
@@ -2356,6 +2743,15 @@ fn interact(
             );
         }
     };
+    // a frame shows one file: nothing is said of the others, not even whether they exist
+    if caller.embed.is_some() && leaves_the_report(&action) {
+        super::reqlog::error("forbidden");
+        return reply(
+            stream,
+            Status::Forbidden,
+            json!({"ok": false, "error": "an embed token opens its own report only"}),
+        );
+    }
     if bicraft_engine::is_view_export(&action) {
         // a frame exports only what its token allows, whatever the page shows
         let name = action.get("action").and_then(Value::as_str).unwrap_or_default();
@@ -2372,14 +2768,23 @@ fn interact(
             Some(DocView::Read(_)) => true,
             None => caller.access < Access::Editor,
         };
+        let waiting = Attended::new(state, caller, stream);
         let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
-            let (cmd, params) = bicraft_engine::view_export_request(&action)?;
+            let (cmd, mut params) = bicraft_engine::view_export_request(&action)?;
+            // a token without the visuals' data gives no chart's values in the PDF either
+            if cmd == "report.export_pdf" && caller.embed_exports.is_some_and(|x| !x.data) {
+                params["data_tables"] = json!(false);
+            }
             if reader {
                 s.view_export_check(cmd, &params)?;
             }
             s.export_view(&ix, cmd, &params)
         })
         .map_err(|e| view_error(state, e))?;
+        if waiting.left() {
+            return Ok(Done::Cancelled);
+        }
+        drop(waiting);
         state.metrics.viewer_interactions.fetch_add(1, Ordering::Relaxed);
         let offered = result.and_then(|e| {
             let mut result = e.result;
@@ -2410,6 +2815,8 @@ fn interact(
     if !read {
         Found { ix, kept, .. } = view_of(views, caller, head, state.now_ms())?;
     }
+    // (a click is applied whether its reader stays or not: it evaluates next to nothing)
+    let waiting = read.then(|| Attended::new(state, caller, stream));
     let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
         let mut kept = kept;
         if kept == Some(Return::Awaited)
@@ -2429,10 +2836,21 @@ fn interact(
         (r, ix, kept)
     })
     .map_err(|e| view_error(state, e))?;
+    if waiting.as_ref().is_some_and(Attended::left) {
+        return Ok(Done::Cancelled);
+    }
+    drop(waiting);
     let (result, ix, kept) = result;
     state.metrics.viewer_interactions.fetch_add(1, Ordering::Relaxed);
     match result {
-        Ok(v) if read => reply(stream, Status::Ok, json!({"ok": true, "result": v})),
+        Ok(mut v) if read => {
+            if caller.access < Access::Editor
+                && let Some(records) = v.get_mut("records")
+            {
+                readers_records(records);
+            }
+            reply(stream, Status::Ok, json!({"ok": true, "result": v}))
+        }
         Ok(mut v) => {
             if caller.access < Access::Editor {
                 shown_state(&mut v);
@@ -2466,8 +2884,11 @@ fn interact(
 const DOWNLOAD_ROUTE: &str = "/api/download/";
 /// How long an export stays offered.
 const DOWNLOAD_TTL: Duration = Duration::from_secs(600);
-/// Exports offered at most per workspace, and their bytes at most (the oldest go first).
-const MAX_DOWNLOADS: usize = 8;
+/// Exports offered at most per workspace, and their bytes at most (the oldest of the identity that
+/// has the most go first).
+const MAX_DOWNLOADS: usize = 256;
+/// Exports offered at most to one view.
+const MAX_VIEW_DOWNLOADS: usize = 8;
 const MAX_DOWNLOAD_TOTAL: usize = 128 << 20;
 
 /// A file an export of a view made, offered to that view only.
@@ -2505,8 +2926,18 @@ fn offer(views: &Views, vid: &str, caller: &Caller, name: &str, bytes: Vec<u8>) 
             .fold(bytes.len(), usize::saturating_add);
         list.len() < MAX_DOWNLOADS && total <= MAX_DOWNLOAD_TOTAL
     };
+    // this view's oldest make room first, whatever the others exported meanwhile
+    let mine = list.iter().filter(|d| d.vid == vid).count();
+    if mine >= MAX_VIEW_DOWNLOADS
+        && let Some(oldest) = list.iter().position(|d| d.vid == vid)
+    {
+        list.remove(oldest);
+    }
     while !list.is_empty() && !fits(&list) {
-        list.remove(0);
+        let of = |d: &Offered| list.iter().filter(|x| x.owner == d.owner).count();
+        let most = list.iter().map(of).max();
+        let at = list.iter().position(|d| Some(of(d)) == most).unwrap_or(0);
+        list.remove(at);
     }
     list.push(Offered {
         id: id.clone(),
@@ -2617,6 +3048,8 @@ fn doc_params(
     rest: Vec<u8>,
     host: &str,
 ) -> Result<Option<Value>, Reject> {
+    // a view without a body too: made from another site, they would take the caller's room
+    origin_checks(state, head, host).map_err(|why| err(Status::Forbidden, why))?;
     let length = head.content_length.unwrap_or(0);
     if length == 0 {
         return Ok(None);
@@ -2632,7 +3065,6 @@ fn doc_params(
     if length > MAX_SESSION_BODY {
         return Err(err(Status::PayloadTooLarge, "the body is too large"));
     }
-    origin_checks(state, head, host).map_err(|why| err(Status::Forbidden, why))?;
     let body = bicraft_http::read_body(stream, rest, length, state.config.body_deadline)
         .map_err(|status| err(status, status.line()))?;
     let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&body) else {
@@ -2803,10 +3235,7 @@ fn new_doc_view(
         return Err(err(Status::InternalError, "the random generator failed"));
     };
     let doc = if caller.access >= Access::Editor {
-        let mut s = state
-            .config
-            .session(dir)
-            .map_err(|e| err(Status::InternalError, &e))?;
+        let mut s = state.session(dir).map_err(|e| err(Status::InternalError, &e))?;
         s.set_secured_gauge(state.metrics.secured_gauge(id));
         // revisions never repeat: an `expected_revision` of another session never matches
         s.revision = state.revision_floor(&format!("{id}/{vid}"));
@@ -2814,7 +3243,7 @@ fn new_doc_view(
         s.set_recovery(state.recovery_config(id, Some(&caller.key)));
         spec.apply_result(&mut s)
             .map_err(|e| err(Status::Conflict, &format!("the file cannot be opened: {e}")))?;
-        let w = Workspace::new(s, state.config.max_concurrent_reads, state.now_ms());
+        let w = Workspace::new(s, &state.config, state.now_ms());
         {
             let g = w.session.read(None);
             views.note(&w.file_seen, &g, true);
@@ -2847,6 +3276,14 @@ fn new_doc_view(
     Ok((vid, token, file))
 }
 
+/// Takes view `vid` out, and what was kept for it.
+fn remove_view(views: &Views, vid: &str) -> Option<Viewer> {
+    let mut map = views.viewers.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = map.remove(vid);
+    forget_gone(views, &map);
+    gone
+}
+
 /// `POST …/api/close?v=<view>`: the view goes now (a document view's session with it, unsaved
 /// edits lost: the window asks first). Answers `{"ok": true}`.
 fn close_view(
@@ -2861,16 +3298,7 @@ fn close_view(
     if let Err(why) = same_origin(state, head, host, &found.token) {
         return Err(err(Status::Forbidden, why));
     }
-    let gone = views
-        .viewers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&found.vid);
-    views
-        .assets
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&format!("view:{}", found.vid));
+    let gone = remove_view(views, &found.vid);
     // its session goes outside the lock
     drop(gone);
     views.wake();
@@ -2910,19 +3338,17 @@ pub(super) fn purge_doc_views(state: &State, id: &str, views: &Views) {
                 (quiet && unused >= idle.saturating_mul(4)).then(|| (k.clone(), true))
             })
             .collect();
-        expired
+        let gone: Vec<(String, Viewer, bool)> = expired
             .into_iter()
             .filter_map(|(k, dirty)| map.remove(&k).map(|v| (k, v, dirty)))
-            .collect()
+            .collect();
+        if !gone.is_empty() {
+            forget_gone(views, &map);
+        }
+        gone
     };
     if gone.is_empty() {
         return;
-    }
-    {
-        let mut assets = views.assets.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, _, _) in &gone {
-            assets.remove(&format!("view:{k}"));
-        }
     }
     let lost = gone.iter().filter(|(_, _, dirty)| *dirty).count();
     if lost > 0 {
@@ -3139,6 +3565,7 @@ fn control(
     head: &Head,
     body: Vec<u8>,
     host: &str,
+    id: &str,
     rest: &str,
 ) -> Result<Done, Reject> {
     let answer = |stream: &mut Conn, status: Status, error: &str| {
@@ -3256,7 +3683,10 @@ fn control(
             let Some(_slot) = bicraft_http::Slot::acquire(&state.viewer_streams, cap) else {
                 return Err(busy(state, "too many viewer streams; try again"));
             };
-            let stopped = || state.stop.load(Ordering::SeqCst) || state.draining.load(Ordering::SeqCst);
+            let lasts = Lasts::new(state, caller, id);
+            let stopped = || {
+                state.stop.load(Ordering::SeqCst) || state.draining.load(Ordering::SeqCst) || !lasts.check()
+            };
             relay.events(stream, Some(&found.vid), &stopped);
             Ok(Done::Answered)
         }
@@ -3380,11 +3810,13 @@ fn login(
             "this server has no authentication: open the viewer page directly",
         ));
     };
+    // an auth proxy's cookie signs a request another site makes: its links would push out the caller's
+    origin_checks(state, head, host).map_err(|why| err(Status::Forbidden, why))?;
     // credentials only (never the cookie: a login cannot extend itself)
     let base = public_base(state, auth, host);
     state.admit_peer(peer).map_err(Reject::for_files)?;
-    let identity = auth
-        .authenticate_with(
+    let (identity, session) = auth
+        .authenticate_session(
             peer,
             super::client_cert(),
             |n| head.header(n),
@@ -3410,14 +3842,13 @@ fn login(
         ));
     }
     // a token identity's login is bound to the token's secret ([`current_identity`])
-    let credential = (identity.source == bicraft_auth::Source::Token)
-        .then(|| head.header("authorization").and_then(bicraft_auth::bearer_hash))
-        .flatten();
+    let credential = token_hash(&identity, head);
     let code = bicraft_auth::tokens::random_hex(32).map_err(|e| err(Status::InternalError, &e))?;
     {
         let now = Instant::now();
         let mut logins = state.logins.lock().unwrap_or_else(|e| e.into_inner());
         logins.purge(now);
+        logins.code_room(&identity);
         if logins.codes.len() >= MAX_CODES {
             return Err(busy(state, "too many pending logins; try again in a minute"));
         }
@@ -3427,6 +3858,7 @@ fn login(
                 identity,
                 workspace: id.to_string(),
                 credential,
+                session,
                 expires: now.checked_add(CODE_TTL).unwrap_or(now),
             },
         );
@@ -3481,11 +3913,17 @@ fn redeem(
             .remove(&bicraft_auth::tokens::digest(code))
             .filter(|p| p.expires > now && p.workspace == id)
             .ok_or_else(invalid)?;
-        let current = current_identity(auth, &pending.identity, pending.credential);
+        let current = current_identity(
+            auth,
+            &pending.identity,
+            pending.credential,
+            pending.session.as_ref(),
+        );
         if current.is_none_or(|current| auth.access(&current, id).is_none()) {
             return Err(invalid());
         }
         logins.purge(now);
+        logins.login_room(&pending.identity);
         if logins.sessions.len() >= MAX_LOGINS {
             return Err(busy(state, "too many viewer logins; try again later"));
         }
@@ -3495,6 +3933,7 @@ fn redeem(
                 identity: pending.identity,
                 workspace: id.to_string(),
                 credential: pending.credential,
+                session: pending.session,
                 expires: now.checked_add(LOGIN_TTL).unwrap_or(now),
                 idle_until: now.checked_add(LOGIN_IDLE).unwrap_or(now),
             },
@@ -3525,7 +3964,7 @@ fn redeem(
 
 /// `POST …/api/logout?v=<view>` (the view's token, same-origin checks): ends the login this
 /// browser's cookie names and clears the cookie. With `{"all": true}`, an owner ends every
-/// browser login of the workspace (403 for anyone else). Answers `{"ok": true, "ended": n}`:
+/// browser login of the workspace, the links not opened yet included (403 for anyone else). Answers `{"ok": true, "ended": n}`:
 /// `ended` is 0 when the caller signed in another way (an auth proxy's headers, a bearer
 /// token), whose session belongs to that provider.
 #[allow(clippy::too_many_arguments)]
@@ -3574,6 +4013,7 @@ fn logout(
         let before = logins.sessions.len();
         if all {
             logins.sessions.retain(|_, l| l.workspace != id);
+            logins.codes.retain(|_, p| p.workspace != id);
         } else if let Some(value) = cookie(head).filter(|v| hex64(v)) {
             let key = bicraft_auth::tokens::digest(value);
             if logins.sessions.get(&key).is_some_and(|l| l.workspace == id) {
@@ -3587,11 +4027,7 @@ fn logout(
         ended
     };
     // the page's own view goes too (its session outside the lock)
-    let gone = views
-        .viewers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&found.vid);
+    let gone = remove_view(views, &found.vid);
     drop(gone);
     views.wake();
     let secure = if expected_origin(state, host).starts_with("https://") {
@@ -3606,6 +4042,74 @@ fn logout(
         "application/json; charset=utf-8",
         &[("Cache-Control", "no-store"), ("Set-Cookie", clear.as_str())],
         json!({"ok": true, "ended": ended}).to_string().as_bytes(),
+    );
+    Ok(Done::Answered)
+}
+
+/// `POST /oidc/backchannel-logout`, a form with `logout_token`: an OIDC provider says that a
+/// session ended (OpenID Connect Back-Channel Logout 1.0, §2.5 to §2.8). The browser logins and
+/// the login links made with that session's tokens end. 200 once done, whether there were some or
+/// not; 400 for a token that is refused; 404 when no issuer's logouts are taken.
+pub(super) fn backchannel_logout(
+    stream: &mut Conn,
+    peer: IpAddr,
+    state: &State,
+    head: &Head,
+    rest: Vec<u8>,
+) -> Result<Done, Reject> {
+    let Some(auth) = state.config.auth.as_ref().filter(|a| a.takes_logouts()) else {
+        bicraft_http::respond_status(stream, Status::NotFound, &[]);
+        return Ok(Done::Answered);
+    };
+    if head.method != "POST" {
+        bicraft_http::respond_status(stream, Status::MethodNotAllowed, &[("Allow", "POST")]);
+        return Ok(Done::Answered);
+    }
+    state.admit_peer(peer).map_err(Reject::for_files)?;
+    let length = head.content_length.unwrap_or(0);
+    if length > MAX_LOGOUT_BODY {
+        return Err(err(Status::PayloadTooLarge, "the body is too large"));
+    }
+    let body = bicraft_http::read_body(stream, rest, length, state.config.body_deadline)
+        .map_err(|status| err(status, status.line()))?;
+    let token = bicraft_auth::signin::pairs(&String::from_utf8_lossy(&body))
+        .into_iter()
+        .find_map(|(k, v)| (k == "logout_token").then_some(v))
+        .unwrap_or_default();
+    let (status, answer) = match auth.logout(&token) {
+        Ok(ended) => {
+            let now = Instant::now();
+            let mut logins = state.logins.lock().unwrap_or_else(|e| e.into_inner());
+            let before = logins.sessions.len();
+            let ends = |s: &Option<ProviderSession>| s.as_ref().is_some_and(|s| ended.ends(s));
+            logins.codes.retain(|_, p| !ends(&p.session));
+            logins.sessions.retain(|_, l| !ends(&l.session));
+            let gone = before.saturating_sub(logins.sessions.len());
+            if gone > 0 {
+                persist_logins(state, &mut logins, now, true);
+            }
+            drop(logins);
+            state.log(
+                "info",
+                "viewer",
+                &format!("bicraft serve: a sign-out at the provider ended {gone} viewer login(s)"),
+            );
+            (Status::Ok, json!({}))
+        }
+        Err(why) => {
+            state.auth_failed(peer);
+            (
+                Status::BadRequest,
+                json!({"error": "invalid_request", "error_description": why}),
+            )
+        }
+    };
+    let _ = bicraft_http::write_response(
+        stream,
+        status,
+        "application/json",
+        &[("Cache-Control", "no-store")],
+        answer.to_string().as_bytes(),
     );
     Ok(Done::Answered)
 }
@@ -3681,6 +4185,124 @@ mod tests {
         .unwrap();
         assert_eq!(cookie(&head), Some("abc"));
         assert!(hex64(&"a".repeat(64)) && !hex64(&"A".repeat(64)) && !hex64("ab"));
+    }
+
+    /// A thin report says where its model is published to those who sign in, not to a frame.
+    #[test]
+    fn a_frame_is_not_told_where_a_thin_reports_model_is() {
+        let thin = json!({
+            "source": {"kind": "package", "live_connection": {"data_source": "workspace-of-hr", "catalog": "Pay"}},
+            "model_error": "the model is a live connection to workspace-of-hr",
+            "report": {"pages": []},
+        });
+        for (frame, told) in [(false, true), (true, false)] {
+            let mut snap = thin.clone();
+            readers_part(&mut snap, frame);
+            assert_eq!(snap.to_string().contains("workspace-of-hr"), told, "{snap}");
+            // it still says that there is no model
+            assert!(snap["model_error"].is_string());
+        }
+    }
+
+    fn caller(key: &str) -> Caller {
+        Caller {
+            key: key.into(),
+            access: Access::Reader,
+            roles: None,
+            embed: None,
+            embed_scope: None,
+            embed_expires: None,
+            embed_exports: None,
+            signed_in: true,
+            held: None,
+        }
+    }
+
+    /// A server that runs for weeks keeps nothing for the views that closed or moved to another file.
+    #[test]
+    fn what_was_kept_for_a_view_goes_with_it() {
+        let views = Views::new();
+        for (vid, source) in [("one", "editor:a.pbip"), ("two", "copy:b.pbip")] {
+            let mut v = Viewer::new(&caller("rd"), "t", 0, None);
+            v.source = source.into();
+            views.viewers.lock().unwrap().insert(vid.into(), v);
+            views
+                .assets
+                .lock()
+                .unwrap()
+                .insert(source.into(), AssetMap::default());
+            let kept = Kept {
+                key: SnapKey {
+                    stamp: Session::new().snapshot_stamp().unwrap(),
+                    minute: None,
+                    seq: 0,
+                    served: "copy",
+                    editor: false,
+                    embed_admin: false,
+                    embed_exports: None,
+                    doc: false,
+                    roles: None,
+                },
+                head: Arc::from(&b"{"[..]),
+                tail: Arc::from(&b"}"[..]),
+                source: source.into(),
+                assets: AssetMap::default(),
+                used: 0,
+            };
+            views.kept.lock().unwrap().keep(vid, kept);
+        }
+        assert!(remove_view(&views, "two").is_some());
+        let sources: Vec<String> = views.assets.lock().unwrap().keys().cloned().collect();
+        assert_eq!(sources, ["editor:a.pbip"]);
+        let kept: Vec<String> = views.kept.lock().unwrap().by_view.keys().cloned().collect();
+        assert_eq!(kept, ["one"]);
+    }
+
+    /// One identity's exports push out its own, not the one another waits for.
+    #[test]
+    fn one_identitys_exports_leave_the_others_offered() {
+        let views = Views::new();
+        let make = |view: &str, who: &str| offer(&views, view, &caller(who), "a.csv", b"x".to_vec()).unwrap();
+        make("v", "other");
+        // from as many views: one view's exports push out its own first
+        for i in 0..MAX_DOWNLOADS * 2 {
+            make(&format!("v{i}"), "busy");
+        }
+        let list = views.downloads.lock().unwrap();
+        assert_eq!(list.len(), MAX_DOWNLOADS);
+        assert_eq!(list.iter().filter(|d| d.owner == "other").count(), 1);
+    }
+
+    /// A proxy's headers say who asks at each request: a stream opened with them does not stand for
+    /// them for ever.
+    #[test]
+    fn a_stream_only_a_request_can_check_ends_after_a_while() {
+        let dir = crate::tempdir::TempDir::new("viewer-stream-life");
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        let mut c = bicraft_auth::AuthConfig::default();
+        c.merge_json(
+            &json!({"proxy": {"trusted": ["127.0.0.1/32"]},
+                    "acl": [{"subject": "user:ana", "workspaces": ["a"], "access": "reader"}]}),
+            Path::new("."),
+        )
+        .unwrap();
+        let config = crate::HttpConfig {
+            auth: Some(Arc::new(Authenticator::new(c).unwrap())),
+            ..crate::HttpConfig::default()
+        };
+        let server = crate::HttpServer::start("127.0.0.1:0".parse().unwrap(), dir.path(), config).unwrap();
+        let head = bicraft_http::parse_head(
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-User: ana\r\n\r\n",
+            &bicraft_http::Limits::default(),
+            &[],
+        )
+        .unwrap();
+        let peer = "127.0.0.1".parse().unwrap();
+        let ana = authenticate(&server.state, peer, &head, "127.0.0.1", "a", false)
+            .ok()
+            .unwrap();
+        assert!(still_in(&server.state, &ana, "a", Duration::from_secs(60)));
+        assert!(!still_in(&server.state, &ana, "a", STREAM_LIFE));
     }
 
     #[test]

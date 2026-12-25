@@ -321,7 +321,7 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
             });
         if matches!(d.kind, "decimal" | "percentage" | "currency" | "scientific") {
             ui.horizontal(|ui| {
-                let name = l.t("Decimal places", "Nombre de décimales");
+                let name = l.t("Decimal places", "Décimales");
                 ui.label(RichText::new(name).small());
                 let r = ui.add(egui::DragValue::new(&mut d.decimals).range(0..=15));
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, name));

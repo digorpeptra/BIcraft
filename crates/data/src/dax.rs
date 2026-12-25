@@ -13,9 +13,9 @@
 //! Values are literals: numbers, strings, `TRUE`/`FALSE` (with or without
 //! `()`), `BLANK()`, `DATE(y,m,d)`, `TIME(h,m,s)`, `DT"2026-01-05"` and `NAMEOF('T'[C])` (the
 //! text `'T'[C]`, as a field parameter stores it; the reference must name its table). Any other
-//! expression is [`Error::UnsupportedSource`]: bicraft does not evaluate DAX.
+//! expression is [`Error::UnsupportedSource`]: the engine's evaluator computes it.
 
-use crate::value::{self, Coercion};
+use crate::value::{self, Coercion, in_words};
 use crate::{CellValue, ColumnData, DataType, Error, Limits, TableData};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +50,7 @@ fn syntax(line: usize, column: usize, message: impl Into<String>) -> Error {
 
 fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::UnsupportedSource(format!(
-        "DAX expression uses {what}; only literal tables (DATATABLE, table constructors, ROW, CALENDAR over literal dates) load (bicraft does not evaluate DAX)"
+        "DAX expression uses {what}: only literal tables (DATATABLE, table constructors, ROW, CALENDAR over literal dates) are read from their definition; a refresh (model.refresh) computes the others"
     ))
 }
 
@@ -350,7 +350,7 @@ impl Parser<'_> {
                     .checked_neg()
                     .map_or(CellValue::Real(-(n as f64)), CellValue::Int),
                 (_, CellValue::Real(r)) => CellValue::Real(-r),
-                (_, other) => return Err(unsupported(format!("a sign applied to {other:?}"))),
+                (_, other) => return Err(unsupported(format!("a sign before {}", in_words(&other)))),
             },
             Tok::Ident(name) => {
                 let upper = name.to_ascii_uppercase();
@@ -391,7 +391,12 @@ impl Parser<'_> {
             let n = match v {
                 CellValue::Int(n) => n,
                 CellValue::Real(r) => r.trunc() as i64,
-                other => return Err(unsupported(format!("{other:?} as a `{name}` argument"))),
+                other => {
+                    return Err(unsupported(format!(
+                        "{} as a `{name}` argument",
+                        in_words(&other)
+                    )));
+                }
             };
             args.push(n);
             if args.len() > N || self.eat(')') {
@@ -439,7 +444,7 @@ impl Parser<'_> {
         let num = |v: &CellValue| match v {
             CellValue::Int(n) => Ok((*n as f64, true)),
             CellValue::Real(r) if r.is_finite() => Ok((*r, r.fract() == 0.0)),
-            other => Err(unsupported(format!("GENERATESERIES over {other:?}"))),
+            other => Err(unsupported(format!("GENERATESERIES over {}", in_words(other)))),
         };
         let (start, end, step) = match args.as_slice() {
             [a, b] => (num(a)?, num(b)?, (1.0, true)),
@@ -635,7 +640,7 @@ impl Parser<'_> {
                 Ok(d.floor() as i64)
             }
             CellValue::Int(n) if n.unsigned_abs() < 4_000_000 => Ok(*n),
-            other => Err(unsupported(format!("CALENDAR over {other:?}"))),
+            other => Err(unsupported(format!("CALENDAR over {}", in_words(other)))),
         };
         let (a, b) = (day(&start)?, day(&end)?);
         if b < a {

@@ -38,13 +38,14 @@ fn visual_project_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let (insert, menu, new, pack, run) = if lang == "fr-FR" {
+        let (insert, menu, new, pack, create, build) = if lang == "fr-FR" {
             (
                 "Insertion",
                 "Projets de visuel",
                 "Nouveau projet de visuel",
                 "Empaqueter un visuel",
-                "Exécuter",
+                "Créer",
+                "Générer",
             )
         } else {
             (
@@ -52,7 +53,8 @@ fn visual_project_screenshots() {
                 "Visual projects",
                 "New visual project",
                 "Package a visual",
-                "Run",
+                "Create",
+                "Build",
             )
         };
         let mut h = open(&path, lang, dark, insert);
@@ -83,7 +85,7 @@ fn visual_project_screenshots() {
         }
         steps(&mut h);
         save(&mut h, &shots, &format!("vproj-new-{suffix}"));
-        h.get_by_label(run).click();
+        h.get_by_label(create).click();
         wait(&mut h, "the scaffold", answered);
         steps(&mut h);
         save(&mut h, &shots, &format!("vproj-created-{suffix}"));
@@ -101,7 +103,7 @@ fn visual_project_screenshots() {
         if let Some(f) = h.state_mut().form.as_mut() {
             f.input_mut("folder").unwrap().text = project.display().to_string();
         }
-        h.get_by_label(run).click();
+        h.get_by_label(build).click();
         wait(&mut h, "the package", answered);
         steps(&mut h);
         save(&mut h, &shots, &format!("vproj-packed-{suffix}"));

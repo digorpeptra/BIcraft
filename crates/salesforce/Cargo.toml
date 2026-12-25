@@ -15,8 +15,7 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
-bicraft-env.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 bicraft-locale.workspace = true
 serde_json.workspace = true
 # The same blocking HTTP(S) client as crates/bigquery and crates/kusto (rustls with aws-lc-rs,

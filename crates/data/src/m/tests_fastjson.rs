@@ -273,3 +273,130 @@ fn a_document_of_too_many_values_is_the_evaluators() {
     assert!(!compare(json_fast, &q, &opts(10), true));
     assert!(compare(json_fast, &q, &opts(20), false));
 }
+
+/// The columns a query names, over a list or over a line a record: records that lack some or hold objects
+/// and lists in other fields, keys in another order, blank lines and lines cut in two. The same table or
+/// error as the evaluator's, and most of them by the fast path.
+#[test]
+fn columns_named_over_lists_and_lines_load_the_same_by_the_fast_path() {
+    let mut rng = Rng(0x5eed_4321_dcba_0003);
+    let dir = TempDir::new("fastjson-lines");
+    let path = dir.join("data.json");
+    let p = path.to_str().unwrap().replace('"', "\"\"");
+    let (mut taken, mut runs) = ([0; 4], [0; 4]);
+    for case in 0..160 {
+        let keys: Vec<String> = (0..2 + rng.below(6)).map(|i| format!("K{i}")).collect();
+        let damaged = rng.below(8) == 0;
+        let records: Vec<String> = (0..1 + rng.below(60))
+            .map(|_| {
+                let mut fields: Vec<String> = Vec::new();
+                for (i, k) in keys.iter().enumerate() {
+                    // the last key is never asked for
+                    let odd = i + 1 == keys.len() || damaged && rng.below(200) == 0;
+                    match rng.below(6) {
+                        0 => {}
+                        1 if odd => fields.push(format!(
+                            "\"{k}\": {{\"a\": [1, {{\"K0\": 2}}], \"b\": \"}}, {{\"}}"
+                        )),
+                        2 if odd => fields.push(format!("\"{k}\":[]")),
+                        _ => fields.push(format!("\"{k}\":{}", rng.pick(VALUES))),
+                    }
+                }
+                if rng.below(9) == 0 {
+                    fields.reverse();
+                }
+                if rng.below(12) == 0 {
+                    let again = rng.pick(VALUES);
+                    fields.push(format!("\"K0\":{again}"));
+                }
+                format!("{{{}}}", fields.join([",", ", "][rng.below(2)]))
+            })
+            .collect();
+        let form = case % 4;
+        let text = if form < 2 {
+            format!("[{}]", records.join([",", ",\n", " , "][rng.below(3)]))
+        } else {
+            let end = ["\n", "\r\n", "\r"][rng.below(3)];
+            let mut text = records.join(end);
+            match rng.below(if damaged { 6 } else { 2 }) {
+                0 => text.push_str(end),
+                2 => text = text.replacen(end, &format!("{end}{end}"), 1),
+                3 => text = text.replacen(',', &format!(",{end}"), 1),
+                4 => text.push_str(" ["),
+                5 => text = text.replacen('{', "", 1),
+                _ => {}
+            }
+            text
+        };
+        std::fs::write(&path, &text).unwrap();
+        // some of the fields, one no record has, in another order, under other names
+        let mut asked: Vec<String> = keys[..keys.len() - 1].to_vec();
+        if rng.below(3) == 0 {
+            asked.push("None".into());
+        }
+        if rng.below(3) == 0 {
+            asked.rotate_left(1);
+        }
+        let quoted = |names: &[String]| {
+            let names: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+            format!("{{{}}}", names.join(", "))
+        };
+        let (names, table) = if form == 0 {
+            let table = format!(
+                "Table.FromRecords(Json.Document(File.Contents(\"{p}\")), {}, MissingField.UseNull)",
+                quoted(&asked)
+            );
+            (asked, table)
+        } else {
+            let names: Vec<String> = match rng.below(2) {
+                0 => asked.clone(),
+                _ => asked.iter().map(|n| format!("Column1.{n}")).collect(),
+            };
+            let list = "Splitter.SplitByNothing(), null, null, ExtraValues.Error)";
+            let rows = match form {
+                1 => format!("Table.FromList(Json.Document(File.Contents(\"{p}\")), {list}"),
+                2 => format!(
+                    "Table.TransformColumns(Table.FromColumns({{Lines.FromBinary(File.Contents(\"{p}\"), \
+                     null, null, 65001)}}), {{{{\"Column1\", Json.Document}}}})"
+                ),
+                _ => format!(
+                    "Table.TransformColumns(Table.FromList(Lines.FromBinary(File.Contents(\"{p}\")), \
+                     {list}, {{\"Column1\", Json.Document}})"
+                ),
+            };
+            let table = format!(
+                "Table.ExpandRecordColumn({rows}, \"Column1\", {}, {})",
+                quoted(&asked),
+                quoted(&names)
+            );
+            (names, table)
+        };
+        let types: Vec<String> = names
+            .iter()
+            .filter_map(|n| {
+                let ty = rng.pick(TYPES);
+                (rng.below(4) != 0).then(|| format!("{{\"{n}\", {ty}}}"))
+            })
+            .collect();
+        let q = if types.is_empty() {
+            format!("let T = {table} in T")
+        } else {
+            format!(
+                "let T = {table}, Typed = Table.TransformColumnTypes(T, {{{}}}, \"{}\") in Typed",
+                types.join(", "),
+                rng.pick(&["en-US", "fr-FR"])
+            )
+        };
+        let opts = SourceOptions {
+            file_roots: vec![dir.to_path_buf()],
+            strict_errors: rng.below(6) == 0,
+            ..SourceOptions::default()
+        };
+        runs[form] += usize::from(!damaged);
+        taken[form] += usize::from(compare(json_fast, &q, &opts, true) && !damaged);
+    }
+    assert!(
+        taken.iter().zip(&runs).all(|(t, n)| t * 2 > *n),
+        "fast path taken {taken:?} times of {runs:?}"
+    );
+}

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::OnceLock;
 
 use crate::Error;
 use crate::header::{self, Header, bool_field, num_field};
@@ -206,7 +207,65 @@ pub struct Abf<'a> {
     pub(crate) header: Header,
     log: BackupLog,
     pub(crate) files: Vec<FileEntry>,
+    finder: Finder,
     unmatched_log_records: usize,
+}
+
+/// Where the files are by name, read once for all the lookups: a data model has a dozen files a
+/// column, each looked up when the model opens.
+#[derive(Debug, Clone, Default)]
+struct Finder(OnceLock<Places>);
+
+/// Positions in the file list by ASCII lower-cased name.
+#[derive(Debug, Clone, Default)]
+struct Places {
+    /// By logical path, in order.
+    paths: HashMap<String, Vec<usize>>,
+    /// By virtual-directory name: the first.
+    storage: HashMap<String, usize>,
+}
+
+impl Finder {
+    /// The file of `files` (always the same list) that [`Abf::entry`] finds.
+    fn entry<'f>(&self, files: &'f [FileEntry], path: &str) -> Option<&'f FileEntry> {
+        let places = self.0.get_or_init(|| {
+            let mut places = Places::default();
+            for (i, f) in files.iter().enumerate() {
+                #[cfg(test)]
+                NAMES_READ.with(|n| n.set(n.get() + 1));
+                places
+                    .paths
+                    .entry(f.path.to_ascii_lowercase())
+                    .or_default()
+                    .push(i);
+                places
+                    .storage
+                    .entry(f.storage_path.to_ascii_lowercase())
+                    .or_insert(i);
+            }
+            places
+        });
+        let wanted = path.replace('\\', "/");
+        let same = places
+            .paths
+            .get(&wanted.to_ascii_lowercase())
+            .map_or(&[][..], Vec::as_slice);
+        let mut same = same.iter().filter_map(|i| files.get(*i));
+        let first = same.clone().next();
+        same.find(|f| {
+            #[cfg(test)]
+            NAMES_READ.with(|n| n.set(n.get() + 1));
+            f.path == wanted
+        })
+        .or(first)
+        .or_else(|| files.get(*places.storage.get(&path.to_ascii_lowercase())?))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many files' names were read on this thread to find files.
+    pub(crate) static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct DirEntry {
@@ -253,6 +312,7 @@ impl<'a> Abf<'a> {
             header,
             log,
             files,
+            finder: Finder::default(),
             unmatched_log_records,
         })
     }
@@ -273,16 +333,7 @@ impl<'a> Abf<'a> {
     /// Finds a file by logical path (exact, then ASCII case-insensitive with `\` treated as
     /// `/`), then by virtual-directory name.
     pub fn entry(&self, path: &str) -> Option<&FileEntry> {
-        let wanted = path.replace('\\', "/");
-        self.files
-            .iter()
-            .find(|f| f.path == wanted)
-            .or_else(|| self.files.iter().find(|f| f.path.eq_ignore_ascii_case(&wanted)))
-            .or_else(|| {
-                self.files
-                    .iter()
-                    .find(|f| f.storage_path.eq_ignore_ascii_case(path))
-            })
+        self.finder.entry(&self.files, path)
     }
 
     /// The payload of a file, by path as in [`Abf::entry`].
@@ -659,22 +710,18 @@ fn join(
 pub struct StreamedIndex {
     pub header: Header,
     pub log: BackupLog,
+    /// All files, in stream order.
     pub files: Vec<FileEntry>,
+    /// The database's compatibility level, once the caller has read it from
+    /// [`StreamedIndex::database_entry`].
+    pub compatibility_level: Option<u32>,
+    finder: Finder,
 }
 
 impl StreamedIndex {
     /// Finds a file as [`Abf::entry`] does.
     pub fn entry(&self, path: &str) -> Option<&FileEntry> {
-        let wanted = path.replace('\\', "/");
-        self.files
-            .iter()
-            .find(|f| f.path == wanted)
-            .or_else(|| self.files.iter().find(|f| f.path.eq_ignore_ascii_case(&wanted)))
-            .or_else(|| {
-                self.files
-                    .iter()
-                    .find(|f| f.storage_path.eq_ignore_ascii_case(path))
-            })
+        self.finder.entry(&self.files, path)
     }
 
     /// The `metadata.sqlitedb` entry, found by file name (case-insensitive).
@@ -726,6 +773,8 @@ pub fn streamed_index(header: Header, directory: &[u8], log: &[u8]) -> Result<St
         header,
         log: parsed,
         files,
+        compatibility_level: None,
+        finder: Finder::default(),
     })
 }
 

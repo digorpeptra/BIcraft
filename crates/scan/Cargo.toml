@@ -13,6 +13,16 @@ exclude.workspace = true
 bicraft-env.workspace = true
 bicraft-mem.workspace = true
 rayon-core.workspace = true
+bytemuck.workspace = true
+
+[features]
+# What scans read is counted (src/count.rs), for the engine's test of its work
+# (crates/engine/tests/work_counts/). Off in every program: the hooks are then empty.
+count-work = []
+
+# the wider vectors of x86 processors (`src/wide.rs`)
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+fearless_simd.workspace = true
 
 [lints]
 workspace = true

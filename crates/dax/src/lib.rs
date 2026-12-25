@@ -15,6 +15,7 @@ mod binder;
 pub mod deps;
 pub mod format;
 mod functions;
+mod home;
 mod index;
 pub mod info;
 mod lexer;
@@ -35,6 +36,7 @@ pub use functions::{
     Arity, all as all_functions, description as function_description, lookup as lookup_function, signature,
     signature_text,
 };
+pub use home::name_home_table;
 pub use index::ModelIndex;
 pub use lexer::{Token, TokenKind};
 pub use parser::MAX_DEPTH;
@@ -386,6 +388,10 @@ mod tests_validator;
 mod tests_variations;
 
 #[cfg(test)]
+#[path = "../../../testsupport/pace.rs"]
+mod pace;
+
+#[cfg(test)]
 mod tests_rules;
 
 #[cfg(test)]
@@ -436,6 +442,7 @@ pub fn query_only_info_calls(text: &str) -> Vec<Diagnostic> {
             ast::Expr::Tuple { items, .. } => stack.extend(items.iter()),
             ast::Expr::Number { .. }
             | ast::Expr::Str { .. }
+            | ast::Expr::Date { .. }
             | ast::Expr::Bool { .. }
             | ast::Expr::Name { .. }
             | ast::Expr::Column { .. } => {}

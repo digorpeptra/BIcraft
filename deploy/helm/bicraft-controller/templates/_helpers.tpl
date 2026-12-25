@@ -74,7 +74,7 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- range .Values.imagePullSecrets -}}
 {{- $secrets = append $secrets .name -}}
 {{- end -}}
-{{- $pod := dict "shutdownGraceSeconds" (int $w.pod.shutdownGraceSeconds) "maxUploadBytes" (toString $w.pod.maxUploadBytes) "allowedOrigins" $w.pod.allowedOrigins "extraArgs" $w.pod.extraArgs "extraEnv" $w.pod.extraEnv "nodeSelector" $w.pod.nodeSelector "tolerations" $w.pod.tolerations "priorityClassName" $w.pod.priorityClassName "imagePullSecrets" $secrets "annotations" $w.pod.annotations "runAsUser" (int .Values.podSecurityContext.runAsUser) "runAsGroup" (int .Values.podSecurityContext.runAsGroup) "fsGroup" (int .Values.podSecurityContext.fsGroup) "maxViewsPerUser" (int $w.pod.maxViewsPerUser) "maxViews" (int $w.pod.maxViews) "viewIdleSeconds" (int $w.pod.viewIdleSeconds) "allowAutosave" $w.pod.allowAutosave "localOffset" (toString $w.pod.localOffset) "embedOrigins" $w.pod.embed.origins -}}
+{{- $pod := dict "shutdownGraceSeconds" (int $w.pod.shutdownGraceSeconds) "maxUploadBytes" (toString $w.pod.maxUploadBytes) "allowedOrigins" $w.pod.allowedOrigins "extraArgs" $w.pod.extraArgs "extraEnv" (concat (include "bicraft-controller.proxyEnv" . | fromJson).env $w.pod.extraEnv | default list) "nodeSelector" $w.pod.nodeSelector "tolerations" $w.pod.tolerations "priorityClassName" $w.pod.priorityClassName "imagePullSecrets" $secrets "annotations" $w.pod.annotations "runAsUser" (int .Values.podSecurityContext.runAsUser) "runAsGroup" (int .Values.podSecurityContext.runAsGroup) "fsGroup" (int .Values.podSecurityContext.fsGroup) "maxViewsPerUser" (int $w.pod.maxViewsPerUser) "maxViews" (int $w.pod.maxViews) "viewIdleSeconds" (int $w.pod.viewIdleSeconds) "workspaceQuota" (toString $w.pod.workspaceQuota) "allowAutosave" $w.pod.allowAutosave "viewerLogins" $w.pod.viewerLogins "localOffset" (toString $w.pod.localOffset) "embedOrigins" $w.pod.embed.origins -}}
 {{- with $w.pod.viewerControl.existingSecret -}}
 {{- $_ := set $pod "viewerControl" (dict "name" . "key" $w.pod.viewerControl.key) -}}
 {{- end -}}
@@ -83,7 +83,7 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- end -}}
 {{- $recovery := dict "enabled" $w.recovery.enabled "volumeSize" (toString $w.recovery.volumeSize) "storageClass" $w.recovery.storageClass -}}
 {{- $labels := dict "app.kubernetes.io/name" "bicraft-controller" "app.kubernetes.io/instance" .Release.Name -}}
-{{- $cfg := dict "crdGroup" .Values.crd.group "namespace" .Release.Namespace "image" (include "bicraft-controller.image" .) "imagePullPolicy" .Values.image.pullPolicy "classes" $w.classes "defaultClass" $w.defaultClass "defaultIdleTimeoutSeconds" (int $w.defaultIdleTimeoutSeconds) "defaultReclaimPolicy" $w.defaultReclaimPolicy "storageClass" $w.storageClass "egressProfiles" $w.egressProfiles "dnsNamespaceSelector" .Values.networkPolicy.dns.namespaceSelector "dnsPodSelector" .Values.networkPolicy.dns.podSelector "controllerPodLabels" $labels "networkPolicy" $w.networkPolicy "gatewayTrustedCidrs" $w.gatewayTrustedCidrs "wakeTimeoutSeconds" (int $w.wakeTimeoutSeconds) "publicUrl" .Values.auth.publicUrl "pod" $pod "recovery" $recovery -}}
+{{- $cfg := dict "crdGroup" .Values.crd.group "namespace" .Release.Namespace "image" (include "bicraft-controller.image" .) "imagePullPolicy" .Values.image.pullPolicy "classes" $w.classes "defaultClass" $w.defaultClass "defaultIdleTimeoutSeconds" (int $w.defaultIdleTimeoutSeconds) "defaultReclaimPolicy" $w.defaultReclaimPolicy "storageClass" $w.storageClass "egressProfiles" $w.egressProfiles "dnsNamespaceSelector" .Values.networkPolicy.dns.namespaceSelector "dnsPodSelector" .Values.networkPolicy.dns.podSelector "controllerPodLabels" $labels "networkPolicy" $w.networkPolicy "gatewayTrustedCidrs" $w.gatewayTrustedCidrs "maxReadReplicas" (int $w.maxReadReplicas) "wakeTimeoutSeconds" (int $w.wakeTimeoutSeconds) "publicUrl" .Values.auth.publicUrl "pod" $pod "recovery" $recovery -}}
 {{- toJson $cfg -}}
 {{- end -}}
 
@@ -101,6 +101,15 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- if and $a.requireBoundTokens (not $config) (not (and $a.oidc.issuers $a.trustedProxy.cidrs)) -}}
 {{- fail "auth.requireBoundTokens needs auth.oidc.issuers and auth.trustedProxy.cidrs (the proxy names the client certificate), or auth.config" -}}
 {{- end -}}
+{{- if lt (int .Values.controller.replicas) 1 -}}
+{{- fail "controller.replicas must be at least 1" -}}
+{{- end -}}
+{{- if and (gt (int .Values.controller.replicas) 1) (not .Values.workspaces.gatewayTrustedCidrs) -}}
+{{- fail "controller.replicas above 1 needs workspaces.gatewayTrustedCidrs (the controller pods' addresses, e.g. the cluster's pod range): trusting one pod's own address, every take-over would restart the awake workspaces" -}}
+{{- end -}}
+{{- if and .Values.workspaces.pod.viewerLogins (not .Values.workspaces.recovery.enabled) -}}
+{{- fail "workspaces.pod.viewerLogins needs workspaces.recovery.enabled (the logins are kept on the recovery claim)" -}}
+{{- end -}}
 {{- if not (hasKey .Values.workspaces.classes .Values.workspaces.defaultClass) -}}
 {{- fail "workspaces.defaultClass must name one of workspaces.classes" -}}
 {{- end -}}
@@ -108,3 +117,36 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- fail "crd.group must be a DNS name with a dot (e.g. bicraft.example.com)" -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The variables of the network's proxy and of the organization's authorities (`network`; docs/proxy.md), as a
+list of EnvVar objects: {"env": [...]}. The authorities' file is mounted by the pod's own template.
+*/}}
+{{- define "bicraft-controller.proxyEnv" -}}
+{{- $p := .Values.network.proxy -}}
+{{- if and $p.existingSecret (not $p.url) -}}
+{{- fail "network.proxy.existingSecret needs network.proxy.url" -}}
+{{- end -}}
+{{- if regexMatch "^[^/]*//[^/]*@" (toString $p.url) -}}
+{{- fail "network.proxy.url holds a user or a password: put them in network.proxy.existingSecret" -}}
+{{- end -}}
+{{- $env := list -}}
+{{- with $p.url -}}
+{{- $env = append $env (dict "name" "BICRAFT_PROXY" "value" (toString .)) -}}
+{{- $env = append $env (dict "name" "BICRAFT_NO_PROXY" "value" (join "," $p.noProxy)) -}}
+{{- end -}}
+{{- with $p.existingSecret -}}
+{{- $env = append $env (dict "name" "BICRAFT_PROXY_USER" "valueFrom" (dict "secretKeyRef" (dict "name" . "key" $p.userKey))) -}}
+{{- $env = append $env (dict "name" "BICRAFT_PROXY_PASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" . "key" $p.passwordKey))) -}}
+{{- end -}}
+{{- dict "env" $env | toJson -}}
+{{- end }}
+
+{{/* The volume of the organization's authorities, when one is named (network.ca). */}}
+{{- define "bicraft-controller.networkCa" -}}
+{{- $ca := .Values.network.ca -}}
+{{- if and $ca.secretName $ca.configMapName -}}
+{{- fail "network.ca: secretName or configMapName, not both" -}}
+{{- end -}}
+{{- if or $ca.secretName $ca.configMapName -}}true{{- end -}}
+{{- end }}

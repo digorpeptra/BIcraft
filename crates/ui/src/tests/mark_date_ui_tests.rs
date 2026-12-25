@@ -181,3 +181,20 @@ fn unmark_takes_the_mark_away() {
     let cols = days["columns"].as_array().unwrap();
     assert!(cols.iter().all(|c| c["is_key"] != true), "the key goes with it");
 }
+
+/// The answer about a table the reader has left says nothing in the dialog of another.
+#[test]
+fn an_answer_about_another_table_leaves_the_dialog() {
+    use crate::mark_date_dialog::{Step, answer};
+    let mut h = app("en-US");
+    open(&mut h, "Other");
+    answer(
+        h.state_mut(),
+        Step::Mark("Days".into()),
+        Err("no such column".into()),
+    );
+    let d = h.state().cmd.mark_date.as_ref().expect("the dialog");
+    assert_eq!(d.problem, None);
+    answer(h.state_mut(), Step::Mark("Days".into()), Ok(json!({})));
+    assert!(h.state().cmd.mark_date.is_some());
+}

@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="utf-8"?><EnumerationResults ServiceEndpoint="https://acct.blob.core.windows.net/"><Containers><Container><Name>raw</Name><Properties><Last-Modified>Mon, 14 Dec 2026 09:30:05 GMT</Last-Modified><Etag>"0x1"</Etag></Properties></Container><Container><Name>logs</Name></Container></Containers><NextMarker>2</NextMarker></EnumerationResults>

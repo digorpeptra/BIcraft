@@ -50,6 +50,7 @@ mod citest_yaml;
 mod clickhouse;
 mod clock;
 mod cloud_tokens;
+mod command_listing;
 mod command_ui;
 mod commands;
 mod contrast;
@@ -73,6 +74,7 @@ mod diagram_layout;
 mod diff;
 mod direct_query;
 mod direction;
+mod disk;
 mod edit;
 mod editor_settings;
 mod envprofile;
@@ -82,6 +84,7 @@ mod export_pdf;
 mod export_windows;
 mod fhir;
 mod field_param_queries;
+mod file_advice;
 mod filter_edit;
 mod filter_pane_format;
 mod filter_relative;
@@ -94,11 +97,15 @@ mod hana;
 mod hierarchy;
 mod hierarchy_set;
 mod history;
+mod history_merge;
+mod history_parts;
 mod hive;
 mod icons;
 mod images;
 mod import;
 mod interact;
+mod kept_data;
+mod kept_rows;
 mod kusto;
 mod label_contrast;
 mod layout;
@@ -108,14 +115,20 @@ mod m_error_context;
 mod m_export;
 mod measure_template;
 mod merge;
+mod merge_check;
+mod merge_project;
+mod model_data;
 mod model_doc;
 mod model_doc_render;
 mod model_get;
 mod model_lint;
 mod model_props;
+mod model_structure;
 mod mquery;
 mod mysql;
 mod netezza;
+pub mod network;
+mod not_found;
 mod obs;
 mod opensearch;
 mod optimize;
@@ -135,9 +148,12 @@ mod perspectives;
 mod point_filter;
 mod postgres;
 mod preview;
+mod query_by_example;
 mod query_check;
 mod query_deps;
+mod query_detect;
 mod query_diagnose;
+mod query_diagnostics;
 mod query_expand;
 mod query_export;
 mod query_folding;
@@ -152,6 +168,7 @@ mod query_transforms;
 mod quick;
 mod rdl_outline;
 pub mod readers;
+mod recalc;
 mod recovery;
 mod redact;
 mod redact_find;
@@ -164,16 +181,20 @@ mod refresh_info;
 mod refresh_parallel;
 mod refresh_pbix;
 mod refresh_policy;
+mod refresh_ranges;
 mod refresh_scope;
 mod refresh_table;
 mod refs;
+mod refusal;
 mod relationship_autodetect;
 mod relationship_review;
 mod relationship_set;
 mod relationship_source;
+mod remove_refs;
 mod rename_inferred;
 mod rename_refs;
 mod render;
+mod repair_hints;
 mod replace_dax;
 mod report;
 mod report_apply;
@@ -183,17 +204,21 @@ mod report_lint;
 mod report_measures;
 mod report_repair;
 mod report_settings;
+mod report_targets;
 mod resourcegraph;
 mod rich;
 mod role_manage;
 mod role_metadata;
 mod role_permission;
+mod role_values;
 mod roles;
+mod row_slots;
 mod salesforce;
 mod sandbox;
 mod save;
 mod scripting;
 mod see_records;
+mod server_limits;
 mod set_properties;
 mod shape_map_keys;
 mod shape_maps;
@@ -212,6 +237,7 @@ mod storage_mode;
 mod storage_stats;
 mod synonyms;
 pub mod table_pack;
+mod take_changes;
 mod template;
 mod theme;
 mod theme_edit;
@@ -237,6 +263,7 @@ mod visual_analyze;
 mod visual_calcs;
 mod visual_catalog;
 mod visual_conditional;
+mod visual_data;
 mod visual_extras;
 mod visual_fields;
 mod visual_project;
@@ -245,16 +272,19 @@ mod visual_rows;
 pub mod visual_runtime;
 mod visual_series;
 mod visual_states;
+mod visual_type_names;
 mod vpax;
 pub mod watch;
 mod webdata;
 mod workbook_import;
+mod write_memory;
 mod xmla;
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 use bicraft_model::SemanticModel;
 use bicraft_opc::Package;
@@ -274,6 +304,7 @@ pub use bicraft_clickhouse::{
     Credential as ClickHouseCredential, Password as ClickHousePassword, Settings as ClickHouseSettings,
 };
 pub use bicraft_cosmosdb::Settings as CosmosDbSettings;
+pub use bicraft_data::reach::keep_off_this_machine;
 pub use bicraft_databricks::Token as DatabricksToken;
 pub use bicraft_db2::{Credential as Db2Credential, Password as Db2Password, Settings as Db2Settings};
 pub use bicraft_deltasharing::Settings as DeltaSharingSettings;
@@ -307,10 +338,15 @@ pub use bicraft_trino::{
 };
 pub use bicraft_xmla::{Credential as XmlaCredential, Secret as XmlaSecret, Settings as XmlaSettings};
 pub use bigquery::BigQueryCredentials;
-pub use call_scope::{ServedRoles, ServedScope, served_now, served_roles};
+pub use call_scope::{
+    AuthorScope, CancelScope, ServedRoles, ServedScope, author, cancel_with, served_now, served_roles,
+};
 pub use clickhouse::ClickHouseCredentials;
-pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local_clock};
+pub use clock::{
+    LocalClock, MAX_OFFSET_MINUTES, OffsetFn, UtcFn, local_clock, set_local_clock, set_utc_clock, utc_now_ms,
+};
 pub use cloud_tokens::CloudTokens;
+pub use command_listing::command_listing;
 pub use command_ui::{At, Caller, Kind, Menu, Need, Obj, Param, Place, Tab, UI_SHORTCUTS};
 pub use commands::COMMANDS;
 pub use cosmosdb::CosmosDbCredentials;
@@ -323,6 +359,7 @@ pub use export_data::{
     is_view_export, view_export_request,
 };
 pub use fhir::FhirTokens;
+pub use file_advice::advised as advised_about_file;
 pub use google_analytics::GoogleAnalyticsCredentials;
 pub use google_sheets::GoogleSheetsCredentials;
 pub use hana::HanaCredentials;
@@ -354,6 +391,7 @@ pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits, SnapshotStamp};
 pub use source_settings::{PRIVACY_KINDS, PrivacyLevel, UserPrivacy};
 pub use sqlserver::SqlCredentials;
 pub use starburst::StarburstCredentials;
+pub use take_changes::is_clash;
 pub use ui_lang::{SUPPORTED_LANGUAGES, UiLanguage};
 pub use xmla::XmlaCredentials;
 
@@ -710,6 +748,8 @@ pub struct Session {
     preview: preview::PreviewCache,
     /// The Performance analyzer's recording (`perf.rs`): diagnostics, never saved.
     perf: perf::Recorder,
+    /// Query diagnostics over the session (`query_diagnostics.rs`): never saved.
+    query_diagnostics: query_diagnostics::Diagnostics,
     /// Resolved report images for [`Session::snapshot`] / [`Session::snapshot_assets`].
     images: images::ImageCache,
     /// Undo/redo steps and the atomic batch in progress (`history.rs`).
@@ -717,6 +757,8 @@ pub struct Session {
     /// The auto-recovery journal (`recovery.rs`); off unless [`Session::set_recovery`] turned it
     /// on.
     recovery: recovery::Recovery,
+    /// The open file as the session read or wrote it last (`disk.rs`).
+    disk: Option<disk::Seen>,
     /// Refresh state of the open file's backup, per revision (`refresh_info.rs`).
     refresh: refresh_info::Cache,
     /// What the last refresh of a PBIX read, so the next one keeps the tables whose sources did
@@ -734,6 +776,10 @@ pub struct Session {
     pub(crate) kept_steps: query_preview::KeptSteps,
     /// The tables this session's queries load, kept for the next sessions (`preview_kept.rs`, G270).
     pub(crate) kept_tables: preview::kept::KeptTables,
+    /// The user names `source.credentials` gave the session's sources, in memory only, and what was
+    /// last said of the rows the open project keeps (`kept_data.rs`, G270).
+    pub(crate) source_users: kept_data::SourceUsers,
+    pub(crate) data_state: kept_data::Cache,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
     pub(crate) dax_queries: dax_queries::State,
     /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
@@ -759,6 +805,16 @@ pub struct LastCommand {
     pub error: Option<String>,
     /// Unix time in milliseconds when the command finished.
     pub at_ms: u64,
+    /// It was asked to say what it would do, not to do it ([`is_dry`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry: bool,
+}
+
+/// Whether `params` ask a command for a preview or a check of itself.
+fn is_dry(params: &Value) -> bool {
+    ["dry_run", "preview", "check"]
+        .iter()
+        .any(|k| params.get(k) == Some(&Value::Bool(true)))
 }
 
 /// Commands that never change the session: they do not bump [`Session::revision`].
@@ -799,6 +855,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "query.step_diff",
     "query.check",
     "query.expand_columns",
+    "query.detect_types",
     "query.dependencies",
     "query.list",
     "query.steps",
@@ -810,6 +867,8 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "query.extract_previous",
     "query.convert_parameter",
     "query.create_function",
+    "query.functions",
+    "query.column_from_examples",
     "query.rename",
     "query.folding",
     "query.native",
@@ -817,6 +876,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "source.navigate",
     "source.settings",
     "table.entered_data",
+    "shape_map.properties",
     "visual.records",
     "visual.rows",
     "visual.analyze",
@@ -826,6 +886,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "translation.list",
     "translations.export",
     "model.storage_stats",
+    "model.data_state",
     "model.export_vpax",
     "dax.validate",
     "dax.validate_query",
@@ -889,6 +950,9 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "recovery.list",
     // the Performance analyzer's recording is diagnostics, not the model, the report or the
     // source: no revision bump, no undo step (`perf.rs`)
+    "query.start_diagnostics",
+    "query.stop_diagnostics",
+    "query.diagnostics",
     "perf.start",
     "perf.stop",
     "perf.clear",
@@ -904,7 +968,17 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
 
 /// Whether `id` may change the session (every command but [`READ_ONLY_COMMANDS`]).
 pub fn is_mutating(id: &str) -> bool {
-    !READ_ONLY_COMMANDS.contains(&id)
+    commands_by_id().get(id).is_none_or(|(_, mutating)| *mutating)
+}
+
+/// Each command by its id, and whether it may change the session: a run asks several times, and
+/// the tables hold hundreds of names.
+fn commands_by_id() -> &'static HashMap<&'static str, (&'static Command, bool)> {
+    static BY_ID: OnceLock<HashMap<&'static str, (&'static Command, bool)>> = OnceLock::new();
+    BY_ID.get_or_init(|| {
+        let mutating = |c: &Command| !READ_ONLY_COMMANDS.contains(&c.id);
+        COMMANDS.iter().map(|c| (c.id, (c, mutating(c)))).collect()
+    })
 }
 
 /// A process-wide order of command runs ([`Session::last_command_now`]).
@@ -955,6 +1029,9 @@ pub struct CommandInfo {
     pub form: &'static [Param],
     /// What the session needs before the button is enabled ([`Need::name`]).
     pub needs: Vec<&'static str>,
+    /// What to know before running it: Undo does not take it back, and why (`history.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_undone: Option<&'static str>,
     /// Whether the command can run now, when listed for a session
     /// ([`Session::available_commands`], [`Session::reader_commands`]); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -974,6 +1051,7 @@ impl Command {
             shortcut: self.shortcut,
             form: self.form,
             needs: self.enabled.iter().map(|n| n.name()).collect(),
+            not_undone: history::not_undone(self.id),
             enabled: None,
             disabled_reason: None,
         }
@@ -991,20 +1069,29 @@ impl Command {
 }
 
 pub fn find_command(id: &str) -> Option<&'static Command> {
-    COMMANDS.iter().find(|c| c.id == id)
+    commands_by_id().get(id).map(|(c, _)| *c)
+}
+
+/// The error of an id no command has, with the closest ones.
+pub fn unknown_command(id: &str) -> String {
+    repair_hints::unknown(id).0
 }
 
 pub fn list_commands(filter: Option<&str>) -> Vec<CommandInfo> {
-    let filter = filter.map(str::to_ascii_lowercase);
-    COMMANDS
+    let named: Vec<CommandInfo> = COMMANDS
         .iter()
-        .filter(|c| {
-            filter
-                .as_deref()
-                .is_none_or(|f| c.id.contains(f) || c.label.to_ascii_lowercase().contains(f))
-        })
+        .filter(|c| filter.is_none_or(|f| f.trim().is_empty() || command_listing::matches(c.id, c.label, f)))
         .map(Command::info)
-        .collect()
+        .collect();
+    match filter {
+        // no id or label holds the words: the commands whose parameters say them
+        Some(f) if named.is_empty() => COMMANDS
+            .iter()
+            .filter(|c| command_listing::describes(c.id, c.label, c.params, f))
+            .map(Command::info)
+            .collect(),
+        _ => named,
+    }
 }
 
 /// Who is told the name of a table whose rows start loading ([`Session::set_loading`]).
@@ -1031,6 +1118,12 @@ impl Session {
     /// the client closes the request's response stream.
     pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.cancel = flag;
+    }
+
+    /// Keeps the tables this session loads in `folder` instead of the user's own cache folder
+    /// (`preview_kept.rs`): a test that empties it touches nobody's.
+    pub fn set_table_cache(&mut self, folder: PathBuf) {
+        self.kept_tables.place = preview::kept::Place::Named(folder);
     }
 
     /// `told` gets a table's name just before a visual's query loads its rows from their source
@@ -1107,6 +1200,37 @@ impl Session {
     /// Records the outcome in [`Session::last_command`] and bumps [`Session::revision`] when a
     /// command that may change the session succeeds.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        self.run_command(id, params, false, &mut |cmd, s, p| (cmd.run)(s, p))
+    }
+
+    /// [`Session::execute`] for a step of an atomic batch, which rolls back if it fails.
+    pub(crate) fn execute_step(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        self.run_command(id, params, true, &mut |cmd, s, p| (cmd.run)(s, p))
+    }
+
+    /// [`Session::execute`] for a caller that sends the result as compact JSON: its text, the bytes
+    /// `serde_json` writes for the value. A query's rows are written without a value per row.
+    pub fn execute_text(&mut self, id: &str, params: &Value) -> Result<String, String> {
+        let mut rows = Vec::new();
+        let value = self.run_command(id, params, false, &mut |cmd, s, p| {
+            if cmd.id != "dax.evaluate" {
+                return (cmd.run)(s, p);
+            }
+            let (value, text) = cache_abf::dax_evaluate_text(s, p)?.into_parts();
+            rows = text;
+            Ok(value)
+        })?;
+        preview::text_of(&value, &rows)
+    }
+
+    /// [`Session::execute`], the command run by `run`; `batched`: a step of an atomic batch.
+    fn run_command(
+        &mut self,
+        id: &str,
+        params: &Value,
+        batched: bool,
+        run: &mut dyn FnMut(&Command, &mut Session, &Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
         // `recovery.apply` replays commands through this function: each is its own history step
         // and journal line, so the apply itself is neither
         // and so does `template.new`, whose steps run as one batch (one undo step, one journal
@@ -1130,7 +1254,7 @@ impl Session {
         let before = if replaying || probe {
             None
         } else {
-            history::before(self, id)
+            history::before(self, id, batched)
         };
         let journal = if replaying || probe {
             None
@@ -1138,16 +1262,26 @@ impl Session {
             recovery::before(self, id, params)
         };
         let queries = mquery::before(self, id);
+        let kept = history::keeps_others(self, id);
+        let within = self.within_limits([id]);
         let mut result = match find_command(id) {
-            None => Err(format!("unknown command `{id}` (see `list_commands`)")),
+            // a step of a batch whose time is over
+            Some(_) if let Some(why) = server_limits::out_of_time(id) => Err(why),
+            Some(_) if let Err(why) = kept => Err(why),
+            None => Err(repair_hints::unknown_command(id)),
             Some(cmd) => match sandbox::prepare(self.server.as_ref(), cmd, params) {
                 Err(e) => Err(e),
-                Ok(params) => match catch_unwind(AssertUnwindSafe(|| (cmd.run)(self, &params))) {
-                    Ok(result) => result,
-                    Err(_) => Err(format!("internal error in `{id}`")),
-                },
+                Ok(params) => {
+                    match catch_unwind(AssertUnwindSafe(|| preview::ample(|| run(cmd, self, &params)))) {
+                        Ok(result) => result,
+                        Err(_) => Err(refusal::fault(id, "")),
+                    }
+                }
             },
         };
+        result = server_limits::in_time(id, params, result).map_err(|e| refusal::said(id, e));
+        // what follows a command that is done is done too
+        let unhurried = server_limits::unhurried();
         // a visual that gets a column with value styles takes them, a renamed column's generated
         // measures follow it, a theme change reaches them (G152), in the command's undo step; a
         // failure there never fails the command
@@ -1177,9 +1311,13 @@ impl Session {
             && !["file.", "project.", "edit.", "recovery."]
                 .iter()
                 .any(|p| id.starts_with(p))
-            && field_param_queries::sync(self.model.as_ref(), self.report.as_mut())
         {
-            self.report_dirty = true;
+            if field_param_queries::sync(self.model.as_ref(), self.report.as_mut()) {
+                self.report_dirty = true;
+            }
+            if let Some(r) = self.report.as_mut().filter(|_| self.report_dirty) {
+                report::store_queries(r);
+            }
         }
         // a report read from a legacy layout (opened, or read back after a save) has its field
         // parameter bindings as plain fields: read them as bound to the parameter again (no edit)
@@ -1194,14 +1332,23 @@ impl Session {
         if result.is_ok() && is_mutating(id) && !probe {
             self.revision = self.revision.saturating_add(1);
             self.preview.revised();
+            if id == "dax.clear_cache" {
+                self.preview.same_as_before(self);
+            }
+            // its own refresh is no change of another program
+            disk::note_rows(self);
         }
         recovery::after(self, id, params, journal, result.is_ok());
+        server_limits::tell_storage(&mut result);
+        drop(unhurried);
+        drop(within);
         self.last_seq = next_seq();
         self.last_command = Some(LastCommand {
             id: id.to_string(),
             ok: result.is_ok(),
             error: result.as_ref().err().cloned(),
             at_ms: now_ms(),
+            dry: probe || is_dry(params),
         });
         result
     }
@@ -1210,6 +1357,7 @@ impl Session {
     /// steps before the error stay applied (each is its own undo step); see
     /// [`Session::batch_atomic`] for all-or-nothing.
     pub fn batch(&mut self, steps: &[(String, Value)]) -> Result<Vec<Value>, (usize, String, Vec<Value>)> {
+        let _within = self.within_limits(steps.iter().map(|(id, _)| id.as_str()));
         let mut out = Vec::with_capacity(steps.len());
         for (i, (id, params)) in steps.iter().enumerate() {
             match self.execute(id, params) {
@@ -1234,6 +1382,9 @@ mod m92_tests;
 #[cfg(test)]
 mod m_error_context_tests;
 #[cfg(test)]
+#[path = "../../../testsupport/pace.rs"]
+mod pace;
+#[cfg(test)]
 mod query_check_tests;
 #[cfg(test)]
 mod query_deps_tests;
@@ -1256,6 +1407,7 @@ mod save_tests;
 #[cfg(test)]
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
+mod twin_names;
 #[cfg(test)]
 mod usage_tests;
 #[cfg(test)]

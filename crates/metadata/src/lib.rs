@@ -55,24 +55,28 @@
 mod apply;
 mod build;
 mod codes;
+mod defaults;
 mod fresh;
 mod input;
 mod nested;
+mod row_shape;
+mod scalars;
 mod spec;
 mod structural;
 mod write;
 
 use bicraft_model::SemanticModel;
+pub use defaults::normalize_spellings;
 pub use fresh::fresh_sqlitedb_at;
 pub use input::{MetaRow, MetaValue, MetadataTables};
 pub use structural::check::{dangling_references, storage_file_paths};
 pub use structural::data::{
     AttributeHierarchyData, ColumnStatistics, ColumnStorageData, DictionaryData, EncodedData,
-    EncodedHierarchy, EncodedNewColumn, EncodedPartition, EncodedRelationship, EncodedTable, FileToWrite,
-    PartitionSegments, SegmentMap, StoragePlan, SystemColumnData, SystemTableData,
+    EncodedHierarchy, EncodedNewColumn, EncodedPartition, EncodedRelationship, EncodedTable, FileBytes,
+    FileToWrite, PartitionSegments, SegmentMap, StoragePlan, SystemColumnData, SystemTableData,
 };
 pub use structural::rename::Renames;
-pub use structural::{ROW_NUMBER_NAME, StructuralEdit, UserHierarchyDef, user_hierarchies};
+pub use structural::{ROW_NUMBER_NAME, StructuralEdit, UserHierarchyDef, is_file_of_table, user_hierarchies};
 pub use write::{
     COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, tables_to_rows, write_sqlitedb,
     write_sqlitedb_at, write_structural_sqlitedb, write_structural_sqlitedb_at,
@@ -187,52 +191,6 @@ pub fn column_available_in_mdx(extra: &bicraft_model::Properties) -> bool {
         .or_else(|| extra.get(AVAILABLE_IN_MDX_LEGACY))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true)
-}
-
-/// `model` with legacy property spellings (`isAvailableInMDX`) renamed to TOM's and
-/// `isNameInferred: false` (the default, which TMSL files may spell out; the metadata reads it
-/// back as absent) dropped, and relationship properties spelled with their default value
-/// (`fromCardinality: many`, `toCardinality: one`, `crossFilteringBehavior: oneDirection`,
-/// which the metadata reads back as absent) cleared; borrowed when there is none.
-pub fn normalize_spellings(model: &SemanticModel) -> std::borrow::Cow<'_, SemanticModel> {
-    const NAME_INFERRED: &str = "isNameInferred";
-    let legacy = |c: &bicraft_model::Column| {
-        c.extra.contains_key(AVAILABLE_IN_MDX_LEGACY)
-            || c.extra.get(NAME_INFERRED) == Some(&serde_json::Value::Bool(false))
-    };
-    let is =
-        |v: &Option<String>, default: &str| v.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(default));
-    let default_spelled = |r: &bicraft_model::Relationship| {
-        is(&r.from_cardinality, "many")
-            || is(&r.to_cardinality, "one")
-            || is(&r.cross_filtering_behavior, "oneDirection")
-    };
-    if !model.tables.iter().any(|t| t.columns.iter().any(legacy))
-        && !model.relationships.iter().any(default_spelled)
-    {
-        return std::borrow::Cow::Borrowed(model);
-    }
-    let mut out = model.clone();
-    for r in &mut out.relationships {
-        if is(&r.from_cardinality, "many") {
-            r.from_cardinality = None;
-        }
-        if is(&r.to_cardinality, "one") {
-            r.to_cardinality = None;
-        }
-        if is(&r.cross_filtering_behavior, "oneDirection") {
-            r.cross_filtering_behavior = None;
-        }
-    }
-    for column in out.tables.iter_mut().flat_map(|t| t.columns.iter_mut()) {
-        if let Some(v) = column.extra.shift_remove(AVAILABLE_IN_MDX_LEGACY) {
-            column.extra.entry(AVAILABLE_IN_MDX.to_string()).or_insert(v);
-        }
-        if column.extra.get(NAME_INFERRED) == Some(&serde_json::Value::Bool(false)) {
-            column.extra.shift_remove(NAME_INFERRED);
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Maps metadata rows to a [`SemanticModel`].

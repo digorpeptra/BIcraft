@@ -5,7 +5,9 @@
 //! `QUOTIENT`, `CEILING`, `FLOOR`, `ISO.CEILING`, `MROUND`, `BITAND`, `BITOR`, `BITXOR`,
 //! `BITLSHIFT`, `BITRSHIFT`, `ISEVEN`, `ISODD`, `ISNUMBER`, `ISTEXT`, `ISNONTEXT`, `ISLOGICAL`,
 //! `ISERROR`, `IFERROR`, `CONVERT`, `TIME`, `TIMEVALUE`, `DATEVALUE`, `YEARFRAC`, `NETWORKDAYS`,
-//! `FIXED`, `PATHITEM`, `PATHITEMREVERSE`, `PATHLENGTH`, `PATHCONTAINS`, `COMBINEVALUES`.
+//! `FIXED`, `PATHITEM`, `PATHITEMREVERSE`, `PATHLENGTH`, `PATHCONTAINS`, `COMBINEVALUES`; `ACOT`,
+//! `ACOTH`, `ISNUMERIC`, `ISSTRING`, `ISBOOLEAN`, `ISDATETIME`, `ISCURRENCY`, `ISDECIMAL`,
+//! `ISINTEGER`, `ISINT64`, `ISDOUBLE`.
 //!
 //! Role: evaluate dax-expression number
 //!
@@ -22,6 +24,10 @@
 //! - rounding to a multiple (`CEILING`, `FLOOR`, `ISO.CEILING`, `MROUND`) works on the
 //!   quotient by the significance; a number and a significance of opposite signs are an error
 //!   for `FLOOR`, `CEILING` (positive number) and `MROUND`;
+//! - the last nine functions follow their pages of the public DAX reference
+//!   (learn.microsoft.com/dax, `<name>-function-dax`, read 2026-12-23) and were not checked against the
+//!   engine. A whole number and a decimal one are one kind of value here, told apart by the type of the
+//!   expression ([`Engine::is_whole`]): when it is not known, a number without decimals is refused;
 //! - `ISERROR` and `IFERROR` catch the evaluation errors DAX catches (conversions, division of
 //!   Currency by zero, a table of several values used as a value, `ERROR`), never a construct
 //!   bicraft does not evaluate: that stays `unsupported`.
@@ -52,6 +58,8 @@ pub(super) fn handles(up: &str) -> bool {
             | "ASINH"
             | "ACOSH"
             | "ATANH"
+            | "ACOT"
+            | "ACOTH"
             | "COT"
             | "COTH"
             | "DEGREES"
@@ -85,6 +93,15 @@ pub(super) fn handles(up: &str) -> bool {
             | "ISTEXT"
             | "ISNONTEXT"
             | "ISLOGICAL"
+            | "ISNUMERIC"
+            | "ISSTRING"
+            | "ISBOOLEAN"
+            | "ISDATETIME"
+            | "ISCURRENCY"
+            | "ISDECIMAL"
+            | "ISINTEGER"
+            | "ISINT64"
+            | "ISDOUBLE"
             | "ISERROR"
             | "IFERROR"
             | "CONVERT"
@@ -102,8 +119,14 @@ pub(super) fn handles(up: &str) -> bool {
     )
 }
 
-/// Largest argument of `FACT`, `COMBIN` and `PERMUT` (170! is the largest finite double).
+/// Largest argument of `FACT` (170! is the largest finite double).
 const MAX_FACT: f64 = 170.0;
+
+/// `COT` takes angles below it.
+const MAX_ANGLE: f64 = 134_217_728.0;
+
+/// `GCD` takes numbers below it, and `LCM` gives numbers below it (2^53).
+const MAX_DIVISOR: i128 = 1 << 53;
 
 /// `n!` for `0 <= n <= 170`.
 fn factorial(n: f64) -> f64 {
@@ -121,11 +144,24 @@ fn combinations(n: f64, k: f64) -> f64 {
     let k = k.min(n - k);
     let mut r = 1.0f64;
     let mut i = 1.0f64;
-    while i <= k {
+    // (each step makes it larger: once infinite it stays so)
+    while i <= k && r.is_finite() {
         r = r * (n - k + i) / i;
         i += 1.0;
     }
     r.round()
+}
+
+/// `n (n - 1) … (n - k + 1)` with integer `0 <= k <= n`.
+fn permutations(n: f64, k: f64) -> f64 {
+    let mut r = 1.0f64;
+    let mut i = 0.0f64;
+    // (each step but the last makes it larger: once infinite it stays so)
+    while i < k && r.is_finite() {
+        r *= n - i;
+        i += 1.0;
+    }
+    r
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -151,8 +187,41 @@ fn finite(f: &str, x: f64) -> Result<V, Fail> {
     }
 }
 
+/// `QUOTIENT(a, b)` of numbers a double holds.
+pub(super) fn quotient(up: &str, a: &V, b: &V) -> Result<V, Fail> {
+    let blank = a.is_blank();
+    let (a, b) = (num(a)?.unwrap_or(0.0), num(b)?.unwrap_or(0.0));
+    if b == 0.0 {
+        return dax_error("QUOTIENT(): division by zero");
+    }
+    let r = (a / b).trunc();
+    if blank {
+        Ok(of_blank(r))
+    } else {
+        finite(up, r).map(|_| V::whole_of(r))
+    }
+}
+
+/// `CEILING(x, m)`, `FLOOR(x, m)`, `ISO.CEILING(x, m)` or `MROUND(x, m)`, as `up` says, of numbers a
+/// double holds.
+pub(super) fn to_multiple(up: &str, xv: &V, mv: &V) -> Result<V, Fail> {
+    let (x, m) = (num(xv)?.unwrap_or(0.0), num(mv)?.unwrap_or(0.0));
+    let r = multiple(up, x, m)?;
+    if xv.is_blank() {
+        return Ok(of_blank(r));
+    }
+    // A Currency number or significance gives a Currency (Desktop 2.159).
+    if matches!(xv, V::Cur(_)) || matches!(mv, V::Cur(_)) {
+        return match currency::from_f64(r) {
+            Some(n) => Ok(V::Cur(n)),
+            None => dax_error(format!("{up}(): the result is too large for a Currency")),
+        };
+    }
+    finite(up, r)
+}
+
 /// `x` rounded half away from zero (the rounding of `MROUND`, `EVEN`, `CONVERT`…).
-fn round_half_away(x: f64) -> f64 {
+pub(super) fn round_half_away(x: f64) -> f64 {
     x.round()
 }
 
@@ -172,6 +241,48 @@ fn month_word(w: &str, loc: &Locale) -> Option<i64> {
         }
     }
     None
+}
+
+/// The (month, day) of a `year_end_date` text, whose year is optional and ignored: month and day
+/// in the order of the culture (`6/30`, `30/06`), a year first (`2023-06-30`) or a month's name
+/// (`Jun 30`, `30 June 2023`), "any string that resolves to a month/day" as the reference of
+/// `STARTOFYEAR` and `ENDOFYEAR` says. February 29 is February's last day.
+pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i64, i64)> {
+    let parts: Vec<&str> = t
+        .split(['/', '-', '.', ',', ' '])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let mut month = None;
+    let mut nums: Vec<i64> = Vec::new();
+    for p in &parts {
+        match p.parse() {
+            Ok(n) => nums.push(n),
+            Err(_) if month.is_none() => month = Some(month_word(p, loc)?),
+            Err(_) => return None,
+        }
+    }
+    // (a year is written first in `2023-06-30`)
+    if nums.len() > 1 && nums.first().is_some_and(|y| *y > 31) {
+        nums.remove(0);
+        if month.is_none() && nums.len() < 2 {
+            return None;
+        }
+        return month_day(month.or(nums.first().copied())?, *nums.last()?);
+    }
+    match (month, nums.as_slice()) {
+        (Some(m), [d] | [d, _]) => month_day(m, *d),
+        (None, [a, b] | [a, b, _]) if *a > 12 || *b <= 12 && day_first => month_day(*b, *a),
+        (None, [a, b] | [a, b, _]) => month_day(*a, *b),
+        _ => None,
+    }
+}
+
+/// `(m, d)` when some year has that day.
+fn month_day(m: i64, d: i64) -> Option<(i64, i64)> {
+    ((1..=12).contains(&m) && (1..=days_in_month(2024, m)).contains(&d)).then_some((m, d))
 }
 
 /// A day number of a text date, as DAX converts text to a date in culture `loc`: `YYYY-MM-DD`,
@@ -290,35 +401,38 @@ fn time_text(t: &str) -> Option<f64> {
     Some((h * 3600.0 + mi * 60.0 + se) / 86_400.0)
 }
 
+/// Days from `a` to `b` (day numbers) in months of 30 days: the US (NASD) count, or the European one.
+pub(super) fn days_360(a: i64, b: i64, us: bool) -> i64 {
+    let (y1, m1, mut d1) = ymd(a);
+    let (y2, m2, mut d2) = ymd(b);
+    if us {
+        let last_feb = |y: i64, m: i64, d: i64| m == 2 && d == days_in_month(y, 2);
+        if last_feb(y1, m1, d1) {
+            if last_feb(y2, m2, d2) {
+                d2 = 30;
+            }
+            d1 = 30;
+        }
+        if d2 == 31 && d1 >= 30 {
+            d2 = 30;
+        }
+        if d1 == 31 {
+            d1 = 30;
+        }
+    } else {
+        d1 = d1.min(30);
+        d2 = d2.min(30);
+    }
+    (y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1)
+}
+
 /// Excel's `YEARFRAC` for bases 0 (US 30/360), 1 (actual/actual), 2 (actual/360), 3
 /// (actual/365) and 4 (European 30/360); `a <= b` are day numbers.
-fn year_frac(a: i64, b: i64, basis: i64) -> Option<f64> {
+pub(super) fn year_frac(a: i64, b: i64, basis: i64) -> Option<f64> {
     let (y1, m1, d1) = ymd(a);
     let (y2, m2, d2) = ymd(b);
-    let days360 = |mut d1: i64, mut d2: i64, us: bool| -> f64 {
-        if us {
-            let last_feb = |y: i64, m: i64, d: i64| m == 2 && d == days_in_month(y, 2);
-            if last_feb(y1, m1, d1) && last_feb(y2, m2, d2) {
-                d2 = 30;
-            }
-            if last_feb(y1, m1, d1) {
-                d1 = 30;
-            }
-            if d2 == 31 && d1 >= 30 {
-                d2 = 30;
-            }
-            if d1 == 31 {
-                d1 = 30;
-            }
-        } else {
-            d1 = d1.min(30);
-            d2 = d2.min(30);
-        }
-        ((y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1)) as f64 / 360.0
-    };
     Some(match basis {
-        0 => days360(d1, d2, true),
-        4 => days360(d1, d2, false),
+        0 | 4 => days_360(a, b, basis == 0) as f64 / 360.0,
         2 => (b - a) as f64 / 360.0,
         3 => (b - a) as f64 / 365.0,
         1 => {
@@ -344,12 +458,45 @@ fn year_frac(a: i64, b: i64, basis: i64) -> Option<f64> {
     })
 }
 
+/// Whether the decimal number `x` is a multiple of `m` as both are written, where their quotient is just
+/// beside a whole number: 0.3 / 0.1 is 2.9999999999999996.
+fn is_multiple(x: f64, m: f64) -> bool {
+    let q = x / m;
+    let near = q.round();
+    if near == q || near == 0.0 || (q - near).abs() > 1e-9 * near.abs() {
+        return false;
+    }
+    // the digits of each, as whole numbers of one power of ten
+    let digits = |v: f64| -> Option<(i128, i32)> {
+        let t = format!("{:e}", v.abs());
+        let (mantissa, exp) = t.split_once('e')?;
+        let decimals = mantissa.split_once('.').map_or(0, |(_, d)| d.len());
+        let n = mantissa.replace('.', "").parse().ok()?;
+        Some((
+            n,
+            exp.parse::<i32>()
+                .ok()?
+                .checked_sub(i32::try_from(decimals).ok()?)?,
+        ))
+    };
+    let multiple = || {
+        let ((a, i), (b, j)) = (digits(x)?, digits(m)?);
+        let low = i.min(j);
+        let at = |n: i128, e: i32| n.checked_mul(10i128.checked_pow(u32::try_from(e - low).ok()?)?);
+        Some(at(a, i)?.checked_rem(at(b, j)?)? == 0)
+    };
+    multiple() == Some(true)
+}
+
 /// `x` rounded to a multiple of `m` by `CEILING`, `FLOOR`, `ISO.CEILING` or `MROUND`.
 fn multiple(up: &str, x: f64, m: f64) -> Result<f64, Fail> {
     if m == 0.0 {
         return Ok(0.0);
     }
     let opposite = (x > 0.0 && m < 0.0) || (x < 0.0 && m > 0.0);
+    if up != "MROUND" && !(x > 0.0 && m < 0.0 && up != "ISO.CEILING") && is_multiple(x, m) {
+        return Ok(x);
+    }
     Ok(match up {
         "ISO.CEILING" => (x / m.abs()).ceil() * m.abs(),
         "MROUND" if opposite => {
@@ -403,6 +550,48 @@ fn weekend_days(code: i64) -> Option<[bool; 7]> {
     Some(w)
 }
 
+/// `f(v)`, a function of a number named `up` (see the module notes for blanks and domains).
+fn unary_of(up: &str, v: &V, f: fn(f64) -> f64) -> Result<V, Fail> {
+    match num(v)? {
+        None => Ok(of_blank(f(0.0))),
+        Some(x) => finite(up, f(x)),
+    }
+}
+
+/// `EXP(v)`.
+pub(super) fn exp(v: &V) -> Result<V, Fail> {
+    unary_of("EXP", v, f64::exp)
+}
+
+/// The logarithm `up` (`LN`, `LOG10` or `LOG`) of `v` to `base`.
+pub(super) fn log(up: &str, v: &V, base: f64) -> Result<V, Fail> {
+    let Some(x) = num(v)? else {
+        // the logarithm of 0, without the domain check (Desktop 2.159)
+        return Ok(V::Num(f64::NEG_INFINITY));
+    };
+    if x <= 0.0 || base <= 0.0 || base == 1.0 {
+        return dax_error(format!("{up}() of a number that is not positive"));
+    }
+    finite(
+        up,
+        match up {
+            "LN" => x.ln(),
+            "LOG10" => x.log10(),
+            _ => x.ln() / base.ln(),
+        },
+    )
+}
+
+/// `LN(v)`, `LOG10(v)` or `LOG(v)`, as `up` says.
+pub(super) fn log_of(up: &str, v: &V) -> Result<V, Fail> {
+    log(up, v, if up == "LN" { std::f64::consts::E } else { 10.0 })
+}
+
+/// `LOG(v, base)`.
+pub(super) fn log_in(up: &str, v: &V, base: &V) -> Result<V, Fail> {
+    log(up, v, num(base)?.unwrap_or(0.0))
+}
+
 impl Engine<'_, '_> {
     /// A number argument, blank as 0.
     fn num_arg(&mut self, e: &Expr, s: &Scope) -> Result<f64, Fail> {
@@ -430,21 +619,20 @@ impl Engine<'_, '_> {
         Ok(x as i64)
     }
 
-    /// Evaluates `e`; an evaluation error (not an unsupported construct) is `None`.
+    /// Evaluates `e`; an evaluation error (not an unsupported construct) is `None`, and so is what is not a
+    /// finite number: `ISERROR(1 / 0)` is TRUE though `1 / 0` alone is infinity (Desktop 2.159).
     fn caught(&mut self, e: &Expr, s: &Scope) -> Result<Option<V>, Fail> {
         match self.scalar(e, s) {
+            Ok(V::Num(x)) if !x.is_finite() => Ok(None),
             Ok(v) => Ok(Some(v)),
-            Err(Fail::Miss(super::Miss::Error(_))) => Ok(None),
+            Err(Fail::Dax(_)) => Ok(None),
             Err(other) => Err(other),
         }
     }
 
     /// `f` of the first argument (see the module notes for blanks and domains).
     fn unary(&mut self, up: &str, args: &[Option<Expr>], s: &Scope, f: fn(f64) -> f64) -> Result<V, Fail> {
-        match num(&self.scalar(need(args, 0, up)?, s)?)? {
-            None => Ok(of_blank(f(0.0))),
-            Some(x) => finite(up, f(x)),
-        }
+        unary_of(up, &self.scalar(need(args, 0, up)?, s)?, f)
     }
 
     pub(super) fn math_function(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
@@ -469,41 +657,40 @@ impl Engine<'_, '_> {
             "ASINH" => self.unary(up, args, s, f64::asinh),
             "ACOSH" => self.unary(up, args, s, f64::acosh),
             "ATANH" => self.unary(up, args, s, f64::atanh),
+            "ACOT" => match num(&self.scalar(need(args, 0, up)?, s)?)? {
+                Some(x) if x < 0.0 => unsupported(
+                    "ACOT() of a negative number: the reference does not say whether the angle is negative \
+                     or past a right angle",
+                ),
+                x => Ok(V::Num(1f64.atan2(x.unwrap_or(0.0)))),
+            },
+            "ACOTH" => self.unary(up, args, s, |x| {
+                (if x > 0.0 { 1.0 } else { -1.0 }) * 0.5 * (2.0 / (x.abs() - 1.0)).ln_1p()
+            }),
             "COT" | "COTH" => {
                 let x = one(self)?;
                 if x == 0.0 {
                     return dax_error(format!("{up}() of 0"));
                 }
+                if up == "COT" && x.abs() >= MAX_ANGLE {
+                    return dax_error("COT(): the angle is too large");
+                }
                 finite(up, 1.0 / if up == "COT" { x.tan() } else { x.tanh() })
             }
             "DEGREES" => self.unary(up, args, s, f64::to_degrees),
             "RADIANS" => self.unary(up, args, s, f64::to_radians),
-            "EXP" => self.unary(up, args, s, f64::exp),
+            "EXP" => exp(&self.scalar(need(args, 0, up)?, s)?),
             "SQRTPI" => self.unary(up, args, s, |x| (x * std::f64::consts::PI).sqrt()),
             "LN" | "LOG10" | "LOG" => {
                 let v = self.scalar(need(args, 0, up)?, s)?;
-                let Some(x) = num(&v)? else {
-                    // the logarithm of 0, without the domain check (Desktop 2.159)
-                    return Ok(V::Num(f64::NEG_INFINITY));
-                };
-                let base = if up == "LOG" {
+                let base = if up == "LOG" && !v.is_blank() {
                     self.num_opt(args, 1, 10.0, s)?
                 } else if up == "LOG10" {
                     10.0
                 } else {
                     std::f64::consts::E
                 };
-                if x <= 0.0 || base <= 0.0 || base == 1.0 {
-                    return dax_error(format!("{up}() of a number that is not positive"));
-                }
-                finite(
-                    up,
-                    match up {
-                        "LN" => x.ln(),
-                        "LOG10" => x.log10(),
-                        _ => x.ln() / base.ln(),
-                    },
-                )
+                log(up, &v, base)
             }
             "FACT" => {
                 let n = one(self)?.trunc();
@@ -520,14 +707,15 @@ impl Engine<'_, '_> {
                 } else {
                     n
                 };
-                if n < 0.0 || k < 0.0 || k > n || n > 1.0e9 {
+                // (what is not a number is in no range)
+                if !((0.0..=1.0e9).contains(&n) && (0.0..=n).contains(&k)) {
                     return dax_error(format!("{up}(): the numbers are out of range"));
                 }
                 if up == "PERMUT" {
-                    if n > MAX_FACT {
-                        return dax_error("PERMUT(): the numbers are out of range");
+                    if n == 0.0 {
+                        return dax_error("PERMUT(): the number must be above 0");
                     }
-                    return finite(up, (factorial(n) / factorial(n - k)).round());
+                    return finite(up, permutations(n, k));
                 }
                 finite(up, combinations(n, k))
             }
@@ -538,13 +726,18 @@ impl Engine<'_, '_> {
                     return dax_error(format!("{up}(): the numbers must be positive"));
                 };
                 let g = gcd(x, y);
-                Ok(V::whole_result(if up == "GCD" {
-                    i128::from(g)
+                let (r, most) = if up == "GCD" {
+                    (i128::from(g), x.max(y).into())
                 } else {
                     // (two numbers below 2^63: within 128 bits)
                     let q = x.checked_div(g).unwrap_or(0);
-                    i128::from(q).saturating_mul(i128::from(y))
-                }))
+                    let r = i128::from(q).saturating_mul(i128::from(y));
+                    (r, r)
+                };
+                if most >= MAX_DIVISOR {
+                    return dax_error(format!("{up}(): a number is too large"));
+                }
+                Ok(V::whole_result(r))
             }
             "EVEN" | "ODD" => {
                 let blank = first_blank(self)?;
@@ -567,24 +760,14 @@ impl Engine<'_, '_> {
                 Ok(if blank { of_blank(r) } else { V::Num(r) })
             }
             "QUOTIENT" => {
-                let blank = first_blank(self)?;
                 let av = self.scalar(need(args, 0, up)?, s)?;
                 let bv = self.scalar(need(args, 1, up)?, s)?;
-                let (a, b) = (num(&av)?.unwrap_or(0.0), num(&bv)?.unwrap_or(0.0));
-                if b == 0.0 {
-                    return dax_error("QUOTIENT(): division by zero");
-                }
                 if let Some((x, y)) = self.whole_args(&av, &bv, args, s)
                     && let Some(q) = i128::from(x).checked_div(i128::from(y))
                 {
                     return Ok(V::whole_result(q));
                 }
-                let r = (a / b).trunc();
-                if blank {
-                    Ok(of_blank(r))
-                } else {
-                    finite(up, r).map(|_| V::whole_of(r))
-                }
+                quotient(up, &av, &bv)
             }
             "CEILING" | "FLOOR" | "ISO.CEILING" | "MROUND" => {
                 let xv = self.scalar(need(args, 0, up)?, s)?;
@@ -592,25 +775,14 @@ impl Engine<'_, '_> {
                     ("ISO.CEILING", None) => V::Num(1.0),
                     _ => self.scalar(need(args, 1, up)?, s)?,
                 };
-                let (x, m) = (num(&xv)?.unwrap_or(0.0), num(&mv)?.unwrap_or(0.0));
-                let cur = matches!(xv, V::Cur(_)) || matches!(mv, V::Cur(_));
-                let r = multiple(up, x, m)?;
-                if let Some((x, m)) = self.whole_args(&xv, &mv, args, s)
-                    && let Some(r) = whole_multiple(up, x.into(), m.into())
-                {
-                    return Ok(V::whole_result(r));
+                if let Some((x, m)) = self.whole_args(&xv, &mv, args, s) {
+                    // (their signs)
+                    multiple(up, x as f64, m as f64)?;
+                    if let Some(r) = whole_multiple(up, x.into(), m.into()) {
+                        return Ok(V::whole_result(r));
+                    }
                 }
-                if xv.is_blank() {
-                    return Ok(of_blank(r));
-                }
-                // A Currency number or significance gives a Currency (Desktop 2.159).
-                if cur {
-                    return match currency::from_f64(r) {
-                        Some(n) => Ok(V::Cur(n)),
-                        None => dax_error(format!("{up}(): the result is too large for a Currency")),
-                    };
-                }
-                finite(up, r)
+                to_multiple(up, &xv, &mv)
             }
             "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" => {
                 let a = self.whole_arg(need(args, 0, up)?, s, up)?;
@@ -638,14 +810,37 @@ impl Engine<'_, '_> {
                 };
                 Ok(V::Bool(even == (up == "ISEVEN")))
             }
-            "ISNUMBER" | "ISTEXT" | "ISNONTEXT" | "ISLOGICAL" => {
+            "ISNUMBER" | "ISNUMERIC" | "ISTEXT" | "ISSTRING" | "ISNONTEXT" | "ISLOGICAL" | "ISBOOLEAN"
+            | "ISDATETIME" | "ISCURRENCY" | "ISDECIMAL" => {
                 let v = self.scalar(need(args, 0, up)?, s)?;
                 Ok(V::Bool(match up {
-                    "ISNUMBER" => matches!(v, V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_)),
-                    "ISTEXT" => matches!(v, V::Text(_)),
+                    "ISNUMBER" | "ISNUMERIC" => {
+                        matches!(v, V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_))
+                    }
+                    "ISTEXT" | "ISSTRING" => matches!(v, V::Text(_)),
                     "ISNONTEXT" => !matches!(v, V::Text(_)),
+                    "ISDATETIME" => matches!(v, V::Date(_)),
+                    "ISCURRENCY" | "ISDECIMAL" => matches!(v, V::Cur(_)),
                     _ => matches!(v, V::Bool(_)),
                 }))
+            }
+            "ISINTEGER" | "ISINT64" | "ISDOUBLE" => {
+                let e = need(args, 0, up)?;
+                let whole = match self.scalar(e, s)? {
+                    V::Whole(_) => true,
+                    V::Num(x) => match self.is_whole(e, (s.rc, Some(s.fc)), s.env) {
+                        Some(whole) => whole,
+                        None if x.fract() != 0.0 || !x.is_finite() => false,
+                        None => {
+                            return unsupported(format!(
+                                "{up}() of a number whose type, whole or decimal, is not known before it is \
+                                 evaluated"
+                            ));
+                        }
+                    },
+                    _ => return Ok(V::Bool(false)),
+                };
+                Ok(V::Bool(whole == (up != "ISDOUBLE")))
             }
             "ISERROR" => Ok(V::Bool(self.caught(need(args, 0, up)?, s)?.is_none())),
             "IFERROR" => match self.caught(need(args, 0, up)?, s)? {
@@ -688,7 +883,11 @@ impl Engine<'_, '_> {
                                 dax_error(format!("cannot convert value '{t}' of type Text to type Date"))
                             }
                         },
-                        other => Ok(V::Date(num(&other)?.unwrap_or(0.0))),
+                        other => match num(&other)?.unwrap_or(0.0) {
+                            // the year 100 to 9999
+                            x if (-657_434.0..2_958_466.0).contains(&x) => Ok(V::Date(x)),
+                            _ => dax_error("CONVERT(): the number is out of the range of dates"),
+                        },
                     },
                     other => unsupported(format!("CONVERT() to {other}")),
                 }
@@ -712,7 +911,9 @@ impl Engine<'_, '_> {
                 let v = self.scalar(need(args, 0, up)?, s)?;
                 let x = match v {
                     V::Blank => return Ok(V::Blank),
-                    V::Text(t) => match text_date(&t, self.culture(None)?) {
+                    V::Text(t) => match text_date(&t, self.culture(None)?)
+                        .or_else(|| (up == "DATEVALUE").then(|| self.date_other_way(&t))?)
+                    {
                         Some(x) => x,
                         None => {
                             return dax_error(format!(
@@ -766,8 +967,9 @@ impl Engine<'_, '_> {
             }
             "PATHLENGTH" | "PATHITEM" | "PATHITEMREVERSE" | "PATHCONTAINS" => {
                 let path = text_of(&self.scalar(need(args, 0, up)?, s)?);
+                self.tick_text(path.len())?;
                 // An empty path has one (empty) item; a blank one has none (Desktop 2.159).
-                if up == "PATHLENGTH" && self.scalar(need(args, 0, up)?, s)?.is_blank() {
+                if up != "PATHCONTAINS" && self.scalar(need(args, 0, up)?, s)?.is_blank() {
                     return Ok(V::Blank);
                 }
                 let items: Vec<&str> = path.split('|').collect();
@@ -780,21 +982,29 @@ impl Engine<'_, '_> {
                     _ => {
                         let pos = self.whole_arg(need(args, 1, up)?, s, up)?;
                         let len = i64::try_from(items.len()).unwrap_or(i64::MAX);
-                        let at = if up == "PATHITEM" { pos - 1 } else { len - pos };
-                        let found = usize::try_from(at)
-                            .ok()
-                            .filter(|_| pos >= 1)
-                            .and_then(|i| items.get(i));
-                        let Some(item) = found else {
-                            return Ok(V::Blank);
+                        let at = if up == "PATHITEM" {
+                            pos.checked_sub(1)
+                        } else {
+                            len.checked_sub(pos)
                         };
                         let integer = match arg(args, 2) {
                             None => false,
                             Some(e) => match keyword(e).as_deref() {
                                 Some("INTEGER") => true,
                                 Some("TEXT") => false,
-                                _ => num(&self.scalar(e, s)?)?.unwrap_or(0.0) == 1.0,
+                                _ => match num(&self.scalar(e, s)?)?.unwrap_or(0.0) {
+                                    0.0 => false,
+                                    1.0 => true,
+                                    _ => return dax_error(format!("{up}(): the type must be 0 or 1")),
+                                },
                             },
+                        };
+                        let found = at
+                            .filter(|_| pos >= 1)
+                            .and_then(|i| usize::try_from(i).ok())
+                            .and_then(|i| items.get(i));
+                        let Some(item) = found else {
+                            return Ok(V::Blank);
                         };
                         if integer {
                             if let Some(n) = big_whole(&V::Text((*item).to_string())) {
@@ -833,6 +1043,32 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// A text `DATEVALUE` reads though the model's date format does not: the day and the month the other
+    /// way round (`20/4/2018` in a month-first culture), or without a year, the clock's then.
+    fn date_other_way(&self, t: &str) -> Option<f64> {
+        let loc = self.culture(None).ok()?;
+        let parts: Vec<i64> = t
+            .trim()
+            .split(['/', '-', '.'])
+            .map(|p| p.parse().ok())
+            .collect::<Option<_>>()?;
+        let (a, b, y) = match parts.as_slice() {
+            [a, b, y] => (*a, *b, *y),
+            [a, b] => (*a, *b, ymd(self.ctx.limits.now.floor() as i64).0),
+            _ => return None,
+        };
+        let real = |m: i64, d: i64| {
+            ((1..=9999).contains(&y) && (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d))
+                .then(|| serial(y, m, d) as f64)
+        };
+        let (this, other) = if loc.day_first() {
+            ((b, a), (a, b))
+        } else {
+            ((a, b), (b, a))
+        };
+        real(this.0, this.1).or_else(|| real(other.0, other.1))
+    }
+
     /// A date argument as a whole day number (blank: day 0, 1899-12-30).
     fn whole_day(&mut self, e: &Expr, s: &Scope) -> Result<i64, Fail> {
         let x = match self.scalar(e, s)? {
@@ -849,8 +1085,12 @@ impl Engine<'_, '_> {
     }
 
     fn networkdays(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        let a = self.whole_day(need(args, 0, "NETWORKDAYS")?, s)?;
-        let b = self.whole_day(need(args, 1, "NETWORKDAYS")?, s)?;
+        let (from, to) = (need(args, 0, "NETWORKDAYS")?, need(args, 1, "NETWORKDAYS")?);
+        if self.scalar(from, s)?.is_blank() && self.scalar(to, s)?.is_blank() {
+            return Ok(V::Blank);
+        }
+        let a = self.whole_day(from, s)?;
+        let b = self.whole_day(to, s)?;
         let code = self.num_opt(args, 2, 1.0, s)?.trunc() as i64;
         let Some(weekend) = weekend_days(code) else {
             return dax_error("NETWORKDAYS(): the weekend code is not valid");

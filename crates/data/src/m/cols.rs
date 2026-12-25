@@ -15,7 +15,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bicraft_scan::pool;
 
@@ -479,6 +479,19 @@ impl Builder {
         true
     }
 
+    /// Puts `text` in the buffer without a row, for the rows [`Self::push_placed`] appends; `None` when a
+    /// cell cannot place it.
+    pub fn place(&mut self, text: &str) -> Option<u64> {
+        let bits = span(self.text.len(), text.len())?;
+        self.text.push_str(text);
+        Some(bits)
+    }
+
+    /// Appends the text [`Self::place`] gave `bits` for.
+    pub fn push_placed(&mut self, bits: u64) {
+        self.put(tag::TEXT, bits);
+    }
+
     /// Appends a row whose value is odd value `i` of the column ([`Cells::odd`]).
     pub fn push_odd(&mut self, i: usize) {
         self.put(tag::ODD, i as u64);
@@ -575,6 +588,20 @@ impl Joined {
         }
     }
 
+    /// Appends texts placed by `spans` in `text`.
+    pub fn append_texts(&mut self, text: String, spans: Vec<u64>) {
+        if spans.is_empty() {
+            return;
+        }
+        let part = Builder {
+            all: Some(tag::TEXT),
+            tags: Vec::new(),
+            bits: spans,
+            text,
+        };
+        self.append(part, &mut std::iter::empty());
+    }
+
     /// Appends a text placed by `bits` in `text`.
     pub fn push_text(&mut self, text: &str, bits: u64) {
         // what one buffer places, another does
@@ -584,6 +611,22 @@ impl Joined {
     pub fn finish(self) -> Cells {
         Cells::new(Arc::new(self.out.finish()), self.odd)
     }
+}
+
+/// Columns whose parts, none with an odd value, were made by the workers: put together there too, a
+/// column each, its parts freed as it is.
+pub(crate) fn put_together(columns: Vec<Vec<Builder>>, rows: usize) -> Option<Vec<Rc<Col>>> {
+    let columns: Vec<Mutex<Vec<Builder>>> = columns.into_iter().map(Mutex::new).collect();
+    let made = pool::map(columns.len(), |i| {
+        let parts = columns.get(i)?.lock().ok().map(|mut p| std::mem::take(&mut *p))?;
+        let mut out = Joined::with_capacity(rows);
+        for p in parts {
+            out.append(p, &mut std::iter::empty());
+        }
+        (out.odd.is_empty() && out.out.bits.len() == rows).then(|| out.out.finish())
+    })?;
+    let cells = |f: Option<Flat>| Some(Rc::new(Col::Cells(Cells::new(Arc::new(f?), Vec::new()))));
+    made.into_iter().map(cells).collect()
 }
 
 /// Columns made each of others one after the other: the part `i` of a column has `lens[i]` rows,
@@ -648,7 +691,63 @@ pub(crate) enum Col {
     /// The rows named of another column: a group's rows, whose columns are read only if an
     /// aggregation uses them.
     Pick(Rc<Col>, Rc<Vec<u32>>),
+    /// Rows of another column of cells too, made once the column is read: most steps that keep or order rows
+    /// are followed by some that read few of the columns.
+    Later(Later),
     Nested(Nested),
+    Lists(Lists),
+}
+
+/// The numbers of the rows a column takes of another, shared by the columns that take the same.
+type Picked = Rc<Vec<u32>>;
+
+/// The rows named of another column, its cells made the first time they are asked for.
+#[derive(Debug)]
+pub(crate) struct Later {
+    /// A column of cells, never one that waits for its own.
+    of: Rc<Col>,
+    rows: Picked,
+    made: OnceCell<Cells>,
+}
+
+impl AsRef<Col> for Col {
+    fn as_ref(&self) -> &Col {
+        self
+    }
+}
+
+impl Later {
+    /// The values it holds that have no cell, its own or the other column's: none when there is none.
+    fn has_odd(&self) -> bool {
+        self.made
+            .get()
+            .map_or_else(|| self.of.has_odd(), |c| !c.odd.is_empty())
+    }
+}
+
+/// A column of lists held as the cells of their items, one list after the other: what a splitter makes of
+/// texts.
+#[derive(Debug)]
+pub(crate) struct Lists {
+    pub items: Rc<Cells>,
+    /// List `l` is `items[starts[l]..starts[l + 1]]`.
+    pub starts: Rc<Vec<u32>>,
+    /// Each row's list; [`NONE`]: a null.
+    pub list: Vec<u32>,
+}
+
+impl Lists {
+    /// Where the items of `row` are; `None`: it is a null.
+    pub fn of(&self, row: usize) -> Option<Range<usize>> {
+        let l = self.list.get(row).copied().filter(|l| *l != NONE)? as usize;
+        Some(*self.starts.get(l)? as usize..*self.starts.get(l.checked_add(1)?)? as usize)
+    }
+
+    fn value(&self, row: usize) -> Value {
+        self.of(row).map_or(Value::Null, |items| {
+            Value::list(items.map(|i| self.items.value(i)).collect())
+        })
+    }
 }
 
 /// The column `Table.NestedJoin` adds: each row's table is made when it is read.
@@ -662,9 +761,33 @@ pub(crate) struct Nested {
     pub rows: Rc<Vec<u32>>,
 }
 
+/// The rows a [`Nested`] column matches, as the workers read them.
+#[derive(Clone, Copy)]
+pub(crate) struct Hits<'a> {
+    group: &'a [u32],
+    starts: &'a [u32],
+    rows: &'a [u32],
+}
+
 impl Nested {
     /// The right rows matching `row`.
     pub fn hits(&self, row: usize) -> &[u32] {
+        self.all_hits().of(row)
+    }
+
+    /// The right rows matching each row.
+    pub fn all_hits(&self) -> Hits<'_> {
+        Hits {
+            group: &self.group,
+            starts: &self.starts,
+            rows: &self.rows,
+        }
+    }
+}
+
+impl<'a> Hits<'a> {
+    /// Those of `row`.
+    pub fn of(&self, row: usize) -> &'a [u32] {
         let at = |g: usize| self.starts.get(g).map(|&s| s as usize);
         match self.group.get(row) {
             Some(&g) if g != NONE => match (at(g as usize), at(g as usize + 1)) {
@@ -681,10 +804,16 @@ impl Col {
         match self {
             Col::Cells(c) => c.value(row),
             Col::Pick(of, pick) => pick.get(row).map_or(Value::Null, |&i| of.value(i as usize)),
+            Col::Later(l) => match (l.made.get(), l.rows.get(row)) {
+                (Some(c), _) => c.value(row),
+                (None, Some(&i)) if i != NONE => l.of.value(i as usize),
+                (None, _) => Value::Null,
+            },
             Col::Nested(n) => {
                 let hits: Vec<usize> = n.hits(row).iter().map(|&i| i as usize).collect();
                 Value::table(super::lib::table::sub_table(&n.right, &hits))
             }
+            Col::Lists(l) => l.value(row),
         }
     }
 
@@ -693,14 +822,44 @@ impl Col {
         match self {
             Col::Cells(c) => Some(Cow::Borrowed(c)),
             Col::Pick(of, pick) => Some(Cow::Owned(of.cells()?.gather(pick))),
+            Col::Later(l) => {
+                if l.made.get().is_none() {
+                    let made = l.of.cells()?.gather(&l.rows);
+                    let _ = l.made.set(made);
+                }
+                l.made.get().map(Cow::Borrowed)
+            }
             Col::Nested(_) => None,
+            Col::Lists(l) => {
+                let mut out = Joined::with_capacity(l.list.len());
+                (0..l.list.len()).for_each(|row| out.push(&l.value(row)));
+                Some(Cow::Owned(out.finish()))
+            }
+        }
+    }
+
+    /// How many rows the cells it holds are of.
+    fn held(&self) -> usize {
+        match self {
+            Col::Cells(c) => c.len(),
+            _ => 0,
+        }
+    }
+
+    /// Whether some value, of a row or of one a step dropped, may have no cell.
+    pub fn has_odd(&self) -> bool {
+        match self {
+            Col::Cells(c) => !c.odd.is_empty(),
+            Col::Pick(of, _) => of.has_odd(),
+            Col::Later(l) => l.has_odd(),
+            Col::Nested(_) | Col::Lists(_) => true,
         }
     }
 
     /// Whether the column holds the tables of a join.
     pub fn is_nested(&self) -> bool {
         match self {
-            Col::Cells(_) => false,
+            Col::Cells(_) | Col::Later(_) | Col::Lists(_) => false,
             Col::Pick(of, _) => of.is_nested(),
             Col::Nested(_) => true,
         }
@@ -710,13 +869,15 @@ impl Col {
     pub fn gather(&self, pick: &[u32]) -> Col {
         match self {
             Col::Cells(c) => Col::Cells(c.gather(pick)),
-            Col::Pick(of, at) => {
-                let rows: Vec<u32> = pick
-                    .iter()
-                    .map(|&i| at.get(i as usize).copied().unwrap_or(NONE))
-                    .collect();
-                of.gather(&rows)
-            }
+            Col::Pick(of, at) => of.gather(&through(at, pick)),
+            Col::Later(l) => match l.made.get() {
+                Some(c) => Col::Cells(c.gather(pick)),
+                None => Col::Later(Later {
+                    of: Rc::clone(&l.of),
+                    rows: Rc::new(through(&l.rows, pick)),
+                    made: OnceCell::new(),
+                }),
+            },
             Col::Nested(n) => Col::Nested(Nested {
                 right: Rc::clone(&n.right),
                 group: pick
@@ -725,6 +886,14 @@ impl Col {
                     .collect(),
                 starts: Rc::clone(&n.starts),
                 rows: Rc::clone(&n.rows),
+            }),
+            Col::Lists(l) => Col::Lists(Lists {
+                items: Rc::clone(&l.items),
+                starts: Rc::clone(&l.starts),
+                list: pick
+                    .iter()
+                    .map(|&i| l.list.get(i as usize).copied().unwrap_or(NONE))
+                    .collect(),
             }),
         }
     }
@@ -766,9 +935,96 @@ fn each_col(
         .collect()
 }
 
-/// The rows `pick` names of every column of `cols`; [`NONE`] gives a null.
+/// The rows `pick` names among `rows`; [`NONE`] past the end.
+fn through(rows: &[u32], pick: &[u32]) -> Vec<u32> {
+    let of = |i: &u32| rows.get(*i as usize).copied().unwrap_or(NONE);
+    pick.iter().map(of).collect()
+}
+
+/// The share of a column's rows (1 / this) under which its cells are made at once: the others are not
+/// held for them.
+const FEW_KEPT: usize = 8;
+
+/// The rows `pick` names of every column of `cols`; [`NONE`] gives a null. The cells of many rows are made
+/// when a column is read ([`Col::Later`]).
 pub(crate) fn gather(cols: &[Rc<Col>], pick: &[u32]) -> Vec<Rc<Col>> {
-    each_col(cols, pick.len(), |v| v.gather(pick), |c| c.gather(pick))
+    let late = |of: usize| pick.len() >= MANY && cols.len() > 1 && pick.len() >= of / FEW_KEPT;
+    let mut picked: Option<Picked> = None;
+    // the rows of columns already waiting for theirs, once for those that wait for the same
+    let mut waiting: Vec<(&Picked, Picked)> = Vec::new();
+    let mut now: Vec<Rc<Col>> = Vec::new();
+    let mut out: Vec<Option<Rc<Col>>> = Vec::with_capacity(cols.len());
+    for c in cols {
+        let (of, rows) = match &**c {
+            Col::Cells(cells) if late(cells.len()) => (
+                Rc::clone(c),
+                Rc::clone(picked.get_or_insert_with(|| Rc::new(pick.to_vec()))),
+            ),
+            Col::Later(l) if l.made.get().is_none() => {
+                let known = waiting.iter().find(|(r, _)| Rc::ptr_eq(r, &l.rows));
+                let rows = match known {
+                    Some((_, rows)) => Rc::clone(rows),
+                    None => {
+                        let rows = Rc::new(through(&l.rows, pick));
+                        waiting.push((&l.rows, Rc::clone(&rows)));
+                        rows
+                    }
+                };
+                (Rc::clone(&l.of), rows)
+            }
+            Col::Later(l) if late(l.rows.len()) => (
+                // the cells themselves: however many steps there are, a column is one away from its cells
+                l.made
+                    .get()
+                    .map_or_else(|| Rc::clone(&l.of), |made| Rc::new(Col::Cells(made.clone()))),
+                Rc::clone(picked.get_or_insert_with(|| Rc::new(pick.to_vec()))),
+            ),
+            _ => {
+                now.push(Rc::clone(c));
+                out.push(None);
+                continue;
+            }
+        };
+        let made = OnceCell::new();
+        out.push(Some(Rc::new(Col::Later(Later { of, rows, made }))));
+    }
+    let mut now = each_col(&now, pick.len(), |v| v.gather(pick), |c| c.gather(pick)).into_iter();
+    let mut out: Vec<Rc<Col>> = out.into_iter().filter_map(|c| c.or_else(|| now.next())).collect();
+    // few rows left of many: the columns they come from are not held for them
+    let few = |c: &Rc<Col>| matches!(&**c, Col::Later(l) if !late(l.of.held()));
+    ready(out.iter().filter(|c| few(c)));
+    for c in out.iter_mut().filter(|c| few(c)) {
+        if let Some(cells) = c.cells().map(Cow::into_owned) {
+            *c = Rc::new(Col::Cells(cells));
+        }
+    }
+    out
+}
+
+/// Makes the cells of the columns of `cols` that wait to be read, on the workers: for a step that reads
+/// several.
+pub(crate) fn ready<'c, C: AsRef<Col> + ?Sized + 'c>(cols: impl Iterator<Item = &'c C>) {
+    let waiting = cols.filter_map(|c| match c.as_ref() {
+        Col::Later(l) if l.made.get().is_none() => Some((l, l.of.cells()?)),
+        _ => None,
+    });
+    let waiting: Vec<(&Later, Cow<'_, Cells>)> = waiting.collect();
+    if waiting.len() < 2 {
+        return;
+    }
+    let sources: Vec<(View<'_>, &[u32])> = waiting
+        .iter()
+        .map(|(l, of)| (of.view(), l.rows.as_slice()))
+        .collect();
+    let one = |i: usize| sources.get(i).map(|(v, rows)| v.gather(rows));
+    let Some(made) = pool::map(sources.len(), one) else {
+        return;
+    };
+    for ((l, of), made) in waiting.iter().zip(made) {
+        if let Some(made) = made {
+            let _ = l.made.set(of.picked(made));
+        }
+    }
 }
 
 /// A table's rows: as values, as columns, or both once each was asked for.
@@ -835,6 +1091,13 @@ impl Rows {
     /// The columns, when the rows are held so already.
     pub fn held_cols(&self) -> Option<&Cols> {
         self.cols.get()
+    }
+
+    /// Makes the cells of every column that waits to be read: the table is read whole.
+    pub fn read_whole(&self) {
+        if let Some(cols) = self.cols.get() {
+            ready(cols.iter());
+        }
     }
 
     /// The columns, made from the values when needed; `None` when some row has not `width`
@@ -908,7 +1171,11 @@ impl Rows {
             _ if rows == (0..self.len) => self.clone(),
             (Some(cols), Ok(_)) => {
                 let pick = || rows.clone().map(|i| i as u32).collect::<Vec<_>>();
-                let made = each_col(cols, rows.len(), |v| v.range(rows.clone()), |c| c.gather(&pick()));
+                let made = if cols.iter().any(|c| matches!(&**c, Col::Later(_))) {
+                    gather(cols, &pick())
+                } else {
+                    each_col(cols, rows.len(), |v| v.range(rows.clone()), |c| c.gather(&pick()))
+                };
                 Self::of_cols(rows.len(), made)
             }
             _ => self.get(rows).unwrap_or_default().to_vec().into(),
@@ -922,6 +1189,12 @@ impl Rows {
             .map(|&i| u32::try_from(i).ok().filter(|_| i < self.len))
             .collect();
         match (self.cols.get(), small) {
+            // every row, in its order
+            (Some(_), Some(small))
+                if small.len() == self.len && (0u32..).zip(&small).all(|(i, r)| i == *r) =>
+            {
+                self.clone()
+            }
             (Some(cols), Some(small)) => Self::of_cols(small.len(), gather(cols, &small)),
             _ => pick
                 .iter()
@@ -964,5 +1237,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Rows kept again and again, each time after the column was read, stay one step away from cells: no
+    /// chain as long as the query, which would be as deep to read and to free.
+    #[test]
+    fn a_column_that_waits_is_one_step_from_its_cells() {
+        let mut out = Joined::default();
+        (0..60).for_each(|i| out.push_int(i));
+        let cells = out.finish();
+        let mut cols = vec![Rc::new(Col::Cells(cells.clone())), Rc::new(Col::Cells(cells))];
+        for round in 0..40_000u32 {
+            let turned: Vec<u32> = (0..60).map(|i| (i + 1) % 60).collect();
+            cols = gather(&cols, &turned);
+            if round % 2 == 0 {
+                ready(cols.iter());
+            }
+        }
+        let Some(Col::Later(l)) = cols.first().map(|c| &**c) else {
+            panic!("the column was made at once");
+        };
+        assert!(matches!(&*l.of, Col::Cells(_)));
+        assert_eq!(
+            format!("{:?}", cols[1].value(0)),
+            format!("{:?}", Value::num(f64::from(40_000 % 60)))
+        );
     }
 }

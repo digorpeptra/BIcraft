@@ -56,6 +56,15 @@ pub(crate) fn apply_renames(
 
     // Columns first: they are named by their table's old name.
     let mut column_rows = base.rows("Column").to_vec();
+    // found by the names of the base, so that two columns can swap theirs
+    let named: Vec<Option<(i64, String)>> = column_rows
+        .iter()
+        .map(|r| {
+            let row = Row(r);
+            let name = row.text("ExplicitName").or_else(|| row.text("InferredName"))?;
+            Some((row.int("TableID")?, name.to_string()))
+        })
+        .collect();
     for (table, old, new) in &renames.columns {
         let object = format!("column '{table}'[{old}]");
         let Some(tid) = user_table_id(base, table) else {
@@ -66,15 +75,11 @@ pub(crate) fn apply_renames(
             );
             continue;
         };
-        let found = column_rows.iter_mut().find(|r| {
-            let row = Row(r);
-            row.int("TableID") == Some(tid)
-                && row
-                    .text("ExplicitName")
-                    .or_else(|| row.text("InferredName"))
-                    .is_some_and(|n| n.eq_ignore_ascii_case(old))
+        let found = named.iter().position(|n| {
+            n.as_ref()
+                .is_some_and(|(t, n)| *t == tid && n.eq_ignore_ascii_case(old))
         });
-        let Some(row) = found else {
+        let Some(row) = found.and_then(|i| column_rows.get_mut(i)) else {
             refuse(&mut refused, object, "column to rename not found in the metadata");
             continue;
         };

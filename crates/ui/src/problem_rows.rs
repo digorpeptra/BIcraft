@@ -5,6 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::i18n::Lang;
 use crate::problems_pane::Check;
 
 /// What the answers of the checks give the pane.
@@ -41,7 +42,12 @@ fn row(severity: &str, message: &str, location: Map<String, Value>) -> Value {
 }
 
 /// The findings of `answers`, at most `max`; `snap` is the snapshot they were asked about.
-pub fn collect(answers: Vec<(Check, Result<Value, String>)>, snap: Option<&Value>, max: usize) -> Rows {
+pub fn collect(
+    answers: Vec<(Check, Result<Value, String>)>,
+    snap: Option<&Value>,
+    max: usize,
+    l: Lang,
+) -> Rows {
     let mut out = Rows::default();
     let mut found = Vec::new();
     let mut valid = Vec::new();
@@ -62,7 +68,7 @@ pub fn collect(answers: Vec<(Check, Result<Value, String>)>, snap: Option<&Value
             }
             Check::Model => model(&v, snap, &mut valid),
             Check::Report => {
-                let left = report(&v, snap, &mut valid);
+                let left = report(&v, snap, &mut valid, l);
                 out.omitted = out.omitted.saturating_add(left);
             }
         }
@@ -112,10 +118,14 @@ fn same_place(a: &Value, b: &Value) -> bool {
     .all(|k| a.pointer(&format!("/location/{k}")) == b.pointer(&format!("/location/{k}")))
 }
 
-/// The name of the page shown as `display` in the snapshot.
-fn page_name<'a>(snap: Option<&'a Value>, display: &str) -> Option<&'a str> {
-    list(snap?, "/report/pages")
-        .find(|p| text(p, "display_name") == display)
+/// The name of the page shown as `display` in the snapshot: of two shown alike, the one that has
+/// visual `visual`.
+pub fn page_name<'a>(snap: Option<&'a Value>, display: &str, visual: &str) -> Option<&'a str> {
+    let snap = snap?;
+    let named = || list(snap, "/report/pages").filter(|p| text(p, "display_name") == display);
+    named()
+        .find(|p| list(p, "/visuals").any(|v| text(v, "name") == visual))
+        .or_else(|| named().next())
         .map(|p| text(p, "name"))
 }
 
@@ -123,7 +133,7 @@ fn page_name<'a>(snap: Option<&'a Value>, display: &str) -> Option<&'a str> {
 /// page is not one of the snapshot's.
 fn on_page(snap: Option<&Value>, page: &str, visual: &str) -> Map<String, Value> {
     let mut loc = Map::new();
-    match page_name(snap, page) {
+    match page_name(snap, page, visual) {
         Some(name) => {
             loc.insert("page".into(), page.into());
             loc.insert("page_name".into(), name.into());
@@ -139,7 +149,7 @@ fn on_page(snap: Option<&Value>, page: &str, visual: &str) -> Map<String, Value>
 }
 
 /// The rows of `model.validate`: DAX diagnostics, M diagnostics, relationships Power BI
-/// refuses and visuals' date formats.
+/// refuses, references to nothing, what is valid but gives wrong totals, and visuals' date formats.
 fn model(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>) {
     for o in list(v, "/objects_with_diagnostics") {
         let (kind, table, name) = (text(o, "kind"), text(o, "table"), text(o, "name"));
@@ -147,7 +157,9 @@ fn model(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>) {
         if !table.is_empty() {
             loc.insert("table".into(), table.into());
             match kind {
-                "measure" => loc.insert("measure".into(), name.into()),
+                "measure" | "measure format string" | "KPI target" | "KPI status" | "KPI trend" => {
+                    loc.insert("measure".into(), name.into())
+                }
                 "calculated column" => loc.insert("column".into(), name.into()),
                 _ => None,
             };
@@ -189,6 +201,27 @@ fn model(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>) {
         r["object"] = format!("{} → {}", text(x, "from"), text(x, "to")).into();
         out.push(r);
     }
+    for x in list(v, "/references/invalid") {
+        let mut loc = Map::new();
+        if text(x, "kind") == "relationship" {
+            loc.insert("relationship".into(), text(x, "name").into());
+        } else if let Some(t) = x.get("table") {
+            loc.insert("table".into(), t.clone());
+        }
+        let mut r = row(text(x, "severity"), text(x, "message"), loc);
+        r["object_type"] = text(x, "kind").into();
+        r["object"] = text(x, "name").into();
+        out.push(r);
+    }
+    for x in list(v, "/warnings") {
+        let mut loc = Map::new();
+        for k in ["measure", "relationship"] {
+            if let Some(n) = x.get(k) {
+                loc.insert(k.into(), n.clone());
+            }
+        }
+        out.push(row("warning", text(x, "message"), loc));
+    }
     for x in list(v, "/format_strings") {
         let loc = on_page(snap, text(x, "page"), text(x, "visual"));
         out.push(row(text(x, "severity"), text(x, "message"), loc));
@@ -197,7 +230,7 @@ fn model(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>) {
 
 /// The rows of `report.validate` (issues, schema issues and its note); returns how many it
 /// counted and did not list.
-fn report(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>) -> u64 {
+fn report(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>, l: Lang) -> u64 {
     let mut listed = 0u64;
     for i in list(v, "/issues") {
         listed = listed.saturating_add(1);
@@ -242,6 +275,23 @@ fn report(v: &Value, snap: Option<&Value>, out: &mut Vec<Value>) -> u64 {
         out.push(row("info", note, loc));
     }
     let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let unchecked = count("labels_not_checked");
+    if unchecked > 0 {
+        let loc = Map::from_iter([("report".to_string(), Value::Bool(true))]);
+        let words = crate::trn!(
+            l,
+            unchecked,
+            [
+                "The contrast of the labels of {n} chart was not checked: its values took too long",
+                "The contrast of the labels of {n} charts was not checked: their values took too long"
+            ],
+            [
+                "Contraste des étiquettes non vérifié pour {n} graphique : ses valeurs prennent trop de temps",
+                "Contraste des étiquettes non vérifié pour {n} graphiques : leurs valeurs prennent trop de temps"
+            ]
+        );
+        out.push(row("info", &words, loc));
+    }
     count("error_count")
         .saturating_add(count("warning_count"))
         .saturating_sub(listed)
@@ -265,6 +315,10 @@ mod tests {
                 "diagnostics": [{"severity": "error", "message": "bad M"},
                     {"severity": "error", "name": "Gone", "message": "`Gone` is not defined"}]}]},
             "relationships": {"invalid": [{"name": "r", "from": "A[x]", "to": "B[y]", "message": "one to one"}]},
+            "references": {"invalid": [
+                {"severity": "error", "kind": "relationship", "name": "gone", "message": "no such column"},
+                {"severity": "warning", "kind": "table", "table": "D", "name": "D", "message": "no key"}]},
+            "warnings": [{"kind": "many_to_many", "relationship": "m", "message": "totals repeat"}],
             "format_strings": [{"severity": "warning", "page": "Overview", "visual": "v2", "message": "minutes"}],
         });
         let report = json!({"error_count": 4, "warning_count": 1, "note": "no model",
@@ -280,6 +334,7 @@ mod tests {
             ],
             Some(&snap),
             100,
+            Lang::En,
         );
         let at = |message: &str| {
             rows.findings
@@ -290,6 +345,9 @@ mod tests {
         assert_eq!(at("bad DAX"), Some(json!({"table": "T", "measure": "M"})));
         assert_eq!(at("bad M"), Some(json!({"query": "Q"})));
         assert_eq!(at("one to one"), Some(json!({"relationship": "r"})));
+        assert_eq!(at("no such column"), Some(json!({"relationship": "gone"})));
+        assert_eq!(at("no key"), Some(json!({"table": "D"})));
+        assert_eq!(at("totals repeat"), Some(json!({"relationship": "m"})));
         assert_eq!(at("minutes").map(|l| l["visual"].clone()), Some(json!("v2")));
         assert_eq!(at("no page"), Some(json!({"report": true})));
         assert_eq!(at("no model"), Some(json!({"report": true})));
@@ -306,5 +364,27 @@ mod tests {
         assert_eq!(rank(&rows.findings[rows.findings.len() - 1]), 2);
         assert_eq!(rows.omitted, 4);
         assert!(rows.error.is_none());
+    }
+
+    /// Two pages may show one name in a file opened: a problem goes to the one that has its visual.
+    #[test]
+    fn a_problem_goes_to_the_page_that_has_its_visual() {
+        let snap = json!({"report": {"pages": [
+            {"name": "p1", "display_name": "Page 1", "visuals": [{"name": "v1"}]},
+            {"name": "p2", "display_name": "Page 1", "visuals": [{"name": "v9"}]}]}});
+        let report = json!({"error_count": 1, "issues":
+            [{"severity": "error", "message": "x", "page": "Page 1", "visual": "v9"}]});
+        let rows = collect(vec![(Check::Report, Ok(report))], Some(&snap), 10, Lang::En);
+        assert_eq!(rows.findings[0]["location"]["page_name"], "p2");
+    }
+
+    /// Charts whose labels were not checked are said.
+    #[test]
+    fn labels_not_checked_are_listed() {
+        let report = json!({"error_count": 0, "issues": [], "labels_not_checked": 3});
+        let rows = collect(vec![(Check::Report, Ok(report))], None, 10, Lang::En);
+        assert_eq!(rows.findings.len(), 1);
+        assert_eq!(rank(&rows.findings[0]), 2);
+        assert!(text(&rows.findings[0], "message").contains('3'), "{rows:?}");
     }
 }

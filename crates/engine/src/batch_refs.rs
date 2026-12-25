@@ -175,6 +175,7 @@ impl Session {
         if atomic {
             return self.batch_atomic_with(steps, fix);
         }
+        let _within = self.within_limits(commands.iter().map(String::as_str));
         let mut out = Vec::with_capacity(steps.len());
         for (i, (id, mut params)) in steps.into_iter().enumerate() {
             let ran = fix(&mut params, &out).and_then(|()| self.execute(&id, &params));

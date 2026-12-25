@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 mod fluent2;
 #[path = "theme_format.rs"]
 mod render_keys;
-pub(crate) use render_keys::series_format;
+pub(crate) use render_keys::{series_format, totals_shown};
 
 /// Largest theme document parsed (themes are tens of kilobytes; Desktop's base themes ~100 KB).
 const MAX_THEME_BYTES: usize = 8 << 20;
@@ -136,7 +136,7 @@ fn builtin(name: &str) -> Theme {
 }
 
 /// `themeCollection.<key>.name`.
-fn theme_ref<'a>(r: &'a Report, key: &str) -> Option<&'a str> {
+pub(crate) fn theme_ref<'a>(r: &'a Report, key: &str) -> Option<&'a str> {
     r.theme_collection
         .as_ref()?
         .get(key)?
@@ -509,7 +509,7 @@ fn style_defaults(t: &Theme) -> Map<String, Value> {
 }
 
 /// A float as a JSON number, integral values without a fraction.
-fn number(x: f64) -> Value {
+pub(crate) fn number(x: f64) -> Value {
     if x.is_finite() && x.fract() == 0.0 && x.abs() < 9.0e15 {
         json!(x as i64)
     } else if x.is_finite() {

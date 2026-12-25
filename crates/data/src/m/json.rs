@@ -335,9 +335,25 @@ pub(crate) enum Scalar<'a> {
 
 /// A field's key.
 pub(crate) enum Key<'a> {
-    /// The one expected at this place in the record.
+    /// One of the expected ones, by its place among them.
     Expected(usize),
     Other(Cow<'a, str>),
+}
+
+/// How a text holds its records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// The items of one array.
+    Array,
+    /// One a line, each line a text of its own.
+    Lines,
+}
+
+/// The limits of [`parse`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Most {
+    pub depth: usize,
+    pub items: usize,
 }
 
 /// Why [`Records`] stopped.
@@ -349,68 +365,64 @@ pub(crate) enum Stop {
     Bad,
 }
 
-/// The records of a JSON array of flat objects, read one at a time as [`parse`] reads them,
-/// without making a value of each.
+/// The records of a text, read one at a time as [`parse`] reads them, without making a value of each.
 pub(crate) struct Records<'a> {
     p: P<'a>,
+    layout: Layout,
     /// Before the first item.
     first: bool,
-    /// The array and the text after it are read.
+    /// The array and the text after it are read, or every line.
     done: bool,
 }
 
+/// The expected keys looked at for a field: a record may lack some of them.
+const AHEAD: usize = 3;
+
 impl<'a> Records<'a> {
-    /// The records of `text` when it is an array (after white space); the limits are
-    /// [`parse`]'s.
-    pub(crate) fn new(text: &'a str, max_depth: usize, max_items: usize) -> Result<Self, Stop> {
-        let mut p = P {
-            text,
-            s: text.as_bytes(),
-            pos: 0,
-            depth: 0,
-            max_depth,
-            items: 0,
-            max_items,
-            shapes: Vec::new(),
-        };
+    /// The records of `text`: an array (after white space), or a line each.
+    pub(crate) fn new(text: &'a str, layout: Layout, most: Most) -> Result<Self, Stop> {
+        let mut records = Self::resume(text, 0, layout, most);
+        if layout == Layout::Lines {
+            return Ok(records);
+        }
+        let p = &mut records.p;
         p.ws();
         if p.peek() != Some(b'[') {
             return Err(Stop::Shape);
         }
         p.count()?;
         // an array of objects is nested twice
-        if max_depth < 2 {
+        if most.depth < 2 {
             return Err(Stop::Bad);
         }
         p.pos += 1;
-        Ok(Records {
-            p,
-            first: true,
-            done: false,
-        })
+        records.first = true;
+        Ok(records)
     }
 
-    /// The records from byte `at` of `text`, just after the `,` before one, as [`Records::next`]
-    /// reads them there; its values are counted from 0.
-    pub(crate) fn resume(text: &'a str, at: usize, max_items: usize) -> Self {
+    /// The records from byte `at` of `text`, just after the `,` or the line break before one, as
+    /// [`Records::next`] reads them there; its values are counted from 0.
+    pub(crate) fn resume(text: &'a str, at: usize, layout: Layout, most: Most) -> Self {
         Records {
             p: P {
                 text,
                 s: text.as_bytes(),
                 pos: at,
-                depth: 0,
-                max_depth: 0,
+                // a record's own values are nested in it, and it in the array
+                depth: if layout == Layout::Lines { 1 } else { 2 },
+                max_depth: most.depth,
                 items: 0,
-                max_items,
+                max_items: most.items,
                 shapes: Vec::new(),
             },
+            layout,
             first: false,
-            done: false,
+            done: layout == Layout::Lines && at >= text.len(),
         }
     }
 
-    /// Where the next record is read from: just after the `[` or a `,`; the end of the text once
-    /// the array is read.
+    /// Where the next record is read from: just after the `[`, a `,` or a line break; the end of the text
+    /// once the last one is read.
     pub(crate) fn position(&self) -> usize {
         self.p.pos
     }
@@ -426,16 +438,19 @@ impl<'a> Records<'a> {
     }
 
     /// Reads the next record, giving each field (its key, its value) to `field`; `false` after
-    /// the last one (the text after the array checked). `expected`: the text of the key, quotes
-    /// included and without escapes, that the n-th field usually has.
+    /// the last one (the text after the array checked). `expected`: the text of the keys, quotes
+    /// included and without escapes, that the fields usually have, in their order. A field that holds an
+    /// object or an array is read and left out when `skip` says so of its key, else it stops the reading.
     pub(crate) fn next(
         &mut self,
         expected: &[String],
+        skip: impl Fn(&Key<'a>) -> bool,
         mut field: impl FnMut(Key<'a>, Scalar<'a>),
     ) -> Result<bool, Stop> {
         if self.done {
             return Ok(false);
         }
+        let start = self.p.pos;
         let p = &mut self.p;
         p.ws();
         if self.first && p.peek() == Some(b']') {
@@ -445,7 +460,7 @@ impl<'a> Records<'a> {
             return Ok(false);
         }
         self.first = false;
-        // an item (after `[` or `,`)
+        // an item (after `[`, `,` or a line break)
         p.count()?;
         match p.peek() {
             Some(b'{') => {}
@@ -457,17 +472,22 @@ impl<'a> Records<'a> {
         if p.peek() == Some(b'}') {
             p.pos += 1;
         } else {
-            for nth in 0usize.. {
+            // the first expected key not met yet
+            let mut nth = 0usize;
+            loop {
                 p.ws();
                 if p.peek() != Some(b'"') {
                     return Err(Stop::Bad);
                 }
-                let k = match expected.get(nth) {
-                    Some(k) if p.s.get(p.pos..).is_some_and(|s| s.starts_with(k.as_bytes())) => {
+                let rest = p.s.get(p.pos..).unwrap_or_default();
+                let near = expected.iter().enumerate().skip(nth).take(AHEAD);
+                let k = match near.into_iter().find(|(_, k)| rest.starts_with(k.as_bytes())) {
+                    Some((i, k)) => {
                         p.pos += k.len();
-                        Key::Expected(nth)
+                        nth = i + 1;
+                        Key::Expected(i)
                     }
-                    _ => Key::Other(p.string_cow()?),
+                    None => Key::Other(p.string_cow()?),
                 };
                 p.ws();
                 if p.peek() != Some(b':') {
@@ -475,17 +495,23 @@ impl<'a> Records<'a> {
                 }
                 p.pos += 1;
                 p.ws();
-                p.count()?;
-                let v = match p.peek() {
-                    Some(b'{' | b'[') => return Err(Stop::Shape),
-                    Some(b'"') => Scalar::Str(p.string_cow()?),
-                    Some(b't') => p.word("true", Scalar::Bool(true))?,
-                    Some(b'f') => p.word("false", Scalar::Bool(false))?,
-                    Some(b'n') => p.word("null", Scalar::Null)?,
-                    Some(b'-' | b'0'..=b'9') => Scalar::Num(p.number_text()),
-                    _ => return Err(Stop::Bad),
-                };
-                field(k, v);
+                if matches!(p.peek(), Some(b'{' | b'[')) {
+                    if !skip(&k) {
+                        return Err(Stop::Shape);
+                    }
+                    p.value().map_err(|_| Stop::Bad)?;
+                } else {
+                    p.count()?;
+                    let v = match p.peek() {
+                        Some(b'"') => Scalar::Str(p.string_cow()?),
+                        Some(b't') => p.word("true", Scalar::Bool(true))?,
+                        Some(b'f') => p.word("false", Scalar::Bool(false))?,
+                        Some(b'n') => p.word("null", Scalar::Null)?,
+                        Some(b'-' | b'0'..=b'9') => Scalar::Num(p.number_text()),
+                        _ => return Err(Stop::Bad),
+                    };
+                    field(k, v);
+                }
                 p.ws();
                 match p.peek() {
                     Some(b',') => p.pos += 1,
@@ -496,6 +522,10 @@ impl<'a> Records<'a> {
                     _ => return Err(Stop::Bad),
                 }
             }
+        }
+        if self.layout == Layout::Lines {
+            self.done = p.end_of_line(start)?;
+            return Ok(true);
         }
         p.ws();
         match p.peek() {
@@ -518,6 +548,29 @@ impl<'a> P<'a> {
             return Err(Stop::Bad);
         }
         Ok(())
+    }
+
+    /// Reads the line break after a record that starts at `start`, on the same line; whether the text ends
+    /// there.
+    fn end_of_line(&mut self, start: usize) -> Result<bool, Stop> {
+        let breaks = |c: &u8| matches!(c, b'\r' | b'\n');
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        if self
+            .s
+            .get(start..self.pos)
+            .is_none_or(|record| record.iter().any(breaks))
+        {
+            return Err(Stop::Bad);
+        }
+        self.pos += match self.s.get(self.pos..).unwrap_or_default() {
+            [] => 0,
+            [b'\r', b'\n', ..] => 2,
+            [b'\r' | b'\n', ..] => 1,
+            _ => return Err(Stop::Bad),
+        };
+        Ok(self.pos == self.s.len())
     }
 
     /// White space, then the end of the text.

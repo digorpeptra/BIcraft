@@ -4,6 +4,7 @@
 //! Role: parse csv json excel
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use crate::m::cols::{Cells, Col, Rows, moved, span};
 use crate::m::convert::CultureInfo;
 use crate::m::eval::Interp;
 use crate::m::lib::table::{make, promote_all};
-use crate::m::value::{Column, MError, MType, Native, Res, Value, err, expr_err, fatal, unsupported};
+use crate::m::value::{Column, MError, MType, Native, Res, Value, err, expr_err, fatal};
+use crate::m::workbooks::{self, Held, Wrong};
 use crate::m::xml::{self, Event};
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -326,7 +328,7 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let max = interp.row_hint.take();
     let records = match (max, arg(a, 0)) {
-        (Some(n), Value::Binary(bin)) if bin.file_path().is_some() => {
+        (Some(n), Value::Binary(bin)) if bin.unread().is_some() => {
             first_records(interp, bin, encoding, &rules, n)?
         }
         (_, v) => {
@@ -556,13 +558,16 @@ fn json_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 // ---------------------------------------------------------------------------
 // Excel.
 
-fn find_part<'p>(pkg: &'p bicraft_opc::Package, name: &str) -> Option<&'p bicraft_opc::Part> {
+pub(in crate::m) fn find_part<'p>(
+    pkg: &'p bicraft_opc::Package,
+    name: &str,
+) -> Option<&'p bicraft_opc::Part> {
     let lower = name.trim_start_matches('/').to_ascii_lowercase();
     pkg.parts.iter().find(|p| p.name.to_ascii_lowercase() == lower)
 }
 
 /// A part's text, when it is there and UTF-8 (a part left in the file read whole).
-fn part<'p>(pkg: &'p bicraft_opc::Package, name: &str) -> Option<Cow<'p, str>> {
+pub(in crate::m) fn part<'p>(pkg: &'p bicraft_opc::Package, name: &str) -> Option<Cow<'p, str>> {
     match find_part(pkg, name)?.bytes().ok()? {
         Cow::Borrowed(b) => std::str::from_utf8(b).ok().map(Cow::Borrowed),
         Cow::Owned(v) => String::from_utf8(v).ok().map(Cow::Owned),
@@ -570,7 +575,11 @@ fn part<'p>(pkg: &'p bicraft_opc::Package, name: &str) -> Option<Cow<'p, str>> {
 }
 
 /// Relationship id → target path, resolved against `base_dir`.
-fn rels(pkg: &bicraft_opc::Package, rels_path: &str, base_dir: &str) -> Vec<(String, String)> {
+pub(in crate::m) fn rels(
+    pkg: &bicraft_opc::Package,
+    rels_path: &str,
+    base_dir: &str,
+) -> Vec<(String, String)> {
     let Some(x) = part(pkg, rels_path) else {
         return Vec::new();
     };
@@ -624,13 +633,30 @@ fn is_date_format(id: u32, custom: &[(u32, String)]) -> bool {
         return false;
     };
     let mut in_quote = false;
-    let mut in_bracket = false;
-    for c in code.chars() {
+    // the text of the brackets being read: a colour, a locale, or an elapsed time (`[h]`)
+    let mut bracket: Option<String> = None;
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        if let Some(b) = &mut bracket {
+            if c != ']' {
+                b.push(c.to_ascii_lowercase());
+                continue;
+            }
+            let elapsed = ["h", "m", "s"].iter().any(|u| b.trim_start_matches(u).is_empty());
+            if elapsed && !b.is_empty() {
+                return true;
+            }
+            bracket = None;
+            continue;
+        }
         match c {
             '"' => in_quote = !in_quote,
-            '[' if !in_quote => in_bracket = true,
-            ']' if !in_quote => in_bracket = false,
-            'y' | 'Y' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'm' | 'M' if !in_quote && !in_bracket => {
+            // the next character is shown as it is, or gives a width or a fill (18.8.31)
+            '\\' | '_' | '*' if !in_quote => {
+                chars.next();
+            }
+            '[' if !in_quote => bracket = Some(String::new()),
+            'y' | 'Y' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'm' | 'M' if !in_quote => {
                 return true;
             }
             _ => {}
@@ -642,22 +668,175 @@ fn is_date_format(id: u32, custom: &[(u32, String)]) -> bool {
 pub(crate) struct Sheet {
     pub(crate) name: String,
     pub(crate) hidden: bool,
+    /// Its part in the package of an `.xlsx`; empty in another workbook.
     path: String,
+    /// Its place among the sheets of another workbook.
+    at: usize,
 }
 
 /// A workbook's parts every item reads: its sheets, shared strings and date styles.
 pub(crate) struct Book {
     pkg: bicraft_opc::Package,
+    /// What the sheets of a workbook that is no `.xlsx` are read from ([`workbooks`]).
+    other: Option<workbooks::Other>,
     pub(crate) sheets: Vec<Sheet>,
     pub(crate) shared: Vec<Rc<str>>,
     /// Which cell formats (`s`, an index into `cellXfs`) are dates.
     pub(crate) dates: Vec<bool>,
     /// Days added to a serial: 1462 in the 1904 date system.
     pub(crate) shift: i64,
+    /// The defined names that are one range of a sheet, in the workbook's order.
+    pub(crate) names: Vec<NameDef>,
+}
+
+/// A defined name that is one range of a sheet.
+pub(crate) struct NameDef {
+    /// As `Excel.Workbook` names it: a sheet's own name follows the sheet's (`Sheet1!Print_Area`).
+    pub(crate) name: String,
+    pub(crate) hidden: bool,
+    /// An index into [`Book::sheets`].
+    pub(crate) sheet: usize,
+    pub(crate) area: Area,
+}
+
+/// A range's rows and columns, 0-based, both ends included; `None`: a range of whole columns
+/// (its rows) or whole rows (its columns), which has those the sheet uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Area {
+    rows: Option<(usize, usize)>,
+    cols: Option<(usize, usize)>,
+}
+
+/// The last row and column a sheet can have, 0-based (ECMA-376 Part 1, 18.3.1.73 and 18.3.1.4:
+/// 1,048,576 rows and 16,384 columns).
+const LAST_ROW: usize = 1_048_575;
+const LAST_COL: usize = 16_383;
+/// Cells a name's range may have before it is cut to the rows and columns the sheet uses.
+const NAME_CELLS: usize = 1 << 20;
+
+impl Area {
+    /// `$A$1:$B$4`, `$A$1`, `$A:$B` or `$1:$3`.
+    fn parse(text: &str) -> Option<Self> {
+        let corner = |t: &str| -> Option<(Option<usize>, Option<usize>)> {
+            let t = t.trim().replace('$', "");
+            if let Some((r, c)) = col_index(&t) {
+                return (r <= LAST_ROW && c <= LAST_COL).then_some((Some(r), Some(c)));
+            }
+            if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+                let r = t.parse::<usize>().ok()?.checked_sub(1)?;
+                return (r <= LAST_ROW).then_some((Some(r), None));
+            }
+            let (_, c) = col_index(&format!("{t}1"))?;
+            (c <= LAST_COL).then_some((None, Some(c)))
+        };
+        let (a, b) = text.split_once(':').unwrap_or((text, text));
+        let ((r0, c0), (r1, c1)) = (corner(a)?, corner(b)?);
+        if !text.contains(':') && (r0.is_none() || c0.is_none()) {
+            return None;
+        }
+        let span = |x: Option<usize>, y: Option<usize>, last: usize| match (x, y) {
+            (None, None) => Some(None),
+            (Some(x), Some(y)) if (x.min(y), x.max(y)) == (0, last) => Some(None),
+            (Some(x), Some(y)) => Some(Some((x.min(y), x.max(y)))),
+            _ => None,
+        };
+        let (rows, cols) = (span(r0, r1, LAST_ROW)?, span(c0, c1, LAST_COL)?);
+        let count = |s: Option<(usize, usize)>| s.map_or(0, |(a, b)| b - a + 1);
+        // a range of nearly the whole sheet, as one of the whole sheet
+        if count(rows).saturating_mul(count(cols)) > NAME_CELLS {
+            return Some(Area { rows: None, cols });
+        }
+        Some(Area { rows, cols })
+    }
+
+    /// The corners, when the range has its rows and its columns.
+    pub(crate) fn corners(&self) -> Option<((usize, usize), (usize, usize))> {
+        let ((r0, r1), (c0, c1)) = (self.rows?, self.cols?);
+        Some(((r0, c0), (r1, c1)))
+    }
+
+    /// The range's cells in `g`, a grid of the sheet; at most `most` rows.
+    fn cells(&self, g: &Grid, most: usize) -> Vec<Vec<Value>> {
+        let width = g.rows.first().map_or(0, Vec::len);
+        let used = |from: usize, n: usize| (from, from.saturating_add(n));
+        let (r0, r1) = self
+            .rows
+            .map_or_else(|| used(g.origin.0, g.rows.len()), |(a, b)| (a, b + 1));
+        let (c0, c1) = self
+            .cols
+            .map_or_else(|| used(g.origin.1, width), |(a, b)| (a, b + 1));
+        (r0..r1.min(r0.saturating_add(most)))
+            .map(|r| (c0..c1).map(|c| cell_at(g, r, c)).collect())
+            .collect()
+    }
+}
+
+/// A defined name's parts as `xl/workbook.xml` writes them.
+#[derive(Default)]
+struct RawName {
+    name: String,
+    hidden: bool,
+    /// The sheet it belongs to, by its place among the workbook's sheets.
+    local: Option<usize>,
+    text: String,
+}
+
+/// A sheet's name as a formula writes it: in quotes unless it is a plain word.
+fn formula_sheet(name: &str) -> String {
+    let plain = !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'));
+    if plain {
+        name.to_string()
+    } else {
+        format!("'{}'", name.replace('\'', "''"))
+    }
+}
+
+/// The names of `raw` that are one range of one of `sheets`; `all`: the names of the workbook's
+/// sheets, those without a part included. A constant, a formula, a range of several pieces or of
+/// another workbook is not a table: left out.
+fn names_of(raw: Vec<RawName>, sheets: &[Sheet], all: &[String]) -> Vec<NameDef> {
+    let mut places: HashMap<String, usize> = HashMap::new();
+    for (i, s) in sheets.iter().enumerate() {
+        places.entry(s.name.to_lowercase()).or_insert(i);
+    }
+    let one = |n: RawName| -> Option<NameDef> {
+        let text = n.text.trim();
+        let (sheet, range) = match text.strip_prefix('\'') {
+            // the sheet's name to its closing quote, a quote in it doubled
+            Some(_) => {
+                let (sheet, range) = text.rsplit_once("'!")?;
+                (sheet.strip_prefix('\'')?.replace("''", "'"), range)
+            }
+            None => {
+                let (sheet, range) = text.rsplit_once('!')?;
+                (sheet.to_string(), range)
+            }
+        };
+        let sheet = *places.get(&sheet.to_lowercase())?;
+        let area = Area::parse(range)?;
+        let name = n.name.strip_prefix("_xlnm.").unwrap_or(&n.name);
+        let name = match n.local {
+            Some(i) => format!("{}!{name}", formula_sheet(all.get(i)?)),
+            None => name.to_string(),
+        };
+        Some(NameDef {
+            name,
+            hidden: n.hidden,
+            sheet,
+            area,
+        })
+    };
+    raw.into_iter().filter_map(one).collect()
 }
 
 /// An Excel table on a sheet: its name and its range's corners (0-based row, column).
+#[derive(Clone)]
 pub(crate) struct TableDef {
+    /// The columns' names, when the table shows no header row (its range is then data only).
+    pub(crate) headless: Option<Vec<String>>,
     pub(crate) name: String,
     pub(crate) from: (usize, usize),
     pub(crate) to: (usize, usize),
@@ -668,6 +847,9 @@ impl Book {
     /// checked as it is read (a sheet whose text is not UTF-8 is then left out, as one whose
     /// part is not there, by the reads that reach the bad bytes).
     pub(crate) fn has_sheet(&self, s: &Sheet) -> bool {
+        if let Some(o) = &self.other {
+            return o.cells(s.at).is_some();
+        }
         match find_part(&self.pkg, &s.path) {
             Some(p) if p.is_deferred() => true,
             Some(p) => std::str::from_utf8(&p.data).is_ok(),
@@ -688,6 +870,9 @@ impl Book {
     }
 
     fn walk_as(&self, s: &Sheet, whole: bool) -> Option<Walker<'_>> {
+        if let Some(o) = &self.other {
+            return Some(Walker::of(Src::Cells(Box::new(o.cells(s.at)?))));
+        }
         let p = find_part(&self.pkg, &s.path)?;
         let w = match p.stream() {
             None => Walker::new(std::str::from_utf8(&p.data).ok()?),
@@ -715,6 +900,9 @@ impl Book {
     /// The Excel tables of a sheet whose part and range read, in the order `Excel.Workbook`
     /// lists them.
     pub(crate) fn tables(&self, s: &Sheet) -> Vec<TableDef> {
+        if let Some(o) = &self.other {
+            return o.tables(s.at);
+        }
         let dir = s.path.rsplit_once('/').map_or("", |(d, _)| d);
         let file = s.path.rsplit_once('/').map_or(s.path.as_str(), |(_, f)| f);
         let mut out = Vec::new();
@@ -727,16 +915,24 @@ impl Book {
             };
             let mut name = String::new();
             let mut range = String::new();
+            let mut headless = None;
             for e in xml::Reader::new(&tx) {
-                if let Event::Start(n, a) = e
-                    && n == "table"
-                {
+                let Event::Start(n, a) = e else { continue };
+                if n == "table" {
                     name = xml::attr(&a, "displayName")
                         .or(xml::attr(&a, "name"))
                         .unwrap_or("")
                         .to_string();
                     range = xml::attr(&a, "ref").unwrap_or("").to_string();
-                    break;
+                    // (ECMA-376 Part 1, 18.5.1.2: 1 when absent)
+                    if xml::attr(&a, "headerRowCount") != Some("0") {
+                        break;
+                    }
+                    headless = Some(Vec::new());
+                } else if n == "tableColumn"
+                    && let Some(names) = &mut headless
+                {
+                    names.push(xml::attr(&a, "name").unwrap_or("").to_string());
                 }
             }
             let Some((from, to)) = range
@@ -745,7 +941,12 @@ impl Book {
             else {
                 continue;
             };
-            out.push(TableDef { name, from, to });
+            out.push(TableDef {
+                headless,
+                name,
+                from,
+                to,
+            });
         }
         out
     }
@@ -776,6 +977,34 @@ fn streamed(name: &str) -> bool {
     n.starts_with("xl/worksheets/") && n.ends_with(".xml")
 }
 
+/// Why bytes that are no ZIP package are not a workbook BIcraft reads, in plain words, when their
+/// start says what they are.
+fn not_a_package(bytes: &[u8]) -> Option<crate::Error> {
+    let head = bytes.get(..bytes.len().min(1024))?;
+    let text = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    if text.is_empty() || text.contains(&0) {
+        return None;
+    }
+    let start = String::from_utf8_lossy(text).trim_start().to_ascii_lowercase();
+    if start.starts_with("<html") || start.starts_with("<!doctype html") || start.starts_with("<table") {
+        return Some(crate::Error::UnsupportedSource(
+            "a web page (HTML) named as a workbook; save it as .xlsx".into(),
+        ));
+    }
+    if start.starts_with("<?xml") {
+        return Some(crate::Error::UnsupportedSource(
+            "an XML file named as a workbook; save it as .xlsx".into(),
+        ));
+    }
+    text.iter()
+        .all(|b| *b >= 0x20 || matches!(b, b'\t' | b'\r' | b'\n'))
+        .then(|| {
+            crate::Error::UnsupportedSource(
+                "a text file named as a workbook; open it as a text/CSV file".into(),
+            )
+        })
+}
+
 /// Reads a workbook's package, sheets, shared strings and styles (`Excel.Workbook`'s errors).
 pub(crate) fn open_book(interp: &mut Interp, from: BookFrom<'_>) -> Res<Book> {
     let limits = bicraft_opc::ReadLimits {
@@ -797,6 +1026,30 @@ pub(crate) fn open_book(interp: &mut Interp, from: BookFrom<'_>) -> Res<Book> {
             return too_large();
         }
         Err(e) => {
+            let most = interp.limits.max_bytes;
+            let bytes = match from {
+                BookFrom::Bytes(b) => Cow::Borrowed(b),
+                BookFrom::File(p) => {
+                    let mut bytes = Vec::new();
+                    if let Ok(f) = std::fs::File::open(p) {
+                        let mut start = std::io::Read::take(f, (most as u64).saturating_add(1));
+                        let _ = std::io::Read::read_to_end(&mut start, &mut bytes);
+                    }
+                    Cow::Owned(bytes)
+                }
+            };
+            if workbooks::is_binary(&bytes) {
+                if bytes.len() > most {
+                    return too_large();
+                }
+                return match workbooks::open_bytes(&bytes) {
+                    Ok(read) => other_book(interp, read),
+                    Err(w) => refused(&w),
+                };
+            }
+            if let Some(why) = not_a_package(&bytes) {
+                return fatal(why);
+            }
             return err(
                 "DataFormat.Error",
                 format!("The file is not a valid Excel workbook: {e}."),
@@ -809,17 +1062,46 @@ pub(crate) fn open_book(interp: &mut Interp, from: BookFrom<'_>) -> Res<Book> {
     if total > limits.max_total_bytes || pkg.parts.iter().any(|p| p.len() > limits.max_part_bytes) {
         return too_large();
     }
+    if find_part(&pkg, "xl/workbook.xml").is_none() {
+        return match workbooks::open_package(pkg, limits.max_total_bytes) {
+            Ok(Ok(read)) => other_book(interp, read),
+            Ok(Err(_)) => err("DataFormat.Error", "The file is not a valid Excel workbook."),
+            Err(w) => refused(&w),
+        };
+    }
     let Some(wb) = part(&pkg, "xl/workbook.xml") else {
-        if part(&pkg, "xl/workbook.bin").is_some() {
-            return unsupported("binary Excel workbooks (.xlsb)");
-        }
         return err("DataFormat.Error", "The file is not a valid Excel workbook.");
     };
     let wb_rels = rels(&pkg, "xl/_rels/workbook.xml.rels", "xl");
     let mut sheets = Vec::new();
     let mut date1904 = false;
+    let mut sheet_names = Vec::new();
+    let mut raw: Vec<RawName> = Vec::new();
+    let mut in_name = false;
     for e in xml::Reader::new(&wb) {
+        if let Event::Text(t) = &e
+            && in_name
+            && let Some(n) = raw.last_mut()
+        {
+            n.text.push_str(t);
+        }
+        if matches!(&e, Event::End(n) if n == "definedName") {
+            in_name = false;
+        }
         if let Event::Start(n, a) = e {
+            if n == "definedName" {
+                in_name = true;
+                interp.tick(1)?;
+                raw.push(RawName {
+                    name: xml::attr(&a, "name").unwrap_or("").to_string(),
+                    hidden: matches!(xml::attr(&a, "hidden"), Some("1" | "true")),
+                    local: xml::attr(&a, "localSheetId").and_then(|i| i.parse().ok()),
+                    text: String::new(),
+                });
+            }
+            if n == "sheet" {
+                sheet_names.push(xml::attr(&a, "name").unwrap_or("").to_string());
+            }
             if n == "workbookPr" {
                 date1904 = matches!(xml::attr(&a, "date1904"), Some("1" | "true"));
             }
@@ -831,10 +1113,12 @@ pub(crate) fn open_book(interp: &mut Interp, from: BookFrom<'_>) -> Res<Book> {
                     name: name.to_string(),
                     hidden: matches!(xml::attr(&a, "state"), Some("hidden" | "veryHidden")),
                     path: path.clone(),
+                    at: sheets.len(),
                 });
             }
         }
     }
+    let names = names_of(raw, &sheets, &sheet_names);
     // Shared strings.
     let mut shared: Vec<Rc<str>> = Vec::new();
     if let Some(sst) = wb_rels
@@ -903,10 +1187,71 @@ pub(crate) fn open_book(interp: &mut Interp, from: BookFrom<'_>) -> Res<Book> {
     }
     Ok(Book {
         pkg,
+        other: None,
         sheets,
         shared,
         dates,
         shift: if date1904 { 1462 } else { 0 },
+        names,
+    })
+}
+
+fn wrong_text(w: &Wrong) -> &'static str {
+    match w {
+        Wrong::Locked => "a workbook protected by a password; save it without the password to open it",
+        Wrong::Unsupported(what) | Wrong::Damaged(what) | Wrong::TooLarge(what) => what,
+    }
+}
+
+/// The error of a workbook that is not read.
+fn refused<T>(w: &Wrong) -> Res<T> {
+    match w {
+        Wrong::Damaged(why) => err(
+            "DataFormat.Error",
+            format!("The file is not a valid Excel workbook: {why}."),
+        ),
+        _ => fatal(crate::Error::UnsupportedSource(wrong_text(w).into())),
+    }
+}
+
+/// The [`Book`] of a workbook that is no `.xlsx`.
+fn other_book(interp: &mut Interp, (g, other): (workbooks::Globals, workbooks::Other)) -> Res<Book> {
+    interp.tick(g.shared.len() as u64)?;
+    // (each number format looked at once, however many cell formats have it)
+    let mut codes: HashMap<u32, &(u32, String)> = HashMap::new();
+    for c in &g.codes {
+        codes.entry(c.0).or_insert(c);
+    }
+    let mut known: HashMap<u32, bool> = HashMap::new();
+    let mut is_date = |id: u32| {
+        let code = codes.get(&id).map_or(&[][..], |c| std::slice::from_ref(*c));
+        *known.entry(id).or_insert_with(|| is_date_format(id, code))
+    };
+    let dates = g.formats.iter().map(|&id| is_date(id)).collect();
+    let sheet_names: Vec<String> = g.sheets.iter().map(|s| s.name.clone()).collect();
+    let sheets = g.sheets.into_iter().enumerate();
+    let sheets: Vec<Sheet> = sheets
+        .map(|(at, s)| Sheet {
+            name: s.name,
+            hidden: s.hidden,
+            path: String::new(),
+            at,
+        })
+        .collect();
+    let raw = g.names.into_iter().map(|n| RawName {
+        name: n.name,
+        hidden: n.hidden,
+        local: n.local,
+        text: n.text,
+    });
+    Ok(Book {
+        pkg: bicraft_opc::Package::default(),
+        names: names_of(raw.collect(), &sheets, &sheet_names),
+        other: Some(other),
+        sheets,
+        shared: g.shared,
+        dates,
+        shift: if g.date1904 { 1462 } else { 0 },
     })
 }
 
@@ -949,12 +1294,14 @@ pub(crate) mod reads {
     }
 }
 
-/// An item of a workbook's navigation table: a sheet (its index in [`Book::sheets`]) or an
-/// Excel table (its sheet's index, its index in [`Book::tables`]).
+/// An item of a workbook's navigation table: a sheet (its index in [`Book::sheets`]), an
+/// Excel table (its sheet's index, its index in [`Book::tables`]) or a defined name (its index in
+/// [`Book::names`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Sheet(usize),
     Table(usize, usize),
+    Name(usize),
 }
 
 /// The items `Excel.Workbook` lists, in its order: (name, kind, hidden, which).
@@ -967,6 +1314,11 @@ pub(crate) fn book_items(book: &Book) -> Vec<(String, &'static str, bool, Wanted
         out.push((s.name.clone(), "Sheet", s.hidden, Wanted::Sheet(i)));
         for (k, t) in book.tables(s).into_iter().enumerate() {
             out.push((t.name, "Table", false, Wanted::Table(i, k)));
+        }
+    }
+    for (i, n) in book.names.iter().enumerate() {
+        if book.sheets.get(n.sheet).is_some_and(|s| book.has_sheet(s)) {
+            out.push((n.name.clone(), "DefinedName", n.hidden, Wanted::Name(i)));
         }
     }
     out
@@ -983,6 +1335,34 @@ pub(crate) fn check_other_items(
     nav_rows(interp, book, use_headers, (Some(0), false), Some(wanted)).map(|_| ())
 }
 
+/// Whether `Excel.Workbook`'s second argument asks for the first row as headers: a logical or the
+/// field `UseHeaders` of an options record. `InferSheetDimensions` changes nothing: a sheet's
+/// range is always read from its cells.
+pub(crate) fn use_headers(v: &Value) -> Res<bool> {
+    let logical = |v: &Value| match v {
+        Value::Null => Ok(false),
+        Value::Logical(b) => Ok(*b),
+        _ => expr_err("Excel.Workbook: useHeaders must be a logical value, null or an options record."),
+    };
+    let Value::Record(r) = v else { return logical(v) };
+    let mut headers = false;
+    for (n, v) in r.names.iter().zip(r.values.iter()) {
+        match &**n {
+            "UseHeaders" => headers = logical(v)?,
+            "DelayTypes" | "InferSheetDimensions" => {
+                logical(v)?;
+            }
+            other => {
+                return expr_err(format!(
+                    "'{other}' isn't an option of Excel.Workbook. Its options are: DelayTypes, \
+                     InferSheetDimensions, UseHeaders."
+                ));
+            }
+        }
+    }
+    Ok(headers)
+}
+
 /// `Excel.Workbook`. With [`Interp::row_hint`] (only the first rows of an item are wanted,
 /// `eval::prefix`), each sheet's and table's `Data` holds its first rows only (and a sheet's
 /// header row when `useHeaders`), with the columns of the full read. A workbook file not read
@@ -996,7 +1376,7 @@ pub(crate) fn workbook(interp: &mut Interp, bytes: Value) -> Res<Value> {
 fn excel_workbook(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let first = interp.row_hint.take();
     let peek = std::mem::take(&mut interp.peek_rows);
-    let use_headers = matches!(arg(a, 1), Value::Logical(true));
+    let use_headers = use_headers(arg(a, 1))?;
     let book = match unread_file(arg(a, 0))? {
         Some(path) => open_book(interp, BookFrom::File(path))?,
         None => {
@@ -1025,10 +1405,24 @@ fn nav_rows(
     skip: Option<Wanted>,
 ) -> Res<Vec<Vec<Value>>> {
     let mut nav_rows = Vec::new();
+    // the names' rows, listed after every sheet and table
+    let mut named: Vec<(usize, Vec<Value>)> = Vec::new();
+    // each table's and name's rows wanted, its header row aside
+    let most = first.map_or(usize::MAX, |n| n.saturating_add(usize::from(use_headers)));
     for (i, s) in book.sheets.iter().enumerate() {
         if !book.has_sheet(s) {
             continue;
         }
+        // (looking for the other items' errors: a name has none, its first row read as it is)
+        let mut names: Vec<(usize, &NameDef)> = match skip {
+            Some(_) => Vec::new(),
+            None => book
+                .names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.sheet == i)
+                .collect(),
+        };
         if skip != Some(Wanted::Sheet(i)) {
             let keep = first.map_or(Keep::All, |n| {
                 let n = n.saturating_add(usize::from(use_headers));
@@ -1038,6 +1432,17 @@ fn nav_rows(
             let Some(grid) = read_sheet(interp, book, s, keep)? else {
                 continue;
             };
+            // the names this grid has the cells of: all of them in a whole read, else those of
+            // whole columns, which start where the sheet's rows do
+            let mut later = Vec::new();
+            for (k, n) in names {
+                if first.is_some() && n.area.rows.is_some() {
+                    later.push((k, n));
+                } else {
+                    named.push((k, name_row(interp, n, &grid, (use_headers, most))?));
+                }
+            }
+            names = later;
             let data = grid_table(interp, grid, use_headers)?;
             nav_rows.push(vec![
                 Value::text(s.name.as_str()),
@@ -1048,7 +1453,13 @@ fn nav_rows(
             ]);
         }
         // Excel tables defined on this sheet.
-        for (k, TableDef { name, from, to }) in book.tables(s).into_iter().enumerate() {
+        for (k, table) in book.tables(s).into_iter().enumerate() {
+            let TableDef {
+                headless,
+                name,
+                from,
+                to,
+            } = table;
             if skip == Some(Wanted::Table(i, k)) {
                 continue;
             }
@@ -1058,17 +1469,29 @@ fn nav_rows(
             let Some(grid) = read_sheet(interp, book, s, keep)? else {
                 break;
             };
+            check_area(interp, from, (last, to.1))?;
             let sub: Vec<Vec<Value>> = (from.0..=last)
                 .map(|r| (from.1..=to.1).map(|c| cell_at(&grid, r, c)).collect())
                 .collect();
-            let data = grid_table(
-                interp,
-                Grid {
-                    origin: (0, 0),
-                    rows: sub,
-                },
-                true,
-            )?;
+            let data = match headless {
+                Some(names) => {
+                    let mut cols = default_cols((to.1 + 1).saturating_sub(from.1));
+                    if names.len() == cols.len() {
+                        for (c, n) in cols.iter_mut().zip(names) {
+                            c.name = n.into();
+                        }
+                    }
+                    make(interp, cols, sub)?
+                }
+                None => grid_table(
+                    interp,
+                    Grid {
+                        origin: (0, 0),
+                        rows: sub,
+                    },
+                    true,
+                )?,
+            };
             nav_rows.push(vec![
                 Value::text(name.as_str()),
                 data,
@@ -1077,8 +1500,62 @@ fn nav_rows(
                 Value::Logical(false),
             ]);
         }
+        // the names' first rows, the sheet read once to the last of them
+        let end = names
+            .iter()
+            .filter_map(|(_, n)| n.area.rows)
+            .map(|(a, b)| b.min(a.saturating_add(most)))
+            .max();
+        if let Some(end) = end
+            && let Some(grid) = read_sheet(interp, book, s, Keep::Before(end.saturating_add(1)))?
+        {
+            for (k, n) in names {
+                named.push((k, name_row(interp, n, &grid, (use_headers, most))?));
+            }
+        }
     }
+    named.sort_by_key(|(k, _)| *k);
+    nav_rows.extend(named.into_iter().map(|(_, r)| r));
     Ok(nav_rows)
+}
+
+/// A defined name's row of the navigation table, its cells taken from `grid`.
+fn name_row(
+    interp: &mut Interp,
+    n: &NameDef,
+    grid: &Grid,
+    (use_headers, most): (bool, usize),
+) -> Res<Vec<Value>> {
+    if let Some((from, to)) = n.area.corners() {
+        check_area(interp, from, (to.0.min(from.0.saturating_add(most)), to.1))?;
+    }
+    let rows = n.area.cells(grid, most);
+    // (a whole column of an empty sheet has no row to say its width)
+    let data = match (rows.is_empty(), n.area.cols) {
+        (true, Some((a, b))) => make(interp, default_cols(b - a + 1), Vec::new())?,
+        _ => grid_table(interp, Grid { origin: (0, 0), rows }, use_headers)?,
+    };
+    Ok(vec![
+        Value::text(n.name.as_str()),
+        data,
+        Value::text(n.name.as_str()),
+        Value::text("DefinedName"),
+        Value::Logical(n.hidden),
+    ])
+}
+
+/// Holds a range a workbook declares to the row, column and step limits before its cells are made.
+fn check_area(interp: &mut Interp, from: (usize, usize), to: (usize, usize)) -> Res<()> {
+    let h = to.0.saturating_add(1).saturating_sub(from.0);
+    let w = to.1.saturating_add(1).saturating_sub(from.1);
+    interp.check_rows(h)?;
+    if w > interp.limits.max_columns {
+        return fatal(crate::Error::LimitExceeded(format!(
+            "a range of the workbook has more than {} columns",
+            interp.limits.max_columns
+        )));
+    }
+    interp.tick((h as u64).saturating_mul(w as u64))
 }
 
 /// Cells of a sheet, from its first used cell.
@@ -1140,7 +1617,8 @@ fn widen(used: Option<(usize, usize, usize, usize)>, r: usize, c: usize) -> (usi
 mod par;
 
 pub(crate) mod used_cache {
-    use std::sync::Mutex;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) struct Key {
@@ -1150,7 +1628,7 @@ pub(crate) mod used_cache {
         pub(super) shared: usize,
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub(crate) struct Entry {
         /// The used range of the cells holding a value.
         pub(super) used: Option<(usize, usize, usize, usize)>,
@@ -1158,6 +1636,8 @@ pub(crate) mod used_cache {
         pub(super) holding: u64,
         /// The row numbers of the rows and cells, in document order, never go down.
         pub(super) ordered: bool,
+        /// The columns with a number that is not whole.
+        pub(super) fractions: Arc<BTreeSet<usize>>,
     }
 
     /// Entries kept, the oldest dropped first.
@@ -1167,7 +1647,7 @@ pub(crate) mod used_cache {
 
     pub(super) fn get(k: &Key) -> Option<Entry> {
         let all = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        all.iter().find(|(key, _)| key == k).map(|(_, e)| *e)
+        all.iter().find(|(key, _)| key == k).map(|(_, e)| e.clone())
     }
 
     pub(super) fn put(k: Key, e: Entry) {
@@ -1196,6 +1676,14 @@ pub(crate) struct CellRef<'w> {
 }
 
 impl CellRef<'_> {
+    /// Whether the cell is a number that is not whole.
+    fn has_fraction(&self) -> bool {
+        let number = |v: &&str| v.bytes().any(|b| matches!(b, b'.' | b'-' | b'E' | b'e'));
+        let v = self.val.filter(|_| self.ctype == "n").filter(number);
+        v.and_then(|v| v.trim().parse::<f64>().ok())
+            .is_some_and(|x| x.fract() != 0.0)
+    }
+
     /// Whether the cell holds a value (its [`cell_value`] is not null), without making it.
     pub(crate) fn holds(&self, shared: usize) -> bool {
         match (self.ctype, self.val) {
@@ -1221,6 +1709,8 @@ enum Src<'a> {
     Stream(Box<xml::Stream>),
     /// Walked on several threads, a piece at a time (a sheet read to its end).
     Par(Box<par::Par>),
+    /// The cells of a workbook that is no `.xlsx`.
+    Cells(Box<workbooks::Cells<'a>>),
 }
 
 /// Reads a worksheet's rows and cells in document order, as [`xml::Reader`]'s events give them
@@ -1247,12 +1737,18 @@ struct WalkState {
     in_cell: bool,
     in_v: bool,
     in_is_t: bool,
+    /// In a phonetic run (`rPh`), whose text is not the cell's.
+    in_rph: bool,
     /// The last `row` tag numbered its row.
     numbered: bool,
     /// A cell start was read.
     any_cell: bool,
     /// A cell end was read before any cell start (it gives the cell before the text walked).
     orphan_end: bool,
+    /// The cell read is given next, its row being given first ([`Src::Cells`]).
+    waiting: bool,
+    /// Why the cells ended before the sheet did ([`Src::Cells`]).
+    failed: Option<xml::StreamError>,
 }
 
 impl<'a> Walker<'a> {
@@ -1285,9 +1781,12 @@ impl<'a> Walker<'a> {
                 in_cell: false,
                 in_v: false,
                 in_is_t: false,
+                in_rph: false,
                 numbered: false,
                 any_cell: false,
                 orphan_end: false,
+                waiting: false,
+                failed: None,
             },
             #[cfg(test)]
             label: None,
@@ -1307,6 +1806,7 @@ impl<'a> Walker<'a> {
             Src::Text(_) => None,
             Src::Stream(s) => s.error(),
             Src::Par(p) => p.error(),
+            Src::Cells(_) => self.st.failed.as_ref(),
         }
     }
 
@@ -1316,6 +1816,7 @@ impl<'a> Walker<'a> {
             Src::Text(l) => l.rest().is_empty(),
             Src::Stream(s) => s.at_end(),
             Src::Par(p) => p.at_end(),
+            Src::Cells(_) => false,
         }
     }
 
@@ -1327,6 +1828,9 @@ impl<'a> Walker<'a> {
             };
         }
         let st = &mut self.st;
+        if let Src::Cells(cells) = &mut self.src {
+            return st.next_of(cells);
+        }
         // a cell is in progress from its start tag to its end tag
         loop {
             if let Src::Text(l) = &mut self.src
@@ -1347,7 +1851,7 @@ impl<'a> Walker<'a> {
             let tok = match &mut self.src {
                 Src::Text(l) => l.next_tok(),
                 Src::Stream(s) => s.next_tok(),
-                Src::Par(_) => None,
+                Src::Par(_) | Src::Cells(_) => None,
             }?;
             match tok {
                 xml::Tok::Start("row", a, _) => {
@@ -1383,6 +1887,7 @@ impl<'a> Walker<'a> {
                     st.ctype.push_str(t.as_deref().unwrap_or("n"));
                     st.style = s.and_then(|s| s.parse().ok()).unwrap_or(0);
                     st.has_val = false;
+                    st.in_rph = false;
                     st.val.clear();
                     st.inline.clear();
                     if self_closing {
@@ -1399,6 +1904,8 @@ impl<'a> Walker<'a> {
                         *flag = true;
                     }
                 }
+                xml::Tok::Start("rPh", _, self_closing) => st.in_rph = !self_closing,
+                xml::Tok::End("rPh") => st.in_rph = false,
                 xml::Tok::End("v") => st.in_v = false,
                 xml::Tok::End("t") => st.in_is_t = false,
                 xml::Tok::End("c") => {
@@ -1427,6 +1934,49 @@ impl Drop for Walker<'_> {
 }
 
 impl WalkState {
+    /// The next row or cell of a workbook that is no `.xlsx`, as a worksheet's XML would write it.
+    fn next_of(&mut self, cells: &mut workbooks::Cells<'_>) -> Option<SheetEv<'_>> {
+        if std::mem::take(&mut self.waiting) {
+            return Some(self.cell());
+        }
+        let Some(c) = cells.next() else {
+            self.failed = cells.wrong().map(|w| match w {
+                Wrong::TooLarge(what) => xml::StreamError::TooLarge(what),
+                w => xml::StreamError::Read(wrong_text(w).into()),
+            });
+            return None;
+        };
+        let new_row = !self.any_cell || self.row != c.row as usize;
+        (self.row, self.col) = (c.row as usize, c.col as usize);
+        self.any_cell = true;
+        self.style = c.style as usize;
+        self.has_val = true;
+        self.val.clear();
+        self.ctype.clear();
+        let (kind, text) = match &c.value {
+            Held::Number(n) => {
+                workbooks::digits(*n, &mut self.val);
+                ("n", "")
+            }
+            Held::Digits(t) => ("n", &**t),
+            Held::Moment(t) => ("d", &**t),
+            Held::Logical(b) => ("b", if *b { "1" } else { "0" }),
+            Held::Shared(i) => {
+                self.val.push_str(&i.to_string());
+                ("s", "")
+            }
+            Held::Text(t) => ("str", &**t),
+            Held::Error(t) => ("e", &**t),
+        };
+        self.ctype.push_str(kind);
+        self.val.push_str(text);
+        if new_row {
+            self.waiting = true;
+            return Some(SheetEv::Row(self.row));
+        }
+        Some(self.cell())
+    }
+
     fn cell(&mut self) -> SheetEv<'_> {
         let col = self.col;
         self.col = self.col.saturating_add(1);
@@ -1449,7 +1999,7 @@ impl WalkState {
         if self.in_v {
             self.has_val = true;
             self.val.push_str(&t);
-        } else if self.in_is_t {
+        } else if self.in_is_t && !self.in_rph {
             self.inline.push_str(&t);
         }
     }
@@ -1482,9 +2032,10 @@ pub(crate) fn cell_value(c: &CellRef<'_>, book: (&[Rc<str>], &[bool], i64), cult
         },
         (_, Some(v)) => match v.trim().parse::<f64>() {
             Ok(n) if dates.get(c.style).copied().unwrap_or(false) => {
-                // Serials 1..60 of the 1900 system sit before Excel's phantom
-                // 1900-02-29: one day later in OLE terms (60 itself → 1900-03-01).
-                let phantom = if shift == 0 && (1.0..61.0).contains(&n) {
+                // Serials 0..60 of the 1900 system sit before Excel's phantom
+                // 1900-02-29: one day later in OLE terms (60 itself → 1900-03-01, a time of day
+                // or a duration under a day → 1899-12-31).
+                let phantom = if shift == 0 && (0.0..61.0).contains(&n) {
                     1.0
                 } else {
                     0.0
@@ -1533,6 +2084,7 @@ fn read_sheet(interp: &mut Interp, book: &Book, s: &Sheet, keep: Keep) -> Res<Op
     let (mut ordered, mut last) = (true, 0usize);
     // past the rows wanted: the first row not wanted (the rest is scanned for the used range)
     let mut window: Option<usize> = None;
+    let mut fractions = std::collections::BTreeSet::new();
     let mut stopped = false;
     while let Some(ev) = w.next() {
         let row = match &ev {
@@ -1554,7 +2106,7 @@ fn read_sheet(interp: &mut Interp, book: &Book, s: &Sheet, keep: Keep) -> Res<Op
                     && let (Some(k), Some(f)) = (keep.first_rows(), first_used)
                     && row >= f.saturating_add(k)
                 {
-                    if let Some(e) = known {
+                    if let Some(e) = &known {
                         used = e.used;
                         interp.tick(e.holding.saturating_sub(holding))?;
                         stopped = true;
@@ -1564,6 +2116,9 @@ fn read_sheet(interp: &mut Interp, book: &Book, s: &Sheet, keep: Keep) -> Res<Op
                 }
             }
             SheetEv::Cell(c) => {
+                if c.has_fraction() {
+                    fractions.insert(c.col);
+                }
                 if let Some(win) = window {
                     if c.holds(shared.len()) {
                         if c.row < win {
@@ -1607,6 +2162,9 @@ fn read_sheet(interp: &mut Interp, book: &Book, s: &Sheet, keep: Keep) -> Res<Op
         }
     }
     match w.error() {
+        Some(xml::StreamError::TooLarge(what)) => {
+            return fatal(crate::Error::LimitExceeded((*what).into()));
+        }
         Some(xml::StreamError::NotText) => return Ok(None),
         Some(xml::StreamError::Read(e)) => {
             return err(
@@ -1626,6 +2184,7 @@ fn read_sheet(interp: &mut Interp, book: &Book, s: &Sheet, keep: Keep) -> Res<Op
                 used,
                 holding,
                 ordered,
+                fractions: std::sync::Arc::new(fractions),
             },
         );
     }
@@ -1661,6 +2220,40 @@ fn read_sheet(interp: &mut Interp, book: &Book, s: &Sheet, keep: Keep) -> Res<Op
         origin: (min_r, min_c),
         rows,
     }))
+}
+
+/// The columns of the item `item` of a workbook file, 0-based, that have a number that is not whole in
+/// its sheet, when a read of its first rows has scanned the rest ([`used_cache`]).
+pub(crate) fn fractions(interp: &mut Interp, file: &Value, item: &str, kind: &str) -> Vec<usize> {
+    let mut found = || {
+        let path = unread_file(file).ok()??;
+        let book = open_book(interp, BookFrom::File(path)).ok()?;
+        let wanted = book_items(&book)
+            .into_iter()
+            .find(|(n, k, _, _)| *n == item && *k == kind)?
+            .3;
+        let (sheet, table) = match wanted {
+            Wanted::Sheet(i) => (book.sheets.get(i)?, None),
+            Wanted::Table(i, k) => {
+                let s = book.sheets.get(i)?;
+                (s, Some(book.tables(s).into_iter().nth(k)?.from.1))
+            }
+            Wanted::Name(i) => {
+                let n = book.names.get(i)?;
+                (book.sheets.get(n.sheet)?, Some(n.area.corners()?.0.1))
+            }
+        };
+        let known = used_cache::get(&book.used_key(sheet)?)?;
+        let from = table.or(known.used.map(|u| u.1))?;
+        Some(
+            known
+                .fractions
+                .iter()
+                .filter_map(|c| c.checked_sub(from))
+                .collect(),
+        )
+    };
+    found().unwrap_or_default()
 }
 
 fn grid_table(interp: &mut Interp, g: Grid, headers: bool) -> Res<Value> {

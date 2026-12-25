@@ -78,16 +78,6 @@ fn not_boolean(text: &str) -> bool {
         && not_numeric(text)
 }
 
-/// The value of a numeric literal (`3`, `-1.5`).
-fn literal_number(e: &Expr) -> Option<f64> {
-    match e {
-        Expr::Number { text, .. } => text.parse().ok(),
-        Expr::Unary { op, operand, .. } if op == "-" => literal_number(operand).map(|v| -v),
-        Expr::Unary { op, operand, .. } if op == "+" => literal_number(operand),
-        _ => None,
-    }
-}
-
 const COMPARISONS: &[&str] = &["=", "<>", "<", ">", "<=", ">="];
 const ARITHMETIC: &[&str] = &["+", "-", "*", "/", "^"];
 
@@ -117,6 +107,7 @@ impl Checker<'_, '_> {
                 },
             ),
             Expr::Str { .. } => Some(ScalarType::String),
+            Expr::Date { .. } => Some(ScalarType::DateTime),
             Expr::Bool { .. } => Some(ScalarType::Boolean),
             Expr::Unary { op, operand, .. } => {
                 if op.eq_ignore_ascii_case("NOT") {
@@ -140,9 +131,12 @@ impl Checker<'_, '_> {
                     Some(ScalarType::Decimal)
                 }
             }
-            Expr::Chain { operands, .. } => {
-                for x in operands {
-                    self.sure_type(x, next)?;
+            Expr::Chain { ops, operands, .. } => {
+                if ops.last().is_some_and(|op| !ARITHMETIC.contains(op)) {
+                    return Some(ScalarType::Boolean);
+                }
+                for o in operands {
+                    self.sure_type(o, next)?;
                 }
                 Some(ScalarType::Decimal)
             }
@@ -209,6 +203,11 @@ impl Checker<'_, '_> {
         let (Some(ta), Some(tb)) = (self.sure_type(a, 0), self.sure_type(b, 0)) else {
             return;
         };
+        self.compare_types(ta, tb, span, what);
+    }
+
+    /// Values of types `ta` and `tb` compared.
+    fn compare_types(&mut self, ta: ScalarType, tb: ScalarType, span: Span, what: &str) {
         let (Some(ca), Some(cb)) = (class(ta), class(tb)) else {
             return;
         };
@@ -257,6 +256,43 @@ impl Checker<'_, '_> {
         self.check_text_operand(e, "a number", "an arithmetic operator");
     }
 
+    /// [`Checker::check_operands`] of an operator of a chain past the first, whose left side is the
+    /// value of the operator before it.
+    pub(super) fn check_right_operand(&mut self, op: &str, rhs: &Expr, span: Span) {
+        if !self.report {
+            return;
+        }
+        if COMPARISONS.contains(&op) {
+            if let Some(t) = self.sure_type(rhs, 0) {
+                self.compare_types(ScalarType::Boolean, t, span, "a comparison");
+            }
+        } else if ARITHMETIC.contains(&op) {
+            self.check_arithmetic_operand(rhs);
+        }
+    }
+
+    /// `… IN { … }` after a comparison: every value of the constructor is compared with a boolean.
+    pub(super) fn check_boolean_in(&mut self, rhs: &Expr, span: Span) {
+        let Expr::TableCtor { rows, .. } = rhs else {
+            return;
+        };
+        for row in rows {
+            let before = self.diags.len();
+            let value = match row {
+                Expr::Tuple { items, .. } => items.first(),
+                other => Some(other),
+            };
+            if self.report
+                && let Some(t) = value.and_then(|v| self.sure_type(v, 0))
+            {
+                self.compare_types(ScalarType::Boolean, t, span, "IN");
+            }
+            if self.diags.len() != before {
+                return;
+            }
+        }
+    }
+
     /// A text value (not a literal: those are checked exactly) used where a number or a boolean
     /// is needed is converted value by value, and fails on the first value that does not convert.
     fn check_text_operand(&mut self, e: &Expr, to: &str, what: &str) {
@@ -267,7 +303,7 @@ impl Checker<'_, '_> {
             "runtime-conversion",
             e.span(),
             format!(
-                "{what}: text values are converted to {to} when evaluated, and any value that does                  not convert makes the expression fail"
+                "{what}: text values are converted to {to} when evaluated, and any value that does not convert makes the expression fail"
             ),
         );
     }
@@ -422,7 +458,7 @@ impl Checker<'_, '_> {
             return;
         }
         let arg = |i: usize| args.get(i).and_then(Option::as_ref);
-        let num = |i: usize| arg(i).and_then(literal_number);
+        let num = |i: usize| arg(i).and_then(Expr::constant_number);
         let domain = match up {
             "MOD" | "QUOTIENT" => num(1).filter(|&v| v == 0.0).map(|_| (1, "division by zero")),
             "SQRT" => num(0)

@@ -23,7 +23,8 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::{ParsedField, field_text, parse_field, resolve_field, same_field};
-use crate::report::{bindings_json, check_role, page_at_mut, page_index, parts, visual_index};
+use crate::report::{bindings_json, check_role, parts};
+use crate::visual_calcs::{sync, visual_mut};
 use crate::visual_props::{num_text, quote};
 use crate::visual_series::{Check, EntryOp, apply_ops, color_value, literal, number_value};
 
@@ -107,34 +108,6 @@ pub(crate) const SUMMARIZATIONS: &[&str] = &[
 // ---------------------------------------------------------------------------------------------
 // shared
 // ---------------------------------------------------------------------------------------------
-
-fn visual_mut<'r>(
-    r: &'r mut bicraft_report::Report,
-    page: &str,
-    visual: &str,
-) -> Result<(String, &'r mut Visual), String> {
-    let pi = page_index(r, page)?;
-    let page = page_at_mut(r, pi)?;
-    let name = page.name.clone();
-    let vi = visual_index(page, visual)?;
-    let v = page
-        .visuals
-        .get_mut(vi)
-        .ok_or("internal: visual index out of range")?;
-    Ok((name, v))
-}
-
-/// `v` with its raw query regenerated from its fields.
-fn sync(v: &mut Visual) {
-    match query::effective(v) {
-        Some(q) => {
-            v.visual_extra.insert("query".into(), q);
-        }
-        None => {
-            v.visual_extra.shift_remove("query");
-        }
-    }
-}
 
 /// The `queryRef` of binding `at` of `v` (whose query is in sync).
 fn query_ref_at(v: &Visual, at: usize) -> Option<String> {

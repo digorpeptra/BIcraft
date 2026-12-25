@@ -117,3 +117,25 @@ fn a_workspace_without_an_open_file_leads_to_its_files() {
     h.get_by_label("Nothing open");
     assert!(h.query_by_label("Open a file…").is_none());
 }
+
+/// The viewer has no File view: a reader connected from the desktop app picks among the
+/// workspace's reports where the report would be.
+#[test]
+fn a_reader_with_nothing_open_picks_a_report_of_the_workspace() {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, Session::new));
+    app.open_server(crate::source::Server {
+        url: "http://127.0.0.1:7878".into(),
+        workspace: "ws1".into(),
+        token: String::new(),
+    });
+    let mut h = harness(app, (1280.0, 800.0));
+    steps(&mut h, 5);
+    h.state_mut().chrome = crate::reading::Chrome::Viewer;
+    steps(&mut h, 4);
+    assert!(h.query_by_label("notes.txt").is_none());
+    h.get_by_label("Sales.pbix").click();
+    steps(&mut h, 2);
+    let opened = h.state().sent.iter().find(|c| c.id == "file.open").cloned();
+    let path = opened.map(|c| c.params["path"].clone());
+    assert_eq!(path, Some("reports/Sales.pbix".into()));
+}

@@ -10,13 +10,12 @@
 import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { TextOpts, domain, inside, localNum, percentText, textOpts } from "./spec";
 import { Look, band, bar, color, dim, dot, lineWidth, minimal, mix, part, pushCard, textW } from "./runtime/style";
+import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
 import { Kept } from "./runtime/direction";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
 
-/** Most rows (trend points) read. */
-export const MAX_ROWS = 1000;
 /** Most sparkline points drawn as dots (each a data point); beyond, only the latest. */
 export const MAX_DOTS = 60;
 /** Values beyond this size are not read. */
@@ -176,7 +175,6 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     };
     const target = at(2, "target");
     const lo = at(3, "min");
-    const min = lo !== null ? lo : 0;
     const given: number[] = [];
     for (let j = 0; j < 3; j++) {
         const t = at(5 + j, "threshold" + (j + 1));
@@ -184,13 +182,14 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
             given.push(t);
         }
     }
+    // from zero, or from under the value and its target when one is below it
+    const ends = [val].concat(target !== null ? [target] : []);
+    const under = lo === null && ends.some((v) => v < 0);
+    const min = lo !== null ? lo : under ? domain(ends, true, null, null, 4).lo : 0;
     let max = at(4, "max");
     if (max === null || !(max > min)) {
-        const vals = [min, val].concat(given);
-        if (target !== null) {
-            vals.push(target);
-        }
-        max = domain(vals, false, min, null, 4).hi;
+        const vals = [min, val].concat(given, target !== null ? [target] : []);
+        max = under ? domain(vals, true, null, null, 4).hi : domain(vals, false, min, null, 4).hi;
         if (!(max > min)) {
             max = min + 1;
         }
@@ -212,7 +211,8 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         bases.push(BAND_BASES[picks[lower ? nb - 1 - j : j]]);
     }
     const bands = bases.map((b, j) => optColor(o, "band" + (j + 1), nb === 1 ? k.empty : mix(b, k.surface, 0.62)));
-    let valueFill = optColor(o, "valueFill", color(k, 0));
+    // a colour from a measure on the gauge's row, else the option's
+    let valueFill = rowColorIn(input ? input.fills : undefined, "colors.value", cur.row) || optColor(o, "valueFill", color(k, 0));
     if (optBool(o, "valueByBand", false) && nb > 1) {
         let j = 0;
         while (j < nb - 1 && val >= edges[j + 1]) {
@@ -224,7 +224,15 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     if (prev === null && pts.length >= 2) {
         prev = pts[pts.length - 2].v;
     }
+    // each value's own format, dynamic, else its field's; the scale and the difference keep the value's field's
+    const fieldF = (i: number): string => (input && Array.isArray(input.formats) && typeof input.formats[i] === "string" ? input.formats[i] : "");
+    const cellF = (i: number, row: number): string => {
+        const own = ownFormat(input, i, row);
+        return own !== null ? own : fieldF(i);
+    };
+    const scaleF = fieldF(1);
     const want = o.compareTo === "previous" ? "previous" : "target";
+    const prevF = numOf(r[8]) !== null ? cellF(8, cur.row) || scaleF : cellF(1, pts.length >= 2 ? pts[pts.length - 2].row : cur.row);
     let ref: number | null = null;
     let refKind = "";
     if (want === "previous" && prev !== null) {
@@ -237,17 +245,15 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         ref = prev;
         refKind = "previous";
     }
-    // the value's own format, dynamic, else its field's; the scale keeps the field's
-    const scaleF = typeof input.formats === "object" && Array.isArray(input.formats) && typeof input.formats[1] === "string" ? input.formats[1] : "";
-    const own = ownFormat(input, 1, cur.row);
-    const f = own !== null ? own : scaleF;
+    const f = cellF(1, cur.row);
+    const refF = refKind === "previous" ? prevF : cellF(2, cur.row) || scaleF;
     let varText = "";
     let varInk = k.label;
     let refText = "";
     let varTexts: string[] = [];
     if (ref !== null) {
         const diff = val - ref;
-        const diffText = signed(diff, fmtNum(diff, f, lang));
+        const diffText = signed(diff, fmtNum(diff, scaleF, lang));
         varText = diffText;
         if (ref !== 0) {
             varText += " (" + pctText(diff / Math.abs(ref), lang) + ")";
@@ -258,7 +264,7 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         // a colour from a measure on the gauge's row, else the option's
         const fx = rowColorIn(input ? input.fills : undefined, good ? "colors.good" : "colors.bad", cur.row);
         varInk = fx !== null ? fx : optColor(o, good ? "goodColor" : "badColor", (good ? GOOD : BAD)[k.night ? 1 : 0]);
-        refText = word(lang, refKind === "target" ? "Target: {0}" : "Previous: {0}", fmtNum(ref, f, lang));
+        refText = word(lang, refKind === "target" ? "Target: {0}" : "Previous: {0}", fmtNum(ref, refF, lang));
         varTexts = [varText, bare, diffText];
     }
     const lit = highlighted(input);
@@ -395,7 +401,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         R = withR;
     }
     if (!(R >= 16)) {
-        const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(h * 0.3, 10), 28);
+        const vs = wholeSize(g, Math.min(Math.max(h * 0.3, 10), 28), w - 2 * PAD);
         const s = fit(g.valText, vs, w - 2 * PAD);
         if (s !== "") {
             out.hits.push(valueHit(g, p.length));
@@ -464,7 +470,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const minX = inside(cx - R + thick / 2, g.minText, ss, w);
     const maxX = inside(cx + R - thick / 2, g.maxText, ss, w);
     const inner = R - thick;
-    const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(R * 0.3, 12), 40);
+    const vs = wholeSize(g, Math.min(Math.max(R * 0.3, 12), 40), 2 * inner - 8);
     const vy = cy - inner * 0.35;
     const s = fit(g.valText, vs, 2 * inner - 8);
     // the variance under the value: the most of it that fits whole inside the ring, and between
@@ -529,7 +535,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
 function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
     const ss = g.st.set.size;
-    const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(h * 0.2, 12), 30);
+    const vs = wholeSize(g, Math.min(Math.max(h * 0.2, 12), 30), (w - 2 * PAD) * 0.6);
     const hy = PAD + vs / 2 + 2;
     const s = fit(g.valText, vs, (w - 2 * PAD) * 0.6);
     if (s !== "") {
@@ -588,7 +594,7 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const rs = g.rt.set.size;
     let trendH = trend && h >= 80 ? Math.min(h * 0.3, 60) : 0;
     const areaOf = (t: number) => h - 2 * PAD - (t > 0 ? t + 6 : 0);
-    const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(Math.min(areaOf(trendH) * 0.42, w * 0.16), 12), 48);
+    const vs = wholeSize(g, Math.min(Math.max(Math.min(areaOf(trendH) * 0.42, w * 0.16), 12), 48), w - 2 * PAD);
     let showVar = g.varText !== "";
     let showRef = g.refText !== "";
     const blockOf = (v: boolean, r: boolean) => vs + (v ? k.name + 6 : 0) + (r ? rs + 4 : 0);
@@ -632,6 +638,19 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     }
 }
 
+/** The size the value is written at: the one set, else `size`, less when it takes more than `room` pixels (a number cut short is another number). */
+function wholeSize(g: G, size: number, room: number): number {
+    if (g.vsOwn !== null) {
+        return g.vsOwn;
+    }
+    const wide = est(g.valText, size);
+    if (wide <= room || room <= 0) {
+        return size;
+    }
+    // (a hair less: the division rounds)
+    return Math.max(Math.floor(((size * room) / wide) * 100 - 0.5), 900) / 100;
+}
+
 /** The gauge `g` in a `w`×`h` box at the origin, in its style. */
 function drawOne(out: Out, k: Look, g: G, input: any, w: number, h: number): void {
     const o = optionsOf(input);
@@ -646,12 +665,13 @@ function drawOne(out: Out, k: Look, g: G, input: any, w: number, h: number): voi
     }
 }
 
-/** The rows of each small multiple, by the `multiples` cell's text in the order first seen (at most MAX_CELLS; rows of a later one are left out), a blank one named (Blank); null when no row has a `multiples` value (one gauge of every row). */
-function multiples(input: any, rows: any[][]): [string, number[]][] | null {
+/** The rows of each small multiple, by the `multiples` cell's text in the order first seen (at most MAX_CELLS; rows of a later one are left out, how many counted in `cuts`), a blank one named (Blank); null when no row has a `multiples` value (one gauge of every row). */
+function multiples(input: any, rows: any[][], cuts: Cut[]): [string, number[]][] | null {
     if (!rows.some((r) => r.length > MULTIPLES && r[MULTIPLES] !== null && r[MULTIPLES] !== undefined)) {
         return null;
     }
     const groups: [string, number[]][] = [];
+    const left = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
         let name = cellLabel(input, MULTIPLES, rows[i][MULTIPLES]);
         if (name === "") {
@@ -662,8 +682,11 @@ function multiples(input: any, rows: any[][]): [string, number[]][] | null {
             g[1].push(i);
         } else if (groups.length < MAX_CELLS) {
             groups.push([name, [i]]);
+        } else {
+            left.add(name);
         }
     }
+    cut(cuts, "Small multiples not drawn: {0}", left.size);
     return groups;
 }
 
@@ -716,16 +739,22 @@ function shifted(p: Prim, dx: number, dy: number): Prim {
 export function layoutGauge(input: any, w: number, h: number): Out {
     const k = lookOfInput(input);
     const kept: Kept[] = [];
-    const out: Out = { prims: [], hits: [], kept };
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], kept, cuts };
     const rows = rowsOf(input, MAX_ROWS);
-    const groups = multiples(input, rows);
+    cut(cuts, "Values too large to draw: {0}", rows.filter((r) => Math.abs(cellNum(r[1]) || 0) > MAX_ABS).length);
+    const groups = multiples(input, rows, cuts);
     if (groups === null) {
         const all: number[] = [];
         for (let i = 0; i < rows.length; i++) {
             all.push(i);
         }
         const g = prepare(input, k, all);
-        if (!g || !(w >= 24 && h >= 24)) {
+        if (!g) {
+            nothing(cuts, false);
+            return out;
+        }
+        if (!(w >= 24 && h >= 24)) {
             return out;
         }
         pushCard(out.prims, k, w, h);
@@ -733,7 +762,11 @@ export function layoutGauge(input: any, w: number, h: number): Out {
         return out;
     }
     const gauges: [string, G | null][] = groups.map((x) => [x[0], prepare(input, k, x[1])] as [string, G | null]);
-    if (!(w >= 24 && h >= 24) || gauges.every((x) => x[1] === null)) {
+    if (gauges.every((x) => x[1] === null)) {
+        nothing(cuts, false);
+        return out;
+    }
+    if (!(w >= 24 && h >= 24)) {
         return out;
     }
     pushCard(out.prims, k, w, h);

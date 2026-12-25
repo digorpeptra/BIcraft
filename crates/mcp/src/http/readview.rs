@@ -4,7 +4,9 @@
 //! see those edits, and a reader opening a file must not replace the editor's file (and its undo
 //! history). Each reader therefore reads **the saved state** of a file:
 //!
-//! - **the editor session itself** while it is clean (nothing unsaved) and has that file open:
+//! - **the editor session itself** while it is clean (nothing unsaved, the DAX query and TMDL
+//!   script tabs included), has that file open and read it as it is now (no document view saved it
+//!   or refreshed its rows since):
 //!   no extra memory in the common case. The editor session's lock is held for the whole read,
 //!   so an editor's command cannot slip in between the check and the read;
 //! - otherwise **one read-only copy per file**, opened from the saved file on disk and shared by
@@ -18,6 +20,9 @@
 //!   counts against the process-wide pool (`BICRAFT_MEMORY_LIMIT`), and each copy has its own
 //!   preview cache, so a result computed on the editor's unsaved state can never reach a reader.
 //!
+//! While `model.refresh` runs on the editor session, readers do not wait for its sources: they read
+//! the copy, the last good data, until the refresh is over.
+//!
 //! Which file a reader reads: the one its own `file.open` named (private, per identity), else the
 //! file the workspace has open (its saved state). The view state of a browser page (slicers,
 //! selections, page) is private per page and lives in the viewer ([`super::viewer`]).
@@ -25,7 +30,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,13 +38,15 @@ use bicraft_engine::Session;
 use serde_json::Value;
 
 use super::ops::Reopen;
-use super::rwgate::{ReadGuard, SessionLock, WriteGuard};
-use super::{Queued, State, WorkspaceError};
+use super::rwgate::{ReadGuard, Refused, SessionLock, WriteGuard};
+use super::{Queued, SERVER_FAULT, State, WorkspaceError};
 
 /// A copy unused for this long is dropped.
 pub(super) const COPY_IDLE: Duration = Duration::from_secs(600);
 /// How long a read waits for the editor session or a copy (a long tool call, a copy loading).
 const READ_WAIT: Duration = Duration::from_secs(60);
+/// How often a waiting read looks whether a refresh has started meanwhile.
+const REFRESH_POLL: Duration = Duration::from_millis(100);
 /// Files fingerprinted at most per file or project, and how deep.
 const MAX_FINGERPRINT_FILES: usize = 20_000;
 const MAX_FINGERPRINT_DEPTH: usize = 16;
@@ -47,6 +54,18 @@ const MAX_FINGERPRINT_DEPTH: usize = 16;
 const MAX_READER_FILES: usize = 1024;
 /// Files whose revisions are tracked per workspace at most.
 const MAX_FILE_REVISIONS: usize = 4096;
+
+/// What was written to a workspace file through the server's sessions, counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Revision {
+    /// Its saves, and the refreshes of a PBIX: a session that read an older one does not save over it.
+    file: u64,
+    /// The rows a project keeps beside it, refreshed or removed: a save does not write them.
+    rows: u64,
+}
+
+/// The file a session has open and the revision it read.
+pub(super) type Seen = Mutex<Option<(String, Revision)>>;
 
 /// The key of a file a session reads ([`Reopen::key`]).
 type Key = (String, Option<String>, Option<String>);
@@ -81,6 +100,8 @@ pub(super) struct Views {
     readers: Mutex<HashMap<String, (Reopen, u64)>>,
     /// The browser pages of this workspace ([`super::viewer`]).
     pub(super) viewers: Mutex<HashMap<String, super::viewer::Viewer>>,
+    /// The event streams each signed-in reader holds open.
+    pub(super) streams: Mutex<HashMap<String, usize>>,
     /// The assets (report images) of the sessions viewers read, by source.
     pub(super) assets: Mutex<HashMap<String, super::viewer::AssetMap>>,
     /// The views' last snapshots, serialized, answered again while nothing they show changed.
@@ -92,8 +113,8 @@ pub(super) struct Views {
     pub(super) drawn: Mutex<Vec<super::viewer::Drawing>>,
     /// The revision of each workspace file, by workspace-relative path: bumped by every save
     /// through a session of this server, so a session that read an older revision cannot save
-    /// over it (`file_conflict`, docs/mcp.md, "Document views").
-    files: Mutex<HashMap<String, u64>>,
+    /// over it (`file_conflict`, docs/mcp.md, "Document views") and is not what readers see.
+    files: Mutex<HashMap<String, Revision>>,
     /// The UI control channel's relay to this workspace's app pages (`--viewer-control`,
     /// [`super::viewer`]), made on first use.
     pub(super) control: std::sync::OnceLock<bicraft_view::control::Relay>,
@@ -109,6 +130,7 @@ impl Views {
             copies: Mutex::new(Vec::new()),
             readers: Mutex::new(HashMap::new()),
             viewers: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
             kept: Mutex::new(super::viewer::KeptSnapshots::default()),
             downloads: Mutex::new(Vec::new()),
@@ -136,14 +158,26 @@ impl Views {
     }
 
     /// The revision of workspace file `path` (0 until a session of this server saves it).
-    pub(super) fn file_rev(&self, path: &str) -> u64 {
+    fn file_rev(&self, path: &str) -> Revision {
         let map = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(path).copied().unwrap_or(0)
+        map.get(path).copied().unwrap_or_default()
+    }
+
+    /// Counts a write of workspace file `path` (`count` says of what); returns its revision now.
+    fn wrote(&self, path: &str, count: impl FnOnce(&mut Revision)) -> Revision {
+        let mut map = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        // bounded: past the cap a new file is not tracked (a missed conflict, never a false one)
+        if map.len() >= MAX_FILE_REVISIONS && !map.contains_key(path) {
+            return Revision::default();
+        }
+        let r = map.entry(path.to_string()).or_default();
+        count(r);
+        *r
     }
 
     /// Records the file `session` has open as read now (`refresh`: just opened or reopened; else
     /// only when it is another file than the one recorded).
-    pub(super) fn note(&self, seen: &Mutex<Option<(String, u64)>>, session: &Session, refresh: bool) {
+    pub(super) fn note(&self, seen: &Seen, session: &Session, refresh: bool) {
         let path = Reopen::of(session).map(|r| r.path().to_string());
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
         match path {
@@ -158,41 +192,54 @@ impl Views {
     }
 
     /// `session` saved its file: a new revision of it, which `session` has read.
-    pub(super) fn saved(&self, seen: &Mutex<Option<(String, u64)>>, session: &Session) {
+    pub(super) fn saved(&self, seen: &Seen, session: &Session) {
         let Some(p) = Reopen::of(session).map(|r| r.path().to_string()) else {
             *seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         };
-        let rev = {
-            let mut map = self.files.lock().unwrap_or_else(|e| e.into_inner());
-            // bounded: past the cap a new file is not tracked (a missed conflict, never a false one)
-            if map.len() >= MAX_FILE_REVISIONS && !map.contains_key(&p) {
-                0
-            } else {
-                let r = map.entry(p.clone()).or_insert(0);
-                *r = r.saturating_add(1);
-                *r
-            }
+        let mut rev = self.wrote(&p, |r| r.file = r.file.saturating_add(1));
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        // (it wrote none of the rows another session refreshed)
+        if let Some((_, read)) = seen.as_ref().filter(|(q, _)| *q == p) {
+            rev.rows = read.rows;
+        }
+        *seen = Some((p, rev));
+    }
+
+    /// `session` refreshed or removed the rows its project keeps: those it has read.
+    pub(super) fn rows_changed(&self, seen: &Seen, session: &Session) {
+        let Some(p) = Reopen::of(session).map(|r| r.path().to_string()) else {
+            return;
         };
-        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((p, rev));
+        let rev = self.wrote(&p, |r| r.rows = r.rows.saturating_add(1));
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, read)) = seen.as_mut().filter(|(q, _)| *q == p) {
+            read.rows = rev.rows;
+        }
+    }
+
+    /// Whether another session wrote the file `session` has open since it read it.
+    fn behind(&self, seen: &Seen, session: &Session) -> bool {
+        let Some(open) = Reopen::of(session) else {
+            return false;
+        };
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.as_ref()
+            .is_some_and(|(p, read)| *p == open.path() && *read != self.file_rev(p))
     }
 
     /// A save by `session` over its file would overwrite a revision it never read (another
     /// session saved the file since): the refusal, nothing is written.
-    pub(super) fn conflict(
-        &self,
-        seen: &Mutex<Option<(String, u64)>>,
-        session: &Session,
-    ) -> Option<crate::tools::ToolResult> {
+    pub(super) fn conflict(&self, seen: &Seen, session: &Session) -> Option<crate::tools::ToolResult> {
         let p = Reopen::of(session)?.path().to_string();
         let (q, read) = seen.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-        let current = self.file_rev(&p);
+        let (current, read) = (self.file_rev(&p).file, read.file);
         (q == p && read != current).then(|| {
             crate::tools::ToolResult::error_with(serde_json::json!({
                 "error": format!(
-                    "file conflict: {p} was saved by another session (file revision {current}) since
-                     this one read it (revision {read}); nothing was saved: save it under another 
-                     name, or reopen it (its unsaved edits here are lost)"
+                    "file conflict: {p} was saved by another session (file revision {current}) since \
+                     this one read it (revision {read}); nothing was saved: bring its changes in beside \
+                     the unsaved edits (file.take_changes) and save again, save it under another name, or reopen it (its unsaved edits here are lost)"
                 ),
                 "code": crate::tools::FILE_CONFLICT,
                 "file": p,
@@ -336,6 +383,8 @@ impl Served {
 pub(super) enum ViewError {
     /// Retryable: the editor session or a copy is busy, or every copy is in use (503).
     Busy(&'static str),
+    /// The reader closed its connection: nobody waits for an answer.
+    Gone,
     /// The workspace cannot be opened, or the saved file cannot be loaded.
     Failed(String),
 }
@@ -374,10 +423,8 @@ impl State {
         self.reopen_first(id, &workspace)?;
         let session = workspace
             .session
-            .read_within(Some(READ_WAIT))
-            .ok_or(ViewError::Busy(
-                "the workspace is busy with a tool call; try again",
-            ))?;
+            .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
+            .map_err(|why| refused(why, "the workspace is busy with a tool call; try again"))?;
         let _reading = super::ops::Active::enter(&self.metrics.reads);
         workspace.last_used.store(self.now_ms(), Ordering::SeqCst);
         let r = f(&session);
@@ -399,8 +446,8 @@ impl State {
         self.reopen_first(id, doc)?;
         let session = doc
             .session
-            .read_within(Some(READ_WAIT))
-            .ok_or(ViewError::Busy("this view is busy with a command; try again"))?;
+            .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
+            .map_err(|why| refused(why, "this view is busy with a command; try again"))?;
         let _reading = super::ops::Active::enter(&self.metrics.reads);
         doc.last_used.store(self.now_ms(), Ordering::SeqCst);
         let r = f(&session);
@@ -443,7 +490,6 @@ impl State {
         let views = self.views(id);
         let now = self.now_ms();
         views.drop_idle_copies(now);
-        let busy = || ViewError::Busy("the workspace is busy with a tool call; try again");
         // 1. the editor session, when it is clean and has the wanted file open: read under its
         //    read side (an editor's command waits until the read is over)
         let mut f = Some(f);
@@ -451,14 +497,22 @@ impl State {
             let workspace = self.checkout(id, dir).map_err(workspace_error)?;
             let _queued = Queued(&workspace.pending);
             self.reopen_first(id, &workspace)?;
-            let mut guard = if exclusive {
-                Held::Write(workspace.session.write_within(Some(READ_WAIT)).ok_or_else(busy)?)
-            } else {
-                Held::Read(workspace.session.read_within(Some(READ_WAIT)).ok_or_else(busy)?)
+            let entered = hold(&workspace, exclusive, &self.metrics.readers_waiting)?;
+            let mut guard = match entered {
+                Entered::Session(g) => g,
+                Entered::Refreshing(open) => {
+                    let spec = match target {
+                        Target::Follow => open,
+                        Target::File(spec) => spec.clone(),
+                    };
+                    let f = f.take().ok_or(ViewError::Failed(SERVER_FAULT.into()))?;
+                    return self.with_copy(id, dir, &views, spec, exclusive, f);
+                }
             };
             let session = guard.get();
             let open = Reopen::of(session);
-            let clean = !session.dirty && !session.report_dirty;
+            // (an editor's query and script tabs are unsaved text too)
+            let clean = !session.dirty && !session.report_dirty && !session.unsaved_tabs();
             let wanted = match target {
                 Target::Follow => open.clone(),
                 Target::File(spec) => Some(spec.clone()),
@@ -468,7 +522,7 @@ impl State {
                 (None, None) => session.source.is_none(),
                 _ => false,
             };
-            if clean && same {
+            if clean && same && !views.behind(&workspace.file_seen, session) {
                 if let Some(o) = &open {
                     views.drop_copy(&o.key());
                 }
@@ -478,28 +532,43 @@ impl State {
                 let r = f.take().map(|f| f(guard.view(), &served));
                 return r
                     .map(|r| (r, served))
-                    .ok_or(ViewError::Failed("internal error".into()));
+                    .ok_or(ViewError::Failed(SERVER_FAULT.into()));
             }
             wanted
         };
         let Some(f) = f.take() else {
-            return Err(ViewError::Failed("internal error".into()));
+            return Err(ViewError::Failed(SERVER_FAULT.into()));
         };
         // 2. nothing saved to read: an empty session (a model.new never saved, nothing open)
         let Some(spec) = wanted else {
-            let mut empty = self.config.session(dir).map_err(ViewError::Failed)?;
+            let mut empty = self.session(dir).map_err(ViewError::Failed)?;
             empty.set_secured_gauge(self.metrics.secured_gauge(id));
             let served = Served::Empty;
             let r = f(ViewSession::Alone(&mut empty), &served);
             return Ok((r, served));
         };
-        // 3. the shared read-only copy of the saved file, loaded once under its write side
-        let copy = self.copy_for(id, dir, &views, spec)?;
-        let loading = || ViewError::Busy("the saved file is still loading; try again");
+        // 3. the shared read-only copy of the saved file
+        self.with_copy(id, dir, &views, spec, exclusive, f)
+    }
+
+    /// Runs `f` on the shared read-only copy of `spec`'s saved file, loaded once under its write
+    /// side.
+    fn with_copy<R>(
+        &self,
+        id: &str,
+        dir: &Path,
+        views: &Views,
+        spec: Reopen,
+        exclusive: bool,
+        f: impl FnOnce(ViewSession<'_>, &Served) -> R,
+    ) -> Result<(R, Served), ViewError> {
+        let copy = self.copy_for(id, dir, views, spec)?;
+        const LOADING: &str = "the saved file is still loading; try again";
+        let loading = || ViewError::Busy(LOADING);
         let loaded = copy
             .session
-            .read_within(Some(READ_WAIT))
-            .ok_or_else(loading)?
+            .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
+            .map_err(|why| refused(why, LOADING))?
             .is_some();
         if !loaded {
             let mut guard = copy.session.write_within(Some(READ_WAIT)).ok_or_else(loading)?;
@@ -508,13 +577,16 @@ impl State {
                 if let Some(why) = failed {
                     return Err(ViewError::Failed(why));
                 }
-                self.load_copy(id, dir, &views, &copy, &mut guard)?;
+                self.load_copy(id, dir, views, &copy, &mut guard)?;
             }
         }
         let mut guard = if exclusive {
             HeldCopy::Write(copy.session.write_within(Some(READ_WAIT)).ok_or_else(loading)?)
         } else {
-            HeldCopy::Read(copy.session.read_within(Some(READ_WAIT)).ok_or_else(loading)?)
+            let read = copy
+                .session
+                .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting));
+            HeldCopy::Read(read.map_err(|why| refused(why, LOADING))?)
         };
         copy.last_used.store(self.now_ms(), Ordering::SeqCst);
         let served = Served::Copy;
@@ -526,6 +598,29 @@ impl State {
         };
         copy.last_used.store(self.now_ms(), Ordering::SeqCst);
         Ok((r, served))
+    }
+
+    /// Says in the log which of the model roles the grants on workspace `id` name cannot be applied
+    /// to the file `session` has just opened: their readers will see nothing.
+    pub(super) fn check_roles(&self, id: &str, session: &Session) {
+        let Some(auth) = &self.config.auth else {
+            return;
+        };
+        for roles in auth.role_lists(id) {
+            if let Some(why) = session.roles_unusable(roles) {
+                self.roles_refused(id, roles, &why);
+            }
+        }
+    }
+
+    /// Logs that the readers of workspace `id` held to `roles` see nothing, and why.
+    pub(super) fn roles_refused(&self, id: &str, roles: &[String], why: &str) {
+        let names = roles.join("`, `");
+        self.log(
+            "warn",
+            "model_roles",
+            &format!("workspace {id}: readers held to model role `{names}` are shown nothing: {why}"),
+        );
     }
 
     /// The pending reopen of an idle-closed (or upload-closed) workspace, applied to its fresh
@@ -546,6 +641,9 @@ impl State {
             };
             counter.fetch_add(1, Ordering::Relaxed);
             let views = self.views(id);
+            if ok {
+                self.check_roles(id, session);
+            }
             // the reopened file is read as it is on disk now
             views.note(&workspace.file_seen, session, true);
             views.bump();
@@ -606,7 +704,11 @@ impl State {
             let c = Arc::new(Copy {
                 key,
                 spec,
-                session: SessionLock::new(None, self.config.max_concurrent_reads),
+                session: SessionLock::new(
+                    None,
+                    self.config.max_concurrent_reads,
+                    self.config.max_waiting_reads,
+                ),
                 failed: Mutex::new(None),
                 fingerprint,
                 generation,
@@ -633,7 +735,6 @@ impl State {
         let started = Instant::now();
         let before = bicraft_mem::stats().used;
         let opened = self
-            .config
             .session(dir)
             .inspect(|s| s.set_secured_gauge(self.metrics.secured_gauge(id)))
             .and_then(|mut s| copy.spec.clone().apply_result(&mut s).map(|_| s));
@@ -641,6 +742,7 @@ impl State {
         match opened {
             Ok(session) => {
                 let grew = bicraft_mem::stats().used.saturating_sub(before);
+                self.check_roles(id, &session);
                 copy.bytes
                     .store(u64::try_from(grew).unwrap_or(u64::MAX), Ordering::Relaxed);
                 **guard = Some(session);
@@ -674,6 +776,64 @@ impl State {
         }
     }
 }
+
+/// What a read of the editor session got.
+enum Entered<'a> {
+    Session(Held<'a>),
+    /// A refresh runs on it, over this file.
+    Refreshing(Reopen),
+}
+
+/// The editor session of `workspace` for a read, within [`READ_WAIT`]; at once the file it
+/// refreshes while a refresh runs, one that starts during the wait included. A read keeps its
+/// place in line all along, counted in `waiting`.
+fn hold<'a>(
+    workspace: &'a super::Workspace,
+    exclusive: bool,
+    waiting: &AtomicUsize,
+) -> Result<Entered<'a>, ViewError> {
+    const BUSY: &str = "the workspace is busy with a tool call; try again";
+    let since = Instant::now();
+    let refreshing = || {
+        let open = workspace.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        open.clone()
+    };
+    loop {
+        if let Some(open) = refreshing() {
+            return Ok(Entered::Refreshing(open));
+        }
+        let left = READ_WAIT.saturating_sub(since.elapsed());
+        if exclusive {
+            let wait = left.min(REFRESH_POLL);
+            if let Some(g) = workspace.session.write_within(Some(wait)) {
+                return Ok(Entered::Session(Held::Write(g)));
+            }
+        } else {
+            let stop = || refreshing().is_some();
+            match workspace.session.read_unless(Some(left), Some(waiting), &stop) {
+                Ok(g) => return Ok(Entered::Session(Held::Read(g))),
+                // the refresh may be over already: looked at again
+                Err(Refused::Stopped) => {}
+                Err(why) => return Err(refused(why, BUSY)),
+            }
+        }
+        if since.elapsed() >= READ_WAIT {
+            return Err(ViewError::Busy(BUSY));
+        }
+    }
+}
+
+/// Why a read did not get its session; `late`: what the reader is told when the wait was over.
+fn refused(why: Refused, late: &'static str) -> ViewError {
+    match why {
+        Refused::Late | Refused::Stopped => ViewError::Busy(late),
+        Refused::Full => ViewError::Busy(FULL),
+        Refused::Gone => ViewError::Gone,
+    }
+}
+
+/// The answer to a read that finds the line full.
+const FULL: &str = "too many readers are waiting for this report; try again in a moment";
 
 fn workspace_error(e: WorkspaceError) -> ViewError {
     match e {
@@ -730,10 +890,10 @@ fn collect(path: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128, u64)>) 
         children.sort();
         for child in children {
             // Desktop's local cache and VCS metadata do not make up the model
-            let skip = child
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(".git"));
+            // (nor does a file being written, before it takes its name: a refresh's data)
+            let skip = child.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.eq_ignore_ascii_case(".git") || n.ends_with(bicraft_env::files::TMP_SUFFIX)
+            });
             if !skip {
                 collect(&child, depth.saturating_add(1), out);
             }
@@ -868,4 +1028,27 @@ impl Held<'_> {
 enum HeldCopy<'a> {
     Read(ReadGuard<'a, Option<Session>>),
     Write(WriteGuard<'a, Option<Session>>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refresh that writes its data file beside a readers' copy changes nothing the copy was read
+    /// from, until the file takes its name.
+    #[test]
+    fn a_file_half_written_does_not_change_the_saved_state() {
+        let dir = crate::tempdir::TempDir::new("fingerprint-half");
+        let pbi = dir.path().join("Shop.SemanticModel").join(".pbi");
+        std::fs::create_dir_all(&pbi).unwrap();
+        std::fs::write(dir.path().join("Shop.pbip"), "{}").unwrap();
+        let cfg = bicraft_engine::ServerConfig::new(dir.path()).unwrap();
+        let spec = Reopen::from_open_params(&cfg, &serde_json::json!({"path": "Shop.pbip"})).unwrap();
+        let before = fingerprint(dir.path(), &spec);
+        let half = bicraft_env::files::Replacement::begin(&pbi.join("bicraft-data.bin")).unwrap();
+        assert!(half.temp_path().exists());
+        assert_eq!(fingerprint(dir.path(), &spec), before);
+        half.commit(None).unwrap();
+        assert_ne!(fingerprint(dir.path(), &spec), before);
+    }
 }

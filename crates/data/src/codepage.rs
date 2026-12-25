@@ -1,13 +1,102 @@
-//! The characters of the single-byte code pages texts come in (files, web pages, a server's
-//! `char` values), beside the Unicode encodings and Windows-1252 the evaluator reads itself.
+//! The characters of the code pages texts come in (files, web pages, a server's `char` values),
+//! beside the Unicode encodings and Windows-1252 the evaluator reads itself.
 //!
 //! Role: decode text
 //!
 //! The mappings are the public ones of the Unicode Consortium (`0xFFFD`: no character); the
-//! code page numbers are Windows' (`TextEncoding.Type`'s values in M).
+//! code page numbers are Windows' (`TextEncoding.Type`'s values in M). Japanese, Chinese and Korean
+//! pages, of one or two bytes a character, are read by `encoding_rs`.
 
-/// Text in the single-byte code page `page`; `None`: not one of these.
+/// The encoding of a code page of several bytes a character.
+fn wide(page: i64) -> Option<&'static encoding_rs::Encoding> {
+    Some(match page {
+        932 => encoding_rs::SHIFT_JIS,
+        936 => encoding_rs::GBK,
+        949 => encoding_rs::EUC_KR,
+        950 => encoding_rs::BIG5,
+        51932 => encoding_rs::EUC_JP,
+        54936 => encoding_rs::GB18030,
+        _ => return None,
+    })
+}
+
+/// The code page Windows gives the texts of a culture's language that are not Unicode
+/// (<https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers>).
+pub fn of_culture(name: &str) -> i64 {
+    let name = name.trim().to_ascii_lowercase().replace('_', "-");
+    let mut parts = name.split('-');
+    match parts.next().unwrap_or("") {
+        "ja" => 932,
+        "zh" if parts.any(|p| matches!(p, "tw" | "hk" | "mo" | "hant")) => 950,
+        "zh" => 936,
+        "ko" => 949,
+        "pl" | "cs" | "sk" | "hu" | "ro" | "sl" | "hr" | "bs" | "sq" => 1250,
+        "sr" | "uz" | "az" if !name.contains("cyrl") => {
+            if name.starts_with("sr") {
+                1250
+            } else {
+                1254
+            }
+        }
+        "ru" | "uk" | "bg" | "be" | "mk" | "sr" | "uz" | "az" | "kk" | "ky" | "tt" | "mn" => 1251,
+        "el" => 1253,
+        "tr" => 1254,
+        "he" => 1255,
+        "ar" | "fa" | "ur" => 1256,
+        "lt" | "lv" | "et" => 1257,
+        "vi" => 1258,
+        "th" => 874,
+        _ => 1252,
+    }
+}
+
+/// The code page of a text file from its first bytes, read by someone of culture `culture`: a byte
+/// order mark's, else UTF-16's when every other byte is mostly zero, else UTF-8 when the bytes are
+/// (a character cut at the end aside), else the culture's own ([`of_culture`]). Bytes that this one
+/// or Windows-1252 has no character for are Japanese when they read so throughout.
+pub fn sniff(head: &[u8], culture: &str) -> i64 {
+    match head {
+        [0xEF, 0xBB, 0xBF, ..] => return 65001,
+        [0xFF, 0xFE, ..] => return 1200,
+        [0xFE, 0xFF, ..] => return 1201,
+        _ => {}
+    }
+    let zeros = |from: usize| head.iter().skip(from).step_by(2).filter(|b| **b == 0).count();
+    let (even, odd) = (zeros(0), zeros(1));
+    let most = |n: usize, other: usize| n > other.saturating_mul(4) && n.saturating_mul(4) > head.len();
+    if most(odd, even) {
+        return 1200;
+    }
+    if most(even, odd) {
+        return 1201;
+    }
+    match std::str::from_utf8(head) {
+        Ok(_) => return 65001,
+        Err(e) if e.error_len().is_none() => return 65001,
+        Err(_) => {}
+    }
+    // a character cut at the end of the sample is not one that does not read
+    let whole = head
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(head, |i| head.get(..i).unwrap_or(head));
+    let reads = |page: i64| wide(page).is_some_and(|e| !e.decode_without_bom_handling(whole).1);
+    let own = of_culture(culture);
+    if wide(own).is_some() {
+        return if reads(own) { own } else { 1252 };
+    }
+    let undefined = |b: &u8| matches!(b, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d);
+    if own == 1252 && whole.iter().any(undefined) && reads(932) {
+        return 932;
+    }
+    own
+}
+
+/// Text in code page `page`; `None`: not one of these.
 pub fn decode(b: &[u8], page: i64) -> Option<String> {
+    if let Some(e) = wide(page) {
+        return Some(e.decode_without_bom_handling(b).0.into_owned());
+    }
     let table = match page {
         1250 => &CP1250,
         1251 => &CP1251,
@@ -57,6 +146,12 @@ pub fn of_charset(name: &str) -> Option<i64> {
         "ibm437" | "cp437" => 437,
         "ibm850" | "cp850" => 850,
         "tis-620" | "windows-874" => 874,
+        "shift_jis" | "shift-jis" | "sjis" | "windows-31j" | "cp932" => 932,
+        "euc-jp" => 51932,
+        "gb2312" | "gbk" => 936,
+        "gb18030" => 54936,
+        "euc-kr" | "ks_c_5601-1987" | "cp949" => 949,
+        "big5" => 950,
         other => {
             let page: i64 = other
                 .strip_prefix("windows-")
@@ -66,6 +161,24 @@ pub fn of_charset(name: &str) -> Option<i64> {
             (1250..=1258).contains(&page).then_some(page)?
         }
     })
+}
+
+/// The code page a caller names, by number or by charset name; `None` for one [`decode`] and the
+/// evaluator do not read.
+pub fn named(name: &str) -> Option<i64> {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("utf-16") || name.eq_ignore_ascii_case("utf-16le") {
+        return Some(1200);
+    }
+    if name.eq_ignore_ascii_case("utf-16be") {
+        return Some(1201);
+    }
+    match name.parse::<i64>() {
+        Ok(p) => {
+            (matches!(p, 65001 | 1200 | 1201 | 1252 | 28591 | 20127) || decode(b"", p).is_some()).then_some(p)
+        }
+        Err(_) => of_charset(name),
+    }
 }
 
 /// The characters 0x80 to 0xFF of code page 1250.
@@ -304,11 +417,13 @@ mod tests {
             ("ISO-8859-2", b"\xB3\xF3d\xBC", "łódź"),
             ("iso-8859-15", b"\xA4", "€"),
             ("windows-1257", b"\xF0", "š"),
+            ("shift_jis", b"\x95\\\x8cv", "表計"),
+            ("Big5", b"\xaa\xed", "表"),
         ] {
             let page = of_charset(name).unwrap();
             assert_eq!(decode(bytes, page).as_deref(), Some(text), "{name}");
         }
-        for unknown in ["", "windows-", "windows-9999", "shift_jis"] {
+        for unknown in ["", "windows-", "windows-9999", "utf-7"] {
             assert_eq!(of_charset(unknown), None, "{unknown}");
         }
     }

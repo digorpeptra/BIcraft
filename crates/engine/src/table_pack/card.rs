@@ -4,8 +4,8 @@
 
 use serde_json::{Value, json};
 
-use super::{ALIGN, HEADING, choice, family, fill, numeric, size, switch};
-use crate::chart_pack::{Def, Object, Role, STYLE, TOOLTIPS};
+use super::{ALIGN, HEADING, bold, choice, family, fill, italic, numeric, size, switch, underline};
+use crate::chart_pack::{Def, OUTLINE, Object, Role, STYLE, TOOLTIPS};
 
 /// The layout's module.
 pub(super) const LAYOUT: (&str, &str) = ("card.ts", include_str!("card.ts"));
@@ -15,7 +15,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftCard6B1E9D3A7C5F2084E1D6A9B3C7F",
     name: "bicraftCard",
     display_name: "BIcraft Card",
-    version: "1.0.2.0",
+    version: "1.0.3.0",
     description: "A value with its label, or a card per field, or one per category value with its fields side by side, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {
@@ -42,6 +42,18 @@ pub(crate) const DEF: Def = Def {
                 choice("align", "Alignment", ALIGN, "cardAlign"),
             ],
         },
+        Object {
+            name: "cards",
+            display: "Cards",
+            props: &[
+                fill("background", "Background color", "cardFill"),
+                switch("accentShow", "Accent bar", "accentShow"),
+                fill("accentColor", "Color of the accent bar", "accentColor"),
+                numeric("spacing", "Spacing", "cardGap"),
+                numeric("padding", "Inner margin", "cardPadding"),
+            ],
+        },
+        OUTLINE,
         HEADING,
         Object {
             name: "cardTitle",
@@ -49,6 +61,9 @@ pub(crate) const DEF: Def = Def {
             props: &[
                 family("cardTitleFamily"),
                 size("cardTitleSize"),
+                bold("cardTitleBold"),
+                italic("cardTitleItalic"),
+                underline("cardTitleUnderline"),
                 fill("color", "Color", "cardTitleColor"),
             ],
         },
@@ -71,6 +86,9 @@ pub(crate) const DEF: Def = Def {
                 ),
                 family("labelFamily"),
                 size("labelSize"),
+                bold("labelBold"),
+                italic("labelItalic"),
+                underline("labelUnderline"),
                 fill("color", "Color", "labelColor"),
             ],
         },

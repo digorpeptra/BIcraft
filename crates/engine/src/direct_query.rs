@@ -194,4 +194,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "direct_query_agg_tests.rs"]
-mod agg_tests;
+pub(crate) mod agg_tests;

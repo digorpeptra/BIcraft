@@ -13,6 +13,8 @@
 //! highlights none of its rows (`faded`, docs/formats/bicraft-visuals.md "Highlights"). Tooltips
 //! are the TypeScript's rows, values written with their column's format.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::canvas::Canvas;
@@ -64,6 +66,7 @@ pub fn points(ds: &Dataset, ids: &[usize], rows: &[usize]) -> Vec<Value> {
     if ids.is_empty() {
         return out;
     }
+    let mut seen: HashSet<String> = HashSet::new();
     for r in rows {
         let Some(row) = ds.rows.get(*r) else { continue };
         let p = Value::Array(
@@ -71,7 +74,7 @@ pub fn points(ds: &Dataset, ids: &[usize], rows: &[usize]) -> Vec<Value> {
                 .map(|c| json!({"c": c, "v": row.get(*c).cloned().unwrap_or(Value::Null)}))
                 .collect(),
         );
-        if !out.contains(&p) {
+        if seen.insert(p.to_string()) {
             out.push(p);
             if out.len() >= MAX_POINTS {
                 break;
@@ -83,7 +86,7 @@ pub fn points(ds: &Dataset, ids: &[usize], rows: &[usize]) -> Vec<Value> {
 
 /// The rows the visual's own selection matches (`interaction.selected.rows`); `None` when the
 /// visual is not the source of a selection.
-fn selected_rows(v: &Value) -> Option<Vec<usize>> {
+fn selected_rows(v: &Value) -> Option<HashSet<usize>> {
     let sel = get(get(v, "interaction"), "selected");
     if !sel.is_object() {
         return None;
@@ -99,7 +102,7 @@ fn selected_rows(v: &Value) -> Option<Vec<usize>> {
 
 /// Whether a target is drawn dimmed: the visual has a selection and the target has rows not all
 /// of which it selects.
-fn dimmed(t: &Target, sel: Option<&[usize]>) -> bool {
+fn dimmed(t: &Target, sel: Option<&HashSet<usize>>) -> bool {
     match sel {
         Some(s) => !t.rows.is_empty() && !t.rows.iter().all(|r| s.contains(r)),
         None => false,
@@ -118,7 +121,7 @@ pub(crate) fn draw(
 ) {
     let sel = selected_rows(v);
     let mut alpha = vec![1.0_f64; prims.len()];
-    for t in targets.iter().filter(|t| t.faded || dimmed(t, sel.as_deref())) {
+    for t in targets.iter().filter(|t| t.faded || dimmed(t, sel.as_ref())) {
         for p in &t.prims {
             if let Some(a) = alpha.get_mut(*p) {
                 *a = f64::from(DIM);
@@ -158,6 +161,19 @@ pub(crate) fn draw(
             }
             _ => HitAction::None,
         };
+        let mut tip = t.tip.clone();
+        if pts.len() >= MAX_POINTS && t.rows.len() > pts.len() {
+            // the engine takes no more points in one selection: never a part shown as the whole
+            let n = |n: usize| ctx.loc.number(n as f64, 0, 0, true);
+            tip.push((
+                word(ctx, "Selected by a click"),
+                crate::visual_words::fill(
+                    &ctx.ui_lang,
+                    "First {0} of {1} rows",
+                    &[&n(pts.len()), &n(t.rows.len())],
+                ),
+            ));
+        }
         let mut shapes: Vec<HitShape> = t
             .prims
             .iter()
@@ -170,7 +186,7 @@ pub(crate) fn draw(
             r: 5.0,
         }));
         for s in shapes {
-            cv.hit(ctx.ix.hit(s, action.clone(), t.tip.clone()).map(|mut h| {
+            cv.hit(ctx.ix.hit(s, action.clone(), tip.clone()).map(|mut h| {
                 h.stop = t.stop;
                 h
             }));
@@ -349,9 +365,9 @@ mod tests {
             ..Target::default()
         };
         assert!(!dimmed(&t, None));
-        assert!(!dimmed(&t, Some(&[1, 2, 3])));
-        assert!(dimmed(&t, Some(&[1])));
-        assert!(dimmed(&t, Some(&[])));
-        assert!(!dimmed(&Target::default(), Some(&[1])));
+        assert!(!dimmed(&t, Some(&HashSet::from([1, 2, 3]))));
+        assert!(dimmed(&t, Some(&HashSet::from([1]))));
+        assert!(dimmed(&t, Some(&HashSet::from([]))));
+        assert!(!dimmed(&Target::default(), Some(&HashSet::from([1]))));
     }
 }

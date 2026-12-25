@@ -219,6 +219,48 @@ fn a_damaged_part_is_an_error_read_by_ranges() {
     );
 }
 
+/// Damage anywhere in a part left in its file is an error of every question, those that do not read the
+/// damaged bytes too, the first and the next ones: their columns are scanned while the part is
+/// checked, and nothing made of them is given or kept.
+#[test]
+fn no_answer_leaves_a_file_damaged_elsewhere() {
+    let dir = TempDir::new("open-left-bad");
+    let sound = bicraft_opc::Package::read_bytes(&many_blocks()).unwrap();
+    let part = sound.get("DataModel").unwrap().data.clone();
+    let questions = [
+        "EVALUATE ROW(\"c\", DISTINCTCOUNT(Sales[Color]))",
+        "EVALUATE ROW(\"n\", COUNTROWS(Sales))",
+        "EVALUATE SUMMARIZECOLUMNS(Sales[Color], \"s\", SUM(Sales[Amount]))",
+    ];
+    let mut opened = 0;
+    for i in 1..12 {
+        let mut package = sound.clone();
+        let mut data = part.clone();
+        // (one byte: the package's own CRC-32 is that of the sound part)
+        data[part.len() * i / 12] ^= 0x04;
+        package.put("DataModel", part.clone(), true);
+        let mut file = package.to_bytes().unwrap();
+        let at = file.windows(200).position(|w| w == &part[..200]).unwrap();
+        file[at..at + part.len()].copy_from_slice(&data);
+        let bad = dir.join(format!("bad-{i}.pbix"));
+        std::fs::write(&bad, file).unwrap();
+        super::set_ranged_min(0);
+        let mut s = Session::new();
+        let open = s.execute("file.open", &json!({"path": bad}));
+        super::set_ranged_min(super::RANGED_FROM);
+        if open.is_err() || !s.model.as_ref().is_some_and(|m| !m.tables.is_empty()) {
+            continue;
+        }
+        opened += 1;
+        for q in questions.iter().chain(&questions) {
+            let said = s.execute("dax.evaluate", &json!({ "query": q }));
+            let said = said.map(|v| panic!("damage {i}, {q}: {v}")).unwrap_err();
+            assert!(said.contains("CRC-32"), "damage {i}, {q}: {said}");
+        }
+    }
+    assert!(opened > 3, "{opened} files opened");
+}
+
 /// A large `DataModel` left in its file: saved to the same file, it is read where it now is; the
 /// file changed by another program, or damaged, gives an error and no value, and no save.
 #[test]
@@ -286,4 +328,72 @@ fn a_part_left_in_the_file_follows_it_or_fails() {
         .unwrap_err();
     assert!(said.contains("CRC"), "{said}");
     assert_eq!(want, json!({"[s]": 59_999u64 * 60_000}));
+}
+
+/// Another program replaces a file whose rows were left in it, and both changed the same measure: what the
+/// refusal tells to do is possible. The rows this session read are gone with the file it opened: those
+/// of the file as it is now are written, and the save says so.
+#[test]
+fn edits_over_a_large_file_that_was_replaced_can_be_saved() {
+    let dir = TempDir::new("open-replaced");
+    let path = dir.join("shop.pbix");
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let set = |s: &mut Session, dax: &str| {
+        run(
+            s,
+            "measure.set",
+            json!({"table": "Sales", "name": "Total", "expression": dax}),
+        );
+    };
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "csv": "Product,Amount\nA,1\nB,2\n"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Total", "expression": "0"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    super::set_ranged_min(0);
+    let open = |p: &std::path::Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": p}));
+        s
+    };
+    let rows = |s: &mut Session| {
+        run(
+            s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"n\", SUM(Sales[Amount]))"}),
+        )["results"][0]["rows"][0]["[n]"]
+            .clone()
+    };
+    for (to, other) in [("other.pbix", "20"), ("shop.pbix", "30")] {
+        let mut mine = open(&path);
+        set(&mut mine, "1");
+        let mut theirs = open(&path);
+        set(&mut theirs, other);
+        run(&mut theirs, "file.save", json!({}));
+        let e = mine.execute("file.take_changes", &json!({})).unwrap_err();
+        assert!(e.contains("both changed the same thing"), "{e}");
+        let saved = match to {
+            "shop.pbix" => run(&mut mine, "file.save", json!({"overwrite": true})),
+            _ => run(&mut mine, "file.save_as", json!({"path": dir.join(to)})),
+        };
+        assert!(saved["warnings"].to_string().contains("rows"), "{saved}");
+        assert!(!mine.dirty);
+        assert_eq!(rows(&mut mine), 3);
+        let mut again = open(&dir.join(to));
+        assert_eq!(
+            again.model.as_ref().unwrap().tables[0].measures[0].expression,
+            "1"
+        );
+        assert_eq!(rows(&mut again), 3);
+    }
+    super::set_ranged_min(super::RANGED_FROM);
 }

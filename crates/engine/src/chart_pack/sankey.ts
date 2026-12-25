@@ -14,10 +14,9 @@
 
 import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { bar, bold, color as colorOf, dim, part, pushCard, textW } from "./runtime/style";
+import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
 
-/** Most link rows read. */
-export const MAX_ROWS = 3000;
 /** Most step fields (the `steps` role) between a row's source and destination. */
 export const MAX_STEPS = 4;
 /** Most distinct nodes (sources and destinations). */
@@ -219,15 +218,29 @@ export function pathOf(r: any[]): { cell: number; text: string }[] {
     return out;
 }
 
-/** Whether the path of a row runs straight from `s` to `t` (one of its links). */
-export function pathLinks(r: any[], s: string, t: string): boolean {
-    const p = pathOf(r);
-    for (let k = 0; k + 1 < p.length; k++) {
-        if (p[k].text === s && p[k + 1].text === t) {
-            return true;
+/** The rows whose path runs through each link (`source`, U+0001, `target`) and each node. */
+export interface Paths { links: Map<string, number[]>; nodes: Map<string, number[]>; }
+
+export function pathsOf(rows: any[][]): Paths {
+    const out: Paths = { links: new Map(), nodes: new Map() };
+    const once = (m: Map<string, number[]>, key: string, r: number) => {
+        const l = m.get(key);
+        if (l === undefined) {
+            m.set(key, [r]);
+        } else if (l[l.length - 1] !== r) {
+            l.push(r);
+        }
+    };
+    for (let i = 0; i < rows.length; i++) {
+        const p = pathOf(rows[i] || []);
+        for (let k = 0; k < p.length; k++) {
+            once(out.nodes, p[k].text, i);
+            if (k + 1 < p.length) {
+                once(out.links, p[k].text + "\u0001" + p[k + 1].text, i);
+            }
         }
     }
-    return false;
+    return out;
 }
 
 /** Lays out `{rows: [[source, destination, weight, step…]], options, lang}` in a `w`×`h` visual. */
@@ -244,7 +257,8 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, 11 + k.value - 10), k.label);
     const showLabels = shownOr(tl, optBool(o, "showLabels", true));
     const size = tl.set.size;
-    const out: Out = { prims: [], hits: [] };
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], cuts };
     const p = out.prims;
     const nodes: SNode[] = [];
     const nodeIx = new Map<string, number>();
@@ -262,29 +276,56 @@ export function layoutSankey(input: any, w: number, h: number): Out {
         nodes.push({ name, label: label(), first: row, inflow: 0, outflow: 0, col: 0, y: 0, h: 0 });
         return nodes.length - 1;
     };
+    // the nodes and the links past the limits, by their texts, and the weight they take from the nodes
+    // drawn: a node's incoming and outgoing totals count every link
+    const leftNodes = new Set<string>();
+    const leftLinks = new Set<string>();
+    const lostIn: { [node: number]: number } = {};
+    const lostOut: { [node: number]: number } = {};
+    const lose = (s: number | undefined, t: number | undefined, v: number) => {
+        if (s !== undefined) {
+            lostOut[s] = (lostOut[s] || 0) + v;
+        }
+        if (t !== undefined) {
+            lostIn[t] = (lostIn[t] || 0) + v;
+        }
+    };
+    // the values below zero, and whether there is a value
+    let negative = 0;
+    let any = false;
     const rows = rowsOf(input, MAX_ROWS);
     for (let i = 0; i < rows.length; i++) {
         const v = cellNum(rows[i][2]);
+        any = any || v !== null;
         if (v === null || v <= 0) {
+            negative += v !== null && v < 0 ? 1 : 0;
             continue;
         }
-        // the row's nodes in order, then each consecutive pair a link of its weight (a node past
-        // MAX_NODES ends the row's path there)
-        const hops: number[] = [];
+        // the row's nodes in order (none for one past MAX_NODES), then each consecutive pair a link
+        // of its weight
+        const hops: { x: number | undefined; name: string }[] = [];
         for (const step of pathOf(rows[i])) {
             const x = nodeOf(step.text, () => cellLabel(input, step.cell, rows[i][step.cell]), i);
             if (x === undefined) {
-                break;
+                leftNodes.add(step.text);
             }
-            hops.push(x);
+            hops.push({ x, name: step.text });
         }
         for (let k = 0; k + 1 < hops.length; k++) {
-            const si = hops[k];
-            const ti = hops[k + 1];
+            const si = hops[k].x;
+            const ti = hops[k + 1].x;
+            const pair = hops[k].name + "\u0001" + hops[k + 1].name;
+            if (si === undefined || ti === undefined) {
+                leftLinks.add(pair);
+                lose(si, ti, v);
+                continue;
+            }
             const key = si + "|" + ti;
             let li = linkIx.get(key);
             if (li === undefined) {
                 if (links.length >= MAX_LINKS) {
+                    leftLinks.add(pair);
+                    lose(si, ti, v);
                     continue;
                 }
                 li = links.length;
@@ -341,6 +382,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
         const l = links[li];
         if (!l.kept) {
             broken += 1;
+            lose(l.s, l.t, l.value);
             continue;
         }
         keptOuts[l.s].push(li);
@@ -376,7 +418,16 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             ncols = Math.max(ncols, nodes[i].col + 1);
         }
     }
+    // the nodes left out, and those whose links all are
+    let bare = 0;
+    for (let i = 0; i < n && leftNodes.size + leftLinks.size > 0; i++) {
+        bare += (lostIn[i] || 0) + (lostOut[i] || 0) > 0 && drawn.indexOf(i) < 0 ? 1 : 0;
+    }
+    cut(cuts, "Nodes not drawn: {0}", leftNodes.size + bare);
+    cut(cuts, "Links not drawn: {0}", leftLinks.size);
+    cut(cuts, "Negative values not drawn: {0}", negative);
     if (drawn.length === 0) {
+        nothing(cuts, any);
         return out;
     }
     // the pieces of the links: a link that skips columns gets a waypoint in each column between
@@ -593,13 +644,13 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     }
     for (const i of drawn) {
         const x = nodes[i];
-        const hit: { [k: string]: any } = { row: x.first, prim: p.length, node: i, name: x.name, label: x.label, value: valueOf(x), inflow: x.inflow, outflow: x.outflow };
+        const hit: { [k: string]: any } = { row: x.first, prim: p.length, node: i, name: x.name, label: x.label, value: valueOf(x), inflow: x.inflow + (lostIn[i] || 0), outflow: x.outflow + (lostOut[i] || 0) };
         // highlighted: a node none of whose links is highlighted is dimmed
         if (lit && !links.some((l) => l.kept && (l.s === i || l.t === i) && l.hl !== null)) {
             hit.fade = true;
         }
         out.hits.push(hit);
-        p.push(bar(k, xOf(x.col), x.y, nodeW, x.h, color(i), ""));
+        p.push(bar(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i), ""));
     }
     const weight = bold(k) ? 600 : 400;
     if (showLabels) {

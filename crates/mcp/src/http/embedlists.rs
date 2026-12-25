@@ -27,7 +27,8 @@ const LOCK_FILE: &str = "embed-lists.lock";
 /// Largest file read (bytes).
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 /// Longest wait for the other replicas' changes.
-const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// (The test writes 48 times in turn, each a process on Windows: on a loaded machine past 5 s.)
+const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 
 /// A token's workspace and id.
 pub(super) type TokenId = (String, String);

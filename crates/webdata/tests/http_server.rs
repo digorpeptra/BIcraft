@@ -1121,7 +1121,8 @@ fn odata_nested_expand_reads_every_level_inline() {
         "{:?}",
         targets(&srv, "/sales/Customers")
     );
-    // 34 levels nested: past the 32 links a value may be away from the feed
+    // 34 levels nested: past the 32 links a value may be away from the feed (customer 2 has one order;
+    // the two of customer 1 would double the answer every other level)
     let mut expand = String::new();
     for i in 0..34 {
         expand.push_str(if i % 2 == 0 { "Orders" } else { "Customer" });
@@ -1133,7 +1134,7 @@ fn odata_nested_expand_reads_every_level_inline() {
     let hops = "[Orders]{0}[Customer]".repeat(17);
     let e = load(&format!(
         "let S = OData.Feed({}, null, [Query=[#\"$expand\"=\"{expand}\"]]), \
-         C = Table.SelectRows(S{{[Name=\"Customers\"]}}[Data], each [ID] = 1) \
+         C = Table.SelectRows(S{{[Name=\"Customers\"]}}[Data], each [ID] = 2) \
          in #table({{\"n\"}}, {{{{C{{0}}{hops}[Name]}}}})",
         lit(&srv.url("/sales/"))
     ))

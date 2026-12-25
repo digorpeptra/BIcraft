@@ -47,7 +47,7 @@ impl Values {
         a + (b - a) * (k - i as f64)
     }
 
-    /// The value of a line of kind `kind` (`percentile`: 0 to 100, or a fraction up to 1);
+    /// The value of a line of kind `kind` (`percentile`: 0 to 100);
     /// `None` for another kind.
     pub(crate) fn line(&self, kind: &str, percentile: f64) -> Option<f64> {
         Some(match kind {
@@ -55,8 +55,7 @@ impl Values {
             "min" => *self.0.first()?,
             "max" => *self.0.last()?,
             "median" => self.quantile(0.5),
-            "percentile" if percentile > 1.0 => self.quantile(percentile / 100.0),
-            "percentile" => self.quantile(percentile),
+            "percentile" => self.quantile(percentile / 100.0),
             _ => return None,
         })
     }

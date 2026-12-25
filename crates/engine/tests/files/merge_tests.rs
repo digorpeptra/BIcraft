@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::pairs::{self, Project};
 use crate::tempdir::TempDir;
 use bicraft_engine::Session;
+use bicraft_model::{Measure, Relationship};
 
 const SYNTHETIC_METADATA: &[u8] =
     include_bytes!("../../../metadata/tests/fixtures/synthetic_metadata.sqlitedb");
@@ -273,5 +275,497 @@ fn other_files_and_bad_input_are_refused() {
                 &json!({"base": bin, "ours": bin, "theirs": bin, "bogus": 1})
             )
             .is_err()
+    );
+}
+
+/// Three versions of the synthetic project, each changed by its closure, in `dir`.
+fn versions(
+    dir: &Path,
+    format: &str,
+    ours: impl Fn(&mut Project),
+    theirs: impl Fn(&mut Project),
+) -> [PathBuf; 3] {
+    let base = pairs::base_in(format);
+    let (mut o, mut t) = (base.clone(), base.clone());
+    ours(&mut o);
+    theirs(&mut t);
+    [("base", &base), ("ours", &o), ("theirs", &t)].map(|(n, p)| pairs::write(p, &dir.join(n), format))
+}
+
+fn merge(at: [&Path; 3], more: Value) -> Result<Value, String> {
+    let mut p = json!({"base": at[0], "ours": at[1], "theirs": at[2]});
+    for (k, v) in more.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    Session::new().execute("file.merge", &p)
+}
+
+fn add_measure(p: &mut Project, table: &str, name: &str, expression: &str) {
+    pairs::table(&mut p.model, table).unwrap().measures.push(Measure {
+        name: name.into(),
+        expression: expression.into(),
+        lineage_tag: Some(format!("tag-{name}")),
+        ..Measure::default()
+    });
+}
+
+fn listed(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    files(dir, "", &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn a_renamed_table_takes_its_file_and_what_the_other_side_adds() {
+    let dir = TempDir::new("engine-merge-renamed-table");
+    let [b, o, t] = versions(
+        &dir,
+        "tmdl",
+        |p| {
+            pairs::table(&mut p.model, "t-notes").unwrap().name = "Remarks".into();
+            // and a new table under the old name, in the old file
+            let mut new = pairs::table(&mut p.model, "t-notes").unwrap().clone();
+            new.name = "Notes".into();
+            new.lineage_tag = Some("t-new".into());
+            new.columns[0].lineage_tag = Some("c-new".into());
+            p.model.tables.push(new);
+        },
+        |p| add_measure(p, "t-notes", "Count", "1"),
+    );
+    for (i, at) in [[&b, &o, &t], [&b, &t, &o]].into_iter().enumerate() {
+        let out = dir.join(format!("out{i}"));
+        let r = merge(at.map(PathBuf::as_path), json!({"out": out})).unwrap();
+        assert_eq!(r["clean"], true, "{r:#}");
+        let mut p = pairs::read(&out);
+        let table = pairs::table(&mut p.model, "t-notes").unwrap();
+        assert_eq!((table.name.as_str(), table.measures.len()), ("Remarks", 1));
+        let new = pairs::table(&mut p.model, "t-new").unwrap();
+        assert_eq!((new.name.as_str(), new.measures.len()), ("Notes", 0));
+        let remarks =
+            std::fs::read_to_string(out.join("Shop.SemanticModel/definition/tables/Remarks.tmdl")).unwrap();
+        assert!(remarks.contains("measure Count = 1"), "{remarks}");
+    }
+}
+
+#[test]
+fn a_page_deleted_on_one_side_and_changed_on_the_other_is_one_conflict() {
+    let dir = TempDir::new("engine-merge-page");
+    let [b, o, t] = versions(
+        &dir,
+        "tmdl",
+        |p| {
+            // the reader's page, and a page whose other side is left alone
+            p.report.pages.retain(|x| x.name != "page0" && x.name != "page1");
+            p.report.active_page = Some("page2".into());
+        },
+        |p| {
+            p.report.pages[1].visuals[0].position.x = 77.0;
+            p.report.pages[1].visuals.remove(2);
+        },
+    );
+    let pages = |out: &Path| -> Vec<String> {
+        let p = pairs::read(out);
+        // every folder is in the order, and the order names folders only
+        let order: Value = serde_json::from_slice(
+            &std::fs::read(out.join("Shop.Report/definition/pages/pages.json")).unwrap(),
+        )
+        .unwrap();
+        let names: Vec<String> = p.report.pages.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(order["pageOrder"], json!(names));
+        assert!(names.contains(&order["activePageName"].as_str().unwrap().to_string()));
+        names
+    };
+    let both = ["page1", "page2"].map(String::from).to_vec();
+    let one = vec!["page2".to_string()];
+    // (ours, theirs, on_conflict) -> the pages left
+    for (i, (x, y, on, want)) in [
+        (&o, &t, "ours", &one),
+        (&o, &t, "theirs", &both),
+        (&o, &t, "markers", &both),
+        (&t, &o, "ours", &both),
+        (&t, &o, "theirs", &one),
+        (&t, &o, "markers", &both),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = dir.join(format!("out{i}"));
+        let r = merge([&b, x, y], json!({"out": out, "on_conflict": on})).unwrap();
+        assert_eq!(r["clean"], false);
+        let [c] = r["conflicts"].as_array().unwrap().as_slice() else {
+            panic!("{r:#}");
+        };
+        assert_eq!(
+            (&c["path"], &c["property"]),
+            (&json!("page \"Page 1\""), &json!("object"))
+        );
+        let sides = if x == &o {
+            ("deleted", "changed")
+        } else {
+            ("changed", "deleted")
+        };
+        assert_eq!(
+            (c["ours"].as_str(), c["theirs"].as_str()),
+            (Some(sides.0), Some(sides.1))
+        );
+        assert_eq!(&pages(&out), want, "{i}");
+        assert!(!listed(&out).iter().any(|f| f.contains("/page0/")), "{i}");
+        // with the page, the visual the other side removed from it stays removed
+        assert!(!listed(&out).iter().any(|f| f.contains("p1v2")), "{i}");
+    }
+}
+
+#[test]
+fn what_only_the_merge_breaks_is_said_and_nothing_else() {
+    let dir = TempDir::new("engine-merge-check");
+    let broken = |p: &mut Project| add_measure(p, "t-sales", "Old error", "[Nowhere]");
+    let [b, o, t] = versions(
+        &dir,
+        "tmdl",
+        |p| {
+            // a column and a name go; a second path between two tables becomes active
+            pairs::table(&mut p.model, "t-sales")
+                .unwrap()
+                .columns
+                .retain(|c| c.name != "Cost");
+            pairs::measure(&mut p.model, "m3").unwrap().name = "Margin".into();
+            p.model.relationships[0].is_active = false;
+            p.model.relationships.push(Relationship {
+                name: "r-new".into(),
+                from_table: "Sales".into(),
+                from_column: "Qty".into(),
+                to_table: "Date".into(),
+                to_column: "Year".into(),
+                is_active: true,
+                ..Relationship::default()
+            });
+            broken(p);
+        },
+        |p| {
+            add_measure(p, "t-sales", "Spent", "SUM(Sales[Cost])");
+            add_measure(p, "t-date", "Twice", "[M3] * 2");
+        },
+    );
+    let r = merge([&b, &o, &t], json!({})).unwrap();
+    assert!(r["conflicts"].as_array().unwrap().is_empty(), "{r:#}");
+    assert_eq!(r["clean"], false, "nothing conflicts, but the model is broken");
+    let problems = r["problems"].as_array().unwrap();
+    let of = |name: &str| -> &Value {
+        problems
+            .iter()
+            .find(|p| p["object"].as_str().unwrap().contains(name))
+            .unwrap_or_else(|| panic!("nothing about {name}: {problems:#?}"))
+    };
+    assert!(of("Spent")["message"].as_str().unwrap().contains("Cost"));
+    let twice = of("Twice");
+    assert_eq!(twice["severity"], "error");
+    assert_eq!(
+        twice["renamed"],
+        json!([{"from": "measure 'Sales'[M3]", "to": "measure 'Sales'[Margin]", "by": "ours"}])
+    );
+    assert!(
+        !problems.iter().any(|p| p.to_string().contains("Nowhere")),
+        "{problems:#?}"
+    );
+    // each side sound, both of them active between Sales and Date
+    let active = |column: &'static str| {
+        move |p: &mut Project| {
+            p.model.relationships.retain(|r| r.name != "r-date");
+            p.model.relationships.push(Relationship {
+                name: format!("r-{column}"),
+                from_table: "Sales".into(),
+                from_column: column.into(),
+                to_table: "Date".into(),
+                to_column: "DateKey".into(),
+                is_active: true,
+                ..Relationship::default()
+            });
+        }
+    };
+    let dir = dir.join("active");
+    let [b, o, t] = versions(&dir, "tmsl", active("Qty"), active("Cost"));
+    let r = merge([&b, &o, &t], json!({})).unwrap();
+    assert_eq!(r["clean"], false, "{r:#}");
+    assert!(r["problems"].to_string().contains("active"), "{r:#}");
+    // and so for the one file of the model, as git's driver merges it
+    let bim = |d: &Path| d.join("Shop.SemanticModel/model.bim");
+    let one = merge([&bim(&b), &bim(&o), &bim(&t)], json!({})).unwrap();
+    assert_eq!((&one["kind"], &one["clean"]), (&json!("tmsl"), &json!(false)));
+    assert_eq!(one["problems"], r["problems"]);
+}
+
+#[test]
+fn a_project_is_written_over_ours_or_in_a_new_folder_only() {
+    let dir = TempDir::new("engine-merge-out");
+    let [b, o, t] = versions(
+        &dir,
+        "tmdl",
+        |p| add_measure(p, "t-notes", "Count", "1"),
+        |p| {
+            pairs::table(&mut p.model, "t-notes").unwrap().name = "Remarks".into();
+            p.report.pages.remove(2);
+        },
+    );
+    let local = o.join("Shop.Report/.pbi/localSettings.json");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, "{}").unwrap();
+    let before = listed(&o);
+    // tried only: the changes are listed, nothing is written
+    let r = merge([&b, &o, &t], json!({})).unwrap();
+    assert_eq!(
+        (&r["kind"], &r["clean"]),
+        (&json!("project"), &json!(true)),
+        "{r:#}"
+    );
+    let change = |f: &str| {
+        let list = r["changes"].as_array().unwrap();
+        list.iter()
+            .find(|c| c["file"].as_str().unwrap().ends_with(f))
+            .map(|c| c["change"].clone())
+    };
+    assert_eq!(change("tables/Notes.tmdl"), Some(json!("removed")));
+    assert_eq!(change("tables/Remarks.tmdl"), Some(json!("added")));
+    assert_eq!(change("pages/page2/page.json"), Some(json!("removed")));
+    assert_eq!(change("tables/Sales.tmdl"), None);
+    assert_eq!(listed(&o), before);
+    // another project's folder is refused, and left as it is
+    let theirs = listed(&t);
+    let e = merge([&b, &o, &t], json!({"out": t})).unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(listed(&t), theirs);
+    // a new folder, then ours' own, hold the same project; the machine's settings stay
+    let out = dir.join("new/folder");
+    merge([&b, &o, &t], json!({"out": out})).unwrap();
+    merge([&b, &o, &t], json!({"out": o.join("Shop.pbip")})).unwrap();
+    assert_eq!(listed(&o), listed(&out));
+    assert!(local.is_file());
+    assert!(
+        !o.join("Shop.Report/definition/pages/page2").exists(),
+        "an empty folder is left"
+    );
+    for f in listed(&out) {
+        assert_eq!(
+            std::fs::read(o.join(&f)).unwrap(),
+            std::fs::read(out.join(&f)).unwrap(),
+            "{f}"
+        );
+    }
+}
+
+#[test]
+fn files_of_other_kinds_and_other_formats() {
+    let dir = TempDir::new("engine-merge-kinds");
+    let [b, o, t] = versions(&dir, "tmdl", |_| {}, |_| {});
+    for (at, bytes) in [(&b, b"\x00\xff0"), (&o, b"\x00\xff1"), (&t, b"\x00\xff2")] {
+        let logo = at.join("Shop.Report/StaticResources/RegisteredResources/logo.png");
+        std::fs::create_dir_all(logo.parent().unwrap()).unwrap();
+        std::fs::write(&logo, bytes).unwrap();
+        std::fs::write(
+            at.join("Shop.SemanticModel/diagramLayout.json"),
+            format!("{{\"version\": \"1.1.0\", \"scrollPosition\": {}}}", bytes[2]),
+        )
+        .unwrap();
+    }
+    let out = dir.join("out");
+    let r = merge([&b, &o, &t], json!({"out": out})).unwrap();
+    let [c] = r["conflicts"].as_array().unwrap().as_slice() else {
+        panic!("the picture alone: {r:#}");
+    };
+    assert_eq!(
+        (&c["property"], &c["ours"]),
+        (&json!("file"), &json!("<3 bytes>"))
+    );
+    let logo = std::fs::read(out.join("Shop.Report/StaticResources/RegisteredResources/logo.png")).unwrap();
+    assert_eq!(logo, b"\x00\xff1", "ours");
+    // a model kept in two formats, a folder without a project
+    let bim = pairs::write(&pairs::base(), &dir.join("bim"), "tmsl");
+    let e = merge([&b, &o, &bim], json!({})).unwrap_err();
+    assert!(e.contains("TMDL") && e.contains("convert"), "{e}");
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(
+        merge([&b, &o, &empty], json!({}))
+            .unwrap_err()
+            .starts_with("theirs:")
+    );
+    assert!(merge([&b, &o, &t], json!({"on_conflict": "mine"})).is_err());
+}
+
+#[test]
+fn words_added_to_one_language_on_both_sides_merge() {
+    let dir = TempDir::new("engine-merge-culture");
+    let culture = |name: &str, words: &[&str]| {
+        let words: Vec<String> = words
+            .iter()
+            .map(|w| format!("\t\t\t    \"{w}\": {{\n\t\t\t      \"State\": \"Generated\"\n\t\t\t    }}"))
+            .collect();
+        let text = format!(
+            "cultureInfo en-US\n\n\tlinguisticMetadata =\n\t\t\t{{\n\t\t\t  \"Version\": \"1.0.0\",\n\t\t\t  \
+             \"Entities\": {{\n{}\n\t\t\t  }}\n\t\t\t}}\n\t\tcontentType: json\n",
+            words.join(",\n")
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, &text).unwrap();
+        (path, text)
+    };
+    let (base, _) = culture("base.tmdl", &["sales"]);
+    let (ours, _) = culture("ours.tmdl", &["sales", "store"]);
+    let (theirs, _) = culture("theirs.tmdl", &["sales", "budget"]);
+    let (_, want) = culture("want.tmdl", &["sales", "budget", "store"]);
+    let r = merge([&base, &ours, &theirs], json!({})).unwrap();
+    assert_eq!(
+        (&r["clean"], r["text"].as_str()),
+        (&json!(true), Some(want.as_str()))
+    );
+}
+
+#[test]
+fn a_server_merges_inside_its_workspace_and_does_not_say_where_it_is() {
+    let dir = TempDir::new("engine-merge-server");
+    let root = dir.join("root");
+    versions(
+        &root,
+        "tmdl",
+        |p| add_measure(p, "t-notes", "Count", "1"),
+        |p| add_measure(p, "t-notes", "Other", "2"),
+    );
+    let mut s = Session::server(bicraft_engine::ServerConfig::new(&root).unwrap());
+    let mut run = |more: Value| {
+        let mut p = json!({"base": "base", "ours": "ours", "theirs": "theirs"});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        s.execute("file.merge", &p)
+    };
+    let r = run(json!({"out": "merged", "report": "report.json"})).unwrap();
+    assert_eq!(
+        (&r["clean"], &r["out"], &r["report"]),
+        (&json!(true), &json!("merged"), &json!("report.json"))
+    );
+    assert!(root.join("merged/Shop.pbip").is_file());
+    let secret = root.to_string_lossy().into_owned();
+    let report = std::fs::read_to_string(root.join("report.json")).unwrap();
+    assert!(!report.contains(&*secret), "{report}");
+    for bad in [
+        json!({"out": "merged"}),
+        json!({"theirs": "nothing"}),
+        json!({"theirs": "../elsewhere"}),
+        json!({"out": dir.join("outside")}),
+    ] {
+        let e = run(bad.clone()).unwrap_err();
+        assert!(!e.contains(&*secret), "{bad}: {e}");
+    }
+    assert!(!dir.join("outside").exists());
+    // a link in a project is not followed
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("base"), root.join("theirs/Shop.Report/link")).unwrap();
+        assert!(run(json!({})).unwrap_err().contains("link"));
+    }
+}
+
+#[test]
+fn a_merge_that_does_not_read_is_never_written_over_ours() {
+    let dir = TempDir::new("engine-merge-unread");
+    // the same name for two pages, each fine on its side
+    let page = |folder: &'static str| {
+        move |p: &mut Project| {
+            let mut new = p.report.pages[0].clone();
+            new.name = folder.into();
+            p.report.pages.push(new);
+        }
+    };
+    let [b, o, t] = versions(&dir, "tmdl", page("mine"), page("yours"));
+    for (at, folder) in [(&o, "mine"), (&t, "yours")] {
+        let path = at.join(format!("Shop.Report/definition/pages/{folder}/page.json"));
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        v["name"] = json!("same");
+        std::fs::write(&path, v.to_string()).unwrap();
+    }
+    let before = listed(&o);
+    let r = merge([&b, &o, &t], json!({})).unwrap();
+    assert_eq!(r["clean"], false);
+    assert!(r["problems"].to_string().contains("does not read"), "{r:#}");
+    let e = merge([&b, &o, &t], json!({"out": o})).unwrap_err();
+    assert!(e.contains("nothing was written over ours"), "{e}");
+    assert_eq!(listed(&o), before);
+}
+
+#[test]
+fn a_legacy_report_still_opens_on_the_page_it_opened_on() {
+    let dir = TempDir::new("engine-merge-legacy-page");
+    let [b, o, t] = versions(
+        &dir,
+        "legacy",
+        |p| {
+            let mut new = p.report.pages[0].clone();
+            new.name = "mine".into();
+            for (i, v) in new.visuals.iter_mut().enumerate() {
+                v.name = format!("mine{i}");
+            }
+            p.report.pages.push(new);
+            p.report.active_page = Some("mine".into());
+        },
+        |p| {
+            p.report.pages.remove(1);
+        },
+    );
+    for (i, at) in [[&b, &o, &t], [&b, &t, &o]].into_iter().enumerate() {
+        let out = dir.join(format!("out{i}"));
+        let r = merge(at.map(PathBuf::as_path), json!({"out": out})).unwrap();
+        assert_eq!(r["clean"], true, "{r:#}");
+        let report = pairs::read(&out).report;
+        let names: Vec<&str> = report.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["page0", "page2", "mine"]);
+        assert_eq!(report.active_page.as_deref(), Some("mine"));
+    }
+}
+
+#[test]
+fn a_report_one_side_adds_never_replaces_another_projects() {
+    let dir = TempDir::new("engine-merge-added-report");
+    let [b, o, t] = versions(&dir, "tmdl", |_| {}, |_| {});
+    for at in [&b, &o] {
+        std::fs::remove_dir_all(at.join("Shop.Report")).unwrap();
+    }
+    // the folder given holds a report of that name, and no model
+    let out = dir.join("out");
+    let theirs = out.join("Shop.Report/definition/pages/pages.json");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "{}").unwrap();
+    let before = listed(&out);
+    let e = merge([&b, &o, &t], json!({"out": out})).unwrap_err();
+    assert!(
+        e.contains("already exists") && e.contains("nothing was written"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "{}");
+    assert_eq!(listed(&out), before);
+    // over ours, the report is added
+    merge([&b, &o, &t], json!({"out": o})).unwrap();
+    assert_eq!(pairs::read(&o).report.pages.len(), 3);
+}
+
+/// Another program saves ours while it is merged: its change is in the merge, not under it.
+#[test]
+fn a_merge_over_ours_waits_for_the_save_of_another_program() {
+    let dir = TempDir::new("engine-merge-lock");
+    let [b, o, t] = versions(&dir, "tmdl", |_| {}, |p| add_measure(p, "t-notes", "Count", "1"));
+    let table = o.join("Shop.SemanticModel/definition/tables/Notes.tmdl");
+    let saving = bicraft_env::files::lock(&o, bicraft_env::files::WAIT).unwrap();
+    std::thread::scope(|s| {
+        let merging = s.spawn(|| merge([&b, &o, &t], json!({"out": o})));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let text =
+            std::fs::read_to_string(b.join("Shop.SemanticModel/definition/tables/Notes.tmdl")).unwrap();
+        std::fs::write(&table, format!("/// Said by the other program\n{text}")).unwrap();
+        drop(saving);
+        merging.join().unwrap().unwrap();
+    });
+    let text = std::fs::read_to_string(&table).unwrap();
+    assert!(
+        text.contains("Said by the other program") && text.contains("measure Count"),
+        "{text}"
     );
 }

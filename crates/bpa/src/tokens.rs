@@ -167,6 +167,7 @@ pub(crate) fn tokenize(
                 }
             }
             TokenKind::Str(_) => "STRING_LITERAL",
+            TokenKind::Date(_) => "OTHER",
             TokenKind::Number(s) => {
                 if s.contains(['.', 'e', 'E']) {
                     "REAL_LITERAL"

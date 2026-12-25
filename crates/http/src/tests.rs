@@ -172,6 +172,28 @@ fn tokens_are_random_hex() {
     assert!(!same_token(&a, &b));
 }
 
+/// A connection held open for a caller known by name leaves its address its places, and still counts in
+/// the total.
+#[test]
+fn an_exempt_connection_counts_in_the_total_only() {
+    let conns = Connections::new(3, Some(1));
+    let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let held = conns.acquire(ip).unwrap();
+    assert!(conns.acquire(ip).is_none(), "the address is at its cap");
+    let exempt = conns.exempt(ip).unwrap();
+    let second = conns.acquire(ip).unwrap();
+    assert!(conns.acquire(ip).is_none(), "at its cap again");
+    let other = conns.exempt(ip).unwrap();
+    let third = conns.acquire(ip).unwrap();
+    assert!(conns.acquire("10.0.0.2".parse().unwrap()).is_none(), "the total");
+    // every connection gone, the address starts from nothing
+    drop((exempt, other));
+    drop((held, second, third));
+    assert_eq!(conns.open(), 0);
+    let _one = conns.acquire(ip).unwrap();
+    assert!(conns.acquire(ip).is_none());
+}
+
 #[test]
 fn connection_caps() {
     let conns = Connections::new(3, Some(2));
@@ -228,6 +250,44 @@ fn bodies_and_closed_peers() {
 }
 
 #[test]
+fn a_client_that_takes_an_answer_too_slowly_is_let_go() {
+    // takes some every 100 ms, within any wait for a single write
+    let slow = |grace: Duration| {
+        let (mut client, server) = pair();
+        let mut server = Conn::plain(server);
+        server.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+        server.pace.patience.grace = grace;
+        let done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            let mut some = vec![0u8; 256 * 1024];
+            while !seen.load(Ordering::SeqCst) && client.read(&mut some).is_ok_and(|n| n > 0) {
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        // what fills the system's buffers counts for nothing: only what the client takes
+        let chunk = [0u8; 1024];
+        let started = Instant::now();
+        let mut r = Ok(());
+        while r.is_ok() && started.elapsed() < Duration::from_secs(3) {
+            server.pace.sent = 0;
+            r = server.write_all(&chunk);
+        }
+        done.store(true, Ordering::SeqCst);
+        drop(server);
+        reader.join().unwrap();
+        r.map_err(|e| e.kind())
+    };
+    assert_eq!(slow(Duration::from_millis(100)), Err(io::ErrorKind::TimedOut));
+    assert_eq!(slow(Duration::from_secs(60)), Ok(()));
+    // a slow link that keeps taking is served to the end
+    let mut p = Pace::new(Patience::default());
+    p.waited = Duration::from_secs(600);
+    p.sent = 600 * p.patience.bytes_per_second;
+    assert!(!p.too_slow());
+}
+
+#[test]
 fn accept_loop_caps_and_stops() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -280,21 +340,25 @@ fn sequential_connections_do_not_wait_for_an_accept_poll() {
     });
     let (stop2, conns2) = (Arc::clone(&stop), Arc::clone(&conns));
     let t = thread::spawn(move || accept_loop(listener, &stop2, &conns2, "test-conn", &handler));
-    let rounds = 10u32;
-    let start = Instant::now();
-    for _ in 0..rounds {
+    // Polled, every round waits for most of a poll. A busy machine can hold any round up as long,
+    // not all of them: one request answered well within a poll shows the loop does not poll.
+    let mut fastest = Duration::MAX;
+    for _ in 0..40 {
+        let start = Instant::now();
         let mut s = TcpStream::connect(addr).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        fastest = fastest.min(start.elapsed());
+        if fastest < ACCEPT_POLL / 2 {
+            break;
+        }
     }
-    let took = start.elapsed();
     stop.store(true, Ordering::SeqCst);
     t.join().unwrap();
-    // polled, each round waits for most of a poll: about rounds × ACCEPT_POLL in all
     assert!(
-        took < ACCEPT_POLL * rounds / 2,
-        "{rounds} sequential requests took {took:?}"
+        fastest < ACCEPT_POLL / 2,
+        "the fastest of 40 sequential requests took {fastest:?}"
     );
 }
 

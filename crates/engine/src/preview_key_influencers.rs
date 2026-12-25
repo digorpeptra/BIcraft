@@ -215,8 +215,8 @@ pub(crate) fn report_estimates(
                 &applied.hash.to_le_bytes(),
                 &clock.to_le_bytes(),
             ]);
-            let e = match st.results.get(&key) {
-                Some(d) => d.clone(),
+            let e = match st.results.get(key) {
+                Some(d) => Value::clone(&d),
                 None if start.elapsed() < limits.budget => {
                     // this visual's share: the snapshot's budget left, at most VISUAL_BUDGET
                     let deadline = start.checked_add(limits.budget).unwrap_or_else(Instant::now).min(
@@ -230,12 +230,12 @@ pub(crate) fn report_estimates(
                     }));
                     match r {
                         Ok(Ok(e)) => {
-                            st.results.insert(key, e.clone());
+                            st.keep(s, key, &e);
                             e
                         }
                         // over the time budget: not cached, a later snapshot tries again
                         Ok(Err(e)) => e,
-                        Err(_) => json!({"status": "error", "reason": "internal error while estimating"}),
+                        Err(_) => json!({"status": "error", "reason": crate::refusal::FAULT_IN_VIEW}),
                     }
                 }
                 None => continue,
@@ -301,12 +301,12 @@ fn query(
         &base.to_le_bytes(),
         &serde_json::to_vec(&sv.fields).unwrap_or_default(),
     ]);
-    let d = match st.results.get(&key) {
-        Some(d) => d.clone(),
+    let d = match st.results.get(key) {
+        Some(d) => Value::clone(&d),
         None => {
             let d = compute_values(s, st, &sv, applied, &lim);
             if d.get("status").and_then(Value::as_str) == Some("ok") {
-                st.results.insert(key, d.clone());
+                st.keep(s, key, &d);
             }
             d
         }

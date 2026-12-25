@@ -14,8 +14,9 @@
 //!
 //! [`install`] runs on the first frame of [`crate::App`], whichever shell drives it.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use bicraft_render::font_mend;
 use egui::{FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 
 /// Font data keys.
@@ -70,25 +71,47 @@ pub fn semibold_px(size: f32) -> FontId {
     FontId::new(size, semibold())
 }
 
+/// The emoji icon font, whose full-width marks are left out ([`font_mend`]).
+#[cfg(not(target_arch = "wasm32"))]
+const ICONS: &str = "emoji-icon-font";
+
 /// The font definitions of the app.
 pub fn definitions() -> FontDefinitions {
     let mut fd = FontDefinitions::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(icons) = fd.font_data.get_mut(ICONS) {
+        // read once: the definitions are made for each window
+        static KEPT: OnceLock<Vec<u8>> = OnceLock::new();
+        let bytes = KEPT.get_or_init(|| font_mend::without_wide_forms(epaint_default_fonts::EMOJI_ICON));
+        let mut data = FontData::from_static(bytes);
+        data.tweak = icons.tweak.clone();
+        *icons = Arc::new(data);
+    }
     #[cfg(target_arch = "wasm32")]
     fd.font_data.insert(
         HACK.to_string(),
         Arc::new(FontData::from_static(epaint_default_fonts::HACK_REGULAR)),
     );
-    for (key, bytes) in [
-        (REGULAR, bicraft_render::SELAWIK_REGULAR),
-        (SEMIBOLD, bicraft_render::SELAWIK_SEMIBOLD),
-        (BOLD, bicraft_render::SELAWIK_BOLD),
-        (LIGHT, bicraft_render::SELAWIK_LIGHT),
-        (SYMBOLS, SYMBOLS_TTF),
-        (NOTO_SANS, bicraft_render::NOTO_SANS_REGULAR),
-        (NOTO_SANS_BOLD, bicraft_render::NOTO_SANS_BOLD),
-    ]
-    .into_iter()
-    .chain(NOTO_REST)
+    // Selawik's „ stands where its file says it does (read once, as above)
+    static SELAWIK: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
+    let selawik = SELAWIK.get_or_init(|| {
+        [
+            bicraft_render::SELAWIK_REGULAR,
+            bicraft_render::SELAWIK_SEMIBOLD,
+            bicraft_render::SELAWIK_BOLD,
+            bicraft_render::SELAWIK_LIGHT,
+        ]
+        .map(|face| font_mend::glyph_at_its_bearing(face, '„'))
+    });
+    let faces = [REGULAR, SEMIBOLD, BOLD, LIGHT].into_iter().zip(selawik);
+    for (key, bytes) in faces
+        .map(|(key, bytes)| (key, bytes.as_slice()))
+        .chain([
+            (SYMBOLS, SYMBOLS_TTF),
+            (NOTO_SANS, bicraft_render::NOTO_SANS_REGULAR),
+            (NOTO_SANS_BOLD, bicraft_render::NOTO_SANS_BOLD),
+        ])
+        .chain(NOTO_REST)
     {
         fd.font_data
             .insert(key.to_string(), Arc::new(FontData::from_static(bytes)));
@@ -148,7 +171,35 @@ pub fn install(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use skrifa::{FontRef, MetadataProvider};
+
     use super::*;
+
+    fn chars(font: &[u8]) -> Vec<u32> {
+        let font = FontRef::new(font).unwrap();
+        let mut chars: Vec<u32> = font.charmap().mappings().map(|(c, _)| c).collect();
+        chars.sort_unstable();
+        chars
+    }
+
+    /// The parentheses of a Japanese phrase are no icon: they come with its letters. The other
+    /// characters of the icon font stay, and a file cut short is given back.
+    #[test]
+    fn full_width_marks_come_from_no_icon_font() {
+        let icons = epaint_default_fonts::EMOJI_ICON;
+        let (all, now) = (chars(icons), chars(&font_mend::without_wide_forms(icons)));
+        let paren = u32::from('（');
+        assert!(all.contains(&paren) && !now.contains(&paren));
+        let others = |v: &[u32]| -> Vec<u32> {
+            let wide = |c: &u32| (0xFF00..=0xFFF0).contains(c);
+            v.iter().copied().filter(|c| !wide(c)).collect()
+        };
+        assert_eq!(others(&now), others(&all));
+        for cut in [0, 5, 100, 3000] {
+            assert_eq!(font_mend::without_wide_forms(&icons[..cut]), icons[..cut]);
+            assert_eq!(font_mend::glyph_at_its_bearing(&icons[..cut], 'a'), icons[..cut]);
+        }
+    }
 
     #[test]
     fn every_family_resolves_to_embedded_faces() {

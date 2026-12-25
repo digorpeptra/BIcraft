@@ -30,11 +30,18 @@ const OBJECT_BUDGET: u64 = 5_000_000;
 /// Evaluation steps allowed for one rule over all its objects.
 #[cfg(not(test))]
 const RULE_BUDGET: u64 = 100_000_000;
+/// Evaluation steps allowed for one analysis: a rule file holds thousands of rules.
+#[cfg(not(test))]
+const ANALYSIS_BUDGET: u64 = 2_000_000_000;
+/// Instructions of a regular expression that make one step.
+const REGEX_STEP: u64 = 16;
 // Smaller budgets keep the runaway-rule test fast.
 #[cfg(test)]
 const OBJECT_BUDGET: u64 = 300_000;
 #[cfg(test)]
 const RULE_BUDGET: u64 = 3_000_000;
+#[cfg(test)]
+const ANALYSIS_BUDGET: u64 = 8_000_000;
 /// Compiled regular expressions kept between evaluations (the cache is emptied beyond that).
 const MAX_CACHED_REGEXES: usize = 4096;
 
@@ -285,6 +292,7 @@ fn walk(e: &Expr) -> Vec<&Expr> {
             Expr::Tuple { items, .. } => stack.extend(items.iter().rev()),
             Expr::Number { .. }
             | Expr::Str { .. }
+            | Expr::Date { .. }
             | Expr::Bool { .. }
             | Expr::Name { .. }
             | Expr::Column { .. } => {}
@@ -320,6 +328,8 @@ impl Env {
 pub(crate) struct Interp<'a, 'm> {
     view: &'a ModelView<'m>,
     steps: u64,
+    /// The steps of the rules run so far.
+    spent: u64,
     regexes: HashMap<(String, bool), Option<Rc<Regex>>>,
     /// `DependsOn` entries per object, from the DAX parser.
     deps: HashMap<Obj, DepList>,
@@ -343,6 +353,7 @@ impl<'a, 'm> Interp<'a, 'm> {
         Interp {
             view,
             steps: 0,
+            spent: 0,
             regexes: HashMap::new(),
             deps: HashMap::new(),
             tokens: HashMap::new(),
@@ -1930,7 +1941,18 @@ impl<'a, 'm> Interp<'a, 'm> {
             })
             .clone();
         match re {
-            Some(re) => Ok(V::Bool(re.is_match(input))),
+            Some(re) => {
+                let most = OBJECT_BUDGET
+                    .saturating_sub(self.steps)
+                    .saturating_add(1)
+                    .saturating_mul(REGEX_STEP);
+                let mut left = most;
+                let found = re.is_match_within(input, &mut left);
+                self.steps = self.steps.saturating_add(most.saturating_sub(left) / REGEX_STEP);
+                found
+                    .map(V::Bool)
+                    .ok_or_else(|| "the evaluation needs more steps than allowed".into())
+            }
             None => Err(format!(
                 "the regular expression `{pattern}` uses syntax bicraft does not support"
             )),
@@ -2143,6 +2165,7 @@ pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, opts: &Options,
         status: "evaluated",
         objects: 0,
         findings: 0,
+        left_out: 0,
         reason: None,
         fix_expression: rule.fix_expression.clone(),
     };
@@ -2193,13 +2216,14 @@ pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, opts: &Options,
     interp.by_word.clear();
     let objects: Vec<Obj> = scopes.iter().flat_map(|s| view.objects(*s)).collect();
     for o in &objects {
-        if total_steps > RULE_BUDGET {
+        if total_steps > RULE_BUDGET || interp.spent > ANALYSIS_BUDGET || bicraft_env::deadline::passed() {
             errors += 1;
             first_error.get_or_insert_with(|| "the rule needs more evaluation steps than allowed".into());
             continue;
         }
         let r = interp.eval_on(&ex, *o);
         total_steps = total_steps.saturating_add(interp.steps);
+        interp.spent = interp.spent.saturating_add(interp.steps);
         match r {
             Ok(V::Bool(true)) => {
                 outcome.objects += 1;
@@ -2207,9 +2231,17 @@ pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, opts: &Options,
                     .table_of(*o)
                     .and_then(|ti| view.table(ti))
                     .map(|t| t.name.clone());
-                if matches!(o, Obj::Measure(..))
+                if matches!(o, Obj::Measure(..) | Obj::Column(..))
                     && opts.kept_for_report(&rule.id, table.as_deref().unwrap_or_default(), &view.name(*o))
                 {
+                    continue;
+                }
+                let kind = || match interp.measure_type(*o) {
+                    Ok(V::Enum(t)) => Some(t.to_string()),
+                    _ => None,
+                };
+                if rule.source == crate::DEFAULT_SOURCE && crate::sense::pointless(view, &rule.id, *o, kind) {
+                    outcome.left_out = outcome.left_out.saturating_add(1);
                     continue;
                 }
                 outcome.findings += 1;

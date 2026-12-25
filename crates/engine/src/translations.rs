@@ -73,6 +73,7 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// The `name` of an object of the model's JSON (`""`: none).
 pub(crate) fn name_of(v: &Value) -> &str {
     v.get("name").and_then(Value::as_str).unwrap_or_default()
 }
@@ -200,7 +201,7 @@ pub(crate) fn resolve(m: &SemanticModel, object: Option<&Value>) -> Result<Vec<S
     } else if has("measure") && given.len() == 1 {
         m.measure(get("measure"))
             .map(|(t, _)| t.name.clone())
-            .ok_or_else(|| format!("the model has no measure named `{}`", get("measure")))?
+            .ok_or_else(|| crate::not_found::measure(m, get("measure")))?
     } else if given.is_empty() {
         return Ok(Vec::new());
     } else {
@@ -208,7 +209,7 @@ pub(crate) fn resolve(m: &SemanticModel, object: Option<&Value>) -> Result<Vec<S
     };
     let t = m
         .table(&table_name)
-        .ok_or_else(|| format!("the model has no table named `{table_name}`"))?;
+        .ok_or_else(|| crate::not_found::table(m, &table_name))?;
     let tables: Vec<String> = m.tables.iter().map(|t| t.name.clone()).collect();
     let mut path = vec![Step {
         kind: "table",
@@ -223,7 +224,7 @@ pub(crate) fn resolve(m: &SemanticModel, object: Option<&Value>) -> Result<Vec<S
             .map(|c| c.name.clone())
             .collect();
         let name = find(&list, get("column"))
-            .ok_or_else(|| format!("no column '{}'[{}]", t.name, get("column")))?
+            .ok_or_else(|| crate::not_found::column(t, get("column")))?
             .clone();
         path.push(Step {
             kind: "column",
@@ -243,7 +244,7 @@ pub(crate) fn resolve(m: &SemanticModel, object: Option<&Value>) -> Result<Vec<S
     } else if has("hierarchy") {
         let list = names(hierarchies_of(t));
         let name = find(&list, get("hierarchy"))
-            .ok_or_else(|| format!("table `{}` has no hierarchy named `{}`", t.name, get("hierarchy")))?
+            .ok_or_else(|| crate::not_found::hierarchy(t, get("hierarchy")))?
             .clone();
         path.push(Step {
             kind: "hierarchy",
@@ -677,7 +678,7 @@ pub(crate) fn drop_dangling(m: &mut SemanticModel) -> Vec<Value> {
     out
 }
 
-fn name_str(o: &Obj) -> &str {
+pub(crate) fn name_str(o: &Obj) -> &str {
     o.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 

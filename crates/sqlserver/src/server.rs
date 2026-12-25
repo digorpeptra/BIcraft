@@ -2,7 +2,7 @@
 //! `[::1],1433`) and the SQL Server Browser lookup of a named instance's port ([MC-SQLR]:
 //! `CLNT_UCAST_INST` over UDP 1434, answered by `SVR_RESP`).
 
-use std::net::UdpSocket;
+use std::net::{ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 /// Where to connect.
@@ -140,11 +140,22 @@ pub(crate) fn instance_port_at(
             "SQL Server: the port of instance `{instance}` on `{host}` is unknown ({why}); give it as host,port"
         )
     };
+    let addrs: Vec<_> = (host, browser)
+        .to_socket_addrs()
+        .map_err(|_| {
+            format!(
+                "SQL Server: no server named `{host}` is found on the network: check the name, the connection and \
+                 the VPN{}",
+                bicraft_env::proxy::not_for(host)
+            )
+        })?
+        .collect();
+    let addrs = bicraft_data::reach::open(host, &addrs).map_err(fail)?;
     let sock = UdpSocket::bind(if host.contains(':') { "[::]:0" } else { "0.0.0.0:0" })
         .map_err(|e| fail(e.to_string()))?;
     sock.set_read_timeout(Some(timeout))
         .map_err(|e| fail(e.to_string()))?;
-    sock.connect((host, browser)).map_err(|e| fail(e.to_string()))?;
+    sock.connect(addrs.as_slice()).map_err(|e| fail(e.to_string()))?;
     let mut ask = vec![0x04];
     ask.extend_from_slice(instance.as_bytes());
     ask.push(0);

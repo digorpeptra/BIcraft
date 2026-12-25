@@ -685,6 +685,84 @@ pub struct Conn {
     tcp: TcpStream,
     /// The TLS session over `tcp`, shared with the handles [`Conn::try_clone`] gives.
     tls: Option<tls::Session>,
+    pace: Pace,
+}
+
+/// How long the client of a connection has kept its server waiting to send, and for how much. A
+/// write timeout alone bounds each wait: a client that takes a few bytes at a time would hold its
+/// connection, and the answer in memory, for as long as it likes.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    waited: Duration,
+    sent: u64,
+    patience: Patience,
+}
+
+/// How long a client may keep its server waiting to send, over a whole answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patience {
+    /// What a client may keep its server waiting whatever it takes.
+    pub grace: Duration,
+    /// Bytes a client must take for each further second it keeps its server waiting.
+    pub bytes_per_second: u64,
+}
+
+impl Default for Patience {
+    /// 30 s, then 4 KiB a second: the slowest link a report is read over.
+    fn default() -> Self {
+        Self {
+            grace: Duration::from_secs(30),
+            bytes_per_second: 4096,
+        }
+    }
+}
+
+impl Pace {
+    const fn new(patience: Patience) -> Pace {
+        Pace {
+            waited: Duration::ZERO,
+            sent: 0,
+            patience,
+        }
+    }
+
+    /// Whether the client has taken too little for the time it made the server wait.
+    fn too_slow(&self) -> bool {
+        let earned = self
+            .sent
+            .checked_div(self.patience.bytes_per_second)
+            .unwrap_or(u64::MAX);
+        self.waited.saturating_sub(self.patience.grace) > Duration::from_secs(earned)
+    }
+}
+
+/// The socket of a [`Conn`], written at the client's [`Pace`].
+struct Paced<'a> {
+    tcp: &'a mut TcpStream,
+    pace: &'a mut Pace,
+}
+
+impl Write for Paced<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let started = Instant::now();
+        let r = self.tcp.write(buf);
+        self.pace.waited = self.pace.waited.saturating_add(started.elapsed());
+        self.pace.sent = self
+            .pace
+            .sent
+            .saturating_add(r.as_ref().map_or(0, |n| len_u64(*n)));
+        if self.pace.too_slow() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client reads too slowly",
+            ));
+        }
+        r
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
 }
 
 impl std::fmt::Debug for Conn {
@@ -699,7 +777,16 @@ impl std::fmt::Debug for Conn {
 impl Conn {
     /// A plain-text connection.
     pub fn plain(tcp: TcpStream) -> Conn {
-        Conn { tcp, tls: None }
+        Conn::patient(tcp, Patience::default())
+    }
+
+    /// A plain-text connection whose client may keep the server waiting as `patience` says.
+    pub fn patient(tcp: TcpStream, patience: Patience) -> Conn {
+        Conn {
+            tcp,
+            tls: None,
+            pace: Pace::new(patience),
+        }
     }
 
     /// Whether the connection is TLS.
@@ -719,6 +806,7 @@ impl Conn {
         Ok(Conn {
             tcp: self.tcp.try_clone()?,
             tls: self.tls.clone(),
+            pace: self.pace,
         })
     }
 }
@@ -734,16 +822,24 @@ impl Read for Conn {
 
 impl Write for Conn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut tcp = Paced {
+            tcp: &mut self.tcp,
+            pace: &mut self.pace,
+        };
         match &self.tls {
-            None => self.tcp.write(buf),
-            Some(s) => tls::write(&mut tls::lock(s), &mut self.tcp, buf),
+            None => tcp.write(buf),
+            Some(s) => tls::write(&mut tls::lock(s), &mut tcp, buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        let mut tcp = Paced {
+            tcp: &mut self.tcp,
+            pace: &mut self.pace,
+        };
         match &self.tls {
-            None => self.tcp.flush(),
-            Some(s) => tls::flush(&mut tls::lock(s), &mut self.tcp),
+            None => tcp.flush(),
+            Some(s) => tls::flush(&mut tls::lock(s), &mut tcp),
         }
     }
 }
@@ -1170,6 +1266,20 @@ impl Connections {
         self.total.load(Ordering::SeqCst)
     }
 
+    /// Stops counting one open connection of `ip` for its address, not in the total: a connection
+    /// held open for a caller known by name, and counted for that caller.
+    pub fn exempt(self: &Arc<Self>, ip: IpAddr) -> Option<Exempt> {
+        self.max_per_ip?;
+        let ip = peer_key(ip);
+        let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.get_mut(&ip)?;
+        *n = n.saturating_sub(1);
+        Some(Exempt {
+            conns: Arc::clone(self),
+            ip,
+        })
+    }
+
     /// Takes a slot for a connection from `ip` (counted under its [`peer_key`]); `None` when a
     /// cap is reached.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
@@ -1189,6 +1299,21 @@ impl Connections {
             conns: Arc::clone(self),
             ip,
         })
+    }
+}
+
+/// A connection its address is not counted for while this lives ([`Connections::exempt`]).
+pub struct Exempt {
+    conns: Arc<Connections>,
+    ip: IpAddr,
+}
+
+impl Drop for Exempt {
+    fn drop(&mut self) {
+        // (its guard releases the count again: over the cap for an instant at most)
+        let mut map = self.conns.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(self.ip).or_insert(0);
+        *n = n.saturating_add(1);
     }
 }
 
@@ -1342,8 +1467,8 @@ fn reject_busy(mut stream: TcpStream) {
         &mut stream,
         Status::Unavailable,
         "text/plain; charset=utf-8",
-        &[],
-        b"busy\n",
+        &[("Retry-After", "1")],
+        b"busy: too many connections, try again in a moment\n",
     );
     let _ = stream.shutdown(Shutdown::Both);
 }

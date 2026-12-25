@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use super::filter;
 use super::object::{Dict, Lexer, Obj, Tok, get, next_object};
@@ -80,9 +81,15 @@ impl<'a> Doc<'a> {
         Ok(doc)
     }
 
-    /// Counts work against the cap.
+    /// Counts work against the cap, and looks at the clock now and then.
     pub(crate) fn tick(&mut self, n: u64) -> R<()> {
+        let before = self.work;
         self.work = self.work.saturating_add(n);
+        if before >> 12 != self.work >> 12 && self.caps.deadline.is_some_and(|d| Instant::now() > d) {
+            return Err(PdfError::Limit(
+                "reading the PDF takes longer than the evaluation may".into(),
+            ));
+        }
         if self.work > self.caps.max_ops {
             return Err(PdfError::Limit(format!(
                 "reading the PDF takes more than {} steps",

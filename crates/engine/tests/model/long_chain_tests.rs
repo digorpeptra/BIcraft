@@ -1,4 +1,4 @@
-//! Chains of thousands of sums or products (G317): evaluated from left to right in every way the
+//! Chains of thousands of operators (G317): evaluated from left to right in every way the
 //! evaluator has (a value, a block of rows, a filter, a measure per cell), with the rounding of
 //! the same operators written as short chains.
 
@@ -105,11 +105,16 @@ fn a_long_chain_gives_the_value_of_its_short_steps() {
         })
         .collect();
     let small: Vec<String> = (0..2999).map(|i| format!("0.0{}", i % 89 + 1)).collect();
-    let queries: [(&str, String, String); 5] = [
+    let queries: [(&str, String, String); 7] = [
         (
             "products",
             row(chain(&near_one, &["*", "/", "*"])),
             row(in_steps(&near_one, &["*", "/", "*"])),
+        ),
+        (
+            "powers",
+            row(chain(&near_one, &["^"])),
+            row(in_steps(&near_one, &["^"])),
         ),
         (
             "rows",
@@ -130,6 +135,14 @@ fn a_long_chain_gives_the_value_of_its_short_steps() {
             "calculate",
             where_(chain(&small, &["+", "-", "+"])),
             where_(format!("({})", in_steps(&small, &["+", "-", "+"]))),
+        ),
+        (
+            "comparisons",
+            row(format!(
+                "1 = 2 = {}",
+                chain(&vec!["TRUE".to_string(); 3000], &["=", "<>"])
+            )),
+            row("TRUE".into()),
         ),
     ];
     for (what, long, short) in queries {
@@ -152,6 +165,47 @@ fn a_long_chain_of_whole_numbers_keeps_its_last_digits() {
         ),
     );
     assert_eq!(r[0]["[x]"], "9007199254741003");
+}
+
+/// The type of a sum is told whatever its length: whole numbers make a whole number, and one decimal
+/// number makes all of it decimal, its last digits those of a double.
+#[test]
+fn a_sum_has_the_type_of_its_operands_whatever_its_length() {
+    let mut s = shop();
+    let ones = |n: usize| chain(&vec!["1".to_string(); n], &["+"]);
+    for n in [3, 9, 10, 60, 128, 129, 400] {
+        let whole = rows(&mut s, &format!("EVALUATE ROW(\"x\", {})", ones(n)));
+        assert_eq!(whole[0]["[x]"], json!(n), "{n} ones");
+        // 0.5 + 0.5 is a decimal number, though it shows no decimals
+        let q = format!(
+            "EVALUATE ROW(\"x\", (0.5 + 0.5) + {} + 9007199254740993)",
+            ones(n)
+        );
+        let want = 1.0 + n as f64 + 9_007_199_254_740_992.0;
+        assert_eq!(
+            rows(&mut s, &q)[0]["[x]"],
+            json!(want),
+            "a half twice and {n} ones"
+        );
+    }
+}
+
+/// Measures of many operands that name one another: the type of each is told once, not once for each
+/// way down to it (this test would not end).
+#[test]
+fn the_type_of_measures_of_measures_is_told_once() {
+    let mut s = shop();
+    let measure = |name: &str, of: &str| {
+        let body = chain(&vec![of.to_string(); 3000], &["+"]);
+        format!("MEASURE Sales[{name}] = {body} ")
+    };
+    let q = format!(
+        "DEFINE {}{}{} EVALUATE ROW(\"x\", IF(COUNTROWS(Sales) < 0, [C], 7))",
+        measure("A", "COUNTROWS(Sales)"),
+        measure("B", "[A]"),
+        measure("C", "[B]")
+    );
+    assert_eq!(rows(&mut s, &q)[0]["[x]"].as_f64(), Some(7.0));
 }
 
 /// A measure with such a chain is kept, evaluated and refreshed like another.

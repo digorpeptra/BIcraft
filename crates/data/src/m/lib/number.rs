@@ -4,6 +4,7 @@
 
 use super::{
     Builtin, arg, b, conv_err, culture_arg, decimal_precision, number, opt_num, opt_number, opt_text,
+    text_read,
 };
 use crate::m::convert::{self, apply_facet};
 use crate::m::decimal::Dec;
@@ -56,7 +57,8 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Value.Compare", 2, 3, value_compare),
 ];
 
-fn map(a: &[Value], f: impl FnOnce(f64) -> f64) -> Res<Value> {
+/// `f` of the number given, null of null.
+pub(super) fn map(a: &[Value], f: impl FnOnce(f64) -> f64) -> Res<Value> {
     Ok(match opt_number(arg(a, 0))? {
         None => Value::Null,
         Some(n) => Value::num(f(n)),
@@ -434,7 +436,7 @@ fn logical_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn logical_from_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    match opt_text(arg(a, 0))? {
+    match text_read(arg(a, 0))? {
         None => Ok(Value::Null),
         Some(t) => match crate::value::parse_bool(t.trim()) {
             Some(b) => Ok(Value::Logical(b)),

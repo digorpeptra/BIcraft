@@ -23,6 +23,8 @@ Since 2026-12-23 the histogram and box plot are 1.7.0.0, the bullet chart and th
 "Axes, plot area and borders" below (G151). The versions before them, of the same day, added the
 Style card's reading direction ([community-visuals.md](../community-visuals.md#reading-direction), G274);
 unset, they draw as before.
+Since 1.11.0.0 (histogram, box plot) and 1.12.0.0 (bullet, dumbbell; 2026-12-24) what the visual leaves out is said on a
+line under the drawing ([drawing-limits.md](../drawing-limits.md), G462, G110).
 Since 1.10.0.0 (histogram, box plot) and 1.11.0.0 (bullet, dumbbell) a row's value is written with its own
 dynamic format ([community-visuals.md](../community-visuals.md#dynamic-format-strings-2026-12-23), G345).
 
@@ -33,10 +35,14 @@ dynamic format ([community-visuals.md](../community-visuals.md#dynamic-format-st
 | `box_plot` | BIcraft Box Plot | `bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A` | `category` (Grouping, 1): one box per value; `sample` (Grouping, 1): the items whose values make the distribution; `value` (Measure, 1) |
 | `dumbbell` | BIcraft Dumbbell | `bicraftDumbbell6F1A8C3E9D2B7F4A0C5E` | `category` (Grouping, 1); `start` (Measure, 1); `end` (Measure, 1); `tooltips` (Measure, 5, since 1.6.0.0) |
 
+The histogram and box plot 1.10.0.0, the bullet and dumbbell 1.11.0.0 also hold G151's second step (2026-12-23): the
+dumbbell's legend has a title and the visual's sides; the bullet and dumbbell name their Tooltips well in
+`tooltips.roles`; the others change only in what they bundle.
+
 Since 2026-12-03 all four are 1.4.1.0: only the shared reader of a measure's row colours they
 bundle moved to the runtime, for the chart pack's fx (G151); nothing they draw changed.
 On 2026-12-23 the dumbbell is 1.10.0.0: a legend too long for its row scrolls and says how many entries
-are out of view (G315); the histogram and box plot 1.8.1.0 and the bullet chart 1.9.1.0 change only the
+are out of view (G315); the histogram and box plot 1.9.0.0 and the bullet chart 1.10.0.0 change only the
 shared code they bundle.
 The bullet chart is version 1.3.5.0, the histogram and box plot 1.3.6.0, the dumbbell 1.3.8.0
 (2026-12-02: every number in French marks, below; the histogram and box plot's 1.3.5.0, 2026-12-02: the
@@ -66,9 +72,9 @@ rasterized at 20 × 20 into `assets/icon.png` (docs/community-visuals.md "Icons"
 | kind | Categorical mapping |
 |---|---|
 | `histogram` | categories: `values` (top 30,000: each distinct value one row); values: `frequency` |
-| `bullet` | categories: `category` (top 100); values: `value`, `target`, `bands`, `maximum`, `tooltips` |
+| `bullet` | categories: `category` (top 30,000; 100 before 1.12.0.0); values: `value`, `target`, `bands`, `maximum`, `tooltips` |
 | `box_plot` | categories: `category` and `sample` (top 30,000 rows); values: `value` |
-| `dumbbell` | categories: `category` (top 200); values: `start`, `end`, `tooltips` |
+| `dumbbell` | categories: `category` (top 30,000; 200 before 1.12.0.0); values: `start`, `end`, `tooltips` |
 
 A histogram over a column without a frequency counts each distinct value once: bind a count
 measure (`COUNTROWS`) to `frequency` to count rows.
@@ -115,7 +121,8 @@ as before:
 | `colors.grid` | colour | the look's | all four (new on the bullet) |
 | `plotArea.color`, `plotArea.transparency` | colour, 0–100 % | none, 0 | all four (not the slope chart) |
 | `outline.show`, `outline.color`, `outline.width` | bool, colour, 0.5–10 px: the bars' border | false, the look's label ink, 1 | histogram, bullet |
-| `legend.position` | `Top`, `Bottom` | `Top` | dumbbell (not the slope chart) |
+| `legend.position` | `Top`, `Bottom`, `Left`, `Right` (the sides since 1.11.0.0) | `Top` | dumbbell (not the slope chart) |
+| `legend.showTitle`, `legend.titleText` | bool, text of at most 200 characters (since 1.11.0.0) | false, none | dumbbell (not the slope chart) |
 
 The axis titles are the X axis and Y axis text cards' (`categoryAxis.showAxisTitle`,
 `valueAxis.showAxisTitle` and their fonts): the fields' names, the category axis's along the names
@@ -183,7 +190,7 @@ stay inside the visual and one that would come within 4 px of the previous one i
 The rows with a number in `values` and, when `frequency` is bound, a positive frequency (else a
 weight of 1). With `bins.size` > 0, bins of that width start at the largest multiple of it not
 above the smallest value, `floor((max − start) / size) + 1` of them (each `[from, to)`); more than
-200 are widened to 200 over the same range. Else `bins.count` bins of equal width from the
+200 are widened to 200 over the same range, which the visual says since 1.11.0.0. Else `bins.count` bins of equal width from the
 smallest value to the largest (the largest in the last bin); a single distinct value gets one bin
 of width 1 around it. A bin's count is the sum of its weights.
 
@@ -205,7 +212,8 @@ count a bin of that width would hold); the y scale covers it.
 
 ### Bullet chart
 
-One row per category (at most 100; without a category, one row). Band thresholds: the `bands`
+One row per category (at most 100, and as many as get 3 px of height; since 1.12.0.0 the others are counted under
+the drawing; without a category, one row). Band thresholds: the `bands`
 fields (sorted), else `bands.first/second/third` percent of the row's target (none without a
 target). One scale for every row, from 0 (or the smallest value) to the largest value, target,
 threshold or maximum, nice. In each row (height 70% of its share, at most 32 px): the bands from
@@ -281,10 +289,10 @@ What each one does, and where BIcraft's renderer stands:
 ### Box plot
 
 The rows with a number in `value`, grouped by the `category` value (first appearance order, at
-most 100 boxes; without a category, one box). For each box, the sorted values give the quartiles
+most 100 boxes, the categories without one counted under the drawing since 1.11.0.0; without a category, one box). For each box, the sorted values give the quartiles
 by linear interpolation between order statistics (`h = (n − 1) p`, Excel's QUARTILE.INC); the
 whiskers end at the furthest values within 1.5 IQR of the box (Tukey's fences); values beyond
-are outliers (at most 500 drawn per box); the mean is the arithmetic mean. The y scale covers the
+are outliers (at most 500 drawn per box, the others counted the same way); the mean is the arithmetic mean. The y scale covers the
 whiskers, the mean (when shown) and the outliers (when shown), nice. Each box is half its band (at
 most 48 px), filled at opacity 0.3 with an outline, a 2 px median line, whisker stems and caps,
 the mean as a dark dot, outliers as dots at opacity 0.6; category names below. With
@@ -315,7 +323,8 @@ spread (σ = 0) give no curve. The estimate costs a pass over the values per poi
 
 ### Dumbbell and slope chart
 
-One row per category (at most 200). As a dumbbell: a legend row (the two field names and
+One row per category (at most 200, and as many as get 3 px of height; since 1.12.0.0 the others are counted under the
+drawing). As a dumbbell: a legend row (the two field names and
 colours), one row per category with a 2 px line between its two values and a dot at each (radius
 30% of the row, 2–6 px), the smaller value's label on the left of its dot and the larger's on
 the right, vertical gridlines at the ticks, the scale (not from zero) on the x axis, category

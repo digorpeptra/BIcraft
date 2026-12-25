@@ -185,6 +185,8 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let frames = frame_cases(&all);
     all.extend(frames);
     all.extend(legend_cases());
+    let placed = placed_legend_cases(&all);
+    all.extend(placed);
     all
 }
 
@@ -321,6 +323,205 @@ fn frame_cases(
         (name, *kind, input, w, h)
     })
     .collect()
+}
+
+/// Copies of cases with a titled legend at each place (G151): a name, the case it copies, the
+/// place, the title's text and the options and text settings added.
+fn placed_legend_cases(
+    base: &[(&'static str, &'static str, Value, f64, f64)],
+) -> Vec<(&'static str, &'static str, Value, f64, f64)> {
+    let none = json!({});
+    let big = json!({"legend": {"size": 14, "color": "#7A7B7C", "italic": true}});
+    let minimal = json!({"stylePreset": "minimal"});
+    let ends = json!({"endLabels": false});
+    let turned = json!({"styleDirection": "rtl"});
+    [
+        ("legend_top_mekko", "mekko_basic", "Top", "", &none, &none),
+        // its entries scroll after the title
+        ("legend_top_scrolled", "legend_scrolled", "Top", "", &none, &none),
+        (
+            "legend_bottom_scrolled_turned",
+            "legend_scrolled",
+            "Bottom",
+            "My products",
+            &turned,
+            &none,
+        ),
+        ("legend_left_mekko", "mekko_basic", "Left", "", &none, &none),
+        (
+            "legend_right_mekko",
+            "mekko_basic",
+            "Right",
+            "My products",
+            &none,
+            &big,
+        ),
+        // the side named stays that side when the visual is read from the right
+        (
+            "legend_left_mekko_turned",
+            "mekko_basic",
+            "Left",
+            "",
+            &turned,
+            &none,
+        ),
+        (
+            "legend_bottom_scatter",
+            "scatter_basic",
+            "Bottom",
+            "",
+            &none,
+            &big,
+        ),
+        ("legend_left_scatter", "scatter_basic", "Left", "", &none, &big),
+        (
+            "legend_right_scatter",
+            "scatter_basic",
+            "Right",
+            "",
+            &minimal,
+            &none,
+        ),
+        ("legend_top_line", "line_dates", "Top", "", &ends, &none),
+        ("legend_left_line", "line_dates", "Left", "", &ends, &none),
+        (
+            "legend_right_line",
+            "line_dates",
+            "Right",
+            "A long title for so few series",
+            &ends,
+            &none,
+        ),
+        ("legend_top_venn", "venn_three", "Top", "", &none, &none),
+        ("legend_left_venn", "venn_three", "Left", "", &none, &none),
+        ("legend_right_venn", "venn_four", "Right", "", &none, &big),
+        ("legend_top_calendar", "calendar_months", "Top", "", &none, &none),
+        (
+            "legend_left_calendar",
+            "calendar_months",
+            "Left",
+            "",
+            &none,
+            &none,
+        ),
+        (
+            "legend_right_calendar",
+            "calendar_months",
+            "Right",
+            "",
+            &none,
+            &big,
+        ),
+        // no room for the scale at the side: a row above the days
+        (
+            "legend_left_calendar_short",
+            "calendar_months",
+            "Left",
+            "",
+            &none,
+            &big,
+        ),
+        (
+            "legend_left_calendar_minimal",
+            "calendar_months",
+            "Left",
+            "",
+            &minimal,
+            &none,
+        ),
+        (
+            "legend_right_calendar_minimal",
+            "calendar_months",
+            "Right",
+            "",
+            &minimal,
+            &none,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, from, place, title, options, text)| {
+        let (_, kind, input, w, h) = base.iter().find(|c| c.0 == from).unwrap();
+        let mut input = input.clone();
+        if !input["options"].is_object() {
+            input["options"] = json!({});
+        }
+        for (k, v) in options.as_object().unwrap() {
+            input["options"][k.as_str()] = v.clone();
+        }
+        input["options"]["legendPosition"] = json!(place);
+        input["options"]["legendTitleShow"] = json!(true);
+        input["options"]["legendTitle"] = json!(title);
+        input["text"] = text.clone();
+        input["names"] = json!(["First", "Second", "Third", "Fourth"]);
+        let h = if name.ends_with("_short") {
+            *h
+        } else {
+            h.max(260.0)
+        };
+        (name, *kind, input, *w, h)
+    })
+    .collect()
+}
+
+/// A legend at the left or right stands beside every mark with its title, one at the top has its
+/// title before its items; its title is the text set, else its field's name (G151).
+#[test]
+fn a_legend_takes_its_title_and_the_visuals_sides() {
+    let mut errors = Vec::new();
+    for (name, _, input, ..) in placed_legend_cases(&cases()) {
+        let out = case(name).json();
+        let l = out["prims"].as_array().unwrap();
+        // from its left edge to its right one
+        let span = |p: &Value| {
+            let n = |k: &str| p[k].as_f64();
+            if let (Some(x), Some(w)) = (n("x"), n("w")) {
+                return (x, x + w);
+            }
+            if let (Some(c), Some(r)) = (n("cx"), n("r")) {
+                return (c - r, c + r);
+            }
+            let xs = p["points"].as_array().into_iter().flatten();
+            xs.filter_map(|q| q[0].as_f64())
+                .fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)))
+        };
+        let marks = out["hits"].as_array().unwrap().iter();
+        let marks: Vec<(f64, f64)> = marks
+            .map(|h| &l[usize::try_from(h["prim"].as_u64().unwrap()).unwrap()])
+            .filter(|p| p["t"] != "text")
+            .map(span)
+            .collect();
+        let start = marks.iter().fold(f64::MAX, |a, m| a.min(m.0));
+        let end = marks.iter().fold(f64::MIN, |a, m| a.max(m.1));
+        let own = input["options"]["legendTitle"].as_str().unwrap();
+        let want = if own.is_empty() { "Second" } else { own };
+        let title = l.iter().find(|p| {
+            let s = p["text"].as_str().unwrap_or("-");
+            p["weight"] == 600 && want.starts_with(s.trim_end_matches('…'))
+        });
+        let Some(x) = title.and_then(|p| p["x"].as_f64()) else {
+            errors.push(format!("{name}: no title {want:?}"));
+            continue;
+        };
+        let ok = match input["options"]["legendPosition"].as_str().unwrap() {
+            _ if name.ends_with("_short") => l.iter().any(|p| p["text"] == "16" && p["x"].as_f64() > Some(x)),
+            "Left" => x < start && end - start > 40.0,
+            "Right" => x > end && end - start > 40.0,
+            // read from the right, its items are at its left
+            _ => l
+                .iter()
+                .filter(|p| p["t"] == "text" && p["y"] == title.unwrap()["y"])
+                .any(|p| match name.ends_with("_turned") {
+                    true => p["x"].as_f64() < Some(x),
+                    false => p["x"].as_f64() > Some(x),
+                }),
+        };
+        if !ok {
+            errors.push(format!(
+                "{name}: the title at {x}, the marks from {start} to {end}"
+            ));
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("; "));
 }
 
 /// The Marimekko and the Line / Area+ title their axes with their fields' names, the calendar
@@ -1830,7 +2031,7 @@ fn line_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
 }
 
 fn golden_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/report/chart_pack_golden.json")
+    Path::new(crate::ENGINE).join("tests/report/chart_pack_golden.json")
 }
 
 /// The golden file's text: one primitive or hit per line, so a change shows as a short diff.
@@ -1920,6 +2121,17 @@ pub(crate) fn same(a: &Value, b: &Value, at: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a drawing holds no mark: nothing, or only its card and the words that say so.
+pub(crate) fn draws_nothing(prims: &Value) -> bool {
+    let bare = |p: &Value| {
+        p["role"] == "card"
+            || p["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("No") && t.ends_with("to draw."))
+    };
+    prims.as_array().unwrap().iter().all(bare)
+}
+
 #[test]
 fn the_rust_layouts_match_the_golden_file() {
     let got = rust_results();
@@ -1936,8 +2148,8 @@ fn the_rust_layouts_match_the_golden_file() {
     for (name, v) in &got {
         let n = v["prims"].as_array().unwrap().len();
         assert_eq!(
-            n == 0,
-            name.starts_with("empty") || name == "org_tiny",
+            draws_nothing(&v["prims"]),
+            name.starts_with("empty") || name == "org_tiny" || name == "mekko_zero",
             "{name}: {n} primitives"
         );
         // every hit names a drawn primitive
@@ -3018,9 +3230,20 @@ pub(crate) fn package_json(guid: &str, bytes: &[u8]) -> Value {
 }
 
 #[test]
+fn a_visual_with_a_tooltips_well_gives_it_to_the_default_tooltip() {
+    for d in VISUALS {
+        let caps = bicraft_engine::chart_pack::capabilities(d);
+        let well = d.roles.iter().any(|r| r.name == "tooltips");
+        assert_eq!(caps["tooltips"]["supportedTypes"]["canvas"], true, "{}", d.kind);
+        assert_eq!(caps["tooltips"]["roles"].is_array(), well, "{}", d.kind);
+    }
+}
+
+/// Each package's capabilities follow the public API's schema.
+#[test]
 fn the_packages_capabilities_follow_the_api_schema() {
-    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/report/powerbi-visuals-api/schema.capabilities.json");
+    let schema_path =
+        Path::new(crate::ENGINE).join("tests/report/powerbi-visuals-api/schema.capabilities.json");
     let schema: Value = serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
     for d in VISUALS {
         let pkg = package_json(d.guid, &package_bytes(d).unwrap());
@@ -3643,6 +3866,7 @@ fn the_tooltips_well_adds_its_fields_to_the_tooltips() {
     let o = bicraft_render::RenderOptions {
         system_fonts: false,
         hits: true,
+        raw: true,
         ..bicraft_render::RenderOptions::default()
     };
     let hits = bicraft_render::render_page(

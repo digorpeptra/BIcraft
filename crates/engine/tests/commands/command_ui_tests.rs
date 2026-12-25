@@ -469,7 +469,7 @@ fn rows() -> Vec<String> {
 
 #[test]
 fn the_placement_doc_matches_the_registry() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/commands-ui.md");
+    let path = std::path::Path::new(crate::ENGINE).join("../../docs/commands-ui.md");
     let text = std::fs::read_to_string(&path).unwrap();
     let got: Vec<String> = text
         .lines()
@@ -547,4 +547,15 @@ fn declared_defaults_fit_their_kind_and_the_params_doc() {
         .cloned()
         .unwrap_or_default();
     assert_eq!(save["form"][0]["default"], json!(true), "{save}");
+}
+
+/// A line continuation lost when a description was joined left runs of spaces in the sentence that
+/// people and agents read (G598).
+#[test]
+fn a_commands_description_is_one_text() {
+    for c in COMMANDS {
+        for text in [c.label, c.params] {
+            assert!(!text.contains("  ") && !text.contains('\n'), "{}: {text}", c.id);
+        }
+    }
 }

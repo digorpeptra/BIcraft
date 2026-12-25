@@ -142,6 +142,11 @@ impl SignIns {
         }
     }
 
+    /// Where the user's secrets are kept.
+    pub(crate) fn store(&self) -> Arc<dyn TokenStore> {
+        Arc::clone(&self.store)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         match self.inner.lock() {
             Ok(g) => g,

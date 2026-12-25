@@ -15,8 +15,10 @@ use bicraft_report::{Report, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::bound_values::object_entry;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::report::{page_at_mut, page_index, parts, visual_index};
+use crate::rich::lit_text;
 
 /// Largest map file accepted.
 pub const MAX_MAP_BYTES: usize = 16 << 20;
@@ -349,39 +351,19 @@ pub fn parse_map(bytes: &[u8]) -> Result<GeoMap, String> {
 // The visual's map reference
 // ---------------------------------------------------------------------------------------------
 
-fn props<'a>(v: &'a Visual, object: &str) -> Option<&'a Map<String, Value>> {
-    v.visual_extra
-        .get("objects")?
-        .get(object)?
-        .as_array()?
-        .iter()
-        .find(|e| e.get("selector").is_none_or(Value::is_null))?
-        .get("properties")?
-        .as_object()
-}
-
-fn lit_str(v: Option<&Value>) -> Option<String> {
-    let s = v?.get("expr")?.get("Literal")?.get("Value")?.as_str()?;
-    Some(
-        s.strip_prefix('\'')
-            .and_then(|x| x.strip_suffix('\''))
-            .map_or_else(|| s.to_string(), |x| x.replace("''", "'")),
-    )
-}
-
 fn lit_num(v: Option<&Value>) -> Option<f64> {
-    let s = lit_str(v)?;
+    let s = lit_text(v)?;
     let s = s.trim_end_matches(['D', 'L', 'M']);
     s.parse::<f64>().ok().filter(|x| x.is_finite())
 }
 
 fn lit_color(v: Option<&Value>) -> Option<String> {
-    lit_str(v?.get("solid")?.get("color"))
+    lit_text(v?.get("solid")?.get("color"))
 }
 
 /// The custom map item a shape map names (`shape.map.geoJson.content`), with its file name.
 fn custom_item(v: &Visual) -> Option<(String, String)> {
-    let gj = props(v, "shape")?.get("map")?.get("geoJson")?;
+    let gj = object_entry(v, "shape", None)?.get("map")?.get("geoJson")?;
     let item = gj
         .get("content")?
         .get("expr")?
@@ -389,7 +371,7 @@ fn custom_item(v: &Visual) -> Option<(String, String)> {
         .get("ItemName")?
         .as_str()?
         .to_string();
-    let name = lit_str(gj.get("name")).unwrap_or_else(|| item.clone());
+    let name = lit_text(gj.get("name")).unwrap_or_else(|| item.clone());
     Some((item, name))
 }
 
@@ -429,14 +411,8 @@ type Cached = (usize, u64, Arc<Result<GeoMap, String>>);
 static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
 const CACHE_SIZE: usize = 4;
 
-fn fnv64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 fn decoded(bytes: &[u8]) -> Arc<Result<GeoMap, String>> {
-    let key = (bytes.len(), fnv64(bytes));
+    let key = (bytes.len(), bicraft_env::files::fnv(bytes));
     {
         let c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, _, m)) = c.iter().find(|(l, h, _)| (*l, *h) == key) {
@@ -495,15 +471,15 @@ pub(crate) fn snapshot(r: &Report, v: &Visual) -> Option<Value> {
         return None;
     }
     let mut o = Map::new();
-    let shape = props(v, "shape");
+    let shape = object_entry(v, "shape", None);
     let projection =
-        lit_str(shape.and_then(|p| p.get("projectionEnum"))).unwrap_or_else(|| "mercator".into());
+        lit_text(shape.and_then(|p| p.get("projectionEnum"))).unwrap_or_else(|| "mercator".into());
     o.insert("projection".into(), json!(projection));
     // Zoom › Auto zoom (theme schema: "zoom in on shapes with available data")
-    if let Some(z) = lit_str(props(v, "zoom").and_then(|p| p.get("autoZoom"))) {
+    if let Some(z) = lit_text(object_entry(v, "zoom", None).and_then(|p| p.get("autoZoom"))) {
         o.insert("auto_zoom".into(), json!(z == "true"));
     }
-    if let Some(dc) = props(v, "defaultColors") {
+    if let Some(dc) = object_entry(v, "defaultColors", None) {
         if let Some(c) = lit_color(dc.get("defaultColor")) {
             o.insert("default_color".into(), json!(c));
         }
@@ -513,7 +489,7 @@ pub(crate) fn snapshot(r: &Report, v: &Visual) -> Option<Value> {
         if let Some(w) = lit_num(dc.get("borderThickness")) {
             o.insert("border_width".into(), json!(w.clamp(0.0, 20.0)));
         }
-        if let Some(b) = lit_str(dc.get("defaultShow")) {
+        if let Some(b) = lit_text(dc.get("defaultShow")) {
             o.insert("show_blank".into(), json!(b == "true"));
         }
     }
@@ -546,8 +522,8 @@ pub(crate) fn snapshot(r: &Report, v: &Visual) -> Option<Value> {
             }
         }
         None => {
-            let url = lit_str(shape.and_then(|p| p.get("mapUrl"))).filter(|u| !u.is_empty());
-            let by_url = lit_str(shape.and_then(|p| p.get("datasourceType"))).as_deref() == Some("url");
+            let url = lit_text(shape.and_then(|p| p.get("mapUrl"))).filter(|u| !u.is_empty());
+            let by_url = lit_text(shape.and_then(|p| p.get("datasourceType"))).as_deref() == Some("url");
             if by_url || url.is_some() {
                 o.insert("source".into(), json!("url"));
             } else {
@@ -778,22 +754,8 @@ pub fn regions_topojson(key: &str, level: Option<u8>) -> Result<(Vec<u8>, String
     ))
 }
 
-/// `shape_map.set_map {page, visual, path? | data? | builtin?, country?, level?, key?, name?,
-/// remove?}`.
-pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(
-        p,
-        &[
-            "page", "visual", "path", "data", "builtin", "country", "level", "key", "name", "remove",
-        ],
-    )?;
-    let page_key = str_param(p, "page")?;
-    let visual = str_param(p, "visual")?;
-    let remove = opt_bool(p, "remove")?.unwrap_or(false);
-    let name = opt_str(p, "name")?;
-    if name.is_some_and(|n| n.chars().count() > MAX_NAME) {
-        return Err(format!("`name` is longer than {MAX_NAME} characters"));
-    }
+/// The map `path`, `data` or `builtin` (with its `country` and `level`) name, with its file name.
+fn chosen_map(p: &Value) -> Result<Option<(Vec<u8>, String)>, String> {
     let builtin = opt_str(p, "builtin")?.filter(|b| !b.trim().is_empty());
     let country = opt_str(p, "country")?.filter(|c| !c.trim().is_empty());
     let level = match p.get("level") {
@@ -811,11 +773,7 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
             "`country` and `level` go with `builtin: {COUNTRY_REGIONS}`"
         ));
     }
-    let key = opt_str(p, "key")?.map(str::trim).filter(|k| !k.is_empty());
-    if key.is_some() && remove {
-        return Err("give `key` with a map, not with `remove`".into());
-    }
-    let file = match (builtin, map_param(p)?) {
+    Ok(match (builtin, map_param(p)?) {
         (Some(_), Some(_)) => return Err("give `builtin`, `path` or `data`, not several".into()),
         (Some(b), None) if b.trim().eq_ignore_ascii_case(WORLD_COUNTRIES) => {
             Some((world_topojson(), WORLD_COUNTRIES_FILE.to_string()))
@@ -832,13 +790,93 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
             ));
         }
         (None, f) => f,
+    })
+}
+
+/// The shape map `visual` names on `page`: their places, and the visual.
+fn shape_map_of<'a>(r: &'a Report, page: &str, visual: &str) -> Result<(usize, usize, &'a Visual), String> {
+    let pi = page_index(r, page)?;
+    let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+    let vi = visual_index(page, visual)?;
+    let v = page
+        .visuals
+        .get(vi)
+        .ok_or("internal: visual index out of range")?;
+    if !v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("shapeMap"))
+    {
+        return Err(format!(
+            "visual `{visual}` is a {}, not a shape map",
+            v.visual_type.as_deref().unwrap_or("group")
+        ));
+    }
+    Ok((pi, vi, v))
+}
+
+/// `shape_map.properties {page, visual, path? | data? | builtin?, country?, level?}`: what the
+/// areas of a map can be matched by, before it is added to the visual (without a map: those of the
+/// one it has).
+pub(crate) fn map_properties(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &["page", "visual", "path", "data", "builtin", "country", "level"],
+    )?;
+    let chosen = chosen_map(p)?;
+    let r = crate::report::report_ref(s)?;
+    let (pi, _, v) = shape_map_of(r, str_param(p, "page")?, str_param(p, "visual")?)?;
+    let bytes = match chosen {
+        Some((bytes, _)) => bytes,
+        None => custom_item(v)
+            .and_then(|(item, _)| item_bytes(r, &item))
+            .ok_or("the visual has no custom map: give `path`, `data` or `builtin`")?
+            .to_vec(),
     };
-    let mut file = file;
+    let areas = parse_map(&bytes)?.shapes.len();
+    let page = r.pages.get(pi).map(|p| p.name.clone()).unwrap_or_default();
+    let v = v.clone();
+    let locations = if v.fields.iter().any(|f| f.role == "Category") {
+        crate::shape_map_keys::locations(&crate::preview::visual_data(s, &page, &v))
+    } else {
+        None
+    };
+    let folded = locations
+        .as_ref()
+        .map(|l| l.iter().map(|(k, _)| k.clone()).collect());
+    Ok(json!({
+        "areas": areas,
+        "locations": locations.map(|l| l.len()),
+        "properties": crate::shape_map_keys::properties(&bytes, folded.as_ref()),
+    }))
+}
+
+/// `shape_map.set_map {page, visual, path? | data? | builtin?, country?, level?, key?, name?,
+/// remove?}`.
+pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &[
+            "page", "visual", "path", "data", "builtin", "country", "level", "key", "name", "remove",
+        ],
+    )?;
+    let page_key = str_param(p, "page")?;
+    let visual = str_param(p, "visual")?;
+    let remove = opt_bool(p, "remove")?.unwrap_or(false);
+    let name = opt_str(p, "name")?;
+    if name.is_some_and(|n| n.chars().count() > MAX_NAME) {
+        return Err(format!("`name` is longer than {MAX_NAME} characters"));
+    }
+    let key = opt_str(p, "key")?.map(str::trim).filter(|k| !k.is_empty());
+    if key.is_some() && remove {
+        return Err("give `key` with a map, not with `remove`".into());
+    }
+    let mut file = chosen_map(p)?;
     let mut properties = Vec::new();
     if let (Some((bytes, _)), false) = (&mut file, remove) {
         // the whole file is checked before anything of it is read again
         parse_map(bytes)?;
-        properties = crate::shape_map_keys::properties(bytes);
+        properties = crate::shape_map_keys::properties(bytes, None);
         if let Some(k) = key {
             *bytes = crate::shape_map_keys::keyed(bytes, k)?;
         }
@@ -857,23 +895,7 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
         (None, true) => None,
     };
     let (_, r) = parts(s)?;
-    let pi = page_index(r, page_key)?;
-    let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
-    let vi = visual_index(page, visual)?;
-    let v = page
-        .visuals
-        .get(vi)
-        .ok_or("internal: visual index out of range")?;
-    if !v
-        .visual_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("shapeMap"))
-    {
-        return Err(format!(
-            "visual `{visual}` is a {}, not a shape map",
-            v.visual_type.as_deref().unwrap_or("group")
-        ));
-    }
+    let (pi, vi, v) = shape_map_of(r, page_key, visual)?;
     let old = custom_item(v).map(|(i, _)| i);
     let before = r.clone();
     let item = match file {

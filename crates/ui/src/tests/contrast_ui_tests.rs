@@ -22,7 +22,7 @@ use crate::App;
 use crate::app::Tab;
 use crate::theme::{Brightness, contrast};
 
-const THEMES: [Brightness; 3] = [Brightness::Light, Brightness::Dark, Brightness::HighContrast];
+pub(super) const THEMES: [Brightness; 3] = [Brightness::Light, Brightness::Dark, Brightness::HighContrast];
 
 /// `over` painted on `under`.
 fn blend(under: Color32, over: Color32) -> Color32 {
@@ -129,7 +129,7 @@ fn inks(t: &TextShape, on: Color32) -> Vec<Color32> {
 }
 
 /// The pairs of the last frame below their contrast: the pair, and where it was first seen.
-fn low(h: &Harness<'_, App>) -> BTreeMap<String, String> {
+pub(super) fn low(h: &Harness<'_, App>) -> BTreeMap<String, String> {
     let shapes = flat(h);
     let off = greyed(h);
     let page = h.state().placed.map(|p| p.rect);
@@ -167,10 +167,25 @@ fn low(h: &Harness<'_, App>) -> BTreeMap<String, String> {
         );
         // a slicer's items are drawn by the report; the DAX query view's and the TMDL view's
         // editors are the view itself, a caret in it, not a box among others
-        if matches!(a.label().as_deref(), Some("DAX query" | "TMDL script")) {
+        let l = h.state().lang;
+        let editors = [l.t("DAX query", "Requête DAX"), l.t("TMDL script", "Script TMDL")];
+        if a.label().is_some_and(|x| editors.contains(&x.as_str())) {
             continue;
         }
         if !field || a.is_disabled() || page.is_some_and(|p| p.contains(r.center())) {
+            continue;
+        }
+        // a control scrolled half out of sight, or under a menu
+        let seen = h.ctx.viewport(|v| {
+            let all = v.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter());
+            all.filter(|w| w.id.value() == a.locate().0.0)
+                .any(|w| w.interact_rect.expand(1.5).contains_rect(w.rect))
+        });
+        if !seen
+            || h.ctx
+                .layer_id_at(r.center())
+                .is_some_and(|l| l.order == egui::Order::Foreground)
+        {
             continue;
         }
         let Some((best, bg)) = mark(&shapes, r) else {

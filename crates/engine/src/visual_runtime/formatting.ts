@@ -50,6 +50,19 @@ export function colorRule(objectName: string, propertyName: string, displayName:
     return s;
 }
 
+/**
+ * A colour picker for a `fill` property of the whole visual that also takes a conditional format:
+ * the rule has no selector, so its colour is evaluated once, without the visual's grouping, and
+ * comes with the constants in the data view's `metadata.objects`.
+ */
+export function colorMeasure(objectName: string, propertyName: string, displayName: string, value: string): Slice {
+    const s = color(objectName, propertyName, displayName, value);
+    const d = s.control.properties.descriptor;
+    d.selector = null;
+    d.instanceKind = 3;
+    return s;
+}
+
 /** A number box for a `numeric` property, optionally bounded. */
 export function number(objectName: string, propertyName: string, displayName: string, value: number, min?: number, max?: number): Slice {
     const options: { [k: string]: any } = {};

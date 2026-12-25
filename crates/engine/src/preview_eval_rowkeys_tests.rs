@@ -217,8 +217,13 @@ fn a_running_total_over_a_whole_table_shares_its_scans() {
     let mut r = Rng(0x236);
     let mut s = snowflake(&mut r, 400, 0);
     let one = scanned(&mut s, "EVALUATE ROW(\"n\", SUM(F[Qty]))");
-    for src in ["ALL(A)", "ALLSELECTED(A)"] {
-        let m = format!("CALCULATE(SUM(F[Qty]), FILTER({src}, A[Day] <= MAX(A[Day])))");
+    for (src, of) in [
+        ("ALL(A)", "SUM(F[Qty])"),
+        ("ALLSELECTED(A)", "SUM(F[Qty])"),
+        ("ALL(A)", "DISTINCTCOUNT(F[Amt])"),
+        ("ALL(A)", "MEDIAN(F[Amt])"),
+    ] {
+        let m = format!("CALCULATE({of}, FILTER({src}, A[Day] <= MAX(A[Day])))");
         let q = format!("EVALUATE SUMMARIZECOLUMNS(A[Day], \"m\", {m})");
         let n = scanned(&mut s, &q);
         assert!(n < one * 40, "{n} rows read for 200 cells, {one} for one: {q}");
@@ -226,8 +231,9 @@ fn a_running_total_over_a_whole_table_shares_its_scans() {
     }
     for q in [
         "EVALUATE SUMMARIZECOLUMNS(F[Kind], \"m\", CALCULATE(SUM(F[Qty]), FILTER(ALL(A), A[Day] < 90)))",
-        // (a set of values per row of the small table costs more to fold than the facts to scan)
-        "EVALUATE SUMMARIZECOLUMNS(A[Day], \"m\", CALCULATE(DISTINCTCOUNT(F[Amt]), FILTER(ALL(A), A[Day] <= MAX(A[Day]))))",
+        // (the rows of each value, for each row of the small table, cost more to fold than the facts to
+        // scan: nothing is kept of them from one cell to the next, as it is for a distinct count)
+        "EVALUATE SUMMARIZECOLUMNS(A[Day], \"m\", CALCULATE(STDEV.P(F[Amt]), FILTER(ALL(A), A[Day] <= MAX(A[Day]))))",
     ] {
         s.execute("dax.clear_cache", &json!({})).unwrap();
         let p = json!({"query": q, "detail": true});

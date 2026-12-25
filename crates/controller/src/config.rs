@@ -39,6 +39,8 @@ pub const READER_GROUP: &str = "bicraft-gateway-reader";
 /// The owner group, sent only when the pods take embed tokens (an owner issues and revokes them,
 /// docs/embedding.md); otherwise an owner is an editor on the pod.
 pub const OWNER_GROUP: &str = "bicraft-gateway-owner";
+/// The highest `maxReadReplicas`.
+const MAX_READ_REPLICAS: u32 = 100;
 /// Largest configuration file.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -57,6 +59,25 @@ impl Reclaim {
         match self {
             Reclaim::Retain => "Retain",
             Reclaim::Delete => "Delete",
+        }
+    }
+}
+
+/// The access mode of a workspace's volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum AccessMode {
+    /// One node: a workspace's read replicas share the node of its pod.
+    #[default]
+    ReadWriteOnce,
+    /// Any node, on a storage class that offers it.
+    ReadWriteMany,
+}
+
+impl AccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessMode::ReadWriteOnce => "ReadWriteOnce",
+            AccessMode::ReadWriteMany => "ReadWriteMany",
         }
     }
 }
@@ -159,6 +180,10 @@ pub struct PodSettings {
     pub max_views: u32,
     #[serde(default)]
     pub view_idle_seconds: u64,
+    /// The disk each workspace may take (`--workspace-quota`), a quantity; empty: what its volume
+    /// holds, or its own `spec.volume.quota`.
+    #[serde(default)]
+    pub workspace_quota: String,
     /// `--allow-autosave`: the app may save PBIP projects automatically.
     #[serde(default)]
     pub allow_autosave: bool,
@@ -177,6 +202,10 @@ pub struct PodSettings {
     /// as a file (`BICRAFT_EMBED_SECRET_FILE`); `None`: no embed tokens.
     #[serde(default)]
     pub embed_secret: Option<SecretKey>,
+    /// `--viewer-logins-dir` on the recovery claim: the viewer's logins, the embed tokens' lists
+    /// and what readers left in their reports outlive the pod. Needs `recovery.enabled`.
+    #[serde(default)]
+    pub viewer_logins: bool,
 }
 
 /// The recovery journals of unsaved edits (docs/recovery.md): a claim per workspace of its own,
@@ -237,11 +266,13 @@ impl Default for PodSettings {
             max_views_per_user: 0,
             max_views: 0,
             view_idle_seconds: 0,
+            workspace_quota: String::new(),
             allow_autosave: false,
             viewer_control: None,
             local_offset: String::new(),
             embed_origins: Vec::new(),
             embed_secret: None,
+            viewer_logins: false,
         }
     }
 }
@@ -286,6 +317,9 @@ pub struct Config {
     /// new address then rolls the awake workspace pods.
     #[serde(default)]
     pub gateway_trusted_cidrs: Vec<String>,
+    /// The most read replicas a workspace may ask for (`spec.readReplicas`).
+    #[serde(default = "default_max_read_replicas")]
+    pub max_read_replicas: u32,
     /// The workspace pods' HTTP port.
     #[serde(default = "default_port")]
     pub port: u16,
@@ -324,6 +358,9 @@ fn default_controller_labels() -> BTreeMap<String, String> {
         "app.kubernetes.io/name".to_string(),
         "bicraft-controller".to_string(),
     )])
+}
+fn default_max_read_replicas() -> u32 {
+    4
 }
 fn default_port() -> u16 {
     7878
@@ -449,6 +486,22 @@ impl Config {
                 "pod.localOffset `{}`: ±HH:MM, minutes, UTC or machine",
                 self.pod.local_offset
             ));
+        }
+        if !self.pod.workspace_quota.is_empty()
+            && quantity_bytes(&self.pod.workspace_quota).is_none_or(|b| b == 0)
+        {
+            return Err(format!(
+                "pod.workspaceQuota `{}` is not a quantity (e.g. 8Gi)",
+                self.pod.workspace_quota
+            ));
+        }
+        if self.max_read_replicas > MAX_READ_REPLICAS {
+            return Err(format!("maxReadReplicas above {MAX_READ_REPLICAS}"));
+        }
+        if self.pod.viewer_logins && !self.recovery.enabled {
+            return Err(
+                "pod.viewerLogins needs recovery.enabled: the logins are kept on the recovery claim".into(),
+            );
         }
         if self.recovery.enabled {
             if quantity_bytes(&self.recovery.volume_size).is_none_or(|b| b == 0) {
@@ -606,7 +659,7 @@ pub(crate) mod tests {
         assert_eq!(c.pod.viewer_control, None);
         let mut v: Value = serde_json::from_str(&sample_json()).unwrap();
         v["pod"] = serde_json::json!({"maxViewsPerUser": 4, "maxViews": 16, "viewIdleSeconds": 600,
-            "allowAutosave": true, "viewerControl": {"name": "ctl", "key": "token"}, "localOffset": "+02:00",
+            "workspaceQuota": "8Gi", "allowAutosave": true, "viewerControl": {"name": "ctl", "key": "token"}, "localOffset": "+02:00",
             "embedOrigins": ["https://portal.example.com"], "embedSecret": {"name": "embed", "key": "secret"}});
         v["recovery"] = serde_json::json!({"volumeSize": "2Gi", "storageClass": "fast"});
         let c = Config::from_json(&v.to_string()).unwrap();
@@ -615,6 +668,7 @@ pub(crate) mod tests {
             (4, 16, 600)
         );
         assert!(c.pod.allow_autosave);
+        assert_eq!(c.pod.workspace_quota, "8Gi");
         assert_eq!(c.pod.viewer_control.as_ref().unwrap().name, "ctl");
         assert_eq!(
             c.pod.embed_origins,
@@ -623,6 +677,7 @@ pub(crate) mod tests {
         assert_eq!(c.pod.embed_secret.as_ref().unwrap().key, "secret");
         for (key, bad) in [
             ("localOffset", serde_json::json!("Europe/Paris")),
+            ("workspaceQuota", serde_json::json!("lots")),
             ("localOffset", serde_json::json!("+2:00")),
             (
                 "viewerControl",

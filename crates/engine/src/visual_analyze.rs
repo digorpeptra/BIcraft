@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::allow;
+use crate::refs::is_value_field;
 
 /// Most candidate fields analysed.
 const MAX_CANDIDATES: usize = 40;
@@ -112,12 +113,8 @@ fn measure_of(v: &Visual) -> Option<FieldRef> {
         .iter()
         .filter(|b| !b.role.eq_ignore_ascii_case("Tooltips"))
         .map(|b| &b.field)
-        .find(|f| is_value(f))
+        .find(|f| is_value_field(f))
         .cloned()
-}
-
-fn is_value(f: &FieldRef) -> bool {
-    matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
 }
 
 /// The measure analyzed: `measure` (a measure or an aggregated column of the model), else the
@@ -129,7 +126,7 @@ fn chosen_measure(model: &SemanticModel, v: &Visual, p: &Value) -> Result<FieldR
                 "`measure` must be a measure like [Total] or an aggregation like Sum(Sales[Amount])",
             )?;
             let r = crate::refs::resolve_field(Some(model), text)?;
-            if !is_value(&r.field) {
+            if !is_value_field(&r.field) {
                 return Err(format!(
                     "`{text}` is a column: `measure` takes a measure or an aggregated column"
                 ));
@@ -249,7 +246,7 @@ fn named_candidates(
         let r = crate::refs::resolve_field(Some(model), text)?;
         let c = match (&r.field, measures) {
             (FieldRef::Column { .. }, _) => Cand::Column(r.field),
-            (f, Some(m)) if is_value(f) => {
+            (f, Some(m)) if is_value_field(f) => {
                 if f == m {
                     return Err(format!(
                         "`{text}` is the measure analyzed: it cannot explain itself"
@@ -734,10 +731,10 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             _ => return Err("`kind` must be \"auto\", \"change\" or \"distribution\"".into()),
         },
     };
-    let base = s.report.as_ref().ok_or("no report is open")?;
+    let base = crate::report::report_ref(s)?;
     let effective = crate::interact::effective_shown(s, &s.interactions, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let (page, v) = crate::interact::find_visual(report, p)?;
     let mut point = match p.get("point").filter(|x| !x.is_null()) {
         Some(pt) => crate::interact::resolve_point(v, pt, Some(model))?,
@@ -773,7 +770,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             // the visual's other values (tooltips too)
             for b in &v.fields {
                 let m = Cand::Measure(b.field.clone());
-                if is_value(&b.field) && b.field != measure && !c.contains(&m) {
+                if is_value_field(&b.field) && b.field != measure && !c.contains(&m) {
                     c.push(m);
                 }
             }
@@ -1027,7 +1024,7 @@ pub(crate) fn visual_add_analysis(s: &mut Session, p: &Value) -> Result<Value, S
             .and_then(Value::as_u64)
             .filter(|n| *n >= 1)
             .ok_or("internal: a binned explanation without its number of bins")?;
-        let model = s.model.as_ref().ok_or("no model is open")?;
+        let model = crate::commands::model(s)?;
         let Some(FieldRef::Column { table, column: col }) = crate::refs::resolve_field(Some(model), &first)
             .ok()
             .map(|r| r.field)
@@ -1196,10 +1193,10 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
             _ => return Err("`compare` must be \"expected\" or \"previous\"".into()),
         },
     };
-    let base = s.report.as_ref().ok_or("no report is open")?;
+    let base = crate::report::report_ref(s)?;
     let effective = crate::interact::effective_shown(s, &s.interactions, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let (page, v) = crate::interact::find_visual(report, p)?;
     let spec = crate::visual_extras::anomaly_detection(v).ok_or_else(|| {
         format!(

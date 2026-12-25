@@ -10,7 +10,7 @@
 
 mod clients;
 mod doctor;
-mod fsio;
+pub(crate) mod fsio;
 mod json_cfg;
 mod toml_cfg;
 
@@ -307,7 +307,7 @@ fn analyze(client: Client, bytes: Option<&[u8]>, want: &Want, mode: Mode) -> Res
 }
 
 /// Why writes under `%APPDATA%` are refused from inside Claude Desktop's package.
-const REDIRECTED: &str = "this process runs inside Claude Desktop's MSIX package (for example a                           terminal it started), so writes under %APPDATA% and %LOCALAPPDATA% would land                           in the package's private storage; run setup from an ordinary terminal";
+const REDIRECTED: &str = "this process runs inside Claude Desktop's MSIX package (for example a terminal it started), so writes under %APPDATA% and %LOCALAPPDATA% would land in the package's private storage; run setup from an ordinary terminal";
 
 fn evaluate(
     ctx: &Ctx,
@@ -600,11 +600,11 @@ fn prompt_selection(rows: &[Row], mode: Mode) -> Result<Option<Vec<Client>>, Fai
         Mode::Install => "register bicraft with",
         Mode::Uninstall => "remove bicraft from",
     };
-    eprintln!("Clients (* = already registered):");
+    errln!("Clients (* = already registered):");
     for (i, r) in rows.iter().enumerate() {
         let mark = if r.registered() { "*" } else { " " };
         let state = if r.detected { "detected" } else { "not detected" };
-        eprintln!(
+        errln!(
             "  {}) {mark} {:<15} {state:<13} {}",
             i + 1,
             r.client.id(),
@@ -612,7 +612,7 @@ fn prompt_selection(rows: &[Row], mode: Mode) -> Result<Option<Vec<Client>>, Fai
         );
     }
     let defaults: Vec<Client> = rows.iter().filter(|r| r.registered()).map(|r| r.client).collect();
-    eprintln!(
+    errln!(
         "Which clients should setup {verb}? Numbers or ids separated by commas, `all` for every \
          detected one, Enter for the registered ones, `q` to cancel:"
     );

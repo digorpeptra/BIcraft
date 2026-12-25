@@ -3,6 +3,7 @@
 //! validated by the DAX binder like any `measure.add`; `docs/formats/quick-measures.md` lists the
 //! calculations, their parameters and templates.
 
+use bicraft_daxlang::{bracket, column_ref, number_literal, text_literal};
 use bicraft_model::{DataType, Measure, SemanticModel};
 use bicraft_report::FieldRef;
 use serde_json::{Value, json};
@@ -81,30 +82,6 @@ const MAX_STARS: f64 = 100.0;
 const MAX_LISTED: f64 = 1_000.0;
 const MAX_PERIODS: f64 = 10_000.0;
 
-fn quoted(table: &str) -> String {
-    format!("'{}'", table.replace('\'', "''"))
-}
-
-fn qualified(table: &str, name: &str) -> String {
-    format!("{}[{}]", quoted(table), name.replace(']', "]]"))
-}
-
-fn bracket(name: &str) -> String {
-    format!("[{}]", name.replace(']', "]]"))
-}
-
-fn dax_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-fn dax_number(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 {
-        format!("{x:.0}")
-    } else {
-        format!("{x}")
-    }
-}
-
 /// A value as the DAX expression a quick measure uses, with the name it gives the measure.
 struct Operand {
     dax: String,
@@ -121,7 +98,7 @@ struct Col {
 
 impl Col {
     fn dax(&self) -> String {
-        qualified(&self.table, &self.name)
+        column_ref(&self.table, &self.name)
     }
 }
 
@@ -161,7 +138,7 @@ fn operand(m: &SemanticModel, p: &Value, key: &str) -> Result<Operand, String> {
                 format!("`params.{key}`: the aggregation `{function}` is not one a quick measure takes")
             })?;
             Operand {
-                dax: format!("{f}({})", qualified(&table, &column)),
+                dax: format!("{f}({})", column_ref(&table, &column)),
                 label: format!("{words} {column}"),
                 table,
             }
@@ -179,7 +156,7 @@ fn operand(m: &SemanticModel, p: &Value, key: &str) -> Result<Operand, String> {
                 ("COUNTA", "Count of")
             };
             Operand {
-                dax: format!("{f}({})", qualified(&table, &column)),
+                dax: format!("{f}({})", column_ref(&table, &column)),
                 label: format!("{words} {column}"),
                 table,
             }
@@ -411,7 +388,7 @@ fn build(m: &SemanticModel, kind: &str, p: &Value) -> Result<Built, String> {
             let year_end = if end == 12.0 {
                 String::new()
             } else {
-                format!(", {}", dax_string(&year_end_text(end as u32)))
+                format!(", {}", text_literal(&year_end_text(end as u32)))
             };
             built(
                 format!("{} {tag}", b.label),
@@ -460,7 +437,7 @@ fn build(m: &SemanticModel, kind: &str, p: &Value) -> Result<Built, String> {
             // the window: from `before` periods before the last date of the context (excluded)
             // to `after` periods after it
             let shift = |n: f64| -> String {
-                let n = dax_number(n);
+                let n = number_literal(n);
                 match period {
                     "day" => format!("__Last + {n}"),
                     "month" => format!("EDATE(__Last, {n})"),
@@ -578,7 +555,7 @@ fn build(m: &SemanticModel, kind: &str, p: &Value) -> Result<Built, String> {
                 return Err("`params.max_value` must be greater than `params.min_value`".into());
             }
             let stars = whole(p, "stars", 5.0, 1.0, MAX_STARS)?;
-            let (min, max, stars) = (dax_number(min), dax_number(max), dax_number(stars));
+            let (min, max, stars) = (number_literal(min), number_literal(max), number_literal(stars));
             built(
                 format!("{} star rating", b.label),
                 format!(
@@ -602,7 +579,7 @@ fn build(m: &SemanticModel, kind: &str, p: &Value) -> Result<Built, String> {
                     "`params.separator` must be at most 20 characters, without control characters".into(),
                 );
             }
-            let n = dax_number(n);
+            let n = number_literal(n);
             built(
                 format!("List of {} values", f.name),
                 format!(
@@ -610,8 +587,8 @@ fn build(m: &SemanticModel, kind: &str, p: &Value) -> Result<Built, String> {
                      TOPN({n}, VALUES({c}), {c}, ASC),\n        {c},\n        {sep},\n        {c},\n        ASC\n    )\n\
                      RETURN\n    IF(__Count > {n}, __List & {more}, __List)",
                     c = f.dax(),
-                    sep = dax_string(sep),
-                    more = dax_string(&format!("{sep}etc.")),
+                    sep = text_literal(sep),
+                    more = text_literal(&format!("{sep}etc.")),
                 ),
                 None,
                 f.table,
@@ -664,7 +641,7 @@ pub(crate) fn quick(s: &mut Session, p: &Value) -> Result<Value, String> {
         Some(t) => m
             .table(t)
             .map(|x| x.name.clone())
-            .ok_or_else(|| format!("no table named `{t}`"))?,
+            .ok_or_else(|| crate::not_found::table(m, t))?,
         None => b.table.clone(),
     };
     let name = match opt_str(p, "name")? {

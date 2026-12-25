@@ -11,7 +11,7 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Prim, paneText } from "./spec";
-import { Data, Out, Unit, axisOf, dataOf, labelOf, linesOf, optColor, optFlag, optNum, plainObjects, titleOf, turn, turnedOptions } from "./common";
+import { Data, Out, Unit, axisOf, dataOf, labelOf, layoutSaid, linesOf, optColor, optFlag, optNum, plainObjects, titleOf, turn, turnedOptions } from "./common";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { boundRoles } from "./runtime/data";
 import { turnRoot } from "./runtime/direction";
@@ -246,7 +246,7 @@ export class BVisual implements IVisual {
         const data = dataOf(dataView, this.locale);
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};
-        const prims = turn(this.def.layout(data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first }), w, h, out), this.options, this.locale, w, out);
+        const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first }), w, h, out), this.options, this.locale, w, out);
         if (prims.length === 0) {
             showMessage(this.root, word(this.locale, NOTHING));
             return;

@@ -27,7 +27,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A",
     name: "bicraftLineAreaPlus",
     display_name: "BIcraft Line / Area+",
-    version: "1.0.17.0",
+    version: "1.0.18.0",
     description: "Lines or areas on a continuous date axis, stacked or stacked to 100 %, with a band between two measures, shading beyond up to three thresholds, labels on the last or extreme points, colours by series or by up to three rules, a dashed forecast and series named at the line ends (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -219,12 +219,9 @@ pub(crate) const DEF: Def = Def {
             display: "Legend",
             props: &[
                 prop("show", "Show", PropKind::Bool, "showLegend"),
-                prop(
-                    "position",
-                    "Position",
-                    PropKind::Enum(&[("Top", "Top"), ("Bottom", "Bottom")]),
-                    "legendPosition",
-                ),
+                super::LEGEND[0],
+                super::LEGEND[1],
+                super::LEGEND[2],
             ],
         },
         Object {

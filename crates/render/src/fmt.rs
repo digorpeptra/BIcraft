@@ -353,6 +353,15 @@ fn written_out(n: f64, col: Option<&ColFmt>, loc: &Locale) -> Option<String> {
 
 /// A number, Power BI style (`abbrev`: display units for |n| ≥ 1000).
 pub fn fmt_val(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> String {
+    let s = fmt_val_whole(n, col, loc, abbrev);
+    match col.filter(|c| c.fmt.contains(".#")) {
+        Some(c) => bicraft_locale::cellformat::without_bare_point(s, &c.fmt, loc.decimal),
+        None => s,
+    }
+}
+
+/// [`fmt_val`], a decimal point kept that no decimal follows.
+fn fmt_val_whole(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> String {
     if let Some(s) = written_out(n, col, loc) {
         return s;
     }
@@ -365,11 +374,11 @@ pub fn fmt_val(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> Stri
         return s;
     }
     // a negative value under a format with its own negative section (Desktop's dollar currency
-    // `\$#,0.00;(\$#,0.00);\$#,0.00` draws -5 as "($5.00)"): the VB `FORMAT` rules
-    if n < 0.0
-        && !abbrev
-        && let Some(f) = col.map(|c| c.fmt.as_str()).filter(|f| has_negative_section(f))
-        && let Some(s) = bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(n), f, loc.culture)
+    // `\$#,0.00;(\$#,0.00);\$#,0.00` draws -5 as "($5.00)"), or one that may show as zero under a
+    // format with a section for it: the VB `FORMAT` rules
+    if !abbrev
+        && let Some(f) = col.map(|c| c.fmt.as_str()).filter(|f| by_its_section(n, f))
+        && let Some(s) = crate::chart_pack::gauge::full_format(n, f, loc)
     {
         return s;
     }
@@ -952,29 +961,70 @@ pub fn plain_cell(x: &Value, loc: &Locale) -> String {
     }
 }
 
+/// Format string `f` as the renderer reads it: a named number format (`Currency`, `Percent`…) is the
+/// custom one it stands for.
+pub fn plain_format(f: String, loc: &Locale) -> String {
+    bicraft_locale::cellformat::named_number(&f, loc.culture).unwrap_or(f)
+}
+
+/// The text of `n` under number format string `f`, drawn but for its groups of digits, when the renderer
+/// rounds and writes it itself; `None` where it leaves the format string to `FORMAT`'s rules
+/// ([`bicraft_locale::vb`]).
+pub fn number_text_ungrouped(n: f64, f: &str, culture: &str) -> Option<String> {
+    let loc = Locale {
+        group: None,
+        ..Locale::new(culture)
+    };
+    let col = ColFmt {
+        fmt: plain_format(f.to_string(), &loc),
+        kind: "measure".to_string(),
+        data_type: "double".to_string(),
+    };
+    let f = col.fmt.as_str();
+    let by_format = vb_number_format(f).is_some()
+        || wants_full_format(f)
+        || written_out(n, Some(&col), &loc).is_some()
+        || by_its_section(n, f)
+        || bicraft_locale::vb::is_date_format(f);
+    (!by_format).then(|| fmt_val(n, Some(&col), &loc, false).replace(NB, " "))
+}
+
+/// Whether `n` is written by a section of its own of format string `f`: a negative value's, or that of
+/// a value that may show as zero.
+fn by_its_section(n: f64, f: &str) -> bool {
+    (n < 0.0 || n < 1.0 && bicraft_locale::cellformat::sections(f) == 3) && has_negative_section(f)
+}
+
 /// The text value `x` of a field shows (a blank: empty), as a table's cell or a slicer's item
 /// draws it: under format string `format`, of kind `kind` (`column`, `measure`, `aggregation`)
 /// and data type `data_type` (TMSL's name), in culture `culture`. What the engine's search of a
 /// slicer's values matches past those the snapshot gives (#35).
 pub fn value_text(x: &Value, format: &str, kind: &str, data_type: &str, culture: &str) -> String {
+    let loc = Locale::new(culture);
     let cf = ColFmt {
-        fmt: format.to_string(),
+        fmt: plain_format(format.to_string(), &loc),
         kind: kind.to_string(),
         data_type: data_type.to_string(),
     };
-    fmt_cell(x, Some(&cf), &Locale::new(culture), false)
+    fmt_cell(x, Some(&cf), &loc, false)
 }
 
-/// The text of a whole number past those a double holds (an identifier of 17 to 19 digits), with all
-/// its digits; `None` for a smaller one, or a format string `FORMAT` refuses.
+/// Whole numbers from this one on are written digit by digit: a double's text has 15 of them, and past
+/// 2^53 a double no longer holds them all.
+pub const LONG_WHOLE: u64 = 1_000_000_000_000_000;
+
+/// The text of a long whole number (an identifier of 16 to 19 digits, [`LONG_WHOLE`]), with all its
+/// digits; `None` for a smaller one, or a format string `FORMAT` refuses.
 fn fmt_big(n: i64, col: Option<&ColFmt>, loc: &Locale) -> Option<String> {
     use bicraft_locale::{number, vb};
-    if n.unsigned_abs() < 9_000_000_000_000_000 {
+    if n.unsigned_abs() < LONG_WHOLE {
         return None;
     }
     let f = col.map_or("", |c| c.fmt.trim());
     if !f.is_empty() {
+        let f = &crate::chart_pack::gauge::scale_commas(f);
         let s = vb::format(vb::Value::Whole(n), f, loc.culture)?;
+        let s = bicraft_locale::cellformat::without_bare_point(s, f, loc.culture.decimal);
         let own = loc.culture.group;
         return Some(match loc.group {
             Some(g) if g != own => s.replace(own, &g.to_string()),
@@ -994,6 +1044,9 @@ fn fmt_big(n: i64, col: Option<&ColFmt>, loc: &Locale) -> Option<String> {
         _ => Some(n.to_string()),
     }
 }
+
+/// Most characters of a text drawn in a cell.
+pub const CELL_CHARS: usize = 200;
 
 /// A data cell as text.
 pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> String {
@@ -1015,6 +1068,10 @@ pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> 
         }
         Value::String(s) => {
             let typ = col.map_or("", |c| c.data_type.as_str()).to_ascii_lowercase();
+            // a text is no day, whatever it reads as (a measure's moments may come as texts)
+            if (typ == "string" || typ == "text") && s.len() <= 10 {
+                return s.chars().take(CELL_CHARS).collect();
+            }
             // a named date format (`Long Date`, `General Date`…), as the report's visuals write it
             if let Some(f) = col.map(|c| c.fmt.as_str())
                 && let Some(x) = iso_serial(s)
@@ -1038,7 +1095,7 @@ pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> 
             {
                 return d;
             }
-            s.chars().take(200).collect()
+            s.chars().take(CELL_CHARS).collect()
         }
         _ => String::new(),
     }
@@ -1052,7 +1109,8 @@ pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> 
 /// format"). The result is for [`bicraft_locale::vb::format_date`], whose `n` is minutes: each
 /// lowercase `m` outside quotes, escapes and `AM/PM` / `A/P` / `AMPM` becomes `n`.
 pub fn visual_date_format(f: &str) -> std::borrow::Cow<'_, str> {
-    const NAMED: [&str; 7] = [
+    const NAMED: [&str; 8] = [
+        "general number",
         "general date",
         "long date",
         "medium date",

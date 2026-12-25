@@ -37,24 +37,33 @@ pub mod connect;
 pub mod csv;
 mod csvscan;
 pub mod dax;
+mod gunzip;
 pub mod html;
+mod linedup;
 pub mod m;
 pub mod pdf;
 pub mod pool;
 pub mod privacy;
+pub mod reach;
 pub mod remote_sql;
 pub mod retry;
 pub mod sql_params;
 pub mod sql_text;
 pub mod stamp;
 pub mod store;
+mod textforms;
 mod value;
 pub mod wire;
+mod zone;
 
 pub use bicraft_model::DataType;
 pub use bicraft_vertipaq::CellValue;
 pub use chunk::{Chunk, ChunkColumn, Values, conform_chunk};
-pub use value::{Culture, DateOrder};
+pub use textforms::{Doubt, DoubtKind};
+pub use value::{Culture, DateOrder, misfit};
+pub use zone::{LocalZone, OffsetFn};
+
+use std::collections::{HashMap, HashSet};
 
 use bicraft_model::{Column, Partition};
 use value::Coercion;
@@ -94,7 +103,10 @@ pub enum Error {
         found: usize,
     },
     /// A model column whose source column is not in the data.
-    #[error("column `{column}` (source `{source_column}`) not found in the source data")]
+    #[error(
+        "column `{column}` (source `{source_column}`) not found in the source data: it was renamed or removed \
+         there, so correct the query or its source column, or remove it from the table"
+    )]
     MissingColumn { column: String, source_column: String },
     /// A [`TableData`] invariant is violated.
     #[error("invalid table: {0}")]
@@ -143,10 +155,29 @@ pub struct Limits {
     pub max_load_bytes: usize,
 }
 
+/// [`Limits::max_bytes`] with memory to spare.
+const WHOLE_FILE: usize = 256 << 20;
+
+/// The largest file read whole: 256 MiB, and a twelfth of the process' memory limit, since the steps
+/// that follow hold a table of up to a dozen times its text.
+fn whole_file_bytes(memory: Option<usize>) -> usize {
+    WHOLE_FILE.min(memory.map_or(usize::MAX, |m| m / 12))
+}
+
+/// Where a cap of `max` bytes on a file read whole comes from, for its message, when the memory limit
+/// lowered it.
+pub(crate) fn why_whole(max: usize) -> &'static str {
+    if max < WHOLE_FILE && max == whole_file_bytes(bicraft_mem::limit()) {
+        " (a twelfth of the memory limit, BICRAFT_MEMORY_LIMIT: its steps hold it whole)"
+    } else {
+        ""
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_bytes: 256 << 20,
+            max_bytes: whole_file_bytes(bicraft_mem::limit()),
             max_rows: 10_000_000,
             max_columns: 4096,
             max_cell_bytes: 1 << 20,
@@ -223,6 +254,10 @@ pub struct SourceOptions {
     /// [`Error::UnsupportedSource`]. bicraft passes 0: its local clock is UTC, as in the Power BI
     /// service.
     pub clock_local_offset_minutes: Option<i32>,
+    /// The time zone `clock_local_offset_minutes` is the present offset of: what converts an
+    /// instant that is not now to local time, and gives a local date its offset, summer time
+    /// included. `None` (the default): the present offset, at every date.
+    pub local_zone: Option<LocalZone>,
     /// The caller stores the result's text as a model does (trailing blanks removed, values
     /// equal up to case one value) and applies its own filters again: a grouping key or a
     /// filter may then fold on a column the source compares exactly up to trailing spaces
@@ -241,6 +276,9 @@ pub struct SourceOptions {
     /// What stops the evaluation where it checks its time budget ([`m::Cancel`]): it then fails
     /// with [`m::CANCELLED`]. `None` (the default): it runs to its end or its time budget.
     pub cancel: Option<m::Cancel>,
+    /// Where the evaluation records the requests it sends to its sources
+    /// ([`m::folding::RequestLog`]); `None` (the default): they are not kept.
+    pub requests: Option<m::folding::RequestLog>,
     /// Every step evaluated row by row by the evaluator, none by blocks of columns
     /// (docs/formats/data-sources.md, *Steps by blocks*): the same tables, slower. For the tests
     /// and benchmarks that compare the two; no command sets it.
@@ -269,13 +307,26 @@ pub struct TableData {
     columns: Vec<ColumnData>,
     rows: usize,
     /// The M type each `DateTime` column was declared with, and each `Double` column loaded as
-    /// a duration (M loads only; empty otherwise).
+    /// a duration or a percentage (M loads only; empty otherwise).
     /// Not part of equality: it describes the source, not the data.
     date_kinds: Vec<Option<DateKind>>,
     /// The columns of the query that an M load left out, unread: a connector's structured
     /// values (OData navigation, complex and collection properties, G69) and binary columns
     /// (G68). Not part of equality either.
     left_out: Vec<String>,
+    /// The error values each column of an M load held, loaded as blanks; empty: none. Not part
+    /// of equality either.
+    errors: Vec<usize>,
+}
+
+/// Adds the error values `more` of each column to those counted.
+pub(crate) fn tally(counts: &mut Vec<usize>, more: &[usize]) {
+    if counts.len() < more.len() {
+        counts.resize(more.len(), 0);
+    }
+    for (n, m) in counts.iter_mut().zip(more) {
+        *n = n.saturating_add(*m);
+    }
 }
 
 impl PartialEq for TableData {
@@ -287,7 +338,7 @@ impl PartialEq for TableData {
 /// The M type a column was declared with (`type date`, `time`, `datetime`, `datetimezone`,
 /// `duration`): Power BI Desktop keeps the date/time ones as the column's
 /// `UnderlyingDateTimeDataType` annotation and picks the default format string from it; a
-/// duration loads as a decimal number of days and keeps its M type here.
+/// duration loads as a decimal number of days and keeps its M type here, as a percentage does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateKind {
     Date,
@@ -295,6 +346,8 @@ pub enum DateKind {
     DateTime,
     DateTimeZone,
     Duration,
+    /// `Percentage.Type`: a decimal number, shown as a percentage.
+    Percentage,
 }
 
 impl DateKind {
@@ -306,6 +359,7 @@ impl DateKind {
             DateKind::DateTime => "datetime",
             DateKind::DateTimeZone => "datetimezone",
             DateKind::Duration => "duration",
+            DateKind::Percentage => "percentage",
         }
     }
 }
@@ -314,16 +368,14 @@ impl TableData {
     /// Validates and builds a table.
     pub fn new(columns: Vec<ColumnData>) -> Result<Self, Error> {
         let rows = columns.first().map_or(0, |c| c.values.len());
-        let mut seen: Vec<String> = Vec::with_capacity(columns.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(columns.len());
         for c in &columns {
             if c.name.is_empty() {
                 return Err(Error::InvalidTable("a column has an empty name".into()));
             }
-            let lower = c.name.to_lowercase();
-            if seen.contains(&lower) {
+            if !seen.insert(c.name.to_lowercase()) {
                 return Err(Error::InvalidTable(format!("duplicate column name `{}`", c.name)));
             }
-            seen.push(lower);
             if c.values.len() != rows {
                 return Err(Error::InvalidTable(format!(
                     "column `{}` has {} values, expected {rows}",
@@ -340,7 +392,7 @@ impl TableData {
                 return Err(Error::Value {
                     row: i + 1,
                     column: c.name.clone(),
-                    message: format!("{v:?} does not fit column type {:?}", c.data_type),
+                    message: value::misfit(v, c.data_type),
                 });
             }
         }
@@ -349,6 +401,7 @@ impl TableData {
             rows,
             date_kinds: Vec::new(),
             left_out: Vec::new(),
+            errors: Vec::new(),
         })
     }
 
@@ -366,6 +419,14 @@ impl TableData {
     /// columns, which a Power BI model does not hold.
     pub fn left_out(&self) -> &[String] {
         &self.left_out
+    }
+
+    pub(crate) fn set_errors(&mut self, errors: Vec<usize>) {
+        self.errors = if errors.iter().any(|n| *n > 0) {
+            errors
+        } else {
+            Vec::new()
+        };
     }
 
     pub(crate) fn set_left_out(&mut self, names: Vec<String>) {
@@ -415,35 +476,75 @@ fn source_name(c: &Column) -> &str {
     }
 }
 
-/// The source column model column `col` reads among `names` (exact match first, then
-/// case-insensitive), and whether another of `columns` reads it too (then it is cloned).
-fn source_of(col: &Column, columns: &[Column], names: &[&str]) -> Option<(usize, bool)> {
-    let wanted = source_name(col);
-    // a source column named with its brackets (`Orders[id]`, a DAX query's column) is read as is
-    let whole = col.source_column.as_deref().unwrap_or(&col.name).trim();
-    let idx = names
-        .iter()
-        .position(|n| *n == whole)
-        .or_else(|| names.iter().position(|n| *n == wanted))
-        .or_else(|| {
-            names
-                .iter()
-                .position(|n| n.to_lowercase() == wanted.to_lowercase())
-        })?;
-    // Two model columns may read the same source column: clone in that case.
-    let shared = columns
-        .iter()
-        .filter(|c| c.expression.is_none() && source_name(c).to_lowercase() == wanted.to_lowercase())
-        .count()
-        > 1;
-    Some((idx, shared))
+/// Where a table's columns find the source columns they read: looked up by name once for all of
+/// them, as a table may have thousands of columns and come in many chunks.
+struct Sources {
+    exact: HashMap<String, usize>,
+    /// By lower-case name.
+    folded: HashMap<String, usize>,
+    /// How many model columns read each lower-case name.
+    readers: HashMap<String, usize>,
+    /// The source columns given to the one model column that reads them.
+    taken: HashSet<usize>,
+}
+
+impl Sources {
+    fn new<'n>(columns: &[Column], names: impl Iterator<Item = &'n str>) -> Self {
+        let mut out = Sources {
+            exact: HashMap::new(),
+            folded: HashMap::new(),
+            readers: HashMap::new(),
+            taken: HashSet::new(),
+        };
+        for (i, name) in names.enumerate() {
+            out.exact.entry(name.to_string()).or_insert(i);
+            out.folded.entry(name.to_lowercase()).or_insert(i);
+        }
+        for c in columns.iter().filter(|c| c.expression.is_none()) {
+            *out.readers.entry(source_name(c).to_lowercase()).or_insert(0) += 1;
+        }
+        out
+    }
+
+    /// The source column `col` reads (exact match first, then case-insensitive), and whether another
+    /// column reads it too (then it is cloned); it is given to no other column otherwise.
+    fn of(&mut self, col: &Column) -> Option<(usize, bool)> {
+        let wanted = source_name(col);
+        // a source column named with its brackets (`Orders[id]`, a DAX query's column) is read as is, as
+        // is one whose name starts or ends with a space (`Total `, a file's header)
+        let whole = col.source_column.as_deref().unwrap_or(&col.name);
+        let folded = wanted.to_lowercase();
+        let found = [
+            // spaces around a name are the name's
+            self.exact.get(whole),
+            self.exact.get(whole.trim()),
+            self.exact.get(wanted),
+            // `[a]]b]`: the reference DAX writes to the column `a]b`
+            self.exact.get(&wanted.replace("]]", "]")),
+            self.folded.get(&whole.to_lowercase()),
+            self.folded.get(&folded),
+        ];
+        let idx = *found.into_iter().flatten().find(|i| !self.taken.contains(i))?;
+        let shared = self.readers.get(&folded).is_some_and(|n| *n > 1);
+        if !shared {
+            self.taken.insert(idx);
+        }
+        Some((idx, shared))
+    }
 }
 
 /// Whether the model declares `col` binary and reads it from a column the load left out: a binary
 /// column of a model holds blanks only, so it is filled with them.
 fn blank_binary(col: &Column, left_out: &[String]) -> bool {
-    let names: Vec<&str> = left_out.iter().map(String::as_str).collect();
-    col.data_type == DataType::Binary && source_of(col, &[], &names).is_some()
+    let mut left = Sources::new(&[], left_out.iter().map(String::as_str));
+    col.data_type == DataType::Binary && left.of(col).is_some()
+}
+
+/// Whether `col` takes its values from the table's source: not a calculated column, nor the
+/// engine's own `RowNumber` column, which a PBIT, a `model.bim` or a PBIX's metadata declares and
+/// no source has.
+pub(crate) fn loaded(col: &Column) -> bool {
+    col.expression.is_none() && !col.is_row_number()
 }
 
 /// Maps loaded data onto a table's declared columns.
@@ -452,8 +553,8 @@ fn blank_binary(col: &Column, left_out: &[String]) -> bool {
 /// calculated-table columns) is looked up by its source column name — exact
 /// match first, then case-insensitive — and its values are converted to the
 /// declared data type (`Unknown` keeps the source type). Calculated columns
-/// are skipped (the engine computes them) and unreferenced source columns are
-/// dropped. Conversion rules are in `docs/formats/data-sources.md`; a value
+/// and the engine's `RowNumber` column are skipped (the engine computes them)
+/// and unreferenced source columns are dropped. Conversion rules are in `docs/formats/data-sources.md`; a value
 /// that cannot be converted is an [`Error::Value`] naming the row and column.
 pub fn conform(data: TableData, columns: &[Column]) -> Result<TableData, Error> {
     let mut source = data.columns;
@@ -461,10 +562,10 @@ pub fn conform(data: TableData, columns: &[Column]) -> Result<TableData, Error> 
         parse_text: true,
         format_text: true,
     };
+    let mut sources = Sources::new(columns, source.iter().map(|c| c.name.as_str()));
     let mut out = Vec::new();
-    for col in columns.iter().filter(|c| c.expression.is_none()) {
-        let names: Vec<&str> = source.iter().map(|c| c.name.as_str()).collect();
-        let Some((idx, shared)) = source_of(col, columns, &names) else {
+    for col in columns.iter().filter(|c| loaded(c)) {
+        let Some((idx, shared)) = sources.of(col) else {
             if blank_binary(col, &data.left_out) {
                 out.push(ColumnData {
                     name: col.name.clone(),
@@ -581,6 +682,14 @@ mod tempdir;
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_file_read_whole_follows_the_memory_limit() {
+        assert_eq!(whole_file_bytes(None), WHOLE_FILE);
+        assert_eq!(whole_file_bytes(Some(WHOLE_FILE * 100)), WHOLE_FILE);
+        assert!(whole_file_bytes(Some(WHOLE_FILE)) < WHOLE_FILE / 10);
+        assert_eq!(Limits::default().max_bytes, WHOLE_FILE);
+    }
+
     fn col(name: &str, t: DataType, values: Vec<CellValue>) -> ColumnData {
         ColumnData {
             name: name.into(),
@@ -645,11 +754,19 @@ mod tests {
             col("Unused", DataType::String, vec![CellValue::Null, CellValue::Null]),
         ])
         .unwrap();
+        // the engine numbers a table's rows in a column no source has
+        let mut row_number = model_col("RowNumber-2662979B", DataType::Int64, None, None);
+        row_number
+            .extra
+            .insert("type".into(), serde_json::json!("rowNumber"));
         let cols = [
             model_col("ID", DataType::String, Some("id"), None),
             model_col("Montant", DataType::Decimal, Some("Amount"), None),
             model_col("Double", DataType::Double, None, Some("[Montant] * 2")),
+            row_number,
         ];
+        let chunk = Chunk::from(data.clone());
+        assert_eq!(conform_chunk(chunk, &cols).unwrap().columns().len(), 2);
         let t = conform(data, &cols).unwrap();
         assert_eq!(t.columns().len(), 2);
         assert_eq!(t.columns()[0].name, "ID");
@@ -661,6 +778,26 @@ mod tests {
             t.columns()[1].values,
             vec![CellValue::Decimal(50_000), CellValue::Null]
         );
+    }
+
+    #[test]
+    fn the_engines_row_number_column_is_not_read_from_the_source() {
+        let mut row_number = model_col("RowNumber-2662979B", DataType::Int64, None, None);
+        row_number
+            .extra
+            .insert("type".into(), serde_json::Value::from("rowNumber"));
+        let columns = [row_number, model_col("A", DataType::String, None, None)];
+        let data = TableData::new(vec![col(
+            "A",
+            DataType::String,
+            vec![CellValue::Text("x".into())],
+        )])
+        .unwrap();
+        let chunk = conform_chunk(data.clone().into(), &columns).unwrap();
+        for t in [conform(data, &columns).unwrap(), chunk.into_table().unwrap()] {
+            assert_eq!(t.columns().len(), 1);
+            assert_eq!(t.columns()[0].name, "A");
+        }
     }
 
     #[test]
@@ -678,6 +815,23 @@ mod tests {
         );
         let err = conform(data, &[model_col("B", DataType::Int64, None, None)]).unwrap_err();
         assert!(matches!(err, Error::MissingColumn { .. }));
+    }
+
+    #[test]
+    fn a_source_column_whose_name_ends_with_a_space_is_found() {
+        let values = |x| vec![CellValue::Int(x)];
+        let data = TableData::new(vec![
+            col("Total ", DataType::Int64, values(1)),
+            col("Total", DataType::Int64, values(2)),
+        ])
+        .unwrap();
+        let cols = [
+            model_col("Total ", DataType::Int64, None, None),
+            model_col("Sum", DataType::Int64, Some("Total"), None),
+        ];
+        let t = conform(data, &cols).unwrap();
+        assert_eq!(t.columns()[0].values, values(1));
+        assert_eq!(t.columns()[1].values, values(2));
     }
 
     #[test]
@@ -707,6 +861,19 @@ mod tests {
         let cols = [model_col("Orders[id]", DataType::Int64, Some("Orders[id]"), None)];
         let t = conform(data, &cols).unwrap();
         assert_eq!(t.columns()[0].values, vec![CellValue::Int(1)]);
+    }
+
+    /// Found by the generated chains of conversions: ` lead` was looked up as `lead`, and the column
+    /// `a]b` of a calculated table under its escaped name, so neither table was written.
+    #[test]
+    fn conform_reads_names_with_outer_spaces_and_brackets() {
+        let names = [" lead", "trail ", "a]b"];
+        let data = names.map(|n| col(n, DataType::Int64, vec![CellValue::Int(n.len() as i64)]));
+        let cols = [" lead", "trail ", "[a]]b]"].map(|s| model_col("C", DataType::Int64, Some(s), None));
+        for (i, c) in cols.into_iter().enumerate() {
+            let t = conform(TableData::new(data.to_vec()).unwrap(), &[c]).unwrap();
+            assert_eq!(t.columns()[0].values, data[i].values, "{}", names[i]);
+        }
     }
 
     #[test]

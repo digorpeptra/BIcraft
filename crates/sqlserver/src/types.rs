@@ -625,8 +625,8 @@ fn ansi(b: &[u8], collation: Option<[u8; 5]>) -> Result<String, ConnectError> {
     };
     text.ok_or_else(|| {
         unsupported(
-            "a char/varchar value in a code page bicraft does not read (a double-byte one, or a \
-             collation without one): CAST the column to nvarchar in the query",
+            "a char/varchar value whose collation has no code page bicraft knows: CAST the column to \
+             nvarchar in the query",
         )
     })
 }
@@ -759,13 +759,18 @@ mod tests {
             val(&g, &b),
             RemoteValue::Text("00112233-4455-6677-8899-aabbccddeeff".into())
         );
-        // a code page bicraft does not read (Japanese_CI_AS, LCID 0x0411)
+        // two bytes a character (Japanese_CI_AS, LCID 0x0411)
         let mut j = vec![BIGVARCHR, 10, 0];
         j.extend_from_slice(&[0x11, 0x04, 0xD0, 0x00, 0x00]);
         let j = ty(&j);
-        assert!(j.value(&mut Rd::new(&[2u8, 0, 0x82, 0xA0][..]), 100).is_err());
+        assert_eq!(val(&j, &[2, 0, 0x82, 0xA0]), RemoteValue::Text("あ".into()));
         assert_eq!(val(&j, &[2, 0, b'o', b'k']), RemoteValue::Text("ok".into()));
         assert_eq!(j.binary_twin(), Some(UNICODE_BIN2));
+        // a collation without a code page (Bosnian, written in two scripts)
+        let mut two = vec![BIGVARCHR, 10, 0];
+        two.extend_from_slice(&[0x1A, 0x14, 0xD0, 0x00, 0x00]);
+        let two = ty(&two);
+        assert!(two.value(&mut Rd::new(&[1u8, 0, 0xE6][..]), 100).is_err());
     }
 
     /// A `varchar` under a case-insensitive Windows collation is compared exactly under the

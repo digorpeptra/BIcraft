@@ -156,7 +156,7 @@ struct PieLabel {
 }
 
 pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, donut: bool) {
-    let cd = chart_data(ds, ctx, Some(f), true, 60);
+    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
     let by_series = cd.cats.len() <= 1 && cd.series.len() > 1;
     let mut sl: Vec<Slice> = if by_series {
         cd.series
@@ -481,7 +481,8 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         } else {
             vec![ctx.fonts.fit(&lf, &l1, room), ctx.fonts.fit(&lf, &l2, room)]
         };
-        if lines.iter().all(|t| t.is_empty()) {
+        // a label cut down to its ellipsis says nothing
+        if lines.iter().all(|t| t.is_empty() || t == "…") {
             continue;
         }
         let h = lines.len() as f32 * line_h;
@@ -828,7 +829,7 @@ const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
 const KPI_FLUENT2_GOAL_DY: f32 = 23.0;
 
 pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), false, 200);
+    let cd = chart_data(ds, ctx, Some(f), false, crate::charts::MAX_SCROLLED_CATEGORIES);
     let Some(se) = cd.series.first() else {
         return blank_visual(cv, ctx, b, ICON_KPI);
     };
@@ -1056,18 +1057,57 @@ pub(crate) fn negatives(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> usize {
 /// Says under a chart that `n` negative values are not drawn, when there is room for the words and
 /// a chart over them, and returns the box left to the chart.
 pub(crate) fn negatives_line(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, n: usize) -> Bx {
-    let px = ctx.chart_px;
-    let line = crate::axes::line_h(px) + 2.0;
+    if n == 0 {
+        return b;
+    }
     let t = format!(
         "{}: {n}",
         ctx.t("negatives_not_drawn", "Negative values not drawn")
     );
-    if n == 0 || b.h < line + 2.0 * crate::axes::CRAMPED {
+    line_under(cv, ctx, b, t, format!("< 0: {n}"))
+}
+
+/// Says under a visual that it shows the first rows only, how many and of how many, and returns the
+/// box left to it.
+pub(crate) fn unread_line(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, u: &crate::further::Unread) -> Bx {
+    let n = |n: usize| ctx.loc.number(n as f64, 0, 0, true);
+    let count = match u.all {
+        Some(all) => format!("{} / {}", n(u.read), n(all)),
+        None => n(u.read),
+    };
+    let t = format!("{}: {count}", ctx.t("first_rows_only", "First rows only"));
+    line_under(cv, ctx, b, t, count)
+}
+
+/// Says under a chart that `n` of its series are not drawn ([`crate::data::series_left`]), and
+/// returns the box left to it.
+pub(crate) fn series_line(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, n: usize) -> Bx {
+    left_line(cv, ctx, b, ctx.t("series_not_drawn", "Series not drawn"), n)
+}
+
+/// Says under a matrix that `n` of its columns are not drawn, and returns the box left to it.
+pub(crate) fn columns_line(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, n: usize) -> Bx {
+    left_line(cv, ctx, b, ctx.t("columns_not_drawn", "Columns not drawn"), n)
+}
+
+fn left_line(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, what: String, n: usize) -> Bx {
+    if n == 0 {
         return b;
     }
-    // too narrow for the words: the count alone, cut words would lose it
+    let n = ctx.loc.number(n as f64, 0, 0, true);
+    line_under(cv, ctx, b, format!("{what}: {n}"), format!("+{n}"))
+}
+
+/// Writes `t` under a visual, `short` when it is too narrow for it (cut words would lose the
+/// number), and returns the box left to the visual; nothing when there is no room for both.
+fn line_under(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, t: String, short: String) -> Bx {
+    let px = ctx.chart_px;
+    let line = crate::axes::line_h(px) + 2.0;
+    if b.h < line + 2.0 * crate::axes::CRAMPED {
+        return b;
+    }
     let t = if crate::charts::tw(ctx, &t, px) > b.w {
-        format!("< 0: {n}")
+        short
     } else {
         t
     };
@@ -1341,7 +1381,7 @@ const TREEMAP_FLUENT2_PX: f32 = 14.0;
 const TREEMAP_DETAIL_FLUENT2_PX: f32 = 12.67;
 
 pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, 80);
+    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
     let Some(se) = cd.series.first() else {
         return blank_visual(cv, ctx, b, ICON_TABLE);
     };

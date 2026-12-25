@@ -213,3 +213,144 @@ fn a_measure_with_a_kpi_is_removed_with_it() {
         "the table's default detail rows stay"
     );
 }
+
+/// Writes `m` over `bytes` and reads it back the same.
+fn written(bytes: &[u8], m: &SemanticModel) -> bicraft_metadata::MetadataTables {
+    let out = write_sqlitedb_at(bytes, m, NOW).unwrap_or_else(|e| panic!("{e}"));
+    let back = read_sqlitedb(&out).unwrap();
+    assert_eq!(
+        serde_json::to_value(&back).unwrap(),
+        serde_json::to_value(m).unwrap()
+    );
+    bicraft_metadata::tables_from_sqlitedb(&out).unwrap()
+}
+
+/// Properties no stored row depends on are cells of the object's row: set, then taken back.
+#[test]
+fn plain_properties_are_written_in_place() {
+    let (bytes, base) = fixture("objects");
+    let set = |x: &mut bicraft_model::Properties, all: &[(&str, Value)]| {
+        for (k, v) in all {
+            x.insert((*k).to_string(), v.clone());
+        }
+    };
+    let mut m = base.clone();
+    set(
+        &mut m.extra,
+        &[
+            ("discourageImplicitMeasures", json!(true)),
+            ("discourageReportMeasures", json!(true)),
+            ("dataAccessOptions", json!({"legacyRedirects": true})),
+            ("disableAutoExists", json!(1)),
+            ("maxParallelismPerQuery", json!(4)),
+            ("sourceQueryCulture", json!("fr-FR")),
+            ("valueFilterBehavior", json!("independent")),
+            ("defaultMeasure", json!({"table": "Sales", "measure": "Total"})),
+        ],
+    );
+    let t = table(&mut m, "Sales");
+    t.lineage_tag = Some("11111111-2222-4333-8444-555555555555".into());
+    set(
+        &mut t.extra,
+        &[
+            ("isPrivate", json!(true)),
+            ("showAsVariationsOnly", json!(true)),
+            ("sourceLineageTag", json!("elsewhere")),
+            ("alternateSourcePrecedence", json!(3)),
+        ],
+    );
+    let c = t.column_mut("City").unwrap();
+    c.lineage_tag = Some("11111111-2222-4333-8444-666666666666".into());
+    set(
+        &mut c.extra,
+        &[
+            ("isNullable", json!(false)),
+            ("alignment", json!("left")),
+            ("tableDetailPosition", json!(2)),
+            ("isDefaultImage", json!(true)),
+            ("keepUniqueRows", json!(true)),
+            ("displayOrdinal", json!(7)),
+            ("sourceProviderType", json!("nvarchar(50)")),
+            ("encodingHint", json!("hash")),
+        ],
+    );
+    written(&bytes, &m);
+    let out = write_sqlitedb_at(&bytes, &m, NOW).unwrap();
+    let mut back = base.clone();
+    // (an object the file gave no tag has its row's NULL back)
+    back.extra.shift_remove("defaultMeasure");
+    written(&out, &back);
+
+    // a value of the wrong kind is refused, and what the stored rows depend on
+    let mut m = base.clone();
+    set(
+        &mut m.extra,
+        &[
+            ("disableAutoExists", json!("no")),
+            ("collation", json!("Latin1_General_100_CS_AS")),
+            ("defaultMode", json!("directQuery")),
+            ("defaultMeasure", json!({"table": "Sales", "measure": "Nope"})),
+        ],
+    );
+    let c = table(&mut m, "Sales").column_mut("City").unwrap();
+    set(&mut c.extra, &[("isAvailableInMdx", json!(false))]);
+    let got = refusals(&bytes, &m);
+    for w in [
+        "disableAutoExists is not a whole number",
+        "`collation` changed",
+        "`defaultMode` changed",
+        "defaultMeasure names no measure",
+        "`isAvailableInMdx` changed",
+    ] {
+        assert!(got.iter().any(|r| r.contains(w)), "{w}: {got:?}");
+    }
+}
+
+/// Shared expressions are rows of their own: added, renamed by lineage tag, moved to a query group
+/// this edit adds, and removed with the group none is in any more.
+#[test]
+fn shared_expressions_and_their_groups_are_written() {
+    let (bytes, base) = fixture("objects");
+    assert!(!base.expressions.is_empty());
+    let mut m = base.clone();
+    let first = &mut m.expressions[0];
+    first.name = "Renamed".into();
+    first
+        .lineage_tag
+        .get_or_insert_with(|| "00000000-0000-4000-8000-0000000000aa".into());
+    let tag = first.lineage_tag.clone();
+    let mut tagged = base.clone();
+    tagged.expressions[0].lineage_tag = tag;
+    let bytes = write_sqlitedb_at(&bytes, &tagged, NOW).unwrap();
+    m.expressions[0]
+        .extra
+        .insert("queryGroup".into(), json!("New\\Deep"));
+    m.expressions.push(bicraft_model::NamedExpression {
+        name: "Second".into(),
+        kind: "m".into(),
+        expression: "Renamed + 1".into(),
+        description: Some("After the first".into()),
+        lineage_tag: Some("00000000-0000-4000-8000-0000000000ab".into()),
+        annotations: vec![bicraft_model::Annotation {
+            name: "PBI_ResultType".into(),
+            value: "Number".into(),
+        }],
+        extra: serde_json::from_value(json!({"queryGroup": "New\\Deep"})).unwrap(),
+    });
+    m.extra
+        .insert("queryGroups".into(), json!([{"folder": "New\\Deep"}]));
+    let before = bicraft_metadata::tables_from_sqlitedb(&bytes).unwrap();
+    let after = written(&bytes, &m);
+    assert_eq!(after.rows("QueryGroup").len(), 1);
+    let id = |t: &bicraft_metadata::MetadataTables| t.rows("Expression")[0].get("ID").cloned();
+    assert_eq!(id(&before), id(&after), "a rename keeps the row");
+
+    let out = write_sqlitedb_at(&bytes, &m, NOW).unwrap();
+    let mut none = m.clone();
+    none.expressions.clear();
+    none.extra.shift_remove("queryGroups");
+    let rows = written(&out, &none);
+    assert!(rows.rows("Expression").is_empty() && rows.rows("QueryGroup").is_empty());
+    let notes = rows.rows("Annotation");
+    assert!(notes.iter().all(|r| r.get("Value") != Some(&"Number".into())));
+}

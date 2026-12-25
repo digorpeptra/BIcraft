@@ -1,10 +1,11 @@
 //! A mutable copy of the metadata rows with the few operations the structural writer needs:
 //! find by ID or foreign key, delete, update, insert with the table's column set, allocate IDs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::Error;
 use crate::input::{MetaRow, MetaValue, MetadataTables, Row, column_key};
+use crate::row_shape::RowShape;
 use crate::structural::data::StoragePlan;
 use crate::structural::names;
 
@@ -14,7 +15,16 @@ use crate::structural::names;
 pub(crate) const NEVER: i64 = 31_240_512_000_000_000;
 
 pub(crate) struct Store {
+    /// Read by callers, changed here only: `places` and `shapes` follow it.
     pub(crate) t: MetadataTables,
+    /// Where each object's row is, by table (its stored name) and ID.
+    places: HashMap<String, HashMap<i64, usize>>,
+    /// The `Column` rows of each table, by its ID: their IDs, in row order.
+    columns_of: HashMap<i64, Vec<i64>>,
+    /// The columns of the tables rows were added to.
+    shapes: HashMap<String, RowShape>,
+    /// The paths of `plan.add`, in lower case.
+    new_paths: HashSet<String>,
     pub(crate) now: i64,
     max_id: i64,
     allocated: bool,
@@ -48,7 +58,20 @@ impl Store {
         {
             max_id = max_id.max(m);
         }
+        let mut columns_of: HashMap<i64, Vec<i64>> = HashMap::new();
+        for r in base.rows("Column").iter().map(Row) {
+            if let (Some(table), Some(id)) = (r.int("TableID"), r.id()) {
+                columns_of.entry(table).or_default().push(id);
+            }
+        }
         Ok(Self {
+            columns_of,
+            places: base
+                .iter()
+                .map(|(name, rows)| (name.to_string(), places(rows)))
+                .collect(),
+            shapes: HashMap::new(),
+            new_paths: HashSet::new(),
             t: base.clone(),
             now,
             max_id,
@@ -73,7 +96,21 @@ impl Store {
         if id == 0 {
             return None;
         }
-        self.t.rows(table).iter().map(Row).find(|r| r.id() == Some(id))
+        self.t.rows(table).get(self.place(table, id)?).map(Row)
+    }
+
+    /// The `Column` rows of the table `table_id`, in row order.
+    pub(crate) fn columns_of(&self, table_id: i64) -> impl Iterator<Item = Row<'_>> {
+        self.columns_of
+            .get(&table_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.row("Column", *id))
+    }
+
+    /// Where the row of `table` with `ID` = `id` is.
+    fn place(&self, table: &str, id: i64) -> Option<usize> {
+        self.places.get(self.t.key(table)?)?.get(&id).copied()
     }
 
     /// An integer column of the row `table[id]`.
@@ -116,19 +153,31 @@ impl Store {
 
     /// Deletes the row of `table` with `ID` = `id` (no-op when absent).
     pub(crate) fn delete(&mut self, table: &str, id: i64) {
-        if let Some(rows) = self.t.rows_mut(table) {
-            rows.retain(|r| Row(r).id() != Some(id));
+        let (Some(at), Some(key)) = (self.place(table, id), self.t.key(table).map(str::to_string)) else {
+            return;
+        };
+        if let Some(rows) = self.t.rows_mut(&key)
+            && at < rows.len()
+        {
+            let row = rows.remove(at);
+            if key.eq_ignore_ascii_case("Column")
+                && let Some(ids) = Row(&row).int("TableID").and_then(|t| self.columns_of.get_mut(&t))
+            {
+                ids.retain(|x| *x != id);
+            }
+            self.shapes.remove(&key);
+            let left = places(rows);
+            self.places.insert(key, left);
         }
     }
 
     /// Sets `col` of `table[id]` when the row has that column and the value differs. Returns
     /// whether something changed.
     pub(crate) fn set(&mut self, table: &str, id: i64, col: &str, v: MetaValue) -> bool {
-        let Some(row) = self
-            .t
-            .rows_mut(table)
-            .and_then(|rows| rows.iter_mut().find(|r| Row(r).id() == Some(id)))
-        else {
+        let Some(at) = self.place(table, id) else {
+            return false;
+        };
+        let Some(row) = self.t.rows_mut(table).and_then(|rows| rows.get_mut(at)) else {
             return false;
         };
         let Some(key) = column_key(row, col).map(str::to_string) else {
@@ -138,6 +187,9 @@ impl Store {
             return false;
         }
         row.insert(key, v);
+        if let Some(shape) = self.t.key(table).and_then(|k| self.shapes.get_mut(k)) {
+            shape.changed(col);
+        }
         true
     }
 
@@ -155,39 +207,27 @@ impl Store {
     /// SQLite adapter then reports it), and a column the cells do not name gets the integer every
     /// existing row shares, else NULL. An empty table takes the cells as given.
     pub(crate) fn insert(&mut self, table: &str, cells: Vec<(&str, MetaValue)>) {
-        let existing = self.t.rows(table);
-        let mut row = MetaRow::new();
-        if existing.is_empty() {
-            for (k, v) in cells {
-                row.insert(k.to_string(), v);
-            }
-        } else {
-            let mut columns: Vec<&str> = Vec::new();
-            for r in existing {
-                for k in r.keys() {
-                    if !columns.iter().any(|c| c == k) {
-                        columns.push(k);
-                    }
-                }
-            }
-            let mut cells: Vec<(&str, Option<MetaValue>)> =
-                cells.into_iter().map(|(k, v)| (k, Some(v))).collect();
-            for col in &columns {
-                let v = match cells.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(col)) {
-                    Some((_, v)) => v.take().unwrap_or(MetaValue::Null),
-                    None => shared_integer(existing, col),
-                };
-                row.insert((*col).to_string(), v);
-            }
-            for (k, v) in cells {
-                if let Some(v) = v
-                    && v != MetaValue::Null
-                {
-                    row.insert(k.to_string(), v);
-                }
+        let key = self.t.key(table).unwrap_or(table).to_string();
+        let rows = self.t.rows(&key);
+        let shape = self
+            .shapes
+            .entry(key.clone())
+            .or_insert_with(|| RowShape::of(rows));
+        let row = shape.row(rows, cells, |v| v, Some);
+        shape.push(&row);
+        if let Some(id) = Row(&row).id() {
+            let at = rows.len();
+            self.places
+                .entry(key.clone())
+                .or_default()
+                .entry(id)
+                .or_insert(at);
+            if key.eq_ignore_ascii_case("Column")
+                && let Some(table) = Row(&row).int("TableID")
+            {
+                self.columns_of.entry(table).or_default().push(id);
             }
         }
-        let key = self.t.key(table).unwrap_or(table).to_string();
         self.t.push_row(&key, row);
     }
 
@@ -264,13 +304,13 @@ impl Store {
         owner_type: i64,
         folder_id: i64,
         name: &str,
-        bytes: Vec<u8>,
+        bytes: crate::structural::data::FileBytes,
     ) -> Result<i64, Error> {
         let folder = self
             .text("StorageFolder", folder_id, "Path")
             .ok_or_else(|| Error::Invalid(format!("storage folder {folder_id} is missing")))?;
         let path = names::logical_path(&folder, name);
-        if self.plan.add.iter().any(|f| f.path.eq_ignore_ascii_case(&path)) {
+        if !self.new_paths.insert(path.to_ascii_lowercase()) {
             return Err(Error::Invalid(format!("two new files share the path `{path}`")));
         }
         let id = self.alloc()?;
@@ -326,11 +366,13 @@ fn is_maxid(r: &MetaRow) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("MAXID"))
 }
 
-/// The integer every row holds in `col`, or NULL.
-fn shared_integer(rows: &[MetaRow], col: &str) -> MetaValue {
-    let mut values = rows.iter().map(|r| Row(r).get(col));
-    match values.next().flatten() {
-        Some(v @ MetaValue::Integer(_)) if values.all(|x| x == Some(v)) => v.clone(),
-        _ => MetaValue::Null,
+/// Where the row of each ID is among `rows`.
+fn places(rows: &[MetaRow]) -> HashMap<i64, usize> {
+    let mut out = HashMap::with_capacity(rows.len());
+    for (at, r) in rows.iter().enumerate() {
+        if let Some(id) = Row(r).id() {
+            out.entry(id).or_insert(at);
+        }
     }
+    out
 }

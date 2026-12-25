@@ -29,7 +29,7 @@ pub struct Calc {
 
 const PER_CATEGORY: (&str, &str) = ("Aggregate per category", "Agrégat par catégorie");
 const FILTERS: (&str, &str) = ("Filters", "Filtres");
-const TIME: (&str, &str) = ("Time intelligence", "Time intelligence");
+const TIME: (&str, &str) = ("Time intelligence", "Intelligence temporelle");
 const TOTALS: (&str, &str) = ("Totals", "Totaux");
 const MATH: (&str, &str) = ("Mathematical operations", "Opérations mathématiques");
 const TEXT: (&str, &str) = ("Text", "Texte");
@@ -385,6 +385,16 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     true
 }
 
+/// The measure `measure.quick` wrote: in the Data pane, its table unrolled, and on the formula bar
+/// at the next frame, as the dialog says.
+pub fn made(app: &mut App, v: &Value) {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    if let (Some(table), Some(measure)) = (text("table"), text("measure")) {
+        app.panes.open.insert(format!("t:{table}"));
+        app.cmd.quick_made = Some((table, measure));
+    }
+}
+
 /// Keeps the answer of the filter column's `column.values` ([`Then::QuickValues`]).
 pub fn values_answer(app: &mut App, column: String, r: Result<Value, String>) {
     let Some(d) = app.cmd.quick.as_mut() else {
@@ -488,6 +498,9 @@ pub fn call(d: &QuickDialog, l: Lang) -> Result<Call, String> {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    if let Some((table, name)) = app.cmd.quick_made.take() {
+        crate::formula::pick(ctx, crate::formula::Kind::Measure, Some(&table), &name, false);
+    }
     let Some(mut d) = app.cmd.quick.take() else {
         return;
     };
@@ -501,7 +514,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(480.0);
+            widgets::dialog_width(ui, 480.0);
             widgets::dialog_body(ui, "bicraft-quick-measures-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });
@@ -544,7 +557,7 @@ fn footer(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang, close: &mut 
     if footer.ok() {
         match call(d, l) {
             Ok(c) => {
-                app.run(c, Then::Nothing);
+                app.run(c, Then::QuickMade);
                 *close = true;
             }
             Err(e) => d.problem = Some(e),

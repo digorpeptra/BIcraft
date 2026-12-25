@@ -330,8 +330,7 @@ pub fn show(ui: &mut Ui, n: &mut Nav, l: Lang, t: &Tokens) -> Option<usize> {
                 );
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, &label));
                 let open = *open;
-                ui.ctx()
-                    .accesskit_node_builder(id, |node| node.set_expanded(open));
+                crate::widgets::unrolled(ui.ctx(), id, open);
                 let toggle = match keys {
                     Some(Key::ArrowRight) if !open => true,
                     Some(Key::ArrowRight) => {

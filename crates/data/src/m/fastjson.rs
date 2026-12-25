@@ -12,35 +12,51 @@
 //!     #"Changed Type"
 //! ```
 //!
-//! (with or without the type step, also as nested calls). Instead of a record of M values per
-//! item, a table of them and the load's conversion of each, the document is read record by
+//! (with or without the type step, also as nested calls), or with the names of the columns
+//! (`Table.FromRecords(Source, {"Id", …}, MissingField.UseNull)`), or as the editor makes a table of a
+//! list, over an array or over a file of one record a line:
+//!
+//! ```text
+//!     Table = Table.FromList(Source, Splitter.SplitByNothing(), null, null, ExtraValues.Error),
+//!     Expanded = Table.ExpandRecordColumn(Table, "Column1", {"Id", …}, {"Id", …})
+//!
+//!     Source = Table.FromColumns({Lines.FromBinary(File.Contents("…"), null, null, 65001)}),
+//!     Parsed = Table.TransformColumns(Source, {{"Column1", Json.Document}}),
+//!     Expanded = Table.ExpandRecordColumn(Parsed, "Column1", {"Id", …}, {"Id", …})
+//! ```
+//!
+//! Instead of a record of M values per item, a table of them and the load's conversion of each, the document is read record by
 //! record (`json::Records`) and each field is converted straight into its packed column
 //! (`packed::Filled`) with the conversions `Table.TransformColumnTypes` and the load make
 //! (`fastload::Conv`), with exact fast forms for whole numbers, amounts, doubles, ISO dates and
-//! texts. The columns are the first record's fields, as `Table.FromRecords` takes them.
+//! texts. The columns are the first record's fields, as `Table.FromRecords` takes them, or those the
+//! query names: a record may then lack some (a blank), or hold objects and lists in the others.
 //!
 //! The text is cut before records into blocks the scan pool's threads read. A cut is only a guess
-//! (`}, {` may sit inside a string): a block counts when it starts where the one before it stopped,
+//! (`}, {` may sit inside a string; a line break may not): a block counts when it starts where the one before it stopped,
 //! and is read again from there otherwise, so the records are always those of one reading. With a
 //! sink, the rows go to it as they are read when every column has its type (an untyped column's is
 //! inferred from all its values: the blocks are kept until the end).
 //!
 //! The result is the evaluator's: same names, types, values, errors loaded as blanks, the same
-//! row cap. A field holding an object or a list, a record without one of the columns, an empty
-//! list, a document `Json.Document` refuses, or anything else the evaluator reports returns
+//! row cap. A column holding an object or a list, a record without one of the first record's fields, a
+//! blank line, an empty list, a document `Json.Document` refuses, or anything else the evaluator reports returns
 //! `None`: the evaluator runs the query.
 
 use std::borrow::Cow;
 
-use super::ast::Expr;
+use super::ast::{Expr, ListItem};
 use super::convert::CultureInfo;
 use super::eval::Interp;
 use super::fastcsv::{CountSink, Steps};
 use super::fastload::{Conv, Step, Types, fail, types_step};
 use super::fastremote::number;
-use super::json::{Key, Records, Scalar, key_text};
+use super::json::{Key, Layout, Most, Records, Scalar, key_text};
+use super::lib::opt_number;
+use super::lib::table::{MISSING_NULL, missing_mode};
 use super::packed::{Filled, Part, Parts};
-use super::value::{Facet, Kind, MType, Num, Value, plain_real};
+use super::value::{Facet, Func, Kind, MType, Native, Num, Value, plain_real};
+use super::written::Forms;
 use crate::value as cv;
 use crate::{CellValue, Error, SourceOptions, TableData};
 use bicraft_scan::pool;
@@ -59,29 +75,154 @@ pub(super) fn try_load_into(
     let (steps, body) = Steps::of(main, interp, opts);
     let top = steps.resolve(body);
     let (types, after) = types_step(&steps, interp, top)?;
-    let fr = steps.call(interp, after, "Table.FromRecords")?;
-    if fr.len() != 1 {
-        return None;
-    }
-    let doc = steps.call(interp, steps.resolve(fr.first()?), "Json.Document")?;
-    let content = steps.value(interp, doc.first())?;
-    let encoding = super::lib::opt_number(&steps.value(interp, doc.get(1))?).ok()?;
-    let Value::Binary(bin) = &content else {
+    let source = Source::of(&steps, interp, after)?;
+    let Value::Binary(bin) = &source.content else {
         return None;
     };
     bin.file_path()?;
-    let text = match super::lib::source::source_text(interp, &content, encoding) {
+    let text = match super::lib::source::source_text(interp, &source.content, source.encoding) {
         Ok(t) => t,
         Err(f) => return fail(f),
     };
     if let Err(f) = interp.tick((text.len() / 16) as u64) {
         return fail(f);
     }
-    let max_items = interp.limits.max_rows.saturating_mul(16);
-    let depth = interp.limits.max_eval_depth.min(512);
-    let text = text.trim_start_matches('\u{feff}');
-    let records = Records::new(text, depth, max_items).ok()?;
-    load(interp, opts, (text, max_items), records, types.as_ref(), sink)
+    let most = Most {
+        depth: interp.limits.max_eval_depth.min(512),
+        items: interp.limits.max_rows.saturating_mul(16),
+    };
+    let file = File {
+        text: text.trim_start_matches('\u{feff}'),
+        layout: source.layout,
+        most,
+    };
+    load(interp, opts, &file, source.fields, types.as_ref(), sink)
+}
+
+/// What a query reads its records from, and which fields of theirs.
+struct Source {
+    content: Value,
+    encoding: Option<f64>,
+    layout: Layout,
+    /// The fields named, each with its column's name; `None`: the first record's, which every record has.
+    fields: Option<Vec<(String, String)>>,
+}
+
+/// The texts of a list.
+fn texts(v: &Value) -> Option<Vec<String>> {
+    let Value::List(items) = v else { return None };
+    let text = |v: &Value| super::lib::text(v).ok().map(str::to_string);
+    items.iter().map(text).collect()
+}
+
+impl Source {
+    /// `e` as one of the module's forms.
+    fn of(steps: &Steps<'_>, interp: &mut Interp, e: &Expr) -> Option<Self> {
+        if let Some(a) = steps.call(interp, e, "Table.FromRecords") {
+            let fields = match a {
+                [_] => None,
+                [_, names, missing] => {
+                    let missing = steps.value(interp, Some(missing))?;
+                    if missing_mode(&missing).ok()? != MISSING_NULL {
+                        return None;
+                    }
+                    let names = texts(&steps.value(interp, Some(names))?)?;
+                    Some(names.iter().cloned().zip(names.iter().cloned()).collect())
+                }
+                _ => return None,
+            };
+            return Self::array(steps, interp, a.first()?, fields);
+        }
+        let a = steps.call(interp, e, "Table.ExpandRecordColumn")?;
+        let column = steps.value(interp, a.get(1))?;
+        let fields = texts(&steps.value(interp, a.get(2))?)?;
+        let names = match steps.value(interp, a.get(3))? {
+            Value::Null => fields.clone(),
+            v => texts(&v)?,
+        };
+        // the one column of a table made of a list
+        if super::lib::text(&column).ok()? != "Column1" || names.len() != fields.len() {
+            return None;
+        }
+        let fields = Some(fields.into_iter().zip(names).collect());
+        let table = steps.resolve(a.first()?);
+        if let Some(list) = Self::listed(steps, interp, table) {
+            return Self::array(steps, interp, list, fields);
+        }
+        let [lines, parse] = steps.call(interp, table, "Table.TransformColumns")? else {
+            return None;
+        };
+        if !Self::parses(&steps.value(interp, Some(parse))?) {
+            return None;
+        }
+        let lines = Self::listed(steps, interp, steps.resolve(lines))?;
+        let a = steps.call(interp, steps.resolve(lines), "Lines.FromBinary")?;
+        // no quotes to mind, no line breaks kept
+        for option in [a.get(1), a.get(2)] {
+            match steps.value(interp, option)? {
+                Value::Null | Value::Logical(false) => {}
+                Value::Number(n) if n.f() == 0.0 => {}
+                _ => return None,
+            }
+        }
+        Some(Source {
+            content: steps.value(interp, a.first())?,
+            encoding: opt_number(&steps.value(interp, a.get(3))?).ok()?,
+            layout: Layout::Lines,
+            fields,
+        })
+    }
+
+    /// `e` as the `Json.Document` of a file.
+    fn array(
+        steps: &Steps<'_>,
+        interp: &mut Interp,
+        e: &Expr,
+        fields: Option<Vec<(String, String)>>,
+    ) -> Option<Self> {
+        let a = steps.call(interp, steps.resolve(e), "Json.Document")?;
+        Some(Source {
+            content: steps.value(interp, a.first())?,
+            encoding: opt_number(&steps.value(interp, a.get(1))?).ok()?,
+            layout: Layout::Array,
+            fields,
+        })
+    }
+
+    /// The list whose items are the rows of the table `e`, of one column `Column1`.
+    fn listed<'e>(steps: &Steps<'e>, interp: &mut Interp, e: &'e Expr) -> Option<&'e Expr> {
+        if let Some(a) = steps.call(interp, e, "Table.FromColumns") {
+            let [Expr::List(lists)] = a else { return None };
+            let [ListItem::One(list)] = lists.as_slice() else {
+                return None;
+            };
+            return Some(list);
+        }
+        let a = steps.call(interp, e, "Table.FromList")?;
+        let Value::Function(splitter) = steps.value(interp, a.get(1))? else {
+            return None;
+        };
+        let whole = matches!(&*splitter, Func::Native(Native::SplitByNothing));
+        // no names, no default
+        let plain = steps.value(interp, a.get(2))?.is_null() && steps.value(interp, a.get(3))?.is_null();
+        steps.value(interp, a.get(4))?;
+        a.first().filter(|_| whole && plain)
+    }
+
+    /// Whether `v` is `{{"Column1", Json.Document}}`, in one list or two, the function as it is or as
+    /// `each Json.Document(_)`.
+    fn parses(v: &Value) -> bool {
+        let Value::List(items) = v else { return false };
+        let pair = match items.as_slice() {
+            [Value::List(pair)] => pair.as_slice(),
+            pair => pair,
+        };
+        let [Value::Text(name), Value::Function(f)] = pair else {
+            return false;
+        };
+        let parse = matches!(&**f, Func::Builtin(b) if b.name == "Json.Document");
+        &**name == "Column1" && parse
+    }
 }
 
 /// A column's fast form.
@@ -94,23 +235,36 @@ enum Fast {
     Int,
     Real,
     Currency,
-    Date,
+    Date(Kind),
 }
 
 /// A column as the threads that read the blocks know it.
 struct Plan {
-    name: String,
+    field: String,
     step: Option<Step>,
     fast: Fast,
 }
 
+/// The text of a file, how it holds its records, and the evaluator's limits.
+#[derive(Clone, Copy)]
+struct File<'t> {
+    text: &'t str,
+    layout: Layout,
+    most: Most,
+}
+
 /// What the blocks are read with.
 struct Shape<'t> {
-    text: &'t str,
-    max_items: usize,
+    file: File<'t>,
     plans: Vec<Plan>,
-    /// The columns' names as keys of the text, up to the first one that has an escape there.
+    /// The first record's fields as keys of the text, up to the first one that has an escape there, and
+    /// the column of each.
     keys: Vec<String>,
+    places: Vec<Option<usize>>,
+    /// A record without one of the columns holds a blank there.
+    missing: bool,
+    /// How JSON writes numbers.
+    numbers: Forms,
     culture: CultureInfo,
     /// A value that does not convert is loaded as a blank.
     nulls: bool,
@@ -129,9 +283,10 @@ struct Block {
 }
 
 /// Where the blocks after the one at `start` start: after the `,` of the first `}, {` in each
-/// [`BLOCK`] bytes.
+/// [`BLOCK`] bytes, or after the first line feed.
 struct Cuts<'t> {
     text: &'t [u8],
+    layout: Layout,
     at: usize,
 }
 
@@ -143,6 +298,11 @@ impl Iterator for Cuts<'_> {
         // the end of the text when nothing is found, so that it is searched once
         self.at = self.text.len();
         let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
+        if self.layout == Layout::Lines {
+            at += self.text.get(at..)?.iter().position(|c| *c == b'\n')? + 1;
+            self.at = at;
+            return (at < self.text.len()).then_some(at);
+        }
         loop {
             at += self.text.get(at..)?.iter().position(|c| *c == b'}')? + 1;
             let mut rest = self
@@ -165,44 +325,54 @@ impl Iterator for Cuts<'_> {
 fn load(
     interp: &mut Interp,
     opts: &SourceOptions,
-    (text, max_items): (&str, usize),
-    mut records: Records<'_>,
+    file: &File<'_>,
+    fields: Option<Vec<(String, String)>>,
     types: Option<&Types>,
     sink: Option<CountSink<'_>>,
 ) -> Option<Result<(TableData, usize), Error>> {
+    let mut records = Records::new(file.text, file.layout, file.most).ok()?;
     let start = records.position();
     // the array itself, and the blocks' values
     let mut items = records.items();
-    // the first record: the columns, its fields in order (a repeated key gives one)
-    let mut names: Vec<Cow<'_, str>> = Vec::new();
+    // the first record's fields in order (a repeated key gives one)
+    let mut met: Vec<Cow<'_, str>> = Vec::new();
+    let named = fields.is_some();
     let more = records
-        .next(&[], |k, _| {
-            if let Key::Other(k) = k
-                && !names.contains(&k)
-            {
-                names.push(k);
-            }
-        })
+        .next(
+            &[],
+            |_| named,
+            |k, _| {
+                if let Key::Other(k) = k
+                    && !met.contains(&k)
+                {
+                    met.push(k);
+                }
+            },
+        )
         .ok()?;
     // an empty list: a table without columns
-    if !more || names.is_empty() {
+    if !more {
         return None;
     }
-    if names.len() > interp.limits.max_columns {
+    // each column's field, and its name
+    let missing = fields.is_some();
+    let fields = fields.unwrap_or_else(|| met.iter().map(|k| (k.to_string(), k.to_string())).collect());
+    let twice = |(i, (_, name)): (usize, &(String, String))| fields.iter().take(i).any(|(_, n)| n == name);
+    if fields.is_empty() || fields.len() > interp.limits.max_columns || fields.iter().enumerate().any(twice) {
         return None;
     }
     // a type step naming a column the records do not have: the evaluator reports it
     if let Some(t) = types
-        && t.ops.iter().any(|(n, _)| !names.iter().any(|m| m == n))
+        && t.ops.iter().any(|(n, _)| !fields.iter().any(|(_, m)| m == n))
     {
         return None;
     }
-    let mut convs = Vec::with_capacity(names.len());
-    let mut plans = Vec::with_capacity(names.len());
-    for n in &names {
-        let to = Types::of(types, n);
+    let mut convs = Vec::with_capacity(fields.len());
+    let mut plans = Vec::with_capacity(fields.len());
+    for (field, name) in &fields {
+        let to = Types::of(types, name);
         plans.push(Plan {
-            name: n.to_string(),
+            field: field.clone(),
             // a type a thread cannot carry: the evaluator's
             step: match &to {
                 Some(t) => Some(Step::of(t)?),
@@ -210,20 +380,28 @@ fn load(
             },
             fast: Fast::of(to.as_ref()),
         });
-        convs.push(Conv::new(n.to_string(), &MType::any(), to)?);
+        convs.push(Conv::new(name.clone(), &MType::any(), to)?);
+    }
+    // a field read into two columns: each value goes to one place here
+    let place = |k: &str| plans.iter().position(|p| p.field == *k);
+    if plans.iter().enumerate().any(|(i, p)| place(&p.field) != Some(i)) {
+        return None;
     }
     let shape = Shape {
-        text,
-        max_items,
+        file: *file,
+        keys: met.iter().map_while(|n| key_text(n)).collect(),
+        places: met.iter().map(|n| place(n)).collect(),
+        missing,
         plans,
-        keys: names.iter().map_while(|n| key_text(n)).collect(),
+        numbers: CultureInfo::from_name("").forms,
         culture: types.map_or_else(|| interp.culture.clone(), |t| t.culture.clone()),
         nulls: !opts.strict_errors,
         packed: sink.is_some(),
     };
     let ops = types.map_or(0, |t| t.ops.len() as u64);
     let mut cuts = Cuts {
-        text: text.as_bytes(),
+        text: file.text.as_bytes(),
+        layout: file.layout,
         at: start,
     };
     let at_once = crate::csvscan::threads().saturating_mul(4);
@@ -258,7 +436,7 @@ fn load(
             items = items.saturating_add(block.items);
             // past a cap: the evaluator reads the whole document first, and may refuse it for
             // another reason (its number of values); it reports it
-            if items > max_items
+            if items > file.most.items
                 || interp.check_rows(rows).is_err()
                 || interp
                     .tick((block.part.rows as u64).saturating_mul(1 + ops))
@@ -284,17 +462,18 @@ impl Shape<'_> {
             cols.push((Filled::new(conv.declared, self.packed), conv, 0usize));
         }
         let mut vals: Vec<Option<Scalar<'_>>> = self.plans.iter().map(|_| None).collect();
-        let mut records = Records::resume(self.text, start, self.max_items);
+        let mut records = Records::resume(self.file.text, start, self.file.layout, self.file.most);
+        // the fields usually come in the first record's order
+        let place = |k: &Key<'_>| match k {
+            Key::Expected(i) => self.places.get(*i).copied().flatten(),
+            Key::Other(k) => self.plans.iter().position(|p| p.field == *k),
+        };
         let mut rows = 0usize;
         while records.position() < end && !records.is_done() {
-            let more = records.next(&self.keys, |k, v| {
-                // the fields usually come in the columns' order
-                let i = match k {
-                    Key::Expected(i) => Some(i),
-                    Key::Other(k) => self.plans.iter().position(|p| p.name == k),
-                };
+            let skip = |k: &Key<'_>| self.missing && place(k).is_none();
+            let more = records.next(&self.keys, skip, |k, v| {
                 // a field that is not a column is left out; a repeated key keeps its last value
-                if let Some(slot) = i.and_then(|i| vals.get_mut(i)) {
+                if let Some(slot) = place(&k).and_then(|i| vals.get_mut(i)) {
                     *slot = Some(v);
                 }
             });
@@ -302,8 +481,13 @@ impl Shape<'_> {
                 return None;
             }
             for (((filled, conv, errors), p), v) in cols.iter_mut().zip(&self.plans).zip(&mut vals) {
-                // a record without one of the columns: the evaluator reports it
-                self.push(v.take()?, p.fast, conv, filled, errors)?;
+                let v = match v.take() {
+                    Some(v) => v,
+                    None if self.missing => Scalar::Null,
+                    // a record without one of the columns: the evaluator reports it
+                    None => return None,
+                };
+                self.push(v, p.fast, conv, filled, errors)?;
             }
             rows += 1;
         }
@@ -331,13 +515,22 @@ impl Shape<'_> {
         out: &mut Filled,
         errors: &mut usize,
     ) -> Option<()> {
+        let written = |t: &str| self.numbers.number(t);
+        let real = |t: &str| plain_real(t).or_else(|| written(t)?.real());
         let cell = match (&v, fast) {
             (Scalar::Null, _) => Some(CellValue::Null),
-            (Scalar::Num(t), Fast::Int) => cv::fast_int(t).map(CellValue::Int),
-            (Scalar::Num(t), Fast::Real) => plain_real(t).map(CellValue::Real),
-            (Scalar::Num(t), Fast::Any) => plain_real(t).map(|x| number(x, None)),
-            (Scalar::Num(t), Fast::Currency) => cv::fast_fixed(t, b'.').map(CellValue::Decimal),
-            (Scalar::Str(s), Fast::Date) => cv::fast_iso_day(s).map(|d| CellValue::DateTime(d as f64)),
+            (Scalar::Num(t), Fast::Int) => cv::fast_int(t).or_else(|| written(t)?.int()).map(CellValue::Int),
+            (Scalar::Num(t), Fast::Real) => real(t).map(CellValue::Real),
+            (Scalar::Num(t), Fast::Any) => real(t).map(|x| number(x, None)),
+            (Scalar::Num(t), Fast::Currency) => cv::fast_fixed(t, b'.')
+                .or_else(|| written(t)?.ten_thousandths())
+                .map(CellValue::Decimal),
+            (Scalar::Str(s), Fast::Date(kind)) => self
+                .culture
+                .forms
+                .moment(s)
+                .and_then(|m| m.serial(kind))
+                .map(CellValue::DateTime),
             (Scalar::Str(s), Fast::Text | Fast::Any) => {
                 out.push_text(s);
                 return Some(());
@@ -373,7 +566,7 @@ impl Fast {
             (Kind::Number, Facet::Int64) => Fast::Int,
             (Kind::Number, Facet::Currency) => Fast::Currency,
             (Kind::Number, Facet::None | Facet::Double) => Fast::Real,
-            (Kind::Date | Kind::DateTime, _) => Fast::Date,
+            (kind @ (Kind::Date | Kind::DateTime | Kind::DateTimeZone), _) => Fast::Date(kind),
             (Kind::Text, _) => Fast::Text,
             _ => Fast::None,
         }

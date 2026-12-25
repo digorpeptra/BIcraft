@@ -30,9 +30,7 @@ use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
 use super::super::filters::{Applied, Item, Operand};
-use super::super::{
-    Ctx, Miss, PreviewLimits, State, cell_json, field_params, matrix, normalized, out_json, plan,
-};
+use super::super::{Ctx, PreviewLimits, State, cell_json, field_params, matrix, normalized, out_json, plan};
 use super::{ColId, Engine, Env, FCtx, Fail, MeasureDef, Scope, V, currency, storage};
 use crate::Session;
 
@@ -56,21 +54,31 @@ fn find_measure<'m>(model: &'m SemanticModel, table: &str, name: &str) -> Option
         .or_else(|| model.tables.iter().find_map(named))
 }
 
-/// The calculation group tables of `model` one of whose items sets a format.
+/// Whether a calculation group formats the measures while nothing is selected in it.
+fn formats_unfiltered(model: &SemanticModel) -> bool {
+    model.tables.iter().any(|t| {
+        t.extra
+            .get("calculationGroup")
+            .and_then(|g| g.get("noSelectionExpression"))
+            .is_some_and(|x| x.get(crate::model_props::FORMAT_STRING_DEFINITION).is_some())
+    })
+}
+
+/// The calculation group tables of `model` one of whose items, or whose expression for several,
+/// sets a format.
 fn formatting_groups(model: &SemanticModel) -> Vec<&str> {
     model
         .tables
         .iter()
         .filter(|t| {
-            t.extra
-                .get("calculationGroup")
-                .and_then(|g| g.get("calculationItems"))
+            let Some(g) = t.extra.get("calculationGroup") else {
+                return false;
+            };
+            let sets = |i: &Value| i.get(crate::model_props::FORMAT_STRING_DEFINITION).is_some();
+            g.get("calculationItems")
                 .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|i| i.get(crate::model_props::FORMAT_STRING_DEFINITION).is_some())
-                })
+                .is_some_and(|items| items.iter().any(sets))
+                || g.get("multipleOrEmptySelectionExpression").is_some_and(sets)
         })
         .map(|t| t.name.as_str())
         .collect()
@@ -111,7 +119,7 @@ fn by_value(e: &Expr, vars: &mut Vec<String>, depth: usize) -> bool {
     }
     let d = depth.saturating_add(1);
     match e {
-        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => true,
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
         Expr::Name { name, .. } => vars.iter().any(|v| v.eq_ignore_ascii_case(name)),
         Expr::Unary { operand, .. } => by_value(operand, vars, d),
         Expr::Binary { lhs, rhs, .. } => by_value(lhs, vars, d) && by_value(rhs, vars, d),
@@ -226,13 +234,6 @@ struct Part<'d> {
     kept: Vec<(usize, ColId)>,
 }
 
-/// Why a value is left in its static format.
-fn reason(f: Fail) -> String {
-    match f {
-        Fail::Unsupported(r) | Fail::Miss(Miss::Unavailable(r) | Miss::Error(r)) => r,
-    }
-}
-
 /// Adds `formats` (and `formats_reason`) to the data `d` of visual `v`, evaluated under
 /// `applied`. The columns of `d` line up with `v`'s fields.
 pub(in super::super) fn add(
@@ -267,12 +268,13 @@ pub(in super::super) fn add(
     let expanded = field_params::expand(model, v, applied);
     let (v, applied) = expanded.as_ref().map_or((v, applied), |(v, a)| (v, a));
     let groups = formatting_groups(model);
-    if !measures(v) && groups.is_empty() {
+    let unfiltered = formats_unfiltered(model);
+    if !measures(v) && groups.is_empty() && !unfiltered {
         return;
     }
     let normal = normalized(model, v);
     let v = normal.as_ref().unwrap_or(v);
-    let in_group = !groups.is_empty() && reads_table(v, applied, &groups);
+    let in_group = unfiltered || (!groups.is_empty() && reads_table(v, applied, &groups));
     if !measures(v) && !in_group {
         return;
     }
@@ -372,7 +374,7 @@ fn evaluate(
                 fc
             }
             Err(e) => {
-                why.push(reason(e));
+                why.push(e.reason());
                 return None;
             }
         }
@@ -389,7 +391,7 @@ fn evaluate(
                 match w.format(&mut eng, &base, p, row, &mut codes, &mut texts) {
                     Ok(f) => list.push(f),
                     Err(e) => {
-                        failed = Some(reason(e));
+                        failed = Some(e.reason());
                         break 'parts;
                     }
                 }
@@ -408,7 +410,7 @@ fn evaluate(
             None => match w.in_context(&mut eng, &base) {
                 Ok(f) => f.map(|t| texts.index(t)),
                 Err(e) => {
-                    why.push(format!("the format of [{}]'s axis: {}", w.def.name, reason(e)));
+                    why.push(format!("the format of [{}]'s axis: {}", w.def.name, e.reason()));
                     None
                 }
             },
@@ -549,7 +551,7 @@ impl Codes {
         // a value written shorter than it is stored (a time's fraction of a second)
         let d = eng.col(c)?;
         eng.tick(d.values.len())?;
-        let found = d.values.iter().position(|y| cell_json(y) == *x);
+        let found = d.values.cells().position(|y| cell_json(&y) == *x);
         match found.and_then(|i| u32::try_from(i).ok()) {
             Some(code) => {
                 self.0.insert(key, code);
@@ -644,6 +646,8 @@ impl Wanted {
             in_model: false,
             format: None,
             format_expr: None,
+            active: std::cell::Cell::new(0),
+            told: std::cell::Cell::new(None),
         }))
     }
 

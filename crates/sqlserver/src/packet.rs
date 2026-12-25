@@ -18,12 +18,16 @@ pub const SSPI_MESSAGE: u8 = 0x11;
 /// Status bit: end of message.
 const EOM: u8 = 0x01;
 
-/// Writes `payload` as one message of packets of at most `packet_size` bytes.
+/// Writes `payload` as one message of packets of at most `packet_size` bytes, each packet by a
+/// write of its own: over TLS a write is a record, and SQL Server 2022 closes the connection on a
+/// record that holds more than one packet (observed on 2026-12-23: every statement longer than a
+/// packet failed).
 pub fn write_message<W: Write>(w: &mut W, ty: u8, payload: &[u8], packet_size: usize) -> io::Result<()> {
     let chunk = packet_size.clamp(512, MAX_PACKET) - HEADER;
     let count = payload.len().div_ceil(chunk).max(1);
-    let mut out = Vec::with_capacity(payload.len() + count * HEADER);
+    let mut out = Vec::with_capacity(payload.len().min(chunk) + HEADER);
     for i in 0..count {
+        out.clear();
         let start = i * chunk;
         let body = payload
             .get(start..payload.len().min(start + chunk))
@@ -38,8 +42,8 @@ pub fn write_message<W: Write>(w: &mut W, ty: u8, payload: &[u8], packet_size: u
         out.push(((i + 1) % 256) as u8);
         out.push(0);
         out.extend_from_slice(body);
+        w.write_all(&out)?;
     }
-    w.write_all(&out)?;
     w.flush()
 }
 
@@ -137,6 +141,32 @@ mod tests {
         let mut wire = Vec::new();
         write_message(&mut wire, SQL_BATCH, &[], 4096).unwrap();
         assert_eq!(wire, [0x01, 0x01, 0x00, 0x08, 0, 0, 1, 0]);
+    }
+
+    /// The writes it is given, one by one: over TLS each is a record.
+    #[derive(Default)]
+    struct Records(Vec<Vec<u8>>);
+
+    impl Write for Records {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.push(b.to_vec());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_packet_is_a_write_of_its_own() {
+        let mut w = Records::default();
+        write_message(&mut w, SQL_BATCH, &[7; 1200], 512).unwrap();
+        assert_eq!(w.0.len(), 3);
+        for (i, packet) in w.0.iter().enumerate() {
+            let len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            assert_eq!(len, packet.len());
+            assert_eq!(packet[1] == EOM, i == 2);
+        }
     }
 
     #[test]

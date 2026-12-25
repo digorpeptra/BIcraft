@@ -56,16 +56,12 @@ fn credential(store: &ClickHouseCredentials, host: &str) -> Result<Credential, S
     if let Some(c) = store.get(host) {
         return Ok(c);
     }
-    let user = bicraft_env::var(bicraft_clickhouse::USER_ENV)
-        .ok()
-        .filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(bicraft_clickhouse::PASSWORD_ENV).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential {
+    match bicraft_env::sign_in(bicraft_clickhouse::USER_ENV, bicraft_clickhouse::PASSWORD_ENV) {
+        Some((user, password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no ClickHouse credentials for `{host}`: enter them in Get data › ClickHouse \
              (source.credentials), or set {} and {} in the shell that runs bicraft; they are kept in \
              memory only, never stored",

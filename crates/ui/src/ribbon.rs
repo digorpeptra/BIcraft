@@ -80,6 +80,16 @@ pub struct DocUi {
     pub parameter: Option<crate::param_dialog::ParamDialog>,
     /// The New date table dialog, while it is open (`crate::date_table_dialog`).
     pub date_table: Option<crate::date_table_dialog::Dialog>,
+    /// The list of a workspace's reports, for a reader with none open ([`crate::backstage::reader_files`]).
+    pub reader_files: Option<Box<crate::backstage::Backstage>>,
+    /// Allow access to files, while it is open ([`crate::file_access`]), and the parameters of the
+    /// last refresh.
+    pub file_access: Option<crate::file_access::Ask>,
+    /// The folder allowed from the Power Query editor, and the report it was allowed for.
+    pub folder_allowed: Option<(Value, String)>,
+    pub refreshed: Value,
+    /// The age of the rows the project keeps ([`crate::data_age`]).
+    pub data_age: crate::data_age::DataAge,
     /// The Mark as date table dialog, while it is open (`crate::mark_date_dialog`).
     pub mark_date: Option<crate::mark_date_dialog::Dialog>,
     /// The Insert › Icons gallery, while it is open (`crate::icon_gallery`).
@@ -88,6 +98,8 @@ pub struct DocUi {
     pub group: Option<crate::group_dialog::GroupDialog>,
     /// The Quick measures dialog, while it is open (`crate::quick_dialog`).
     pub quick: Option<crate::quick_dialog::QuickDialog>,
+    /// The measure it just made (table, name), for the formula bar.
+    pub quick_made: Option<(String, String)>,
     /// The Find and replace in DAX dialog, while it is open (`crate::bulk_dialog`).
     pub bulk_replace: Option<crate::bulk_dialog::Replace>,
     /// The New measures from a template dialog, while it is open (`crate::bulk_dialog`).
@@ -1082,6 +1094,9 @@ pub fn send(app: &mut App, c: &'static Cmd, params: Value) {
         // window, as a read command's answer
         app.cmd.result = Some((c.id, None));
         app.cmd.view = None;
+        if c.id == "model.refresh" {
+            app.cmd.refreshed = params.clone();
+        }
         Then::Show(c.id)
     } else {
         Then::Nothing
@@ -1089,7 +1104,8 @@ pub fn send(app: &mut App, c: &'static Cmd, params: Value) {
     app.run(Call { id: c.id, params }, then);
 }
 
-/// The registry's shortcuts (Ctrl+Z, Ctrl+M, Delete, F5…), none while text is typed (nor
+/// The registry's shortcuts (Ctrl+Z, Ctrl+M, Delete, F5…), wherever the focus is but in a text
+/// box, whose undo and keys are its own (nor
 /// while a dialog, the palette or a form is open: `App::shortcuts` stops before). Ctrl+S stays
 /// the app's, and Ctrl+O too where the shell has an Open dialog (the browser's Ctrl+O is `file.open`'s File view). Delete is ignored while a
 /// control other than a canvas visual has the focus (a page tab deletes its page) and needs a
@@ -1099,7 +1115,7 @@ pub fn shortcuts(app: &mut App, ui: &Ui) {
     // a canvas visual focused from the keyboard is the selection: its keys stay the registry's
     // (Delete removes it, Ctrl+Z undoes; crate::visual_focus)
     let on_visual = crate::visual_focus::focused(app, ui.ctx()).is_some();
-    if ui.ctx().egui_wants_keyboard_input() && !on_visual {
+    if ui.ctx().text_edit_focused() {
         return;
     }
     let focused = ui.ctx().memory(|m| m.focused().is_some()) && !on_visual;
@@ -1169,11 +1185,13 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
     let view = &mut app.cmd.view;
     let keep = &mut app.cmd.keep_unused;
     let mut ticked = None;
+    // the window's margins and the 40 points it is raised by
+    let room = ctx.content_rect().size() - egui::vec2(48.0, 96.0);
     egui::Window::new(title)
         .id(egui::Id::unique("bicraft-command-result"))
         .collapsible(false)
         .resizable(true)
-        .default_size([640.0, 440.0])
+        .default_size([640.0_f32.min(room.x), 440.0_f32.min(room.y)])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
         .open(&mut open)
         .show(ctx, |ui| {
@@ -1181,80 +1199,86 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                 ui.label(RichText::new(id).monospace().color(t.text_dim));
             }
             // the answer scrolls above the footer
-            let h = (ui.available_height() - 48.0).max(160.0);
+            let h = (ui.available_height().min(room.y - 40.0) - 48.0).max(100.0);
             egui::ScrollArea::vertical()
                 .id_salt("bicraft-command-answer-body")
                 .max_height(h)
                 .min_scrolled_height(h)
                 .auto_shrink([false, false])
-                .show(ui, |ui| match &answer {
-                    None => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            if id == "model.refresh" {
-                                ui.label(l.t(
+                .show(ui, |ui| {
+                    widgets::page_keys(ui);
+                    match &answer {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                if id == "model.refresh" {
+                                    ui.label(l.t(
                                 "Refreshing: the file is written once every table has loaded",
                                 "Actualisation : le fichier est écrit une fois toutes les tables chargées",
                             ));
-                            }
-                        });
-                    }
-                    Some(Ok(v)) => {
-                        // a refresh: one line, then its per-table results as a grid
-                        let v = if id == "model.refresh" {
-                            ui.label(RichText::new(refresh_summary(v, l)).color(t.ok));
-                            v.get("tables").unwrap_or(v)
-                        } else {
-                            v
-                        };
-                        // Best practices: the report findings first, with Go to and Fix
-                        if id == "model.analyze" {
-                            act = crate::analyze_ui::show(ui, v, l, &t);
-                        }
-                        // Remove unused: the objects with boxes; Remove is in the footer
-                        if id == crate::analyze_ui::REMOVE_UNUSED {
-                            ticked = crate::analyze_ui::unused_ui(ui, v, keep, l, &t);
-                            return;
-                        }
-                        // Show lineage: the tree, indented (`lineage_ui.rs`)
-                        if id == crate::lineage_ui::LINEAGE {
-                            crate::lineage_ui::show(ui, v, l, &t);
-                            return;
-                        }
-                        // in words, the answer as it came behind Details
-                        if let Some(lines) = &lines {
-                            picked = crate::readable::show(ui, lines, l, &t);
-                            ui.add_space(6.0);
-                            egui::CollapsingHeader::new(l.t("Details", "Détails"))
-                                .id_salt("bicraft-command-details")
-                                .show(ui, |ui| {
-                                    let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
-                                    let id = egui::Id::unique("cmd-answer");
-                                    crate::answer::show(ui, v, a, id, 320.0, l);
-                                });
-                            return;
-                        }
-                        let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
-                        if a.is_empty() {
-                            ui.label(RichText::new(format!("✓ {}", l.t("Done", "Terminé"))).color(t.ok));
-                        } else {
-                            let h = (ui.available_height() - 40.0).max(160.0);
-                            crate::answer::show(ui, v, a, egui::Id::unique("cmd-answer"), h, l);
-                        }
-                    }
-                    Some(Err(e)) => {
-                        egui::Frame::new()
-                            .fill(t.err_soft)
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("✕ {}", crate::app::clip(e, 4000)))
-                                        .color(t.err_text),
-                                );
+                                }
                             });
-                        if ui.button(l.t("Copy", "Copier")).clicked() {
-                            ui.ctx().copy_text(e.clone());
+                        }
+                        Some(Ok(v)) => {
+                            // a refresh: one line, then its per-table results as a grid
+                            let v = if id == "model.refresh" {
+                                ui.label(RichText::new(refresh_summary(v, l)).color(t.ok));
+                                v.get("tables").unwrap_or(v)
+                            } else {
+                                v
+                            };
+                            // Best practices: the report findings first, with Go to and Fix
+                            if id == "model.analyze" {
+                                act = crate::analyze_ui::show(ui, v, l, &t);
+                            }
+                            // Remove unused: the objects with boxes; Remove is in the footer
+                            if id == crate::analyze_ui::REMOVE_UNUSED {
+                                ticked = crate::analyze_ui::unused_ui(ui, v, keep, l, &t);
+                                return;
+                            }
+                            // Show lineage: the tree, indented (`lineage_ui.rs`)
+                            if id == crate::lineage_ui::LINEAGE {
+                                crate::lineage_ui::show(ui, v, l, &t);
+                                return;
+                            }
+                            // in words, the answer as it came behind Details
+                            if let Some(lines) = &lines {
+                                picked = crate::readable::show(ui, lines, l, &t);
+                                ui.add_space(6.0);
+                                egui::CollapsingHeader::new(l.t("Details", "Détails"))
+                                    .id_salt("bicraft-command-details")
+                                    .show(ui, |ui| {
+                                        let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
+                                        let id = egui::Id::unique("cmd-answer");
+                                        crate::answer::show(ui, v, a, id, 320.0, l);
+                                    });
+                                return;
+                            }
+                            let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
+                            if a.is_empty() {
+                                ui.label(RichText::new(format!("✓ {}", l.t("Done", "Terminé"))).color(t.ok));
+                            } else {
+                                let h = (ui.available_height() - 40.0).max(160.0);
+                                crate::answer::show(ui, v, a, egui::Id::unique("cmd-answer"), h, l);
+                            }
+                        }
+                        Some(Err(e)) => {
+                            egui::Frame::new()
+                                .fill(t.err_soft)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "✕ {}",
+                                            crate::app::clip(&crate::engine_words::said(l, e), 4000)
+                                        ))
+                                        .color(t.err_text),
+                                    );
+                                });
+                            if ui.button(l.t("Copy", "Copier")).clicked() {
+                                ui.ctx().copy_text(e.clone());
+                            }
                         }
                     }
                 });
@@ -1303,7 +1327,7 @@ pub fn refresh_summary(v: &Value, l: Lang) -> String {
     let n = v.get("tables").and_then(Value::as_array).map_or(0, Vec::len);
     let kept = v.get("kept").and_then(Value::as_u64).unwrap_or(0);
     let ms = v.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
-    let secs = format!("{:.1}", ms as f64 / 1000.0).replace('.', l.separators().1.encode_utf8(&mut [0; 4]));
+    let secs = l.decimals(format!("{:.1}", ms as f64 / 1000.0));
     let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
     let mut s = crate::tr!(
         l,

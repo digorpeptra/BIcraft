@@ -97,6 +97,60 @@ fn the_first_rows_are_those_of_the_whole_evaluation() {
         steps(
             "Table.SelectRows(Table.AddColumn(Table.Skip(Source, 2), \"X\", each [Id] * 3), each [X] > 30)",
         ),
+        steps("Table.SplitColumn(Source, \"Name\", Splitter.SplitTextByDelimiter(\",\"), {\"a\", \"b\"})"),
+        steps("Table.SplitColumn(Source, \"Name\", Splitter.SplitTextByDelimiter(\",\"))"),
+        steps(
+            "Table.CombineColumns(Source, {\"Name\", \"Group\"}, Combiner.CombineTextByDelimiter(\"-\"), \"M\")",
+        ),
+        steps("Table.DemoteHeaders(Source)"),
+        steps("Table.RemoveLastN(Source, 19990)"),
+        steps("Table.RemoveLastN(Source, 3)"),
+        steps("Table.Range(Source, 15, 4000)"),
+        steps("Table.Range(Source, 19995)"),
+        steps("Table.AlternateRows(Source, 2, 3, 2)"),
+        steps("Table.AlternateRows(Source, 0, 1, 1)"),
+        steps("Table.AlternateRows(Source, 19000, 1, 0)"),
+        steps("Table.Distinct(Source, {\"Group\"})"),
+        steps("Table.Distinct(Source, {\"Name\"})"),
+        steps("Table.Unpivot(Source, {\"Name\", \"Group\"}, \"a\", \"v\")"),
+        steps("Table.UnpivotOtherColumns(Source, {\"Id\"}, \"a\", \"v\")"),
+        steps(
+            "Table.RemoveRowsWithErrors(Table.AddColumn(Source, \"E\", each if [Id] > 5 then error \"x\" else 1))",
+        ),
+        steps(
+            "Table.SelectRowsWithErrors(Table.AddColumn(Source, \"E\", each if [Id] > 9999 then error \"x\" else 1), {\"E\"})[[Id]]",
+        ),
+        steps(
+            "Table.ExpandListColumn(Table.AddColumn(Source, \"L\", each List.Numbers(0, Number.Mod([Id], 4))), \"L\")",
+        ),
+        steps(
+            "Table.Combine({Table.FirstN(Source, 5), Table.RenameColumns(Source, {{\"Name\", \"Other\"}}), Source})",
+        ),
+        steps(
+            "Table.Combine({Table.SelectRows(Source, each [Id] > 19998), Source, Table.FromColumns({{1}}, {\"New\"})})",
+        ),
+        steps(
+            "Table.ExpandTableColumn(Table.NestedJoin(Source, {\"Group\"}, Table.FirstN(Source, 40), {\"Group\"}, \"R\"), \"R\", {\"Id\"}, {\"R.Id\"})",
+        ),
+        steps(
+            "Table.ExpandTableColumn(Table.NestedJoin(Source, {\"Id\"}, Table.LastN(Source, 40), {\"Id\"}, \"R\", JoinKind.Inner), \"R\", {\"Name\"}, {\"R.Name\"})",
+        ),
+        steps(
+            "Table.RemoveColumns(Table.NestedJoin(Source, {\"Id\"}, Table.Skip(Source, 3), {\"Id\"}, \"R\", JoinKind.LeftAnti), {\"R\"})",
+        ),
+        steps(
+            "Table.ExpandTableColumn(Table.NestedJoin(Table.FirstN(Source, 9), {\"Id\"}, Table.Skip(Source, 5), {\"Id\"}, \"R\", JoinKind.FullOuter), \"R\", {\"Name\"}, {\"R.Name\"})",
+        ),
+        steps(
+            "Table.ExpandTableColumn(Table.NestedJoin(Table.FirstN(Source, 9), {\"Id\"}, Table.Skip(Source, 5), {\"Id\"}, \"R\", JoinKind.RightOuter), \"R\", {\"Name\"}, {\"R.Name\"})",
+        ),
+        steps(
+            "Table.Join(Source, {\"Id\"}, Table.PrefixColumns(Source, \"r\"), {\"r.Id\"}, JoinKind.FullOuter)",
+        ),
+        // a right row without a match is after every left row
+        steps(
+            "Table.ExpandTableColumn(Table.NestedJoin(Source, {\"Id\"}, Table.AddColumn(Table.LastN(Source, 40), \"k\", each if [Id] > 19980 then -1 else [Id]), {\"k\"}, \"R\", JoinKind.RightOuter), \"R\", {\"Name\"}, {\"R.Name\"})",
+        ),
         // generated as the UI speed test's table is
         "let n = List.Numbers(1, 5000), t = Table.FromColumns({n, List.Transform(n, each \
          \"P\" & Text.From(Number.Mod(_ * 7, 50))), List.Transform(n, each Number.Mod(_, 9))}, \
@@ -120,6 +174,29 @@ fn a_filter_reads_every_row_when_the_first_ones_do_not_give_enough() {
     same_first_rows(q, 5, &opts);
     let t = load_m_with(&format!("Table.FirstN({q}, 5)"), &opts).unwrap();
     assert_eq!(t.columns().first().map(|c| c.values.len()), Some(5));
+}
+
+/// A full join of the first left rows says "without a match" of right rows whose match is further down:
+/// a step that drops rows must not be given those.
+#[test]
+fn a_filter_over_a_full_join_takes_no_row_whose_match_was_not_read() {
+    let opts = options(&TempDir::new("prefix-full-join"));
+    // more left rows than a join tries first, the right ones among them
+    let table = |c: &str, from: usize| format!("Table.FromColumns({{{{{from}..150000}}}}, {{\"{c}\"}})");
+    let (left, right) = (table("Id", 1), table("Key", 140_000));
+    let nested = format!(
+        "Table.ExpandTableColumn(Table.NestedJoin({left}, {{\"Id\"}}, {right}, {{\"Key\"}}, \"R\", \
+         JoinKind.FullOuter), \"R\", {{\"Key\"}}, {{\"Key\"}})"
+    );
+    let flat = format!("Table.Join({left}, {{\"Id\"}}, {right}, {{\"Key\"}}, JoinKind.FullOuter)");
+    for joined in [nested, flat] {
+        same_first_rows(
+            &format!("Table.SelectRows({joined}, each [Id] = null)"),
+            10,
+            &opts,
+        );
+        same_first_rows(&joined, 10, &opts);
+    }
 }
 
 #[test]
@@ -160,6 +237,35 @@ fn the_first_rows_do_not_pull_every_row_through_the_steps() {
     assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
     let first = load_m_with(&format!("Table.FirstN({generated}, 100)"), &opts).unwrap();
     assert_eq!(first.columns().first().map(|c| c.values.len()), Some(100));
+}
+
+/// The guard of the steps that reshape, put together or remove (G248): their first rows do not take the
+/// work of the whole table.
+#[test]
+fn the_first_rows_of_the_other_steps_do_not_read_every_row() {
+    let mut opts = SourceOptions::default();
+    opts.limits.max_steps = 1_500_000;
+    let table = "Table.FromColumns({List.Numbers(1, 2000000), List.Transform(List.Numbers(1, 2000000), \
+                 each Text.From(_) & \"-a\")}, {\"Id\", \"T\"})";
+    for step in [
+        "Table.SplitColumn(S, \"T\", Splitter.SplitTextByDelimiter(\"-\"), {\"a\", \"b\"})",
+        "Table.CombineColumns(S, {\"T\", \"T\"}, Combiner.CombineTextByDelimiter(\"-\"), \"M\")",
+        "Table.DemoteHeaders(S)",
+        "Table.RemoveLastN(S, 10)",
+        "Table.Range(S, 10, 500000)",
+        "Table.AlternateRows(S, 1, 1, 1)",
+        "Table.Distinct(S)",
+        "Table.RemoveRowsWithErrors(S)",
+        "Table.UnpivotOtherColumns(S, {\"Id\"}, \"a\", \"v\")",
+        "Table.ExpandListColumn(Table.AddColumn(S, \"L\", each {1, 2}), \"L\")",
+        "Table.Combine({S, S, #table({\"Id\"}, {{1}})})",
+        "Table.ExpandTableColumn(Table.NestedJoin(S, {\"Id\"}, #table({\"k\"}, {{1}}), {\"k\"}, \"R\"), \"R\", {\"k\"})",
+        "Table.Join(S, {\"Id\"}, #table({\"k\"}, {{1}}), {\"k\"}, JoinKind.LeftOuter)",
+    ] {
+        let first = load_m_with(&format!("let S = {table} in Table.FirstN({step}, 100)"), &opts);
+        let rows = first.map(|t| t.columns().first().map(|c| c.values.len()));
+        assert_eq!(rows.map_err(|e| e.to_string()), Ok(Some(100)), "{step}");
+    }
 }
 
 /// The guard of a sort (G140): its first rows need every row's keys, but the steps after which

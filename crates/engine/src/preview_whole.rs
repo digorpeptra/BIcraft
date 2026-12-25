@@ -8,6 +8,7 @@
 //! that size is always a decimal number, and one below it that has no fraction may be either:
 //! its expression's type tells, where it matters (docs/storage-engine.md, "Whole numbers").
 
+use bicraft_model::DataType;
 use bicraft_vertipaq::CellValue;
 
 /// The least magnitude of a whole number held as such: below it (and a little further, to 2^53) a
@@ -50,7 +51,13 @@ pub(super) fn place_f64(x: f64) -> Place {
 /// Makes a computed column of whole numbers hold them all as such: the evaluator gives the small ones
 /// as doubles. A column with a decimal number, or without a large whole one, is left as it is.
 pub(super) fn one_kind(values: &mut [CellValue]) {
-    let mut big = false;
+    one_kind_as(values, None);
+}
+
+/// [`one_kind`] of a column of type `ty`: one of whole numbers holds them as such whatever their size,
+/// so that they add up exactly past what a double holds.
+pub(super) fn one_kind_as(values: &mut [CellValue], ty: Option<DataType>) {
+    let mut big = ty == Some(DataType::Int64);
     for v in values.iter() {
         match v {
             CellValue::Int(_) => big = true,

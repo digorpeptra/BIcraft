@@ -64,7 +64,7 @@ pub struct Target {
 }
 
 /// What an answer of the bar's commands is for ([`Then::Formula`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// The full expression (`measure.get`, `column.get`, `table.get`) of generation `.0`.
     Load(u64),
@@ -76,6 +76,8 @@ pub enum Step {
     Functions,
     /// `dax.format` (Format DAX) of edit `.0`.
     Format(u64),
+    /// `measure.set` of a format picked, of generation `.0`: the format shown before.
+    SetFormat(u64, Option<String>),
 }
 
 /// One diagnostic, its span in bytes of the bar's text.
@@ -113,6 +115,9 @@ pub struct FormulaBar {
     pub diagnostics: Vec<Diag>,
     /// The last commit's refusal, shown under the bar.
     pub error: Option<String>,
+    /// Someone else changed the formula while it was edited here, and the bar said so: Enter
+    /// replaces theirs, nothing else does.
+    pub clash: bool,
     /// The autocomplete list, when open.
     pub completion: Option<Completion>,
     /// The measure's format string and display folder (from its `measure.get`).
@@ -136,7 +141,6 @@ pub struct FormulaBar {
     functions: Option<Arc<(Vec<Func>, Vec<String>)>>,
     functions_asked: bool,
     last_sel: Option<Option<Sel>>,
-    doc: Option<(usize, String)>,
     galley: Option<(u64, LayoutJob)>,
     /// The time the last frame took to lay the text out (tests of large expressions).
     pub layout_ms: f64,
@@ -189,15 +193,18 @@ impl FormulaBar {
         let asked = self.functions_asked;
         let expanded = self.expanded;
         let last_sel = self.last_sel.take();
-        let doc = self.doc.take();
         let generation = self.generation.wrapping_add(1);
         *self = FormulaBar::default();
         self.functions = functions;
         self.functions_asked = asked;
         self.expanded = expanded;
         self.last_sel = last_sel;
-        self.doc = doc;
         self.generation = generation;
+    }
+
+    /// Whether the editor waits for the focus.
+    pub(crate) fn wants_focus(&self) -> bool {
+        self.focus && self.target.is_some()
     }
 
     fn set_target(&mut self, t: Option<Target>, focus: bool) {
@@ -256,6 +263,11 @@ fn pick_id() -> Id {
 
 fn shared_id() -> Id {
     Id::unique("bicraft-formula-shared")
+}
+
+/// Lets go of the snapshot the menus were given, once no document is shown.
+pub(crate) fn forget(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Shared>(shared_id()));
 }
 
 /// What the menus need to know: the snapshot and the chrome's language.
@@ -396,6 +408,25 @@ pub fn new_measure(app: &mut App, table: Option<String>) {
     new_measure_in(app, table, None);
 }
 
+/// How much of the start of `text` goes when its writer names a new object after the name proposed:
+/// in `Measure = Sales = SUM(…`, the `Measure = ` that was there. `None`: the text after the first
+/// `=` is a formula, where a bare name before a `=` means nothing.
+fn named_again(text: &str, proposed: &str) -> Option<usize> {
+    let rest = text.strip_prefix(proposed)?.strip_prefix(" =")?;
+    let typed = rest.trim_start();
+    let (name, after) = typed.split_once('=')?;
+    let name = name.trim();
+    let first = name.split_whitespace().next()?;
+    let word = |c: char| c.is_alphanumeric() || " _%#€$£.?!".contains(c);
+    let formula = after.starts_with('=')
+        || !name.chars().all(word)
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || ["var", "true", "false"]
+            .iter()
+            .any(|k| first.eq_ignore_ascii_case(k));
+    (!formula).then(|| text.len().saturating_sub(typed.len()))
+}
+
 /// [`new_measure`] into display folder `folder` (a display folder's New measure): ✓ runs
 /// `measure.add` with that `display_folder`.
 pub fn new_measure_in(app: &mut App, table: Option<String>, folder: Option<String>) {
@@ -510,19 +541,9 @@ fn revision(snap: &Value) -> Option<u64> {
     snap.get("revision").and_then(Value::as_u64)
 }
 
-/// Follows the selection: a new document resets the bar, a pick puts its object on it, the
-/// model diagram's selection does too.
+/// Follows the selection: a pick puts its object on the bar, the model diagram's selection does
+/// too. Each document has its own bar, with what is typed in it.
 fn follow(app: &mut App, ctx: &egui::Context) {
-    let doc = (
-        app.active_doc(),
-        app.origin.as_ref().map(|o| o.label()).unwrap_or_default(),
-    );
-    if app.formula.doc.as_ref() != Some(&doc) {
-        app.formula.clear();
-        app.formula.target = None;
-        app.formula.doc = Some(doc);
-        app.formula.last_sel = None;
-    }
     let Some(snap) = app.loaded.as_ref().map(|l| l.snap.clone()) else {
         return;
     };
@@ -544,7 +565,7 @@ fn follow(app: &mut App, ctx: &egui::Context) {
         let t = resolve(&snap, p.kind, p.table.as_deref(), &p.name);
         // another object picked while the bar is edited: the edit is committed first, as a
         // click away from Desktop's formula bar commits it
-        if t.is_some() && t != app.formula.target && app.formula.dirty() {
+        if t.is_some() && t != app.formula.target && app.formula.dirty() && !app.formula.clash {
             commit(app);
         }
         if t.is_some() || !app.formula.dirty() {
@@ -566,7 +587,9 @@ fn follow(app: &mut App, ctx: &egui::Context) {
             // edit is committed before another object takes the bar
             if t.is_some() && t != app.formula.target && app.formula.dirty() {
                 // sent unless the focus loss already sent it
-                commit(app);
+                if !app.formula.clash {
+                    commit(app);
+                }
                 app.formula.set_target(t, false);
             } else if (t.is_some() || !first) && !app.formula.dirty() {
                 app.formula.set_target(t, false);
@@ -689,7 +712,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     let start = usize::try_from(n("/span/start")).unwrap_or(0).saturating_add(at);
                     let end = usize::try_from(n("/span/end")).unwrap_or(0).saturating_add(at);
                     Diag {
-                        message: text(d, "message").unwrap_or_default().to_string(),
+                        message: crate::engine_words::said(lang, text(d, "message").unwrap_or_default())
+                            .into_owned(),
                         span: start..end.max(start),
                         line: n("/line"),
                         column: n("/column"),
@@ -699,6 +723,14 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 .collect();
             bar.galley = None;
         }
+        Step::SetFormat(g, before) => {
+            if let Err(e) = r {
+                if g == bar.generation {
+                    bar.format = before;
+                }
+                app.error = Some(format!("✕ {}", crate::app::clip(&e, 600)));
+            }
+        }
         Step::Commit(g) if g == bar.generation => {
             bar.committing = bar.committing.saturating_sub(1);
             match r {
@@ -706,7 +738,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     // invalid DAX is kept with its error, as Desktop keeps it: the error stays
                     // under the bar
                     if let Some(m) = saved_error(&v) {
-                        bar.saved_error = Some(m);
+                        bar.saved_error = Some(crate::engine_words::said(lang, &m).into_owned());
                     }
                     if bar.committing > 0 {
                         return;
@@ -716,10 +748,14 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             t.table = name.clone();
                         }
                         t.name = name;
-                        t.new = false;
+                        // a new measure or column is shown in the Data pane, its table unrolled
+                        if std::mem::take(&mut t.new) && t.kind != Kind::Table {
+                            app.panes.open.insert(format!("t:{}", t.table));
+                        }
                     }
                     bar.original = bar.text.clone();
                     bar.loaded_rev = None;
+                    bar.clash = false;
                     bar.error = bar.saved_error.take().map(|m| {
                         crate::tr!(
                             lang,
@@ -731,7 +767,16 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 }
                 Err(e) => {
                     bar.committing = 0;
-                    bar.error = Some(crate::app::clip(&e, 600));
+                    bar.clash = e.contains(crate::actions::CHANGED_SINCE);
+                    bar.error = Some(if bar.clash {
+                        lang.t(
+                            "Someone else changed this formula while you were editing it. Press Enter to replace theirs with yours, or Esc to see it.",
+                            "Quelqu'un d'autre a modifié cette formule pendant que vous l'éditiez. Appuyez sur Entrée pour remplacer la sienne par la vôtre, ou sur Échap pour la voir.",
+                        )
+                        .to_string()
+                    } else {
+                        crate::app::clip(&e, 600)
+                    });
                     bar.focus = true;
                 }
             }
@@ -846,6 +891,16 @@ pub fn commit(app: &mut App) -> bool {
         .map(|e| e.trim().to_string());
     let renamed = name != t.name;
     let changed = old_expression.as_deref() != Some(expression.as_str());
+    // the formula goes only when it changed, with the one it was written from
+    let formula = |p: &mut Value| {
+        if changed {
+            p["expression"] = json!(expression);
+            p["force"] = json!(true);
+        }
+        if let (true, false, Some(old)) = (changed, app.formula.clash, &old_expression) {
+            p["expected_expression"] = json!(old);
+        }
+    };
     let mut calls: Vec<Call> = Vec::new();
     match (t.kind, t.new) {
         (Kind::Measure, true) => {
@@ -858,8 +913,9 @@ pub fn commit(app: &mut App) -> bool {
                 params: p,
             });
         }
-        (Kind::Measure, false) => {
-            let mut p = json!({"name": t.name, "table": t.table, "expression": expression, "force": true});
+        (Kind::Measure, false) if changed || renamed => {
+            let mut p = json!({"name": t.name, "table": t.table});
+            formula(&mut p);
             if renamed {
                 p["new_name"] = json!(name);
                 p["update_report"] = json!(true);
@@ -874,8 +930,9 @@ pub fn commit(app: &mut App) -> bool {
             id: "column.add",
             params: json!({"table": t.table, "name": name, "expression": expression, "force": true}),
         }),
-        (Kind::Column, _) => {
-            let mut p = json!({"table": t.table, "name": t.name, "expression": expression, "force": true});
+        (Kind::Column, _) if changed || renamed => {
+            let mut p = json!({"table": t.table, "name": t.name});
+            formula(&mut p);
             if renamed {
                 p["new_name"] = json!(name);
                 p["update_report"] = json!(true);
@@ -890,6 +947,7 @@ pub fn commit(app: &mut App) -> bool {
         (Kind::Table, _) if changed || renamed => {
             let mut p =
                 json!({"table": t.name, "expression": expression, "kind": "calculated", "force": true});
+            formula(&mut p);
             if renamed {
                 p["new_name"] = json!(name);
                 p["update_report"] = json!(true);
@@ -899,7 +957,7 @@ pub fn commit(app: &mut App) -> bool {
                 params: p,
             });
         }
-        (Kind::Table, _) => {}
+        _ => {}
     }
     if calls.is_empty() {
         app.formula.original = app.formula.text.clone();
@@ -934,6 +992,9 @@ pub fn cancel(app: &mut App) {
         return;
     }
     bar.text = bar.original.clone();
+    if std::mem::take(&mut bar.clash) {
+        bar.loaded_rev = None;
+    }
     bar.edits = bar.edits.wrapping_add(1);
     bar.edited_at = f64::NEG_INFINITY;
     bar.checked = None;
@@ -1001,6 +1062,12 @@ fn check_if_due(app: &mut App, now: f64, ctx: &egui::Context) {
         Kind::Table => p["kind"] = json!("calculated_table"),
     }
     app.formula.checked = Some((edit, at));
+    // a new formula nothing was typed in is no mistake yet
+    if t.new && expression.trim().is_empty() {
+        app.formula.diagnostics.clear();
+        app.formula.galley = None;
+        return;
+    }
     app.run(
         Call {
             id: "dax.validate",
@@ -1533,6 +1600,7 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
     let mut act_commit = false;
     let mut act_cancel = false;
     let mut open_props = false;
+    let mut set_format: Option<String> = None;
     let mut act_format = false;
     let mut act_find = false;
     // the bar's own area: a click there (its buttons) does not commit on focus loss
@@ -1578,25 +1646,26 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                 );
                 ui.add_space(16.0);
                 let what = match target.kind {
-                    Kind::Measure => app.formula.format.as_deref().map_or_else(
-                        || l.t("No format", "Sans format").to_string(),
-                        |f| crate::tr!(l, "Format {f}", "Format {f}", f = crate::app::clip(f, 24)),
-                    ),
-                    Kind::Column => l.t("Calculated column", "Colonne calculée").to_string(),
-                    Kind::Table => l.t("Calculated table", "Table calculée").to_string(),
+                    Kind::Measure => None,
+                    Kind::Column => Some(l.t("Calculated column", "Colonne calculée")),
+                    Kind::Table => Some(l.t("Calculated table", "Table calculée")),
                 };
-                let home = format!("{} · {what}", crate::app::clip(&target.table, 28));
+                let mut home = crate::app::clip(&target.table, 28);
+                if let Some(what) = what {
+                    home = format!("{home} · {what}");
+                }
+                let format_w = if what.is_none() { 132.0 } else { 0.0 };
                 // cut to leave the bar's buttons in the window
                 let label = egui::Label::new(RichText::new(home).size(12.0).color(t.text_dim)).truncate();
                 ui.scope(|ui| {
-                    ui.set_max_width((ui.available_width() - 4.0 * 28.0).max(40.0));
+                    ui.set_max_width((ui.available_width() - 4.0 * 28.0 - format_w).max(40.0));
                     ui.add(label)
                 })
                 .inner
-                .on_hover_text(l.t(
-                    "Home table and format (the Measure tab changes them)",
-                    "Table d'accueil et format (l'onglet Mesure les modifie)",
-                ));
+                .on_hover_text(l.t("Home table", "Table d'accueil"));
+                if target.kind == Kind::Measure {
+                    set_format = format_picker(ui, app.formula.format.as_deref(), target.new, &editable, l);
+                }
                 if icon_button(
                     ui,
                     Icon::Format,
@@ -1687,11 +1756,18 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                 false,
             );
             ui.add_space(18.0);
-            ui.label(
-                RichText::new(crate::app::clip(&m, 300))
-                    .size(12.0)
-                    .color(t.err_text),
-            );
+            let m = crate::app::clip(&m, 300);
+            crate::keyboard::live_place(ui, "bicraft-formula-message", |ui| {
+                let r = ui.label(RichText::new(&m).size(12.0).color(t.err_text));
+                // what a commit answered is said; what the check finds while the formula is being
+                // typed is the text box's description, read with it
+                if app.formula.error.is_some() {
+                    crate::keyboard::live_region(ui.ctx(), r.id, &m);
+                } else {
+                    ui.ctx()
+                        .accesskit_node_builder(editor_id(), |n| n.set_description(m.as_str()));
+                }
+            });
         });
     }
     if act_cancel {
@@ -1702,6 +1778,18 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
     }
     if act_format {
         format_dax(app);
+    }
+    if let Some(code) = set_format {
+        let before = std::mem::replace(&mut app.formula.format, (!code.is_empty()).then(|| code.clone()));
+        let step = Step::SetFormat(app.formula.generation, before);
+        let code = if code.is_empty() { Value::Null } else { json!(code) };
+        app.run(
+            Call {
+                id: "measure.set",
+                params: json!({"table": target.table, "name": target.name, "format_string": code}),
+            },
+            Then::Formula(step),
+        );
     }
     if act_find {
         if app.formula.find.is_some() {
@@ -1717,6 +1805,56 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
             json!({"name": target.name, "table": target.table}),
         );
     }
+}
+
+/// The measure's format, beside its home table: the list of the Measure tab, a format it does not
+/// have shown as it is. The code picked (empty: none). A measure not saved yet has none to set.
+fn format_picker(
+    ui: &mut Ui,
+    now: Option<&str>,
+    new: bool,
+    editable: &Result<(), String>,
+    l: Lang,
+) -> Option<String> {
+    let now = now.unwrap_or_default();
+    let can = if new {
+        Err(l
+            .t(
+                "Save the measure first (Enter).",
+                "Enregistrez d'abord la mesure (Entrée).",
+            )
+            .to_string())
+    } else {
+        editable.clone()
+    };
+    let shown = crate::data_view::FORMATS
+        .iter()
+        .find(|(code, _, _)| *code == now)
+        .map_or_else(|| now.to_string(), |(_, en, fr)| l.t(en, fr).to_string());
+    // the code in brackets is left to the list and to the tooltip
+    let short = shown.split(" (").next().unwrap_or(&shown);
+    let label = l.t("Measure format", "Format de la mesure");
+    let mut picked = None;
+    ui.add_enabled_ui(can.is_ok(), |ui| {
+        let r = egui::ComboBox::from_id_salt("bicraft-formula-format")
+            .selected_text(crate::widgets::choice(ui, short, 124.0))
+            .width(124.0)
+            .show_ui(ui, |ui| {
+                for (code, en, fr) in crate::data_view::FORMATS {
+                    if ui.selectable_label(*code == now, l.t(en, fr)).clicked() && *code != now {
+                        picked = Some((*code).to_string());
+                    }
+                }
+            });
+        r.response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, can.is_ok(), label);
+            info.current_text_value = Some(shown.clone());
+            info
+        });
+        let tip = format!("{label}: {shown}");
+        crate::panes::reason(r.response.on_hover_text(tip), l, &can);
+    });
+    picked
 }
 
 fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> egui::Response {
@@ -1819,9 +1957,11 @@ fn editor(
         marks
     };
     // a click elsewhere takes the focus away in its own frame: focus on the next one
-    let clicking = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+    // (and a dialog closing, the palette that ran New measure, still has the keyboard in its last)
+    let wait = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released())
+        || ctx.memory(|m| m.top_modal_layer().is_some());
     if bar.focus && !read_only {
-        if clicking {
+        if wait {
             ctx.request_repaint();
         } else {
             ctx.memory_mut(|m| m.request_focus(id));
@@ -1910,11 +2050,20 @@ fn editor(
             && ctx
                 .memory(|m| m.focused())
                 .is_some_and(|f| f == find_id() || f == replace_id());
-        if !on_list && !on_bar && !to_find {
+        if !on_list && !on_bar && !to_find && !bar.clash {
             commit = true;
         }
     }
-    let cursor_char = out.cursor_range.map(|r| r.primary.index.0);
+    let mut cursor_char = out.cursor_range.map(|r| r.primary.index.0);
+    if changed
+        && let Some(t) = bar.target.as_ref().filter(|t| t.new)
+        && let Some(drop) = named_again(&bar.text, &t.name)
+    {
+        let chars = bar.text.get(..drop).map_or(0, |s| s.chars().count());
+        bar.text.drain(..drop);
+        cursor_char = cursor_char.map(|c| c.saturating_sub(chars));
+        bar.cursor_to = cursor_char;
+    }
     // the cursor a suggestion or a new measure asked for
     if let Some(c) = bar.cursor_to.take() {
         let mut st = out.state.clone();
@@ -2056,7 +2205,7 @@ pub(crate) fn list_ui(
             (s.label.as_str(), kind)
         })
         .collect();
-    rows_ui(ctx, id, &rows, c.selected, pos, t, detail.as_deref())
+    rows_ui(ctx, id, &rows, c.selected, pos, t, detail.as_deref(), l)
 }
 
 /// A function's signature and BIcraft's description of it in `l` (the description alone when
@@ -2073,6 +2222,7 @@ pub(crate) fn function_detail(f: &Func, l: Lang) -> String {
 
 /// An autocomplete list of (label, kind) rows at `pos`, row `selected` highlighted; the row
 /// clicked.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rows_ui(
     ctx: &egui::Context,
     id: Id,
@@ -2081,12 +2231,17 @@ pub(crate) fn rows_ui(
     pos: egui::Pos2,
     t: &Tokens,
     detail: Option<&str>,
+    l: Lang,
 ) -> Option<usize> {
     let mut picked = None;
     egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos + vec2(0.0, 2.0))
         .show(ctx, |ui| {
+            // the focus stays in the text: the row Enter takes is said
+            if let Some((label, kind)) = rows.get(selected) {
+                crate::keyboard::say_row(ui, &format!("{label}, {kind}"), selected, rows.len(), l);
+            }
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_min_width(260.0);
                 egui::ScrollArea::vertical()

@@ -10,8 +10,36 @@ rust-version.workspace = true
 exclude.workspace = true
 keywords = ["mcp", "power-bi", "pbix", "pbip", "ai"]
 categories = ["development-tools"]
+# Every test binary links all the crate uses again, so the files of `tests/` are modules of `it`
+# (docs/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
+autotests = false
+
+[[test]]
+name = "fuzz_smoke"
+path = "tests/fuzz_smoke.rs"
+
+[[test]]
+name = "http_attack"
+path = "tests/http_attack.rs"
+
+[[test]]
+name = "http_docviews"
+path = "tests/http_docviews.rs"
+
+[[test]]
+name = "http_policy_years"
+path = "tests/http_policy_years.rs"
+
+[[test]]
+name = "http_weeks"
+path = "tests/http_weeks.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-engine.workspace = true
 bicraft-http.workspace = true
 # Timestamps of the request log and the file listing through the shared calendar (G37)
@@ -25,7 +53,6 @@ bicraft-render.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-bicraft-env.workspace = true
 # locally generated signing keys of the test identity provider (testsupport/idp.rs)
 aws-lc-rs.workspace = true
 # zipped projects built by the file-route tests (symlink entries, ZIP bombs)

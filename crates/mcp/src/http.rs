@@ -35,11 +35,14 @@
 //! and `/readyz`, a graceful drain ([`HttpServer::drain`]) and the idle close of workspaces
 //! ([`HttpConfig::idle_timeout`]) live in the child modules.
 
+mod departures;
 mod embedlists;
 mod files;
 mod keptviews;
 mod logins;
 mod metrics;
+#[cfg(test)]
+mod older_versions_tests;
 mod ops;
 mod paths;
 mod ratelimit;
@@ -66,6 +69,7 @@ use std::time::{Duration, Instant};
 use bicraft_auth::binding::ClientCert;
 use bicraft_auth::{Access, Authenticator, Denial};
 use bicraft_engine::{RecoveryConfig, ServerConfig, Session};
+use bicraft_env::quota::Quota;
 use bicraft_http::{Conn, Connections, Handler, Head, Limits, ReadError, Status, StreamLimits, Transport};
 pub use bicraft_opc::ZipLimits;
 use serde_json::{Map, Value, json};
@@ -94,9 +98,15 @@ pub const SHUTTING_DOWN: i64 = -31004;
 /// (HTTP 429 with `Retry-After`).
 pub const RATE_LIMITED: i64 = -31005;
 
+/// What a caller is told of a fault of the server's own.
+pub(crate) const SERVER_FAULT: &str = "internal error: a fault of the server, not of this request; try again, and if it \
+    comes back tell who runs the server, whose log has the time of it";
+
 /// The protected resource metadata path (RFC 9728 §3), at the root or followed by the endpoint
 /// path.
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
+/// Where an OIDC provider sends its logout tokens (docs/auth.md, "A sign-out at the provider").
+pub const BACKCHANNEL_LOGOUT_PATH: &str = "/oidc/backchannel-logout";
 
 /// `_meta` keys of the revision.
 pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -150,6 +160,9 @@ pub struct HttpConfig {
     /// `docs/server-mode.md`). Default off; `bicraft-cli serve --allow-network` or
     /// `BICRAFT_SERVER_NETWORK=1` turns it on.
     pub allow_network: bool,
+    /// Addresses of this machine or of its link the connectors may reach all the same
+    /// (`--connect-near IP:PORT`, docs/server-mode.md, "Where the connectors connect"). Default none.
+    pub connect_near: Vec<SocketAddr>,
     /// Authentication and the workspace ACL (`docs/auth.md`). `None`: no authentication, and the
     /// server only listens on loopback addresses.
     pub auth: Option<Arc<Authenticator>>,
@@ -207,6 +220,9 @@ pub struct HttpConfig {
     /// (`--max-concurrent-reads`, default 4; 1 runs them one at a time). Calls that may change the
     /// session always run alone, and a waiting one goes before new reads.
     pub max_concurrent_reads: usize,
+    /// Reads waiting for one of those places at most, on one session (`--max-waiting-reads`,
+    /// default 64); beyond, a read is refused at once (503, `Retry-After`).
+    pub max_waiting_reads: usize,
     /// Document views (a private session on one workspace file, [`viewer`]: the browser's
     /// document tabs) one identity may hold open at once, over every workspace. Default 8 (the
     /// UI's cap of document tabs).
@@ -217,6 +233,9 @@ pub struct HttpConfig {
     /// with unsaved edits is kept four times as long, then closed (its edits stay in the recovery
     /// journal when [`HttpConfig::recovery_dir`] is set, else they are lost). Default 30 min.
     pub view_idle: Duration,
+    /// The time [`HttpConfig::idle_timeout`] and [`HttpConfig::view_idle`] are measured by, when
+    /// the caller moves it itself (tests). `None`, the default: the time since the server started.
+    pub idle_clock: Option<IdleClock>,
     /// Auto-recovery (`docs/recovery.md`): the folder where editor sessions journal their unsaved
     /// edits, one subfolder per workspace (`--recovery-dir`). A view that expires, a session
     /// dropped with unsaved edits or a server restart then loses nothing: reopening the file offers
@@ -248,6 +267,14 @@ pub struct HttpConfig {
     pub max_dax_timeout_ms: u64,
     /// The most commands of one `batch` (`--max-batch`; default 500).
     pub max_batch_steps: usize,
+    /// How long a call may run, a whole `batch` included (`--max-command-time`): past it the call
+    /// is stopped and its workspace is free again. Default 10 min.
+    pub max_command_time: Duration,
+    /// The same for a call that refreshes the model (`--max-refresh-time`). Default 2 h.
+    pub max_refresh_time: Duration,
+    /// The disk a workspace may take, in bytes, its recovery journals included
+    /// (`--workspace-quota`, docs/server-mode.md, "Caps"). `None`, the default: what there is.
+    pub workspace_quota: Option<u64>,
     /// TLS on the server's own port (`--tls-cert`, `--tls-key`, `--tls-client-ca`,
     /// `--tls-client-crl`, `--tls-require-client-cert`): every connection does its handshake on
     /// its own thread; client
@@ -263,6 +290,18 @@ pub struct HttpConfig {
     /// no recovery journal and no autosave, so several processes can serve the same folder at
     /// once (read replicas, docs/web-deployment.md). Off by default.
     pub read_only: bool,
+}
+
+/// A clock that moves only when told to ([`HttpConfig::idle_clock`]); its clones are the same clock.
+#[derive(Clone, Debug, Default)]
+pub struct IdleClock(Arc<AtomicU64>);
+
+impl IdleClock {
+    /// Moves the clock on by `by`.
+    pub fn advance(&self, by: Duration) {
+        let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
 }
 
 /// The control token of [`HttpConfig::viewer_control`]: never printed (`Debug` hides it).
@@ -316,6 +355,7 @@ impl Default for HttpConfig {
             body_deadline: Duration::from_secs(60),
             keepalive: Duration::from_secs(15),
             allow_network: false,
+            connect_near: Vec::new(),
             auth: None,
             max_upload_bytes: 4 * 1024 * 1024 * 1024,
             upload_limits: StreamLimits {
@@ -337,9 +377,11 @@ impl Default for HttpConfig {
             viewer_copies: 1,
             max_viewers: 256,
             max_concurrent_reads: 4,
+            max_waiting_reads: 64,
             max_views_per_user: 8,
             max_views_per_workspace: 32,
             view_idle: Duration::from_secs(30 * 60),
+            idle_clock: None,
             recovery_dir: None,
             allow_autosave: false,
             viewer_control: None,
@@ -349,6 +391,9 @@ impl Default for HttpConfig {
             logins_dir: None,
             max_dax_timeout_ms: 600_000,
             max_batch_steps: 500,
+            max_command_time: Duration::from_secs(600),
+            max_refresh_time: Duration::from_secs(2 * 3600),
+            workspace_quota: None,
             tls: None,
             read_only: false,
         }
@@ -359,13 +404,16 @@ impl HttpConfig {
     /// A fresh server-mode session rooted at the workspace folder `dir` (`docs/server-mode.md`):
     /// every path parameter is resolved inside `dir` (absolute paths, `..` and links leaving it
     /// are refused), commands denied in server mode are refused, network access follows
-    /// [`HttpConfig::allow_network`], and the caps on DAX timeouts and batches apply.
-    pub fn session(&self, dir: &Path) -> Result<Session, String> {
+    /// [`HttpConfig::allow_network`], the caps on DAX timeouts, batches and time apply, and what
+    /// it writes counts against `quota`.
+    fn session(&self, dir: &Path, quota: Option<Arc<Quota>>) -> Result<Session, String> {
         Ok(Session::server(
             ServerConfig::new(dir)?
                 .allow_network(self.allow_network)
                 .max_dax_timeout_ms(self.max_dax_timeout_ms)
-                .max_batch_steps(self.max_batch_steps),
+                .max_batch_steps(self.max_batch_steps)
+                .max_time(self.max_command_time, self.max_refresh_time)
+                .with_quota(quota),
         ))
     }
 }
@@ -405,22 +453,48 @@ struct Workspace {
     warned: AtomicBool,
     /// The file the session has open and the file revision it read ([`readview::Views::file_rev`]):
     /// a `file.save` over a file another session saved since is refused (`file_conflict`).
-    file_seen: Mutex<Option<(String, u64)>>,
+    file_seen: readview::Seen,
+    /// The file the session has open while `model.refresh` runs on it: readers read its saved
+    /// state from a copy instead of waiting for the sources ([`readview`]).
+    refreshing: Mutex<Option<ops::Reopen>>,
+}
+
+/// Clears [`Workspace::refreshing`] when the refresh is over.
+struct Refreshing<'a>(&'a Mutex<Option<ops::Reopen>>);
+
+impl Drop for Refreshing<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl Workspace {
+    /// Says a refresh of `session` runs, until the guard drops.
+    fn refresh_starts(&self, session: &Session) -> Refreshing<'_> {
+        *self.refreshing.lock().unwrap_or_else(|e| e.into_inner()) = ops::Reopen::of(session);
+        Refreshing(&self.refreshing)
+    }
+
     /// A session with its own queue (a workspace's, or a document view's).
-    fn new(session: Session, max_readers: usize, now_ms: u64) -> Self {
+    fn new(session: Session, config: &HttpConfig, now_ms: u64) -> Self {
         Self {
-            session: rwgate::SessionLock::new(session, max_readers),
+            session: rwgate::SessionLock::new(session, config.max_concurrent_reads, config.max_waiting_reads),
             pending: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             last_used: AtomicU64::new(now_ms),
             reopen: Mutex::new(None),
             warned: AtomicBool::new(false),
             file_seen: Mutex::new(None),
+            refreshing: Mutex::new(None),
         }
     }
+}
+
+/// The disk a workspace may take.
+struct Storage {
+    quota: Arc<Quota>,
+    /// What the log was told last: that it is nearly full (`false`) or full.
+    told: Option<bool>,
 }
 
 struct State {
@@ -443,10 +517,13 @@ struct State {
     /// Requests in progress (probes excepted).
     active: AtomicUsize,
     /// Cancel flags of the running tool calls, raised when the grace period ends.
-    running: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    running: Mutex<HashMap<u64, ops::RunningCall>>,
     next_call: AtomicU64,
-    /// Serializes the final step of uploads and deletions (checks, then renames).
-    commit: Mutex<()>,
+    /// Serializes the final step of a workspace's uploads and deletions (checks, then renames): it
+    /// waits for the workspace's tool call, and the other workspaces' do not wait with it.
+    commits: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The disk each workspace may take ([`HttpConfig::workspace_quota`]).
+    quotas: Mutex<HashMap<String, Storage>>,
     epoch: Instant,
     /// Counters of `/metrics` ([`metrics`]).
     metrics: metrics::Metrics,
@@ -465,6 +542,8 @@ struct State {
     kept_views: keptviews::KeptViews,
     /// Viewer event streams open now.
     viewer_streams: AtomicUsize,
+    /// The viewer's requests being answered, dropped when their reader leaves.
+    departures: departures::Departures,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
     last_revisions: Mutex<HashMap<String, u64>>,
     /// The last first revision given to a new session, of any workspace or view
@@ -492,6 +571,8 @@ pub struct HttpServer {
     /// The thread that writes what readers left in their reports ([`HttpConfig::logins_dir`]).
     kept_watch: Option<JoinHandle<()>>,
     lists_watch: Option<JoinHandle<()>>,
+    /// The thread that looks for readers who left.
+    departures_watch: Option<JoinHandle<()>>,
     /// The thread that reads the TLS certificate files again when they change
     /// ([`HttpConfig::tls`], on the [`HttpConfig::tokens_poll`] cadence).
     tls_watch: Option<JoinHandle<()>>,
@@ -532,6 +613,12 @@ impl HttpServer {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        // before the first session: what a caller's expression builds counts against the limit
+        bicraft_mem::watch_evaluations();
+        // before the first session: an editor's query connects from this machine
+        if config.allow_network {
+            bicraft_engine::keep_off_this_machine(&config.connect_near);
+        }
         let mut unique: Vec<String> = UNIQUE_HEADERS.iter().map(|h| h.to_ascii_lowercase()).collect();
         if let Some(a) = &config.auth {
             unique.extend(a.unique_headers());
@@ -587,6 +674,7 @@ impl HttpServer {
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
+            departures: departures::Departures::default(),
             last_revisions: Mutex::new(HashMap::new()),
             last_floor: AtomicU64::new(0),
             conns: Connections::new(config.max_connections, config.max_connections_per_ip),
@@ -601,7 +689,8 @@ impl HttpServer {
             active: AtomicUsize::new(0),
             running: Mutex::new(HashMap::new()),
             next_call: AtomicU64::new(0),
-            commit: Mutex::new(()),
+            commits: Mutex::new(HashMap::new()),
+            quotas: Mutex::new(HashMap::new()),
             epoch: Instant::now(),
         });
         if let Some(e) = logins_error {
@@ -649,6 +738,16 @@ impl HttpServer {
                             viewer::sync_revoked(&watch_state);
                         })
                     })?,
+            )
+        } else {
+            None
+        };
+        let departures_watch = if state.config.viewer {
+            let watch_state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("bicraft-left".into())
+                    .spawn(move || watch_state.departures.run(&watch_state.stop))?,
             )
         } else {
             None
@@ -744,6 +843,7 @@ impl HttpServer {
             tokens_watch,
             kept_watch,
             lists_watch,
+            departures_watch,
             tls_watch,
         })
     }
@@ -828,6 +928,18 @@ impl Drop for HttpServer {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::SeqCst);
         viewer::wake_controls(&self.state);
+        // (the threads that look at something now and then sleep parked: they see the stop at once)
+        let watches = [
+            &self.reaper,
+            &self.tokens_watch,
+            &self.kept_watch,
+            &self.lists_watch,
+            &self.departures_watch,
+            &self.tls_watch,
+        ];
+        for t in watches.into_iter().flatten() {
+            t.thread().unpark();
+        }
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -845,6 +957,9 @@ impl Drop for HttpServer {
             let _ = t.join();
         }
         if let Some(t) = self.lists_watch.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.departures_watch.take() {
             let _ = t.join();
         }
         if let Some(t) = self.tls_watch.take() {
@@ -925,18 +1040,18 @@ fn watch_tls(state: &State, every: Duration) {
     });
 }
 
-/// Calls `f` every `every` until the server stops, checking for the stop at least every 200 ms.
+/// Calls `f` every `every` until the server stops, checking for the stop at least every 200 ms and when
+/// the thread is unparked.
 fn every_until_stop(state: &State, every: Duration, mut f: impl FnMut()) {
     let tick = every.min(Duration::from_millis(200));
-    let mut waited = Duration::ZERO;
+    let mut last = Instant::now();
     while !state.stop.load(Ordering::SeqCst) {
-        thread::sleep(tick);
-        waited = waited.saturating_add(tick);
-        if waited < every {
+        thread::park_timeout(tick);
+        if last.elapsed() < every {
             continue;
         }
-        waited = Duration::ZERO;
         f();
+        last = Instant::now();
     }
 }
 
@@ -1125,8 +1240,16 @@ impl State {
         }
     }
 
-    /// A failed authentication from `peer` spends its bucket.
+    /// A failed authentication from `peer` spends its bucket; when the provider could not be asked
+    /// about the token, the log says why.
     fn auth_failed(&self, peer: IpAddr) {
+        for why in self.config.auth.iter().flat_map(|a| a.take_troubles()) {
+            self.log(
+                "warn",
+                "auth",
+                &format!("bicraft serve: warning: tokens cannot be introspected: {why}"),
+            );
+        }
         if let Some(b) = &self.failures {
             let _ = b.take(&bicraft_http::peer_key(peer), Instant::now());
         }
@@ -1143,8 +1266,11 @@ impl State {
         }
     }
 
-    /// Milliseconds since the server started.
+    /// Milliseconds since the server started, or [`HttpConfig::idle_clock`]'s.
     fn now_ms(&self) -> u64 {
+        if let Some(clock) = &self.config.idle_clock {
+            return clock.0.load(Ordering::SeqCst);
+        }
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
@@ -1160,19 +1286,83 @@ impl State {
         if map.len() >= self.config.max_workspaces {
             return Err(WorkspaceError::TooMany);
         }
-        let mut session = self.config.session(dir).map_err(WorkspaceError::Session)?;
+        let mut session = self.session(dir).map_err(WorkspaceError::Session)?;
         session.set_secured_gauge(self.metrics.secured_gauge(id));
         session.set_recovery(self.recovery_config(id, None));
         // revisions never repeat for a workspace: an `expected_revision` read from an older
         // session (before an idle close, or before a restart) never matches this one
         session.revision = self.revision_floor(id);
         let reopen = self.closed.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        let w = Workspace::new(session, self.config.max_concurrent_reads, self.now_ms());
+        let w = Workspace::new(session, &self.config, self.now_ms());
         w.pending.store(1, Ordering::SeqCst);
         *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = reopen;
         let w = Arc::new(w);
         map.insert(id.to_string(), Arc::clone(&w));
         Ok(w)
+    }
+
+    /// A fresh session of the workspace folder `dir` ([`HttpConfig::session`]).
+    pub(super) fn session(&self, dir: &Path) -> Result<Session, String> {
+        self.config.session(dir, self.quota_of(dir))
+    }
+
+    /// The disk the workspace in folder `dir` may take ([`HttpConfig::workspace_quota`]).
+    pub(super) fn quota_of(&self, dir: &Path) -> Option<Arc<Quota>> {
+        let limit = self.config.workspace_quota?;
+        let id = dir.file_name()?.to_str()?;
+        let mut map = self.quotas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get(id) {
+            return Some(Arc::clone(&s.quota));
+        }
+        let recovery = self.config.recovery_dir.as_ref().map(|r| r.join(id));
+        let folders = std::iter::once(dir.to_path_buf()).chain(recovery).collect();
+        let quota = Arc::new(Quota::new(folders, Some(dir.join(ops::TEMP_DIR)), limit));
+        map.insert(
+            id.to_string(),
+            Storage {
+                quota: Arc::clone(&quota),
+                told: None,
+            },
+        );
+        Some(quota)
+    }
+
+    /// What the workspaces used since the server started hold, by a recent count.
+    pub(super) fn storage(&self) -> Vec<(String, u64)> {
+        let quotas: Vec<(String, Arc<Quota>)> = self
+            .quotas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, s)| (id.clone(), Arc::clone(&s.quota)))
+            .collect();
+        quotas.into_iter().map(|(id, q)| (id, q.used().used)).collect()
+    }
+
+    /// `answer` to a write into workspace `id`, with a `warning` when its storage is nearly full.
+    fn with_storage(&self, id: &str, dir: &Path, mut answer: Value) -> Value {
+        if let Some(why) = self.storage_warning(id, dir) {
+            answer["warning"] = json!(why);
+        }
+        answer
+    }
+
+    /// What to tell of the storage of workspace `id` after a write, from 80 % of its quota on. The
+    /// log says it once as it gets there, and once when it is full.
+    fn storage_warning(&self, id: &str, dir: &Path) -> Option<String> {
+        let usage = self.quota_of(dir)?.used();
+        let warning = usage.warning();
+        let level = warning.as_ref().map(|_| usage.used >= usage.quota);
+        let before = self
+            .quotas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+            .map(|s| std::mem::replace(&mut s.told, level))?;
+        if let Some(w) = warning.as_ref().filter(|_| level > before) {
+            self.log("warn", "storage", &format!("bicraft serve: workspace {id}: {w}"));
+        }
+        warning
     }
 
     /// The first revision of a new session of workspace `id`: above every revision its earlier
@@ -1192,6 +1382,12 @@ impl State {
             .copied()
             .unwrap_or(0);
         next_floor(&self.last_floor, clock.max(last.saturating_add(1)))
+    }
+
+    /// The commit lock of workspace `id` (which exists: one entry a workspace folder at most).
+    fn commit_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.commits.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.entry(id.to_string()).or_default())
     }
 
     /// The journal settings of an editor session of workspace `id` (`owner`: a document view's
@@ -1439,6 +1635,9 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
     if let Some(suffix) = head.path.strip_prefix(RESOURCE_METADATA_PATH) {
         return resource_metadata(stream, state, head, host, suffix);
     }
+    if head.path == BACKCHANNEL_LOGOUT_PATH {
+        return viewer::backchannel_logout(stream, peer, state, head, rest);
+    }
     if let Some((id, rest_path)) = viewer::route(&head.path) {
         return viewer::serve(stream, peer, state, head, rest, host, id, rest_path);
     }
@@ -1468,6 +1667,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
     // a reader's model roles hold for every command this request runs (docs/auth.md)
     let _served = bicraft_engine::served_roles(caller.as_ref().and_then(|(_, _, r)| r.clone()));
     let who = caller.map(|(_, k, _)| k).unwrap_or_default();
+    rwgate::set_caller(rwgate::Caller::named(&who, None));
     let not_found = || Reject::new(Status::NotFound, None, WORKSPACE_NOT_FOUND, "no such workspace");
     if head.method != "POST" {
         // no GET stream and no DELETE in this revision (no protocol session)
@@ -2026,7 +2226,7 @@ fn call(
             Status::InternalError,
             Some(rid),
             -32603,
-            "internal error",
+            SERVER_FAULT,
         ));
     };
     if sse && bicraft_http::write_sse_head(stream, &[]).is_err() {
@@ -2052,6 +2252,8 @@ fn call(
     let mut changed = false;
     let mut refused = false;
     let mut revision = 0u64;
+    // whose edit it is: the editors of a workspace share its session, each undoes their own
+    let _author = bicraft_engine::author(Some(if who.is_empty() { "local" } else { who }));
     thread::scope(|_| {
         let watcher = Watcher::start(watch_stream, &cancel, keepalive);
         let session = if shared {
@@ -2103,6 +2305,9 @@ fn call(
                             &state.metrics.reopen_failures
                         };
                         counter.fetch_add(1, Ordering::Relaxed);
+                        if ok {
+                            state.check_roles(id, session);
+                        }
                         // the reopened file is read as it is on disk now
                         files.note(&workspace.file_seen, session, true);
                     }
@@ -2121,14 +2326,24 @@ fn call(
                         None => {
                             let before = session.revision;
                             session.set_cancel(Some(Arc::clone(&cancel)));
+                            let refreshing =
+                                tools::refreshes(name, &args).then(|| workspace.refresh_starts(session));
                             let r = tools::call_tool_role(session, name, &args, role);
+                            let reads_file = label == "file.open" || label == "file.take_changes";
+                            drop(refreshing);
                             session.set_cancel(None);
                             changed |= session.revision != before;
                             let ok = !r.0.is_error && !r.1;
                             if ok && (tools::saves(name, &args) || refreshes) {
                                 files.saved(&workspace.file_seen, session);
                             } else {
-                                files.note(&workspace.file_seen, session, ok && label == "file.open");
+                                files.note(&workspace.file_seen, session, ok && reads_file);
+                            }
+                            if ok && tools::changes_rows(name, &args) {
+                                files.rows_changed(&workspace.file_seen, session);
+                            }
+                            if ok && reads_file {
+                                state.check_roles(id, session);
                             }
                             r
                         }
@@ -2159,7 +2374,11 @@ fn call(
         state.metrics.workspace_call(id, took);
         // what viewers show: a changed session refreshes them; a write makes copies stale. A
         // document view's change refreshes that view only.
-        let wrote = outcome == metrics::Outcome::Ok && WRITING_LABELS.contains(&label);
+        let wrote = outcome == metrics::Outcome::Ok
+            && (WRITING_LABELS.contains(&label) || tools::changes_rows(name, &args));
+        if wrote {
+            state.storage_warning(id, dir);
+        }
         match bound {
             Some(vid) => {
                 if wrote {
@@ -2280,14 +2499,18 @@ fn reader_call(
             Status::InternalError,
             Some(rid),
             -32603,
-            "internal error",
+            SERVER_FAULT,
         ));
     };
     if sse && bicraft_http::write_sse_head(stream, &[]).is_err() {
         return Ok(Done::Cancelled);
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let _registered = ops::Running::register(state, Arc::clone(&cancel));
+    let registered = if tools::runs_query(name, args) {
+        ops::Running::query(state, Arc::clone(&cancel), id, who)
+    } else {
+        ops::Running::register(state, Arc::clone(&cancel))
+    };
     let keepalive = sse.then_some(state.config.keepalive);
     let mut outcome: Option<Result<(tools::ToolResult, bool), readview::ViewError>> = None;
     let mut ran = Duration::ZERO;
@@ -2299,7 +2522,7 @@ fn reader_call(
         ran = t.elapsed();
         watcher.finish();
     });
-    let cancelled = cancel.load(Ordering::SeqCst);
+    let cancelled = cancel.load(Ordering::SeqCst) && !registered.stopped();
     let message = match outcome {
         None => return Ok(Done::Cancelled),
         Some(Ok((result, refused))) => {
@@ -2334,6 +2557,7 @@ fn reader_call(
                 Some(json!({"retry_after_secs": 2})),
             )
         }
+        Some(Err(readview::ViewError::Gone)) => return Ok(Done::Cancelled),
         Some(Err(readview::ViewError::Failed(why))) => {
             reqlog::outcome("error", Some("command_error"));
             rpc_result(rid, tools::ToolResult::error(why).into_value())
@@ -2393,6 +2617,11 @@ fn reader_exec(
     if restricted && let Err(why) = tools::model_roles_check(name, args) {
         return Ok((tools::ToolResult::error(why), true));
     }
+    // the session's `dax.cancel` stops every caller's queries: a reader's stops its own
+    if tools::cancels_queries(name, args) {
+        let running = ops::stop_queries(state, id, who);
+        return Ok((tools::ToolResult::ok(json!({"running": running})), false));
+    }
     let views = state.views(id);
     match readview::open_params(name, args) {
         Err(why) => Ok((tools::ToolResult::error(why), true)),
@@ -2448,7 +2677,12 @@ fn reader_exec(
                     r
                 }
             })?;
-            Ok(r)
+            // the roles hide the model's formulas and the report's hidden filters: so does this
+            let (mut result, refused) = r;
+            if restricted && tools::reads_records(name, args) {
+                viewer::readers_records(&mut result.structured);
+            }
+            Ok((result, refused))
         }
     }
 }

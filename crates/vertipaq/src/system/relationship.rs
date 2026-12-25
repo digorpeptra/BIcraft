@@ -29,6 +29,12 @@ impl RelationshipIndex {
     }
 }
 
+/// Longest index made whatever the number of keys.
+const SHORT_INDEX: usize = 1 << 22;
+
+/// Most entries of a longer index for each key.
+const MAX_SPARSENESS: usize = 64;
+
 /// Builds the relationship index of a relationship `from` → `to`.
 ///
 /// - `from`: every distinct data id of the from column (the "many" side, or either side of a
@@ -42,6 +48,10 @@ impl RelationshipIndex {
 /// [`super::Collation`] gives linguistic equivalence. Blank never matches. If the to
 /// column holds a key twice, the first row wins. A one-to-one relationship has one index per
 /// direction (`RelationshipStorageID` and `RelationshipStorage2ID`).
+///
+/// The index has an entry for each number up to the largest data id. Ids far more spread than their
+/// number ([`crate::encode::far_apart`] tells a writer when to give the column a dictionary instead)
+/// are refused before it is allocated.
 pub fn build_relationship_index<K: TextEquivalence + ?Sized>(
     from: &[(u32, CellValue)],
     to_rows: &[CellValue],
@@ -64,6 +74,10 @@ pub fn build_relationship_index<K: TextEquivalence + ?Sized>(
         .ok()
         .and_then(|m| m.checked_add(1))
         .ok_or(SystemTableError::TooManyRows(usize::MAX))?;
+    if len > from.len().saturating_mul(MAX_SPARSENESS).max(SHORT_INDEX) {
+        let keys = from.len();
+        return Err(SystemTableError::IndexTooLong { keys, last: max_id });
+    }
     check_rows(len)?;
     let mut index = vec![-1i64; len];
     let mut unmatched = 0u64;
@@ -150,6 +164,16 @@ mod tests {
         assert_eq!(r.table.columns[0].values, [0, 0, 0, 4, 0, 2]);
         assert_eq!(r.table.columns[0].width, 3);
         assert_eq!(r.unmatched, 1);
+    }
+
+    #[test]
+    fn an_index_far_longer_than_its_keys_is_not_made() {
+        let from = [(3, CellValue::Int(3)), (u32::MAX - 1, CellValue::Int(9))];
+        let r = build_relationship_index(&from, &[CellValue::Int(3)], &Collation::default());
+        assert!(
+            matches!(r, Err(SystemTableError::IndexTooLong { keys: 2, .. })),
+            "{r:?}"
+        );
     }
 
     #[test]

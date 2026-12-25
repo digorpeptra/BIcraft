@@ -59,16 +59,12 @@ fn credential(store: &OracleCredentials, server: &str) -> Result<Credential, Str
     if let Some(c) = store.get(server) {
         return Ok(c);
     }
-    let user = bicraft_env::var(bicraft_oracle::USER_ENV)
-        .ok()
-        .filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(bicraft_oracle::PASSWORD_ENV).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential {
+    match bicraft_env::sign_in(bicraft_oracle::USER_ENV, bicraft_oracle::PASSWORD_ENV) {
+        Some((user, password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no Oracle credentials for `{server}`: enter them with source.credentials {{kind: oracle}}, \
              or set {} and {} in the shell that runs bicraft; they are kept in memory only, never stored",
             bicraft_oracle::USER_ENV,

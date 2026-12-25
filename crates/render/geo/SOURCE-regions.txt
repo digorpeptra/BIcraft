@@ -10,6 +10,7 @@ Copy read: the unmodified shapefiles in the conda-forge package
            label (GPL-3.0-only) is for other files in it; its
            share/cartopy/licenses/LICENSE_NACISCDN_NaturalEarth says that Natural Earth's are
            in the public domain. Nothing else of the package was used.
+Same files: https://github.com/nvkelso/natural-earth-vector, tag v5.1.2, 10m_cultural/
 Sources:
            ne_10m_admin_1_states_provinces_lakes.shp (21199408 bytes)
              SHA-256 b098410f9e6a5bc6f45fc6c1b3448dc1aa10729724086957a8a33e36572aab18
@@ -24,5 +25,5 @@ Kept:      codes, names (English, French, German, Spanish, Japanese, Portuguese,
 Added:     the regions of France, Italy, Spain, Belgium and the United Kingdom that group
            Natural Earth's areas, their ISO 3166-2 codes and names, and other names of
            countries (our own tables in xtask/src/geo_regions.rs)
-Output:    258 countries, 4639 regions (56 of them groups), 18472 borders, 248967 points, 1212191 bytes
-           SHA-256 de185f6409cbfabb8509792340940986ca5d065b903d3bc52563bf32107887da
+Output:    258 countries, 4639 regions (56 of them groups), 18472 borders, 248967 points, 1214632 bytes
+           SHA-256 2e98481a9930cd5394d1ba1796798d8a20d50d341f5621c62aa795b18771c249

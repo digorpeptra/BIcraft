@@ -114,17 +114,21 @@ fn tools_list_has_every_tool_with_a_schema() {
             "model_unused",
             "remove_unused",
             "new_model",
+            "import_table",
+            "add_date_table",
             "add_table",
             "add_column",
             "add_measure",
             "set_measure",
             "add_relationship",
+            "set_relationship",
             "save",
             "save_as",
             "convert",
             "diff_files",
             "import_objects",
             "new_project",
+            "new_report",
             "report_summary",
             "add_page",
             "add_visual",
@@ -255,6 +259,33 @@ fn run_command_and_list_commands() {
     assert_eq!(
         crate::tool_definitions().len(),
         crate::tools::server_tool_definitions().len()
+    );
+    // the whole entries on request, their parameters left out of a list of everything
+    assert!(list.iter().all(|c| c.get("params").is_none()));
+    let whole = tool(&mut s, "list_commands", json!({"detail": true}));
+    let whole = whole["structuredContent"]["commands"].as_array().unwrap();
+    assert_eq!(whole.len(), list.len());
+    assert!(
+        whole
+            .iter()
+            .all(|c| c["params"].is_string() && c["form"].is_array())
+    );
+    // words in any order; the command named by its id comes first, whole
+    let named = tool(&mut s, "list_commands", json!({"filter": "table date"}));
+    let named = named["structuredContent"]["commands"].as_array().unwrap();
+    assert_eq!(named[0]["id"], "model.add_date_table");
+    assert!(named[0]["params"].is_string());
+    // a filter many commands match stays short
+    let many = tool(&mut s, "list_commands", json!({"filter": "source"}));
+    let text = many["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() < 20_000, "{}", text.len());
+    assert!(many["structuredContent"]["next"].is_string(), "{many}");
+    let none = tool(&mut s, "list_commands", json!({"filter": "zzz"}));
+    assert!(
+        none["structuredContent"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("zzz")
     );
     let dax = tool(&mut s, "list_commands", json!({"filter": "DAX"}));
     let dax = dax["structuredContent"]["commands"].as_array().unwrap();
@@ -1002,6 +1033,50 @@ fn evaluate_replies_keep_their_format() {
         } else {
             assert_eq!(text, serde_json::to_string(structured).unwrap(), "{q}");
         }
+    }
+}
+
+/// A query's reply line, its rows written as text at once, is the line of the same reply built as a
+/// value: several `EVALUATE`s, no row, cut rows, names and texts that need escapes, the query's
+/// detail, by either tool, and what refuses it (an invalid query, a revision that is not this one).
+#[test]
+fn query_replies_as_text_are_the_bytes_of_the_value_path() {
+    let mut s = Server::new();
+    assert_eq!(tool(&mut s, "new_model", json!({"name": "M"}))["isError"], false);
+    let wide = "EVALUATE SELECTCOLUMNS(GENERATESERIES(1, 700), \"n\", [Value], \"a \"\"b\\ [c\", \
+                IF(MOD([Value], 3) = 0, BLANK(), \"t\"\"\" & UNICHAR(MOD([Value], 40) + 1) & \"\u{e9}\"), \
+                \"d\", DATE(2024, 1, 1) + [Value] / 7, \"c\", CURRENCY([Value] / 3), \"q\", [Value] / 7, \
+                \"b\", [Value] > 5) ORDER BY [n] DESC";
+    let several = "EVALUATE {1, 2} EVALUATE FILTER({1}, FALSE()) EVALUATE ROW(\"x\", 0.1 + 0.2)";
+    let calls = [
+        json!({"name": "evaluate_dax_query", "arguments": {"query": wide}}),
+        json!({"name": "evaluate_dax_query", "arguments": {"query": wide, "max_rows": 3}}),
+        json!({"name": "evaluate_dax_query", "arguments": {"query": several}}),
+        json!({"name": "run_command", "arguments": {"command": "dax.evaluate", "params": {"query": several}}}),
+        json!({"name": "evaluate_dax_query", "arguments": {"query": "EVALUATE ROW(\"x\", [No])"}}),
+        json!({"name": "evaluate_dax_query", "arguments": {}}),
+        json!({"name": "run_command", "arguments": {"command": "dax.evaluate", "expected_revision": 99,
+            "params": {"query": several}}}),
+        json!({"name": "run_command", "arguments": {"command": "model.summary"}}),
+    ];
+    // (the time taken differs from one run to the next)
+    let timeless = |line: String| {
+        let mut parts = line.split("elapsed_ms").map(String::from).collect::<Vec<_>>();
+        for p in parts.iter_mut().skip(1) {
+            let digits = p.find([',', '}']).unwrap_or(0);
+            p.replace_range(..digits, "");
+        }
+        parts.join("elapsed_ms")
+    };
+    for (k, params) in calls.into_iter().enumerate() {
+        let msg = json!({"jsonrpc": "2.0", "id": k, "method": "tools/call", "params": params});
+        let line = s.handle_line(&msg.to_string()).unwrap();
+        let value = crate::to_line(&s.handle_message(msg).unwrap());
+        assert!(
+            timeless(line.clone()) == timeless(value.clone()),
+            "{params}:\n{line}\n{value}"
+        );
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], k);
     }
 }
 

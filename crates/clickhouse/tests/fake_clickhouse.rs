@@ -7,10 +7,15 @@ use std::time::{Duration, Instant};
 
 use bicraft_clickhouse::fake::{self, FakeServer, Reply, Script};
 use bicraft_clickhouse::{ClickHouseConnector, Credential, FUNCTION, Password, Settings};
+use bicraft_data::SourceOptions;
+use bicraft_data::connect::Connectors;
 use bicraft_data::connect::{
     Arg, CmpOp, ConnectErrorKind, Connector, Literal, Pred, RemoteQuery, RemoteType, RemoteValue, Source,
 };
 use serde_json::{Value, json};
+
+#[path = "fake_clickhouse/real_server.rs"]
+mod real_server;
 
 const USER: &str = "reader";
 const PASSWORD: &str = "ch-s3cret";
@@ -138,6 +143,42 @@ fn table(name: &str) -> RemoteQuery {
     RemoteQuery {
         table: vec!["shop".into(), name.into()],
         ..Default::default()
+    }
+}
+
+/// A comparison with a date outside ClickHouse's own, and a join of keys it has no common type
+/// for, are left to the evaluator.
+#[test]
+fn what_clickhouse_does_not_compare_is_not_folded() {
+    let srv = server();
+    let source = open(&connector(PASSWORD, plain()), &srv, vec![]);
+    let date = |year| Literal::Date {
+        year,
+        month: 1,
+        day: 1,
+    };
+    let before = |value| Pred::Compare {
+        column: "day".into(),
+        op: CmpOp::Lt,
+        value,
+    };
+    assert!(source.folds_filter(&before(date(1900))) && source.folds_filter(&before(date(2299))));
+    assert!(!source.folds_filter(&before(date(1899))) && !source.folds_filter(&before(date(2300))));
+    let list = Pred::In {
+        column: "day".into(),
+        values: vec![date(2020), date(1)],
+    };
+    assert!(!source.folds_filter(&Pred::And(vec![Pred::NotNull("day".into()), list])));
+    use RemoteType::{Decimal, Double, Int32, Int64};
+    for (a, b, joins) in [
+        (Double, Double, true),
+        (Double, Int32, true),
+        (Int64, Decimal, true),
+        (Double, Int64, false),
+        (Decimal, Double, false),
+    ] {
+        assert_eq!(source.joins_types(a, b), joins, "{a:?} {b:?}");
+        assert_eq!(source.joins_types(b, a), joins, "{b:?} {a:?}");
     }
 }
 

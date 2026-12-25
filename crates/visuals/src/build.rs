@@ -6,8 +6,7 @@
 //! the tables below (the public PBIR `visualConfiguration` schema for container objects, our own
 //! reading for the rest) and from `roles_bb.rs` (data roles, black-box tests against Desktop).
 
-use serde_json::{Map, Value};
-
+use crate::node::{Map, Node};
 use crate::{Object, PropType, Property, VisualType};
 
 /// The vendored schema, unmodified.
@@ -254,34 +253,35 @@ fn is_conditional(ty: &PropType) -> bool {
 const MAX_REF_DEPTH: usize = 4;
 
 pub(crate) fn build() -> Vec<VisualType> {
-    let Ok(root) = serde_json::from_str::<Value>(THEME_SCHEMA) else {
+    let Ok(root) = serde_json::from_str::<Node<'_>>(THEME_SCHEMA) else {
         return Vec::new();
     };
-    let empty = Map::new();
+    let empty = Map::default();
     let defs = root
         .get("definitions")
-        .and_then(Value::as_object)
+        .and_then(Node::as_object)
         .unwrap_or(&empty);
     let styles = root
         .get("properties")
         .and_then(|p| p.get("visualStyles"))
         .and_then(|v| v.get("properties"))
-        .and_then(Value::as_object)
+        .and_then(Node::as_object)
         .unwrap_or(&empty);
     let common = defs
         .get("commonCards")
         .and_then(|c| c.get("properties"))
-        .and_then(Value::as_object)
+        .and_then(Node::as_object)
         .unwrap_or(&empty);
     let containers: Vec<Object> = CONTAINER_OBJECTS
         .iter()
         .map(|(name, props)| container_object(name, props, common, defs))
         .collect();
     let names: Vec<String> = styles
-        .keys()
-        .filter(|n| !NOT_VISUALS.contains(&n.as_str()))
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| !NOT_VISUALS.contains(n))
         .filter(|n| defs.contains_key(&format!("visual-{n}")))
-        .cloned()
+        .map(str::to_string)
         .collect();
     let mut out = Vec::new();
     for name in &names {
@@ -313,8 +313,8 @@ pub(crate) fn build() -> Vec<VisualType> {
 
 /// The `visual.objects` objects of a `visual-*` definition (`commonCards` excluded: it holds the
 /// container objects).
-fn visual_objects(def: &Value, defs: &Map<String, Value>) -> Vec<Object> {
-    let parts: Vec<&Value> = match def.get("allOf").and_then(Value::as_array) {
+fn visual_objects(def: &Node<'_>, defs: &Map<'_>) -> Vec<Object> {
+    let parts: Vec<&Node<'_>> = match def.get("allOf").and_then(Node::as_array) {
         Some(all) => all.iter().collect(),
         None => vec![def],
     };
@@ -323,25 +323,25 @@ fn visual_objects(def: &Value, defs: &Map<String, Value>) -> Vec<Object> {
         if part.get("$ref").is_some() {
             continue;
         }
-        let Some(props) = part.get("properties").and_then(Value::as_object) else {
+        let Some(props) = part.get("properties").and_then(Node::as_object) else {
             continue;
         };
-        for (obj, schema) in props {
+        for (obj, schema) in props.iter() {
             if obj == "*" {
                 continue;
             }
             let items = schema
                 .get("items")
                 .and_then(|i| i.get("properties"))
-                .and_then(Value::as_object);
+                .and_then(Node::as_object);
             let has_states = items.is_some_and(|i| i.contains_key("$id"));
             let properties: Vec<Property> = items
                 .into_iter()
-                .flatten()
+                .flat_map(Map::iter)
                 .filter(|(p, _)| !p.starts_with('$'))
                 .map(|(p, s)| property(p, s, defs))
                 .collect();
-            match objects.iter_mut().find(|o| o.name == *obj) {
+            match objects.iter_mut().find(|o| o.name == obj) {
                 Some(existing) => {
                     for p in properties {
                         if !existing.properties.iter().any(|q| q.name == p.name) {
@@ -351,10 +351,10 @@ fn visual_objects(def: &Value, defs: &Map<String, Value>) -> Vec<Object> {
                     existing.selectors |= has_states;
                 }
                 None => objects.push(Object {
-                    name: obj.clone(),
+                    name: obj.to_string(),
                     display_name: title(schema),
                     container: false,
-                    selectors: has_states || SELECTOR_OBJECTS.contains(&obj.as_str()),
+                    selectors: has_states || SELECTOR_OBJECTS.contains(&obj),
                     properties,
                 }),
             }
@@ -363,27 +363,20 @@ fn visual_objects(def: &Value, defs: &Map<String, Value>) -> Vec<Object> {
     objects
 }
 
-fn container_object(
-    name: &str,
-    props: &[&str],
-    common: &Map<String, Value>,
-    defs: &Map<String, Value>,
-) -> Object {
+fn container_object(name: &str, props: &[&str], common: &Map<'_>, defs: &Map<'_>) -> Object {
     let item_props = |obj: &str| {
         common
             .get(obj)
             .and_then(|o| o.get("items"))
             .and_then(|i| i.get("properties"))
-            .and_then(Value::as_object)
+            .and_then(Node::as_object)
     };
     let own = item_props(name);
     let any = item_props("*");
     let properties = props
         .iter()
         .map(|p| {
-            let schema = own
-                .and_then(|o| o.get(*p))
-                .or_else(|| any.and_then(|o| o.get(*p)));
+            let schema = own.and_then(|o| o.get(p)).or_else(|| any.and_then(|o| o.get(p)));
             match schema {
                 Some(s) => property(p, s, defs),
                 None => Property {
@@ -408,11 +401,11 @@ fn container_object(
     }
 }
 
-fn title(schema: &Value) -> Option<String> {
-    schema.get("title").and_then(Value::as_str).map(str::to_string)
+fn title(schema: &Node<'_>) -> Option<String> {
+    schema.get("title").and_then(Node::as_str).map(str::to_string)
 }
 
-fn property(name: &str, schema: &Value, defs: &Map<String, Value>) -> Property {
+fn property(name: &str, schema: &Node<'_>, defs: &Map<'_>) -> Property {
     let mut ty = prop_type(name, schema, defs, 0);
     percentage_range(name, &mut ty);
     // The theme schema caps text sizes at 60, but Desktop renders larger ones written in a report
@@ -420,7 +413,7 @@ fn property(name: &str, schema: &Value, defs: &Map<String, Value>) -> Property {
     if let PropType::Number { max, .. } = &mut ty
         && schema
             .get("$ref")
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .is_some_and(|r| r.ends_with("/fontSize"))
     {
         *max = None;
@@ -433,14 +426,14 @@ fn property(name: &str, schema: &Value, defs: &Map<String, Value>) -> Property {
         default: None,
         description: schema
             .get("description")
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .map(str::to_string),
         conditional,
     }
 }
 
-fn prop_type(name: &str, schema: &Value, defs: &Map<String, Value>, depth: usize) -> PropType {
-    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+fn prop_type(name: &str, schema: &Node<'_>, defs: &Map<'_>, depth: usize) -> PropType {
+    if let Some(r) = schema.get("$ref").and_then(Node::as_str) {
         let target = r.rsplit('/').next().unwrap_or(r);
         match target {
             "fill" => return PropType::Color,
@@ -459,35 +452,35 @@ fn prop_type(name: &str, schema: &Value, defs: &Map<String, Value>, depth: usize
             },
         };
     }
-    let consts: Option<Vec<String>> = schema.get("oneOf").and_then(Value::as_array).and_then(|alts| {
+    let consts: Option<Vec<String>> = schema.get("oneOf").and_then(Node::as_array).and_then(|alts| {
         alts.iter()
             .map(|a| match a.get("const")? {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
+                Node::Text(s) => Some(s.to_string()),
+                Node::Number(n) => Some(n.to_string()),
                 _ => None,
             })
             .collect()
     });
     let ty = schema.get("type");
-    match (ty.and_then(Value::as_str), consts) {
+    match (ty.and_then(Node::as_str), consts) {
         (Some("string" | "integer" | "number"), Some(values)) if !values.is_empty() => {
             PropType::Enum { values }
         }
         (Some("boolean"), _) => PropType::Bool,
         (Some(t @ ("number" | "integer")), _) => PropType::Number {
-            min: schema.get("minimum").and_then(Value::as_f64),
-            max: schema.get("maximum").and_then(Value::as_f64),
+            min: schema.get("minimum").and_then(Node::as_f64),
+            max: schema.get("maximum").and_then(Node::as_f64),
             integer: t == "integer",
         },
         (Some("string"), _) if name.to_ascii_lowercase().ends_with("fontfamily") => PropType::Font,
         (Some("string"), _) => PropType::Text,
-        _ => match ty.and_then(Value::as_array) {
+        _ => match ty.and_then(Node::as_array) {
             Some(types) => PropType::Other {
                 description: format!(
                     "a {} literal",
                     types
                         .iter()
-                        .filter_map(Value::as_str)
+                        .filter_map(Node::as_str)
                         .collect::<Vec<_>>()
                         .join(" or ")
                 ),

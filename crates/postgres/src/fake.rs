@@ -230,7 +230,8 @@ pub fn row_description(columns: &[(String, u32)], formats: &[i16]) -> Vec<u8> {
         b.extend_from_slice(name.as_bytes());
         b.push(0);
         b.extend_from_slice(&0u32.to_be_bytes());
-        b.extend_from_slice(&0i16.to_be_bytes());
+        // its place, as a table read whole has it
+        b.extend_from_slice(&i16::try_from(i + 1).unwrap_or(0).to_be_bytes());
         b.extend_from_slice(&type_oid.to_be_bytes());
         b.extend_from_slice(&(-1i16).to_be_bytes());
         b.extend_from_slice(&(-1i32).to_be_bytes());

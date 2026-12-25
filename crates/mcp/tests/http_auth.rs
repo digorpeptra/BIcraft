@@ -5,24 +5,18 @@
 //! credentials, non-loopback binding, hostile `Authorization` headers, rate limits (429 with
 //! `Retry-After`) and the tokens file read again while the server runs.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
-#[path = "../../../testsupport/idp.rs"]
-mod idp;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::idp::{Idp, Key, now};
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{AuthConfig, Authenticator, Cidr, Grant, IssuerConfig, ProxyConfig};
 use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, RATE_LIMITED, UNAUTHORIZED, WORKSPACE_NOT_FOUND};
 use bicraft_mcp::{HostPolicy, HttpConfig, HttpServer, LogSink, RateLimit};
-use idp::{Idp, Key, now};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 struct Fixture {
     _dir: TempDir,

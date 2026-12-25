@@ -17,6 +17,7 @@
 mod extract;
 #[path = "../../../crates/ui/src/plural_rules.rs"]
 mod plural_rules;
+mod terms;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -604,6 +605,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             ));
         }
     }
+    errors.extend(term_problems(&root, &french(&code), FRENCH)?);
     let mut stems: Vec<String> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{DIR}: {e}"))?
         .filter_map(|e| Some(e.ok()?.path()))
@@ -635,6 +637,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                 .into_iter()
                 .map(|p| format!("{DIR}/{stem}.json: {p}")),
         );
+        errors.extend(term_problems(&root, &c, &stem)?);
         let done = c.phrases.iter().filter(|e| translated(e)).count();
         println!(
             "  {stem}: {done} translated, {} missing, {unused} unused{}, {}",
@@ -655,6 +658,26 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         eprintln!("  {e}");
     }
     Err(format!("{} problem(s) in the interface's phrases", errors.len()))
+}
+
+/// The phrases of `c` that say a term of its language's table another way ([`terms`]).
+fn term_problems(root: &Path, c: &Catalogue, tag: &str) -> Result<Vec<String>, String> {
+    let Some((table, mut errors)) = terms::Terms::read(root, tag)? else {
+        return Ok(Vec::new());
+    };
+    let phrases = c.phrases.iter().map(|e| {
+        let to = e.get("to").unwrap_or(&Value::Null);
+        (
+            text(e, "en"),
+            text(e, "context"),
+            texts(to).into_iter().map(|(_, t)| t).collect(),
+        )
+    });
+    errors.extend(table.problems(phrases));
+    Ok(errors
+        .into_iter()
+        .map(|p| format!("{}/{tag}.json: {p}", terms::DIR))
+        .collect())
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {

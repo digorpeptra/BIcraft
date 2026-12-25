@@ -53,8 +53,7 @@ fn both_drawers_mark_the_pairs_of_a_dumbbell_alike() {
     }
     assert!(rust.iter().any(|(_, v)| v.to_string().contains("hollow")));
     let lib = bicraft_engine::bvis::layout_script("dumbbell").unwrap();
-    let body =
-        "return M.layout(M.dataFromJson(c.data), c.opts, c.w, c.h, {units: [], hits: []}).map(M.inkOf);";
+    let body = "return M.layoutSaid(M.layout, M.dataFromJson(c.data), c.opts, c.w, c.h, {units: [], hits: []}).map(M.inkOf);";
     if let Some(ts) = node(&lib, body, &cases) {
         compare(&ts, &rust);
     }
@@ -84,6 +83,8 @@ fn the_typescript_draws_each_series_apart_with_two_colours() {
     let rect = json!({"t": "rect", "x": 4, "y": 4, "w": 40, "h": 40, "fill": "#4A5BE8", "opacity": 1,
                       "grad": "#99AAFF", "shadow": 3, "stroke": "#112233", "sw": 1});
     let dot = json!({"t": "circle", "cx": 20, "cy": 20, "r": 5, "fill": "#4A5BE8", "opacity": 0.7});
+    // a marker drawn by its border alone
+    let ring = json!({"t": "circle", "cx": 20, "cy": 20, "r": 5, "fill": "#4A5BE8", "opacity": 0, "stroke": "#3440A2", "sw": 2});
     let wire = json!({"t": "path", "points": [[0, 0], [9, 9]], "stroke": "#4A5BE8", "width": 2});
     let mut cases = Vec::new();
     for (kind, p, ns) in [
@@ -91,6 +92,7 @@ fn the_typescript_draws_each_series_apart_with_two_colours() {
         ("veil", &rect, vec![1.0, 2.0, 3.0, 4.0]),
         ("dash", &wire, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
         ("shape", &dot, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]),
+        ("shape", &ring, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]),
         ("size", &rect, vec![0.0, 0.25, 0.5, 0.75, 1.0]),
         ("hollow", &dot, vec![0.0]),
     ] {

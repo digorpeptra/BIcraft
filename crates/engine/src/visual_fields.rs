@@ -290,6 +290,12 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let visual_type = str_param(p, "visual_type")?;
+    let visual_type = crate::visual_type_names::resolve(visual_type, |t| {
+        s.report
+            .as_ref()
+            .is_some_and(|r| crate::custom_visual_roles::of_type(r, Some(t)).is_some())
+    });
+    let visual_type: &str = &visual_type;
     if visual_type.is_empty()
         || visual_type.len() > MAX_VISUAL_TYPE
         || !visual_type.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -335,9 +341,7 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
     let old_type = check(v)?;
     let mut warnings = Vec::new();
     if builtin.is_none() && !KNOWN_VISUAL_TYPES.contains(&visual_type) {
-        warnings.push(format!(
-            "`{visual_type}` is not a built-in visual type; it must be a custom visual installed in the report"
-        ));
+        warnings.push(crate::visual_type_names::unknown_type(visual_type));
     }
     let own = builtin.map(crate::builtin_visuals::BuiltinVisual::visual_type);
     let catalog = bicraft_visuals::visual(visual_type)
@@ -466,7 +470,8 @@ pub(crate) fn visual_rename_field(s: &mut Session, p: &Value) -> Result<Value, S
         Some(Value::String(n)) => {
             if n.chars().count() > MAX_DISPLAY_NAME || n.chars().any(char::is_control) {
                 return Err(format!(
-                    "`name` must be at most {MAX_DISPLAY_NAME} characters, without control characters"
+                    "`name` must be at most {MAX_DISPLAY_NAME} characters, without control characters: `{}`",
+                    crate::edit::shown_name(n)
                 ));
             }
             Some(n.clone())

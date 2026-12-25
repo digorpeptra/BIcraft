@@ -66,8 +66,43 @@ pub fn toggle_button(
     if large {
         big(ui, icon, label, enabled, Some(selected))
     } else {
-        small_button(ui, icon, label, enabled, selected)
+        let r = small_button(ui, icon, label, enabled, selected);
+        switches(&r, selected);
+        r
     }
+}
+
+/// Row `id` of a tree says whether it is unrolled. AccessKit does not pass that state on to Linux's
+/// screen readers, which hear it as the row's description instead.
+pub fn unrolled(ctx: &egui::Context, id: egui::Id, open: bool) {
+    let linux = ctx.os() == egui::os::OperatingSystem::Nix;
+    let l = crate::egui_names::lang(ctx);
+    ctx.accesskit_node_builder(id, |n| {
+        n.set_expanded(open);
+        if linux {
+            n.set_description(if open {
+                l.t("expanded", "développé")
+            } else {
+                l.t("collapsed", "réduit")
+            });
+        }
+    });
+}
+
+/// What a painted button is to assistive technologies: a button, pressed while it is `on`. One that
+/// is off may be no toggle at all (Save, Close): [`switches`] says which are.
+fn button_info(enabled: bool, on: bool, name: &str) -> egui::WidgetInfo {
+    if on {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, true, name)
+    } else {
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, name)
+    }
+}
+
+/// Button `r` switches something on and off under one name: its state is said when it is off too. Not
+/// for a button whose name says what the next press does ("Show…", then "Hide…").
+pub fn switches(r: &Response, on: bool) {
+    r.ctx.accesskit_node_builder(r.id, |n| n.set_toggled(on.into()));
 }
 
 fn big(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, toggle: Option<bool>) -> Response {
@@ -270,7 +305,7 @@ pub fn small_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, selecte
             if enabled { t.text } else { t.disabled },
         );
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
+    resp.widget_info(|| button_info(enabled, selected, label));
     resp
 }
 
@@ -299,7 +334,7 @@ pub fn icon_toggle_tinted(
         painter.rect_filled(rect, CornerRadius::same(4), c);
     }
     icons::paint(&painter, rect.shrink(3.0), icon, tint.unwrap_or(t.text), !enabled);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, tip));
+    resp.widget_info(|| button_info(enabled, on, tip));
     resp.on_hover_text(tip)
 }
 
@@ -346,7 +381,7 @@ pub fn status_icon(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
         t.text_dim,
         false,
     );
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tip));
+    resp.widget_info(|| button_info(true, on, tip));
     resp.on_hover_text(tip)
 }
 
@@ -628,16 +663,101 @@ impl Why for Response {
 /// margins (also for the dialogs anchored 40 px above the centre).
 const DIALOG_CHROME: f32 = 160.0;
 
+/// The app's window beside a dialog: the dialog's own margins, and a little of what it covers.
+const DIALOG_SIDES: f32 = 32.0;
+
+/// A window narrower than this may not hold a dialog: its body scrolls sideways too.
+const DIALOG_NARROW: f32 = 900.0;
+
+/// A dialog's width: `w`, or what the window has.
+pub fn dialog_width(ui: &mut Ui, w: f32) {
+    let room = (ui.ctx().content_rect().width() - DIALOG_SIDES).max(200.0);
+    ui.set_width(w.min(room));
+}
+
+/// How far Page Up and Page Down scroll the area `ui` is in, in the topmost dialog: what it says
+/// is reached from the keyboard when no control of it is.
+pub fn page_keys(ui: &Ui) {
+    let top = ui.memory(|m| m.top_modal_layer());
+    if top != Some(ui.layer_id()) || egui::Popup::is_any_open(ui.ctx()) {
+        return;
+    }
+    let pages = ui.input(|i| {
+        let n = |k| i.num_presses(k) as f32;
+        n(egui::Key::PageUp) - n(egui::Key::PageDown)
+    });
+    if pages != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, pages * ui.clip_rect().height() * 0.8));
+    }
+}
+
 /// A dialog's body above its [`dialog_footer`]: it scrolls when the window is lower than the
-/// dialog, so the title and the buttons stay in sight.
+/// dialog, so the title and the buttons stay in sight, and sideways in a window too narrow for
+/// what cannot wrap.
 pub fn dialog_body<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let h = (ui.ctx().content_rect().height() - DIALOG_CHROME).max(120.0);
-    egui::ScrollArea::vertical()
+    let narrow = ui.ctx().content_rect().width() < DIALOG_NARROW;
+    let w = ui.available_width();
+    egui::ScrollArea::new([narrow, true])
         .id_salt(salt)
         .max_height(h)
         // not egui's default window height: the body takes what it needs, up to `h`
         .min_scrolled_height(h)
+        .show(ui, |ui| {
+            if narrow {
+                // texts wrap where the window ends
+                ui.set_max_width(w);
+            }
+            let r = add(ui);
+            // after what it holds: a list in it would take the scrolling
+            page_keys(ui);
+            r
+        })
+        .inner
+}
+
+/// A window lower than this may not hold a long menu.
+const MENU_LOW: f32 = 700.0;
+
+/// The items of a menu: in a low window they scroll, so that the last ones are reached.
+pub fn menu_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let h = ui.ctx().content_rect().height();
+    if h >= MENU_LOW {
+        return add(ui);
+    }
+    let h = (h - 24.0).max(80.0);
+    egui::ScrollArea::vertical()
+        .id_salt("bicraft-menu-body")
+        .max_height(h)
+        .min_scrolled_height(h)
         .show(ui, add)
+        .inner
+}
+
+/// A row of tabs or buttons: it scrolls sideways when the window is narrower than it.
+pub fn strip<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::horizontal()
+        .id_salt(salt)
+        .auto_shrink([false, false])
+        .show(ui, |ui| ui.horizontal_centered(add).inner)
+        .inner
+}
+
+/// The buttons at the foot of a pane, under its list: they take at most half of a low pane and
+/// scroll there, so that the list keeps its rows.
+pub fn pane_foot<R>(ui: &mut Ui, id: &'static str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let h = (ui.available_height() * 0.5).max(48.0);
+    egui::Panel::bottom(id)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, true])
+                .max_height(h)
+                .min_scrolled_height(h)
+                .show(ui, add)
+                .inner
+        })
         .inner
 }
 
@@ -777,8 +897,8 @@ pub fn card(t: &Tokens) -> egui::Frame {
 }
 
 /// The error bar: `err_soft` card with the warning icon, the message and a close button.
-/// Returns true when it is closed.
-pub fn error_bar(ui: &mut Ui, msg: &str, close_tip: &str) -> bool {
+/// `bar` tells the window's error bars apart. Returns true when it is closed.
+pub fn error_bar(ui: &mut Ui, bar: &str, msg: &str, close_tip: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let mut close = false;
     egui::Frame::new()
@@ -798,9 +918,11 @@ pub fn error_bar(ui: &mut Ui, msg: &str, close_tip: &str) -> bool {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let text = egui::RichText::new(msg).color(t.err_text);
-                            let r = ui.add(egui::Label::new(text).wrap());
-                            // read as it appears, wherever the focus is
-                            crate::keyboard::live_region(ui.ctx(), r.id, msg);
+                            // read as it appears, wherever the focus is, and once
+                            crate::keyboard::live_place(ui, ("bicraft-error", bar), |ui| {
+                                let r = ui.add(egui::Label::new(text).wrap());
+                                crate::keyboard::live_region(ui.ctx(), r.id, msg);
+                            });
                         });
                 });
                 let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());

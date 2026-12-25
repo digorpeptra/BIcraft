@@ -1,6 +1,7 @@
 use super::*;
 use crate::tempdir::TempDir;
 use crate::{ReportFormat, read_model};
+use std::path::PathBuf;
 
 const BIM: &str = r#"{
   "name": "Sales",
@@ -322,6 +323,7 @@ fn rejects_bad_names() {
         "con.txt",
         "Nul",
         "COM1",
+        "LPT\u{b2}.x",
         "lpt9",
     ] {
         let err = validate_project_name(bad).unwrap_err();

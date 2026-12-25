@@ -18,6 +18,7 @@ mod add;
 pub(crate) mod check;
 pub mod data;
 mod hierarchy;
+mod named;
 mod names;
 mod remove;
 pub(crate) mod rename;
@@ -34,7 +35,9 @@ use data::{EncodedData, StoragePlan};
 use store::Store;
 
 pub use add::ROW_NUMBER_NAME;
+pub(crate) use add::data_type_code;
 pub use hierarchy::{UserHierarchyDef, user_hierarchies};
+pub use names::is_file_of_table;
 
 /// The result of a structural edit.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,7 +61,8 @@ pub(crate) fn apply(
 ) -> Result<StructuralEdit, Error> {
     let model = &*crate::normalize_spellings(model);
     let orig = crate::build::build(base)?;
-    let diff = Diff::new(&orig, model);
+    let mut diff = Diff::new(&orig, model);
+    diff.replace_columns(&orig, model, data);
     if diff.is_empty() {
         let tables = crate::apply::apply(base, model, now)?;
         let model = crate::build::build(&tables)?;
@@ -168,6 +172,8 @@ struct Diff {
     /// (table, column) of kept tables.
     removed_columns: Vec<(String, String)>,
     added_columns: Vec<(String, String)>,
+    /// (table, column) of kept columns given new data.
+    replaced_columns: Vec<(String, String)>,
     removed_relationships: Vec<String>,
     added_relationships: Vec<String>,
     /// (table, hierarchy) of kept tables whose hierarchy is gone or restructured (levels, their
@@ -222,7 +228,7 @@ impl Diff {
                 }
             }
         }
-        // Relationships match by exact name, as the metadata writer matches them.
+        // Relationships match by exact name, or as renamed, as the metadata writer matches them.
         // A relationship whose cardinality or ends changed (`relationship.set`) keeps its name;
         // its storage (the `R$` indexes, the hash-encoded "one" ends) is rebuilt: removed, then
         // added.
@@ -235,25 +241,52 @@ impl Diff {
                 || o.to_table != r.to_table
                 || o.to_column != r.to_column
         };
+        let renames = model.relationship_renames(orig);
+        let same = |o: &bicraft_model::Relationship, r: &bicraft_model::Relationship| {
+            (o.name == r.name || renames.iter().any(|(a, b)| *a == o.name && *b == r.name)) && !reshaped(o, r)
+        };
         for o in &orig.relationships {
-            if !model
-                .relationships
-                .iter()
-                .any(|r| r.name == o.name && !reshaped(o, r))
-            {
+            if !model.relationships.iter().any(|r| same(o, r)) {
                 d.removed_relationships.push(o.name.clone());
             }
         }
         for r in &model.relationships {
-            if !orig
-                .relationships
-                .iter()
-                .any(|o| o.name == r.name && !reshaped(o, r))
-            {
+            if !orig.relationships.iter().any(|o| same(o, r)) {
                 d.added_relationships.push(r.name.clone());
             }
         }
         d
+    }
+
+    /// Adds the kept columns `data` gives new data, with the relationships and user hierarchies
+    /// over them: their indexes hold the columns' data ids.
+    fn replace_columns(&mut self, orig: &SemanticModel, model: &SemanticModel, data: &EncodedData) {
+        for e in &data.replaced_columns {
+            let kept = |m: &SemanticModel| {
+                find(&m.tables, &e.table, |t| &t.name)
+                    .is_some_and(|t| find(&t.columns, &e.column, |c| &c.name).is_some())
+            };
+            if kept(orig) && kept(model) {
+                self.replaced_columns.push((e.table.clone(), e.column.clone()));
+            }
+        }
+        let (relationships, hierarchies) = rebuilt_by(orig, model, &self.replaced_columns);
+        for (old, new) in relationships {
+            if !self.removed_relationships.contains(&old) && !self.added_relationships.contains(&new) {
+                self.removed_relationships.push(old);
+                self.added_relationships.push(new);
+            }
+        }
+        for h in hierarchies {
+            let listed = |l: &[(String, String)]| {
+                l.iter()
+                    .any(|(t, n)| t.eq_ignore_ascii_case(&h.0) && n.eq_ignore_ascii_case(&h.1))
+            };
+            if !listed(&self.removed_hierarchies) && !listed(&self.added_hierarchies) {
+                self.removed_hierarchies.push(h.clone());
+                self.added_hierarchies.push(h);
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -261,11 +294,61 @@ impl Diff {
             && self.added_tables.is_empty()
             && self.removed_columns.is_empty()
             && self.added_columns.is_empty()
+            && self.replaced_columns.is_empty()
             && self.removed_relationships.is_empty()
             && self.added_relationships.is_empty()
             && self.removed_hierarchies.is_empty()
             && self.added_hierarchies.is_empty()
     }
+}
+
+/// What is written again when the columns `replaced` (table, column) of kept tables get new data,
+/// of what `orig` and `model` both have: the relationships (stored name, name in `model`) that end
+/// on one, but the many-to-many ones, which store no index, and the user hierarchies (table,
+/// hierarchy) with a level on one.
+#[allow(clippy::type_complexity)]
+fn rebuilt_by(
+    orig: &SemanticModel,
+    model: &SemanticModel,
+    replaced: &[(String, String)],
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let given = |t: &str, c: &str| {
+        replaced
+            .iter()
+            .any(|(rt, rc)| rt.eq_ignore_ascii_case(t) && rc.eq_ignore_ascii_case(c))
+    };
+    let (mut relationships, mut hierarchies) = (Vec::new(), Vec::new());
+    if replaced.is_empty() {
+        return (relationships, hierarchies);
+    }
+    let renames = model.relationship_renames(orig);
+    for r in &model.relationships {
+        let over = given(&r.from_table, &r.from_column) || given(&r.to_table, &r.to_column);
+        if !over || RelationshipShape::of(r) == Some(RelationshipShape::ManyToMany) {
+            continue;
+        }
+        let old = renames
+            .iter()
+            .find(|(_, new)| *new == r.name)
+            .map_or(&r.name, |(old, _)| old);
+        if orig.relationships.iter().any(|o| o.name == *old) {
+            relationships.push((old.clone(), r.name.clone()));
+        }
+    }
+    for t in &model.tables {
+        let Some(o) = find(&orig.tables, &t.name, |x| &x.name) else {
+            continue;
+        };
+        let before = user_hierarchies(o);
+        for h in user_hierarchies(t) {
+            if h.levels.iter().any(|(_, c)| given(&t.name, c))
+                && find(&before, &h.name, |x| &x.name).is_some()
+            {
+                hierarchies.push((t.name.clone(), h.name.clone()));
+            }
+        }
+    }
+    (relationships, hierarchies)
 }
 
 /// The same stored structure: level names and columns, in order (ASCII case-insensitive).
@@ -326,11 +409,7 @@ impl<'c> Ctx<'c> {
     /// The column of a user table, by name (`ExplicitName`, else `InferredName`).
     fn column_id(&self, table_id: i64, name: &str) -> Option<i64> {
         self.st
-            .t
-            .rows("Column")
-            .iter()
-            .map(Row)
-            .filter(|r| r.int("TableID") == Some(table_id))
+            .columns_of(table_id)
             .find(|r| {
                 r.text("ExplicitName")
                     .or_else(|| r.text("InferredName"))
@@ -354,67 +433,21 @@ impl<'c> Ctx<'c> {
         })
     }
 
-    /// Rows outside the column's own storage that would dangle if it were removed.
-    fn column_blockers(&self, column_id: i64) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        for (table, cols) in [
-            ("Level", &["ColumnID"][..]),
-            ("Variation", &["ColumnID", "DefaultColumnID"][..]),
-            ("AlternateOf", &["ColumnID", "BaseColumnID"][..]),
-            ("GroupByColumn", &["GroupingColumnID"][..]),
-            ("RelatedColumnDetails", &["ColumnID"][..]),
-            ("CalendarColumnReference", &["ColumnID"][..]),
-            ("ColumnPermission", &["ColumnID"][..]),
-            ("PerspectiveColumn", &["ColumnID"][..]),
-            ("Expression", &["ParameterValuesColumnID"][..]),
-        ] {
-            let used = cols
-                .iter()
-                .any(|c| !self.st.ids_where(table, c, column_id).is_empty());
-            if used {
-                out.push(table);
+    /// What of the edited model still names `member` (a column, or with `hierarchy` a hierarchy) of
+    /// `table`, which it no longer has. The rows that name it now go with it
+    /// ([`Store::drop_column`]).
+    fn still_named(&self, table: &str, member: &str, hierarchy: bool) -> Vec<&'static str> {
+        let kept = self.model_table(table).is_some_and(|t| {
+            if hierarchy {
+                find(&user_hierarchies(t), member, |h| &h.name).is_some()
+            } else {
+                find(&t.columns, member, |c| &c.name).is_some()
             }
+        });
+        if kept {
+            return Vec::new();
         }
-        out
-    }
-
-    /// Whether `Variation` rows that the edited model keeps reference the column (as owner or
-    /// default column). A variation the edit removes from its column (`column.remove_variation`,
-    /// auto date tables removed) no longer blocks; one whose owner cannot be resolved does.
-    fn kept_variation_uses(&self, column_id: i64) -> bool {
-        let mut rows = self.st.ids_where("Variation", "ColumnID", column_id);
-        rows.extend(self.st.ids_where("Variation", "DefaultColumnID", column_id));
-        rows.into_iter().any(|vid| {
-            let kept = || -> Option<bool> {
-                let owner = self.st.reference("Variation", vid, "ColumnID")?;
-                let name = self.st.text("Variation", vid, "Name")?;
-                let table_id = self.st.reference("Column", owner, "TableID")?;
-                let table = self.st.text("Table", table_id, "Name")?;
-                let column = self
-                    .st
-                    .text("Column", owner, "ExplicitName")
-                    .or_else(|| self.st.text("Column", owner, "InferredName"))?;
-                let t = self.model_table(&table)?;
-                let c = find(&t.columns, &column, |c| &c.name)?;
-                Some(c.variations().iter().any(|v| v.name.eq_ignore_ascii_case(&name)))
-            };
-            kept().unwrap_or(true)
-        })
-    }
-
-    /// Whether a column groups the related column details of a column outside `own` (a group-by
-    /// row whose owner is not one of `own`, or cannot be found).
-    fn grouped_from_outside(&self, column_id: i64, own: &[i64]) -> bool {
-        self.st
-            .ids_where("GroupByColumn", "GroupingColumnID", column_id)
-            .into_iter()
-            .any(|g| {
-                let owner = self
-                    .st
-                    .reference("GroupByColumn", g, "RelatedColumnDetailsID")
-                    .and_then(|d| self.st.reference("RelatedColumnDetails", d, "ColumnID"));
-                owner.is_none_or(|o| !own.contains(&o))
-            })
+        named::still_named(self.model, table, member, hierarchy)
     }
 
     /// The `Hierarchy` row of a user table's hierarchy, by name.
@@ -436,7 +469,7 @@ impl<'c> Ctx<'c> {
             match self.hierarchy_id(table, name) {
                 None => self.refuse(object, "hierarchy to remove not found in the metadata"),
                 Some(h) => {
-                    if !self.st.ids_where("Variation", "DefaultHierarchyID", h).is_empty() {
+                    if !self.still_named(table, name, true).is_empty() {
                         self.refuse(&object, "removing a hierarchy a date variation uses");
                     }
                     removed_hierarchies.push(h);
@@ -507,41 +540,22 @@ impl<'c> Ctx<'c> {
             if rel_uses(self.st, "FromTableID", tid) || rel_uses(self.st, "ToTableID", tid) {
                 self.refuse(&object, "table removed while a kept relationship uses it");
             }
-            if !self.st.ids_where("Calendar", "TableID", tid).is_empty() {
-                self.refuse(&object, "removing a table with calendars");
-            }
-            let measures = self.st.ids_where("Measure", "TableID", tid);
-            let default_measure = self
-                .st
-                .t
-                .rows("Model")
-                .iter()
-                .filter_map(|r| Row(r).reference("DefaultMeasureID"))
-                .any(|m| measures.contains(&m));
-            if default_measure {
+            // the edited model may name another default measure, or none
+            let default = self.model.extra.get("defaultMeasure");
+            let default = default.and_then(|v| v.get("table")?.as_str());
+            if default.is_some_and(|t| t.eq_ignore_ascii_case(name)) {
                 self.refuse(&object, "removing the table of the default measure");
             }
             let own_columns = self.st.ids_where("Column", "TableID", tid);
             for &c in &own_columns {
-                // Rows owned by the table itself (levels, permissions, perspectives, its columns'
-                // group-by columns) go with it; these would dangle.
-                let mut blockers = self.column_blockers(c);
-                if !self.grouped_from_outside(c, &own_columns) {
-                    blockers.retain(|b| *b != "GroupByColumn");
-                }
-                if !self.kept_variation_uses(c) {
-                    blockers.retain(|b| *b != "Variation");
-                }
-                for blocker in [
-                    "Variation",
-                    "AlternateOf",
-                    "GroupByColumn",
-                    "CalendarColumnReference",
-                    "Expression",
-                ] {
-                    if blockers.contains(&blocker) {
-                        self.refuse(&object, format!("a column is referenced by `{blocker}` rows"));
-                    }
+                // Rows owned by the table itself go with it; what other tables say of it may not stay.
+                let column = self
+                    .st
+                    .text("Column", c, "ExplicitName")
+                    .or_else(|| self.st.text("Column", c, "InferredName"))
+                    .unwrap_or_default();
+                for by in self.still_named(name, &column, false) {
+                    self.refuse(&object, format!("a column is referenced by `{by}` rows"));
                 }
                 if rel_uses(self.st, "FromColumnID", c) || rel_uses(self.st, "ToColumnID", c) {
                     self.refuse(&object, "a column is used by a kept relationship");
@@ -572,10 +586,11 @@ impl<'c> Ctx<'c> {
                     .reference("Level", l, "HierarchyID")
                     .is_some_and(|h| removed_hierarchies.contains(&h))
             });
-            for blocker in self.column_blockers(cid) {
-                if blocker == "Level" && in_removed_hierarchies {
-                    continue;
-                }
+            let mut blockers = self.still_named(table, column, false);
+            if !in_removed_hierarchies {
+                blockers.push("Level");
+            }
+            for blocker in blockers {
                 self.refuse(
                     &object,
                     format!("column removed while `{blocker}` rows reference it"),
@@ -627,12 +642,17 @@ impl<'c> Ctx<'c> {
                 let several = t.partitions.len() > 1;
                 if !matches!(
                     p.source_type.as_str(),
-                    "calculated" | "m" | "query" | "calculationGroup"
+                    "calculated" | "m" | "query" | "calculationGroup" | "policyRange"
                 ) || (several && matches!(p.source_type.as_str(), "calculated" | "calculationGroup"))
                 {
                     self.refuse(&object, format!("partition source type `{}`", p.source_type));
                 }
-                if !p.source_extra.is_empty() {
+                // a refresh policy's range is written with its own (add.rs)
+                let written = |k: &String| {
+                    p.source_type == "policyRange"
+                        && ["start", "end", "granularity", "refreshBookmark"].contains(&k.as_str())
+                };
+                if !p.source_extra.keys().all(written) {
                     self.refuse(
                         &object,
                         "partition source properties (data source, expression source)",
@@ -668,16 +688,38 @@ impl<'c> Ctx<'c> {
             if !enc.partitions.is_empty() && total != enc.segment_map.record_count {
                 self.refuse(&object, "the partitions' rows do not add up to the table's");
             }
-            // A calculation group's items are the rows written here: added with the table.
-            if t.extra.contains_key("defaultDetailRowsDefinition") {
-                self.refuse(&object, "new table with `defaultDetailRowsDefinition`");
-            }
             let rows = enc.segment_map.record_count;
             for c in t.columns.iter().filter(|c| !is_row_number(c)) {
                 let cobj = column_object(name, &c.name);
                 match find(&enc.columns, &c.name, |(n, _)| n) {
                     None => self.refuse(cobj, "column of a new table without encoded data"),
                     Some((_, d)) => self.check_column_data(c, d, rows, &cobj),
+                }
+            }
+        }
+
+        // The engine refuses a sort-by column without an attribute hierarchy.
+        let model: &'c SemanticModel = self.model;
+        for t in &model.tables {
+            let written = |c: &Column| {
+                let of = |(tn, cn): &(String, String)| {
+                    tn.eq_ignore_ascii_case(&t.name) && cn.eq_ignore_ascii_case(&c.name)
+                };
+                diff.added_columns.iter().chain(&diff.replaced_columns).any(of)
+            };
+            for c in t.columns.iter().filter(|c| written(c)) {
+                let sorts = |x: &&Column| {
+                    let by = x.sort_by_column.as_deref();
+                    by.is_some_and(|by| by.eq_ignore_ascii_case(&c.name))
+                };
+                if !crate::column_available_in_mdx(&c.extra)
+                    && let Some(other) = t.columns.iter().find(sorts)
+                {
+                    let what = format!(
+                        "isAvailableInMdx false on the column [{}] is sorted by",
+                        other.name
+                    );
+                    self.refuse(column_object(&t.name, &c.name), what);
                 }
             }
         }
@@ -709,33 +751,29 @@ impl<'c> Ctx<'c> {
                 self.refuse(object, "column added without encoded data");
                 continue;
             };
-            let parts = self.partitions(tid);
-            match (parts.as_slice(), enc.partitions.as_slice()) {
-                ([], _) => self.refuse(&object, "column added to a table without a partition"),
-                ([(_, rows)], []) => self.check_column_data(c, &enc.data, *rows, &object),
-                ([_], _) => self.refuse(&object, "segments per partition for a single-partition table"),
-                (parts, segments) if parts.len() != segments.len() => self.refuse(
-                    &object,
-                    format!(
-                        "{} encoded partitions for a table of {} partitions",
-                        segments.len(),
-                        parts.len()
-                    ),
-                ),
-                (parts, segments) => {
-                    let mut total = 0i64;
-                    for (k, ((_, rows), seg)) in parts.iter().zip(segments).enumerate() {
-                        total = total.saturating_add(*rows);
-                        if seg.rows != *rows {
-                            self.refuse(
-                                &object,
-                                format!("partition {k}: encoded {} rows, the partition {rows}", seg.rows),
-                            );
-                        }
-                    }
-                    self.check_column_data(c, &enc.data, total, &object);
-                }
+            self.check_partitions(tid, c, enc, &object);
+        }
+
+        // Columns given new data.
+        for (table, column) in &diff.replaced_columns {
+            let object = column_object(table, column);
+            let data: &'c EncodedData = self.data;
+            let (Some(tid), Some(c), Some(enc)) = (
+                self.users.get(table),
+                self.model_table(table)
+                    .and_then(|t| find(&t.columns, column, |x| &x.name)),
+                data.replaced_columns
+                    .iter()
+                    .find(|e| e.table.eq_ignore_ascii_case(table) && e.column.eq_ignore_ascii_case(column)),
+            ) else {
+                self.refuse(object, "column to replace not found in the metadata");
+                continue;
+            };
+            if is_row_number(c) {
+                self.refuse(&object, "replacing the row-number column");
+                continue;
             }
+            self.check_partitions(tid, c, enc, &object);
         }
 
         // Added relationships.
@@ -804,6 +842,7 @@ impl<'c> Ctx<'c> {
             .data
             .columns
             .iter()
+            .chain(&self.data.replaced_columns)
             .find(|e| e.table.eq_ignore_ascii_case(table) && e.column.eq_ignore_ascii_case(column))
         {
             return Some(is_hash_encoded(&enc.data));
@@ -814,6 +853,37 @@ impl<'c> Ctx<'c> {
             .and_then(|c| self.st.reference("Column", c, "ColumnStorageID"))
             .and_then(|cs| self.st.reference("ColumnStorage", cs, "DictionaryStorageID"))
             .map(|d| self.st.int("DictionaryStorage", d, "Type") == Some(1))
+    }
+
+    /// The segments of an encoded column fit the partitions of the table `tid`.
+    fn check_partitions(&mut self, tid: i64, c: &Column, enc: &data::EncodedNewColumn, object: &str) {
+        let parts = self.partitions(tid);
+        match (parts.as_slice(), enc.partitions.as_slice()) {
+            ([], _) => self.refuse(object, "column added to a table without a partition"),
+            ([(_, rows)], []) => self.check_column_data(c, &enc.data, *rows, object),
+            ([_], _) => self.refuse(object, "segments per partition for a single-partition table"),
+            (parts, segments) if parts.len() != segments.len() => self.refuse(
+                object,
+                format!(
+                    "{} encoded partitions for a table of {} partitions",
+                    segments.len(),
+                    parts.len()
+                ),
+            ),
+            (parts, segments) => {
+                let mut total = 0i64;
+                for (k, ((_, rows), seg)) in parts.iter().zip(segments).enumerate() {
+                    total = total.saturating_add(*rows);
+                    if seg.rows != *rows {
+                        self.refuse(
+                            object,
+                            format!("partition {k}: encoded {} rows, the partition {rows}", seg.rows),
+                        );
+                    }
+                }
+                self.check_column_data(c, &enc.data, total, object);
+            }
+        }
     }
 
     fn check_column_data(&mut self, c: &Column, d: &data::ColumnStorageData, rows: i64, object: &str) {
@@ -1002,6 +1072,44 @@ impl<'c> Ctx<'c> {
                     lineage_tag: tag,
                     partitions: &enc.partitions,
                 },
+            )?;
+            self.st.touch_table(tid);
+        }
+        for (table, column) in &diff.replaced_columns {
+            let data: &'c EncodedData = self.data;
+            let (Some(tid), Some(c), Some(enc)) = (
+                self.users.get(table),
+                self.model_table(table)
+                    .and_then(|t| find(&t.columns, column, |x| &x.name)),
+                data.replaced_columns
+                    .iter()
+                    .find(|e| e.table.eq_ignore_ascii_case(table) && e.column.eq_ignore_ascii_case(column)),
+            ) else {
+                continue;
+            };
+            let Some(cid) = self.column_id(tid, column) else {
+                continue;
+            };
+            let home = self.home(tid, locale)?;
+            let position = self
+                .st
+                .reference("Column", cid, "ColumnStorageID")
+                .and_then(|cs| self.st.int("ColumnStorage", cs, "StoragePosition"))
+                .ok_or_else(|| {
+                    Error::Invalid(format!("{}: no storage position", column_object(table, column)))
+                })?;
+            self.st.replace_column(
+                &home,
+                &NewColumn {
+                    model: Some(c),
+                    data: &enc.data,
+                    position,
+                    to_end: to_end(table, column),
+                    row_number_is_key: false,
+                    lineage_tag: None,
+                    partitions: &enc.partitions,
+                },
+                cid,
             )?;
             self.st.touch_table(tid);
         }

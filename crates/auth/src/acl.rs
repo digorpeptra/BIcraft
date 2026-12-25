@@ -337,6 +337,18 @@ impl Acl {
         out
     }
 
+    /// The model roles each grant on `workspace` names, each list once.
+    pub fn role_lists(&self, workspace: &str) -> Vec<&[String]> {
+        let mut out: Vec<&[String]> = Vec::new();
+        for g in self.grants.iter().filter(|g| g.workspaces.contains(workspace)) {
+            let roles = g.model_roles.as_slice();
+            if !roles.is_empty() && !out.contains(&roles) {
+                out.push(roles);
+            }
+        }
+        out
+    }
+
     /// The text `CUSTOMDATA()` returns for `id` on `workspace` under [`Acl::model_roles`]: the one
     /// the matching grants give (`None`: none does, it is blank). `Err` when two of them give
     /// different texts: neither may be chosen for the reader, so nothing is shown.

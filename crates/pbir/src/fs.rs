@@ -1,9 +1,10 @@
 //! `read_dir` / `write_dir`: the PBIR documents of a `<Name>.Report/` folder.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bicraft_env::changes::Changes;
 use serde_json::Value;
 
 use crate::Error;
@@ -256,27 +257,23 @@ fn registered_resources(root: &Path) -> Vec<String> {
     out
 }
 
-/// Writes one document unless the file already holds exactly these bytes.
-fn write_document(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), Error> {
-    let path = join(root, rel);
-    if let Some(parent) = path.parent() {
-        // Safe when several threads create the same folders.
-        std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+/// Whether two existing paths name one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
-    let same = std::fs::read(&path).is_ok_and(|current| current == bytes);
-    if !same {
-        std::fs::write(&path, bytes).map_err(|e| io(&path, e))?;
-    }
-    Ok(())
 }
 
-pub(crate) fn write(root: &Path, docs: &[(String, Vec<u8>)]) -> Result<(), Error> {
-    std::fs::create_dir_all(root).map_err(|e| io(root, e))?;
+/// Adds to `changes` what makes `root` hold `docs`, without the pages, visuals and bookmarks it
+/// held before and the resources its report registered. Nothing is written.
+pub(crate) fn plan(root: &Path, docs: Vec<(String, Vec<u8>)>, changes: &mut Changes) -> Result<(), Error> {
     let old_registered = registered_resources(root);
     let old_owned = owned_files(root)?;
 
-    let mut written: HashSet<String> = HashSet::new();
-    for (rel, _) in docs {
+    // Lowercased path -> the path as written.
+    let mut written: HashMap<String, &str> = HashMap::new();
+    for (rel, _) in &docs {
         match paths::classify(rel) {
             Ok(DocKind::Ignored) | Err(_) => {
                 return Err(Error::InvalidPath {
@@ -286,27 +283,23 @@ pub(crate) fn write(root: &Path, docs: &[(String, Vec<u8>)]) -> Result<(), Error
             }
             Ok(_) => {}
         }
-        written.insert(rel.to_lowercase());
+        written.insert(rel.to_lowercase(), rel);
     }
-    // Several threads: each document is one open for the comparison and one for the write.
-    for result in parallel_map(docs, |(rel, bytes)| write_document(root, rel, bytes)) {
-        result?;
-    }
-
-    // Stale page / visual / bookmark documents, and resources the old report registered.
+    // Stale page / visual / bookmark documents, and resources the old report registered. One whose
+    // path differs from a written one only by letter case is that file, or the one of an object
+    // renamed so, by what the file system says.
+    let is_written = |p: &String| match written.get(&p.to_lowercase()) {
+        None => false,
+        Some(rel) => rel == p || same_file(&join(root, rel), &join(root, p)),
+    };
     let stale: Vec<&String> = old_owned
         .iter()
         .chain(old_registered.iter())
-        .filter(|p| !written.contains(&p.to_lowercase()))
+        .filter(|p| !is_written(p))
         .collect();
     let mut dirs: Vec<PathBuf> = Vec::new();
     for rel in stale {
-        let path = join(root, rel);
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io(&path, e)),
-        }
+        changes.remove(join(root, rel));
         // Folders that may become empty: up to (not including) `definition/pages` and
         // `StaticResources/<package>`.
         let parts: Vec<&str> = rel.split('/').collect();
@@ -331,8 +324,11 @@ pub(crate) fn write(root: &Path, docs: &[(String, Vec<u8>)]) -> Result<(), Error
     });
     dirs.dedup();
     for d in dirs {
-        // Fails (and is ignored) when the folder is not empty.
-        let _ = std::fs::remove_dir(&d);
+        // left when something is still in it
+        changes.prune(d);
+    }
+    for (rel, bytes) in docs {
+        changes.write(join(root, &rel), bytes);
     }
     Ok(())
 }
@@ -400,7 +396,14 @@ mod tests {
         std::fs::write(root.join("CustomVisuals/cvA/package.json"), "{}").unwrap();
         std::fs::write(root.join("CustomVisuals/cvA/resources/cvA.pbiviz.json"), "{}").unwrap();
         std::fs::write(root.join("CustomVisuals/stray/package.json"), "{}").unwrap();
-        write(&root, &[("definition/report.json".into(), b"{}".to_vec())]).unwrap();
+        let mut c = Changes::new();
+        plan(
+            &root,
+            vec![("definition/report.json".into(), b"{}".to_vec())],
+            &mut c,
+        )
+        .unwrap();
+        c.apply_each().unwrap();
         assert!(!root.join("CustomVisuals/cvA").exists());
         assert!(root.join("CustomVisuals/stray/package.json").exists());
         let _ = std::fs::remove_dir_all(&root);

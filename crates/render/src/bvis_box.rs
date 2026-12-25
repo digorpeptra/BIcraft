@@ -4,9 +4,11 @@
 //! the box, the values beyond as outliers, and the mean. The same layout is in
 //! `crates/engine/src/bvis/box_plot.ts`.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{
     Data, Opts, PAD, Units, axis_domain, density, gutter_extra, label_width, lang_in, names_of, path,
-    plot_back, poly, row_extra, scale, text_at, value_text, x_axis, x_grid, y_grid, y_labels,
+    plot_back, poly, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid, y_grid, y_labels,
 };
 use crate::look::{clip_to, mix};
 use crate::spec::{Prim, dressed, est, inside, line, text, unit_text};
@@ -74,17 +76,19 @@ pub fn stats(vals: &[f64]) -> Option<Stats> {
 
 /// The boxes: each category's label (by first appearance; dates with the column's format), its
 /// values and their rows. Categories are told apart by their value, not their label.
-pub fn groups(d: &Data) -> Vec<(String, Vec<f64>, Vec<usize>)> {
+/// Past [`MAX_BOXES`], how many categories have none.
+pub fn groups(d: &Data) -> (Vec<(String, Vec<f64>, Vec<usize>)>, usize) {
     let mut out: Vec<(String, Vec<f64>, Vec<usize>)> = Vec::new();
-    let mut keys: Vec<String> = Vec::new();
+    let mut keys: HashMap<String, usize> = HashMap::new();
+    let mut left: HashSet<String> = HashSet::new();
     let Some(vc) = d.col("value", 0) else {
-        return out;
+        return (out, 0);
     };
     let cat = d.col("category", 0);
     for i in 0..d.rows() {
         let Some(v) = vc.num(i) else { continue };
         let key = cat.map(|c| c.text(i)).unwrap_or_default();
-        match keys.iter().position(|k| *k == key) {
+        match keys.get(&key).copied() {
             Some(g) => {
                 if let Some(x) = out.get_mut(g) {
                     x.1.push(v);
@@ -92,13 +96,15 @@ pub fn groups(d: &Data) -> Vec<(String, Vec<f64>, Vec<usize>)> {
                 }
             }
             None if out.len() < MAX_BOXES => {
-                keys.push(key);
+                keys.insert(key, out.len());
                 out.push((cat.map(|c| c.label(i)).unwrap_or_default(), vec![v], vec![i]));
             }
-            None => {}
+            None => {
+                left.insert(key);
+            }
         }
     }
-    out
+    (out, left.len())
 }
 
 /// Lays the boxes out; `u` gets one unit per box (stats: count, minimum, quartiles, maximum,
@@ -121,12 +127,21 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let horizontal = o.flag("box", "horizontal", false);
     let notch = o.flag("box", "notch", false);
     let violin = o.flag("box", "violin", false);
-    let boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = groups(d)
+    let (grouped, left) = groups(d);
+    let mut boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = grouped
         .into_iter()
         .filter_map(|(k, v, r)| stats(&v).map(|s| (k, s, r, v)))
         .collect();
     if boxes.is_empty() {
+        u.cuts.nothing(false);
         return;
+    }
+    if show_out {
+        let over = |s: &Stats| s.outliers.len().saturating_sub(MAX_OUTLIERS);
+        u.cuts.add(
+            "Outliers not drawn: {0}",
+            boxes.iter().map(|(_, s, _, _)| over(s)).sum(),
+        );
     }
     let has_cat = d.col("category", 0).is_some();
     let lang = lang_in(d);
@@ -134,6 +149,16 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let tx = text_at(o.0, "x", k.tick, k.text);
     let ty = text_at(o.0, "y", k.tick, k.text);
     let show_x = has_cat && tx.shown(true);
+    // the boxes that have the room to be read; the others are counted
+    let all = boxes.len() + left;
+    let (along, least) = if horizontal {
+        (h - 2.0 * PAD - 18.0, if show_x { tx.set.size * 0.9 } else { 6.0 })
+    } else {
+        (w - 2.0 * PAD - 36.0, if show_x { 14.0 } else { 6.0 })
+    };
+    boxes.truncate(room_for(along, least));
+    u.cuts
+        .add("Categories not drawn: {0}", all.saturating_sub(boxes.len()));
     // the medians' values, beside their boxes
     let tl = text_at(o.0, "labels", k.value, k.label);
     let labels = tl.shown(false);

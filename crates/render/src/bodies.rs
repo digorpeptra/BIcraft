@@ -2,10 +2,12 @@
 //! image placeholders and page navigators (slicers: `slicers.rs`). Ported from the live viewer's
 //! HTML bodies (`cardBody`, `textBody`…), laid out by hand.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::bidi;
-use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, svg_path};
+use crate::canvas::{Anchor, Base, Canvas, LinkTo, Rgb, Text, svg_path};
 use crate::charts::{Bx, fit, font};
 use crate::data::{Ctx, Dataset, Fmt, PT, Rc, arr, clampf, fin, get, is_num_col, nk, safe_font, sk};
 use crate::fmt::fmt_cell;
@@ -948,8 +950,14 @@ struct Piece {
     font: Font,
     color: Rgb,
     underline: bool,
+    /// The web address it links to.
+    url: Option<Arc<str>>,
     w: f32,
 }
+
+/// A text box's run: its text, font, colour, whether it is underlined, and the web address it links
+/// to.
+type Run = (String, Font, Rgb, bool, Option<Arc<str>>);
 
 /// Draws a line with text written from right to left in it, in a paragraph of direction
 /// `right_to_left`: its pieces placed in the order they are drawn, and drawn in the order they are
@@ -961,6 +969,7 @@ fn reordered_line(
     right_to_left: bool,
     mut x: f32,
     baseline: f32,
+    (y, line_height): (f32, f32),
 ) {
     // neighbours of one style are one text
     let mut text = String::new();
@@ -969,7 +978,9 @@ fn reordered_line(
         let start = text.len();
         text.push_str(&p.text);
         match parts.last_mut() {
-            Some((_, end, q)) if (&q.font, q.color, q.underline) == (&p.font, p.color, p.underline) => {
+            Some((_, end, q))
+                if (&q.font, q.color, q.underline, &q.url) == (&p.font, p.color, p.underline, &p.url) =>
+            {
                 *end = text.len();
             }
             _ => parts.push((start, text.len(), p)),
@@ -1004,7 +1015,11 @@ fn reordered_line(
         let t = Text::new(t, p.font.clone(), p.color)
             .base(Base::Alphabetic)
             .underline(p.underline);
-        cv.text(ctx.fonts, &t, *x, baseline);
+        let to = p.url.as_deref().and_then(LinkTo::web);
+        let w = to.as_ref().map_or(0.0, |_| ctx.fonts.measure(&p.font, t.text));
+        cv.link(to, (*x, y, w, line_height), |cv| {
+            cv.text(ctx.fonts, &t, *x, baseline);
+        });
     }
 }
 
@@ -1012,137 +1027,143 @@ fn reordered_line(
 pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let turned = crate::reads_rtl(v);
     let t = get(v, "text");
-    let paras: Vec<(String, Vec<(String, Font, Rgb, bool)>)> =
-        if let Some(ps) = t.get("paragraphs").and_then(Value::as_array) {
-            let mut budget = 3000usize;
-            let mut number = 0u32;
-            ps.iter()
-                .take(500)
-                .filter(|p| p.is_object())
-                .map(|p| {
-                    let al = sk(p, "align").to_lowercase();
-                    let list = sk(p, "list").to_lowercase();
-                    let mut runs: Vec<(String, Font, Rgb, bool)> = arr(get(p, "runs"))
-                        .iter()
-                        .filter(|r| r.is_object())
-                        .filter_map(|r| {
-                            if budget == 0 {
-                                return None;
-                            }
-                            budget -= 1;
-                            let fam = sk(r, "font_family");
-                            let lf = fam.to_lowercase();
-                            let bold = get(r, "bold") == &Value::Bool(true);
-                            let weight = if bold {
-                                700
-                            } else if lf.contains("semibold") {
-                                600
-                            } else if lf.contains("bold") {
-                                700
-                            } else if lf.contains("light") {
-                                300
-                            } else {
-                                400
-                            };
-                            let sz = nk(r, "font_size", 0.0);
-                            // a run without a size: Desktop 2.161.732.0's 14 px under the
-                            // Fluent 2 base theme (docs/render.md *Fluent 2 details*)
-                            let size = if sz > 0.0 {
-                                clampf(sz as f32, 4.0, 200.0) * PT
-                            } else if ctx.fluent2 && !ctx.classic {
-                                FLUENT2_TEXT_PX
-                            } else {
-                                ctx.text_px
-                            };
-                            let family = if fam.is_empty() {
-                                ctx.font.clone()
-                            } else {
-                                safe_font(fam)
-                            };
-                            let f = Font::new(&family, size)
-                                .weight(weight)
-                                .italic(get(r, "italic") == &Value::Bool(true));
-                            let color = Rgb::from_value(get(r, "color")).unwrap_or(ctx.fg);
-                            let ul = get(r, "underline") == &Value::Bool(true) || !sk(r, "url").is_empty();
-                            // a bound number: written again in the culture drawn in
-                            let text = get(r, "value")
-                                .as_f64()
-                                .filter(|x| x.is_finite())
-                                .map(|x| {
-                                    // as the visuals write a measure (scaling commas after the
-                                    // decimals included)
-                                    let cf = crate::fmt::ColFmt {
-                                        fmt: sk(r, "format").chars().take(200).collect(),
-                                        kind: "measure".into(),
-                                        data_type: "double".into(),
-                                    };
-                                    crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
-                                })
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or_else(|| sk(r, "text").to_string());
-                            Some((text.chars().take(20_000).collect(), f, color, ul))
-                        })
-                        .collect();
-                    // a list item: its marker in the first run's font and colour (`list`: bullet,
-                    // number; numbers count the consecutive numbered paragraphs)
-                    if list == "bullet" || list == "number" {
-                        number = if list == "number" {
-                            number.saturating_add(1)
-                        } else {
-                            0
-                        };
-                        let marker = if list == "number" {
-                            format!("{number}. ")
-                        } else {
-                            "\u{2022} ".to_string()
-                        };
-                        let (f, c) = runs
-                            .first()
-                            .map_or((Font::new(&ctx.font, ctx.text_px), ctx.fg), |r| {
-                                (r.1.clone(), r.2)
-                            });
-                        runs.insert(0, (marker, f, c, false));
-                    } else {
-                        number = 0;
-                    }
-                    (al, runs)
-                })
-                .collect()
-        } else {
-            let raw = match t {
-                Value::Array(a) => a
+    let paras: Vec<(String, Vec<Run>)> = if let Some(ps) = t.get("paragraphs").and_then(Value::as_array) {
+        let mut budget = 3000usize;
+        let mut number = 0u32;
+        ps.iter()
+            .take(500)
+            .filter(|p| p.is_object())
+            .map(|p| {
+                let al = sk(p, "align").to_lowercase();
+                let list = sk(p, "list").to_lowercase();
+                let mut runs: Vec<Run> = arr(get(p, "runs"))
                     .iter()
-                    .take(200)
-                    .map(crate::data::st)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => {
-                    let s = crate::data::st(t);
-                    if s.is_empty() {
-                        sk(get(v, "format"), "text").to_string()
+                    .filter(|r| r.is_object())
+                    .filter_map(|r| {
+                        if budget == 0 {
+                            return None;
+                        }
+                        budget -= 1;
+                        let fam = sk(r, "font_family");
+                        let lf = fam.to_lowercase();
+                        let bold = get(r, "bold") == &Value::Bool(true);
+                        let weight = if bold {
+                            700
+                        } else if lf.contains("semibold") {
+                            600
+                        } else if lf.contains("bold") {
+                            700
+                        } else if lf.contains("light") {
+                            300
+                        } else {
+                            400
+                        };
+                        let sz = nk(r, "font_size", 0.0);
+                        // a run without a size: Desktop 2.161.732.0's 14 px under the
+                        // Fluent 2 base theme (docs/render.md *Fluent 2 details*)
+                        let size = if sz > 0.0 {
+                            clampf(sz as f32, 4.0, 200.0) * PT
+                        } else if ctx.fluent2 && !ctx.classic {
+                            FLUENT2_TEXT_PX
+                        } else {
+                            ctx.text_px
+                        };
+                        let family = if fam.is_empty() {
+                            ctx.font.clone()
+                        } else {
+                            safe_font(fam)
+                        };
+                        let f = Font::new(&family, size)
+                            .weight(weight)
+                            .italic(get(r, "italic") == &Value::Bool(true));
+                        let color = Rgb::from_value(get(r, "color")).unwrap_or(ctx.fg);
+                        let ul = get(r, "underline") == &Value::Bool(true) || !sk(r, "url").is_empty();
+                        // a bound number: written again in the culture drawn in
+                        let text = get(r, "value")
+                            .as_f64()
+                            .filter(|x| x.is_finite())
+                            .map(|x| {
+                                // as the visuals write a measure (scaling commas after the
+                                // decimals included)
+                                let cf = crate::fmt::ColFmt {
+                                    fmt: sk(r, "format").chars().take(200).collect(),
+                                    kind: "measure".into(),
+                                    data_type: "double".into(),
+                                };
+                                crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
+                            })
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| sk(r, "text").to_string());
+                        let url = Some(sk(r, "url")).filter(|u| !u.is_empty()).map(Arc::from);
+                        Some((text.chars().take(20_000).collect(), f, color, ul, url))
+                    })
+                    .collect();
+                // a list item: its marker in the first run's font and colour (`list`: bullet,
+                // number; numbers count the consecutive numbered paragraphs)
+                if list == "bullet" || list == "number" {
+                    number = if list == "number" {
+                        number.saturating_add(1)
                     } else {
-                        s
-                    }
+                        0
+                    };
+                    let marker = if list == "number" {
+                        format!("{number}. ")
+                    } else {
+                        "\u{2022} ".to_string()
+                    };
+                    let (f, c) = runs
+                        .first()
+                        .map_or((Font::new(&ctx.font, ctx.text_px), ctx.fg), |r| {
+                            (r.1.clone(), r.2)
+                        });
+                    runs.insert(0, (marker, f, c, false, None));
+                } else {
+                    number = 0;
                 }
-            };
-            if raw.is_empty() {
-                // no text in the snapshot: a faint placeholder bar
-                let h = (ctx.text_px * 0.7).min(b.h * 0.5);
-                cv.round_rect(0.0, 2.0, b.w * 0.62, h, 3.0, Some((ctx.fg, 0.07)), None);
-                return;
+                (al, runs)
+            })
+            .collect()
+    } else {
+        let raw = match t {
+            Value::Array(a) => a
+                .iter()
+                .take(200)
+                .map(crate::data::st)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => {
+                let s = crate::data::st(t);
+                if s.is_empty() {
+                    sk(get(v, "format"), "text").to_string()
+                } else {
+                    s
+                }
             }
-            raw.chars()
-                .take(5000)
-                .collect::<String>()
-                .split('\n')
-                .map(|l| {
-                    (
-                        String::new(),
-                        vec![(l.to_string(), Font::new(&ctx.font, ctx.text_px), ctx.fg, false)],
-                    )
-                })
-                .collect()
         };
+        if raw.is_empty() {
+            // no text in the snapshot: a faint placeholder bar
+            let h = (ctx.text_px * 0.7).min(b.h * 0.5);
+            cv.round_rect(0.0, 2.0, b.w * 0.62, h, 3.0, Some((ctx.fg, 0.07)), None);
+            return;
+        }
+        raw.chars()
+            .take(5000)
+            .collect::<String>()
+            .split('\n')
+            .map(|l| {
+                (
+                    String::new(),
+                    vec![(
+                        l.to_string(),
+                        Font::new(&ctx.font, ctx.text_px),
+                        ctx.fg,
+                        false,
+                        None,
+                    )],
+                )
+            })
+            .collect()
+    };
     let mut y = 0.0f32;
     for (align, runs) in &paras {
         if y > b.h {
@@ -1151,7 +1172,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
         let direction = bidi::paragraph(&runs.iter().map(|r| r.0.as_str()).collect::<String>());
         // split runs into words and spaces
         let mut pieces: Vec<Piece> = Vec::new();
-        for (text, f, c, ul) in runs {
+        for (text, f, c, ul, url) in runs {
             let mut cur = String::new();
             let mut cur_space = None;
             for ch in text.chars() {
@@ -1163,6 +1184,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                         font: f.clone(),
                         color: *c,
                         underline: *ul,
+                        url: url.clone(),
                         w,
                     });
                 }
@@ -1172,6 +1194,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                         font: f.clone(),
                         color: *c,
                         underline: false,
+                        url: None,
                         w: 0.0,
                     });
                     cur_space = None;
@@ -1187,6 +1210,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                     font: f.clone(),
                     color: *c,
                     underline: *ul,
+                    url: url.clone(),
                     w,
                 });
             }
@@ -1220,6 +1244,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                                 font: p.font.clone(),
                                 color: p.color,
                                 underline: p.underline,
+                                url: p.url.clone(),
                                 w,
                             });
                         }
@@ -1236,6 +1261,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                         font: p.font,
                         color: p.color,
                         underline: p.underline,
+                        url: p.url,
                         w,
                     });
                 }
@@ -1273,16 +1299,25 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                 _ => 0.0,
             };
             if let Some(rtl) = direction {
-                reordered_line(cv, ctx, line.get(..end).unwrap_or(&[]), rtl, x, baseline);
+                reordered_line(cv, ctx, line.get(..end).unwrap_or(&[]), rtl, x, baseline, (y, lh));
                 y += lh;
                 continue;
             }
-            for p in line.iter().take(end) {
-                let t = Text::new(&p.text, p.font.clone(), p.color)
-                    .base(Base::Alphabetic)
-                    .underline(p.underline);
-                cv.text(ctx.fonts, &t, x, baseline);
-                x += p.w;
+            // the words of one link are one link
+            for words in line.get(..end).unwrap_or(&[]).chunk_by(|a, b| a.url == b.url) {
+                let to = words.first().and_then(|p| p.url.as_deref()).and_then(LinkTo::web);
+                let width: f32 = words.iter().map(|p| p.w).sum();
+                cv.link(to, (x, y, width, lh), |cv| {
+                    let mut x = x;
+                    for p in words {
+                        let t = Text::new(&p.text, p.font.clone(), p.color)
+                            .base(Base::Alphabetic)
+                            .underline(p.underline);
+                        cv.text(ctx.fonts, &t, x, baseline);
+                        x += p.w;
+                    }
+                });
+                x += width;
             }
             y += lh;
         }
@@ -1750,6 +1785,10 @@ fn nav_buttons(
     hot: Option<(&str, bool)>,
     action: impl Fn(&str) -> Value,
 ) {
+    let to = |key: &str| {
+        let a = action(key);
+        (sk(&a, "action") == "page").then(|| LinkTo::Page(key.to_string()))
+    };
     let n = items.len().max(1);
     let (cols, rows) = match sk(opts, "orientation") {
         "vertical" => (1, n),
@@ -1875,9 +1914,11 @@ fn nav_buttons(
         };
         let lh = crate::axes::line_h(size);
         let top = y + bh / 2.0 - lh * (lines.len() as f32 - 1.0) / 2.0;
-        for (k, t) in lines.iter().enumerate() {
-            line_text(cv, ctx, t, f.clone(), color, tx, top + lh * k as f32, anchor);
-        }
+        cv.link(to(key), (x, y, bw, bh), |cv| {
+            for (k, t) in lines.iter().enumerate() {
+                line_text(cv, ctx, t, f.clone(), color, tx, top + lh * k as f32, anchor);
+            }
+        });
     }
 }
 

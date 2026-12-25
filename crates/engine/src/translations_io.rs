@@ -28,6 +28,7 @@
 //! text changed since the export) and cells it could not use. An empty cell changes nothing;
 //! nothing is ever translated by the program.
 
+use bicraft_daxlang::{bracket, quote_table};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,11 +40,12 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::commands::model;
 use crate::edit::{Edit, apply};
-use crate::export_data::{Col, ViewExport, deliver, out_param, xlsx};
+use crate::export_data::{Col, Sheet, ViewExport, deliver, out_param, xlsx};
 use crate::params::{allow, opt_bool, opt_str};
 use crate::translations::{
     Captions, PROPERTIES, culture_index, cultures, hierarchies_of, name_of, resolve, set_translation,
 };
+use bicraft_locale::cellformat::starts_formula;
 
 /// The fixed columns, in order.
 const HEADER: [&str; 4] = ["Kind", "Object", "Property", "Default"];
@@ -72,16 +74,6 @@ struct Row {
     object: String,
     property: &'static str,
     default: String,
-}
-
-/// `'name'` with `'` doubled.
-fn quote_table(name: &str) -> String {
-    format!("'{}'", name.replace('\'', "''"))
-}
-
-/// `[name]` with `]` doubled.
-fn bracket(name: &str) -> String {
-    format!("[{}]", name.replace(']', "]]"))
 }
 
 /// The full name of an object path (`Object` column).
@@ -306,7 +298,7 @@ fn unknown_languages(names: &[String]) -> Vec<String> {
 
 /// The formula guard: a text a spreadsheet would run as a formula gets one more `'` in front.
 fn guard(v: &str) -> Cow<'_, str> {
-    if v.trim_start_matches('\'').starts_with(['=', '+', '-', '@']) {
+    if starts_formula(v.trim_start_matches('\'')) {
         Cow::Owned(format!("'{v}"))
     } else {
         Cow::Borrowed(v)
@@ -316,7 +308,7 @@ fn guard(v: &str) -> Cow<'_, str> {
 /// The inverse of [`guard`].
 fn unguard(v: &str) -> &str {
     match v.strip_prefix('\'') {
-        Some(rest) if rest.trim_start_matches('\'').starts_with(['=', '+', '-', '@']) => rest,
+        Some(rest) if starts_formula(rest.trim_start_matches('\'')) => rest,
         _ => v,
     }
 }
@@ -429,7 +421,18 @@ pub(crate) fn translations_export(s: &Session, p: &Value) -> Result<Value, Strin
         "xlsx" => {
             let cols: Vec<Col> = header.iter().map(|h| Col::text(h)).collect();
             let data: Vec<Value> = lines.iter().map(|l| json!(l)).collect();
-            xlsx(None, &[header.clone()], &cols, &data, &[], false)?
+            xlsx(&Sheet {
+                note: None,
+                head: &[header.clone()],
+                cols: &cols,
+                rows: &data,
+                merges: &[],
+                truncated: false,
+                rtl: false,
+                loc: bicraft_locale::Locale::en_us(),
+                own: &|_, _| None,
+            })?
+            .bytes
         }
         _ => {
             let mut text = String::from("\u{feff}");
@@ -548,6 +551,13 @@ fn grid(bytes: &[u8], format: &str) -> Result<Vec<Vec<String>>, String> {
         out.push(
             cols.iter()
                 .map(|c| c.values.get(i).map(cell_text).unwrap_or_default())
+                .map(|t| {
+                    if format == "xlsx" {
+                        crate::export_data::unescape_cell(&t)
+                    } else {
+                        t
+                    }
+                })
                 .collect(),
         );
     }

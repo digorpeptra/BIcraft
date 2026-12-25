@@ -59,16 +59,31 @@ spec:
                     size:
                       type: string
                       description: Volume size, a quantity of at most the class maxVolumeSize.
+                    quota:
+                      type: string
+                      description: >-
+                        What the workspace may hold, recovery journals included, a quantity of at most the
+                        volume size: past it uploads and exports are refused, the open file can still be saved.
                     storageClass:
                       type: string
                     reclaimPolicy:
                       type: string
                       enum: [Retain, Delete]
                       description: Retain keeps the volume when the workspace is deleted.
+                    accessMode:
+                      type: string
+                      enum: [ReadWriteOnce, ReadWriteMany]
+                      description: >-
+                        ReadWriteMany (a storage class that offers it) lets read replicas run on other
+                        nodes. Fixed once the volume is made.
                 idleTimeoutSeconds:
                   type: integer
                   minimum: 0
                   description: Scale to zero after this long without a request (0 = never).
+                readReplicas:
+                  type: integer
+                  minimum: 0
+                  description: Read-only pods beside the workspace's own, for its readers, up to the admin's maximum.
                 readers:
                   type: array
                   maxItems: 256
@@ -105,6 +120,8 @@ spec:
                 lastActivity:
                   type: string
                 readyReplicas:
+                  type: integer
+                readyReadReplicas:
                   type: integer
                 volumeClaim:
                   type: string

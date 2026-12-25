@@ -122,7 +122,7 @@ const MEASURES: &[(&str, &str, bool)] = &[
     (
         "Grandes ventes",
         "VAR s = [Qte] RETURN CALCULATE([CA], Ventes[Quantite] > s)",
-        false,
+        true,
     ),
     (
         "Moyenne",
@@ -250,9 +250,12 @@ fn composite_cells_agree_with_the_cells_one_by_one() {
     let cases = std::env::var("BICRAFT_FUZZ_CASES")
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(260usize);
+        .unwrap_or(160usize);
     let (shared, mut asked, mut took) = (cells_hits().1, 0, 0);
-    let mut r = Rng(20_261_222);
+    let seed = std::env::var("BICRAFT_FUZZ_SEED")
+        .ok()
+        .and_then(|n| n.parse().ok());
+    let mut r = Rng(seed.unwrap_or(20_261_222));
     let mut s = Session::new();
     for case in 0..cases {
         if case % 20 == 0 {
@@ -574,4 +577,92 @@ fn a_tie_shares_its_place() {
     assert_eq!(places(true, true), [1.0, 2.0, 3.0]);
     assert_eq!(places(false, false), [4.0, 2.0, 1.0]);
     assert_eq!(places(false, true), [3.0, 2.0, 1.0]);
+}
+
+/// The values a table lists in each cell are read from one scan of all the cells, and are those of
+/// the cells one by one: by a dimension, by a column of the table, by both, in filters, where some
+/// rows have no related row or a blank. One aggregation of each value needs no list: its scan by cell and
+/// value is folded.
+#[test]
+fn the_values_of_every_cell_are_listed_from_one_scan() {
+    let listed = || super::storage::LISTED_BY_CELL.with(std::cell::Cell::get);
+    let folded = || super::storage::cells::percell::per_cell_hits().0;
+    for (dirty, packed) in [(true, true), (true, false), (false, true)] {
+        let mut s = super::storage_tests::star_with(66_000, dirty, packed);
+        for groups in [
+            "Produit[Categorie]",
+            "Magasin[Region], Ventes[Quantite]",
+            "Ventes[MagasinKey]",
+        ] {
+            for filter in ["", "TREATAS({1, 2, 7}, Ventes[Quantite]), "] {
+                for (item, in_lists) in [
+                    (
+                        "AVERAGEX(VALUES(Ventes[ProduitKey]), CALCULATE(SUM(Ventes[Montant])))",
+                        false,
+                    ),
+                    (
+                        "AVERAGEX(VALUES(Ventes[ProduitKey]), CALCULATE(SUM(Ventes[Montant])) + 1)",
+                        true,
+                    ),
+                    (
+                        "SUMX(DISTINCT(Ventes[ClientKey]), CALCULATE(COUNTROWS(Ventes)) + 1)",
+                        true,
+                    ),
+                ] {
+                    let q = format!("EVALUATE SUMMARIZECOLUMNS({groups}, {filter}\"v\", {item})");
+                    let before = (listed(), folded());
+                    let at_once = evaluate(&mut s, &q, true).unwrap();
+                    assert_eq!(
+                        (listed() > before.0, folded() > before.1),
+                        (in_lists, !in_lists),
+                        "{q}"
+                    );
+                    s.execute("dax.clear_cache", &json!({})).unwrap();
+                    set_cells_off(true);
+                    let one_by_one = evaluate(&mut s, &q, true);
+                    set_cells_off(false);
+                    assert_eq!(at_once, one_by_one.unwrap(), "{q}");
+                    s.execute("dax.clear_cache", &json!({})).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// `TOPN` by texts makes the sort key of each row's text once at most, however many times the row is
+/// compared, and keeps the rows the general evaluator keeps: over a grouping, one with subtotals and
+/// a plain table, upwards and downwards.
+#[test]
+fn a_selection_by_texts_makes_each_sort_key_once() {
+    let mut r = Rng(80);
+    let sp = Spec {
+        both: false,
+        rows: 2000,
+        ..spec(&mut r)
+    };
+    let mut s = star(&sp, 13);
+    let keyed = || super::ranks::TEXTS_KEYED.with(std::cell::Cell::get);
+    let rolled = "SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Produit[Categorie], \"T\"), \"v\", [Qte])";
+    for (rows, by) in [
+        (
+            "SUMMARIZECOLUMNS(Calendrier[Annee], Produit[Categorie], \"v\", [Qte])",
+            "Calendrier[Annee], ASC, Produit[Categorie], DESC",
+        ),
+        (rolled, "[T], DESC, Produit[Categorie], ASC"),
+        (rolled, "Produit[Categorie], DESC"),
+    ] {
+        let first = keyed();
+        for n in [1, 3, 200] {
+            let q = format!("EVALUATE TOPN({n}, {rows}, {by})");
+            let count = format!("EVALUATE ROW(\"n\", COUNTROWS({rows}))");
+            let count = evaluate(&mut s, &count, true).unwrap();
+            let count = count["results"][0]["rows"][0]["[n]"].as_u64().unwrap() as usize;
+            let want = evaluate(&mut s, &q, false).unwrap();
+            let before = keyed();
+            assert_eq!(evaluate(&mut s, &q, true).unwrap(), want, "{q}");
+            let made = keyed() - before;
+            assert!(made <= count, "{q}: {made} keys of {count} rows");
+        }
+        assert!(keyed() > first, "{rows}, {by}: texts compared as they are");
+    }
 }

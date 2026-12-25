@@ -1,6 +1,6 @@
 ---
 name: bicraft-visual-authoring
-description: Turn a request such as "make me a visual that…" into a working Power BI visual with BIcraft. Pick one of BIcraft's 14 built-in visuals, a declarative Spec visual (no code) or a scaffolded TypeScript custom visual. Then check it, package it as a .pbiviz and export it, using only BIcraft's own commands over MCP or the bicraft CLI.
+description: Turn a request such as "make me a visual that…" into a working Power BI visual with BIcraft. Pick one of BIcraft's 17 built-in visuals, a declarative Spec visual (no code) or a scaffolded TypeScript custom visual. Then check it, package it as a .pbiviz and export it, using only BIcraft's own commands over MCP or the bicraft CLI.
 metadata:
   version: "1"
 ---
@@ -25,7 +25,7 @@ Work through these in order and stop at the first that fits.
 
 ### a. A built-in BIcraft visual already does it
 
-BIcraft ships 14 visuals of its own. Name one in `visual.add` (or `visual.set_type`) and BIcraft
+BIcraft ships 17 visuals of its own. Name one in `visual.add` (or `visual.set_type`) and BIcraft
 embeds its package in the report on first use. `report.custom_visuals` lists them under
 `bicraft`, with their roles.
 
@@ -45,6 +45,9 @@ embeds its package in the report on first use. `report.custom_visuals` lists the
 | `bicraftLineAreaPlus` | lines, areas, bands between two measures | **`axis`**, `series`, **`value`**, `value2` |
 | `bicraftWaterfallPlus` | waterfall with subtotals, horizontal or vertical | `category`, `group`, `subtotal`, `target`, **`values`** |
 | `bicraftGaugeKpi` | arc, bullet or KPI gauge | `trend`, **`value`**, `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` |
+| `bicraftCard` | a figure, or a card per figure or per item | `category`, **`values`** |
+| `bicraftListSlicer` | a list or buttons to filter by | **`field`** |
+| `bicraftMatrix` | rows that expand, subtotals and totals | `Rows`, `Columns`, **`Values`** |
 
 ```json
 {"command": "visual.add", "params": {"page": "Overview", "visual_type": "bicraftBullet",
@@ -56,7 +59,7 @@ embeds its package in the report on first use. `report.custom_visuals` lists the
 
 Set format options with `visual.set_bicraft_visual {page, visual, kind, options}` for the
 histogram, bullet, box plot and dumbbell. It checks every option, for example
-`{"bins": {"count": 20}, "style": {"preset": "bold"}}`. For all 14 visuals, `visual.format
+`{"bins": {"count": 20}, "style": {"preset": "bold"}}`. For all 17 visuals, `visual.format
 {page, visual, objects: [{object, property, value}]}` also works, for example `{object: "style",
 property: "preset", value: "bold"}`. It does not check custom visuals' options, so spell them as
 `capabilities.json` does.
@@ -164,7 +167,7 @@ the landing page, high contrast and what a visual must not do are in
 - **Render without Power BI:** `render_page {page, out}` or `bicraft-cli render FILE --page P --out
   shot.png`. The result lists each visual's `status` (`drawn`, `placeholder`, `blank`…) and
   `data`. `--fail-on-empty` (`fail_on_empty: true`) fails when a visual has no data.
-  - BIcraft draws its own 14 visuals, Spec visuals included, natively with the same layout as
+  - BIcraft draws its own 17 visuals, Spec visuals included, natively with the same layout as
     Power BI.
   - **BIcraft never runs a custom visual's JavaScript.** A scaffolded visual renders as a labelled
     placeholder with its icon and name, so its drawing can only be checked in Power BI Desktop.

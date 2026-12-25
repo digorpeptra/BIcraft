@@ -165,6 +165,12 @@ fn the_typescript_legends_match_the_rust_ones() {
             let rows =
                 json!({"categories": cats, "values": [[1, 2, 3, 4, 5, 6, 7, 8, 9]], "legendFirst": first});
             cases.push(json!({"kind": "spec", "spec": spec_of(json!({"style": style})), "data": rows, "w": 320, "h": 200}));
+            // Japanese characters are twice as wide as Latin ones
+            let wide: Vec<String> = ["東京都", "大阪府", "北海道", "福岡県"]
+                .map(|p| format!("{p}の売上高"))
+                .to_vec();
+            let wide = json!({"categories": wide, "values": [[1, 2, 3, 4]], "legendFirst": first});
+            cases.push(json!({"kind": "spec", "spec": spec_of(json!({"style": style})), "data": wide, "w": 400, "h": 200}));
             let mut panels = rows.clone();
             panels["facets"] = json!(["x", "x", "x", "x", "y", "y", "y", "y", "y"]);
             let below = json!({"style": style, "legendPosition": "bottom", "text": {"legend": {"size": 14}}});
@@ -176,7 +182,7 @@ fn the_typescript_legends_match_the_rust_ones() {
          var fs = require('fs'), cases = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));\n\
          fs.writeFileSync(process.argv[2], JSON.stringify(cases.map(function (c) {{\n\
            if (c.kind === 'spec') {{ var e = {{}}; var p = S.layout(S.parse(c.spec), S.dataFromJson(c.data), c.w, c.h, undefined, undefined, e); return {{ prims: p, legend: e.legend || null }}; }}\n\
-           var o = {{ units: [], hits: [] }}, d = D.dataFromJson(c.data), q = D.turn(D.layout(d, c.opts, c.w, c.h, o), c.opts, '', c.w, o);\n\
+           var o = {{ units: [], hits: [] }}, d = D.dataFromJson(c.data), q = D.turn(D.layoutSaid(D.layout, d, c.opts, c.w, c.h, o), c.opts, '', c.w, o);\n\
            return {{ prims: q, legend: o.legend || null }};\n\
          }})));\n",
         bicraft_engine::bvis::layout_script("dumbbell").unwrap(),

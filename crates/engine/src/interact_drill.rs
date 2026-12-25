@@ -139,6 +139,8 @@ pub(crate) struct Tip {
     pub page: String,
     pub visual: String,
     pub point: Value,
+    /// Every point of a mark that stands for several (null: `point` alone).
+    pub points: Value,
     pub target: String,
     pub filters: Vec<Value>,
 }
@@ -395,9 +397,9 @@ fn drill_filter(l: &Level, value: &Value) -> Option<Value> {
     .ok()
 }
 
-/// The `filterConfig.filters` of `v`, created when missing.
-fn filters_mut(v: &mut Visual) -> Option<&mut Vec<Value>> {
-    let config = v.filter_config.get_or_insert_with(|| json!({"filters": []}));
+/// The `filters` of a page's or a visual's `filterConfig`, created when missing.
+fn filters_mut(config: &mut Option<Value>) -> Option<&mut Vec<Value>> {
+    let config = config.get_or_insert_with(|| json!({"filters": []}));
     if !config.is_object() {
         *config = json!({"filters": []});
     }
@@ -579,7 +581,7 @@ pub(crate) fn apply(v: &mut Visual, d: &Drill) {
             }
         }
     }
-    if let Some(list) = filters_mut(v) {
+    if let Some(list) = filters_mut(&mut v.filter_config) {
         // the drill filters of this hierarchy's levels (a matrix's other axis keeps its own)
         let ours = |f: &Value| {
             f.get("howCreated").and_then(Value::as_str) == Some("Drill")
@@ -666,7 +668,7 @@ pub(crate) fn apply_all(st: &Interactions, r: &mut Report) {
                 .map(|t| t.name.clone())
                 .collect();
             for t in page.visuals.iter_mut().filter(|t| names.contains(&t.name)) {
-                if let Some(list) = filters_mut(t) {
+                if let Some(list) = filters_mut(&mut t.filter_config) {
                     list.extend(containers.iter().cloned());
                 }
             }
@@ -684,20 +686,8 @@ pub(crate) fn apply_all(st: &Interactions, r: &mut Report) {
     }
 }
 
-fn page_filters_mut(page: &mut Page) -> Option<&mut Vec<Value>> {
-    let config = page.filter_config.get_or_insert_with(|| json!({"filters": []}));
-    if !config.is_object() {
-        *config = json!({"filters": []});
-    }
-    let o = config.as_object_mut()?;
-    if !o.get("filters").is_some_and(Value::is_array) {
-        o.insert("filters".into(), json!([]));
-    }
-    o.get_mut("filters")?.as_array_mut()
-}
-
 fn set_page_values(page: &mut Page, values: &[(String, Value)]) {
-    let Some(list) = page_filters_mut(page) else {
+    let Some(list) = filters_mut(&mut page.filter_config) else {
         return;
     };
     for f in list.iter_mut() {
@@ -715,7 +705,7 @@ fn set_page_values(page: &mut Page, values: &[(String, Value)]) {
 }
 
 fn add_page_filters(page: &mut Page, filters: &[Value], kind: &str) {
-    let Some(list) = page_filters_mut(page) else {
+    let Some(list) = filters_mut(&mut page.filter_config) else {
         return;
     };
     for (i, f) in filters.iter().enumerate() {
@@ -726,7 +716,15 @@ fn add_page_filters(page: &mut Page, filters: &[Value], kind: &str) {
 // ---------------------------------------------------------------------------------------------
 // Pages: drillthrough and tooltips
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a page's kind was read on this thread.
+    pub(crate) static KINDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn page_kind(p: &Page) -> Option<&str> {
+    #[cfg(test)]
+    KINDS_READ.with(|n| n.set(n.get() + 1));
     p.extra.get("type").and_then(Value::as_str)
 }
 
@@ -871,55 +869,75 @@ pub(crate) fn keep_all(p: &Page) -> bool {
         != Some("None")
 }
 
-/// The drillthrough pages of this report a visual can reach: `(page, columns of the point that
-/// feed it)`.
-pub(crate) fn drillthrough_targets<'a>(r: &'a Report, shown: &Visual) -> Vec<(&'a Page, Vec<usize>)> {
-    r.pages
-        .iter()
-        .filter(|p| page_kind(p) == Some("Drillthrough"))
-        .filter_map(|p| {
-            let cols = feeding_columns(&page_fields(p), shown, false);
-            (!cols.is_empty()).then_some((p, cols))
-        })
-        .collect()
+/// The pages of a report its visuals lead to, read once for all of them: a snapshot asks for every
+/// visual, and reading every page for each grew with the square of the report.
+pub(crate) struct Destinations<'a> {
+    report: &'a Report,
+    drillthrough: Vec<(&'a Page, Vec<PageField>)>,
+    tooltip: Vec<(&'a Page, Vec<PageField>)>,
 }
 
-/// The tooltip page of a visual: the one its `visualTooltip` names, else ("Auto") the first
-/// tooltip page one of whose tooltip fields the visual uses (a column as a column, a summarized
-/// field as a summarized one); `None` with tooltips off or the default tooltip.
-pub(crate) fn tooltip_page<'a>(r: &'a Report, v: &Visual) -> Option<&'a Page> {
-    let props = v
-        .visual_extra
-        .get("visualContainerObjects")
-        .and_then(|o| o.get("visualTooltip"))
-        .and_then(Value::as_array)
-        .and_then(|l| l.iter().find(|e| e.get("selector").is_none_or(Value::is_null)))
-        .and_then(|e| e.get("properties"));
-    let lit = |k: &str| props.and_then(|p| literal_text(p.get(k))).map(|s| unquote(&s));
-    if lit("show").as_deref() == Some("false") {
-        return None;
+impl<'a> Destinations<'a> {
+    pub(crate) fn of(report: &'a Report) -> Self {
+        let of_kind = |kind: &str| {
+            let pages = report.pages.iter().filter(|p| page_kind(p) == Some(kind));
+            pages.map(|p| (p, page_fields(p))).collect()
+        };
+        Self {
+            report,
+            drillthrough: of_kind("Drillthrough"),
+            tooltip: of_kind("Tooltip"),
+        }
     }
-    if lit("type").as_deref() == Some("Canvas")
-        && let Some(section) = lit("section")
-    {
-        return r
-            .pages
+
+    /// The drillthrough pages a visual can reach: `(page, columns of the point that feed it)`.
+    pub(crate) fn drillthrough_targets(&self, shown: &Visual) -> Vec<(&'a Page, Vec<usize>)> {
+        self.drillthrough
             .iter()
-            .find(|p| p.name == section)
-            .or_else(|| r.pages.iter().find(|p| p.display_name == section))
-            .filter(|p| page_kind(p) == Some("Tooltip"));
+            .filter_map(|(p, fields)| {
+                let cols = feeding_columns(fields, shown, false);
+                (!cols.is_empty()).then_some((*p, cols))
+            })
+            .collect()
     }
-    if lit("type").is_some() {
-        return None;
-    }
-    r.pages
-        .iter()
-        .filter(|p| page_kind(p) == Some("Tooltip"))
-        .find(|p| {
-            page_fields(p)
+
+    /// The tooltip page of a visual: the one its `visualTooltip` names, else ("Auto") the first
+    /// tooltip page one of whose tooltip fields the visual uses (a column as a column, a summarized
+    /// field as a summarized one); `None` with tooltips off or the default tooltip.
+    pub(crate) fn tooltip_page(&self, v: &Visual) -> Option<&'a Page> {
+        let props = v
+            .visual_extra
+            .get("visualContainerObjects")
+            .and_then(|o| o.get("visualTooltip"))
+            .and_then(Value::as_array)
+            .and_then(|l| l.iter().find(|e| e.get("selector").is_none_or(Value::is_null)))
+            .and_then(|e| e.get("properties"));
+        let lit = |k: &str| props.and_then(|p| literal_text(p.get(k))).map(|s| unquote(&s));
+        if lit("show").as_deref() == Some("false") {
+            return None;
+        }
+        if lit("type").as_deref() == Some("Canvas")
+            && let Some(section) = lit("section")
+        {
+            let pages = &self.report.pages;
+            return pages
                 .iter()
-                .any(|f| !f.measure && v.fields.iter().any(|b| field_matches(f, &b.field, false)))
-        })
+                .find(|p| p.name == section)
+                .or_else(|| pages.iter().find(|p| p.display_name == section))
+                .filter(|p| page_kind(p) == Some("Tooltip"));
+        }
+        if lit("type").is_some() {
+            return None;
+        }
+        self.tooltip
+            .iter()
+            .find(|(_, fields)| {
+                fields
+                    .iter()
+                    .any(|f| !f.measure && v.fields.iter().any(|b| field_matches(f, &b.field, false)))
+            })
+            .map(|(p, _)| *p)
+    }
 }
 
 /// The filters acting on visual `visual` of `page` in the data report `r`: the page's, the
@@ -1295,7 +1313,11 @@ pub(crate) fn roles_json(model: Option<&SemanticModel>, v: &Visual, state: &[Dri
 
 /// The tooltip state as JSON.
 pub(crate) fn tip_json(t: &Tip) -> Value {
-    json!({"page": t.page, "visual": t.visual, "point": t.point, "target": t.target})
+    let mut o = json!({"page": t.page, "visual": t.visual, "point": t.point, "target": t.target});
+    if !t.points.is_null() {
+        o["points"] = t.points.clone();
+    }
+    o
 }
 
 /// Values compared for state equality (`HashMap`s of plain data).
@@ -1453,7 +1475,7 @@ fn from_container(v: &Visual, hier: &Hier, c: &Value) -> Option<Drill> {
         }
     }
     // the values drilled into
-    if let Some(fl) = filters_mut(&mut shown) {
+    if let Some(fl) = filters_mut(&mut shown.filter_config) {
         fl.retain(|f| f.get("howCreated").and_then(Value::as_str) != Some("Drill"));
         for (i, f) in drilled.iter().enumerate() {
             fl.push(json!({
@@ -1522,4 +1544,58 @@ pub(crate) fn restore<'a>(
         changed |= view.drills.get(&key) != before.as_ref();
     }
     changed
+}
+
+#[cfg(test)]
+mod destinations_tests {
+    use serde_json::json;
+
+    use super::KINDS_READ;
+    use crate::Session;
+
+    /// A snapshot reads what kind each page is once, not once per visual: with every page read for
+    /// every visual, twice the pages cost four times the work.
+    #[test]
+    fn a_snapshot_reads_the_pages_kinds_in_proportion_to_the_pages() {
+        let read = |pages: usize| {
+            let names: Vec<String> = (0..pages).map(|p| format!("P{p}")).collect();
+            let mut s = Session::new();
+            let mut run = |id: &str, p| s.execute(id, &p).unwrap();
+            run("model.new", json!({"name": "M"}));
+            run("table.add", json!({"name": "T"}));
+            run(
+                "column.add",
+                json!({"table": "T", "name": "C", "data_type": "string"}),
+            );
+            run("report.new", json!({"pages": names}));
+            for n in &names {
+                for _ in 0..3 {
+                    run(
+                        "visual.add",
+                        json!({"page": n, "visual_type": "tableEx", "x": 0, "y": 0, "width": 9, "height": 9,
+                            "fields": [{"role": "Values", "field": "T[C]"}]}),
+                    );
+                }
+            }
+            run(
+                "page.set_type",
+                json!({"page": "P1", "type": "drillthrough", "fields": ["T[C]"]}),
+            );
+            run(
+                "page.set_type",
+                json!({"page": "P2", "type": "tooltip", "fields": ["T[C]"]}),
+            );
+            let before = KINDS_READ.with(std::cell::Cell::get);
+            let snap = s.snapshot();
+            let led = &snap["report"]["pages"][0]["visuals"][0]["interaction"];
+            assert_eq!(led["drillthrough"][0]["label"], json!("P1"), "{led}");
+            assert_eq!(led["tooltip_page"], snap["report"]["pages"][2]["name"]);
+            KINDS_READ.with(std::cell::Cell::get) - before
+        };
+        let (small, large) = (read(5), read(20));
+        assert!(
+            large <= 5 * small,
+            "{small} kinds read, then {large} for four times the pages"
+        );
+    }
 }

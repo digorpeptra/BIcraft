@@ -57,9 +57,10 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry,
-    RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, Source,
+    RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, RowsFolding, Source, TableKeys,
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
+use bicraft_data::sql_text;
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -394,6 +395,7 @@ impl Connector for MySqlConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             mariadb: false,
             singlestore: false,
         }))
@@ -458,6 +460,7 @@ impl MySqlConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             mariadb: true,
             singlestore: false,
         }))
@@ -521,6 +524,7 @@ impl MySqlConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             mariadb: true,
             singlestore: true,
         }))
@@ -560,6 +564,8 @@ struct MySqlSource {
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the catalog says of a table, by its quoted name.
+    keys: HashMap<String, TableKeys>,
     /// `MariaDB.Contents`: navigated by `Name` and `Kind`, the databases first when the call
     /// names none (`database` empty).
     mariadb: bool,
@@ -639,10 +645,41 @@ impl MySqlSource {
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "MySQL: no connection"))
     }
 
+    /// The `TINYINT(1)` columns read as `logical` that the answer of `q` does not say are
+    /// ([`conn::Reading::logical`]): those of the tables a union reads, or of the rows of another
+    /// query.
+    fn logical(&mut self, q: &RemoteQuery) -> Result<Vec<String>, ConnectError> {
+        if q.rows.is_some() {
+            let (_, columns) = self.select_columns(q)?;
+            let logical = columns.into_iter().filter(|c| c.ty == RemoteType::Logical);
+            return Ok(logical.map(|c| c.name).collect());
+        }
+        if q.union.is_empty() || q.group.is_some() {
+            return Ok(Vec::new());
+        }
+        let name = self.table(&q.table)?;
+        let columns = q.own_columns(self.table_columns(&name)?);
+        Ok(columns
+            .into_iter()
+            .filter(|c| c.ty == RemoteType::Logical)
+            .map(|c| c.name)
+            .collect())
+    }
+
     /// Runs `sql` on the connection, with the native query's values bound when it is built on
-    /// the query (`bound`); a failure other than a server error drops the connection.
-    fn run(&mut self, sql: &str, bound: bool, max_rows: usize) -> Result<ResultSet, ConnectError> {
-        let read = self.read;
+    /// the query (`bound`), its `logical` columns read as such ([`conn::Reading`]); a failure other
+    /// than a server error drops the connection.
+    fn run(
+        &mut self,
+        sql: &str,
+        bound: bool,
+        max_rows: usize,
+        logical: &[String],
+    ) -> Result<ResultSet, ConnectError> {
+        let read = conn::Reading {
+            options: self.read,
+            logical,
+        };
         let params = if bound { self.params.clone() } else { Vec::new() };
         let r = self.connect()?.query(sql, &params, max_rows, read);
         if let Err(e) = &r
@@ -662,7 +699,7 @@ impl MySqlSource {
         } else {
             sql::OBJECTS
         };
-        let r = self.run(text, false, MAX_LISTING)?;
+        let r = self.run(text, false, MAX_LISTING, &[])?;
         let list: Vec<Object> = r
             .rows
             .iter()
@@ -711,7 +748,7 @@ impl MySqlSource {
             return Ok(c.clone());
         }
         let bound = self.query.as_ref().is_some_and(|q| sql::derived(q) == name);
-        let mut cols = self.run(&sql::columns(name), bound, 0)?.columns;
+        let mut cols = self.run(&sql::columns(name), bound, 0, &[])?.columns;
         if !bound {
             self.collations(name, &mut cols);
         }
@@ -724,10 +761,7 @@ impl MySqlSource {
     /// the connection's, not the column's): [`types::collated`]. A failure, or a table that is
     /// not listed, leaves `cols` as they are (their text not compared exactly).
     fn collations(&mut self, name: &str, cols: &mut [RemoteColumn]) {
-        if !cols
-            .iter()
-            .any(|c| c.ty == bicraft_data::connect::RemoteType::Text)
-        {
+        if !cols.iter().any(|c| c.ty == RemoteType::Text) {
             return;
         }
         let Ok(list) = self.objects() else {
@@ -736,7 +770,7 @@ impl MySqlSource {
         let Some(o) = list.iter().find(|o| sql::path(&[&o.schema, &o.item]) == name) else {
             return;
         };
-        let Ok(r) = self.run(&sql::collations(&o.schema, &o.item), false, MAX_COLUMNS) else {
+        let Ok(r) = self.run(&sql::collations(&o.schema, &o.item), false, MAX_COLUMNS, &[]) else {
             return;
         };
         for row in &r.rows {
@@ -764,14 +798,31 @@ impl MySqlSource {
 
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        let mut name = self.table(&q.table)?;
-        let cols = q.own_columns(self.table_columns(&name)?);
+        self.select_columns(q).map(|(text, _)| text)
+    }
+
+    /// The statement of a folded query, and the columns of its rows where another reads them
+    /// ([`RemoteQuery::rows`]; none for a grouping with aggregates, which none reads).
+    fn select_columns(&mut self, q: &RemoteQuery) -> Result<(String, Vec<RemoteColumn>), ConnectError> {
+        let failed = |e: String| ConnectError::new(ConnectErrorKind::DataSource, e);
+        let (mut name, all) = match &q.rows {
+            Some(r) => {
+                let (text, columns) = self.select_columns(&r.query)?;
+                sql::rows(&text, &columns, r.change.as_ref()).map_err(failed)?
+            }
+            None => {
+                let name = self.table(&q.table)?;
+                let all = self.table_columns(&name)?;
+                (name, all)
+            }
+        };
+        let cols = q.own_columns(all);
         if !q.union.is_empty() {
             let mut names = Vec::with_capacity(q.union.len());
             for b in &q.union {
                 names.push(self.table(&b.table)?);
             }
-            name = sql::union(q, &names).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+            name = sql::union(q, &names).map_err(failed)?;
         }
         let mut joined = Vec::with_capacity(q.joins.len());
         for j in &q.joins {
@@ -779,7 +830,14 @@ impl MySqlSource {
             let c = self.table_columns(&n)?;
             joined.push((n, c));
         }
-        sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        let text = sql::select(q, &name, &cols, &joined).map_err(failed)?;
+        let read = q.group.as_ref().is_none_or(|g| g.aggregates.is_empty());
+        let columns = if read {
+            sql_text::output(q, &cols, &joined).map_err(failed)?
+        } else {
+            Vec::new()
+        };
+        Ok((text, columns))
     }
 
     /// `MariaDB.Contents`' navigation, by `Name` and `Kind`: without a database, the databases
@@ -876,10 +934,11 @@ impl Source for MySqlSource {
             let Some(native) = self.query.clone() else {
                 return Err(unsupported("a MySQL navigation table has no rows"));
             };
-            return self.run(&native, true, max_rows).map(rows);
+            return self.run(&native, true, max_rows, &[]).map(rows);
         }
         let text = self.select(q)?;
-        self.run(&text, true, max_rows).map(rows)
+        let logical = self.logical(q)?;
+        self.run(&text, true, max_rows, &logical).map(rows)
     }
 
     fn fetch_chunked(
@@ -889,7 +948,11 @@ impl Source for MySqlSource {
         chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
     ) -> Result<(), ConnectError> {
         let text = self.statement(q)?;
-        let read = self.read;
+        let logical = self.logical(q)?;
+        let read = conn::Reading {
+            options: self.read,
+            logical: &logical,
+        };
         let params = self.params.clone();
         let mut chunks = Chunks::new(chunk);
         let r = self
@@ -913,7 +976,11 @@ impl Source for MySqlSource {
         out: &mut ColumnChunks<'_>,
     ) -> Result<(), ConnectError> {
         let text = self.statement(q)?;
-        let read = self.read;
+        let logical = self.logical(q)?;
+        let read = conn::Reading {
+            options: self.read,
+            logical: &logical,
+        };
         let params = self.params.clone();
         let r = self.connect()?.query_columns(&text, &params, max_rows, read, out);
         if out.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
@@ -962,6 +1029,37 @@ impl Source for MySqlSource {
         self.query.is_none()
     }
 
+    /// Not on SingleStore, which does not say its unique keys are enforced.
+    fn folds_rows(&self) -> Option<RowsFolding> {
+        (self.query.is_none() && !self.singlestore).then(RowsFolding::default)
+    }
+
+    fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {
+        let name = self.table(path)?;
+        if let Some(k) = self.keys.get(&name) {
+            return Ok(k.clone());
+        }
+        let list = self.objects()?;
+        let Some(o) = list.iter().find(|o| sql::path(&[&o.schema, &o.item]) == name) else {
+            return Ok(TableKeys::default());
+        };
+        let text = sql::table_keys(&o.schema, &o.item);
+        let mut keys = match self.run(&text, false, MAX_LISTING, &[]) {
+            Ok(r) => TableKeys::from_rows(&r.rows),
+            Err(e) if e.kind == ConnectErrorKind::DataSource => TableKeys::default(),
+            Err(e) => return Err(e),
+        };
+        // a zero date is null for M
+        let columns = self.table_columns(&name)?;
+        keys.not_null.retain(|n| {
+            columns
+                .iter()
+                .any(|c| c.name == *n && !matches!(c.ty, RemoteType::Date | RemoteType::DateTime))
+        });
+        self.keys.insert(name, keys.clone());
+        Ok(keys)
+    }
+
     fn folds_upper_key(&self) -> bool {
         self.query.is_none()
     }
@@ -987,7 +1085,7 @@ impl Source for MySqlSource {
         } else {
             sql::FOREIGN_KEYS
         };
-        let r = self.run(text, false, MAX_LISTING)?;
+        let r = self.run(text, false, MAX_LISTING, &[])?;
         let (mariadb, by_database, database) = (self.mariadb, self.by_database(), &self.database);
         Ok(Some(ForeignKey::from_rows(&r.rows, |schema, item| {
             match (mariadb, by_database) {
@@ -1039,6 +1137,7 @@ impl Source for MySqlSource {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             mariadb: self.mariadb,
             singlestore: self.singlestore,
         })))

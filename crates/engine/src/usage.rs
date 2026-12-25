@@ -762,6 +762,14 @@ fn m_edges(g: &mut Graph, m: &SemanticModel) {
                 texts.push(e.to_string());
             }
         }
+        for (what, text) in crate::refresh_policy::own_texts(t) {
+            owners.push((
+                ti,
+                json!({"kind": "refresh policy", "table": t.name, "property": what}),
+                true,
+            ));
+            texts.push(text);
+        }
     }
     for e in &m.expressions {
         if crate::mquery::is_m(&e.kind)
@@ -814,10 +822,15 @@ fn is_parameter(text: &str) -> bool {
 
 fn report_usages(g: &mut Graph, label: &str, r: &Report, renamer: &Renamer<'_>) {
     let mut found: Vec<(usize, Value)> = Vec::new();
-    let mut unresolved = 0usize;
+    // a visual read from a file names a field twice, in its field and in its stored query: one
+    // reference, as for the fields found
+    let mut unresolved = HashSet::new();
     report_refs(label, r, &mut |rr, usage| match g.resolve_report_ref(&rr) {
         Some(i) => found.push((i, usage)),
-        None => unresolved = unresolved.saturating_add(1),
+        None => {
+            let bookmark = usage.get("bookmark").and_then(Value::as_str).map(str::to_string);
+            unresolved.insert((visual_key(&usage), bookmark, rr));
+        }
     });
     for (usage, refs, text) in report_measure_refs(label, r, renamer) {
         let targets: Vec<usize> = match refs {
@@ -831,7 +844,7 @@ fn report_usages(g: &mut Graph, label: &str, r: &Report, renamer: &Renamer<'_>) 
     for (i, u) in found {
         g.use_node(i, u);
     }
-    g.unresolved_report_refs = g.unresolved_report_refs.saturating_add(unresolved);
+    g.unresolved_report_refs = g.unresolved_report_refs.saturating_add(unresolved.len());
     g.reports.push(json!({
         "report": label,
         "pages": r.pages.len(),
@@ -841,14 +854,14 @@ fn report_usages(g: &mut Graph, label: &str, r: &Report, renamer: &Renamer<'_>) 
     }));
 }
 
-/// The measures `r` uses itself (visuals, titles and other formatting, filters, bookmarks,
-/// report-level measures), as lower-cased (table, measure) names.
-pub(crate) fn measures_used_by_report(m: &SemanticModel, r: &Report) -> HashSet<(String, String)> {
+/// The measures and columns `r` uses itself (visuals, titles and other formatting, filters, bookmarks,
+/// report-level measures), as lower-cased (table, name) pairs.
+pub(crate) fn fields_used_by_report(m: &SemanticModel, r: &Report) -> HashSet<(String, String)> {
     let g = build(m, &[(String::new(), r)]);
     g.nodes
         .iter()
         .zip(&g.usages)
-        .filter(|(n, u)| n.kind == Kind::Measure && u.iter().any(is_report_usage))
+        .filter(|(n, u)| matches!(n.kind, Kind::Measure | Kind::Column) && u.iter().any(is_report_usage))
         .map(|(n, _)| (n.table.to_lowercase(), n.name.to_lowercase()))
         .collect()
 }
@@ -1117,10 +1130,11 @@ fn read_report(s: &Session, path: &std::path::Path) -> Result<Report, String> {
         Some("pbix" | "pbit") => {
             let package = bicraft_opc::Package::open_deferring(
                 path,
-                &bicraft_opc::ReadLimits::default(),
+                &crate::sandbox::package_limits(),
                 &[bicraft_pbix::DATA_MODEL],
             )
             .map_err(|e| e.to_string())?;
+            crate::sandbox::check_package(&package)?;
             crate::turn::read_package(&package).map_err(|e| e.to_string())
         }
         _ if path.is_dir() || ext.as_deref() == Some("pbip") => {
@@ -1282,7 +1296,29 @@ fn names_of(n: &Node) -> Vec<String> {
 }
 
 /// Adds the `allow` patterns as usages; returns the patterns that matched nothing.
-fn apply_allow(g: &mut Graph, p: &Value) -> Result<Vec<String>, String> {
+fn apply_allow(g: &mut Graph, patterns: &[String]) -> Vec<String> {
+    let mut unmatched = Vec::new();
+    let mut hits: Vec<(usize, String)> = Vec::new();
+    let all_names: Vec<Vec<String>> = g.nodes.iter().map(names_of).collect();
+    for pat in patterns {
+        let before = hits.len();
+        for (i, names) in all_names.iter().enumerate() {
+            if names.iter().any(|name| glob(pat, name)) {
+                hits.push((i, pat.clone()));
+            }
+        }
+        if hits.len() == before {
+            unmatched.push(pat.clone());
+        }
+    }
+    for (i, pat) in hits {
+        g.use_node(i, json!({"kind": "allow-list", "pattern": pat}));
+    }
+    unmatched
+}
+
+/// The names and patterns of `allow`.
+fn allow_patterns(p: &Value) -> Result<Vec<String>, String> {
     let patterns: Vec<String> = match p.get("allow") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::String(s)) => vec![s.clone()],
@@ -1305,24 +1341,7 @@ fn apply_allow(g: &mut Graph, p: &Value) -> Result<Vec<String>, String> {
             long.chars().take(40).collect::<String>()
         ));
     }
-    let mut unmatched = Vec::new();
-    let mut hits: Vec<(usize, String)> = Vec::new();
-    let all_names: Vec<Vec<String>> = g.nodes.iter().map(names_of).collect();
-    for pat in &patterns {
-        let before = hits.len();
-        for (i, names) in all_names.iter().enumerate() {
-            if names.iter().any(|name| glob(pat, name)) {
-                hits.push((i, pat.clone()));
-            }
-        }
-        if hits.len() == before {
-            unmatched.push(pat.clone());
-        }
-    }
-    for (i, pat) in hits {
-        g.use_node(i, json!({"kind": "allow-list", "pattern": pat}));
-    }
-    Ok(unmatched)
+    Ok(patterns)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1594,13 +1613,14 @@ struct Analysis {
 
 fn analysis(s: &Session, p: &Value) -> Result<Analysis, String> {
     let keep_metadata = opt_bool(p, "keep_metadata")?.unwrap_or(true);
+    let allowed = allow_patterns(p)?;
     let mut g = graph_of(s, p)?;
     if !keep_metadata {
         for u in &mut g.usages {
             u.retain(|x| !x["kind"].as_str().is_some_and(|k| METADATA_KINDS.contains(&k)));
         }
     }
-    let unmatched_allow = apply_allow(&mut g, p)?;
+    let unmatched_allow = apply_allow(&mut g, &allowed);
     let v = verdict(&g);
     let unused = unused(&g, &v);
     Ok(Analysis {
@@ -1728,6 +1748,18 @@ pub(crate) fn model_remove_unused(s: &mut Session, p: &Value) -> Result<Value, S
     )?;
     let dry_run = opt_bool(p, "dry_run")?.unwrap_or(false);
     let force = force(p)?;
+    // read before the analysis, which goes through the whole model and every report
+    let objects: Option<Vec<&str>> = match p.get("objects") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .map(|x| x.as_str())
+                .collect::<Option<_>>()
+                .ok_or("`objects` must be an array of names (Table[Column], [Measure], 'Table')")?,
+        ),
+        Some(_) => return Err("`objects` must be an array of names".into()),
+    };
     let a = analysis(s, p)?;
     let g = &a.g;
     let unused_set: HashSet<usize> = a
@@ -1748,21 +1780,18 @@ pub(crate) fn model_remove_unused(s: &mut Session, p: &Value) -> Result<Value, S
             })
         })
     };
-    let selected: Vec<usize> = match p.get("objects") {
-        None | Some(Value::Null) => {
+    let selected: Vec<usize> = match objects {
+        None => {
             let mut all: Vec<usize> = a.unused.tables.clone();
             all.extend(&a.unused.columns);
             all.extend(&a.unused.measures);
             all.extend(&a.unused.expressions);
             all
         }
-        Some(Value::Array(items)) => {
+        Some(names) => {
             let mut out = Vec::new();
             let mut used = Vec::new();
-            for item in items {
-                let text = item
-                    .as_str()
-                    .ok_or("`objects` must be an array of names (Table[Column], [Measure], 'Table')")?;
+            for text in names {
                 let i = resolve_object(g, text, None)?;
                 if unused_set.contains(&i) || in_unused_table(i) {
                     out.push(i);
@@ -1784,7 +1813,6 @@ pub(crate) fn model_remove_unused(s: &mut Session, p: &Value) -> Result<Value, S
             }
             out
         }
-        Some(_) => return Err("`objects` must be an array of names".into()),
     };
     // a table's members go with it
     let mut tables: Vec<usize> = selected
@@ -1831,7 +1859,6 @@ pub(crate) fn model_remove_unused(s: &mut Session, p: &Value) -> Result<Value, S
     }
 
     if plan.iter().any(|n| n.kind == Kind::Expression) {
-        crate::partition::refuse_on_pbix(s, "removing a shared expression")?;
         // M is not validated by the edit: an expression left behind must not name a removed one
         let removed: HashSet<usize> = tables.iter().chain(&members).copied().collect();
         let mut left: Vec<String> = Vec::new();

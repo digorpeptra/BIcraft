@@ -1,93 +1,10 @@
 //! The `bicraft-cli` command-line tool.
 //!
-//! ```text
-//! bicraft-cli commands [FILTER]                            # list commands (JSON)
-//! bicraft-cli describe ID                                  # one command (JSON)
-//! bicraft-cli run [--open PATH] --cmd 'ID[={JSON}]' [--cmd ...] [--file PATH] [--save] [--no-atomic]
-//!                                                           # run commands in order (JSON);
-//!                                                           # --file: a JSON array of
-//!                                                           # {command, params} (- for stdin);
-//!                                                           # --save runs file.save at the end;
-//!                                                           # all or nothing unless --no-atomic
-//! bicraft-cli dax-query PATH (QUERY | --file PATH) [--max-rows N] [--timeout-ms N] [--no-cache-abf] [--as-of DATE] [--cache-abf F] [--detail]
-//!                                                           # dax.evaluate over the file's data
-//! bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links] [--data-root DIR]
-//!                                                           # model.refresh (tokens: BICRAFT_DATABRICKS_TOKEN, BICRAFT_SNOWFLAKE_TOKEN)
-//! bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
-//!                                                           # project.new (from PATH's model)
-//! bicraft-cli inspect PATH                                 # file.open + file.inspect
-//! bicraft-cli rdl PATH                                     # rdl.outline (a paginated report, .rdl)
-//! bicraft-cli convert IN OUT [--format F] [--report-format keep|pbir] [--no-cache] [--empty-tables]
-//!                  [--data-root DIR] [--overwrite] [--strict]
-//!                                                           # file.convert (PBIX/PBIT/PBIP/bim)
-//! bicraft-cli diff A B [--json|--markdown] [--model-only|--report-only] [--ignore-formatting]
-//!              [--ignore-positions] [--ignore-whitespace] [--exit-code]
-//!                                                           # file.diff (any formats; docs/diff.md)
-//! bicraft-cli diff --git REV1 [REV2] PATH [options]        # a project between git revisions
-//! bicraft-cli diff --textconv FILE                         # git textconv (file.textconv)
-//! bicraft-cli merge BASE OURS THEIRS [-o OUT] [--report FILE] [--path NAME]
-//!                                                           # file.merge: a 3-way merge by object
-//! bicraft-cli merge-driver %O %A %B %P                     # git merge driver (docs/diff.md)
-//! bicraft-cli validate-dax EXPRESSION [--model PATH] [--table T]
-//! bicraft-cli validate-dax-query (QUERY | --file PATH) [--model PATH]
-//! bicraft-cli validate-m (EXPRESSION | --file PATH) [--model PATH]
-//!                                                           # dax.validate_query
-//! bicraft-cli validate-model PATH
-//! bicraft-cli analyze PATH [--rules FILE]... [--no-default-rules] [--rule-id ID]... [--severity-min S]
-//!                                                           # model.analyze (best-practice rules)
-//! bicraft-cli usage PATH [OBJECT] [--kind K] [--report P]... [--no-graph]   # model.usage
-//! bicraft-cli unused PATH [--report P]... [--allow PATTERN]... [--ignore-metadata] [--remove [--object O]... [--dry-run] [--force] [--save]]
-//!                                                           # model.unused / model.remove_unused
-//! bicraft-cli validate-report PATH                         # report.validate (fields vs model)
-//! bicraft-cli test [PATH] [--tests F] [--format text|json|junit|sarif] [--output F] [--fail-on error|warning]
-//!                                                           # project.test (CI quality gates)
-//! bicraft-cli sources PATH | sources rebase PATH --from A [--to B] [--param P] [--server O=N]... [--dry-run]
-//!                                                           # sources.list / sources.rebase (saves)
-//! bicraft-cli env apply|check PATH PROFILE [--env-file F] [--dry-run]   # env.apply / env.check
-//! bicraft-cli render PATH [--page P] [--out F.png|DIR] [--scale N] [--lang TAG] [--culture NAME]
-//!                 [--format-culture NAME] [--as-of DATE]    # report.render
-//! bicraft-cli export-pdf PATH [--out F.pdf] [--pages all|current|2-4|NAMES] [--hidden]  # report.export_pdf
-//! bicraft-cli mcp                                          # MCP server on stdio
-//! bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]  # ... plus the live viewer (a reader)
-//! bicraft-cli serve --root DIR [--listen ADDR] [--allow-network] [--allow-origin O]... [--max-body-bytes N] [--queue N]
-//!               [auth flags: --auth-config F, --public-url U, --oidc-issuer U, --api-tokens F,
-//!               --trusted-proxy CIDR, --grant SUBJECT=WORKSPACES, --reader-grant ..., ... (docs/auth.md)]
-//!                                                           # MCP over Streamable HTTP (2026-07-28),
-//!                                                           # /w/<subfolder of DIR>/mcp; loopback only
-//!                                                           # unless authentication is configured;
-//!               [--max-upload-bytes N] [--shutdown-grace SECS] [--idle-timeout SECS]
-//!               [--ready-memory-percent P] [--drain-on-stdin-close]  # files at /w/<id>/files/, /healthz, /readyz,
-//!                                                           # graceful drain on SIGTERM / Ctrl+C
-//! bicraft-cli serve token create --name NAME [--role R]... [--group G]...  # a new API token (hash entry)
-//! bicraft-cli serve token hash                             # hash entry of a token read on stdin
-//! bicraft-cli serve token embed --secret-file F --workspace W --file PATH [--ttl SECS] [--role R]... [--user U] [--custom-data TEXT] [--allow-export pdf|data]...
-//!                                                           # an embed token (docs/embedding.md)
-//! bicraft-cli serve token embed-secret                     # a new embed secret
-//! bicraft-cli controller --config F [--listen ADDR] [--kube-api URL] [--namespace NS] [--admin SUBJECT]...
-//!                    [--interval SECS] [--shutdown-grace SECS] [auth flags of serve]
-//!                                                           # Kubernetes workspace controller + gateway
-//! bicraft-cli vpax PATH OUT.vpax [--overwrite] [--no-model-bim] [--cache-abf F]  # model.export_vpax
-//! bicraft-cli redact PATH OUT [--data] [--overwrite]      # file.redact: a copy without secrets
-//! bicraft-cli redact PATH --dry-run [--data]              # what would be replaced, and where
-//! bicraft-cli visual new DIR NAME [--role R]... [--format F]... | build DIR [--out F] | pack DIR [--out F]
-//! bicraft-cli visual export NAME... | --all [--out F.pbiviz|DIR]   # visual.export_bicraft_visual
-//!                                                           # visual.scaffold / build / pack (swc, no Node)
-//! bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]  # live viewer,
-//!                                                           # re-read when it changes on disk;
-//!                                                           # M queries may read files under DIR;
-//!                                                           # slicers, cross-filtering, navigation
-//!                                                           # (session only; --read-only: off)
-//! bicraft-cli setup [--client ID]... [--dry-run] [--yes] [--json] [--uninstall]
-//!                                                           # register `bicraft-cli mcp` with agents
-//! bicraft-cli setup doctor [--client ID]... [--json]       # handshake + registration check
-//! bicraft-cli licenses                                    # licence and third-party notices
-//! bicraft-cli build-info                                  # version, commit, embedded browser app (JSON)
-//! bicraft-cli folders                                     # where settings, state and cache live (JSON)
-//! bicraft-cli --version | help
-//! ```
+//! `cli_spec.rs` lists the subcommands with their options, a note and an example: the source of
+//! `bicraft-cli help`, of the argument check and of the shell completions.
 //!
 //! JSON goes to stdout, errors to stderr. Exit codes: 0 success / valid, 1 invalid or a command
-//! failed, 2 usage or I/O error.
+//! failed, 2 usage or I/O error (docs/cli.md).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -98,29 +15,42 @@
 )]
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bicraft_engine::{Session, batch_refs};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-/// Writes a line to stdout; a closed pipe ends the process quietly.
+/// Gives back to the system the memory queries free, which the system's allocator keeps
+/// (docs/beyond-ram.md, "What the allocator keeps").
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Writes a line to stdout ([`out::line`]).
 macro_rules! outln {
+    ($($arg:tt)*) => { $crate::out::line(format_args!($($arg)*)) };
+}
+
+/// Writes a line to stderr; one that cannot be written is lost, never a panic (`eprintln!` is one
+/// when stderr is closed).
+macro_rules! errln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                std::process::exit(0);
-            }
-            eprintln!("bicraft: can't write to stdout: {e}");
-            std::process::exit(2);
-        }
+        let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
 }
 
+mod cli_args;
+mod cli_spec;
+mod completions;
 mod controller_cmd;
 mod diff_cmd;
 mod env_cmd;
+mod files;
+mod hints;
 mod import_cmd;
 mod merge_cmd;
+mod out;
 mod refresh_cmd;
 mod render_cmd;
 mod serve_cmd;
@@ -131,155 +61,6 @@ mod tempdir;
 mod test_cmd;
 mod ui_cmd;
 mod view_cmd;
-
-const USAGE: &str = "usage: bicraft-cli commands [FILTER]
-       bicraft-cli describe COMMAND
-       bicraft-cli run [--open PATH] [--cmd 'ID[={JSON}]']... [--file COMMANDS.json] [--save] [--no-atomic]
-       bicraft-cli dax-query PATH (QUERY | --file QUERY.dax) [--max-rows N] [--timeout-ms N] [--no-cache-abf]
-                              [--as-of YYYY-MM-DD[THH:MM:SS]] [--cache-abf CACHE.abf] [--detail]
-       bicraft-cli refresh PATH [--allow-connector databricks]... [--table TABLE]... [--external-links]
-                            [--data-root DIR] [--backup] [--full]
-                            (PBIX: writes the new rows into the file's DataModel; PBIP: into
-                            .pbi/bicraft-data.bin; a query whose M, parameters and local files did not
-                            change keeps its rows unless --full; the Databricks token comes from BICRAFT_DATABRICKS_TOKEN,
-                            the Snowflake token from BICRAFT_SNOWFLAKE_TOKEN or BICRAFT_SNOWFLAKE_TOKEN_FILE,
-                            else a masked prompt, never an argument)
-       bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
-       bicraft-cli inspect PATH
-       bicraft-cli rdl PATH     (the outline of a paginated report file, .rdl; read only)
-       bicraft-cli convert IN OUT [--format pbix|pbit|pbip-tmdl|pbip-tmsl|bim]
-                            [--report-format keep|pbir] [--no-cache] [--empty-tables]
-                            [--data-root DIR] [--overwrite] [--strict]
-                            (IN may be an Excel .xlsx/.xlsm workbook with a Power Pivot data model)
-       bicraft-cli diff A B [--json|--markdown|--text] [--model-only|--report-only] [--ignore-formatting]
-                        [--ignore-positions] [--ignore-whitespace] [--exit-code]
-       bicraft-cli diff --git REV1 [REV2] PATH [diff options]   (REV2 omitted: the working tree)
-       bicraft-cli diff --textconv FILE
-       bicraft-cli merge BASE OURS THEIRS [-o OUT] [--report FILE] [--path NAME]
-                         (3-way merge by object of a .tmdl file, model.bim or PBIR JSON file;
-                         exit 1 when conflicts are left: docs/diff.md, Merging branches)
-       bicraft-cli merge-driver %O %A %B %P   (git merge driver: the result goes into %A)
-       bicraft-cli import SOURCE TARGET [--measure SEL]... [--table SEL]... [--column TABLE[COLUMN]]...
-                          [--calculation-group SEL]... [--function SEL]... [--expression SEL]... [--role SEL]...
-                          [--page SEL]... [--visual PAGE/VISUAL]... [--target-page PAGE] [--bookmark SEL]... [--theme]
-                          [--on-conflict fail|skip|replace|rename] [--rename-suffix S] [--into-table TABLE]
-                          [--no-dependencies] [--no-relationships] [--allow-broken] [--dry-run] [--no-backup] [--json]
-                          (copies objects from SOURCE into TARGET with what they use, then saves TARGET;
-                          selectors are names, Table[Name] or * ? patterns: docs/mcp.md, Importing objects)
-       bicraft-cli diff PATH OLD-FILE OLD-HEX OLD-MODE NEW-FILE NEW-HEX NEW-MODE   (git external diff)
-                        (semantic diff of PBIX/PBIT/PBIP/model.bim, metadata only: docs/diff.md;
-                        --exit-code: exit 1 when the files differ)
-       bicraft-cli validate-dax EXPRESSION [--model PATH] [--table TABLE]
-       bicraft-cli validate-dax-query (QUERY | --file PATH) [--model PATH]
-       bicraft-cli validate-m (EXPRESSION | --file PATH) [--model PATH]
-       bicraft-cli validate-model PATH
-       bicraft-cli analyze PATH [--rules FILE]... [--no-default-rules] [--no-report-rules] [--no-model-rules]
-                            [--rule-id ID]...
-                            [--severity-min 1-5|info|warning|error] [--max-findings N]
-       bicraft-cli usage PATH [OBJECT] [--kind table|column|measure|expression] [--report PATH]... [--no-graph]
-                            (where OBJECT is used: DAX, RLS, relationships, the report; every object without it)
-       bicraft-cli unused PATH [--report PATH]... [--allow PATTERN]... [--ignore-metadata]
-                            [--remove [--object OBJECT]... [--dry-run] [--force] [--save]]
-                            (unused measures, columns, calculated tables, M expressions; exit 1 when some are;
-                            --ignore-metadata: perspectives, translations, Q&A keep nothing; --remove
-                            removes them in one edit, --save writes the file)
-       bicraft-cli validate-report PATH
-       bicraft-cli test [PATH] [--tests FILE] [--format text|json|junit|sarif] [--output FILE]
-                        [--fail-on error|warning]
-                        (CI quality gates from bicraft.tests.yaml: docs/ci-tests.md; exit 0 passed,
-                        1 a test failed, 2 usage error, invalid test file or unreadable project)
-       bicraft-cli sources PATH
-       bicraft-cli sources rebase PATH [--from ROOT] [--to ROOT] [--param NAME] [--server OLD=NEW]...
-                        [--database OLD=NEW]... [--host OLD=NEW]... [--http-path OLD=NEW]... [--url OLD=NEW]...
-                        [--dry-run]   (M data sources; rebase saves unless --dry-run: docs/sources-env.md)
-       bicraft-cli env apply PATH PROFILE [--env-file FILE] [--dry-run]
-       bicraft-cli env check PATH PROFILE [--env-file FILE]
-                        (profiles of bicraft.env.yaml; check exits 1 when the profile leaves gaps)
-       bicraft-cli mcp [--view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only] [--ui html|egui]]
-       bicraft-cli lsp [--model PATH]   (language server on stdio for .tmdl, .dax and .m files: docs/lsp.md)
-       bicraft-cli serve --root DIR [--listen 127.0.0.1:7878] [--allow-network] [--allow-origin ORIGIN]...
-                         [--max-body-bytes N] [--queue N] [--max-connections N] [--max-connections-per-address N]
-                         [--auth-config FILE] [--public-url URL] [--allow-host HOST]...
-                         [--oidc-issuer URL]... [--oidc-audience AUD]... [--oidc-scope SCOPE]...
-                         [--api-tokens FILE] [--trusted-proxy CIDR]... [--proxy-user-header H]
-                         [--proxy-email-header H] [--proxy-groups-header H] [--proxy-cert-header H]
-                         [--require-bound-tokens] [--grant SUBJECT=WORKSPACES]... [--reader-grant SUBJECT=WORKSPACES[:ROLES]]...
-                         [--embed-origin ORIGIN]... [--embed-secret-file FILE]
-                         [--tls-cert FILE --tls-key FILE [--tls-client-ca FILE [--tls-client-crl FILE]... [--tls-client-ocsp off|prefer|require] [--tls-require-client-cert]] [--metrics-tls]]
-                         [--max-upload-bytes N] [--shutdown-grace SECS] [--idle-timeout SECS]
-                         [--ready-memory-percent P] [--drain-on-stdin-close]
-                         [--no-viewer | --ui html|egui] [--viewer-copies N] [--max-viewers N] [--font-dir DIR]...
-                         [--max-concurrent-reads N] [--max-views-per-user N] [--max-views N] [--view-idle SECS]
-                         [--recovery-dir DIR] [--allow-autosave] [--read-only]
-                         [--viewer-control [--viewer-control-file F]] [--local-offset ±HH:MM|MIN|UTC|machine]
-                         (MCP over Streamable HTTP, revision 2026-07-28, at /w/<WORKSPACE>/mcp, one workspace
-                         per subfolder of DIR, tool paths confined to it; loopback only unless an
-                         authentication mode is configured: docs/auth.md; files at /w/<WORKSPACE>/files/,
-                         the live viewer at /w/<WORKSPACE>/view/ (private views; readers see saved files;
-                         --ui html: the HTML page the app replaced, for this version only),
-                         --viewer-control: the UI control channel relayed to editors' app pages,
-                         --read-only: every caller a reader, nothing written (read replicas of one folder),
-                         probes /healthz and /readyz, graceful drain on SIGTERM or Ctrl+C:
-                         docs/web-deployment.md)
-       bicraft-cli serve token create --name NAME [--role ROLE]... [--group GROUP]...
-       bicraft-cli serve token hash   (reads a token on stdin, prints its tokens-file entry)
-       bicraft-cli serve token embed --secret-file FILE --workspace ID --file PATH [--ttl SECS] [--role ROLE]... [--user NAME] [--custom-data TEXT] [--allow-export pdf|data]...
-                         (a short-lived embed token for one report, reader access: docs/embedding.md)
-       bicraft-cli serve token embed-secret   (a new random secret for --embed-secret-file)
-       bicraft-cli controller --config FILE [--listen 127.0.0.1:7979] [--kube-api URL] [--namespace NS]
-                         [--admin SUBJECT]... [--interval SECS] [--shutdown-grace SECS] [auth flags of serve]
-                         (the Kubernetes workspace controller: reconciles BicraftWorkspace resources, gateway
-                         with wake on request and idle scale to zero, admin API: docs/kubernetes.md)
-       bicraft-cli vpax PATH OUT.vpax [--overwrite] [--no-model-bim] [--cache-abf CACHE.abf]
-       bicraft-cli redact PATH OUT [--data] [--overwrite]
-                          (a copy of a PBIX, PBIT or PBIP for bug reports: connection strings, credentials,
-                          servers, databases, paths and URLs replaced by stable placeholders; --data: the
-                          stored text values too; every written byte checked)
-       bicraft-cli visual new DIR NAME [--display-name N] [--guid G] [--author A] [--overwrite]
-                          [--role NAME:Grouping|Measure|GroupingOrMeasure]... [--format OBJECT.PROP:bool|color|numeric|text]...
-       bicraft-cli visual build DIR [--out FILE.js] [--minify] [--source-map]
-       bicraft-cli visual pack DIR [--out FILE.pbiviz] [--minify] [--source-map]
-                          (custom visual projects: the TypeScript compiled and bundled with swc, no Node;
-                          --minify: a smaller script; --source-map: the script ends with its source map;
-                          pack writes the .pbiviz that visual.import_custom reads: docs/formats/pbiviz.md)
-       bicraft-cli visual export NAME... | --all [--out FILE.pbiviz|DIR]
-                          (BIcraft's own visuals as .pbiviz files for Desktop's Import a visual from a file
-                          and organizational visuals; default --out: the current folder, each file named
-                          GUID.VERSION.pbiviz; several names or --all write into a folder)
-       bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]
-                         [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only]
-                         [--ui html|egui] [--control [--control-file F]] [--font-dir DIR]...
-                         (the desktop app's UI in the browser at /app/, docs/webui.md; --ui html: the
-                         HTML page it replaced, for this version only; --control: the UI control channel relayed to that page, its token in an owner-only file)
-       bicraft-cli ui [--control FILE | --view | --serve] [--url URL] [--workspace ID] [--view-id V]
-                         METHOD [PARAMS-JSON] [--out FILE.png]
-                         (drives a running app through its control channel: bicraft --control,
-                         bicraft-cli view --control, bicraft-cli serve --viewer-control (credential:
-                         BICRAFT_SERVER_TOKEN); `bicraft-cli ui methods` lists them; docs/desktop.md)
-       bicraft-cli render PATH [--page NAME|INDEX] [--out FILE.png|DIR] [--scale N]
-                           [--font-dir DIR]... [--no-system-fonts] [--no-badges] [--data-root DIR]
-                           [--lang TAG] [--culture NAME] [--format-culture NAME] [--text-json] [--lcd-text]
-                           [--high-contrast] [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--fail-on-empty]
-                           [--key-influencers placeholder|estimate]
-       bicraft-cli export-pdf PATH [--out FILE.pdf] [--pages all|current|2-4|NAME,NAME] [--hidden]
-                           [--title TEXT] [--scale N] [--font-dir DIR]... [--no-system-fonts]
-                           [--data-root DIR] [--lang TAG] [--format-culture NAME] [--as-of DATE]
-                           [--high-contrast]
-       --cache-abf: a PBIP's data is read from CACHE.abf (read-only, never written) instead of its
-                        own .pbi/cache.abf, e.g. from a throwaway copy of a project
-       render/view languages: --lang TAG = generated text (auto titles, (Blank), Total);
-                        --format-culture NAME = numbers and dates (default: the model's culture);
-                        --culture NAME = the model translation whose captions name fields (one
-                        without translations, or the model's own, shows the stored names + a warning)
-       bicraft-cli setup [--client ID]... [--all-detected] [--scope user|project]
-                          [--dry-run] [--yes] [--json] [--uninstall]   (see `bicraft-cli setup --help`)
-       bicraft-cli setup doctor [--client ID]... [--json]
-       bicraft-cli licenses                 (licence and third-party notices, plain text)
-       bicraft-cli build-info               (JSON: version, commit, whether the browser app is embedded)
-       bicraft-cli folders                  (JSON: where settings, state and cache live; portable mode)
-       bicraft-cli --version | help
-
-Exit codes: 0 success/valid, 1 invalid or a command failed, 2 usage or I/O error.";
 
 /// Stack of the worker thread. Windows main threads only get 1 MiB, and the DAX parser and
 /// binder recurse (bounded) on nested expressions.
@@ -292,18 +73,36 @@ const USAGE_ERROR: u8 = 2;
 /// A failure: exit code plus message for stderr.
 type Failure = (u8, String);
 
+/// Whether the arguments were wrong ([`usage`]), so that the message ends with where the help is.
+static MISUSED: AtomicBool = AtomicBool::new(false);
+
+/// The failure of a wrong command line; an unreadable file is a plain `USAGE_ERROR`.
 fn usage(msg: impl Into<String>) -> Failure {
+    MISUSED.store(true, Ordering::Relaxed);
     (USAGE_ERROR, msg.into())
+}
+
+/// Where the help of the subcommand is, after a message on wrong arguments.
+fn hint(args: &[String], msg: &str) -> String {
+    if !MISUSED.load(Ordering::Relaxed) || msg.contains("bicraft-cli help") || msg.contains("usage: ") {
+        return String::new();
+    }
+    let name = cli_args::reached(args).unwrap_or_default();
+    format!("\nbicraft: see `bicraft-cli {name} --help`")
 }
 
 fn main() -> ExitCode {
     bicraft_http::install_crypto_provider();
+    // what does not fit in this machine's or container's memory is refused, not killed
+    bicraft_mem::follow_system();
+    #[cfg(target_os = "linux")]
+    bicraft_mem::set_give_back(|| mimalloc::collect(true));
     let mut args = Vec::new();
     for a in std::env::args_os().skip(1) {
         match a.into_string() {
             Ok(s) => args.push(s),
             Err(a) => {
-                eprintln!("bicraft: argument is not valid UTF-8: {}", a.to_string_lossy());
+                errln!("bicraft: argument is not valid UTF-8: {}", a.to_string_lossy());
                 return ExitCode::from(USAGE_ERROR);
             }
         }
@@ -315,11 +114,16 @@ fn main() -> ExitCode {
     let code = match worker.map(std::thread::JoinHandle::join) {
         Ok(Ok(code)) => code,
         Ok(Err(_)) => {
-            eprintln!("bicraft: internal error");
+            errln!(
+                "bicraft: internal error: a fault of bicraft-cli, not of your files; report it with the command \
+                 you ran and what `bicraft-cli version` says"
+            );
             USAGE_ERROR
         }
         Err(e) => {
-            eprintln!("bicraft: can't start worker thread: {e}");
+            errln!(
+                "bicraft: the system gives no more threads or memory ({e}): close other programs, then try again"
+            );
             USAGE_ERROR
         }
     };
@@ -388,8 +192,30 @@ fn dispatch(args: &[String]) -> u8 {
     // keeps UTC, as the Power BI service does, unless `--local-offset` says otherwise
     if !matches!(args.first().map(String::as_str), Some("serve" | "controller")) {
         bicraft_engine::set_local_clock(machine_clock());
+        // the proxy the user chose in the app; a server's and a controller's is their operator's
+        bicraft_engine::network::follow_saved();
     }
-    let result = match args.first().map(String::as_str) {
+    let result = match cli_args::check(args) {
+        Ok(cli_args::Asked::Run) => run_subcommand(args, rest),
+        Ok(cli_args::Asked::Help(of)) => {
+            outln!("{}", cli_args::help(&of));
+            Ok(OK)
+        }
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(code) => code,
+        Err((code, msg)) => {
+            let sub = cli_args::reached(args).and_then(|w| cli_spec::SUBS.iter().find(|s| s.name == w));
+            let msg = sub.map_or_else(|| msg.clone(), |s| hints::in_options(s, &msg));
+            errln!("bicraft: {}{}", bicraft_env::files::plain(&msg), hint(args, &msg));
+            code
+        }
+    }
+}
+
+fn run_subcommand(args: &[String], rest: &[String]) -> Result<u8, Failure> {
+    match args.first().map(String::as_str) {
         Some("--version" | "-V" | "version") => {
             outln!("{}", version_line());
             Ok(OK)
@@ -406,10 +232,11 @@ fn dispatch(args: &[String]) -> u8 {
             outln!("{}", bicraft_engine::licenses_text());
             OK
         }),
-        Some("help" | "--help" | "-h") => {
-            outln!("{USAGE}");
-            Ok(OK)
-        }
+        Some("help") => cli_args::help_command(rest).map(|text| {
+            outln!("{text}");
+            OK
+        }),
+        Some("completions") => completions::completions(rest),
         Some("commands") => commands(rest),
         Some("describe") => describe(rest),
         Some("run") => run(rest),
@@ -446,15 +273,8 @@ fn dispatch(args: &[String]) -> u8 {
         Some("redact") => redact(rest),
         Some("visual") => visual(rest),
         Some("setup") => setup::main(rest),
-        Some(other) => Err(usage(format!("unknown subcommand `{other}`\n\n{USAGE}"))),
-        None => Err(usage(USAGE)),
-    };
-    match result {
-        Ok(code) => code,
-        Err((code, msg)) => {
-            eprintln!("bicraft: {msg}");
-            code
-        }
+        Some(other) => Err(cli_args::unknown_subcommand(other)),
+        None => Err(usage(cli_args::help(""))),
     }
 }
 
@@ -471,18 +291,28 @@ fn no_more(args: &[String]) -> Result<(), Failure> {
 }
 
 fn commands(args: &[String]) -> Result<u8, Failure> {
-    no_more(args.get(1..).unwrap_or(&[]))?;
-    let list = bicraft_engine::list_commands(args.first().map(String::as_str));
-    let v = serde_json::to_value(list).map_err(|e| (USAGE_ERROR, e.to_string()))?;
-    print_json(&v);
+    let (flags, words): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
+    if let Some(a) = flags.iter().find(|a| **a != "--detail").or(words.get(1)) {
+        return Err(usage(format!("commands: unexpected argument `{a}`")));
+    }
+    let filter = words.first().map(|f| f.as_str());
+    print_json(&bicraft_engine::command_listing(
+        bicraft_engine::list_commands(filter),
+        filter,
+        !flags.is_empty(),
+    ));
     Ok(OK)
+}
+
+/// The error of an id no command has, in the command line's words.
+fn unknown_command(id: &str) -> String {
+    bicraft_engine::unknown_command(id).replace("list_commands", "bicraft-cli commands")
 }
 
 fn describe(args: &[String]) -> Result<u8, Failure> {
     let id = args.first().ok_or_else(|| usage("describe needs a COMMAND id"))?;
     no_more(args.get(1..).unwrap_or(&[]))?;
-    let cmd = bicraft_engine::find_command(id)
-        .ok_or_else(|| usage(format!("unknown command `{id}` (see `bicraft-cli commands`)")))?;
+    let cmd = bicraft_engine::find_command(id).ok_or_else(|| usage(unknown_command(id)))?;
     let v = serde_json::to_value(cmd.info()).map_err(|e| (USAGE_ERROR, e.to_string()))?;
     print_json(&v);
     Ok(OK)
@@ -524,9 +354,24 @@ fn open_with(session: &mut Session, path: &str, cache_abf: Option<&str>) -> Resu
     if let Some(c) = cache_abf {
         params["cache_abf"] = json!(c);
     }
-    session
-        .execute("file.open", &params)
-        .map_err(|e| (USAGE_ERROR, e))
+    execute_open(session, &params)
+}
+
+/// `file.open`; what it warns of (a save that was interrupted) goes to stderr.
+fn execute_open(session: &mut Session, params: &Value) -> Result<Value, Failure> {
+    let out = session.execute("file.open", params).map_err(|e| {
+        let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+        (USAGE_ERROR, files::explain(&[path], e))
+    })?;
+    for w in out
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        errln!("bicraft: warning: {}", w.as_str().unwrap_or_default());
+    }
+    Ok(out)
 }
 
 fn run(args: &[String]) -> Result<u8, Failure> {
@@ -574,6 +419,7 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         return Err((INVALID, format!("command {i} (`{id}`): {e}; no command ran")));
     }
     let mut session = Session::new();
+    let opened = open_path.is_some();
     if let Some(path) = open_path {
         open(&mut session, path)?;
     }
@@ -586,6 +432,10 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         }
         Err((i, e, results)) => {
             let id = ids.get(i).map_or("?", String::as_str);
+            let e = match bicraft_engine::find_command(id) {
+                Some(_) => e,
+                None => unknown_command(id),
+            };
             print_json(&json!({
                 "results": results,
                 "failed_index": i,
@@ -593,7 +443,12 @@ fn run(args: &[String]) -> Result<u8, Failure> {
                 "rolled_back": atomic,
                 "error": e,
             }));
-            Err((INVALID, format!("command {i} (`{id}`) failed: {e}")))
+            let open = if e.contains("no model is open") && !opened {
+                "; --open PATH opens a file before the first command"
+            } else {
+                ""
+            };
+            Err((INVALID, format!("command {i} (`{id}`) failed: {e}{open}")))
         }
     }
 }
@@ -615,7 +470,7 @@ fn read_steps(path: &str) -> Result<Vec<NamedStep>, Failure> {
     } else {
         std::fs::File::open(path).and_then(|f| f.take(MAX_COMMANDS_FILE).read_to_string(&mut text))
     };
-    read.map_err(|e| (USAGE_ERROR, format!("{path}: {e}")))?;
+    read.map_err(|e| (USAGE_ERROR, files::explain(&[path], e.to_string())))?;
     let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| usage(format!("{path}: not valid JSON: {e}")))?;
     let shape = || usage(format!("{path}: expected a JSON array of {{command, params}}"));
@@ -674,7 +529,8 @@ fn dax_query(args: &[String]) -> Result<u8, Failure> {
         match a.as_str() {
             "--file" => {
                 let f = value(&mut it, "--file")?;
-                let text = std::fs::read_to_string(f).map_err(|e| (USAGE_ERROR, format!("{f}: {e}")))?;
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| (USAGE_ERROR, files::explain(&[f], e.to_string())))?;
                 if from_file
                     .replace(text.trim_start_matches('\u{feff}').to_string())
                     .is_some()
@@ -802,7 +658,7 @@ fn convert(args: &[String]) -> Result<u8, Failure> {
     let mut session = Session::new();
     let v = session
         .execute("file.convert", &Value::Object(params))
-        .map_err(|e| (INVALID, e))?;
+        .map_err(|e| (INVALID, files::explain(&[from, to], e)))?;
     print_json(&v);
     Ok(OK)
 }
@@ -825,7 +681,7 @@ fn rdl(args: &[String]) -> Result<u8, Failure> {
     no_more(args.get(1..).unwrap_or(&[]))?;
     let v = Session::new()
         .execute("rdl.outline", &json!({"path": path}))
-        .map_err(|e| (USAGE_ERROR, e))?;
+        .map_err(|e| (USAGE_ERROR, files::explain(&[path], e)))?;
     print_json(&v);
     Ok(OK)
 }
@@ -866,6 +722,13 @@ fn validate_dax(args: &[String]) -> Result<u8, Failure> {
         }
     }
     let mut params = json!({"expression": expression});
+    // the engine takes a table it does not have for no table: a mistyped one must not pass
+    if let (Some(t), Some(m)) = (table, &session.model)
+        && !m.tables.iter().any(|x| x.name.to_lowercase() == t.to_lowercase())
+    {
+        let e = format!("--table: the model has no table `{t}`");
+        return Err((USAGE_ERROR, hints::closest_name(&session, t, e)));
+    }
     if let (Some(t), Some(o)) = (table, params.as_object_mut()) {
         o.insert("table".into(), json!(t));
     }
@@ -894,7 +757,8 @@ fn validate_m(args: &[String]) -> Result<u8, Failure> {
             }
             "--file" => {
                 let path = value(&mut it, "--file")?;
-                std::fs::read_to_string(path).map_err(|e| (USAGE_ERROR, format!("{path}: {e}")))?
+                std::fs::read_to_string(path)
+                    .map_err(|e| (USAGE_ERROR, files::explain(&[path], e.to_string())))?
             }
             "--" => it
                 .next()
@@ -952,9 +816,17 @@ fn redact(args: &[String]) -> Result<u8, Failure> {
             "file.redact",
             &json!({"path": path, "out": out, "data": data, "overwrite": overwrite, "dry_run": dry_run}),
         )
-        .map_err(|e| (INVALID, e))?;
+        .map_err(|e| (INVALID, named(path, out, e)))?;
     print_json(&v);
     Ok(OK)
+}
+
+/// A `file.redact` error about its input, which it calls by the parameter's name, with the file's.
+fn named(path: &str, out: Option<&&str>, e: String) -> String {
+    match out {
+        Some(out) if !e.starts_with("`path`") => files::explain(&[path, out], e),
+        _ => files::explain(&[path], e),
+    }
 }
 
 /// `bicraft-cli vpax PATH OUT.vpax`: model.export_vpax on a file.
@@ -1128,9 +1000,14 @@ fn usage_cmd(args: &[String]) -> Result<u8, Failure> {
     }
     let mut session = Session::new();
     open_model(&mut session, path)?;
+    let object = params
+        .get("object")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let v = session
         .execute("model.usage", &Value::Object(params))
-        .map_err(|e| (USAGE_ERROR, e))?;
+        .map_err(|e| (USAGE_ERROR, hints::closest_name(&session, &object, e)))?;
     print_json(&v);
     Ok(OK)
 }
@@ -1211,6 +1088,26 @@ fn unused_cmd(args: &[String]) -> Result<u8, Failure> {
     Ok(OK)
 }
 
+/// Refuses a `--rule-id` no loaded rule has: a mistyped one would check nothing and pass.
+fn known_rules(session: &mut Session, params: Map<String, Value>, ids: &[&str]) -> Result<(), Failure> {
+    let v = session
+        .execute("model.analyze", &Value::Object(params))
+        .map_err(|e| (USAGE_ERROR, e))?;
+    let rules = v["rules"].as_array().into_iter().flatten();
+    let known: Vec<&str> = rules.filter_map(|r| r["rule_id"].as_str()).collect();
+    match ids
+        .iter()
+        .find(|id| !known.iter().any(|k| k.eq_ignore_ascii_case(id)))
+    {
+        Some(id) => Err(usage(format!(
+            "--rule-id: no rule `{id}` among the {} loaded{}",
+            known.len(),
+            cli_args::did_you_mean(id, known)
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// `bicraft-cli analyze`: exit 1 when a rule of severity error (3+) fires.
 fn analyze(args: &[String]) -> Result<u8, Failure> {
     let path = args.first().ok_or_else(|| usage("analyze needs a PATH"))?;
@@ -1264,8 +1161,19 @@ fn analyze(args: &[String]) -> Result<u8, Failure> {
         return Err((USAGE_ERROR, format!("{path}: cannot read the model: {why}")));
     }
     let v = session
-        .execute("model.analyze", &Value::Object(params))
+        .execute("model.analyze", &Value::Object(params.clone()))
         .map_err(|e| (USAGE_ERROR, e))?;
+    let ids = params.remove("rule_ids").unwrap_or_default();
+    let ids: Vec<&str> = ids
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if v["rules"].as_array().is_none_or(|r| r.len() < ids.len()) {
+        params.remove("severity_min");
+        known_rules(&mut session, params, &ids)?;
+    }
     print_json(&v);
     let errors = v["summary"]["errors"].as_u64().unwrap_or(0);
     Ok(if errors == 0 { OK } else { INVALID })
@@ -1291,7 +1199,12 @@ fn validate_report(args: &[String]) -> Result<u8, Failure> {
     let path = args
         .first()
         .ok_or_else(|| usage("validate-report needs a PATH"))?;
-    no_more(args.get(1..).unwrap_or(&[]))?;
+    let mut rest = args.get(1..).unwrap_or(&[]);
+    let values = rest.first().is_some_and(|a| a == "--values");
+    if values {
+        rest = rest.get(1..).unwrap_or(&[]);
+    }
+    no_more(rest)?;
     let mut session = Session::new();
     open(&mut session, path)?;
     if session.report.is_none() {
@@ -1299,7 +1212,7 @@ fn validate_report(args: &[String]) -> Result<u8, Failure> {
         return Err((USAGE_ERROR, format!("{path}: cannot read the report: {why}")));
     }
     let v = session
-        .execute("report.validate", &json!({}))
+        .execute("report.validate", &json!({"values": values}))
         .map_err(|e| (USAGE_ERROR, e))?;
     print_json(&v);
     Ok(if v.get("valid") == Some(&Value::Bool(true)) {
@@ -1313,7 +1226,7 @@ fn mcp(args: &[String]) -> Result<u8, Failure> {
     if !args.is_empty() {
         return view_cmd::mcp(args);
     }
-    eprintln!("bicraft {}: MCP server on stdio", env!("CARGO_PKG_VERSION"));
+    errln!("bicraft {}: MCP server on stdio", env!("CARGO_PKG_VERSION"));
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     bicraft_mcp::serve(stdin.lock(), stdout.lock()).map_err(|e| (USAGE_ERROR, format!("mcp: {e}")))?;
@@ -1334,7 +1247,7 @@ fn lsp(args: &[String]) -> Result<u8, Failure> {
             other => return Err(usage(format!("unknown option `{other}`"))),
         }
     }
-    eprintln!("bicraft {}: language server on stdio", env!("CARGO_PKG_VERSION"));
+    errln!("bicraft {}: language server on stdio", env!("CARGO_PKG_VERSION"));
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let clean = bicraft_lsp::serve(stdin.lock(), stdout.lock(), options, &mut std::io::stderr())
@@ -1358,8 +1271,8 @@ fn validate_dax_query(args: &[String]) -> Result<u8, Failure> {
             "--model" => model = Some(value(&mut it, "--model")?),
             "--file" => {
                 let path = value(&mut it, "--file")?;
-                let text =
-                    std::fs::read_to_string(path).map_err(|e| (USAGE_ERROR, format!("{path}: {e}")))?;
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| (USAGE_ERROR, files::explain(&[path], e.to_string())))?;
                 set(text)?;
             }
             "--" => {

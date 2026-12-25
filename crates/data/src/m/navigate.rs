@@ -1,6 +1,6 @@
 //! The Navigator of Get data: what a local source holds (the sheets and tables of a workbook, a
 //! text file, the lists of a JSON file, the tables of an XML document, a Parquet file, the files of
-//! a folder, the tables and saved queries of an Access database, the pages and tables of a PDF file) and the M query that loads each item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
+//! a folder, the tables and saved queries of an Access database, the pages and tables of a PDF file, the files of a ZIP archive) and the M query that loads each item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
 //! *Navigator*).
 //!
 //! Each query reads the source with the file functions of the evaluator (so only under
@@ -10,25 +10,32 @@
 //! query does not load (a nested JSON value, a cell the evaluator cannot read) keeps its query
 //! and says why in [`NavItem::error`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
+use super::convert::CultureInfo;
 use super::entered::{self, EnteredType, m_field, m_literal};
 use super::eval::Interp;
-use super::value::{Flow, Table, Value};
+use super::value::{Flow, Record, Table, Value};
+use crate::linedup::{self, LinedUp};
+use crate::textforms::{self, Doubt, Watch};
 use crate::value::{self as cv, Culture};
-use crate::{Error, SourceOptions, TableData};
+use crate::{CellValue, ColumnData, DataType, Error, SourceOptions, TableData, codepage};
+
+pub mod archive;
 
 /// Most items a source lists.
 pub const MAX_ITEMS: usize = 1_000;
 /// Bytes of a text file read to find its delimiter and encoding.
 const SNIFF_BYTES: usize = 64 * 1024;
+/// The same to be sure of the columns of a file lined up with spaces.
+const LINED_UP_BYTES: usize = 8 << 20;
 
 /// What kind of source a path is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavKind {
-    /// An Excel workbook (`.xlsx`, `.xlsm`).
+    /// An Excel workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) or an OpenDocument sheet (`.ods`).
     Excel,
     /// A delimited text file (`.csv`, `.tsv`, `.txt`, `.prn`).
     Csv,
@@ -50,10 +57,12 @@ pub enum NavKind {
     DuckDb,
     /// A PDF file: its pages and the tables found in them, as `Pdf.Tables` lists them.
     Pdf,
+    /// A ZIP archive (`.zip`): the items of each file in it.
+    Zip,
 }
 
 impl NavKind {
-    pub const ALL: [NavKind; 10] = [
+    pub const ALL: [NavKind; 11] = [
         NavKind::Excel,
         NavKind::Csv,
         NavKind::Json,
@@ -64,10 +73,11 @@ impl NavKind {
         NavKind::Sqlite,
         NavKind::DuckDb,
         NavKind::Pdf,
+        NavKind::Zip,
     ];
 
     /// The name in commands (`excel`, `csv`, `json`, `folder`, `parquet`, `xml`, `access`,
-    /// `sqlite`, `duckdb`, `pdf`).
+    /// `sqlite`, `duckdb`, `pdf`, `zip`).
     pub fn name(self) -> &'static str {
         match self {
             NavKind::Excel => "excel",
@@ -80,6 +90,7 @@ impl NavKind {
             NavKind::Sqlite => "sqlite",
             NavKind::DuckDb => "duckdb",
             NavKind::Pdf => "pdf",
+            NavKind::Zip => "zip",
         }
     }
 
@@ -95,23 +106,31 @@ impl NavKind {
             "sqlite" | "sqlite3" | "db3" => NavKind::Sqlite,
             "duckdb" | "ddb" => NavKind::DuckDb,
             "pdf" => NavKind::Pdf,
+            "zip" => NavKind::Zip,
             _ => return None,
         })
     }
 
     /// The kind a file's extension says (`None`: an extension no kind reads).
     pub fn from_extension(path: &str) -> Option<Self> {
-        let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        let ext = Path::new(unzipped(path))
+            .extension()?
+            .to_str()?
+            .to_ascii_lowercase();
+        let packed = unzipped(path).len() < path.len();
         Some(match ext.as_str() {
-            "xlsx" | "xlsm" => NavKind::Excel,
-            "csv" | "tsv" | "txt" | "prn" => NavKind::Csv,
-            "json" => NavKind::Json,
-            "parquet" => NavKind::Parquet,
+            "csv" | "tsv" | "txt" | "prn" | "tab" | "dat" | "asc" => NavKind::Csv,
+            "json" | "geojson" | "jsonl" | "ndjson" => NavKind::Json,
             "xml" => NavKind::Xml,
+            // the others are read in place, or are packed already
+            _ if packed => return None,
+            "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => NavKind::Excel,
+            "parquet" => NavKind::Parquet,
             "accdb" | "mdb" => NavKind::Access,
             "db" | "sqlite" | "sqlite3" | "db3" => NavKind::Sqlite,
             "duckdb" | "ddb" => NavKind::DuckDb,
             "pdf" => NavKind::Pdf,
+            "zip" => NavKind::Zip,
             _ => return None,
         })
     }
@@ -125,7 +144,80 @@ pub struct NavOptions {
     pub delimiter: Option<char>,
     /// Skip type detection: the queries end at the headers.
     pub no_types: bool,
+    /// The culture the source's texts are written in, which the type step then names; `None`: the
+    /// queries' ([`SourceOptions::culture`]).
+    pub culture: Option<String>,
+    /// A text file's code page; `None`: found from its first bytes ([`codepage::sniff`]).
+    pub code_page: Option<i64>,
 }
+
+impl NavOptions {
+    fn culture<'a>(&'a self, opts: &'a SourceOptions) -> &'a str {
+        let told = self.culture.as_deref().or(opts.culture.as_deref());
+        told.unwrap_or("en-US")
+    }
+}
+
+/// The items of a source, and what deserves a look in those read from text files.
+#[derive(Debug, Clone, Default)]
+pub struct Listed {
+    pub items: Vec<NavItem>,
+    /// Remarks, each with the place of its item.
+    pub doubts: Vec<(usize, Doubt)>,
+    /// The items with marks for a missing value, by place, once those are blank.
+    pub blanked: Vec<(usize, Blanked)>,
+}
+
+/// An item with its marks for a missing value (`NA`, `-`, `..`) made blank.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blanked {
+    /// The M query that loads it: the item's, the marks replaced by null, their columns typed.
+    pub m: String,
+    /// What is left to remark then.
+    pub doubts: Vec<Doubt>,
+}
+
+impl From<Vec<NavItem>> for Listed {
+    fn from(items: Vec<NavItem>) -> Self {
+        Self {
+            items,
+            ..Self::default()
+        }
+    }
+}
+
+impl Listed {
+    fn add(&mut self, f: Finished) {
+        let place = self.items.len();
+        self.items.push(f.item);
+        self.doubts.extend(f.doubts.into_iter().map(|d| (place, d)));
+        self.blanked.extend(f.blank.map(|b| (place, b)));
+    }
+
+    /// The items of `more` after these.
+    fn append(&mut self, mut more: Listed) {
+        let first = self.items.len();
+        self.items.append(&mut more.items);
+        self.doubts
+            .extend(more.doubts.into_iter().map(|(i, d)| (first + i, d)));
+        self.blanked
+            .extend(more.blanked.into_iter().map(|(i, b)| (first + i, b)));
+    }
+
+    /// The first `n` items.
+    fn truncate(&mut self, n: usize) {
+        self.items.truncate(n);
+        self.doubts.retain(|(i, _)| *i < n);
+        self.blanked.retain(|(i, _)| *i < n);
+    }
+}
+
+/// Most rows of a text file checked against the types detected from its first ones.
+pub const CHECKED_ROWS: usize = 100_000;
+/// The same for files appended, which are read whole.
+const CHECKED_APPENDED: usize = 5_000;
+/// The same for an item of a workbook, whose first rows are read apart from the rest.
+const CHECKED_WORKBOOK: usize = 5_000;
 
 /// One item of a source.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +242,12 @@ struct Draft {
     kind: &'static str,
     steps: Vec<(String, String)>,
     hidden: bool,
+    /// The columns of lists its last step removes, so that it loads.
+    left_out: Vec<String>,
+    /// The lines of a text file above its table, the first and how many.
+    skipped: Option<(String, usize)>,
+    /// The first line of a file lined up with spaces and the columns it is cut into.
+    cut: Option<(String, usize)>,
 }
 
 /// The items of the source at `path` (a file, or a folder for [`NavKind::Folder`]); file access
@@ -160,30 +258,37 @@ pub fn navigate(
     opts: &SourceOptions,
     nav: &NavOptions,
 ) -> Result<Vec<NavItem>, Error> {
+    list(kind, path, opts, nav).map(|l| l.items)
+}
+
+/// [`navigate`], with the remarks on what text files hold.
+pub fn list(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
     let (path, opts, nav) = (path.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || run(kind, &path, &opts, &nav))
 }
 
-fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
-    let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
+fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
     let drafts = match kind {
         NavKind::Excel => excel(path, opts)?,
         NavKind::Csv => vec![csv(path, opts, nav)?],
         NavKind::Json => json(path, opts)?,
-        NavKind::Folder => folder(path, opts, nav)?,
+        NavKind::Folder => return folder(path, opts, nav),
         NavKind::Xml => xml(path, opts)?,
         NavKind::Pdf => pdf(path, opts)?,
+        NavKind::Zip => return archive::list(path, opts, nav),
         NavKind::Access => {
             // the file types its columns: no detected-type step
             let typed = NavOptions {
                 no_types: true,
                 ..nav.clone()
             };
-            return Ok(access(path, opts)?
-                .into_iter()
-                .take(MAX_ITEMS)
-                .map(|d| finish(d, opts, &typed, culture))
-                .collect());
+            return Ok(Listed::from(
+                access(path, opts)?
+                    .into_iter()
+                    .take(MAX_ITEMS)
+                    .map(|d| finish(d, opts, &typed))
+                    .collect::<Vec<_>>(),
+            ));
         }
         NavKind::Sqlite => {
             // the declared columns type it: no detected-type step
@@ -191,11 +296,13 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
                 no_types: true,
                 ..nav.clone()
             };
-            return Ok(sqlite(path, opts)?
-                .into_iter()
-                .take(MAX_ITEMS)
-                .map(|d| finish(d, opts, &typed, culture))
-                .collect());
+            return Ok(Listed::from(
+                sqlite(path, opts)?
+                    .into_iter()
+                    .take(MAX_ITEMS)
+                    .map(|d| finish(d, opts, &typed))
+                    .collect::<Vec<_>>(),
+            ));
         }
         NavKind::DuckDb => {
             // the file types its columns: no detected-type step
@@ -203,32 +310,47 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
                 no_types: true,
                 ..nav.clone()
             };
-            return Ok(duckdb(path, opts)?
-                .into_iter()
-                .take(MAX_ITEMS)
-                .map(|d| finish(d, opts, &typed, culture))
-                .collect());
+            return Ok(Listed::from(
+                duckdb(path, opts)?
+                    .into_iter()
+                    .take(MAX_ITEMS)
+                    .map(|d| finish(d, opts, &typed))
+                    .collect::<Vec<_>>(),
+            ));
         }
         NavKind::Parquet => {
             // the file types its columns: no detected-type step
-            let draft = Draft {
-                name: stem(path),
-                kind: "File",
-                steps: vec![("Source".into(), format!("Parquet.Document({})", contents(path)))],
-                hidden: false,
-            };
+            let draft = parquet_draft(&contents(path), stem(path));
             let typed = NavOptions {
                 no_types: true,
                 ..nav.clone()
             };
-            return Ok(vec![finish(draft, opts, &typed, culture)]);
+            return Ok(Listed::from(vec![finish(draft, opts, &typed)]));
         }
     };
-    Ok(drafts
-        .into_iter()
-        .take(MAX_ITEMS)
-        .map(|d| finish(d, opts, nav, culture))
-        .collect())
+    Ok(finished(drafts, opts, nav))
+}
+
+/// The items of `drafts`, each finished.
+fn finished(drafts: Vec<Draft>, opts: &SourceOptions, nav: &NavOptions) -> Listed {
+    let mut out = Listed::default();
+    for d in drafts.into_iter().take(MAX_ITEMS) {
+        out.add(finish_checked(d, opts, nav));
+    }
+    out
+}
+
+/// The item of a Parquet file.
+fn parquet_draft(binary: &str, name: String) -> Draft {
+    Draft {
+        name,
+        kind: "File",
+        steps: vec![("Source".into(), format!("Parquet.Document({binary})"))],
+        hidden: false,
+        left_out: Vec::new(),
+        skipped: None,
+        cut: None,
+    }
 }
 
 /// Evaluates `expr` to a value (no shared queries).
@@ -248,7 +370,7 @@ fn value_with_hint(expr: &str, opts: &SourceOptions, hint: Option<usize>) -> Res
         Err(Flow::Fatal(e)) => Err(e),
         Err(Flow::Err(e)) => Err(Error::Evaluation {
             reason: e.reason.clone(),
-            message: e.message.clone(),
+            message: e.told(),
         }),
     }
 }
@@ -265,79 +387,708 @@ fn let_text(steps: &[(String, String)], last: &str) -> String {
     format!("let\n{}\nin\n    {last}", body.join(",\n"))
 }
 
+/// The query of the first `rows` rows of the step `last`.
+fn head(steps: &[(String, String)], last: &str, rows: usize) -> String {
+    let mut s = steps.to_vec();
+    s.push(("__bicraft_head".into(), format!("Table.FirstN({last}, {rows})")));
+    let_text(&s, "__bicraft_head")
+}
+
+/// The first `rows` rows of the step `last`. Those of files of an archive too large to be held are the first
+/// the load reads.
+fn first_rows(
+    steps: &[(String, String)],
+    last: &str,
+    rows: usize,
+    opts: &SourceOptions,
+) -> Result<TableData, Error> {
+    let read = super::evaluate(&head(steps, last, rows), opts);
+    if !matches!(read, Err(Error::LimitExceeded(_)))
+        || !steps.iter().any(|(_, e)| e.contains("Binary.Range("))
+    {
+        return read;
+    }
+    let mut first: Vec<ColumnData> = Vec::new();
+    let mut enough = false;
+    let mut sink = |t: TableData, _: &[usize], restart: bool| -> Result<(), Error> {
+        if restart {
+            first = t
+                .columns()
+                .iter()
+                .map(|c| ColumnData {
+                    values: Vec::new(),
+                    ..c.clone()
+                })
+                .collect();
+        }
+        for (c, more) in first.iter_mut().zip(t.columns()) {
+            let left = rows.saturating_sub(c.values.len());
+            c.values.extend(more.values.iter().take(left).cloned());
+        }
+        enough = first.iter().all(|c| c.values.len() >= rows);
+        match enough {
+            true => Err(Error::LimitExceeded("enough rows".into())),
+            false => Ok(()),
+        }
+    };
+    match super::load_m_streamed_counting(&let_text(steps, last), opts, &mut sink) {
+        Err(e) if !enough => Err(e),
+        _ => TableData::new(first),
+    }
+}
+
 /// The item's query with its type step (when types are detected and the query loads).
-fn finish(d: Draft, opts: &SourceOptions, nav: &NavOptions, culture: Culture) -> NavItem {
+fn finish(d: Draft, opts: &SourceOptions, nav: &NavOptions) -> NavItem {
+    finish_checked(d, opts, nav).item
+}
+
+/// [`finish`], with the remarks on the texts of a text file or a workbook.
+fn finish_checked(d: Draft, opts: &SourceOptions, nav: &NavOptions) -> Finished {
+    let culture = nav.culture(opts);
     let last = d.steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
     let plain = let_text(&d.steps, &last);
-    let head = |steps: &[(String, String)], last: &str| {
-        let mut s = steps.to_vec();
-        s.push((
-            "__bicraft_head".into(),
-            format!("Table.FirstN({last}, {})", entered::DETECT_ROWS),
-        ));
-        let_text(&s, "__bicraft_head")
-    };
+    let calls = |f: &str| d.steps.iter().any(|(_, e)| e.contains(f));
+    let text_file = calls("Csv.Document(");
+    let workbook = d.steps.iter().any(|(_, e)| e.starts_with("Excel.Workbook("));
+    let checked = text_file || calls("Json.Document(") || calls("Xml.Tables(");
+    let skipped = d.skipped.iter().map(|(line, n)| Doubt::skipped(line, *n));
+    let cut = d.cut.iter().map(|(line, n)| Doubt::cut(line, *n));
+    let mut doubts: Vec<Doubt> = skipped
+        .chain(cut)
+        .chain(d.left_out.iter().map(|c| Doubt::nested(c)))
+        .collect();
     let mut item = NavItem {
-        name: d.name,
+        name: d.name.clone(),
         kind: d.kind.to_string(),
         m: plain,
         hidden: d.hidden,
         error: None,
     };
-    let data: TableData = match super::evaluate(&head(&d.steps, &last), opts) {
+    let data: TableData = match first_rows(&d.steps, &last, entered::DETECT_ROWS, opts) {
         Ok(data) => data,
         Err(e) => {
             item.error = Some(e.to_string());
-            return item;
+            return (item, Vec::new()).into();
         }
     };
+    if workbook && data.columns().is_empty() {
+        item.error = Some(match d.kind {
+            "Sheet" => "the sheet is empty".into(),
+            _ => "the range is empty".into(),
+        });
+        return (item, doubts).into();
+    }
     if nav.no_types {
-        return item;
+        return (item, doubts).into();
     }
-    let mut columns = Vec::with_capacity(data.columns().len());
-    for (i, c) in data.columns().iter().enumerate() {
-        let ty = entered::infer_column(c.data_type, data.date_kind(i), &c.values, culture)
-            .unwrap_or(EnteredType::Text);
-        columns.push((c.name.clone(), ty));
-    }
+    let mut columns = typed_columns(&data, culture, text_file);
     if columns.is_empty() {
-        return item;
+        return (item, doubts).into();
     }
-    let mut steps = d.steps;
+    // more rows of a file than those types are detected from: a local file's, those already
+    // read of one behind a connector
+    let start = |columns: &[Typed]| Check {
+        quoted: !text_file,
+        ..Check::new(columns, culture)
+    };
+    let mut check = start(&columns);
+    if checked || workbook {
+        let local = opts.connectors.is_empty();
+        // a workbook's first rows are read once, each cell with its own type: a loaded column of numbers
+        // and a text among them (a total's label, `n/a`) holds texts only
+        let sheet = if !workbook || data.row_count() < entered::DETECT_ROWS {
+            None
+        } else {
+            value_of(&head(&d.steps, &last, CHECKED_WORKBOOK), opts).ok()
+        };
+        let read = |check: &mut Check| {
+            if workbook {
+                match &sheet {
+                    Some((_, Value::Table(t))) => check.add_cells(t),
+                    _ => check.add(&data),
+                }
+                return true;
+            }
+            if !local {
+                return false;
+            }
+            let rows = match item.kind.as_str() {
+                "Combined" => CHECKED_APPENDED,
+                // a workbook's texts are looked for in its first rows only
+                _ if workbook => CHECKED_WORKBOOK,
+                _ => return check.stream(&item.m, opts),
+            };
+            first_rows(&d.steps, &last, rows, opts)
+                .map(|t| check.add(&t))
+                .is_ok()
+        };
+        // the columns whose later rows are of another type are read again as that one
+        for _ in 0..CHECKS {
+            if workbook && data.row_count() < entered::DETECT_ROWS {
+                check.add(&data);
+            } else if !read(&mut check) {
+                check = start(&columns);
+                check.add(&data);
+                break;
+            }
+            let Some(better) = check.retyped(culture) else {
+                break;
+            };
+            columns = better;
+            check = start(&columns);
+        }
+        if check.rows == 0 {
+            read(&mut check);
+        }
+        if workbook && local && data.row_count() >= entered::DETECT_ROWS {
+            decimals_after(&mut columns, &d, opts);
+        }
+    }
+    let watches = settled(&mut columns, check.columns);
+    let named = match &nav.culture {
+        Some(c) => format!(", {}", m_literal(c)),
+        None => String::new(),
+    };
+    let steps = type_steps(d.steps.clone(), &columns, &named, None);
+    // the detected types must read the first rows; else the query stays untyped
+    let last = |steps: &[(String, String)]| steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+    let loads =
+        |steps: &[(String, String)]| first_rows(steps, &last(steps), entered::DETECT_ROWS, opts).is_ok();
+    if !loads(&steps) {
+        return (item, doubts).into();
+    }
+    item.m = let_text(&steps, &last(&steps));
+    let told = nav.culture.is_some();
+    let mut blank = None;
+    if watches.iter().any(|w| !w.marks().is_empty()) {
+        let steps = type_steps(d.steps, &columns, &named, Some(&watches));
+        // texts that only look like the numbers beside them are told by their errors
+        let mixed = columns.iter().any(|c| c.mixed);
+        let first = |s: &[(String, String)]| head(s, &last(s), entered::DETECT_ROWS);
+        let clean = || {
+            super::load_m_counting_errors(&first(&steps), opts)
+                .is_ok_and(|(_, errors)| errors.iter().zip(&columns).all(|(n, c)| *n == 0 || !c.mixed))
+        };
+        if loads(&steps) && (!mixed || clean()) {
+            let of = |(w, c): (&Watch, &Typed)| match c.mixed {
+                true => w.clone().of_text(),
+                false => w.clone().without_marks(),
+            };
+            let watches = watches.iter().zip(&columns).map(of).collect();
+            let mut doubts = doubts.clone();
+            doubts.extend(textforms::doubts(watches, told));
+            blank = Some(Blanked {
+                m: let_text(&steps, &last(&steps)),
+                doubts,
+            });
+        }
+    }
+    doubts.extend(remarks_of(&columns, watches, told));
+    Finished { item, doubts, blank }
+}
+
+/// An item with its remarks, and its query that makes blank the marks for a missing value.
+struct Finished {
+    item: NavItem,
+    doubts: Vec<Doubt>,
+    blank: Option<Blanked>,
+}
+
+impl From<(NavItem, Vec<Doubt>)> for Finished {
+    fn from((item, doubts): (NavItem, Vec<Doubt>)) -> Self {
+        Self {
+            item,
+            doubts,
+            blank: None,
+        }
+    }
+}
+
+/// A column as the type step of an item gives it.
+#[derive(Debug, Clone, PartialEq)]
+struct Typed {
+    name: String,
+    ty: EnteredType,
+    /// Marks for a missing value stand among the values its type was found from: the column is text
+    /// unless the query makes them blank.
+    marked: bool,
+    /// The characters a step replaces before the type step ([`entered::cleaned`]).
+    chars: Vec<char>,
+    /// The source has numbers and texts in it: the numbers are read here as texts of no culture.
+    mixed: bool,
+}
+
+/// The columns of `data`, an item's first rows, with the types found.
+fn typed_columns(data: &TableData, culture: &str, text_file: bool) -> Vec<Typed> {
+    let mut out = Vec::with_capacity(data.columns().len());
+    for (i, c) in data.columns().iter().enumerate() {
+        let mut column = Typed {
+            name: c.name.clone(),
+            ty: entered::infer_column(c.data_type, data.date_kind(i), &c.values, culture)
+                .unwrap_or(EnteredType::Text),
+            marked: false,
+            chars: Vec::new(),
+            mixed: false,
+        };
+        let texts = || {
+            c.values.iter().filter_map(|v| match v {
+                CellValue::Text(t) if !t.trim().is_empty() => Some(t.as_str()),
+                _ => None,
+            })
+        };
+        if column.ty == EnteredType::Text && c.data_type == DataType::String {
+            let values: Vec<&str> = texts().filter(|t| !textforms::missing(t)).collect();
+            let found = entered::infer_text_column(&values, culture);
+            if found != EnteredType::Text {
+                (column.ty, column.marked) = (found, true);
+            } else if let Some((ty, chars)) = entered::infer_cleaned(&values, culture) {
+                (column.ty, column.chars) = (ty, chars);
+                column.marked = texts().any(textforms::missing);
+            } else if !text_file && values.len() < texts().count() {
+                column.ty = entered::infer_text_column(&values, "");
+                column.marked = column.ty != EnteredType::Text;
+                column.mixed = column.marked;
+            }
+        }
+        // `"01"` of a source that has numbers too is a code
+        if !text_file && column.ty == EnteredType::Whole && texts().any(|t| textforms::zero_first(t.trim())) {
+            (column.ty, column.marked) = (EnteredType::Text, false);
+        }
+        out.push(column);
+    }
+    out
+}
+
+/// A column that would lose a text by its marks being made blank or its characters replaced is text
+/// after all.
+fn settled(columns: &mut [Typed], watches: Vec<Watch>) -> Vec<Watch> {
+    let of = |(c, w): (&mut Typed, Watch)| {
+        if (c.marked || !c.chars.is_empty()) && !w.is_sound() {
+            c.ty = EnteredType::Text;
+            c.marked = false;
+            c.chars.clear();
+            return w.of_text();
+        }
+        w
+    };
+    columns.iter_mut().zip(watches).map(of).collect()
+}
+
+/// The remarks on `columns`: a column kept as text for its marks has that one only.
+fn remarks_of(columns: &[Typed], watches: Vec<Watch>, told: bool) -> Vec<Doubt> {
+    let (kept, others): (Vec<_>, Vec<_>) = columns.iter().zip(watches).partition(|(c, _)| c.marked);
+    let mut out: Vec<Doubt> = kept.iter().filter_map(|(c, w)| w.kept(c.ty.name())).collect();
+    out.extend(textforms::doubts(
+        others.into_iter().map(|(_, w)| w).collect(),
+        told,
+    ));
+    out
+}
+
+/// `steps`, then those giving `columns` their types; `marks`: the marks made blank first, met by these.
+fn type_steps(
+    mut steps: Vec<(String, String)>,
+    columns: &[Typed],
+    culture: &str,
+    marks: Option<&[Watch]>,
+) -> Vec<(String, String)> {
+    let mut replace = |old: &str, new: &str, by: &str, names: &[&str]| {
+        let last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+        let call = format!(
+            "Table.ReplaceValue({last}, {}, {new}, Replacer.{by}, {})",
+            m_visible(old),
+            text_list(names.iter().copied())
+        );
+        // named as the editor names them: Replaced Value, Replaced Value1
+        let taken = steps
+            .iter()
+            .filter(|(n, _)| n.starts_with("#\"Replaced Value"))
+            .count();
+        let n = if taken == 0 {
+            String::new()
+        } else {
+            taken.to_string()
+        };
+        steps.push((format!("#\"Replaced Value{n}\""), call));
+    };
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for w in marks.unwrap_or_default() {
+        for m in w.marks() {
+            match groups.iter_mut().find(|(old, _)| old == m) {
+                Some((_, names)) => names.push(w.name()),
+                None => groups.push((m, vec![w.name()])),
+            }
+        }
+    }
+    for (old, names) in &groups {
+        replace(old, "null", "ReplaceValue", names);
+    }
+    let kept = |c: &Typed| c.marked && marks.is_none();
+    let mut chars: Vec<char> = columns.iter().flat_map(|c| c.chars.iter().copied()).collect();
+    chars.sort_unstable();
+    chars.dedup();
+    for ch in chars {
+        let of = columns.iter().filter(|c| !kept(c) && c.chars.contains(&ch));
+        let names: Vec<&str> = of.map(|c| c.name.as_str()).collect();
+        if !names.is_empty() {
+            let new = m_literal(entered::replacement(ch));
+            replace(&ch.to_string(), &new, "ReplaceText", &names);
+        }
+    }
+    let types: Vec<(String, EnteredType)> = columns
+        .iter()
+        .map(|c| (c.name.clone(), if kept(c) { EnteredType::Text } else { c.ty }))
+        .collect();
+    let last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
     steps.push((
         "#\"Changed Type\"".into(),
         format!(
-            "Table.TransformColumnTypes({last},{})",
-            entered::type_list(&columns)
+            "Table.TransformColumnTypes({last},{}{culture})",
+            entered::type_list(&types)
         ),
     ));
-    // the detected types must read the first rows; else the query stays untyped
-    if super::evaluate(&head(&steps, "#\"Changed Type\""), opts).is_ok() {
-        item.m = let_text(&steps, "#\"Changed Type\"");
+    steps
+}
+
+/// `s` as an M literal whose spaces other than the plain one can be seen.
+fn m_visible(s: &str) -> String {
+    let hidden = |c: char| c != ' ' && c.is_whitespace() || c == '\u{2212}';
+    let mut out = m_literal(s);
+    for c in s.chars().filter(|c| hidden(*c) && !c.is_control()) {
+        out = out.replace(c, &format!("#({:04X})", u32::from(c)));
     }
-    item
+    out
+}
+
+/// Makes the columns of whole numbers of a workbook's item decimal when its sheet has numbers that are not
+/// whole past the first rows, which the type would round.
+fn decimals_after(columns: &mut [Typed], d: &Draft, opts: &SourceOptions) {
+    let file = d.steps.first().and_then(|(_, source)| {
+        let book = source.strip_prefix("Excel.Workbook(")?;
+        book.strip_suffix(", null, true)")
+    });
+    let Some((mut interp, file)) = file.and_then(|f| value_of(f, opts).ok()) else {
+        return;
+    };
+    for i in super::lib::source::fractions(&mut interp, &file, &d.name, d.kind) {
+        if let Some(c) = columns.get_mut(i).filter(|c| c.ty == EnteredType::Whole) {
+            c.ty = EnteredType::Number;
+        }
+    }
+}
+
+/// The remarks on the text columns of `data`, which a type step of the culture `culture` reads as
+/// `types` (one per column, in order).
+pub fn remarks(data: &TableData, types: &[(String, EnteredType)], culture: &str) -> Vec<Doubt> {
+    let mut columns: Vec<Typed> = typed_columns(data, culture, true);
+    for (c, (_, ty)) in columns.iter_mut().zip(types) {
+        // the step given makes nothing blank and replaces nothing
+        c.marked &= *ty == EnteredType::Text;
+        c.chars.clear();
+        if !c.marked {
+            c.ty = *ty;
+        }
+    }
+    let mut check = Check::new(&columns, culture);
+    check.add(data);
+    let watches = settled(&mut columns, check.columns);
+    remarks_of(&columns, watches, false)
+}
+
+/// Most times the types of a file's columns are checked and changed.
+const CHECKS: usize = 3;
+
+/// What the texts of a column say of a type detected from fewer rows.
+#[derive(Default)]
+struct Seen {
+    rows: usize,
+    /// The first texts of a column that had none in the rows types are detected from.
+    late: Vec<CellValue>,
+    /// It has a text in those rows.
+    early: bool,
+    /// It has a mark for a missing value there.
+    marked: bool,
+    fraction: bool,
+    code: bool,
+}
+
+impl Seen {
+    /// The next row's value of a column of type `ty`; `decimal`: the culture's separator; `quoted`: the
+    /// source writes its numbers otherwise than its texts.
+    fn add(&mut self, v: &CellValue, ty: EnteredType, decimal: char, quoted: bool) {
+        self.rows += 1;
+        let text = match v {
+            CellValue::Null => return,
+            CellValue::Text(t) if t.trim().is_empty() => return,
+            CellValue::Text(t) if textforms::missing(t) => {
+                self.marked |= self.rows <= entered::DETECT_ROWS;
+                return;
+            }
+            CellValue::Text(t) => Some(t.trim()),
+            _ => None,
+        };
+        match ty {
+            EnteredType::Text if self.late.is_empty() && self.rows <= entered::DETECT_ROWS => {
+                self.early = true;
+            }
+            EnteredType::Text if !self.early && self.late.len() < entered::DETECT_ROWS => {
+                self.late.push(match text {
+                    Some(t) => CellValue::Text(t.to_string()),
+                    None => v.clone(),
+                });
+            }
+            EnteredType::Whole => match (v, text) {
+                (CellValue::Real(x), _) => self.fraction |= x.fract() != 0.0,
+                (_, Some(t)) if quoted && textforms::zero_first(t) => self.code = true,
+                (_, Some(t)) if !t.bytes().all(|b| b.is_ascii_digit()) => {
+                    self.fraction |= t.contains(decimal);
+                    self.code |= is_code(t);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn better(&self, ty: EnteredType, culture: &str) -> EnteredType {
+        match ty {
+            EnteredType::Text if !self.late.is_empty() => {
+                // (values of several types stay texts)
+                let all = |is: fn(&CellValue) -> bool| self.late.iter().all(is);
+                let of = if all(|v| matches!(v, CellValue::Text(_))) {
+                    DataType::String
+                } else if all(|v| matches!(v, CellValue::Int(_) | CellValue::Real(_))) {
+                    DataType::Double
+                } else if all(|v| matches!(v, CellValue::DateTime(_))) {
+                    DataType::DateTime
+                } else if all(|v| matches!(v, CellValue::Bool(_))) {
+                    DataType::Boolean
+                } else {
+                    return ty;
+                };
+                entered::infer_column(of, None, &self.late, culture).unwrap_or(ty)
+            }
+            EnteredType::Whole if self.code => EnteredType::Text,
+            EnteredType::Whole if self.fraction => EnteredType::Number,
+            _ => ty,
+        }
+    }
+}
+
+/// Whether `t` is a code, not a number nor a mark for a missing one: digits with letters, `-`, `/` or
+/// `_` among them (`2A`, `75-01`; not `-5`, `1e5`, `<5` nor `n/a`).
+fn is_code(t: &str) -> bool {
+    let (mut digit, mut other) = (false, false);
+    for (i, b) in t.bytes().enumerate() {
+        match b {
+            b'0'..=b'9' => digit = true,
+            b'-' if i == 0 => {}
+            b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'/' | b'_' => other = true,
+            _ => return false,
+        }
+    }
+    digit && other && cv::parse_double(t, '.').is_none()
+}
+
+/// Reads the texts of a file's columns as its type step will.
+struct Check {
+    columns: Vec<Watch>,
+    /// What each column's texts say of its type.
+    seen: Vec<Seen>,
+    types: Vec<Typed>,
+    info: CultureInfo,
+    /// The invariant culture ([`Typed::mixed`]).
+    plain: CultureInfo,
+    decimal: char,
+    /// See [`Seen::add`].
+    quoted: bool,
+    rows: usize,
+}
+
+impl Check {
+    fn new(columns: &[Typed], culture: &str) -> Self {
+        let forms = Culture::from_name(culture);
+        let of = |c: &Typed| if c.mixed { Culture::INVARIANT } else { forms };
+        let watch = |c: &Typed| Watch::new(&c.name, c.ty.data_type(), of(c));
+        Self {
+            columns: columns.iter().map(watch).collect(),
+            seen: columns.iter().map(|_| Seen::default()).collect(),
+            types: columns.to_vec(),
+            info: CultureInfo::from_name(culture),
+            plain: CultureInfo::from_name(""),
+            decimal: forms.decimal_separator,
+            quoted: false,
+            rows: 0,
+        }
+    }
+
+    fn add(&mut self, t: &TableData) {
+        self.rows = self.rows.saturating_add(t.row_count());
+        for (i, c) in t.columns().iter().enumerate() {
+            for v in &c.values {
+                self.cell(i, v, false);
+            }
+        }
+    }
+
+    /// [`Check::add`] of a table of cells that keep their own types.
+    fn add_cells(&mut self, t: &Table) {
+        self.rows = self.rows.saturating_add(t.rows.len());
+        for row in &t.rows {
+            for (i, v) in row.iter().enumerate() {
+                let v = match v {
+                    Value::Text(t) => CellValue::Text(t.to_string()),
+                    Value::Number(n) => CellValue::Real(n.f()),
+                    Value::Logical(b) => CellValue::Bool(*b),
+                    Value::DateTime(t) => CellValue::DateTime(super::convert::ticks_to_days(*t)),
+                    _ => CellValue::Null,
+                };
+                self.cell(i, &v, true);
+            }
+        }
+    }
+
+    /// The next value of the column at `i`; `own`: with the type its cell has, so that a text is one the
+    /// type step reads in its culture, whatever [`Typed::mixed`] says of numbers made texts.
+    fn cell(&mut self, i: usize, v: &CellValue, own: bool) {
+        let columns = (self.columns.get_mut(i), self.seen.get_mut(i), self.types.get(i));
+        let (Some(w), Some(seen), Some(Typed { ty, chars, mixed, .. })) = columns else {
+            return;
+        };
+        let text = match v {
+            CellValue::Text(t) => Some(t.as_str()),
+            _ => None,
+        };
+        seen.add(v, *ty, self.decimal, self.quoted);
+        let culture = if *mixed && !own { &self.plain } else { &self.info };
+        w.add(text, |t| {
+            entered::converted(&entered::cleaned(t, chars), *ty, culture)
+        });
+    }
+
+    /// The types of the columns with those the rows read ask for, when one differs: a column blank in
+    /// the rows types are detected from gets that of its first values, whole numbers followed by
+    /// decimals are numbers, and codes that began as whole numbers (`2`, then `2A`) are texts.
+    fn retyped(&self, culture: &str) -> Option<Vec<Typed>> {
+        let mut changed = false;
+        let mut one = |(seen, c): (&Seen, &Typed)| {
+            let ty = seen.better(c.ty, culture);
+            if ty == c.ty {
+                return c.clone();
+            }
+            changed = true;
+            let text = ty == EnteredType::Text;
+            Typed {
+                name: c.name.clone(),
+                ty,
+                marked: !text && (c.marked || seen.marked),
+                chars: if text { Vec::new() } else { c.chars.clone() },
+                mixed: c.mixed,
+            }
+        };
+        let all: Vec<_> = self.seen.iter().zip(&self.types).map(&mut one).collect();
+        changed.then_some(all)
+    }
+
+    /// The first [`CHECKED_ROWS`] rows, or a few more, of the untyped query `m`, block by block;
+    /// `false`: not read.
+    fn stream(&mut self, m: &str, opts: &SourceOptions) -> bool {
+        let mut enough = false;
+        let mut sink = |t: TableData, _: &[usize], restart: bool| -> Result<(), Error> {
+            if restart {
+                self.rows = 0;
+            }
+            self.add(&t);
+            if self.rows >= CHECKED_ROWS {
+                enough = true;
+                return Err(Error::LimitExceeded("enough rows".into()));
+            }
+            Ok(())
+        };
+        let read = super::load_m_streamed_counting(m, opts, &mut sink);
+        read.is_ok() || enough
+    }
+}
+
+/// The path of a file compressed with gzip without its `.gz`; another path as it is.
+fn unzipped(path: &str) -> &str {
+    let at = path.len().saturating_sub(3);
+    match (path.get(..at), path.get(at..)) {
+        (Some(inner), Some(end)) if end.eq_ignore_ascii_case(".gz") => inner,
+        _ => path,
+    }
 }
 
 fn contents(path: &str) -> String {
-    format!("File.Contents({})", m_literal(path))
+    let file = format!("File.Contents({})", m_literal(path));
+    if unzipped(path).len() < path.len() {
+        format!("Binary.Decompress({file}, Compression.GZip)")
+    } else {
+        file
+    }
 }
 
-/// Whether a first row reads as headers: some text, and no number among its values.
+/// Whether a first row reads as headers: some text, and no number among its values but years in order
+/// (`Country,2019,2020,2021`).
 fn header_row<'a>(cells: impl IntoIterator<Item = Option<&'a str>>) -> bool {
-    let mut any = false;
+    let (mut any, mut years, mut others, mut last) = (false, 0usize, false, None);
     for c in cells {
-        match c {
-            Some(t) if !t.trim().is_empty() => {
-                if cv::parse_double(t.trim(), '.').is_some() || cv::parse_double(t.trim(), ',').is_some() {
-                    return false;
-                }
-                any = true;
+        match c.map(str::trim) {
+            Some("") => {}
+            Some(t) if cv::parse_double(t, '.').is_some() || cv::parse_double(t, ',').is_some() => {
+                let year = t
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|y| t.len() == 4 && (1500..2200).contains(y));
+                let rising = year.is_some() && last.is_none_or(|l| year > Some(l));
+                others |= !rising;
+                years += 1;
+                last = year;
             }
-            Some(_) => {}
+            Some(_) => any = true,
             None => return false,
         }
     }
-    any
+    any && !others && years != 1
+}
+
+/// The cells of a row that hold something.
+fn filled(row: &[Value]) -> usize {
+    row.iter().filter(|v| !v.is_null()).count()
+}
+
+/// Whether a sheet's first row stands above its headers, as a title or the names of groups of
+/// columns (a merged cell's value is in its first cell only) do: at most half as many cells filled
+/// as in a second row of three or more.
+fn above_headers(first: &[Value], second: &[Value]) -> bool {
+    let under = filled(second);
+    under > 2 && filled(first) * 2 <= under
+}
+
+/// Rows read to find what comes under a title and its blank rows.
+const TITLE_ROWS: usize = 20;
+
+/// Whether a sheet's first row is a title set apart by blank rows: one cell, then a blank row, then
+/// a row of several cells.
+fn title_over_blank(
+    steps: &[(String, String)],
+    last: &str,
+    (first, second): (&[Value], &[Value]),
+    opts: &SourceOptions,
+) -> bool {
+    if filled(first) != 1 || filled(second) != 0 {
+        return false;
+    }
+    let mut steps = steps.to_vec();
+    steps.push((
+        "__bicraft_head".into(),
+        format!("Table.FirstN({last}, {TITLE_ROWS})"),
+    ));
+    let Ok((_, Value::Table(t))) = value_of(&let_text(&steps, "__bicraft_head"), opts) else {
+        return false;
+    };
+    let under = t.rows.iter().skip(2).map(|r| filled(r)).find(|n| *n > 0);
+    under.is_some_and(|n| n > 1)
 }
 
 fn promoted(steps: &mut Vec<(String, String)>) {
@@ -353,7 +1104,11 @@ fn step_name(item: &str, kind: &str) -> String {
 }
 
 fn excel(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
-    workbook_drafts(format!("Excel.Workbook({}, null, true)", contents(path)), opts)
+    workbook_drafts(workbook_source(&contents(path)), opts)
+}
+
+fn workbook_source(binary: &str) -> String {
+    format!("Excel.Workbook({binary}, null, true)")
 }
 
 /// The items of the workbook `source` (an M expression whose value is `Excel.Workbook`'s
@@ -386,6 +1141,10 @@ fn workbook_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, E
             _ => continue,
         };
         let hidden = matches!(row.get(ch), Some(Value::Logical(true)));
+        // a name Excel keeps for itself (a filter's range)
+        if hidden && kind == "DefinedName" {
+            continue;
+        }
         let step = step_name(&item, kind);
         let mut steps = vec![
             ("Source".to_string(), source.clone()),
@@ -399,16 +1158,19 @@ fn workbook_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, E
             ),
         ];
         // a sheet's first row is its headers when it reads as one (a table has its own)
-        if kind == "Sheet"
+        if kind != "Table"
             && let Some(Value::Table(data)) = row.get(cd)
             && let Some(first) = data.rows.first()
-            && data.rows.len() > 1
+            && let Some(second) = data.rows.get(1)
+            && !above_headers(first, second)
+            && !title_over_blank(&steps, &step, (first, second), opts)
         {
             let texts: Vec<Option<String>> = first
                 .iter()
                 .map(|v| match v {
                     Value::Text(t) => Some(t.to_string()),
                     Value::Null => Some(String::new()),
+                    Value::Number(n) => Some(n.f().to_string()),
                     _ => None,
                 })
                 .collect();
@@ -421,6 +1183,9 @@ fn workbook_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, E
             kind,
             steps,
             hidden,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     Ok(out)
@@ -428,14 +1193,21 @@ fn workbook_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, E
 
 /// The source call of a PDF file, as the Navigator writes it (docs/formats/pdf.md).
 pub fn pdf_source(path: &str) -> String {
-    format!("Pdf.Tables({}, [Implementation=\"1.3\"])", contents(path))
+    pdf_call(&contents(path))
+}
+
+fn pdf_call(binary: &str) -> String {
+    format!("Pdf.Tables({binary}, [Implementation=\"1.3\"])")
 }
 
 /// The pages (`Page`) and the tables found in them (`Table`) of a PDF file, each
 /// `Source{[Id=…]}[Data]` in a step named after its id, its first row promoted when it reads as
 /// headers (docs/formats/pdf.md).
 fn pdf(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
-    let source = pdf_source(path);
+    pdf_drafts(pdf_source(path), opts)
+}
+
+fn pdf_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
     let (_, v) = value_with_hint(&source, opts, Some(2))?;
     let listed = || Error::UnsupportedSource("the PDF file did not list its pages".into());
     let Value::Table(t) = v else {
@@ -480,6 +1252,9 @@ fn pdf(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
             kind,
             steps,
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     Ok(out)
@@ -524,10 +1299,11 @@ pub fn script(function: &str, script: &str, opts: &SourceOptions) -> Result<Vec<
 
 /// The source call of an Access database file, as the Navigator writes it.
 pub fn access_source(path: &str) -> String {
-    format!(
-        "Access.Database({}, [CreateNavigationProperties=true])",
-        contents(path)
-    )
+    access_call(&contents(path))
+}
+
+fn access_call(binary: &str) -> String {
+    format!("Access.Database({binary}, [CreateNavigationProperties=true])")
 }
 
 /// The tables (`Table`) and saved queries (`View`) of an Access database, each with the
@@ -535,7 +1311,10 @@ pub fn access_source(path: &str) -> String {
 /// the other database Navigators, Access having no schemas). Only the catalog is read here:
 /// `Access.Database` reads a table when its `Data` is used, so each item's preview reads its own.
 fn access(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
-    let source = access_source(path);
+    access_drafts(access_source(path), opts)
+}
+
+fn access_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
     let (_, v) = value_of(&source, opts)?;
     let listed = || Error::UnsupportedSource("the Access database did not list its tables".into());
     let Value::Table(t) = v else {
@@ -567,6 +1346,9 @@ fn access(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
             kind,
             steps,
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     Ok(out)
@@ -576,10 +1358,12 @@ fn access(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
 /// first of [`super::sources::SQLITE_DRIVERS`] and the path (in braces when it holds `;`, `{` or
 /// `}`, a `}` doubled).
 pub fn sqlite_connection(path: &str) -> String {
-    let driver = super::sources::SQLITE_DRIVERS
-        .first()
-        .copied()
-        .unwrap_or("SQLite3 ODBC Driver");
+    file_connection(super::sources::SQLITE_DRIVERS, "SQLite3 ODBC Driver", path)
+}
+
+/// The ODBC connection string of the database file `path` for the first of `drivers`.
+fn file_connection(drivers: &[&str], fallback: &str, path: &str) -> String {
+    let driver = drivers.first().copied().unwrap_or(fallback);
     let database = if path.contains([';', '{', '}']) || path != path.trim() {
         format!("{{{}}}", path.replace('}', "}}"))
     } else {
@@ -634,6 +1418,9 @@ fn sqlite(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
             kind,
             steps,
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     Ok(out)
@@ -643,16 +1430,7 @@ fn sqlite(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
 /// first of [`super::sources::DUCKDB_DRIVERS`] and the path (in braces when it holds `;`, `{` or
 /// `}`, a `}` doubled).
 pub fn duckdb_connection(path: &str) -> String {
-    let driver = super::sources::DUCKDB_DRIVERS
-        .first()
-        .copied()
-        .unwrap_or("DuckDB Driver");
-    let database = if path.contains([';', '{', '}']) || path != path.trim() {
-        format!("{{{}}}", path.replace('}', "}}"))
-    } else {
-        path.to_string()
-    };
-    format!("driver={{{driver}}};database={database}")
+    file_connection(super::sources::DUCKDB_DRIVERS, "DuckDB Driver", path)
 }
 
 /// The source call of a DuckDB database file, as Desktop's ODBC Navigator writes it with
@@ -745,6 +1523,9 @@ fn duckdb(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
             kind,
             steps,
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     Ok(out)
@@ -753,75 +1534,123 @@ fn duckdb(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
 /// The start of a file's bytes (at most [`SNIFF_BYTES`]).
 fn head_bytes(path: &str, opts: &SourceOptions) -> Result<Vec<u8>, Error> {
     let (_, v) = value_of(&contents(path), opts)?;
-    bytes_head(&v)
+    bytes_head(&v, SNIFF_BYTES)
 }
 
-fn bytes_head(v: &Value) -> Result<Vec<u8>, Error> {
+fn bytes_head(v: &Value, most: usize) -> Result<Vec<u8>, Error> {
     let flow = |f: Flow| match f {
         Flow::Fatal(e) => e,
         Flow::Err(e) => Error::Evaluation {
             reason: e.reason.clone(),
-            message: e.message.clone(),
+            message: e.told(),
         },
     };
     // a file is read only as far as the sniffed bytes
     if let Value::Binary(bin) = v {
-        let (head, _) = bin.head(SNIFF_BYTES).map_err(flow)?;
+        let (head, _) = bin.head(most).map_err(flow)?;
         return Ok(head.to_vec());
     }
     let b = super::lib::misc::binary(v).map_err(flow)?;
-    Ok(b.get(..b.len().min(SNIFF_BYTES)).unwrap_or_default().to_vec())
+    Ok(b.get(..b.len().min(most)).unwrap_or_default().to_vec())
 }
 
-/// The delimiter of a first line: the most frequent of comma, semicolon, tab and pipe outside
-/// quotes (comma when none is there).
-fn sniff_delimiter(head: &str) -> char {
-    let line = head.lines().next().unwrap_or("");
-    let mut counts = [(',', 0usize), (';', 0), ('\t', 0), ('|', 0)];
-    let mut quoted = false;
-    for c in line.chars() {
-        if c == '"' {
-            quoted = !quoted;
-        } else if !quoted && let Some(e) = counts.iter_mut().find(|(d, _)| *d == c) {
-            e.1 += 1;
-        }
-    }
-    counts
-        .iter()
-        .filter(|(_, n)| *n > 0)
-        .max_by_key(|(_, n)| *n)
-        .map_or(',', |(d, _)| *d)
-}
-
-/// The code page of a text file: UTF-8 when its start decodes as UTF-8 (a character cut at the
-/// end aside), else Windows-1252.
-fn encoding(head: &[u8]) -> u32 {
-    match std::str::from_utf8(head) {
-        Ok(_) => 65001,
-        Err(e) if e.error_len().is_none() => 65001,
-        Err(_) => 1252,
-    }
-}
-
-fn csv_options(delimiter: char, code_page: u32) -> String {
+fn csv_options(delimiter: char, columns: Option<usize>, code_page: i64) -> String {
+    let columns = columns.map_or_else(String::new, |n| format!(" Columns={n},"));
+    let delimiter = match delimiter {
+        textforms::SPACES => String::new(),
+        d => d.to_string(),
+    };
     format!(
-        "[Delimiter={}, Encoding={code_page}, QuoteStyle=QuoteStyle.Csv]",
-        m_literal(&delimiter.to_string())
+        "[Delimiter={},{columns} Encoding={code_page}, QuoteStyle=QuoteStyle.Csv]",
+        m_literal(&delimiter)
     )
 }
 
-/// Whether the first line of delimited text reads as headers.
-fn csv_header(head: &str, delimiter: char) -> bool {
-    let line = head.lines().next().unwrap_or("");
-    let fields: Vec<&str> = line
-        .split(delimiter)
-        .map(|f| f.trim().trim_matches('"'))
+/// `text` without its first `n` lines.
+fn after_lines(text: &str, n: usize) -> &str {
+    let mut rest = text;
+    for _ in 0..n {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r);
+    }
+    rest
+}
+
+/// The first record of delimited text, when it reads as headers.
+fn csv_header(head: &str, delimiter: char) -> Option<Vec<String>> {
+    let (mut fields, mut quoted) = (vec![String::new()], false);
+    let mut chars = head.chars();
+    for c in chars.by_ref() {
+        match c {
+            '"' => quoted = !quoted,
+            '\n' if !quoted => break,
+            c if c == delimiter && !quoted => fields.push(String::new()),
+            c => {
+                if let Some(f) = fields.last_mut() {
+                    f.push(c);
+                }
+            }
+        }
+    }
+    if delimiter == textforms::SPACES {
+        let line = fields.concat();
+        fields = line.split_whitespace().map(str::to_string).collect();
+    }
+    // one field with runs of spaces is a line of columns lined up with them
+    let lined_up = matches!(fields.as_slice(), [one] if one.trim().contains("  "));
+    let header = header_row(fields.iter().map(|f| Some(f.as_str())));
+    (header && !lined_up && !chars.as_str().is_empty()).then_some(fields)
+}
+
+/// The names of `names` that a model would take for another of them, as it does not mind the case,
+/// each with one of its own.
+fn same_but_case(names: &[String]) -> Vec<(String, String)> {
+    let mut taken: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    let (mut exact, mut seen) = (HashSet::new(), HashSet::new());
+    let mut out = Vec::new();
+    for n in names {
+        // the same name again is renamed by the step that promotes the headers
+        if !exact.insert(n) || seen.insert(n.to_lowercase()) {
+            continue;
+        }
+        let other = (1..)
+            .map(|i| format!("{n}_{i}"))
+            .find(|o| taken.insert(o.to_lowercase()));
+        out.extend(other.map(|o| (n.clone(), o)));
+    }
+    out
+}
+
+fn rename_step(steps: &mut Vec<(String, String)>, names: &[String]) {
+    let pairs: Vec<String> = same_but_case(names)
+        .iter()
+        .map(|(a, b)| format!("{{{}, {}}}", m_literal(a), m_literal(b)))
         .collect();
-    header_row(fields.into_iter().map(Some)) && head.lines().nth(1).is_some()
+    let last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+    if !pairs.is_empty() {
+        steps.push((
+            "#\"Renamed Columns\"".into(),
+            format!("Table.RenameColumns({last}, {{{}}})", pairs.join(", ")),
+        ));
+    }
+}
+
+/// The code page and the characters of a text file's first bytes, and its delimiter.
+fn sniffed(head: &[u8], tab: bool, culture: &str, nav: &NavOptions) -> (i64, String, char) {
+    let code_page = nav.code_page.unwrap_or_else(|| codepage::sniff(head, culture));
+    let text = super::lib::misc::decode(head, Some(code_page as f64))
+        .unwrap_or_else(|_| String::from_utf8_lossy(head).into_owned());
+    let delimiter = nav.delimiter.unwrap_or_else(|| {
+        if tab && text.contains('\t') {
+            '\t'
+        } else {
+            textforms::delimiter(&text)
+        }
+    });
+    (code_page, text, delimiter)
 }
 
 fn stem(path: &str) -> String {
-    Path::new(path)
+    Path::new(unzipped(path))
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
@@ -831,52 +1660,428 @@ fn stem(path: &str) -> String {
 
 fn csv(path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Draft, Error> {
     let head = head_bytes(path, opts)?;
-    let tab = Path::new(path)
+    let tab = Path::new(unzipped(path))
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
-    Ok(csv_draft(&contents(path), &head, stem(path), tab, nav))
+    Ok(csv_draft(&contents(path), &head, stem(path), tab, (opts, nav)))
 }
 
 /// A text source read by `Csv.Document(binary, …)`, from the start of its bytes.
-fn csv_draft(binary: &str, head: &[u8], name: String, tab: bool, nav: &NavOptions) -> Draft {
-    let code_page = encoding(head);
-    let text = String::from_utf8_lossy(head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head)).into_owned();
-    let delimiter = nav
-        .delimiter
-        .unwrap_or_else(|| if tab { '\t' } else { sniff_delimiter(&text) });
-    let mut steps = vec![(
-        "Source".to_string(),
-        format!("Csv.Document({binary},{})", csv_options(delimiter, code_page)),
-    )];
-    if csv_header(&text, delimiter) {
-        promoted(&mut steps);
+fn csv_draft(
+    binary: &str,
+    head: &[u8],
+    name: String,
+    tab: bool,
+    (opts, nav): (&SourceOptions, &NavOptions),
+) -> Draft {
+    let (code_page, text, delimiter) = sniffed(head, tab, nav.culture(opts), nav);
+    if nav.delimiter.is_none()
+        && !textforms::cuts(&text, delimiter)
+        && let Some(found) = lined_up(binary, &text, head.len(), code_page, opts)
+    {
+        return lined_up_draft(binary, &text, name, code_page, &found);
     }
+    let start = textforms::start(&text, delimiter);
+    let options = csv_options(delimiter, start.columns, code_page);
+    let mut steps = vec![("Source".to_string(), format!("Csv.Document({binary},{options})"))];
+    if start.skip > 0 {
+        let step = format!("Table.Skip(Source, {})", start.skip);
+        steps.push(("#\"Removed Top Rows\"".into(), step));
+    }
+    if let Some(names) = csv_header(after_lines(&text, start.skip), delimiter) {
+        promoted(&mut steps);
+        rename_step(&mut steps, &names);
+    }
+    let mut above = text.lines().take(start.skip);
+    let line = above.find(|l| !l.trim().is_empty() && !l.starts_with("sep="));
     Draft {
         name,
         kind: "File",
         steps,
         hidden: false,
+        left_out: Vec::new(),
+        skipped: line.map(|l| (l.to_string(), start.skip)),
+        cut: None,
     }
 }
 
-/// The steps turning a JSON list into a table: records become rows, other values one column.
-fn list_table(list: &[Value], from: &str) -> (String, String) {
-    if !list.is_empty() && list.iter().all(|v| matches!(v, Value::Record(_))) {
-        (
-            "#\"Converted to Table\"".into(),
-            format!("Table.FromRecords({from})"),
-        )
-    } else {
-        (
-            "#\"Converted to Table\"".into(),
-            format!("Table.FromList({from}, Splitter.SplitByNothing(), {{\"Value\"}})"),
-        )
+/// The columns of a text file lined up with spaces, whose first `read` bytes are `text`: found there, and
+/// the same in its first [`LINED_UP_BYTES`], where one longer value would be cut in two.
+fn lined_up(binary: &str, text: &str, read: usize, code_page: i64, opts: &SourceOptions) -> Option<LinedUp> {
+    let found = linedup::find(text, read < SNIFF_BYTES)?;
+    if read < SNIFF_BYTES {
+        return Some(found);
     }
+    let (_, v) = value_of(binary, opts).ok()?;
+    let bytes = bytes_head(&v, LINED_UP_BYTES).ok()?;
+    let text = super::lib::misc::decode(&bytes, Some(code_page as f64)).ok()?;
+    linedup::find(&text, bytes.len() < LINED_UP_BYTES)
+}
+
+/// The item of such a file: its lines cut at positions, the spaces around each value removed.
+fn lined_up_draft(binary: &str, text: &str, name: String, code_page: i64, found: &LinedUp) -> Draft {
+    let n = found.starts.len();
+    let starts: Vec<String> = found.starts.iter().map(usize::to_string).collect();
+    let source = format!(
+        "Csv.Document({binary},[Delimiter={{{}}}, Columns={n}, Encoding={code_page}, QuoteStyle=QuoteStyle.None])",
+        starts.join(", ")
+    );
+    let trims: Vec<String> = (1..=n)
+        .map(|i| format!("{{\"Column{i}\", Text.Trim, type text}}"))
+        .collect();
+    let trimmed = format!("Table.TransformColumns(Source, {{{}}})", trims.join(", "));
+    let mut steps = vec![
+        ("Source".to_string(), source),
+        ("#\"Trimmed Text\"".to_string(), trimmed),
+    ];
+    if let Some(names) = &found.names {
+        promoted(&mut steps);
+        rename_step(&mut steps, names);
+    }
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+    Draft {
+        name,
+        kind: "File",
+        steps,
+        hidden: false,
+        left_out: Vec::new(),
+        skipped: None,
+        cut: Some((line.to_string(), n)),
+    }
+}
+
+/// The fields of the records among `values`, in the order they first appear, each with its values, and
+/// whether every record has them all.
+fn record_fields<'a>(values: impl IntoIterator<Item = &'a Value>) -> (Vec<Field<'a>>, bool) {
+    let (mut fields, mut at): (Vec<Field<'a>>, HashMap<&'a str, usize>) = Default::default();
+    let mut records = 0usize;
+    for v in values {
+        let Value::Record(r) = v else { continue };
+        records += 1;
+        for (name, value) in r.names.iter().zip(&r.values) {
+            let i = *at.entry(&**name).or_insert(fields.len());
+            match fields.get_mut(i) {
+                Some((_, values)) => values.push(value),
+                None => fields.push((&**name, vec![value])),
+            }
+        }
+    }
+    let same = fields.iter().all(|(_, values)| values.len() == records);
+    (fields, same)
+}
+
+/// A field or column: its name, and the values it has.
+type Field<'a> = (&'a str, Vec<&'a Value>);
+
+fn text_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let texts: Vec<String> = names.into_iter().map(m_literal).collect();
+    format!("{{{}}}", texts.join(", "))
+}
+
+/// Steps ending with a table of columns whose values are known, being made one that loads.
+struct Expand<'a> {
+    steps: Vec<(String, String)>,
+    columns: Vec<(String, Vec<&'a Value>)>,
+    left_out: Vec<String>,
+}
+
+/// Most columns an item gets from the records inside its rows, and most fields of one of them.
+const MAX_EXPANDED: usize = 500;
+const MAX_NESTED_FIELDS: usize = 100;
+
+impl<'a> Expand<'a> {
+    /// The table of the records `list`, the last of `steps`.
+    fn rows(steps: Vec<(String, String)>, fields: Vec<Field<'a>>) -> Self {
+        Self {
+            steps,
+            columns: fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+            left_out: Vec::new(),
+        }
+    }
+
+    fn step(&mut self, name: &str, call: impl FnOnce(&str) -> String) {
+        let last = self.steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+        self.steps.push((unique_step(&self.steps, name), call(&last)));
+    }
+
+    /// The column at `i`, of records, as a column per field named after it (`geo.city`); `bare`: by
+    /// the field alone when no other column has its name.
+    fn expand(&mut self, i: usize, fields: Vec<Field<'a>>, bare: bool) {
+        let Some((column, values)) = self.columns.get_mut(i) else {
+            return;
+        };
+        values.clear();
+        let column = column.clone();
+        let mut taken: HashSet<String> = self.columns.iter().map(|(n, _)| n.to_lowercase()).collect();
+        let mut names = Vec::with_capacity(fields.len());
+        for (field, _) in &fields {
+            let long = format!("{column}.{field}");
+            let tries = bare.then(|| field.to_string()).into_iter().chain([long.clone()]);
+            let mut more = (1..).map(|n| format!("{long}.{n}"));
+            let name = tries
+                .into_iter()
+                .find(|n| !taken.contains(&n.to_lowercase()))
+                .or_else(|| more.find(|n| !taken.contains(&n.to_lowercase())))
+                .unwrap_or(long);
+            taken.insert(name.to_lowercase());
+            names.push(name);
+        }
+        let (from, to) = (
+            text_list(fields.iter().map(|(n, _)| *n)),
+            text_list(names.iter().map(String::as_str)),
+        );
+        self.step(&format!("Expanded {column}"), |last| {
+            format!(
+                "Table.ExpandRecordColumn({last}, {}, {from}, {to})",
+                m_literal(&column)
+            )
+        });
+        self.columns
+            .extend(names.into_iter().zip(fields.into_iter().map(|(_, v)| v)));
+    }
+
+    /// Expands the columns of records, theirs too, and removes those of lists, which no column holds.
+    fn finish(mut self) -> (Vec<(String, String)>, Vec<String>) {
+        let nested = |v: &&Value| !matches!(v, Value::Null) && is_nested(v);
+        let mut i = 0;
+        let mut kept = 0usize;
+        while let Some((name, values)) = self.columns.get(i) {
+            if values.iter().any(nested) {
+                let records = values.iter().all(|v| matches!(v, Value::Null | Value::Record(_)));
+                let fields = record_fields(values.iter().copied()).0;
+                if records
+                    && !fields.is_empty()
+                    && fields.len() <= MAX_NESTED_FIELDS
+                    && self.columns.len().saturating_add(fields.len()) <= MAX_EXPANDED
+                {
+                    self.expand(i, fields, false);
+                } else {
+                    self.left_out.push(name.clone());
+                }
+            } else {
+                // an expanded column is empty here
+                kept += usize::from(!values.is_empty());
+            }
+            i += 1;
+        }
+        // nothing else to load: the item says why it does not
+        if kept == 0 || self.left_out.is_empty() {
+            return (self.steps, Vec::new());
+        }
+        let names = text_list(self.left_out.iter().map(String::as_str));
+        self.step("Removed Nested Columns", |last| {
+            format!("Table.RemoveColumns({last}, {names})")
+        });
+        (self.steps, self.left_out)
+    }
+}
+
+fn is_nested(v: &Value) -> bool {
+    matches!(v, Value::Record(_) | Value::List(_) | Value::Table(_))
+}
+
+const TO_TABLE: &str = "#\"Converted to Table\"";
+
+/// `steps`, then those turning the JSON list `from` into a table, and the columns they leave out:
+/// records become rows, a field some of them lack a null there; lists of one length become rows too,
+/// under the names of `headers` when it has as many; other values one column.
+fn list_table(
+    mut steps: Vec<(String, String)>,
+    list: &[Value],
+    from: &str,
+    headers: Option<(&str, &[Value])>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    if !list.is_empty() && list.iter().all(|v| matches!(v, Value::Record(_))) {
+        let (fields, same) = record_fields(list);
+        let names = text_list(fields.iter().map(|(n, _)| *n));
+        let call = if same {
+            format!("Table.FromRecords({from})")
+        } else {
+            format!("Table.FromRecords({from}, {names}, MissingField.UseNull)")
+        };
+        steps.push((TO_TABLE.into(), call));
+        let names: Vec<String> = fields.iter().map(|(n, _)| n.to_string()).collect();
+        rename_step(&mut steps, &names);
+        let mut table = Expand::rows(steps, fields);
+        for (from, to) in same_but_case(&names) {
+            let column = table.columns.iter_mut().find(|(n, _)| *n == from);
+            column.into_iter().for_each(|(n, _)| n.clone_from(&to));
+        }
+        return table.finish();
+    }
+    let width = |v: &Value| match v {
+        Value::List(l) => Some(l.len()).filter(|n| *n > 0),
+        _ => None,
+    };
+    let call = if let Some(n) = list.first().and_then(width)
+        && list.iter().all(|v| width(v) == Some(n))
+    {
+        match headers.filter(|(_, h)| h.len() == n && column_names(h)) {
+            Some((h, _)) => format!("Table.FromRows({from}, {h})"),
+            None => format!("Table.FromRows({from})"),
+        }
+    } else {
+        format!("Table.FromList({from}, Splitter.SplitByNothing(), {{\"Value\"}})")
+    };
+    steps.push((TO_TABLE.into(), call));
+    (steps, Vec::new())
+}
+
+/// Whether `values` can name the columns of a table: texts, no two alike.
+fn column_names(values: &[Value]) -> bool {
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .all(|v| matches!(v, Value::Text(t) if !t.trim().is_empty() && seen.insert(t.to_lowercase())))
+}
+
+/// The steps of an item that loads, and the columns they leave out.
+type Loading = (Vec<(String, String)>, Vec<String>);
+
+/// `steps`, then those turning a JSON record into a table of a row per field, and the columns they
+/// leave out; the fields of a record of records of one shape (`{"FR": {…}, "DE": {…}}`) are columns.
+/// `None`: it holds lists and records only.
+fn record_table(mut steps: Vec<(String, String)>, values: &[Value], from: &str) -> Option<Loading> {
+    steps.push((TO_TABLE.into(), format!("Record.ToTable({from})")));
+    if !keyed_records(values) {
+        // a column holds neither the lists nor the records, which are items of their own
+        let nested = values.iter().filter(|v| is_nested(v)).count();
+        if nested > 0 {
+            steps.push((
+                "#\"Filtered Rows\"".into(),
+                format!("Table.SelectRows({TO_TABLE}, each not ([Value] is list or [Value] is record))"),
+            ));
+        }
+        return (nested == 0 || nested < values.len()).then_some((steps, Vec::new()));
+    }
+    // the names are a column of texts
+    let key = Value::Text("key".into());
+    let columns = vec![("Name", vec![&key]), ("Value", values.iter().collect())];
+    let mut table = Expand::rows(steps, columns);
+    table.expand(1, record_fields(values).0, true);
+    Some(table.finish())
+}
+
+/// Whether the values of a record are records of one shape: two at least, each with most of the
+/// fields found in any.
+fn keyed_records(values: &[Value]) -> bool {
+    if values.len() < 2 || !values.iter().all(|v| matches!(v, Value::Record(_))) {
+        return false;
+    }
+    let (fields, _) = record_fields(values);
+    !fields.is_empty()
+        && fields.len() <= MAX_EXPANDED
+        && values
+            .iter()
+            .all(|v| matches!(v, Value::Record(r) if r.names.len().saturating_mul(2) > fields.len()))
+}
+
+/// Most records of a record of records also listed one by one.
+const MAX_KEYED_ITEMS: usize = 20;
+
+/// The item of a file of JSON records one per line; `None`: it is not one.
+fn json_lines(binary: &str, name: String, opts: &SourceOptions) -> Result<Option<Draft>, Error> {
+    let steps = vec![
+        (
+            "Source".to_string(),
+            format!("Table.FromColumns({{Lines.FromBinary({binary}, null, null, 65001)}})"),
+        ),
+        (
+            "#\"Parsed JSON\"".to_string(),
+            "Table.TransformColumns(Source, {\"Column1\", Json.Document})".to_string(),
+        ),
+    ];
+    let mut read = steps.clone();
+    read.push(("Rows".to_string(), "#\"Parsed JSON\"[Column1]".to_string()));
+    let (_, v) = value_of(&let_text(&read, "Rows"), opts)?;
+    let Value::List(rows) = v else { return Ok(None) };
+    if rows.is_empty() || !rows.iter().all(|v| matches!(v, Value::Record(_))) {
+        return Ok(None);
+    }
+    let mut table = Expand::rows(steps, vec![("Column1", rows.iter().collect())]);
+    table.expand(0, record_fields(rows.iter()).0, true);
+    let (steps, left_out) = table.finish();
+    Ok(Some(Draft {
+        name,
+        kind: "List",
+        steps,
+        hidden: false,
+        left_out,
+        skipped: None,
+        cut: None,
+    }))
 }
 
 fn json(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
-    json_drafts(&contents(path), stem(path), opts)
+    json_or_lines(&contents(path), stem(path), opts)
+}
+
+fn json_or_lines(binary: &str, name: String, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
+    json_drafts(binary, name.clone(), opts).or_else(|e| {
+        // a record per line is no JSON document
+        match json_lines(binary, name, opts) {
+            Ok(Some(item)) => Ok(vec![item]),
+            _ => Err(e),
+        }
+    })
+}
+
+/// Records inside records whose lists are listed.
+const MAX_DEPTH: usize = 6;
+
+/// Adds an item for each list and record that the record `r` holds, those of its records too; `r` is the
+/// step `from` of `steps`, `path` its name in the document.
+fn record_items(
+    (steps, from, path): (Vec<(String, String)>, &str, &str),
+    r: &Record,
+    depth: usize,
+    out: &mut Vec<Draft>,
+) {
+    // `{"columns": ["a", "b"], "data": [[1, 2], …]}`: the one list of names beside the rows
+    let mut lists = r.names.iter().zip(&r.values).filter_map(|(n, v)| match v {
+        Value::List(l) if !l.is_empty() && column_names(l) => Some((n, l)),
+        _ => None,
+    });
+    let names = lists.next().filter(|_| lists.next().is_none());
+    let names = names.map(|(n, l)| (format!("{from}[{}]", m_field(n)), l));
+    let headers = names.as_ref().map(|(n, l)| (n.as_str(), l.as_slice()));
+    for (field, value) in r.names.iter().zip(&r.values) {
+        if out.len() >= MAX_ITEMS {
+            return;
+        }
+        // a field may be named `Source` too
+        let step = unique_step(&steps, field);
+        let mut steps = steps.clone();
+        steps.push((step.clone(), format!("{from}[{}]", m_field(field))));
+        let name = if path.is_empty() {
+            field.to_string()
+        } else {
+            format!("{path}.{field}")
+        };
+        let (kind, made) = match value {
+            Value::List(list) => ("List", Some(list_table(steps.clone(), list, &step, headers))),
+            Value::Record(inner) => ("Record", record_table(steps.clone(), &inner.values, &step)),
+            _ => continue,
+        };
+        if let Some((steps, left_out)) = made {
+            out.push(Draft {
+                name: name.clone(),
+                kind,
+                steps,
+                hidden: false,
+                left_out,
+                skipped: None,
+                cut: None,
+            });
+        }
+        if let Value::Record(inner) = value
+            && depth < MAX_DEPTH
+            && !keyed_records(&inner.values)
+        {
+            record_items((steps, &step, &name), inner, depth + 1, out);
+        }
+    }
 }
 
 /// The items of a JSON document read by `Json.Document(binary)`.
@@ -887,52 +2092,33 @@ fn json_drafts(binary: &str, name: String, opts: &SourceOptions) -> Result<Vec<D
     let mut out = Vec::new();
     match v {
         Value::List(list) => {
+            let (steps, left_out) = list_table(vec![base], &list, "Source", None);
             out.push(Draft {
                 name,
                 kind: "List",
-                steps: vec![base, list_table(&list, "Source")],
+                steps,
                 hidden: false,
+                left_out,
+                skipped: None,
+                cut: None,
             });
         }
         Value::Record(r) => {
-            out.push(Draft {
-                name: name.clone(),
-                kind: "Record",
-                steps: vec![
-                    base.clone(),
-                    ("#\"Converted to Table\"".into(), "Record.ToTable(Source)".into()),
-                ],
-                hidden: false,
-            });
-            for (field, value) in r.names.iter().zip(&r.values).take(MAX_ITEMS) {
-                let access = format!("Source[{}]", m_field(field));
-                let steps = match value {
-                    Value::List(list) => vec![
-                        base.clone(),
-                        (m_field(field), access),
-                        list_table(list, &m_field(field)),
-                    ],
-                    Value::Record(_) => vec![
-                        base.clone(),
-                        (m_field(field), access),
-                        (
-                            "#\"Converted to Table\"".into(),
-                            format!("Record.ToTable({})", m_field(field)),
-                        ),
-                    ],
-                    _ => continue,
-                };
+            if let Some((steps, left_out)) = record_table(vec![base.clone()], &r.values, "Source") {
                 out.push(Draft {
-                    name: field.to_string(),
-                    kind: if matches!(value, Value::List(_)) {
-                        "List"
-                    } else {
-                        "Record"
-                    },
+                    name,
+                    kind: "Record",
                     steps,
                     hidden: false,
+                    left_out,
+                    skipped: None,
+                    cut: None,
                 });
             }
+            if r.values.len() > MAX_KEYED_ITEMS && keyed_records(&r.values) {
+                return Ok(out);
+            }
+            record_items((vec![base], "Source", ""), &r, 0, &mut out);
         }
         _ => {
             return Err(Error::UnsupportedSource(
@@ -950,14 +2136,20 @@ fn json_drafts(binary: &str, name: String, opts: &SourceOptions) -> Result<Vec<D
 /// nested tables are removed from an item, so each loads; an element path with no other column
 /// is not listed. The step names are BIcraft's own.
 fn xml(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
-    let source = format!("Xml.Tables({})", contents(path));
+    let head = head_bytes(path, opts).unwrap_or_default();
+    xml_drafts(&contents(path), &head, stem(path), opts)
+}
+
+/// [`xml`] of the document `binary`, which starts with `head`.
+fn xml_drafts(binary: &str, head: &[u8], name: String, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
+    let source = format!("Xml.Tables({binary})");
     let (_, v) = value_of(&source, opts)?;
     let Value::Table(root) = v else {
         return Err(Error::UnsupportedSource(
             "the XML document did not read as a table".into(),
         ));
     };
-    let name = xml_root_name(path, opts).unwrap_or_else(|| stem(path));
+    let name = xml_root_name(head).unwrap_or(name);
     let mut out = Vec::new();
     xml_items(&[&root], name, vec![("Source".to_string(), source)], &mut out, 0);
     Ok(out)
@@ -965,9 +2157,8 @@ fn xml(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
 
 /// The local name of a document's root element, read from the start of its bytes (`None` when
 /// it is not there, e.g. a UTF-16 document).
-fn xml_root_name(path: &str, opts: &SourceOptions) -> Option<String> {
-    let head = head_bytes(path, opts).ok()?;
-    let text = String::from_utf8_lossy(head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&head)).into_owned();
+fn xml_root_name(head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head)).into_owned();
     let mut lex = super::xml::Lexer::piece(&text, false);
     while let Some(tok) = lex.next_tok() {
         if let super::xml::Tok::Start(name, _, _) = tok {
@@ -1020,6 +2211,9 @@ fn xml_items(
             kind: "Table",
             steps: item,
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     for col in nested {
@@ -1065,7 +2259,7 @@ fn unique_step(steps: &[(String, String)], name: &str) -> String {
 pub const FOLDER_COLUMNS: &str =
     "{\"Name\", \"Extension\", \"Date accessed\", \"Date modified\", \"Date created\", \"Folder Path\"}";
 
-fn folder(path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<Draft>, Error> {
+fn folder(path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
     let source = format!("Folder.Files({})", m_literal(path));
     let name = Path::new(path.trim_end_matches(['/', '\\']))
         .file_name()
@@ -1073,17 +2267,32 @@ fn folder(path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<Draf
         .filter(|s| !s.is_empty())
         .unwrap_or("Folder")
         .to_string();
-    folder_drafts(source, name, opts, nav)
+    folder_items(source, name, opts, nav)
+}
+
+/// The items of a file list: its own ([`folder_drafts`]), then those of the ZIP archives in it.
+fn folder_items(
+    source: String,
+    name: String,
+    opts: &SourceOptions,
+    nav: &NavOptions,
+) -> Result<Listed, Error> {
+    let (drafts, archives) = folder_drafts(source.clone(), name, opts, nav)?;
+    let mut out = finished(drafts, opts, nav);
+    out.append(archive::of_folder(&source, &archives, (opts, nav)));
+    out.truncate(MAX_ITEMS);
+    Ok(out)
 }
 
 /// The items of a file list (`Folder.Files`, `SharePoint.Files`): the list's loadable columns,
-/// and its CSV files appended, read as the first one is.
+/// and its CSV files appended, read as the first one is; and its ZIP archives, each by its folder, its name
+/// and its content.
 fn folder_drafts(
     source: String,
     name: String,
     opts: &SourceOptions,
     nav: &NavOptions,
-) -> Result<Vec<Draft>, Error> {
+) -> Result<(Vec<Draft>, Vec<archive::InFolder>), Error> {
     let (mut interp, v) = value_of(&source, opts)?;
     let v = match v {
         Value::Remote(r) => match super::remote::force(&mut interp, &r) {
@@ -1092,7 +2301,7 @@ fn folder_drafts(
             Err(Flow::Err(e)) => {
                 return Err(Error::Evaluation {
                     reason: e.reason.clone(),
-                    message: e.message.clone(),
+                    message: e.told(),
                 });
             }
         },
@@ -1115,25 +2324,48 @@ fn folder_drafts(
             ),
         ],
         hidden: false,
+        left_out: Vec::new(),
+        skipped: None,
+        cut: None,
     }];
     // the text files appended, read as the first one is
     let (Some(ce), Some(cc)) = (t.index("Extension"), t.index("Content")) else {
-        return Ok(out);
+        return Ok((out, Vec::new()));
     };
-    let first = t.rows.iter().find(|r| {
+    let is = |r: &[Value], extension: &str| {
         r.get(ce)
             .and_then(text_of)
-            .is_some_and(|e| e.eq_ignore_ascii_case(".csv"))
-    });
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    };
+    let mut archives = Vec::new();
+    if let (Some(cn), Some(cf)) = (t.index("Name"), t.index("Folder Path")) {
+        for r in t.rows.iter().filter(|r| is(r, ".zip")).take(MAX_ITEMS) {
+            let text = |c: usize| r.get(c).and_then(text_of);
+            if let (Some(folder), Some(name), Some(content)) = (text(cf), text(cn), r.get(cc)) {
+                let content = content.clone();
+                archives.push(archive::InFolder {
+                    folder,
+                    name,
+                    content,
+                });
+            }
+        }
+    }
+    let first = t.rows.iter().find(|r| is(r, ".csv"));
     if let Some(row) = first
         && let Some(content) = row.get(cc)
     {
-        let head = bytes_head(content)?;
-        let text =
-            String::from_utf8_lossy(head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&head)).into_owned();
-        let delimiter = nav.delimiter.unwrap_or_else(|| sniff_delimiter(&text));
-        let doc = format!("Csv.Document(_, {})", csv_options(delimiter, encoding(&head)));
-        let each = if csv_header(&text, delimiter) {
+        let head = bytes_head(content, SNIFF_BYTES)?;
+        let (code_page, text, delimiter) = sniffed(&head, false, nav.culture(opts), nav);
+        let start = textforms::start(&text, delimiter);
+        let mut doc = format!(
+            "Csv.Document(_, {})",
+            csv_options(delimiter, start.columns, code_page)
+        );
+        if start.skip > 0 {
+            doc = format!("Table.Skip({doc}, {})", start.skip);
+        }
+        let each = if csv_header(after_lines(&text, start.skip), delimiter).is_some() {
             format!("Table.PromoteHeaders({doc}, [PromoteAllScalars=true])")
         } else {
             doc
@@ -1153,9 +2385,12 @@ fn folder_drafts(
                 ),
             ],
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
-    Ok(out)
+    Ok((out, archives))
 }
 
 /// The source call of a SQL Server database: `Sql.Database(server, database[, [Query = …]])`.
@@ -3194,9 +4429,14 @@ fn url_stem(url: &str) -> String {
     }
 }
 
+/// A URL without its query and its fragment.
+fn url_path(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
 /// The extension of the last segment of a URL's path.
 fn url_extension(url: &str) -> Option<String> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let path = url_path(url);
     let last = path.rsplit('/').next()?;
     Path::new(last).extension()?.to_str().map(str::to_string)
 }
@@ -3258,6 +4498,9 @@ fn html_drafts(binary: &str, url: &str, opts: &SourceOptions) -> Result<Vec<Draf
                 (step, format!("Source{{{n}}}[Data]")),
             ],
             hidden: false,
+            left_out: Vec::new(),
+            skipped: None,
+            cut: None,
         });
     }
     if out.is_empty() {
@@ -3274,17 +4517,47 @@ fn html_drafts(binary: &str, url: &str, opts: &SourceOptions) -> Result<Vec<Draf
 /// (`Json.Document(Web.Contents(…))`) and other text as a delimited text file
 /// (`Csv.Document(Web.Contents(…), …)`), and an HTML page as its tables
 /// (`Web.Page(Web.Contents(…)){n}[Data]`, [`html_drafts`]). An XML document is refused, and
-/// pages are never run as a browser would (no `Web.BrowserContents`).
+/// pages are never run as a browser would (no `Web.BrowserContents`). A ZIP archive lists as a file of that
+/// kind does ([`archive`]), and a file compressed with gzip as the text, JSON or XML file in it.
 pub fn web(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
+    web_list(url, opts, nav).map(|l| l.items)
+}
+
+/// [`web`], with the remarks on what a text file holds.
+pub fn web_list(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
     let (url, opts, nav) = (url.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || {
-        let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
         let binary = web_contents(&url);
         let (_, v) = value_of(&binary, &opts)?;
-        let head = bytes_head(&v)?;
+        let head = bytes_head(&v, SNIFF_BYTES)?;
         let body = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&head);
         let first = body.iter().find(|b| !b.is_ascii_whitespace()).copied();
         let name = url_stem(&url);
+        let zip = url_extension(&url).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if zip || archive::is_archive(&head, &v) {
+            let mut left = archive::budget(&opts);
+            return archive::list_value(&binary, &v, &name, &mut left, (&opts, &nav));
+        }
+        if crate::gunzip::is_gzip(&head) {
+            let bytes = super::lib::misc::binary(&v).map_err(super::flow_error)?;
+            let mut head = Vec::new();
+            crate::gunzip::Gunzip::new(bytes.as_slice())
+                .and_then(|g| {
+                    std::io::Read::read_to_end(&mut std::io::Read::take(g, SNIFF_BYTES as u64), &mut head)
+                })
+                .map_err(|_| Error::UnsupportedSource(format!("`{url}` is a damaged gzip file")))?;
+            let (address, name) = (unzipped(url_path(&url)), stem(&name));
+            let binary = format!("Binary.Decompress({binary}, Compression.GZip)");
+            let drafts = match NavKind::from_extension(address) {
+                Some(NavKind::Json) => json_or_lines(&binary, name, &opts)?,
+                Some(NavKind::Xml) => xml_drafts(&binary, &head, name, &opts)?,
+                _ => {
+                    let tab = address.to_ascii_lowercase().ends_with(".tsv");
+                    vec![csv_draft(&binary, &head, name, tab, (&opts, &nav))]
+                }
+            };
+            return Ok(finished(drafts, &opts, &nav));
+        }
         let drafts = match first {
             Some(b'{' | b'[') => json_drafts(&binary, name, &opts)?,
             Some(b'<') if looks_like_html(body) => html_drafts(&binary, &url, &opts)?,
@@ -3297,14 +4570,10 @@ pub fn web(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavI
             None => return Err(Error::UnsupportedSource(format!("`{url}` returned no content"))),
             Some(_) => {
                 let tab = url_extension(&url).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
-                vec![csv_draft(&binary, &head, name, tab, &nav)]
+                vec![csv_draft(&binary, &head, name, tab, (&opts, &nav))]
             }
         };
-        Ok(drafts
-            .into_iter()
-            .take(MAX_ITEMS)
-            .map(|d| finish(d, &opts, &nav, culture))
-            .collect())
+        Ok(finished(drafts, &opts, &nav))
     })
 }
 
@@ -3329,13 +4598,7 @@ pub fn hdfs_files_source(url: &str) -> String {
 pub fn hdfs_folder(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
     let (url, opts, nav) = (url.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || {
-        let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
-        let drafts = folder_drafts(hdfs_files_source(&url), url_stem(&url), &opts, &nav)?;
-        Ok(drafts
-            .into_iter()
-            .take(MAX_ITEMS)
-            .map(|d| finish(d, &opts, &nav, culture))
-            .collect())
+        folder_items(hdfs_files_source(&url), url_stem(&url), &opts, &nav).map(|l| l.items)
     })
 }
 
@@ -3430,12 +4693,11 @@ pub fn smartsheet_query(region: &str, path: &[(String, String)]) -> String {
 pub fn google_sheets(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
     let (url, opts, nav) = (url.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || {
-        let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
         let drafts = workbook_drafts(google_sheets_source(&url), &opts)?;
         Ok(drafts
             .into_iter()
             .take(MAX_ITEMS)
-            .map(|d| finish(d, &opts, &nav, culture))
+            .map(|d| finish(d, &opts, &nav))
             .collect())
     })
 }
@@ -3468,15 +4730,7 @@ pub fn file_list(
     nav: &NavOptions,
 ) -> Result<Vec<NavItem>, Error> {
     let (source, name, opts, nav) = (source.to_string(), name.to_string(), opts.clone(), nav.clone());
-    super::on_eval_thread(move || {
-        let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
-        let drafts = folder_drafts(source, name, &opts, &nav)?;
-        Ok(drafts
-            .into_iter()
-            .take(MAX_ITEMS)
-            .map(|d| finish(d, &opts, &nav, culture))
-            .collect())
-    })
+    super::on_eval_thread(move || folder_items(source, name, &opts, &nav).map(|l| l.items))
 }
 
 /// The Navigator of a SharePoint list source (Get data › SharePoint list): one item per list of

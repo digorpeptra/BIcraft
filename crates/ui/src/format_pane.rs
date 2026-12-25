@@ -749,7 +749,7 @@ const GANTT_AXIS_POSITIONS: &[(&str, &str, &str)] = &[
 const GANTT_TOGGLES: &[(&str, &str, &str)] = &[
     ("0", "Chevron", "Chevron"),
     ("1", "Plus/minus", "Plus/moins"),
-    ("2", "Caret", "Caret"),
+    ("2", "Caret", "Pointe de flèche"),
 ];
 const LINE_TYPES: &[(&str, &str, &str)] = &[
     ("linear", "Linear", "Linéaire"),
@@ -1628,7 +1628,7 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
             row(
                 "selectAllCheckboxEnabled",
                 "Select all",
-                "Tout sélectionner",
+                "Sélectionner tout",
                 Ctl::Toggle,
                 Def::Bool(false),
             ),
@@ -2123,7 +2123,7 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
             row(
                 "cornerRadius",
                 "Corner radius",
-                "Rayon des angles",
+                "Rayon des coins",
                 Ctl::Number(0.0, 50.0),
                 Def::None,
             ),
@@ -2662,7 +2662,7 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
     ObjSpec {
         object: "ratioLine",
         en: "Ratio line",
-        fr: "Ligne de ratio",
+        fr: "Ligne de rapport",
         show_def: true,
         rows: &[
             row("lineColor", "Colour", "Couleur", Ctl::Color, Def::None),
@@ -2768,7 +2768,8 @@ fn title_fr(en: &'static str) -> &'static str {
         "Card title" => "Titre de la carte",
         "Column headers" => "En-têtes de colonnes",
         "Row headers" => "En-têtes de lignes",
-        "Grid" | "Grid layout" => "Grille",
+        "Grid" => "Grille",
+        "Grid layout" => "Disposition de la grille",
         "Total" => "Total",
         "Grand total" => "Total général",
         "Subtotals" => "Sous-totaux",
@@ -2792,7 +2793,8 @@ fn title_fr(en: &'static str) -> &'static str {
         "Shape glow" => "Halo de la forme",
         "Shape shadow" => "Ombre de la forme",
         "Date" => "Date",
-        "Map controls" | "Map settings" => "Commandes de la carte",
+        "Map controls" => "Commandes de la carte",
+        "Map settings" => "Paramètres de la carte",
         "Map styles" => "Styles de la carte",
         "Bubbles" => "Bulles",
         "Plot area" => "Zone de tracé",
@@ -2808,19 +2810,20 @@ fn title_fr(en: &'static str) -> &'static str {
         "Callout area" => "Zone de légende",
         "Image" | "Images" => "Images",
         "Center value" => "Valeur centrale",
-        "Zoom" | "Zoom slider" => "Zoom",
+        "Zoom" => "Zoom",
+        "Zoom slider" => "Curseur de zoom",
         "Heat map" => "Carte thermique",
         "Default colour" => "Couleur par défaut",
         "Shape" => "Forme",
         "Colour by category" => "Couleur par catégorie",
-        "Ratio line" => "Ligne de ratio",
+        "Ratio line" => "Ligne de rapport",
         "Fill point" => "Point de remplissage",
         "Word wrap" => "Retour à la ligne",
         "Text" => "Texte",
         "Fill" => "Remplissage",
         "Icon" => "Icône",
         "Outline" => "Contour",
-        "Accent bar" => "Barre d'accentuation",
+        "Accent bar" => "Barre d'accent",
         "Pages" => "Pages",
         "Bookmarks" => "Signets",
         other => other,
@@ -3308,7 +3311,7 @@ const NAV_OBJECTS: &[ObjSpec] = &[
     ObjSpec {
         object: "layout",
         en: "Grid layout",
-        fr: "Grille",
+        fr: "Disposition de la grille",
         show_def: true,
         rows: &[
             row(
@@ -3453,7 +3456,7 @@ const NAV_OBJECTS: &[ObjSpec] = &[
     ObjSpec {
         object: "accentBar",
         en: "Accent bar",
-        fr: "Barre d'accentuation",
+        fr: "Barre d'accent",
         show_def: true,
         rows: &[
             row("color", "Colour", "Couleur", Ctl::Color, Def::None),
@@ -4382,26 +4385,31 @@ pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
         vec2(ui.available_width(), 26.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
-            // right to left: Build visual, Format visual, Analytics, Theme as read from the left
-            for (tab, icon, en, fr) in [
-                (Tab::Theme, Icon::Palette, "Theme", "Thème"),
-                (Tab::Analytics, Icon::Analytics, "Analytics", "Analyse"),
+            // drawn from left to right in their own place, so that Tab and a screen reader meet them
+            // in the order they are seen
+            let icons = [
+                (Tab::Build, Icon::Chart, "Build visual", "Générer un visuel"),
                 (
                     Tab::Format,
                     Icon::Format,
                     "Format visual",
                     "Mettre en forme le visuel",
                 ),
-                (Tab::Build, Icon::Chart, "Build visual", "Générer un visuel"),
-            ] {
-                if tab != Tab::Build && reader {
-                    continue;
+                (Tab::Analytics, Icon::Analytics, "Analytics", "Analyse"),
+                (Tab::Theme, Icon::Palette, "Theme", "Thème"),
+            ];
+            let shown = if reader { 1 } else { icons.len() };
+            let gaps = shown.saturating_sub(1) as f32 * ui.spacing().item_spacing.x;
+            let place = vec2(shown as f32 * ICON_TAB_W + gaps, 26.0);
+            let row = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(place, row, |ui| {
+                for (tab, icon, en, fr) in icons.into_iter().take(shown) {
+                    let on = app.panes.format.tab == tab;
+                    if icon_tab(ui, icon, l.t(en, fr), on).clicked() {
+                        pick = Some(tab);
+                    }
                 }
-                let on = app.panes.format.tab == tab;
-                if icon_tab(ui, icon, l.t(en, fr), on).clicked() {
-                    pick = Some(tab);
-                }
-            }
+            });
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(
                     egui::Label::new(egui::RichText::new(name).font(theme::bold(13.0)).color(t.text)).wrap(),
@@ -4416,11 +4424,14 @@ pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
     app.panes.format.tab
 }
 
+/// How wide [`icon_tab`] is.
+const ICON_TAB_W: f32 = 30.0;
+
 /// A Build pane sub-tab: its icon (30 × 26) with an accent underline when shown, labelled by its
 /// name (the tooltip).
 fn icon_tab(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ICON_TAB_W, 26.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() && !on {
         p.rect_filled(rect, CornerRadius::same(4), t.hover);
@@ -4579,7 +4590,10 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
     });
     ui.add_space(4.0);
     // the search box
-    let label = l.t("Search the format cards", "Rechercher dans la mise en forme");
+    let label = l.t(
+        "Search the format cards",
+        "Rechercher dans les cartes de mise en forme",
+    );
     let r = ui.add(
         crate::text_box::TextEdit::singleline(&mut app.panes.format.search)
             .hint_text(l.t("Search", "Rechercher"))
@@ -4590,11 +4604,27 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
     ui.add_space(6.0);
     let query = crate::palette::fold(app.panes.format.search.trim());
     let group = app.panes.format.group;
-    let list = if multi {
-        shared_cards(group, &vtype, &types)
-    } else {
-        cards(group, &vtype)
+    let of_group = |g: Group| {
+        if multi {
+            shared_cards(g, &vtype, &types)
+        } else {
+            cards(g, &vtype)
+        }
     };
+    let mut list = of_group(group);
+    if !query.is_empty() {
+        // a search looks in both tabs, the cards of that name first: a visual's title is under General
+        let other = match group {
+            Group::General => Group::Visual,
+            Group::Visual => Group::General,
+        };
+        for c in of_group(other) {
+            if !list.iter().any(|have| have.key == c.key) {
+                list.push(c);
+            }
+        }
+        list.sort_by_key(|c| crate::palette::fold(c.title(l)) != query);
+    }
     // the values shown
     let own = app
         .panes
@@ -4675,6 +4705,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                 if !app.panes.format.values_asked.contains(&key)
                     && ribbon::state(app, "column.values").is_ok()
                 {
+                    app.panes.format.values_asked.retain(|k| k.1 == revision);
                     app.panes.format.values_asked.insert(key);
                     app.run(
                         Call {
@@ -5054,6 +5085,15 @@ pub(crate) fn send_tracked(app: &mut App, sel: &VisualSel, id: &'static str, par
             visual: sel.visual.clone(),
         },
     )
+}
+
+/// The title the visual writes by itself, for the empty box of its text: `key` is the property's.
+fn automatic(cx: &Cx<'_>, key: &str) -> Option<String> {
+    if key != "title.text" {
+        return None;
+    }
+    let auto = cx.snap.get("auto_title").and_then(Value::as_str)?;
+    (!auto.is_empty()).then(|| clip(auto, 200))
 }
 
 /// Whether `card` matches the search `q` (folded): its title, a section's or a property's name.
@@ -5505,6 +5545,7 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
                 as_text(&cur).unwrap_or_default()
             };
             let visual = cx.sel.visual.clone();
+            let auto = automatic(cx, &key);
             let entry = cx
                 .drafts
                 .entry(key.clone())
@@ -5517,6 +5558,8 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
                 .desired_width(ui.available_width());
             if mixed {
                 edit = edit.hint_text(mixed_word(l));
+            } else if let Some(auto) = auto {
+                edit = edit.hint_text(auto);
             }
             let r = ui.add(edit);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, enabled, &name));

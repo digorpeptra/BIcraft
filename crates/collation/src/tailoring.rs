@@ -288,6 +288,24 @@ impl Tailoring {
             || self.rules().iter().any(|r| r.text.is_ascii())
     }
 
+    /// True when each character of `s` weighs in this culture what it does by default, wherever it stands.
+    pub(crate) fn keeps(self, s: &str) -> bool {
+        if self == Tailoring::None {
+            return true;
+        }
+        if self.moves_ascii() {
+            return false;
+        }
+        let moved = |c: char| match self {
+            Tailoring::Kazakh | Tailoring::SerbianCyrillic | Tailoring::Thai => true,
+            _ => {
+                let c = lower(c);
+                self.rules().iter().any(|r| r.text.contains(c))
+            }
+        };
+        s.is_ascii() || !s.chars().any(|c| !c.is_ascii() && moved(c))
+    }
+
     /// The culture's lowercase of `c` where it differs from the default (Turkish `I` → `ı`,
     /// `İ` → `i`); `c` otherwise.
     pub(crate) fn fold_special(self, c: char) -> char {

@@ -1,0 +1,1 @@
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>XMLAnalysisError.0xc10a0004</faultcode><faultstring>boom</faultstring><detail><Error ErrorCode="3238658052" Description="Query (1, 1) boom." Source="x"/></detail></soap:Fault></soap:Body></soap:Envelope>

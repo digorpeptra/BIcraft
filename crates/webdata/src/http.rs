@@ -1,13 +1,14 @@
 //! The HTTP side of both connectors: URLs (relative paths, query strings), one bounded request
 //! through `ureq` (blocking, rustls), and the response cache of one connector.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind};
 use bicraft_data::retry::Throttle;
+use bicraft_env::authority::SELF_SIGNED;
 
 use crate::Settings;
 use crate::auth::{self, Credential, Lookup};
@@ -431,6 +432,10 @@ pub fn check_headers(headers: &[(String, String)]) -> Result<(), ConnectError> {
 /// the query set itself named `Authorization` or `Cookie` is dropped when the origin changes.
 pub struct Client {
     agent: ureq::Agent,
+    /// The client that trusts [`Settings::extra_roots`], when there are some.
+    private: Option<ureq::Agent>,
+    /// The origins whose certificate one of those authorities signed, asked through `private` first.
+    signed_privately: Mutex<HashSet<String>>,
     settings: Settings,
     credentials: Option<Lookup>,
     cache: Mutex<(HashMap<Request, Response>, usize)>,
@@ -496,6 +501,14 @@ fn origin_as_written(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+/// Whether the server's certificate was refused because no trusted authority signed it (rustls's
+/// `CertificateError::UnknownIssuer`, or `BadSignature` when one of the same name has another key,
+/// which ureq hands over in an I/O error; or because the server signed it itself).
+fn unknown_authority(e: &ureq::Error) -> bool {
+    let e = e.to_string();
+    e.contains("UnknownIssuer") || e.contains("BadSignature") || e.contains(SELF_SIGNED)
+}
+
 impl Client {
     pub fn new(settings: Settings) -> Self {
         Self::with_credentials(settings, None)
@@ -503,18 +516,32 @@ impl Client {
 
     /// A client that sends the credential `credentials` gives each request's URL.
     pub fn with_credentials(settings: Settings, credentials: Option<Lookup>) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_global(Some(settings.timeout))
-            .max_response_header_size(64 * 1024)
-            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = |roots: ureq::tls::RootCerts| {
+            bicraft_data::reach::http_agent(
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .max_redirects(0)
+                    .proxy(None)
+                    .timeout_connect(Some(Duration::from_secs(30)))
+                    .timeout_global(Some(settings.timeout))
+                    .max_response_header_size(64 * 1024)
+                    .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+                    .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+                    .build(),
+            )
+        };
+        let private = (!settings.extra_roots.is_empty()).then(|| {
+            let certs: Vec<ureq::tls::Certificate<'static>> = settings
+                .extra_roots
+                .iter()
+                .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
+                .collect();
+            agent(ureq::tls::RootCerts::new_with_certs(&certs))
+        });
         Self {
-            agent,
+            agent: agent(ureq::tls::RootCerts::WebPki),
+            private,
+            signed_privately: Mutex::default(),
             settings,
             credentials,
             cache: Mutex::new((HashMap::new(), 0)),
@@ -650,6 +677,36 @@ impl Client {
         self.send_once(r, max_bytes)
     }
 
+    /// Sends a request with the bundled roots, or with the private authorities' when none of those
+    /// signed the server's certificate. A server refused so has been sent nothing: the handshake
+    /// comes before the request.
+    fn over_tls<R>(
+        &self,
+        url: &str,
+        send: impl Fn(&ureq::Agent) -> Result<R, ureq::Error>,
+    ) -> Result<R, ureq::Error> {
+        let Some(private) = &self.private else {
+            return send(&self.agent);
+        };
+        let known = || {
+            self.signed_privately
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let at = origin(url);
+        if known().contains(&at) {
+            return send(private);
+        }
+        match send(&self.agent) {
+            Err(e) if unknown_authority(&e) => {
+                let sent = send(private)?;
+                known().insert(at);
+                Ok(sent)
+            }
+            sent => sent,
+        }
+    }
+
     /// One request, without following redirects: its status, `Location` and response.
     fn send_once(
         &self,
@@ -711,9 +768,9 @@ impl Client {
         let limit = u64::try_from(max_bytes)
             .unwrap_or(u64::MAX)
             .min(self.settings.max_response_bytes);
-        let sent = match &r.body {
+        let sent = self.over_tls(&r.url, |agent| match &r.body {
             Some(body) => {
-                let mut b = self.agent.post(&url);
+                let mut b = agent.post(&url);
                 for (n, v) in &headers {
                     b = b.header(n.as_str(), v.as_str());
                 }
@@ -723,7 +780,7 @@ impl Client {
                 b.send(body.as_slice())
             }
             None => {
-                let mut b = self.agent.get(&url);
+                let mut b = agent.get(&url);
                 for (n, v) in &headers {
                     b = b.header(n.as_str(), v.as_str());
                 }
@@ -732,14 +789,16 @@ impl Client {
                 }
                 b.call()
             }
-        };
+        });
         // the URL may hold a key: messages name the request's own URL
         let resp = sent.map_err(|e| {
-            net(format!(
-                "the request to {} failed: {}",
-                clip(&r.url),
-                auth::scrub(&e.to_string(), &url)
-            ))
+            let why = auth::scrub(&e.to_string(), &url);
+            let hint = if unknown_authority(&e) {
+                format!(" ({} names authorities for web sources only)", crate::CA_FILE_ENV)
+            } else {
+                String::new()
+            };
+            net(format!("the request to {} failed: {why}{hint}", clip(&r.url)))
         })?;
         let status = resp.status();
         // some servers write a location in UTF-8 as it is

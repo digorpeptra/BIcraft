@@ -40,6 +40,10 @@ impl TextIdentity {
     pub fn key(&self, s: &str) -> EquivalenceKey {
         match self {
             TextIdentity::Exact => EquivalenceKey::Ordinal(s.encode_utf16().collect()),
+            // (as many code units as bytes: one allocation, no decoding)
+            TextIdentity::AsciiCase if s.is_ascii() => {
+                EquivalenceKey::Ordinal(s.bytes().map(|b| u16::from(b.to_ascii_lowercase())).collect())
+            }
             TextIdentity::AsciiCase => EquivalenceKey::Ordinal(
                 s.encode_utf16()
                     .map(|u| match u8::try_from(u) {

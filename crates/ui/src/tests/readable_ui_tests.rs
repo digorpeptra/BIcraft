@@ -123,3 +123,29 @@ fn contrast_says_which_text_is_too_pale_and_leads_to_it() {
         Some(visual.as_str())
     );
 }
+
+/// What an answer says it did not check or list is said in words too, beside what it found.
+#[test]
+fn what_was_not_checked_is_said() {
+    let h = app();
+    let said = |id: &str, v: Value| {
+        let lines = crate::readable::of(h.state(), id, &v).unwrap();
+        format!("{lines:?}")
+    };
+    let analyzed = said(
+        "model.analyze",
+        json!({"findings": [], "findings_omitted": 7, "rules": [
+            {"rule_id": "A", "rule_name": "Ambiguous paths", "status": "partial", "reason": "too many paths"}]}),
+    );
+    assert!(analyzed.contains("7 more not listed"), "{analyzed}");
+    assert!(
+        analyzed.contains("Ambiguous paths") && analyzed.contains("too many paths"),
+        "{analyzed}"
+    );
+    let contrast = said(
+        "report.contrast",
+        json!({"passed": false, "failures": 3, "checked": 6000, "omitted": 1000, "pairs": [], "notes": []}),
+    );
+    let said = contrast.replace(['\u{a0}', ','], "");
+    assert!(said.contains("1000 colour pairs not listed"), "{contrast}");
+}

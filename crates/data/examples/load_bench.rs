@@ -5,19 +5,28 @@
 //! ```text
 //! cargo run --release -p bicraft-data --example load_bench -- FILE
 //! cargo run --release -p bicraft-data --example load_bench -- import FILE.csv
-//! cargo run --release -p bicraft-data --example load_bench -- rows N [FILE.m]
+//! cargo run --release -p bicraft-data --example load_bench -- rows N [any] [FILE.m]
 //! cargo run --release -p bicraft-data --example load_bench -- query FILE.m
+//! cargo run --release -p bicraft-data --example load_bench -- model FILE.m
 //! ```
 //!
 //! `FILE` is the engine bench's `Ventes` (`cargo xtask engine-bench gen --rows N --out DIR`), or
 //! the same columns as a Parquet file, a JSON list of records, a workbook's sheet `Ventes`, or the
 //! table `Ventes` of a SQLite (`.sqlite`) or DuckDB (`.duckdb`) file; `import` reads a CSV file as
 //! `table.import {csv}` does, `rows` the N rows of a connector that answers with rows of
-//! values (with `FILE.m`, a query over them as its step `Source`), and `query` evaluates a query that may read the files of its folder. One load per process, so the peak is the load's own; run
+//! values (`any`: its columns say no type; with `FILE.m`, a query over them as its step
+//! `Source`), and `query` evaluates a query that may read the files of its folder. One load per process, so the peak is the load's own; run
 //! two builds in turn to compare them. The row, step, time and size caps are lifted.
+//!
+//! `model` takes the query's rows as far as a refresh does: into coded columns while they are read,
+//! then encoded, the hierarchy of each column built (`bicraft-pbix` writes and checks them
+//! after). It gives the seconds of both and a hash of everything encoded, by which two builds are
+//! compared.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use bicraft_data::connect::{
@@ -26,14 +35,26 @@ use bicraft_data::connect::{
 };
 use bicraft_data::csv::{CsvOptions, read_csv};
 use bicraft_data::m::{Chunked, load_m_chunks};
-use bicraft_data::{CellValue, Chunk, Limits, SourceOptions, Values};
-use bicraft_vertipaq::CodedColumn;
+use bicraft_data::{CellValue, Chunk, DataType, Limits, SourceOptions, Values};
+use bicraft_vertipaq::encode::{EncodeOptions, encode_coded_on};
+use bicraft_vertipaq::system::{
+    AttributeHierarchyOptions, Collation, TextStorage, build_attribute_hierarchy_with,
+};
+use bicraft_vertipaq::{CodedColumn, EncodingKind, GrowingColumn, LogicalType};
+
+/// What the programs allocate with.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const TYPES: &str = "{{\"Date\", type date}, {\"ProduitKey\", Int64.Type}, {\"MagasinKey\", Int64.Type}, \
      {\"ClientKey\", Int64.Type}, {\"Quantite\", Int64.Type}, {\"Montant\", type number}}";
 
-/// A connector whose one table is generated rows, handed over as rows of values.
-struct Rows(usize);
+/// A connector whose one table is generated rows, handed over as rows of values, its columns of
+/// their type or of none.
+struct Rows {
+    rows: usize,
+    typed: bool,
+}
 
 const ROW_COLUMNS: [(&str, RemoteType); 6] = [
     ("Date", RemoteType::Date),
@@ -52,7 +73,10 @@ impl Connector for Rows {
         function == "Sql.Database"
     }
     fn open(&self, _: &str, _: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
-        Ok(Box::new(Rows(self.0)))
+        Ok(Box::new(Rows {
+            rows: self.rows,
+            typed: self.typed,
+        }))
     }
 }
 
@@ -69,7 +93,7 @@ impl Source for Rows {
         }])
     }
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
-        Ok(columns())
+        Ok(columns(self.typed))
     }
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let mut all = Vec::new();
@@ -78,7 +102,7 @@ impl Source for Rows {
             Ok(())
         })?;
         Ok(RemoteRows {
-            columns: columns(),
+            columns: columns(self.typed),
             rows: all,
         })
     }
@@ -103,22 +127,22 @@ impl Source for Rows {
                 RemoteValue::Text(format!("Ville {}", n % 500)),
             ]
         };
-        for from in (0..self.0).step_by(65_536) {
+        for from in (0..self.rows).step_by(65_536) {
             chunk(RemoteRows {
-                columns: columns(),
-                rows: (from..(from + 65_536).min(self.0)).map(row).collect(),
+                columns: columns(self.typed),
+                rows: (from..(from + 65_536).min(self.rows)).map(row).collect(),
             })?;
         }
         Ok(())
     }
 }
 
-fn columns() -> Vec<RemoteColumn> {
+fn columns(typed: bool) -> Vec<RemoteColumn> {
     ROW_COLUMNS
         .iter()
         .map(|(name, ty)| RemoteColumn {
             name: (*name).to_string(),
-            ty: *ty,
+            ty: if typed { *ty } else { RemoteType::Any },
             comparable: true,
             padded_text: false,
             binary_collation: None,
@@ -131,15 +155,18 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
         ["import", file] => import(Path::new(file)),
-        ["rows", n] => rows(n, "Source"),
-        ["rows", n, file] => std::fs::read_to_string(file)
-            .map_err(|e| e.to_string())
-            .and_then(|q| rows(n, &q)),
+        ["rows", n] => rows(n, true, None),
+        ["rows", n, "any"] => rows(n, false, None),
+        ["rows", n, "any", file] => rows(n, false, Some(file)),
+        ["rows", n, file] => rows(n, true, Some(file)),
         ["query", file] => std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
             .and_then(|q| load(&q, &beside(Path::new(file)))),
+        ["model", file] => std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|q| model(&q, &beside(Path::new(file)))),
         [file] => run(Path::new(file)),
-        _ => Err("FILE | import FILE.csv | rows N [FILE.m] | query FILE.m".into()),
+        _ => Err("FILE | import FILE.csv | rows N [any] [FILE.m] | query FILE.m | model FILE.m".into()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -172,10 +199,15 @@ fn import(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn rows(n: &str, query: &str) -> Result<(), String> {
+/// `n` generated rows, of their type or of none, through the query of `file` when there is one.
+fn rows(n: &str, typed: bool, file: Option<&str>) -> Result<(), String> {
     let n = n.parse().map_err(|_| "how many rows?".to_string())?;
+    let query = match file {
+        Some(file) => std::fs::read_to_string(file).map_err(|e| e.to_string())?,
+        None => "Source".to_string(),
+    };
     let mut connectors = Connectors::new();
-    connectors.push(std::sync::Arc::new(Rows(n)));
+    connectors.push(std::sync::Arc::new(Rows { rows: n, typed }));
     load(
         &format!(
             "let Source = Sql.Database(\"srv\", \"db\"){{[Schema=\"dbo\", Item=\"Ventes\"]}}[Data] in {query}"
@@ -243,16 +275,199 @@ fn load(query: &str, opts: &SourceOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// `chunk`'s rows after those of `all`, a thread a column when they are many, as a refresh does.
+fn append(all: &mut Vec<(DataType, GrowingColumn)>, chunk: Chunk) {
+    let cells = chunk.row_count() * chunk.columns().len();
+    if all.is_empty() {
+        let empty = |c: &bicraft_data::ChunkColumn| (c.data_type, GrowingColumn::default());
+        *all = chunk.columns().iter().map(empty).collect();
+    }
+    let pairs = all.iter_mut().zip(chunk.into_columns());
+    let one = |i: usize, column: &mut GrowingColumn, values: Values| {
+        let start = Instant::now();
+        values.grow(column, &on_pool).unwrap();
+        APPENDED[i % APPENDED.len()].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    };
+    if cells < 1 << 18 {
+        pairs
+            .enumerate()
+            .for_each(|(i, ((_, column), c))| one(i, column, c.values));
+        return;
+    }
+    std::thread::scope(|s| {
+        for (i, ((_, column), c)) in pairs.enumerate() {
+            s.spawn(move || one(i, column, c.values));
+        }
+    });
+}
+
+fn on_pool(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    bicraft_scan::pool::run(n, task)
+}
+
+/// The columns, the rows that waited numbered, as a refresh does.
+fn numbered(all: Vec<(DataType, GrowingColumn)>) -> Vec<(DataType, CodedColumn)> {
+    let made: Vec<Mutex<Option<CodedColumn>>> = all.iter().map(|_| Mutex::default()).collect();
+    let (types, columns): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    bicraft_scan::pool::each(columns, |i, column: GrowingColumn| {
+        let start = Instant::now();
+        *made[i].lock().unwrap() = Some(column.finish(&on_pool).unwrap());
+        APPENDED[i % APPENDED.len()].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    });
+    let made = made.into_iter().map(|c| c.into_inner().unwrap().unwrap());
+    types.into_iter().zip(made).collect()
+}
+
+/// The nanoseconds each column took to be put after its former rows (the first columns).
+static APPENDED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+fn model(query: &str, opts: &SourceOptions) -> Result<(), String> {
+    let mut all = Vec::new();
+    let start = Instant::now();
+    let mut sink = |c: Chunk| {
+        append(&mut all, c);
+        Ok(())
+    };
+    let done = load_m_chunks(query, opts, &mut sink).map_err(|e| e.to_string())?;
+    if let Chunked::Whole(c) = done {
+        all.clear();
+        append(&mut all, c);
+    }
+    let read = start.elapsed().as_secs_f64();
+    let mut all = numbered(all);
+    let loaded = start.elapsed().as_secs_f64();
+    let load_peak = usage().map_or(f64::NAN, |u| u.1);
+    if std::env::var_os("COLUMNS_TOO").is_some() {
+        for (i, (_, c)) in all.iter().enumerate() {
+            let s = APPENDED[i % APPENDED.len()].load(Relaxed) as f64 / 1e9;
+            println!(
+                "  column {i}: {s:.3} s coded, {} distinct",
+                c.distinct().len() - 1
+            );
+        }
+        if std::env::var_os("LOADED_ONLY").is_some() {
+            println!("{loaded:.3} s ({read:.3} read), peak {load_peak:.0} MB");
+            return Ok(());
+        }
+    }
+    all.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
+    let rows = all.first().map_or(0, |(_, c)| c.len());
+    let start = Instant::now();
+    // those of the most distinct values first, as many at once as there are threads
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(all[i].1.distinct().len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let distinct: Vec<usize> = all.iter().map(|(_, c)| c.distinct().len() - 1).collect();
+    let all: Vec<_> = all.into_iter().map(|c| std::sync::Mutex::new(Some(c))).collect();
+    let (all, order, next) = (&all, &order, &next);
+    let mut hashes: Vec<(usize, u64, f64)> = std::thread::scope(|s| {
+        let lane = move || {
+            let mut done = Vec::new();
+            while let Some(&i) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let start = Instant::now();
+                let (data_type, column) = all[i].lock().unwrap().take().unwrap();
+                let hash = encoded(data_type, column);
+                done.push((i, hash, start.elapsed().as_secs_f64()));
+            }
+            done
+        };
+        let lanes: Vec<_> = (0..threads).map(|_| s.spawn(lane)).collect();
+        lanes.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let encoded = start.elapsed().as_secs_f64();
+    hashes.sort_unstable_by_key(|(i, ..)| *i);
+    if std::env::var_os("COLUMNS_TOO").is_some() {
+        for (i, hash, seconds) in &hashes {
+            println!(
+                "  column {i}: {seconds:.3} s, {} distinct, {hash:016x}",
+                distinct[*i]
+            );
+        }
+    }
+    let hash = hashes.iter().fold(0u64, |h, (_, one, _)| {
+        (h.rotate_left(7) ^ one).wrapping_mul(0x0100_0000_01b3)
+    });
+    let (cpu, peak) = usage().unwrap_or((f64::NAN, f64::NAN));
+    println!(
+        "{loaded:.3} s, encoded {encoded:.3} s, cpu {cpu:.2} s, peak {peak:.0} MB ({load_peak:.0} loaded), {} \
+         columns, {rows} rows, checksum {hash:016x}",
+        hashes.len()
+    );
+    Ok(())
+}
+
+/// A hash of the files of a column and of its hierarchy.
+fn encoded(data_type: DataType, mut column: CodedColumn) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let logical = match data_type {
+        DataType::Int64 => LogicalType::Int64,
+        DataType::Double => LogicalType::Double,
+        DataType::Decimal => LogicalType::Decimal,
+        DataType::DateTime => LogicalType::DateTime,
+        DataType::Boolean => LogicalType::Boolean,
+        _ => LogicalType::String,
+    };
+    let mut at = Instant::now();
+    let many = column.distinct().len() > 1 << 19;
+    let mut stage = |name: &str| {
+        if std::env::var_os("COLUMNS_TOO").is_some() && many {
+            println!("    {name} {:.3} s", at.elapsed().as_secs_f64());
+        }
+        at = Instant::now();
+    };
+    let text = TextStorage::for_culture("en-US", true);
+    if logical == LogicalType::String {
+        column = column.canonicalize(&text).unwrap();
+    }
+    stage("canonical");
+    let run = |n: usize, task: &(dyn Fn(usize) + Sync)| {
+        (0..n).for_each(task);
+        true
+    };
+    let options = EncodeOptions::default();
+    let enc = encode_coded_on(&column, logical, &options, &run).unwrap();
+    stage("files");
+    let blank = column.first_row(0).is_some();
+    let pairs = enc.ids.iter().zip(column.distinct()).skip(usize::from(!blank));
+    let mut entries: Vec<(u32, CellValue)> = pairs.map(|(id, v)| (*id, v.clone())).collect();
+    // values stored as one (0 and -0) have one id
+    if !entries.is_sorted_by(|a, b| a.0 < b.0) {
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|(id, _)| seen.insert(*id));
+    }
+    stage("entries");
+    let options = AttributeHierarchyOptions {
+        sort_by: None,
+        id_to_pos: enc.stats.kind == EncodingKind::Hash,
+    };
+    let h = build_attribute_hierarchy_with(&entries, &Collation::for_culture("en-US"), &options).unwrap();
+    stage("hierarchy");
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (enc.idf, enc.idfmeta, enc.dictionary, enc.hidx, h.members).hash(&mut hash);
+    hash.finish()
+}
+
 fn report(start: Instant, chunks: &[Chunk]) {
     let seconds = start.elapsed().as_secs_f64();
     let (cpu, peak) = usage().unwrap_or((f64::NAN, f64::NAN));
     let rows: usize = chunks.iter().map(Chunk::row_count).sum();
     let (mut ints, mut amount, mut days, mut blanks) = (0i64, 0f64, 0f64, 0usize);
-    // the texts in the order of the rows
+    // the texts in the order of the rows, and every value in the order of its column's
     let mut texts = 0u64;
+    let mut each: Vec<u64> = Vec::new();
     for chunk in chunks {
-        for c in chunk.columns() {
+        each.resize(chunk.columns().len(), 0);
+        for (c, each) in chunk.columns().iter().zip(&mut each) {
             for v in (0..chunk.row_count()).filter_map(|i| c.values.get(i)) {
+                let bits = match &v {
+                    CellValue::Null => 1,
+                    CellValue::Bool(b) => 2 + u64::from(*b),
+                    CellValue::Int(i) | CellValue::Decimal(i) => (*i as u64).rotate_left(8) ^ 5,
+                    CellValue::Real(x) | CellValue::DateTime(x) => x.to_bits(),
+                    CellValue::Text(t) => t.len() as u64,
+                };
+                *each = (each.rotate_left(5) ^ bits).wrapping_mul(0x517c_c1b7_2722_0a95);
                 match v {
                     CellValue::Int(i) => ints = ints.saturating_add(i),
                     CellValue::Real(x) => amount += x,
@@ -275,9 +490,10 @@ fn report(start: Instant, chunks: &[Chunk]) {
         .count();
     println!(
         "{seconds:.3} s, coded {:.3} s, cpu {cpu:.2} s, peak {peak:.0} MB, {} chunks, {cells} columns of \
-         cells, {rows} rows, checksum {ints} {amount:.2} {days} {blanks} {texts:x}",
+         cells, {rows} rows, checksum {ints} {amount:.2} {days} {blanks} {texts:x} {:x}",
         coded(chunks),
-        chunks.len()
+        chunks.len(),
+        each.iter().fold(0u64, |h, one| h.rotate_left(9) ^ one)
     );
 }
 

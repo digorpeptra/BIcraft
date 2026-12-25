@@ -1932,11 +1932,7 @@ mod tests {
                 },
             ],
             limit: Some(10),
-            group: None,
-            joins: Vec::new(),
-            union: Vec::new(),
-            having: vec![],
-            join_limits: vec![],
+            ..RemoteQuery::default()
         };
         // a v2/v3 service has no date literal: a date compares as a datetime at midnight
         let date = Pred::Compare {

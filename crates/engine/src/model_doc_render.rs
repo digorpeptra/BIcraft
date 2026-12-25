@@ -545,7 +545,7 @@ fn h(s: &str) -> String {
 fn h_code(out: &mut String, code: &str, label: &str) {
     let _ = writeln!(
         out,
-        "<pre aria-label=\"{}\"><code>{}</code></pre>",
+        "<pre tabindex=\"0\" role=\"region\" aria-label=\"{}\"><code>{}</code></pre>",
         h(label),
         h(code)
     );
@@ -1174,7 +1174,7 @@ pub(crate) fn xlsx(d: &Doc) -> Result<Vec<u8>, String> {
             ]
         })
         .collect();
-    workbook(vec![
+    let sheets = vec![
         ("Model", sheet(&["Property", "Value"], &model)),
         (
             "Tables",
@@ -1303,5 +1303,6 @@ pub(crate) fn xlsx(d: &Doc) -> Result<Vec<u8>, String> {
                 &queries,
             ),
         ),
-    ])
+    ];
+    workbook(sheets, &[])
 }

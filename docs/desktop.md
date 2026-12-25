@@ -87,8 +87,9 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   and what reads it, its answer window shows a spinner, then the per-table results.
 - **Where the commands are** (G127, Desktop 2.160's places): a button is where a Desktop user looks
   for it. The Power Query editor's commands are in the editor's own window, not on the main ribbon:
-  Export results on its Home tab, Column profile and Query dependencies on View, Diagnose step and
-  View native query on its **Tools** tab (and a step's menu), Format next to the formula and in the
+  Export results on its Home tab, Column profile and Query dependencies on View, Column from examples and Invoke custom function on
+  Add column, Diagnose step and View native query (also in a step's menu), Start and Stop
+  diagnostics on its **Tools** tab, Format next to the formula and in the
   Advanced editor, New query, rename, groups, Move to group and Enable load in the queries list
   and its menu. Transform data and Refresh are on Home ›
   Queries, each with a menu: Refresh's has Refresh schema, Transform data's has Data source
@@ -118,6 +119,8 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   (New measure, Quick measure) and Share (Open in Desktop). Opening, recent files, servers and Quit
   are in File; Ctrl+O opens a file (`.pbix .pbit .pbip .bim`, native dialog), and so does dropping
   it on the window.
+  A data file (CSV, Parquet, a database file…) opened or dropped goes to Get data when the model open can
+  take it; with nothing open the window says to create a blank report first.
 - **Insert**: Pages (New page, or New report on a model without one), Visuals (New visual; More
   visuals: import, manage, remove a custom visual), Elements, Sparklines and Visual projects
   (create, compile and package a visual).
@@ -125,7 +128,8 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   (New measure, whose menu has Measures from a template and Find and replace in DAX; Quick measure,
   New column, New table with the refresh info table in its menu, New calculation group), Calendars
   (Mark as date table: the table, its date column and, under each column that cannot mark it, why,
-  with Unmark on a table that is marked; New date table), Parameters, Security (Manage roles, View as), Report
+  with Unmark on a table that is marked; New date table, which proposes to
+  relate the first date column of each fact table), Parameters, Security (Manage roles, View as), Report
   measures (only on a report without its own model), then Translations and Value styles as menus.
 - **Analyze**: Validate (Check, which opens the Problems pane; Best practices, Repair report), usage,
   storage, tests and BIcraft deployment.
@@ -184,7 +188,7 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   (the registry's other File commands; Copy diagnostics puts `about.diagnostics`' lines, BIcraft's
   version and build, the system, the kind of file open but never its path or names, and the app's
   shell, language and theme on the clipboard for a bug report). **Save** (Ctrl+S; a file never saved goes to Save As), **Save As**,
-  **Export**: Save a copy as, Convert to PBIX / PBIT / PBIP (the saved file; the open one is not
+  **Export**: Save a copy as (the type picked in the Save dialog; the new file becomes the open one), Convert to PBIX / PBIT / PBIP (the saved file; the open one is not
   touched), Render the page to PNG, Compare with another file (the diff as text), each with the
   Save or Open dialog and its output (what was written, warnings). **Close** asks first when the
   file has unsaved edits. With nothing open the File view's Home is the start screen.
@@ -404,7 +408,10 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   (its new expression re-derives the columns, and a new name goes in the same command: one undo
   step); **New measure** (Home, Modeling, the Data pane's menu)
   opens the bar with `Measure = ` in the selected or first table and commits with `measure.add`.
-  Ctrl+Z after a commit is the engine's undo: the bar shows the previous expression again. While
+  Ctrl+Z after a commit is the engine's undo: the bar shows the previous expression again. A formula
+  someone else (another editor of the server's session, an agent) changed while it was edited here is not
+  replaced unseen: the bar says so, **Enter** then replaces it and **Esc** shows it; the Power Query
+  editor's Close & Apply does the same. While
   you type, **autocomplete** lists DAX functions (the engine's list, `dax.functions`), keywords
   (VAR, RETURN…), tables (`'Sales'`), columns (`'Sales'[Amount]`; after `'Sales'[` that table's
   columns and measures) and measures (`[Total]`; after `[` the measures, and the home table's
@@ -631,9 +638,19 @@ of the buttons a key tip presses, as their click does.
   previous one: the title row, document tabs and ribbon; the view rail; the formula bar (when shown); the view
   (report canvas, table view, model diagram, DAX query view); each side pane, left to right
   (Filters, Build, Data, Sync slicers, Bookmarks, Selection, the panes' rail); the page tabs; the
-  status bar. The focus lands on the section's first control. F6 activates the Selection pane
+  status bar. The focus lands on the section's first control. A pane opened from the closed panes' icons takes the focus, and closed from its own button gives it back to them. F6 activates the Selection pane
   when it is open, as in Desktop; without it F6 and Shift+F6 move as Ctrl+F6 does. In the Model
-  view the Properties pane and the Data pane are sections of their own, after the diagram.
+  view the Properties pane and the Data pane are sections of their own, after the diagram. The File
+  view has three: the title row, its side menu and its page.
+- **The focus is always somewhere** (`keyboard::keep_focus`, 2026-12-23), once the keyboard is in use. A control
+  that only drops it (egui does on Enter and Escape in a text box) takes it again; one that goes away or
+  greys itself gives it to the nearest control of its section, else to the view in the middle. A pane
+  opened by its icon of the right rail has the focus, and its icon has it when the pane closes. A dialog
+  that goes on to its next step (Get data's Navigator) focuses that step's first control.
+- **File view**: opened from the keyboard, its side menu has the focus, which Up and Down move, the
+  page shown with it; Escape goes back to the control that opened it. A file opened gives the focus to
+  its report page. Tab goes through the title row, the menu and the page, so that it alone reaches a file on the start
+  screen; Ctrl+O works there too.
 - **Key tips** (`crates/ui/src/key_tips.rs`): Alt pressed and released alone, or F10, shows a
   letter under each ribbon tab; typing it selects the tab (File opens the File view) and shows a
   letter on each of the tab's command buttons; typing a button's letter does what its click does
@@ -669,7 +686,9 @@ of the buttons a key tip presses, as their click does.
   report's tab order (`tabOrder`, Selection pane › Tab order), then the visuals without one top
   to bottom, left to right; hidden visuals and groups are skipped. The focused visual is selected,
   as a click selects it, so the canvas's keys act on it: the arrows move it (Shift: 10 px, one
-  `visual.move`, the same nudge as with nothing focused), Ctrl+Right enters its data points (a
+  `visual.move`, the same nudge as with nothing focused), Ctrl+Shift and the arrows size it by 10 px
+  (its right and bottom edges, on the page; the Size and position card takes exact numbers), each press
+  said by the live region ("Position 20, 31; size 400 × 310"), Ctrl+Right enters its data points (a
   slicer's items, `crates/ui/src/slicer_items.rs`),
   Shift+F10 or the Menu key opens its menu, Delete removes it (the focus then goes to the page),
   Ctrl+C, Ctrl+X, Ctrl+D copy, cut and duplicate it. Escape gives the focus back to the page and
@@ -695,8 +714,17 @@ of the buttons a key tip presses, as their click does.
 - **In a report framed by another page** Tab goes through every section and out of the frame
   ([embedding.md](embedding.md#the-frame)); everywhere else:
 - **Tab and Shift+Tab move inside a section** and wrap at its ends (Desktop's "Move focus forward /
-  backward in a section"). The arrow keys move the focus to the neighbouring control (ribbon
-  buttons, page tabs, rows of a list). Enter or Space activates the focused control.
+  backward in a section"), each row from left to right. The arrow keys move the focus to the neighbouring control (ribbon
+  buttons, page tabs, rows of a list) and stay in the section. Enter or Space activates the focused control;
+  on an item of a drop-down list it chooses, closes the list and gives the focus back to its box.
+- **Shortcuts work wherever the focus is** but in a text box, whose keys are its own (Ctrl+S, Ctrl+Shift+P and
+  F6 work there too): Ctrl+Z undoes with the focus on a button or a row.
+- **A pane's handle** is the last stop of its pane: Left widens the pane, Right narrows it.
+- **Lists under a text box** (the palette's commands, the suggestions of the formula bar and of the DAX
+  and M boxes): the focus stays in the text, and a live region says the row Enter takes and its place
+  ("SUM, function, 1 of 19").
+- **Formula bar**: Enter and Escape give the focus back to the control that had it before. The status bar says,
+  as the keyboard enters an editor that types Tab, that Ctrl+F6 leaves it.
 - **Data pane tree**: Right arrow unrolls the focused table, folder or hierarchy, Left arrow rolls
   it up; Enter and Space toggle it. In its search box, Enter or Down arrow takes the focus to the
   first matching field (G222).
@@ -717,7 +745,8 @@ of the buttons a key tip presses, as their click does.
   dialog focuses its first control under its title bar; Escape (or Cancel, OK) closes it and the
   focus returns to the control that had it, such as the ribbon button that opened it. With a list
   open in the dialog, Escape closes the list alone (`keyboard::escape`). A control the focus reaches in a
-  scrolled list is scrolled into sight. Tab leaves the code boxes of the dialogs and the panes; it is
+  scrolled list is scrolled into sight; Page Up and Page Down scroll the body of a dialog. Escape closes the Power Query editor
+  too, unless something is open in it, and asks first when it holds changes. Tab leaves the code boxes of the dialogs and the panes; it is
   typed only in the formula bar and in the DAX query and TMDL editors, which Ctrl+F6 leaves.
 - **Data view's grid**: Tab reaches its rows; the arrows move the selected cell (and the focus with it, past the
   rows shown), Home and End go to the row's first and last cell, Shift and the arrows extend the
@@ -742,7 +771,10 @@ of the buttons a key tip presses, as their click does.
   controls of one name in a dialog without something to tell them apart; and a name starts with
   the text painted on the control (`tests/label_ui_tests.rs`).
 
-Tests: `crates/ui/src/tests/keyboard_ui_tests.rs` (key presses only: the Ctrl+F6 cycle and back,
+Tests: `crates/ui/src/tests/keyboard_tasks_ui_tests.rs` (a report made task by task with key presses only: open a
+file, load a CSV file, add a visual and its fields, move, size and sort it, its title, a measure with
+completion, a filter, the pages, the panes, the palette, undo, save; after each key the focus is on a control in sight,
+with its ring); `crates/ui/src/tests/keyboard_ui_tests.rs` (key presses only: the Ctrl+F6 cycle and back,
 F6 to the Selection pane, Tab wrapping in the page tabs and the ribbon, Right / Left / Enter on a
 Data pane table, Manage relationships opened with Enter, Tab trapped, Escape giving the focus
 back, the same for Manage security roles and Customize theme, a pointer press hiding the ring,
@@ -759,10 +791,44 @@ every branch of a Model tab, in English and
 French with the live region's text);
 `key_tips::tests` (codes unique and prefix-free on every tab in both languages, initials first,
 two characters past 36, badge contrast), `shortcuts_list::tests`; offscreen captures `keyboard-*`
-(`apps/bicraft-desktop/src/tests/keyboard_shots.rs`). Not done: the readers' tools on a visual (the "Reader tools" row). In headless Chromium (2026-12-23), Tab, Ctrl+F6, Shift+F10 and Escape work ([ci.md](ci.md#the-browser-tests)). Not checked with Narrator, NVDA or JAWS, nor in a browser's own window (which may
+(`apps/bicraft-desktop/src/tests/keyboard_shots.rs`). Not done: the readers' tools on a visual (the "Reader tools" row). In headless Chromium (2026-12-23), Tab, Ctrl+F6, Shift+F10 and Escape work ([ci.md](ci.md#the-browser-tests)). Heard with Orca on Linux (below). Not checked with Narrator, NVDA or JAWS, nor in a browser's own window (which may
 keep F6, Ctrl+F6, F10, Alt and the Menu key for itself), nor in the running desktop window
 (whether Windows' own Alt / F10 window-menu handling comes first, whether Alt+Shift switches the
 input language before the digit arrives, whether Alt+Shift+digits reach a browser page, whether winit delivers the Menu key); docs/gaps.md G84.
+
+### Heard with Orca (2026-12-23)
+
+The desktop app was used through Orca 46.1 on Ubuntu 24.04, under Xvfb with a window manager, the AT-SPI bus and
+a speech dispatcher whose voice writes to a file what it is given to say. Ten tasks, by keys: the words below were
+**heard**, that is, written by that voice (which writes the signs ✓ and › as "?"; Orca gives them to it as they are).
+
+| Task | Keys | Heard before | Heard now |
+|---|---|---|---|
+| Open a report | the app started on a file; another opened through the control channel | "frame" | "Shop.pbip - BIcraft frame"; a missing file: the reason |
+| Change page | Ctrl+F6 to the page tabs, Tab, Enter | "Details toggle button not pressed", "pressed" | the same |
+| Read a table | Tab to it, Ctrl+Right, arrows | the same row twice, "1 of 10" and "2 of 10" | the cell first: "Category: Books, …", then "Total: 12, …" |
+| Select a bar | Ctrl+Right, arrows, Enter | "Category: Games, Total: 20, 2 of 4", "Selected points: 1" | the same |
+| Filter with a slicer | Ctrl+Right, Space | "checked", then "South: selected" | "checked" |
+| Add a visual | Ctrl+Shift+P, "new visual", arrows, Enter | nothing of the rows, "✓ Visual added" | "New visual", its place in the ribbon, "2 of 46" (since the merge of 2026-12-24 the place in the list comes first: "New visual, 2 of 46, Insert › Visuals", read from the tree), "Visual added" |
+| Bind a field | the Data pane, Right, Down, Space | "Sales toggle button pressed", "Visual changed" three times | "Sales", "collapsed", "expanded"; "Visual changed" once, "checked" |
+| Write a measure | Ctrl+Shift+P, "new measure", Enter | the control focused before; nothing of the suggestions | "Formula entry", "SUBSTITUTE, function, 1 of 19" |
+| Read an error | Enter on a formula with an error | "Measure added" | "Measure added", "Saved with an error: table `Sales` has no column or measure `Nope`" |
+| Save | Ctrl+S | "✓ Saved" | "Saved" |
+
+- **Only read from the tree**, not heard: the table of values under a focused visual, which Orca reaches with
+  commands of its own (Insert and other keys), and the place of a visual or of a slicer's item in its list, which Orca
+  does not say for these roles.
+- **How the keys came.** They were given to the window as egui events, by a hook of a local build that is not in the
+  repository: BIcraft is never driven by the system's synthetic input. So Orca's own commands, its echo of
+  typed characters and its reading of the caret, which follow the keyboard itself, were not tried.
+- **Rules this gave the UI.** A live region has an id of its own (`keyboard::live_place`): one that moved with its
+  neighbours was read again. What a list highlights while the focus stays in a text box is said by
+  `keyboard::say`. A button is a toggle only when `widgets::switches` says so. A place in a list counts from 0, its
+  count is on what holds the items (`keyboard::place`). AccessKit's Linux adapter leaves out the expanded state, which
+  `widgets::unrolled` puts in words there, and there only.
+- **In French** a measure with an error, Save and the panes were heard too.
+
+Tests: `crates/ui/src/tests/screen_reader_ui_tests.rs`, which listens to the accessibility tree as the system's adapters do.
 
 ## Right-click menus (inventory, 2026-12-17)
 
@@ -789,7 +855,7 @@ BIcraft can do; **partial**: some are missing (listed in docs/gaps.md G190); **n
 | Filters pane: a filter card | the card's buttons (clear, lock, hide, remove); Learn lists no separate right-click menu | none (the card's buttons do it) | `visual.filter`, `page.filter`, `report.filter`, `*.clear_filters` |
 | Selection pane: a visual or group | group, ungroup, hide, show | full (2026-12-17; a right click selects the row; Group on the selection of two visuals or more) | `visual.group`, `visual.ungroup`, `visual.set_hidden` |
 | Bookmarks pane: a bookmark | update, rename, delete, group, ungroup, data, display, current page, all or selected visuals | full: Update, Rename (in place), Delete, Group, Ungroup (2026-12-17); Data, Display and Current page (check boxes, checked as the bookmark applies them), All visuals and Selected visuals (radio buttons; Selected visuals targets the visuals selected on the canvas, greyed when none is) (2026-12-18) | `bookmark.update`, `bookmark.set` (`data`, `display`, `current_page`, `visuals`), `bookmark.rename_group`, `bookmark.remove`, `bookmark.group`, `bookmark.ungroup` |
-| Data view: a column header | sort, clear sort, clear filter, copy, copy table, new measure, new column, refresh data, edit query, rename, delete, hide, unhide all, new group, properties | full (2026-12-17): Sort ascending and descending, Clear sort, Clear filter, Copy column, Copy table, New column, New measure, Rename column, Delete column, Hide (Unhide), New group, Refresh data, Edit query; Unhide all (the table's hidden columns and measures) and Properties (the Model view on the column) 2026-12-18 | grid sort and filter (view state), clipboard, `column.add`, `measure.add`, `column.rename`, `column.remove`, `column.set` (hidden), `column.group`, `model.refresh`, `query.list` (the editor on the table's query) |
+| Data view: a column header | sort, clear sort, clear filter, copy, copy table, new measure, new column, refresh data, edit query, rename, delete, hide, unhide all, new group, properties | full (2026-12-17): Sort ascending and descending, Clear sort, Clear filter, Copy column, Copy table, New column, New measure, Rename column, Delete column, Hide (Unhide), New group (Edit groups on a group column, 2026-12-23, here and in every other menu that has it), Refresh data, Edit query; Unhide all (the table's hidden columns and measures) and Properties (the Model view on the column) 2026-12-18 | grid sort and filter (view state), clipboard, `column.add`, `measure.add`, `column.rename`, `column.remove`, `column.set` (hidden), `column.group`, `model.refresh`, `query.list` (the editor on the table's query) |
 | Data view: a cell | copy, copy table | full (Copy table 2026-12-17) | clipboard |
 | Data view: its Data pane | the Data pane's menus | full (2026-12-17): a table's Preview query, Refresh data, Edit query, New measure, New column, Hide, Mark as date table; a column's Hide, New group; a table's Unhide all (one `model.set_properties`, one undo step), a table's and a column's Properties (2026-12-18); a column's New quick measure, Rename and Delete from model (2026-12-18; the pane lists tables and columns, measures are in the Report view's) | `query.preview`, `object_menus.rs`: `model.refresh`, `query.list`, `measure.add`, `column.add`, `table.set`, `column.set`, `column.group`, `measure.quick` (its dialog, the column as base), `column.rename`, `column.remove` (their forms) |
 | Model view: table, column, measure, relationship, background, layout tab | the Data pane's items; a relationship's properties and delete; a layout's rename, delete, add | full (2026-12-17: a table's New measure, New column, Hide, Mark as date table on the diagram and in the Data pane; a column's Hide, and New group on the diagram; a relationship's Properties; 2026-12-18: a table's Unhide all, a table's, column's or measure's Properties, which selects it alone for the Properties pane; a measure's Hide on the diagram and in the Data pane) | `menus::TABLE`, `COLUMN`, `MEASURE`, `RELATIONSHIP`, `MODEL`, `LAYOUT_TAB`, `model_explorer::COMMANDS`, `object_menus.rs` (`relationship.set` opens the Edit relationship window; Unhide all sends one `model.set_properties` over the hidden objects, one undo step; a measure's Hide is `measure.set`; Properties is view state) |
@@ -947,7 +1013,8 @@ look the same:
   tables with their columns, hierarchies (and their levels) and measures; the Model tab is the
   Model explorer (calculation groups and their items, cultures, data sources, functions,
   measures, perspectives, relationships, roles, shared expressions, tables, each with its
-  count). A search box keeps the rows whose name holds its text. A click selects a table,
+  count). A search box keeps the rows whose name holds its text. Only the rows in view, a few more and
+  the focused one are laid out, and in the accessibility tree; Tab and the arrows bring the others. A click selects a table,
   column, measure, calculation group or item, hierarchy, relationship, role, culture, shared
   expression or data source in the details panel, whose Properties edit it through its
   commands: a calculation item's name, description, expression and format string expression
@@ -1107,16 +1174,16 @@ Which visuals scroll (2026-12-17):
 |---|---|:-:|:-:|
 | Table and matrix: rows | vertical | yes | yes |
 | Table: rows past the snapshot's 1,000 | vertical | yes since 2026-12-18: the bar spans the whole result, the rows read from the engine as the reader scrolls (`visual.rows`, below) | yes |
-| Matrix: rows past the snapshot's 1,000 data rows | vertical | yes since 2026-12-18 (second lot): its body rows (members, subtotal rows, leaves) read from the engine in windows of 1,000, the bar spanning every body row (`visual.rows`, below); up to 1,000,000 data rows (100,000 before 2026-12-20) | yes |
+| Matrix: rows past the snapshot's 1,000 data rows | vertical | yes since 2026-12-18 (second lot): its body rows (members, subtotal rows, leaves) read from the engine in windows of 1,000, the bar spanning every body row (`visual.rows`, below); up to 5,000,000 data rows since 2026-12-23 (2,000,000 with several row fields of many values) | yes |
 | Multi-row card: cards past the snapshot's 1,000 | vertical | yes since 2026-12-18 (second lot), as a table's rows (200 cards drawn before) | yes |
 | Slicer of one field (classic list, horizontal tiles, new list, buttons): items past the snapshot's 1,000 | vertical (horizontal for tiles) | yes since 2026-12-18 (second lot), as a table's rows; the dropdown's open list since 2026-12-19 (below); range and relative modes need no list (a range's ends are the column's whole data) | yes |
-| Hierarchy slicer: top-level items past the snapshot's | vertical | yes since 2026-12-18 (line lot): read from the engine in windows of top-level items, every row of the levels under each (`visual.rows`, below), up to 100,000 rows | yes |
+| Hierarchy slicer: top-level items past the snapshot's | vertical | yes since 2026-12-18 (line lot): read from the engine in windows of top-level items, every row of the levels under each (`visual.rows`, below), up to 5,000,000 rows since 2026-12-23 | yes |
 | Table and matrix: columns wider than the visual | horizontal | yes, by whole columns; a matrix's row headers stay in place when they take at most half its width (2026-12-18), else they scroll too | yes |
 | Table and matrix: column headers while the rows scroll | vertical | stay on top | no (already) |
 | Matrix: column groups past the first 60 | horizontal | yes, every group the snapshot gives (2026-12-18; past 60 groups the renderer builds only the columns in view and the last ones, and sizes every column from its header, its total and the first 8 rows, BIcraft's choice) | yes |
 | Multi-row card (classic and Fluent 2) | vertical | yes | yes |
 | Column, bar and combo charts: categories (`axes::scroll_bar`) | horizontal (vertical for bars) | yes, every category the snapshot gives (up to 1,000 since 2026-12-18; 40 for bars and 60 for columns before) | yes |
-| Column, bar and combo charts: categories past the snapshot's 1,000 rows | horizontal (vertical for bars) | yes since 2026-12-18 (chart lot): read from the engine in windows of whole categories, every series of each (`visual.rows`, below), up to 100,000 rows; not over a continuous axis, with small multiples or an axis expanded several levels (said in the status bar) | yes |
+| Column, bar and combo charts: categories past the snapshot's 1,000 rows | horizontal (vertical for bars) | yes since 2026-12-18 (chart lot): read from the engine in windows of whole categories, every series of each (`visual.rows`, below), up to 5,000,000 rows since 2026-12-23; a continuous axis is drawn whole, small multiples scroll by panels (render.md) | yes |
 | Line, area, stacked area and 100 % stacked area charts over a categorical axis: categories (`axes::scroll_bar`) | horizontal | yes since 2026-12-18 (line lot): since 2026-12-21 they scroll past the least category width as column charts do (Desktop 2.161.851.0; up to 400 categories fitted before); past the snapshot's 1,000 rows read from the engine in windows of categories (`visual.rows`, below); over a continuous axis (dates, numbers) the first 400 laid out, no bar, said in the status bar | yes |
 | Waterfall: a breakdown's steps (`axes::stepped_scroll_bar` under Fluent 2, `axes::scroll_bar` else) | horizontal | yes, up to 1,000 categories (60 before 2026-12-18; a waterfall without a breakdown fits its 60 first categories); past the snapshot's rows since 2026-12-18 (chart lot), in windows of steps | yes |
 | Slicer: classic list (and its hierarchy), new list, a button slicer's rows of tiles | vertical | yes | yes |
@@ -1139,12 +1206,15 @@ dropped), drops it when the table's data in the snapshot changes (a filter, a so
 the page changes, and asks for one window per table at a time. The total row is the whole
 result's in every window (the engine evaluates it), and the rows are banded by their place in the
 whole result. Since 2026-12-19 the engine cuts every window from the visual's whole result,
-evaluated once and kept between window reads (at most 4 results and 400,000 rows per evaluation
-state, 256 MiB since 2026-12-20, their rows packed since 2026-12-22, keyed by the data, the model, the visual, the filters under the reader's state and View
-as), so scrolling through a visual evaluates it once; a table's visual calculations and "Show
-value as" are computed over its whole result (up to 100,000 rows, 1,000,000 since 2026-12-20), then
-cut, so they scroll past the snapshot's rows too (a larger table, or one whose result exceeds
-256 MiB, with them stops there, said in the status bar).
+evaluated once and kept between window reads (at most 16 results and 256 MiB for all the callers
+of a session since 2026-12-24, or a larger one alone, up to 1 GiB; held as columns since 2026-12-23; keyed
+by the data, the model, the visual, the filters under the reader's state and whose rows it holds: View as
+or a server's roles), so scrolling through a visual evaluates
+it once; a table's visual calculations and "Show value as" are computed over its whole result (up to
+5,000,000 rows since 2026-12-23), then cut, so they scroll past the snapshot's rows too
+([render.md](render.md#results-past-a-million-rows-2026-12-23-g165-35), with the bounds: 2,000,000
+rows for a visual that groups by several columns of many values). What is not read is said
+under the visual ("First rows only: 1,000 / 6,000,000") since 2026-12-23, and why in the status bar.
 BIcraft's choice: the column widths come from the rows held (the window's), so they can change
 between windows; Desktop's widths while it reads further are not compared.
 
@@ -1158,7 +1228,7 @@ since the second lot of 2026-12-18, matrices
 with row fields (`crates/ui/src/visual_rows.rs`, one window per visual of the page shown). A
 matrix's window is a range of its body rows, not of its data rows: when its result has more rows
 than the snapshot gives, the app reads its body rows from the first one, and `visual.rows` builds
-them from the whole result (at most 1,000,000 data rows since 2026-12-20, 100,000 before) as the
+them from the whole result (at most 5,000,000 data rows since 2026-12-23) as the
 renderer draws them (the members in
 the matrix's order, each expanded member's subtotal row on top or at the bottom, its children),
 then gives the data of the window's rows and of the members above its first row, the subtotals
@@ -1168,15 +1238,14 @@ row (`bicraft_render::matrix_outline`, `tables::matrix_body`), so the scroll bar
 accessible value count every body row and the subtotals and grand total are the whole matrix's;
 its column groups come from its grand total's levels too, so every window has the same columns
 (the column window past 60 groups unchanged); its visual calculations and "Show value as" are
-computed over the whole result, then cut. A matrix of more than 1,000,000 data rows, or whose result exceeds 256 MiB, scrolls
-through the snapshot's rows, said in the status bar ("The visual's rows past those shown first could not
-be read: …").
+computed over the whole result, then cut. A larger matrix scrolls through the snapshot's rows, said
+under it and in the status bar ("The visual's rows past those shown first could not be read: …").
 
 Charts read their categories through the same windows since the chart lot of 2026-12-18: a
 column, bar or combo chart, or a waterfall with a breakdown, whose data in the snapshot is
 truncated reads its categories from the first one in windows. A chart's rows are category ×
 series, so a window is a range of categories with every series of each (at most 1,000 categories
-and 5,000 rows), cut from the chart's whole result (at most 100,000 rows) in the order the
+and 5,000 rows), cut from the chart's whole result (at most 5,000,000 rows) in the order the
 renderer lays the categories out (`data.categories`); the renderer places them at their index
 among every category, so the category scroll bar's range, thumb and accessible value ("Scroll
 the categories: categories 4981–5000 / 5000") count every category, and takes the legend's
@@ -1211,7 +1280,7 @@ read). A hierarchy slicer
 (a slicer of several fields; BIcraft lists its top level, its chevrons do not expand it) reads its
 top-level items in the same windows when its result has more rows than the snapshot gives: a
 window is up to 1,000 values of its first field with every row of the levels under each (at most
-5,000 rows, from a result of at most 100,000), so its scroll bar spans every top-level item. Learn
+5,000 rows, from a result of at most 5,000,000), so its scroll bar spans every top-level item. Learn
 gives Desktop's slicers windows of 200 values.
 
 The HTML viewer (`crates/view/src/page.html`) scrolls the same visuals since 2026-12-18: tables
@@ -1349,6 +1418,14 @@ design, as is the drag and drop below).
   and lists them with check boxes, all ticked, "(Select all columns)" first and "Use original
   column name as prefix"; when the column has more values than were read, "The list may be
   incomplete" and Load more. A column of records expands with `Table.ExpandRecordColumn`.
+- **Group by** takes several new columns (Add aggregation), and the gear reopens them all.
+- **Detect data type** (Transform, a column header's menu) reads the first 200 rows
+  (`query.detect_types`) and adds the Change type step of the columns picked, or of every column.
+- **Add column › Standard** with several columns picked works between them, in click order;
+  **Invoke custom function** lists the function queries and offers, for each parameter, the column
+  of its name, another column or a value.
+- **A column header's Drill down** makes the query the column's values; **Add as new query** makes
+  a new query of them. **View › Go to column** picks a column and scrolls to it.
 - **Query groups.** A query dragged onto a group's row joins the group, onto Other queries
   leaves it (by keyboard: the query's menu, Shift+F10, Move to group). A group dragged onto a
   sibling group takes its place; on a focused group row Alt+Shift+↑ / ↓ moves it, as its menu's
@@ -1421,11 +1498,35 @@ being handled"; public issue #29, winit's own issue #3992). With no modal loop i
 the window keeps drawing while a dialog is up. One dialog at a time: Open, Browse… or Choose
 where… pressed again while one is up starts nothing, and a cancelled dialog changes nothing.
 
+## Files a refresh reads
+
+A report opened from disk may read no file of the computer ([threat-model.md](threat-model.md)), so its CSV
+files and workbooks need the user's agreement before a refresh. **Refresh** then opens **Allow access to files**
+(`crates/ui/src/file_access.rs`): the folder that holds every file the queries name (`sources.list`; a
+whole disk is never proposed), **Allow and refresh**, **Choose a folder…**, Cancel. It runs
+`model.refresh {data_root}`; the folder and those inside it can be read until the report is closed. A
+report made in the window has its folder already, from Get data. The Power Query editor of a report just
+opened asks the same question for the query it shows (**Allow**), and the Data view of a table whose rows were
+never read has a **Load data** button (G618).
+
+**Load** in Get data and **Close & Apply** in the Power Query editor read the rows of the tables they changed at
+once (`crates/ui/src/data_load.rs`, `model.refresh {tables}`), from a file or a database, and the status bar says how
+many. The project keeps them ([data-sources.md](formats/data-sources.md#the-rows-a-project-keeps-g270)), so that it opens
+with its data. A PBIX and a server's workspace are left to **Refresh**: there it writes the file, or the server's
+policy decides. A refresh that lacks a user name and password opens **Data source settings** on that source and
+goes on once they are given.
+
 ## Live reload
 
 A local file or project is watched as `bicraft-cli view` watches it (`bicraft_engine::watch`: the
 paths, sizes and modification times of the model and report files, polled every 150 ms; a change
-is re-read once it has been still for 300 ms). The session runs on a worker thread, so the window
+is re-read once it has been still for 300 ms). What is compared is the state of the files before
+they were read, so what another program writes during the read is read again. After a minute in
+which nothing was asked of the session nor changed on the disk the files are looked at once a second, and
+never so often that looking takes more than a fiftieth of the time (thousands of files, a slow
+share; `Watcher::wait`). A message about a file that did not read goes once it reads. What another program changed comes in beside the
+unsaved edits (`file.take_changes`), and the status bar says so; the window asks only when both changed the
+same thing ([several-programs.md](several-programs.md)). The session runs on a worker thread, so the window
 never waits for a read or an evaluation. While visuals wait for their data (a snapshot computes
 for a bounded time), the snapshot is taken again until every visual has it. The reader state
 (slicers, selections, page) is kept across re-reads.
@@ -1461,8 +1562,8 @@ Current file › Query reduction). With a file, Options and the title row's Sett
 on Current file › Data load, the page with the most settings. With no file the File view has the
 page too and the Settings button works: the dialog shows over the File view with the GLOBAL pages
 only (the search too), on Global › Regional settings, and Data source settings says why it cannot
-run. The Options dialog, at most 980 × 800 and smaller in a smaller
-window (the whole page list shows without scrolling once the window is about 870 points high),
+run. The Options dialog, at most 980 × 828 and smaller in a smaller
+window (the whole page list shows without scrolling once the window is about 900 points high),
 follows Desktop's arrangement: the title and a close button, the page list under GLOBAL and CURRENT
 FILE (a row of the shown page filled in `selected` with a 3 px `accent` bar and its name in
 semibold, so colour is not the only signal), a rule, the page on the right with its title (BIcraft's
@@ -1481,7 +1582,8 @@ closed line after the settings ("3 options BIcraft does not apply"; the search o
 control that does nothing: the global Power Query editor, DirectQuery, R, Python, Security,
 Updates, Usage data, Diagnostics, Preview features and AI assistant pages hold only notes. Page by
 page: Global › Data load has type detection (a window preference Get data sends as
-`source.navigate {detect_types}`); Global › Save and recover has Save automatically; Current file
+`source.navigate {detect_types}`); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
+proxy (`source.proxy`, [proxy.md](proxy.md)), once a file is open; Current file
 › Data load has the three relationship options, auto date/time and parallel loading of tables
 (Default, One table at a time, Custom with the most tables loaded at once); Current file ›
 Regional settings has the model culture (`model.set {culture}`), the report's default locale for
@@ -1527,8 +1629,8 @@ or `BICRAFT_RECOVERY_DIR`; [recovery.md](recovery.md)). After
 a crash, or quitting with unsaved edits, the start screen (File > Home) lists the files with
 recoverable edits; opening one shows the recovery prompt (Recover, Discard, Later). The status
 bar shows `Recovery: N edits` while the journal holds edits. Closing a tab with "Close without
-saving" discards its journal. A file re-read after a change on disk keeps the edits it had for
-recovery. A model never saved (New model) is journaled too and listed on the start screen as
+saving" discards its journal. "Reload the file" reads it again without its unsaved edits, and keeps
+those for recovery. A model never saved (New model) is journaled too and listed on the start screen as
 "New model, never saved", with Recover, which opens it in a new tab of its own (no document needs
 to be open; the tab has no file until Save As); the view settings (visual text language, captions'
 culture, as-of date, the page shown) come back with the edits. File > Info > **Save
@@ -1822,6 +1924,9 @@ POST {url}/w/{ws}/view/api/interact?v=VIEW     a view.interact action, X-Bicraft
   `--server`, the token comes from `BICRAFT_SERVER_TOKEN`; the dialog fills it in from there too.
   The token is kept in memory only: never written to the settings file, never logged, never
   shown in a message.
+- **A reader's report**: when nobody has opened a report on the server, the viewer lists the workspace's
+  files and a click opens one for that reader alone (`backstage::reader_files`, a reader's private
+  `file.open`). The browser app does not (G510).
 - **Live updates**: the app reads the view's event stream (`api/events`) and fetches the
   snapshot again on each event: an editor's MCP edits, a save, an upload or a change on disk
   show without a click. Without a stream (a proxy that buffers it) the snapshot is fetched every
@@ -1833,7 +1938,9 @@ POST {url}/w/{ws}/view/api/interact?v=VIEW     a view.interact action, X-Bicraft
   with the server's reason, 404 "no such workspace, or no access to it", "cannot reach the
   server" with the network error. Never a crash.
 - **TLS**: `https://` URLs go through rustls with the bundled Mozilla root certificates (the
-  same client as the OIDC and Databricks code); no OpenSSL, no system certificate store.
+  same client as the OIDC and Databricks code) and an organization's own authorities, from the file
+  `BICRAFT_CA_FILE` names ([auth.md](auth.md#an-organizations-own-authority)); no OpenSSL, no system
+  certificate store.
 
 **Tests** (`apps/bicraft-desktop/src/tests/remote_tests.rs`, an in-process `bicraft-cli serve`
 with API tokens): a reader and an editor connect and see their role; a reader's slicer click
@@ -1854,7 +1961,7 @@ synthetic input: every request runs on the window's thread between frames, throu
 click runs (`crates/ui/src/control.rs`). The browser app has the same channel through its
 server ([webui.md](webui.md), "Control channel").
 
-```text
+```text needs-app
 bicraft Sales.pbip --control 0                       # a free port; or --control 7990, BICRAFT_CONTROL_PORT
 bicraft-cli ui methods                           # the methods (reads the token file)
 bicraft-cli ui app.open '{"path": "Other.pbix"}'
@@ -1902,7 +2009,7 @@ bicraft-cli ui ui.screenshot --out window.png
 | `ui.form.open` | `{command, prefill?}` | the command's parameters form (prefill: the selection's) |
 | `ui.form.set` | `{fields: {name: value}, json?}` | types values into the open form (strings, booleans, lists) |
 | `ui.form.run` | | Run: the problems by field, or the command's answer |
-| `ui.close` | `{what?}` | `form`, `palette`, `answer`, `confirm`, `popup`, `backstage`, `all`; default the topmost |
+| `ui.close` | `{what?}` | `form`, `palette`, `answer`, `confirm`, `popup`, `backstage`, `all`; default the topmost. `document`: the document tab shown, as its ✕ does: one with unsaved edits asks first (`confirm` in `ui.inspect`) |
 | `ui.wait` | `{timeout?}` | until the window is idle: no source starting, every command answered, every bound visual's data computed, the page drawn (at most 55 s) |
 | `ui.screenshot` | | the window as the GPU drew it (egui's screenshot viewport command): `{png, width, height}`, PNG in base64 |
 
@@ -2013,8 +2120,8 @@ absolute path), the icon in the hicolor theme at 16 to 256 px and as SVG, the fi
 ([releasing.md](releasing.md)). On Linux the window's Wayland app id and X11 class are
 `io.github.digorpeptra.bicraft` (`DESKTOP_ID`), the name of that menu entry, so the desktop shows
 the app's icon and name for its window. As on Windows, `install.sh` sets no default application
-for a type (no `xdg-mime default`). The app has been built and its offscreen render checked in
-Ubuntu, but not yet run in a full Linux desktop session.
+for a type (no `xdg-mime default`). The release files were run on five distributions on 2026-12-24
+([below](#what-each-distribution-needs)), in containers, not yet by a person in a full desktop session.
 
 ### The AppImage
 
@@ -2024,7 +2131,7 @@ AppDir with `AppRun`, the menu entry and the 256 px icon at its top (and as `.Di
 archive's `bin/` and `share/` under `usr/` (`usr/share/metainfo` included), packed as a SquashFS
 image (gzip) behind AppImage's type 2 runtime. It also carries the X11 and Wayland client libraries a
 minimal machine may lack ([below](#the-libraries-of-the-window)); the graphics drivers, libX11,
-libxcb and glibc stay the system's, and the glibc floor is the archive's.
+libxcb and glibc stay the system's: glibc 2.35 or later, as for the archive.
 
 - `AppRun` (`packaging/linux/AppRun`) starts the desktop app. It runs `bicraft-cli` instead when
   the AppImage is called by that name (a link `bicraft-cli` to it, on `PATH`, for MCP clients
@@ -2043,6 +2150,7 @@ libxcb and glibc stay the system's, and the glibc floor is the archive's.
   then extracts it, checks in the dynamic loader's trace that every bundled library loads from the
   image, and, when `Xvfb` is on `PATH`, opens the app in a real window under it, driven through
   its control channel: once through `AppRun`, once as the copy that uses the bundled libraries.
+- On a distribution without glibc (Alpine) `AppRun` says so and ends with exit code 1.
 - Not done yet ([gaps.md](gaps.md) G163): no update information (zsync) nor signature, and
   `--register` does not exist on Linux, so the menu entry comes from an AppImage integration tool
   (or from the archive's `install.sh`).
@@ -2091,6 +2199,47 @@ Wayland. Input methods go through libX11 or the Wayland compositor.
   no newer glibc is needed), pinned by version and SHA-256 in `xtask/src/dist/libs.rs` and downloaded
   like the runtime, from snapshot.ubuntu.com or else Launchpad. All have MIT/X11-style licences
   (THIRD_PARTY_NOTICES.md).
+
+### What each distribution needs
+
+Both programs need Linux x64 with glibc 2.35 or later (`hypot` and `hypotf` have a new version in it) and
+libgcc, which every distribution below has in its smallest image. `cargo xtask dist` refuses programs or
+bundled libraries that need a newer glibc ([releasing.md](releasing.md#binary-sizes-and-portability)).
+`bicraft-cli` and the app's `--render` need nothing else, no display included. For its window, the app
+needs these packages, which a desktop installation normally has:
+
+| Distribution | glibc | X11 window | Wayland window | Drawing without a graphics card |
+|---|---|---|---|---|
+| Debian 13 | 2.41 | `libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0` | `libwayland-client0 libxkbcommon0 libwayland-egl1` | `libegl1 libgl1-mesa-dri`, or `mesa-vulkan-drivers` |
+| Ubuntu 22.04, 24.04, 26.04 | 2.35, 2.39, 2.43 | as Debian | as Debian | as Debian |
+| Fedora 45 | 2.44 | `libX11 libX11-xcb libXcursor libXi libxkbcommon libxkbcommon-x11` | `libwayland-client libxkbcommon libwayland-egl` | `libglvnd-egl mesa-dri-drivers`, or `mesa-vulkan-drivers` |
+| Arch Linux (December 2026) | 2.44 | `libx11 libxcursor libxi libxkbcommon libxkbcommon-x11` | `wayland libxkbcommon` | `libglvnd mesa`, or `vulkan-swrast` |
+| Alpine 3.25 | none (musl) | not supported | not supported | not supported |
+
+On Alpine neither the archive nor the AppImage runs: `install.sh` and the AppImage say why, the
+programs themselves only get the shell's "not found". The container image's `bicraft-cli` is a static
+musl build ([kubernetes.md](kubernetes.md)).
+
+Tried on 2026-12-24 with the archive and the AppImage built on Ubuntu 22.04 as the release does, in
+containers without a graphics card (Mesa draws on the processor):
+
+- **Smallest images** of the seven releases above: `bicraft-cli` makes and validates a project, the app
+  draws its window to a picture with `--render`, the same bytes on the six with glibc.
+- **The window**, driven through its control channel (a report opened, a screenshot, the Model and
+  Report views), with wgpu and with `--renderer gl`: under Xvfb and under sway without a screen, at a scale of 1 and of
+  1.5 (`wp_fractional_scale_v1`, sharp in sway's own picture; under X11 `WINIT_X11_SCALE_FACTOR`, the
+  `Xft.dpi` of a real desktop not tried). Ubuntu held the packages of the table and no others for the
+  window. Debian, Fedora and Arch were the XFCE images of `linuxserver/webtop`, whose package databases
+  confirm the names; installing only those packages there was not tried. Vulkan alone, without EGL, was
+  tried on Ubuntu 24.04; `--renderer gl` needs EGL.
+- **Installed.** `install.sh`'s menu entry passes `desktop-file-validate`, its icons are installed at seven
+  sizes and as SVG, `.pbix`, `.pbit` and `.pbip` have their own types (`gio info`) and open with BIcraft.
+- **Said when something is missing.** A library or a driver: its name and the packages. No session, or
+  one that does not answer: which variable names it, and `--render` as the way without a display.
+- **AppImage.** It mounts itself where `fusermount3` and `/dev/fuse` exist (Fedora and Debian tried);
+  elsewhere its runtime asks for `--appimage-extract-and-run`.
+- Mesa prints `libEGL warning` or `MESA-EGL: warning` lines on standard error on a machine without a
+  graphics card; the window opens all the same.
 
 ## Building and distribution
 
@@ -2146,4 +2295,4 @@ and is not part of `cargo xtask ci`: `cargo xtask heavy` runs it when wgpu finds
 - The same app runs in the browser (`bicraft-cli view`, `/w/<id>/view/app/` on a server), without
   the commands that need a local file: [webui.md](webui.md).
 - No OIDC login flow in the app: bring a token.
-- Linux: no `--register`, no binary in the release archive.
+- Linux: no `--register` (the archive's `install.sh` adds the menu entry), no musl-based distribution.

@@ -6,9 +6,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 const BIM_A: &str = r#"{"name":"M","model":{"tables":[{"name":"Sales",
     "columns":[{"name":"Amount","dataType":"double"}],
@@ -353,4 +351,177 @@ fn git_merges_two_branches_of_a_table_through_the_driver() {
     let open = lines.iter().position(|l| l.starts_with("<<<<<<<")).unwrap();
     assert_eq!(lines.get(open + 1), Some(&"\tmeasure Total = 1"), "{text}");
     assert_eq!(lines.get(open + 3), Some(&"\tmeasure Total = 2"), "{text}");
+}
+
+/// Runs `cmds` (`ID={JSON}`) on the project and saves it; the commands' results.
+fn edit(project: &Path, cmds: &[&str]) -> Value {
+    let mut args = vec!["run", "--open", project.to_str().unwrap()];
+    for c in cmds {
+        args.extend(["--cmd", c]);
+    }
+    args.push("--save");
+    let o = bicraft(None, &args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_str(&stdout(&o)).unwrap()
+}
+
+#[test]
+fn two_branches_of_a_project_are_tried_then_merged_by_git() {
+    let dir = TempDir::new("cli-merge-project");
+    if git(&dir, &["init", "-q", "-b", "main"]).is_none() {
+        eprintln!("note: git is not available, skipped");
+        return;
+    }
+    let bim = dir.join("source.bim");
+    std::fs::write(&bim, BIM_A).unwrap();
+    let folder = dir.join("reports");
+    let o = bicraft(
+        None,
+        &[
+            "new-project",
+            folder.to_str().unwrap(),
+            "Shop",
+            "--open",
+            bim.to_str().unwrap(),
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let project = folder.join("Shop.pbip");
+    let r = edit(
+        &project,
+        &[r#"visual.add={"page":"Page 1","visual_type":"card","x":10,"y":10,"width":200,"height":100}"#],
+    );
+    let name = r["results"][0]["visual"]
+        .as_str()
+        .or(r["results"][0]["name"].as_str())
+        .unwrap_or_else(|| panic!("{r:#}"))
+        .to_string();
+    let place = |key: &str, to: u32| {
+        format!(r#"visual.set_position={{"page":"Page 1","visual":"{name}","{key}":{to}}}"#)
+    };
+    // the lines of docs/diff.md, "Set up git"
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "*.tmdl merge=bicraft\n**/*.Report/**/*.json merge=bicraft\n",
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_bicraft-cli").replace('\\', "/");
+    git(
+        &dir,
+        &[
+            "config",
+            "merge.bicraft.driver",
+            &format!("\"{exe}\" merge-driver %O %A %B %P"),
+        ],
+    )
+    .unwrap();
+    let commit = |m: &str| {
+        git(&dir, &["add", "-A"]).unwrap();
+        git(&dir, &["commit", "-q", "-m", m]).unwrap();
+    };
+    commit("base");
+    git(&dir, &["checkout", "-q", "-b", "side"]).unwrap();
+    edit(
+        &project,
+        &[
+            r#"measure.add={"table":"Sales","name":"Double","expression":"[Total] * 2"}"#,
+            &place("x", 40),
+        ],
+    );
+    commit("side");
+    git(&dir, &["checkout", "-q", "main"]).unwrap();
+    edit(
+        &project,
+        &[
+            r#"measure.add={"table":"Sales","name":"Half","expression":"[Total] / 2"}"#,
+            &place("y", 70),
+        ],
+    );
+    commit("main");
+    let status = || git(&dir, &["status", "--porcelain"]).unwrap();
+    let tried = |args: &[&str]| {
+        let mut all = vec!["merge", "--git", "main", "side", "reports/Shop.pbip"];
+        all.extend(args);
+        let o = bicraft(Some(&dir), &all);
+        (
+            o.status.code(),
+            stdout(&o),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (code, out, err) = tried(&[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("changed  Shop.SemanticModel/definition/tables/Sales.tmdl")
+            && out.contains("tried only"),
+        "{out}"
+    );
+    assert_eq!(status(), "", "the repository is only read");
+    // the same position on both branches, and a measure under a name the other branch changed
+    edit(
+        &project,
+        &[
+            &place("x", 90),
+            r#"measure.rename={"name":"Total","new_name":"Revenue"}"#,
+        ],
+    );
+    commit("main again");
+    let (code, out, err) = tried(&["-o", "merged"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    for want in [
+        "visual.json: position: x",
+        "    ours:   90",
+        "    theirs: 40",
+        "bicraft: ERROR after the merge: measure `Double` of table `Sales`",
+        "ours renamed measure 'Sales'[Total] to measure 'Sales'[Revenue]",
+    ] {
+        assert!(err.contains(want), "{want} in\n{err}");
+    }
+    assert!(dir.join("merged/Shop.Report").is_dir());
+    std::fs::remove_dir_all(dir.join("merged")).unwrap();
+    let (code, out, _) = tried(&["--json", "--on-conflict", "ours"]);
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (code, &j["kind"], &j["clean"]),
+        (Some(1), &Value::from("project"), &Value::from(false))
+    );
+    // git: the position is left between markers, on the two lines of `x`; the rest is merged
+    assert!(git(&dir, &["merge", "-q", "side", "-m", "m"]).is_none());
+    let mut visual = None;
+    for line in status().lines() {
+        let (state, path) = line.split_at(3);
+        if state.trim() == "UU" {
+            assert!(visual.is_none(), "{}", status());
+            visual = Some(dir.join(path.trim_matches('"')));
+        }
+    }
+    let visual = visual.unwrap_or_else(|| panic!("no conflict left: {}", status()));
+    let text = std::fs::read_to_string(&visual).unwrap();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let open = lines.iter().position(|l| l.starts_with("<<<<<<<")).unwrap();
+    assert_eq!(
+        &lines[open..open + 5],
+        &[
+            "<<<<<<< ours",
+            "\"x\": 90,",
+            "=======",
+            "\"x\": 40,",
+            ">>>>>>> theirs"
+        ],
+        "{text}"
+    );
+    assert!(lines.contains(&"\"y\": 70,"), "{text}");
+    // options never pass through as revisions
+    assert_eq!(
+        bicraft(Some(&dir), &["merge", "--git", "main", "nope", "reports"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        bicraft(Some(&dir), &["merge", "--git", "main", "side"])
+            .status
+            .code(),
+        Some(2)
+    );
 }

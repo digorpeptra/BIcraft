@@ -10,7 +10,8 @@ import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
-import { FIXED_LINK, MAX_NAMED_COLORS, MAX_ROWS, MAX_STEPS, NODE_COLORS, layoutSankey, namedColors, pathLinks, pathOf } from "./sankey";
+import { FIXED_LINK, MAX_NAMED_COLORS, MAX_STEPS, NODE_COLORS, layoutSankey, namedColors, Paths, pathOf, pathsOf } from "./sankey";
+import { MAX_ROWS } from "./runtime/cuts";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
@@ -92,6 +93,8 @@ function colorBy(dv: any): string {
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private rows: any[][] = [];
+    /** The rows of each link and node. */
+    private paths: Paths = { links: new Map(), nodes: new Map() };
     /** The drawn nodes (their texts and labels) by their order seen, for the format pane's node colours. */
     private drawn: { name: string; label: string }[] = [];
     /** Each node's first cell (its row and its place in the row), for its selection id. */
@@ -163,22 +166,11 @@ export class Visual extends PackVisual implements IVisual {
 
     protected layout(input: any, w: number, h: number): Out {
         const out = layoutSankey(input, w, h);
+        this.paths = pathsOf(this.rows.slice(0, MAX_ROWS));
         this.drawn = [];
         for (const hit of out.hits) {
             if (typeof hit.node === "number") {
                 this.drawn[hit.node] = { name: cellText(hit.name), label: String(hit.label) };
-            }
-        }
-        return out;
-    }
-
-    /** The rows that pass `keep`. */
-    private rowsWhere(keep: (row: any[]) => boolean): number[] {
-        const out: number[] = [];
-        for (let r = 0; r < this.rows.length && r < MAX_ROWS; r++) {
-            const row = this.rows[r];
-            if (row && keep(row)) {
-                out.push(r);
             }
         }
         return out;
@@ -192,7 +184,7 @@ export class Visual extends PackVisual implements IVisual {
         let tip: TooltipItem[];
         if (typeof hit.link === "number") {
             // the rows whose path runs through the link (through their steps)
-            rows = this.rowsWhere((row) => pathLinks(row, cellText(hit.source), cellText(hit.target)));
+            rows = this.paths.links.get(cellText(hit.source) + "\u0001" + cellText(hit.target)) || [];
             tip = [
                 { displayName: name(source, SOURCE), value: String(hit.sourceLabel) },
                 { displayName: name(destination, DESTINATION), value: String(hit.targetLabel) },
@@ -200,7 +192,7 @@ export class Visual extends PackVisual implements IVisual {
             ];
         } else {
             const nodeName = cellText(hit.name);
-            rows = this.rowsWhere((row) => pathOf(row).some((p) => p.text === nodeName));
+            rows = this.paths.nodes.get(nodeName) || [];
             tip = [{ displayName: word(this.locale, NODE), value: String(hit.label) }];
             if (hit.inflow > 0) {
                 tip.push({ displayName: word(this.locale, INFLOW), value: value(hit.inflow) });

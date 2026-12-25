@@ -168,7 +168,7 @@ fn duckdb_types_map_to_m_types_and_values() {
          \"Number.Type\", \"Byte.Type\", \"Int32.Type\", \"Int64.Type\", \"Number.Type\", \
          \"Number.Type\", \"Single.Type\", \"Double.Type\", \"Decimal.Type\", \"Decimal.Type\", \
          \"Decimal.Type\", \"Decimal.Type\", \"Text.Type\", \"Binary.Type\", \"Date.Type\", \
-         \"Time.Type\", \"Datetime.Type\", \"Datetimezone.Type\", \"Datetime.Type\", \"Datetime.Type\"}",
+         \"Time.Type\", \"DateTime.Type\", \"DateTimeZone.Type\", \"DateTime.Type\", \"DateTime.Type\"}",
     );
     let cols = "{\"b\", \"ti\", \"bi\", \"ub\", \"fl\", \"dec4\", \"dec9\", \"s\", \"bl\", \"dt\", \"tm\", \
                 \"ts\", \"tz\", \"ts_s\", \"ts_ms\"}";
@@ -210,7 +210,7 @@ fn duckdb_nested_and_other_types_load_as_m_lists_records_durations_and_text() {
         &opts,
         &format!("Table.Schema({t})[TypeName]"),
         "{\"Int32.Type\", \"Text.Type\", \"Text.Type\", \"Duration.Type\", \"Text.Type\", \
-         \"Datetime.Type\", \"List.Type\", \"List.Type\", \"List.Type\", \"Record.Type\", \
+         \"DateTime.Type\", \"List.Type\", \"List.Type\", \"List.Type\", \"Record.Type\", \
          \"List.Type\", \"List.Type\", \"List.Type\", \"Any.Type\"}",
     );
     eq(&opts, &format!("Table.RowCount({t})"), "2300");

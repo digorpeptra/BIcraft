@@ -7,7 +7,9 @@
 use std::path::Path;
 
 use bicraft_engine::Session;
-use egui::{Event, Modifiers, PointerButton, Pos2};
+use bicraft_render::fallback::stand_in_each;
+use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+use egui::{Event, FontData, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
@@ -1108,6 +1110,27 @@ fn a_headers_right_click_menu_sorts_copies_and_runs_the_column_commands() {
     );
 }
 
+/// Clear all filters, on any column's header, keeps the sort.
+#[test]
+fn a_headers_menu_clears_every_columns_filter() {
+    let mut h = open(Caps::DESKTOP);
+    data_view(&mut h);
+    let of = |values: Vec<Value>| Some(crate::data_filter::ColFilter::Values(values));
+    crate::data_view::set_filter(h.state_mut(), "Name", of(vec![json!("Item 3")]));
+    crate::data_view::set_filter(h.state_mut(), "Amount", of(vec![json!(3)]));
+    h.state_mut().cmd.data.sort = Some(("Name".into(), true));
+    steps(&mut h, 3);
+    // a column that is not filtered offers it too
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Id")
+        .click_secondary();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Clear filter").is_none());
+    h.get_by_label("Clear all filters").click();
+    until(&mut h, "every row again", |a| a.cmd.data.row_count == Some(ROWS));
+    assert!(h.state().cmd.data.filters.is_empty());
+    assert_eq!(h.state().cmd.data.sort, Some(("Name".to_string(), true)));
+}
+
 /// A cell's right-click menu copies the selection or the whole table read.
 #[test]
 fn a_cells_menu_copies_the_table() {
@@ -1752,4 +1775,155 @@ fn shift_left_selects_the_next_column_from_right_to_left() {
     for cell in [hit, next] {
         assert!(named.contains(&cell.cell.unwrap().text), "{named:?}");
     }
+}
+
+/// The cell the keyboard reaches is in sight, along the row too.
+#[test]
+fn the_grid_scrolls_sideways_to_the_cell_reached() {
+    fn wide() -> Session {
+        let mut s = Session::new();
+        let names: Vec<String> = (0..30).map(|i| format!("Column {i:02}")).collect();
+        let cells: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        s.execute("model.new", &json!({"name": "Shop"})).unwrap();
+        let csv = format!("{}\n{}\n", names.join(","), cells.join(","));
+        s.execute("table.import", &json!({"name": "Wide", "csv": csv}))
+            .unwrap();
+        s.execute("report.new", &json!({})).unwrap();
+        s
+    }
+    let mut h = open_with(Caps::DESKTOP, wide);
+    data_view(&mut h);
+    h.get_by_role_and_label(egui::Role::Row, "0").focus();
+    h.state_mut().keyboard.keyboard = true;
+    steps(&mut h, 2);
+    let right = |h: &Harness<'_, App>, c: &str| {
+        h.query_all_by_label_contains(c)
+            .map(|n| n.rect())
+            .filter(|r| r.min.x > 0.0)
+            .map(|r| r.max.x)
+            .fold(0.0, f32::max)
+    };
+    assert!(right(&h, "Column 29") > 1400.0, "{}", right(&h, "Column 29"));
+    key(&mut h, egui::Key::End, Modifiers::NONE);
+    steps(&mut h, 40);
+    assert!(right(&h, "Column 29") <= 1400.0, "{}", right(&h, "Column 29"));
+}
+
+/// A number wider than its column lost its first digits, so `11.610000000000001` read
+/// `610000000000001` (G515): only decimals are cut, with an ellipsis; a number that would lose whole
+/// digits or its exponent shows none.
+#[test]
+fn a_number_wider_than_its_column_is_not_misread() {
+    fn wide() -> Session {
+        let mut s = session();
+        for (name, value) in [
+            ("Third", "11.610000000000001"),
+            ("Tiny", "1.2345678901234e-30"),
+            ("Big", "123456789012345"),
+        ] {
+            s.execute(
+                "column.add",
+                &json!({"table": "Sales", "name": name, "data_type": "double", "expression": value}),
+            )
+            .unwrap();
+        }
+        s
+    }
+    let mut h = open_with(Caps::DESKTOP, wide);
+    data_view(&mut h);
+    for name in ["Third", "Tiny", "Big"] {
+        h.state_mut().cmd.data.widths.insert(name.into(), 70.0);
+    }
+    steps(&mut h, 3);
+    let drawn = |name: &str| {
+        let head = h.get_by_label(name).rect();
+        let cell =
+            egui::Rect::from_x_y_ranges(head.x_range(), head.max.y..=head.max.y + crate::data_view::ROW_H);
+        shapes(&h)
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(x) if cell.contains(x.pos + x.galley.size() / 2.0) => {
+                    assert!(x.pos.x >= cell.min.x, "{name}: starts in its cell");
+                    Some(x.galley.text().to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: nothing drawn"))
+    };
+    let third = drawn("Third");
+    assert!(third.starts_with("11.61") && third.ends_with('…'), "{third}");
+    for name in ["Tiny", "Big"] {
+        let t = drawn(name);
+        assert!(t.chars().all(|c| c == '#'), "{name}: {t}");
+    }
+}
+
+/// A text or a date wider than its column was cut without a word, and a Hebrew one lost its first
+/// letters (G515): each ends with an ellipsis where it is read last, stays in its cell, and the
+/// pointer shows it whole; a text that fits is untouched.
+#[test]
+fn a_text_wider_than_its_column_says_it_is_cut() {
+    const HEBREW: &str = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5de}\u{5d5}\u{5e6}\u{5e8}\u{5d9}\u{5dd}";
+    fn wide() -> Session {
+        let mut s = session();
+        let m = format!(
+            "#table({{\"Text\", \"Day\", \"Hebrew\", \"Short\"}}, {{{{\"A long name of a product\", \
+             #datetime(2024, 2, 29, 13, 14, 15), \"{HEBREW}\", \"ab\"}}}})"
+        );
+        s.execute("expression.add", &json!({"name": "Wide", "expression": m}))
+            .unwrap();
+        s
+    }
+    let mut h = open_with(Caps::DESKTOP, wide);
+    // (no bundled face has the Hebrew letters)
+    let letters: Vec<(char, char)> = HEBREW.chars().filter(|c| *c != ' ').map(|c| (c, 'n')).collect();
+    h.ctx.add_font(FontInsert {
+        name: "letters".into(),
+        data: FontData::from_owned(stand_in_each("Letters", &letters).unwrap()),
+        families: vec![InsertFontFamily {
+            family: egui::FontFamily::Proportional,
+            priority: FontPriority::Lowest,
+        }],
+    });
+    steps(&mut h, 2);
+    data_view(&mut h);
+    h.get_by_label("Wide, preview the query").click();
+    until(&mut h, "the preview", |a| a.cmd.data.stat.is_some());
+    for name in ["Text", "Day", "Hebrew", "Short"] {
+        h.state_mut().cmd.data.widths.insert(name.into(), 70.0);
+    }
+    steps(&mut h, 3);
+    let cell = |h: &Harness<'_, App>, name: &str| {
+        let head = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, name)
+            .rect();
+        egui::Rect::from_x_y_ranges(head.x_range(), head.max.y..=head.max.y + crate::data_view::ROW_H)
+    };
+    let drawn = |name: &str| {
+        let cell = cell(&h, name);
+        shapes(&h)
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(x) if cell.contains(x.pos + egui::vec2(1.0, x.galley.size().y / 2.0)) => {
+                    // (the arrow of the header's menu is not in its button)
+                    assert!(x.galley.size().x <= 70.0, "{name}: past its cell");
+                    Some(x.galley.rows.iter().map(|r| r.text()).collect::<String>())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: nothing drawn"))
+    };
+    let (text, day, hebrew) = (drawn("Text"), drawn("Day"), drawn("Hebrew"));
+    assert!(text.starts_with("A long") && text.ends_with('…'), "{text}");
+    assert!(day.starts_with("2024-02") && day.ends_with('…'), "{day}");
+    // in the order it is drawn: the mark at the left, the first word kept (egui gives back more
+    // characters than a right-to-left word has, so its last one is not compared)
+    assert!(hebrew.starts_with('…') && hebrew.contains('\u{5e9}'), "{hebrew}");
+    assert_eq!(drawn("Short"), "ab");
+    let at = cell(&h, "Text").center();
+    h.hover_at(at);
+    h.run_steps(60);
+    let whole =
+        |s: &egui::Shape| matches!(s, egui::Shape::Text(x) if x.galley.text() == "A long name of a product");
+    assert!(shapes(&h).iter().any(whole), "no tooltip");
 }

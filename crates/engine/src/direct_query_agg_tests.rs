@@ -199,17 +199,29 @@ fn snowflake(s: &mut Session, server: &FakeServer) {
 
 /// The data of visual `visual` once a snapshot evaluated it.
 fn data(s: &Session, visual: &str) -> Value {
+    data_of(s, &[visual.to_string()]).remove(0)
+}
+
+/// [`data`] of each of `visuals`, from the same snapshot: it holds every visual of the page, so
+/// one per visual took a time growing with the square of their number.
+fn data_of(s: &Session, visuals: &[String]) -> Vec<Value> {
+    let mut found: Vec<Option<Value>> = vec![None; visuals.len()];
     for _ in 0..50 {
         let snap = s.snapshot();
-        for p in snap["report"]["pages"].as_array().cloned().unwrap_or_default() {
-            for v in p["visuals"].as_array().cloned().unwrap_or_default() {
-                if v["name"] == visual && !v["data"].is_null() {
-                    return v["data"].clone();
+        let pages = snap["report"]["pages"].as_array().into_iter().flatten();
+        for v in pages.flat_map(|p| p["visuals"].as_array().into_iter().flatten()) {
+            for (name, data) in visuals.iter().zip(&mut found) {
+                if data.is_none() && v["name"] == **name && !v["data"].is_null() {
+                    *data = Some(v["data"].clone());
                 }
             }
         }
+        if found.iter().all(Option::is_some) {
+            return found.into_iter().flatten().collect();
+        }
     }
-    panic!("visual {visual} was not evaluated")
+    let missing = visuals.iter().zip(&found).find(|(_, d)| d.is_none());
+    panic!("visual {} was not evaluated", missing.unwrap().0)
 }
 
 /// Whether two answers hold the same values (numbers within rounding of the last digits).
@@ -282,15 +294,14 @@ fn grouped_visual(s: &mut Session, query: &str) -> String {
 
 /// Each visual's answer, then the same with the rows read instead (`rows_only`): equal values.
 fn compare_paths(s: &mut Session, connector: &str, visuals: &[String]) -> Vec<Value> {
-    let grouped: Vec<Value> = visuals.iter().map(|v| data(s, v)).collect();
+    let grouped = data_of(s, visuals);
     s.direct_query.rows_only = true;
     run(
         s,
         "view.set_direct_query",
         json!({"allow_connectors": [connector]}),
     );
-    for (v, g) in visuals.iter().zip(&grouped) {
-        let rows = data(s, v);
+    for ((v, g), rows) in visuals.iter().zip(&grouped).zip(data_of(s, visuals)) {
         assert_eq!(rows["status"], "ok", "{rows}");
         assert_eq!(path(&rows), "rows", "{rows}");
         assert!(
@@ -2533,7 +2544,7 @@ fn a_dimension_with_duplicate_keys_gives_the_values_of_the_rows() {
 mod iter_tests;
 
 #[path = "direct_query_fold_tests.rs"]
-mod fold_tests;
+pub(crate) mod fold_tests;
 
 #[path = "direct_query_live_tests.rs"]
 mod live_tests;

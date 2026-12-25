@@ -76,7 +76,7 @@ pub(crate) fn color_lit(c: &str) -> Value {
 }
 
 /// The text of a literal (`'x'` unquoted), `None` for other values.
-fn lit_text(v: Option<&Value>) -> Option<String> {
+pub(crate) fn lit_text(v: Option<&Value>) -> Option<String> {
     let s = v?.get("expr")?.get("Literal")?.get("Value")?.as_str()?;
     Some(
         s.strip_prefix('\'')
@@ -129,7 +129,7 @@ fn bounded_text<'a>(p: &'a Value, key: &str, max: usize) -> Result<Option<&'a st
     Ok(s)
 }
 
-fn as_obj<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
+pub(crate) fn as_obj<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
     v.as_object().ok_or_else(|| format!("{what} must be an object"))
 }
 
@@ -739,12 +739,6 @@ fn image_param(
     check_image(bytes, name, warnings).map(Some)
 }
 
-fn fnv64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 /// `<name without its extension, letters, digits, - and _ only><16 digits>.<ext>`, the digits
 /// derived from the bytes (the same image gets the same file).
 fn resource_file(img: &ImageIn) -> String {
@@ -765,15 +759,17 @@ pub(crate) fn resource_file_of(name: &str, bytes: &[u8], ext: &str, fallback: &s
     } else {
         slug
     };
-    let digits = fnv64(bytes) % 10_000_000_000_000_000;
+    let digits = bicraft_env::files::fnv(bytes) % 10_000_000_000_000_000;
     format!("{slug}{digits:016}.{ext}")
 }
 
-fn packages(r: &Report) -> Result<Vec<Value>, String> {
+pub(crate) fn resource_packages(r: &Report, what: &str) -> Result<Vec<Value>, String> {
     match r.extra.get("resourcePackages") {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(a)) => Ok(a.clone()),
-        Some(_) => Err("report.json `resourcePackages` is not a list; the image cannot be registered".into()),
+        Some(_) => Err(format!(
+            "report.json `resourcePackages` is not a list; the {what} cannot be registered"
+        )),
     }
 }
 
@@ -805,7 +801,8 @@ pub(crate) fn set_packages(r: &mut Report, list: Vec<Value>) {
     }
 }
 
-fn norm(path: &str) -> String {
+/// The path of a report resource as it is compared: `/` between folders, none in front, lower case.
+pub(crate) fn resource_key(path: &str) -> String {
     path.replace('\\', "/")
         .trim_start_matches('/')
         .to_ascii_lowercase()
@@ -827,7 +824,7 @@ pub(crate) fn register_item(
     bytes: Vec<u8>,
     item_type: &str,
 ) -> Result<String, String> {
-    let mut list = packages(r)?;
+    let mut list = resource_packages(r, "image")?;
     let idx = match list.iter().position(|p| {
         let p = p.get("resourcePackage").unwrap_or(p);
         p.get("type").and_then(Value::as_str) == Some(REGISTERED)
@@ -869,8 +866,8 @@ pub(crate) fn register_item(
     }
     set_packages(r, list);
     let path = format!("StaticResources/{pkg_name}/{file}");
-    let n = norm(&path);
-    match r.resources.iter_mut().find(|x| norm(&x.path) == n) {
+    let n = resource_key(&path);
+    match r.resources.iter_mut().find(|x| resource_key(&x.path) == n) {
         Some(x) => x.bytes = bytes,
         None => r.resources.push(Resource { path, bytes }),
     }
@@ -880,7 +877,7 @@ pub(crate) fn register_item(
 /// The `Image` item `item` (any case) of the registered package: its name as the report writes
 /// it and its file's bytes.
 pub(crate) fn image_item_bytes<'a>(r: &'a Report, item: &str) -> Option<(String, &'a [u8])> {
-    let list = packages(r).ok()?;
+    let list = resource_packages(r, "image").ok()?;
     for pkg in &list {
         if pkg.get("type").and_then(Value::as_str) != Some(REGISTERED) {
             continue;
@@ -891,11 +888,11 @@ pub(crate) fn image_item_bytes<'a>(r: &'a Report, item: &str) -> Option<(String,
             if i.get("type").and_then(Value::as_str) != Some(IMAGE_ITEM) || !name.eq_ignore_ascii_case(item) {
                 continue;
             }
-            let path = norm(&format!(
+            let path = resource_key(&format!(
                 "StaticResources/{pkg_name}/{}",
                 i.get("path").and_then(Value::as_str).unwrap_or(name)
             ));
-            let res = r.resources.iter().find(|x| norm(&x.path) == path)?;
+            let res = r.resources.iter().find(|x| resource_key(&x.path) == path)?;
             return Some((name.to_string(), res.bytes.as_slice()));
         }
     }
@@ -1020,7 +1017,9 @@ pub(crate) fn drop_unreferenced_items(r: &mut Report, candidates: &[String], ite
     if stale.is_empty() {
         return;
     }
-    let Ok(mut list) = packages(r) else { return };
+    let Ok(mut list) = resource_packages(r, "image") else {
+        return;
+    };
     let mut paths = Vec::new();
     for pkg in &mut list {
         let name = pkg.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1036,14 +1035,15 @@ pub(crate) fn drop_unreferenced_items(r: &mut Report, candidates: &[String], ite
                     .to_ascii_lowercase();
                 let drop = i.get("type").and_then(Value::as_str) == Some(item_type) && stale.contains(&n);
                 if drop && let Some(path) = i.get("path").and_then(Value::as_str) {
-                    paths.push(norm(&format!("StaticResources/{name}/{path}")));
+                    paths.push(resource_key(&format!("StaticResources/{name}/{path}")));
                 }
                 !drop
             });
         }
     }
     set_packages(r, list);
-    r.resources.retain(|res| !paths.contains(&norm(&res.path)));
+    r.resources
+        .retain(|res| !paths.contains(&resource_key(&res.path)));
 }
 
 fn scaling_param(p: &Value, key: &str) -> Result<Option<&'static str>, String> {
@@ -1402,8 +1402,9 @@ pub(crate) fn visual_set_action(s: &mut Session, p: &Value) -> Result<Value, Str
                 .ok_or_else(|| format!("`type` must be one of {}", ACTION_TYPES.join(", ")))?,
         )
     };
-    let destination = bounded_text(p, "destination", MAX_NAME)?;
-    let bookmark = bounded_text(p, "bookmark", MAX_NAME)?;
+    // each names a page or a bookmark there is, whatever its length
+    let destination = opt_str(p, "destination")?;
+    let bookmark = opt_str(p, "bookmark")?;
     let url = opt_str(p, "url")?;
     let tooltip = bounded_text(p, "tooltip", MAX_TOOLTIP)?;
     let enabled_tip = bounded_text(p, "enabled_tooltip", MAX_TOOLTIP)?;

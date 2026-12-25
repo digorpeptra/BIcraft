@@ -364,7 +364,7 @@ fn refresh_refusals_write_nothing() {
     assert!(
         s.execute("model.refresh", &json!({"tables": ["Nope"]}))
             .unwrap_err()
-            .contains("not in the model")
+            .contains("no table named `Nope`")
     );
     let mut m = Session::new();
     run(&mut m, "model.new", json!({"name": "X"}));
@@ -566,6 +566,23 @@ fn a_query_without_a_data_root_keeps_its_text_and_hint() {
     assert!(!e.contains("— at step"), "no context for it: {e}");
 }
 
+/// The folder allowed for one refresh stays allowed while the file is open; a refresh that failed
+/// allows nothing.
+#[test]
+fn the_folder_of_a_refresh_is_kept_for_the_next() {
+    let dir = TempDir::new("engine-refresh-root-kept");
+    let m = "let\n    Source = Csv.Document(File.Contents(\"qty.csv\")),\n    \
+             Promoted = Table.PromoteHeaders(Source)\nin\n    Promoted";
+    let mut s = project_with_query(&dir, &["Qty"], m);
+    let root = json!({"data_root": dir.path()});
+    s.execute("model.refresh", &root).unwrap_err();
+    assert!(s.data_root.is_none());
+    std::fs::write(dir.join("qty.csv"), "Qty\n1\n2\n").unwrap();
+    s.execute("model.refresh", &root).unwrap();
+    let v = s.execute("model.refresh", &json!({"full": true})).unwrap();
+    assert_eq!(v["tables"][0]["rows"], 2, "{v}");
+}
+
 /// A file that does not exist under `data_root` is the query's own DataSource.Error: the refresh
 /// says where it starts and suggests checking the path (G124).
 #[test]
@@ -607,4 +624,34 @@ fn a_databricks_token_entered_for_the_host_comes_before_the_environments() {
         json!({"allow_connectors": ["databricks"]}),
     );
     assert_eq!(r["tables"][0]["rows"], 3, "{r}");
+}
+
+/// A file that changed since it was imported: the values that no longer read as their column's type are
+/// blank, and the refresh says so, of a text file as of a workbook's or any other query.
+#[test]
+fn a_refresh_says_which_values_no_longer_read_as_their_type() {
+    let dir = TempDir::new("engine-refresh-unread");
+    let file = dir.join("sales.csv");
+    std::fs::write(&file, "Qty,Ref\n2,a\n3,b\n").unwrap();
+    let source = format!("Csv.Document(File.Contents(\"{}\"))", file.display());
+    let typed = |rows: &str| {
+        format!(
+            "let\n    Source = {source},\n    Headers = Table.PromoteHeaders({rows}),\n    \
+             Typed = Table.TransformColumnTypes(Headers, {{{{\"Qty\", Int64.Type}}}})\nin\n    Typed"
+        )
+    };
+    // read as it streams, and evaluated step by step
+    for (name, rows) in [("a", "Source"), ("b", "Table.SelectRows(Source, each true)")] {
+        std::fs::write(&file, "Qty,Ref\n2,a\n3,b\n").unwrap();
+        let project = TempDir::new(&format!("engine-refresh-unread-{name}"));
+        let mut s = project_with_query(&project, &["Qty", "Ref"], &typed(rows));
+        let data = json!({"data_root": dir.path()});
+        let r = run(&mut s, "model.refresh", data.clone());
+        assert_eq!(r["warnings"], json!([]), "{r}");
+        std::fs::write(&file, "Qty,Ref\n2,a\nsoon,b\nn/a,c\n4,d\n").unwrap();
+        let r = run(&mut s, "model.refresh", data);
+        let said = r["warnings"][0].as_str().unwrap_or_default();
+        assert!(said.contains("'Sales'") && said.contains("`Qty` (2)"), "{r}");
+        assert_eq!(r["tables"][0]["rows"], 4);
+    }
 }

@@ -23,7 +23,7 @@ use crate::spec::{Prim, TextOpts, domain, dressed, inside, r2, unit_text};
 use crate::visual_words;
 
 /// Most rows (trend points) read.
-pub const MAX_ROWS: usize = 1000;
+pub use crate::cuts::MAX_ROWS;
 /// Most sparkline points drawn as dots (each a data point); beyond, only the latest.
 pub const MAX_DOTS: usize = 60;
 /// Values beyond this size are not read.
@@ -273,17 +273,30 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let val = cur.v;
     let at = |c: usize, key: &str| num_of(r.get(c)).or_else(|| num_of(o.get(key)));
     let target = at(2, "target");
-    let min = at(3, "min").unwrap_or(0.0);
     let given: Vec<f64> = (0..3)
         .filter_map(|j| at(5 + j, &format!("threshold{}", j + 1)))
         .collect();
+    // from zero, or from under the value and its target when one is below it
+    let min = at(3, "min").unwrap_or_else(|| {
+        let mut vals = vec![val];
+        vals.extend(target);
+        if vals.iter().any(|v| *v < 0.0) {
+            domain(&vals, true, None, None, 4.0).lo
+        } else {
+            0.0
+        }
+    });
     let max = match at(4, "max") {
         Some(m) if m > min => m,
         _ => {
             let mut vals = vec![min, val];
             vals.extend(&given);
             vals.extend(target);
-            let hi = domain(&vals, false, Some(min), None, 4.0).hi;
+            let hi = if min < 0.0 && at(3, "min").is_none() {
+                domain(&vals, true, None, None, 4.0).hi
+            } else {
+                domain(&vals, false, Some(min), None, 4.0).hi
+            };
             if hi > min { hi } else { min + 1.0 }
         }
     };
@@ -320,7 +333,9 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
             opt_color(o, &format!("band{}", j + 1), &def)
         })
         .collect();
-    let mut value_fill = opt_color(o, "valueFill", &k.color(0));
+    // a colour from a measure on the gauge's row, else the option's
+    let mut value_fill = super::fill_at(input, "colors.value", cur.row as i64)
+        .unwrap_or_else(|| opt_color(o, "valueFill", &k.color(0)));
     if opt_bool(o, "valueByBand", false) && nb > 1 {
         let mut j = 0;
         while j < nb - 1 && edges.get(j + 1).is_some_and(|e| val >= *e) {
@@ -332,7 +347,15 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
             bases.get(j).map(|b| (*b).to_string()).unwrap_or_default()
         };
     }
-    let prev = num_of(r.get(8)).or_else(|| pts.len().checked_sub(2).and_then(|i| pts.get(i)).map(|p| p.v));
+    // each value's own format, dynamic, else its field's; the scale and the difference keep the
+    // value's field's
+    let cell_f = |i: usize, row: usize| {
+        super::own_format(input, i, row).map_or_else(|| format_at(input, i), str::to_string)
+    };
+    let scale_f = format_at(input, 1);
+    let or_scale = |f: String| if f.is_empty() { scale_f.clone() } else { f };
+    let before = pts.len().checked_sub(2).and_then(|i| pts.get(i));
+    let prev = num_of(r.get(8)).or_else(|| before.map(|p| p.v));
     let want_prev = o.get("compareTo").and_then(Value::as_str) == Some("previous");
     let (reference, ref_kind) = match (want_prev, prev, target) {
         (true, Some(p), _) => (Some(p), "previous"),
@@ -340,14 +363,17 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         (_, Some(p), None) => (Some(p), "previous"),
         _ => (None, ""),
     };
-    // the value's own format, dynamic, else its field's; the scale keeps the field's
-    let scale_f = format_at(input, 1);
-    let f = super::own_format(input, 1, cur.row).map_or_else(|| scale_f.clone(), str::to_string);
+    let f = cell_f(1, cur.row);
+    let ref_f = match (ref_kind, num_of(r.get(8))) {
+        ("previous", Some(_)) => or_scale(cell_f(8, cur.row)),
+        ("previous", None) => cell_f(1, before.map_or(cur.row, |p| p.row)),
+        _ => or_scale(cell_f(2, cur.row)),
+    };
     let (mut var_text, mut var_ink, mut ref_text) = (String::new(), k.label.to_string(), String::new());
     let mut var_texts = Vec::new();
     if let Some(rf) = reference {
         let diff = val - rf;
-        let diff_text = signed(diff, fmt_value(diff, &f, lang));
+        let diff_text = signed(diff, fmt_value(diff, &scale_f, lang));
         var_text = diff_text.clone();
         if rf != 0.0 {
             var_text.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
@@ -376,7 +402,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         } else {
             "Previous: {0}"
         };
-        ref_text = visual_words::fill(lang, named, &[&fmt_value(rf, &f, lang)]);
+        ref_text = visual_words::fill(lang, named, &[&fmt_value(rf, &ref_f, lang)]);
         var_texts = vec![var_text.clone(), bare, diff_text];
     }
     let lit = highlighted(input);
@@ -556,6 +582,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     }
     if big_r.is_nan() || big_r < 16.0 {
         let vs = g.vs_own.unwrap_or_else(|| (h * 0.3).clamp(10.0, 28.0));
+        let vs = whole_size(g, vs, w - 2.0 * PAD);
         let s = fit(&g.val_text, vs, w - 2.0 * PAD);
         if !s.is_empty() {
             out.hit(g.row as i64, g.value_hit());
@@ -647,6 +674,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let max_x = inside(cx + big_r - thick / 2.0, &g.max_text, ss, w);
     let inner = big_r - thick;
     let vs = g.vs_own.unwrap_or_else(|| (big_r * 0.3).clamp(12.0, 40.0));
+    let vs = whole_size(g, vs, 2.0 * inner - 8.0);
     let vy = cy - inner * 0.35;
     let s = fit(&g.val_text, vs, 2.0 * inner - 8.0);
     // the variance under the value: the most of it that fits whole inside the ring, and between
@@ -746,6 +774,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
     let ss = g.st.set.size;
     let vs = g.vs_own.unwrap_or_else(|| (h * 0.2).clamp(12.0, 30.0));
     let hy = PAD + vs / 2.0 + 2.0;
+    let vs = whole_size(g, vs, (w - 2.0 * PAD) * 0.6);
     let s = fit(&g.val_text, vs, (w - 2.0 * PAD) * 0.6);
     let room = w - 2.0 * PAD - est(&s, vs) - 12.0;
     if !s.is_empty() {
@@ -866,6 +895,7 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let vs = g
         .vs_own
         .unwrap_or_else(|| (area_of(trend_h) * 0.42).min(w * 0.16).clamp(12.0, 48.0));
+    let vs = whole_size(g, vs, w - 2.0 * PAD);
     let mut show_var = !g.var_text.is_empty();
     let mut show_ref = !g.ref_text.is_empty();
     let block_of =
@@ -943,6 +973,17 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     }
 }
 
+/// The size the value is written at: `size`, less when it takes more than `room` pixels and no
+/// size was set (a number cut short is another number).
+fn whole_size(g: &G, size: f64, room: f64) -> f64 {
+    let wide = est(&g.val_text, size);
+    if g.vs_own.is_some() || wide <= room || room <= 0.0 {
+        return size;
+    }
+    // (a hair less: the division rounds)
+    (size * room / wide * 100.0 - 0.5).floor().max(900.0) / 100.0
+}
+
 /// The gauge `g` in a `w`×`h` box at the origin, in its style.
 fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     let o = options_of(input);
@@ -955,9 +996,13 @@ fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
 }
 
 /// The rows of each small multiple, by the `multiples` cell's text in the order first seen (at
-/// most [`MAX_CELLS`]; rows of a later one are left out), a blank one named `(Blank)`; `None`
-/// when no row has a `multiples` value (one gauge of every row).
-fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>)>> {
+/// most [`MAX_CELLS`]; rows of a later one are left out, how many counted in `cuts`), a blank one
+/// named `(Blank)`; `None` when no row has a `multiples` value (one gauge of every row).
+fn multiples(
+    input: &Value,
+    rows: &[&[Value]],
+    cuts: &mut crate::cuts::Cuts,
+) -> Option<Vec<(String, Vec<usize>)>> {
     if !rows
         .iter()
         .any(|r| r.get(MULTIPLES).is_some_and(|v| !v.is_null()))
@@ -965,6 +1010,7 @@ fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>
         return None;
     }
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut left: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, r) in rows.iter().enumerate() {
         let mut name = cell_label(input, MULTIPLES, r.get(MULTIPLES));
         if name.is_empty() {
@@ -974,8 +1020,11 @@ fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>
             g.1.push(i);
         } else if groups.len() < MAX_CELLS {
             groups.push((name, vec![i]));
+        } else {
+            left.insert(name);
         }
     }
+    cuts.add("Small multiples not drawn: {0}", left.len());
     Some(groups)
 }
 
@@ -1037,9 +1086,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let k = look_of(input);
     let mut out = Out::default();
     let rows = rows_of(input, MAX_ROWS);
-    let Some(groups) = multiples(input, &rows) else {
+    let large = |r: &&&[Value]| cell_num(r.get(1)).is_some_and(|v| v.abs() > MAX_ABS);
+    out.cuts
+        .add("Values too large to draw: {0}", rows.iter().filter(large).count());
+    let Some(groups) = multiples(input, &rows, &mut out.cuts) else {
         let all: Vec<usize> = (0..rows.len()).collect();
         let Some(g) = prepare(input, &k, &all) else {
+            out.cuts.nothing(false);
             return out;
         };
         if !(w >= 24.0 && h >= 24.0) {
@@ -1056,7 +1109,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             (name, g)
         })
         .collect();
-    if !(w >= 24.0 && h >= 24.0) || gauges.iter().all(|g| g.1.is_none()) {
+    if gauges.iter().all(|g| g.1.is_none()) {
+        out.cuts.nothing(false);
+        return out;
+    }
+    if !(w >= 24.0 && h >= 24.0) {
         return out;
     }
     k.push_card(&mut out.prims, w, h);
@@ -1111,18 +1168,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
 pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
     let lang = visual_words::lang_of(&ctx.ui_lang);
     let vc = role_col(ds, "value");
-    let write = |x: f64, row: Option<usize>| {
-        // the format of the row's own value, else the field's
-        let own = row.zip(vc).and_then(|(r, c)| ds.cf(r, c)).filter(|_| {
-            vc.and_then(|c| ds.cols.get(c))
+    let field_f = |c: Option<usize>| {
+        c.and_then(|c| ds.cols.get(c))
+            .map_or_else(String::new, |c| c.fmt.clone())
+    };
+    // the format of the row's own value, else the field's
+    let row_f = |c: Option<usize>, row: Option<usize>| {
+        let own = row.zip(c).and_then(|(r, c)| ds.cf(r, c)).filter(|_| {
+            c.and_then(|c| ds.cols.get(c))
                 .is_some_and(crate::data::Col::has_own_formats)
         });
-        let fmt = match own {
-            Some(f) => f.fmt,
-            None => vc
-                .and_then(|c| ds.cols.get(c))
-                .map_or_else(String::new, |c| c.fmt.clone()),
-        };
+        own.map_or_else(|| field_f(c), |f| f.fmt)
+    };
+    let write = |x: f64, fmt: String| {
         if fmt.trim().is_empty() && x.is_finite() {
             // without a format string, as the labels write numbers (`1 490` in French)
             fmt_num(x, "", lang)
@@ -1149,7 +1207,12 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
             .get("row")
             .and_then(Value::as_i64)
             .and_then(|r| usize::try_from(r).ok());
-        let value = |x: f64| write(x, row);
+        let value = |x: f64| write(x, row_f(vc, row));
+        // the target with its own format, the difference with the value's field's
+        let target = |x: f64| {
+            let f = row_f(role_col(ds, "target"), row);
+            write(x, if f.is_empty() { field_f(vc) } else { f })
+        };
         let mut tip: Vec<(String, String)> = Vec::new();
         match h.get("part").and_then(Value::as_str) {
             Some("value") => {
@@ -1160,11 +1223,11 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                 let v = num(h, "value").unwrap_or(f64::NAN);
                 tip.push((value_name.clone(), value(v)));
                 if let Some(t) = num(h, "target") {
-                    tip.push((word(ctx, "Target"), value(t)));
+                    tip.push((word(ctx, "Target"), target(t)));
                 }
                 if let Some(rf) = num(h, "ref") {
                     let diff = v - rf;
-                    let mut s = signed(diff, value(diff));
+                    let mut s = signed(diff, write(diff, field_f(vc)));
                     if rf != 0.0 {
                         s.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
                     }
@@ -1183,7 +1246,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                 if let Some(r) = row {
                     tip.extend(tip_line(ds, role_col(ds, "multiples"), r, ctx));
                 }
-                tip.push((word(ctx, "Target"), value(num(h, "value").unwrap_or(f64::NAN))));
+                tip.push((word(ctx, "Target"), target(num(h, "value").unwrap_or(f64::NAN))));
             }
             Some("point") => {
                 if let Some(r) = row {

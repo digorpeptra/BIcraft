@@ -325,6 +325,16 @@ pub struct GridCell {
     pub rows: usize,
 }
 
+pub use crate::fmt::CELL_CHARS;
+
+/// The text of a cell drawn as `text` whose value without its formatting is `value`, whole: a text
+/// is drawn up to its first [`CELL_CHARS`] characters.
+pub fn whole_text<'a>(text: &'a str, value: Option<&'a str>) -> &'a str {
+    value
+        .filter(|v| v.len() > text.len() && text.chars().count() == CELL_CHARS && v.starts_with(text))
+        .unwrap_or(text)
+}
+
 /// A slicer item as the drawing shows it ([`Hit::check`]): its visible label, its state and its
 /// place among the slicer's items, so the app can expose it and walk the items from the keyboard
 /// (`crates/ui/src/slicer_items.rs`).
@@ -427,12 +437,14 @@ impl Hit {
     /// "BIcraft visuals"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
     /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
     /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`
-    /// data, where the page lays its scroll bar. `None` for a hit with neither an action to send,
-    /// a tooltip nor a scroll bar.
+    /// data, where the page lays its scroll bar, and a slicer's box as its `popup`, which the page
+    /// opens. `None` for a hit with neither an action to send,
+    /// a popup, a tooltip nor a scroll bar.
     pub fn to_json(&self) -> Option<Value> {
         let (action, ctrl) = match &self.action {
             HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
             HitAction::None if !self.tip.is_empty() => (Value::Null, false),
+            HitAction::Popup(_) => (Value::Null, false),
             HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("scroll_view") => {
                 return Some(json!({"shape": self.shape_json(), "scroll": m}));
             }
@@ -444,6 +456,9 @@ impl Hit {
             "ctrl": ctrl,
             "tip": self.tip.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         });
+        if let (HitAction::Popup(p), Some(o)) = (&self.action, out.as_object_mut()) {
+            o.insert("popup".into(), p.clone());
+        }
         if self.stop.is_some()
             && let Some(o) = out.as_object_mut()
         {
@@ -459,13 +474,22 @@ impl Hit {
         Some(out)
     }
 
-    /// The shape as the page reads it: `rect`, `circle` or `poly`; a sector as its bounds.
+    /// The shape as the page reads it: `rect`, `circle` or `poly` (with its other `rings`); a
+    /// sector as its bounds.
     fn shape_json(&self) -> Value {
         match &self.shape {
             HitShape::Rect { x, y, w, h } => json!({"rect": [x, y, w, h]}),
             HitShape::Circle { cx, cy, r } => json!({"circle": [cx, cy, r]}),
             HitShape::Polygon { rings } => {
-                json!({"poly": rings.first().map(|r| r.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>()).unwrap_or_default()})
+                let ring = |r: &Vec<(f32, f32)>| r.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>();
+                let mut out = json!({"poly": rings.first().map(ring).unwrap_or_default()});
+                if rings.len() > 1
+                    && let Some(o) = out.as_object_mut()
+                {
+                    // a country's islands and enclaves: inside an odd number of rings
+                    o.insert("rings".into(), rings.iter().skip(1).map(ring).collect());
+                }
+                out
             }
             s @ HitShape::Sector { .. } => {
                 let (x, y, w, h) = s.bounds();
@@ -1253,6 +1277,17 @@ mod tests {
         let j = bar.to_json().unwrap();
         assert_eq!(j["scroll"]["first"], 4);
         assert_eq!(j["shape"]["rect"], json!([1.0, 2.0, 3.0, 4.0]));
+        // a slicer's box says what it opens
+        let list = Hit {
+            action: HitAction::Popup(json!({"kind": "dropdown", "visual": "v"})),
+            tip: Vec::new(),
+            ..h.clone()
+        };
+        let j = list.to_json().unwrap();
+        assert_eq!(
+            (&j["popup"]["kind"], &j["action"]),
+            (&json!("dropdown"), &Value::Null)
+        );
         let menu = Hit {
             action: HitAction::Menu(json!({"kind": "matrix_row"})),
             tip: Vec::new(),

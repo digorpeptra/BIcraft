@@ -16,6 +16,7 @@
 //! not written: they apply to whatever the session evaluates, the copied text included. The
 //! preview itself does not run that text, and what the text cannot say is listed in `notes`.
 
+use bicraft_daxlang::{bracket, column_ref, text_literal};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
@@ -76,7 +77,7 @@ pub(crate) fn evaluate_page(
         let start = Instant::now();
         let data = match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, limits))) {
             Ok(d) => d,
-            Err(_) => status("error", "internal error while computing the preview"),
+            Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
         };
         let elapsed = start.elapsed();
         let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
@@ -93,11 +94,12 @@ pub(crate) fn evaluate_page(
     out
 }
 
-/// A visual the viewer just computed (not answered from the cache) for `page`: recorded when a
-/// recording runs. Cheap when none does.
+/// A visual the viewer just computed (not answered from the cache) for `page`, or the whole result
+/// `visual.rows` evaluates for its windows ([`super::visual_window`]), as `cause` says: recorded
+/// when a recording runs. Cheap when none does.
 pub(super) fn viewed(
     s: &Session,
-    page: &Page,
+    (page, cause): (&Page, crate::perf::Cause),
     v: &Visual,
     applied: &Applied,
     data: &Value,
@@ -115,32 +117,7 @@ pub(super) fn viewed(
         query: query_text(v, applied),
         detail: super::user_aggs::into_detail(detail, data),
     };
-    s.perf.record(&page.name, crate::perf::Cause::View, t);
-}
-
-/// [`viewed`] for the whole result `visual.rows` evaluates for its windows
-/// ([`super::visual_window`]).
-pub(super) fn windowed(
-    s: &Session,
-    page: &Page,
-    v: &Visual,
-    applied: &Applied,
-    data: &Value,
-    elapsed: Duration,
-    detail: Option<Value>,
-) {
-    if !s.perf.recording() {
-        return;
-    }
-    let t = Timed {
-        visual: v.name.clone(),
-        visual_type: v.visual_type.clone(),
-        elapsed,
-        data: data.clone(),
-        query: query_text(v, applied),
-        detail: super::user_aggs::into_detail(detail, data),
-    };
-    s.perf.record(&page.name, crate::perf::Cause::Window, t);
+    s.perf.record(&page.name, cause, t);
 }
 
 /// The DAX query BIcraft evaluates for visual `v` under `applied`.
@@ -151,7 +128,7 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     for b in &v.fields {
         match &b.field {
             FieldRef::Column { table, column } => {
-                let c = col(table, column);
+                let c = column_ref(table, column);
                 if !groups.contains(&c) {
                     groups.push(c);
                 }
@@ -172,7 +149,7 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
                         .display_name
                         .clone()
                         .unwrap_or_else(|| format!("{} of {column}", agg_label(function)));
-                    values.push((name, format!("CALCULATE({f}({}))", col(table, column))));
+                    values.push((name, format!("CALCULATE({f}({}))", column_ref(table, column))));
                 }
                 None => notes.push(format!(
                     "the aggregation `{function}` of {table}[{column}] is not written"
@@ -251,7 +228,7 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     };
     let mut args: Vec<String> = groups;
     args.extend(all_filters.iter().cloned());
-    args.extend(values.iter().map(|(n, e)| format!("{}, {e}", string(n))));
+    args.extend(values.iter().map(|(n, e)| format!("{}, {e}", text_literal(n))));
     for (i, a) in args.iter().enumerate() {
         text.push_str(if i == 0 { "\n" } else { ",\n" });
         text.push_str(indent);
@@ -304,7 +281,7 @@ fn filter_table(c: &Cond) -> Option<String> {
         .operands()
         .into_iter()
         .map(|o| match o {
-            Operand::Col { table, column } => Some(col(table, column)),
+            Operand::Col { table, column } => Some(column_ref(table, column)),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -360,7 +337,7 @@ fn predicate(c: &Cond) -> Option<String> {
         }
         Cond::Text { op, left, right } => {
             let l = operand(left)?;
-            let r = string(right);
+            let r = text_literal(right);
             match op {
                 TextOp::Contains => format!("CONTAINSSTRING({l}, {r})"),
                 TextOp::StartsWith => format!("LEFT({l}, {}) = {r}", right.chars().count()),
@@ -377,7 +354,7 @@ fn predicate(c: &Cond) -> Option<String> {
 /// filters `filters`, blanks left out and ties kept (as the evaluator's `top_n`).
 fn top_table(t: &filters::TopN, filters: &[String]) -> Option<String> {
     let by = operand(&t.by).filter(|_| !matches!(t.by, Operand::Col { .. }))?;
-    let mut args = vec![col(&t.table, &t.column)];
+    let mut args = vec![column_ref(&t.table, &t.column)];
     args.extend(filters.iter().cloned());
     args.push(format!("\"__Rank\", {by}"));
     let order = if t.desc { "DESC" } else { "ASC" };
@@ -391,13 +368,13 @@ fn top_table(t: &filters::TopN, filters: &[String]) -> Option<String> {
 /// An operand as a DAX expression: a column, a measure, or an aggregation of a column.
 fn operand(o: &Operand) -> Option<String> {
     match o {
-        Operand::Col { table, column } => Some(col(table, column)),
+        Operand::Col { table, column } => Some(column_ref(table, column)),
         Operand::Measure { name, .. } => Some(bracket(name)),
         Operand::Agg {
             table,
             column,
             function,
-        } => agg_function(function).map(|f| format!("CALCULATE({f}({}))", col(table, column))),
+        } => agg_function(function).map(|f| format!("CALCULATE({f}({}))", column_ref(table, column))),
     }
 }
 
@@ -416,7 +393,7 @@ fn literal(v: &Val) -> String {
         Val::Num(x) if x.is_finite() => format!("{x}"),
         Val::Whole(n) => n.to_string(),
         Val::Num(_) => "BLANK()".into(),
-        Val::Text(t) => string(t),
+        Val::Text(t) => text_literal(t),
         Val::Bool(true) => "TRUE".into(),
         Val::Bool(false) => "FALSE".into(),
         Val::Date(d) => date(*d),
@@ -446,21 +423,6 @@ fn date(x: f64) -> String {
             secs % 60
         )
     }
-}
-
-/// `'Table'[Column]`.
-fn col(table: &str, column: &str) -> String {
-    format!("'{}'{}", table.replace('\'', "''"), bracket(column))
-}
-
-/// `[Name]`.
-fn bracket(name: &str) -> String {
-    format!("[{}]", name.replace(']', "]]"))
-}
-
-/// A DAX string literal.
-fn string(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 #[cfg(test)]

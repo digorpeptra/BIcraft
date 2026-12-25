@@ -135,7 +135,7 @@ fn session() -> Session {
         bookmarks: vec![NamedDocument {
             name: "Bookmark1".into(),
             document: json!({"name": "Bookmark1", "displayName": "Bookmark 1", "explorationState": {"version": "1.0.0", "activeSection": "p1", "sections": {"p1": {"visualContainers": {},
-                "filters": {"byExpr": [{"name": "b1", "expression": meas("Sales", "Margin")}]}}}}}),
+                "filters": {"byExpr": [{"name": "b1", "expression": meas("Sales", "Margin")}]}}}}}).into(),
         }],
         ..Default::default()
     });
@@ -160,7 +160,11 @@ fn analyze(s: &mut Session) -> Vec<Value> {
 #[test]
 fn a_clean_report_has_no_report_finding_and_every_rule_is_listed() {
     let mut s = session();
-    let v = run(&mut s, "model.analyze", json!({"default_rules": false}));
+    let v = run(
+        &mut s,
+        "model.analyze",
+        json!({"default_rules": false, "all_rules": true}),
+    );
     assert!(report_findings(&v).is_empty(), "{:#}", v["findings"]);
     let rules: Vec<&str> = v["rules"]
         .as_array()
@@ -290,7 +294,7 @@ fn a_removed_measure_is_found_in_every_place_with_its_location() {
 fn a_bookmark_filter_card_by_name_is_removed() {
     let mut s = session();
     if let Some(r) = s.report.as_mut() {
-        r.bookmarks[0].document["explorationState"]["sections"]["p1"]["visualContainers"] = json!({
+        std::sync::Arc::make_mut(&mut r.bookmarks[0].document)["explorationState"]["sections"]["p1"]["visualContainers"] = json!({
             "chart": {"filters": {"byName": {"vf": {"name": "vf", "type": "Advanced", "filter": {
                 "Version": 2, "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
                 "Where": [{"Condition": {"Comparison": {"ComparisonKind": 1,

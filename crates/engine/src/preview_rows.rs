@@ -18,6 +18,7 @@
 //!
 //! Sorting and filtering are view state, as in Desktop: nothing in the model changes.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ use super::store::{ColData, Miss, model_table};
 use super::{Ctx, PreviewLimits, cell_json, filters};
 use crate::Session;
 use crate::params::{allow, str_param};
+use crate::visual_rows::count;
 
 /// Rows of a page when `limit` is not given.
 pub(crate) const DEFAULT_LIMIT: usize = 100;
@@ -241,7 +243,9 @@ fn parse_filter(v: Option<&Value>) -> Result<Vec<Cond>, String> {
             .ok_or("each `filter` condition must be an object {column, op, value | values}")?;
         for k in o.keys() {
             if !matches!(k.as_str(), "column" | "op" | "value" | "values" | "any") {
-                return Err(format!("unknown key `{k}` in a `filter` condition"));
+                return Err(format!(
+                    "unknown key `{k}` in a `filter` condition (expected: column, op, value, values, any)"
+                ));
             }
         }
         let column = o
@@ -269,7 +273,9 @@ fn parse_filter(v: Option<&Value>) -> Result<Vec<Cond>, String> {
                             .keys()
                             .find(|k| !matches!(k.as_str(), "op" | "value" | "values"))
                         {
-                            return Err(format!("unknown key `{k}` in an `any` test"));
+                            return Err(format!(
+                                "unknown key `{k}` in an `any` test (expected: op, value, values)"
+                            ));
                         }
                         parse_alt(a)
                     })
@@ -292,7 +298,9 @@ fn parse_sort(v: Option<&Value>) -> Result<Option<(String, bool)>, String> {
     };
     for k in o.keys() {
         if !matches!(k.as_str(), "column" | "descending" | "order") {
-            return Err(format!("unknown key `{k}` in `sort`"));
+            return Err(format!(
+                "unknown key `{k}` in `sort` (expected: column, descending, order)"
+            ));
         }
     }
     let column = o
@@ -312,17 +320,6 @@ fn parse_sort(v: Option<&Value>) -> Result<Option<(String, bool)>, String> {
         Some(_) => return Err("`sort.order` must be \"asc\" or \"desc\"".into()),
     }
     Ok(Some((column, desc)))
-}
-
-fn uint(p: &Value, key: &str, default: usize, max: usize, min: usize) -> Result<usize, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| format!("`{key}` must be a whole number from {min} to {max}")),
-    }
 }
 
 // --- values ---------------------------------------------------------------------------------
@@ -354,13 +351,14 @@ fn compare(lang: TextOrder, a: &CellValue, b: &CellValue) -> Ordering {
 }
 
 /// A value with its text's sort key (empty for another value).
-type Keyed<'a> = (&'a CellValue, Vec<u8>);
+type Keyed<'a> = (Cow<'a, CellValue>, Vec<u8>);
 
-fn keyed(lang: TextOrder, v: &CellValue) -> Keyed<'_> {
-    match v {
-        CellValue::Text(s) => (v, lang.sort_key(s)),
-        _ => (v, Vec::new()),
-    }
+fn keyed(lang: TextOrder, v: Cow<'_, CellValue>) -> Keyed<'_> {
+    let key = match v.as_ref() {
+        CellValue::Text(s) => lang.sort_key(s),
+        _ => Vec::new(),
+    };
+    (v, key)
 }
 
 /// [`compare`] of values given with their keys.
@@ -372,13 +370,13 @@ fn compare_keyed((a, ka): &Keyed<'_>, (b, kb): &Keyed<'_>) -> Ordering {
 pub(super) fn sort_values<'v, T: Sync>(
     lang: TextOrder,
     rows: &mut [T],
-    value: impl Fn(&T) -> &'v CellValue + Sync,
+    value: impl Fn(&T) -> Cow<'v, CellValue> + Sync,
 ) {
     super::sort::sort_by_keys(
         rows,
         |r| Some(keyed(lang, value(r))),
         compare_keyed,
-        |a, b| compare(lang, value(a), value(b)),
+        |a, b| compare(lang, &value(a), &value(b)),
     );
 }
 
@@ -531,22 +529,19 @@ fn fill(c: &ColData, from: usize, out: &mut [u32]) {
     }
 }
 
-fn value_at(c: &ColData, row: u32) -> &CellValue {
+fn value_at(c: &ColData, row: u32) -> Cow<'_, CellValue> {
     let code = usize::try_from(row)
         .ok()
         .and_then(|r| c.codes.get(r))
         .unwrap_or(0);
-    usize::try_from(code)
-        .ok()
-        .and_then(|k| c.values.get(k))
-        .unwrap_or(&CellValue::Null)
+    c.values.cell(usize::try_from(code).unwrap_or(0))
 }
 
 /// Per dictionary code, whether the value passes every condition of `conds` (one column's).
 fn mask(texts: &Texts, c: &ColData, conds: &[&Cond]) -> Vec<bool> {
     c.values
-        .iter()
-        .map(|v| conds.iter().all(|k| matches(texts, v, k)))
+        .cells()
+        .map(|v| conds.iter().all(|k| matches(texts, &v, k)))
         .collect()
 }
 
@@ -554,16 +549,16 @@ fn mask(texts: &Texts, c: &ColData, conds: &[&Cond]) -> Vec<bool> {
 /// number of ranks.
 fn ranks(lang: TextOrder, c: &ColData) -> (Vec<u32>, usize) {
     let mut idx: Vec<u32> = (0..u32::try_from(c.values.len()).unwrap_or(u32::MAX)).collect();
-    let get = |i: &u32| c.values.get(*i as usize).unwrap_or(&CellValue::Null);
+    let get = |i: &u32| c.values.cell(*i as usize);
     sort_values(lang, &mut idx, get);
     let mut out = vec![0u32; c.values.len()];
     let mut rank = 0u32;
-    let mut prev: Option<&CellValue> = None;
+    let mut prev: Option<Cow<'_, CellValue>> = None;
     for i in &idx {
         let v = get(i);
-        if let Some(p) = prev
+        if let Some(p) = &prev
             // two different texts never tie
-            && compare_by(p, v, |x, y| x.cmp(y)) != Ordering::Equal
+            && compare_by(p, &v, |x, y| x.cmp(y)) != Ordering::Equal
         {
             rank = rank.saturating_add(1);
         }
@@ -592,7 +587,19 @@ fn data_of(
     col: &bicraft_model::Column,
 ) -> Result<Data, String> {
     match ctx.column(&table.name, &col.name) {
-        Ok(c) => Ok(Data::Stored(c)),
+        Ok(c) => {
+            // the values its file has, read now: the page, a sort or a filter shows them
+            if c.values.unread() > 0 {
+                let what = format!("the values of the column '{}'[{}]", table.name, col.name);
+                let room = reserve(ctx, c.values.unread(), &what)?;
+                c.values.read().map_err(|m| match m {
+                    Miss::Unavailable(r) | Miss::Error(r) => r,
+                })?;
+                drop(room);
+                ctx.st.sync_kept();
+            }
+            Ok(Data::Stored(c))
+        }
         Err(Miss::Unavailable(r)) => match &col.expression {
             Some(e) => Ok(Data::Calc(e.clone())),
             None => Ok(Data::Missing(r)),
@@ -804,8 +811,8 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["table", "offset", "limit", "columns", "sort", "filter"])?;
     let started = Instant::now();
     let table = str_param(p, "table")?;
-    let offset = uint(p, "offset", 0, MAX_TABLE_ROWS, 0)?;
-    let limit = uint(p, "limit", DEFAULT_LIMIT, MAX_LIMIT, 1)?;
+    let offset = count(p, "offset", 0, 0, MAX_TABLE_ROWS)?;
+    let limit = count(p, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)?;
     let wanted: Option<Vec<String>> = match p.get("columns") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) if a.len() <= MAX_COLUMNS => Some(
@@ -822,14 +829,16 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let sort = parse_sort(p.get("sort"))?;
     let conds = parse_filter(p.get("filter"))?;
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
-    let t = model_table(model, table).ok_or_else(|| format!("the model has no table `{table}`"))?;
+    let model = crate::commands::model(s)?;
+    let named = s.named_model();
+    let t = model_table(named.as_ref().unwrap_or(model), table)
+        .ok_or_else(|| crate::not_found::table(named.as_ref().unwrap_or(model), table))?;
     let find = |name: &str| {
         t.columns
             .iter()
             .filter(|c| !c.is_row_number())
             .find(|c| c.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("table `{}` has no column `{name}`", t.name))
+            .ok_or_else(|| crate::not_found::column(t, name))
     };
     let cols: Vec<&bicraft_model::Column> = match &wanted {
         None => t.columns.iter().filter(|c| !c.is_row_number()).collect(),
@@ -851,6 +860,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
         utc_offset: filters::utc_offset(s),
     };
     let mut st = s.preview.acquire(s);
+    let failures = st.failures();
     let mut ctx = Ctx {
         s,
         st: &mut st,
@@ -968,7 +978,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
             d => d,
         };
         let values: Vec<Value> = match &data {
-            Data::Stored(d) => page.iter().map(|r| cell_json(value_at(d, *r))).collect(),
+            Data::Stored(d) => page.iter().map(|r| cell_json(&value_at(d, *r))).collect(),
             Data::Calc(expr) => {
                 match super::general::rows_calc::calc_rows(&mut ctx, &t.name, expr, &page, BUDGET) {
                     Ok(v) => super::general::rows_calc::as_declared(v, c.data_type)
@@ -991,8 +1001,11 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
             row.push(v);
         }
     }
-    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(json!({
+    // a part of a column that could not be read: no page is shown from it
+    if let Some(e) = ctx.st.unread(failures) {
+        return Err(e);
+    }
+    let mut page = json!({
         "table": t.name,
         "available": true,
         "columns": meta,
@@ -1004,8 +1017,16 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
         "sort": sort_col.map(|(c, d)| json!({"column": c.name, "descending": d})),
         "filtered": !conds.is_empty(),
         "order_cached": cached,
-        "elapsed_ms": elapsed,
-    }))
+    });
+    // (a reader held to a server's model roles is not told, as by `dax.evaluate`)
+    if let Some(o) = page
+        .as_object_mut()
+        .filter(|_| crate::call_scope::served_now().is_none())
+    {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        o.insert("elapsed_ms".into(), json!(elapsed));
+    }
+    Ok(page)
 }
 
 #[cfg(test)]

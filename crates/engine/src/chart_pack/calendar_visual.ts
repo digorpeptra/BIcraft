@@ -5,7 +5,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
 import { layoutCalendar } from "./calendar";
 import { Hit, Out } from "./kit";
 import { TextShown } from "./runtime/textsettings";
@@ -43,6 +43,7 @@ export class Visual extends PackVisual implements IVisual {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
             own: ownFormatsOf(this.cols),
+            names: namesOfColumns(this.cols),
             options: {
                 // no colour set: the layout takes the look's
                 low: objectValue(dv, "colors", "low", ""),
@@ -51,6 +52,8 @@ export class Visual extends PackVisual implements IVisual {
                 monthEdge: objectValue(dv, "colors", "monthEdge", ""),
                 showLegend: objectValue(dv, "legend", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Bottom"),
+                legendTitleShow: objectValue(dv, "legend", "showTitle", false),
+                legendTitle: objectValue(dv, "legend", "titleText", ""),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
                 weeksOnly: objectValue(dv, "range", "weeks", false),
@@ -96,7 +99,7 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), this.legendPositionRow("Bottom")]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom")]),
         ]);
         const range = card("range", L("Dates"), [
             group("range_group", L("Dates"), [

@@ -1,0 +1,281 @@
+{
+ "name": "lots",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Product",
+    "columns": [
+     {
+      "name": "Product Code",
+      "dataType": "string",
+      "sourceColumn": "Product Code"
+     },
+     {
+      "name": "Product",
+      "dataType": "string",
+      "sourceColumn": "Product"
+     },
+     {
+      "name": "Family",
+      "dataType": "string",
+      "sourceColumn": "Family"
+     },
+     {
+      "name": "Safety Stock",
+      "dataType": "int64",
+      "sourceColumn": "Safety Stock"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Product",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"products.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Product Code\", Text.Trim, type text}, {\"Product\", Text.Trim, type text}, {\"Family\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Product Code\", \"Product\", \"Family\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Product Code\", type text}, {\"Product\", type text}, {\"Family\", type text}, {\"Safety Stock\", Int64.Type}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Lot",
+    "columns": [
+     {
+      "name": "Lot",
+      "dataType": "string",
+      "sourceColumn": "Lot"
+     },
+     {
+      "name": "Product Code",
+      "dataType": "string",
+      "sourceColumn": "Product Code"
+     },
+     {
+      "name": "Expiry",
+      "dataType": "dateTime",
+      "sourceColumn": "Expiry"
+     },
+     {
+      "name": "Unit Cost",
+      "dataType": "double",
+      "sourceColumn": "Unit Cost"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Lot",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"lots.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Lot\", Text.Trim, type text}, {\"Product Code\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Lot\", \"Product Code\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Lot\", type text}, {\"Product Code\", type text}, {\"Expiry\", type date}, {\"Unit Cost\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Movement",
+    "columns": [
+     {
+      "name": "Movement",
+      "dataType": "int64",
+      "sourceColumn": "Movement"
+     },
+     {
+      "name": "Lot",
+      "dataType": "string",
+      "sourceColumn": "Lot"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Kind",
+      "dataType": "string",
+      "sourceColumn": "Kind"
+     },
+     {
+      "name": "Quantity",
+      "dataType": "int64",
+      "sourceColumn": "Quantity"
+     },
+     {
+      "name": "Warehouse",
+      "dataType": "string",
+      "sourceColumn": "Warehouse"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Movement",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"movements.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Lot\", Text.Trim, type text}, {\"Kind\", Text.Trim, type text}, {\"Warehouse\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Lot\", \"Kind\", \"Warehouse\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Movement\", Int64.Type}, {\"Lot\", type text}, {\"Day\", type date}, {\"Kind\", type text}, {\"Quantity\", Int64.Type}, {\"Warehouse\", type text}}, \"en-US\"),\n    #\"No Movement Twice\" = Table.Distinct(#\"Changed Type\", {\"Movement\"})\nin\n    #\"No Movement Twice\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Stock",
+      "expression": "CALCULATE(SUM(Movement[Quantity]), 'Date'[Date] <= MAX('Date'[Date]))"
+     },
+     {
+      "name": "Stock Value",
+      "expression": "SUMX(Lot, [Stock] * Lot[Unit Cost])"
+     },
+     {
+      "name": "Expiring in Thirty Days",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE([Stock], Lot[Expiry] > Last, Lot[Expiry] <= Last + 30)"
+     },
+     {
+      "name": "Expired Stock",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE([Stock], Lot[Expiry] <= Last, NOT ISBLANK(Lot[Expiry]))"
+     },
+     {
+      "name": "Units Received",
+      "expression": "CALCULATE(SUM(Movement[Quantity]), Movement[Kind] = \"Receipt\")"
+     },
+     {
+      "name": "Units Issued",
+      "expression": "-CALCULATE(SUM(Movement[Quantity]), Movement[Kind] = \"Issue\")"
+     },
+     {
+      "name": "Days of Cover",
+      "expression": "DIVIDE([Stock], DIVIDE(CALCULATE([Units Issued], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -90, DAY)), 90))"
+     },
+     {
+      "name": "Rotation",
+      "expression": "DIVIDE([Units Issued], AVERAGEX(VALUES('Date'[Month]), [Stock]))"
+     },
+     {
+      "name": "Products Short",
+      "expression": "COUNTROWS(FILTER(Product, [Stock] < Product[Safety Stock]))"
+     },
+     {
+      "name": "Lots below Zero",
+      "expression": "COUNTROWS(FILTER(Lot, [Stock] < 0))"
+     },
+     {
+      "name": "Age of Stock",
+      "expression": "VAR Last = MAX('Date'[Date]) VAR Held = FILTER(ADDCOLUMNS(Lot, \"@Units\", [Stock], \"@Came\", CALCULATE(MIN(Movement[Day]), Movement[Kind] = \"Receipt\", ALL('Date'))), [@Units] > 0) RETURN DIVIDE(SUMX(Held, [@Units] * DATEDIFF([@Came], Last, DAY)), SUMX(Held, [@Units]))"
+     },
+     {
+      "name": "Lots in Stock",
+      "expression": "COUNTROWS(FILTER(VALUES(Lot[Lot]), [Stock] > 0))"
+     },
+     {
+      "name": "Waste",
+      "expression": "VAR Lost = CALCULATE(SUMX(Movement, Movement[Quantity] * RELATED(Lot[Unit Cost])), Movement[Kind] = \"Scrap\") RETURN DIVIDE(Lost, CALCULATE(SUMX(Movement, Movement[Quantity] * RELATED(Lot[Unit Cost])), Movement[Kind] IN {\"Scrap\", \"Issue\"}))"
+     },
+     {
+      "name": "Next Expiry",
+      "expression": "VAR Last = DATE(2025, 6, 30) RETURN MINX(FILTER(Lot, Lot[Expiry] > Last && CALCULATE(SUM(Movement[Quantity]), 'Date'[Date] <= Last) > 0), Lot[Expiry])"
+     },
+     {
+      "name": "Issued after Expiry",
+      "expression": "-SUMX(FILTER(Movement, Movement[Kind] = \"Issue\" && NOT ISBLANK(RELATED(Lot[Expiry])) && Movement[Day] > RELATED(Lot[Expiry])), Movement[Quantity])"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Movement_Day",
+    "fromTable": "Movement",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Movement_Lot",
+    "fromTable": "Movement",
+    "fromColumn": "Lot",
+    "toTable": "Lot",
+    "toColumn": "Lot"
+   },
+   {
+    "name": "Lot_Product Code",
+    "fromTable": "Lot",
+    "fromColumn": "Product Code",
+    "toTable": "Product",
+    "toColumn": "Product Code"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

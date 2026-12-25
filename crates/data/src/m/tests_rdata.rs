@@ -178,7 +178,7 @@ fn rdata_from_binary_types_dates_times_and_unread_columns() {
     eq(
         &opts,
         &format!("Table.Schema({t})[TypeName]"),
-        "{\"Date.Type\", \"Datetimezone.Type\", \"Any.Type\", \"Int32.Type\"}",
+        "{\"Date.Type\", \"DateTimeZone.Type\", \"Any.Type\", \"Int32.Type\"}",
     );
     eq(
         &opts,

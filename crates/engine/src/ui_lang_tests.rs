@@ -392,6 +392,9 @@ fn english_strings_match_desktop_in_english() {
         "no_filters_applied",
         "open_in_desktop",
         "negatives_not_drawn",
+        "first_rows_only",
+        "series_not_drawn",
+        "columns_not_drawn",
     ] {
         assert_ne!(st[key], fr["strings"][key], "{key}");
     }
@@ -417,5 +420,25 @@ fn english_strings_match_desktop_in_english() {
                 .is_some_and(|x| x.contains("Power BI Desktop")),
             "{tag}"
         );
+    }
+}
+
+/// A picture or a PDF in a language without phrases is in English, and says so (G512).
+#[test]
+fn a_language_nobody_translated_is_said() {
+    let mut s = session();
+    for (id, p) in [
+        ("report.render", json!({"page": 0, "system_fonts": false})),
+        ("report.export_pdf", json!({"system_fonts": false})),
+    ] {
+        let mut warned = |language: &str| {
+            let mut p = p.clone();
+            p["ui_language"] = json!(language);
+            run(&mut s, id, p)["warnings"]
+                .to_string()
+                .contains("not a language BIcraft writes in")
+        };
+        assert!(warned("tlh"), "{id}");
+        assert!(!warned("fr-CA") && !warned("en-GB"), "{id}");
     }
 }

@@ -31,7 +31,7 @@ fn slicer_exclusive_date_bound_shows_the_last_included_day() {
         json!({"general": [{"properties": {"filter": {"filter": f}}}]}),
     );
     assert_eq!(
-        crate::preview::filters::selection_json(&v),
+        crate::preview::filters::selection_json(&v, 0.0),
         Some(json!({"range": {"from": "2025-01-01", "to": "2025-09-30"}}))
     );
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn run(s: &mut Session, id: &str, params: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params)
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
@@ -86,22 +86,33 @@ fn add_visual(s: &mut Session, visual_type: &str, fields: Value) -> String {
     r["visual"].as_str().unwrap().to_string()
 }
 
-/// The visual's data as the snapshot shows it (the viewer's query result).
+/// The visual's data as the snapshot shows it (the viewer's query result), once it is there: a
+/// snapshot gives its data a second, and what is left comes with the next one.
 fn shown(s: &Session, visual: &str) -> Value {
-    let snap = s.snapshot();
-    for p in snap["report"]["pages"].as_array().unwrap() {
-        for v in p["visuals"].as_array().unwrap() {
-            if v["name"] == visual {
-                return v["data"].clone();
-            }
+    for _ in 0..100 {
+        let snap = s.snapshot();
+        let mut visuals = snap["report"]["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().unwrap());
+        let data = &visuals
+            .find(|v| v["name"] == visual)
+            .unwrap_or_else(|| panic!("no visual {visual}"))["data"];
+        if !data.is_null() {
+            return data.clone();
         }
     }
-    panic!("no visual {visual}")
+    panic!("visual {visual} never got its data")
 }
 
 /// A CSV file's rows (RFC 4180 quoting), without the byte order mark.
 fn read_csv(path: &Path) -> Vec<Vec<String>> {
-    let text = std::fs::read_to_string(path).unwrap();
+    parse_csv(&std::fs::read_to_string(path).unwrap())
+}
+
+/// The rows of CSV text `text`.
+pub(super) fn parse_csv(text: &str) -> Vec<Vec<String>> {
     let text = text.strip_prefix('\u{feff}').expect("a byte order mark");
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -731,17 +742,26 @@ fn cells_are_quoted_dated_and_lettered() {
     let text = Col {
         name: "a".into(),
         text: true,
-        date: false,
         format: None,
     };
     let en = bicraft_locale::Locale::en_us();
     assert_eq!(csv_text(&json!("+1"), &text), "'+1");
     assert_eq!(csv_text(&json!("@x"), &text), "'@x");
+    assert_eq!(csv_text(&json!("\t=1+1"), &text), "'\t=1+1");
+    // a measure's column has no type: its text is text, its date a date
+    let untyped = Col::of(&json!({"name": "m"}));
+    assert_eq!(visual_csv_text(&json!("=1"), &untyped, None, en), "'=1");
+    assert_eq!(
+        visual_csv_text(&json!("2025-01-31"), &untyped, None, en),
+        "2025-01-31 00:00:00"
+    );
     assert_eq!(csv_text(&json!(true), &text), "True");
     // a visual's export: as Desktop 2.160 writes it (docs/formats/export-data.md)
     assert_eq!(visual_csv_text(&json!("@x"), &text, None, en), "'@x");
     assert_eq!(visual_csv_text(&json!(true), &text, None, en), "true");
     assert_eq!(xml_escape("a<b>&\"\u{1}"), "a&lt;b&gt;&amp;&quot;");
+    // text that reads as an escaped character stays that text
+    assert_eq!(xml_escape("_x0041_ a_xyz _x00"), "_x005F_x0041_ a_xyz _x00");
     let mut o = String::new();
     csv_field(&mut o, "a\"b");
     assert_eq!(o, "\"a\"\"b\"");
@@ -771,6 +791,204 @@ fn xlsx_cells(path: &Path) -> (std::collections::HashMap<String, String>, String
         out.insert(r, v);
     }
     (out, sheet)
+}
+
+/// Each cell of an XLSX file's sheet (`B2`) with its type, its format's code and its value.
+fn formatted_cells(path: &Path) -> HashMap<String, (bool, String, String)> {
+    let pkg = bicraft_opc::Package::open(path).unwrap();
+    let styles = String::from_utf8(pkg.get("xl/styles.xml").unwrap().bytes().unwrap().to_vec()).unwrap();
+    let after = |t: &str, a: &str| {
+        t.split(a)
+            .nth(1)
+            .map(|x| x.split('"').next().unwrap().to_string())
+    };
+    let codes: HashMap<String, String> = styles
+        .split("<numFmt ")
+        .skip(1)
+        .map(|f| {
+            (
+                after(f, "numFmtId=\"").unwrap(),
+                after(f, "formatCode=\"").unwrap(),
+            )
+        })
+        .collect();
+    let xfs: Vec<String> = styles
+        .split("<cellXfs")
+        .nth(1)
+        .unwrap()
+        .split("<xf ")
+        .skip(1)
+        .map(|x| {
+            let id = after(x, "numFmtId=\"").unwrap();
+            codes.get(&id).cloned().unwrap_or(id)
+        })
+        .collect();
+    let (values, sheet) = xlsx_cells(path);
+    sheet
+        .split("<c r=\"")
+        .skip(1)
+        .map(|c| {
+            let tag = c.split('>').next().unwrap();
+            let at = c.split('"').next().unwrap();
+            let style = after(tag, " s=\"").map_or(0, |s| s.parse().unwrap());
+            let text = tag.contains("t=\"inlineStr\"");
+            (at.to_string(), (text, xfs[style].clone(), values[at].clone()))
+        })
+        .collect()
+}
+
+/// `T(Id, Day, Stamp, Clock, Name, Share, Price)`, each with a format string, and measures.
+fn typed() -> Session {
+    let mut s = Session::new();
+    let m = r##"#table(type table [Id=Int64.Type, Day=date, Stamp=datetime, Clock=time, Name=text, Share=number, Price=number], {
+        {1, #date(1850,7,4), #datetime(1850,7,4,6,30,0), #time(13,45,30), "_x0041_", 0.125, 1234.5},
+        {9007199254740993, #date(1900,2,28), #datetime(2025,12,24,13,45,30), #time(0,0,0), "=1+1", 0.5, -3},
+        {7000000000000000000, #date(1900,3,1), #datetime(2025,12,24,0,0,0), null, Text.Repeat("x", 40000), null, 0}})"##;
+    run(&mut s, "model.new", json!({"name": "Typed"}));
+    run(&mut s, "table.import", json!({"name": "T", "m": m}));
+    for (c, f) in [
+        ("Id", "0"),
+        ("Day", "dd/mm/yyyy"),
+        ("Clock", "hh:nn"),
+        ("Share", "0.0%"),
+        ("Price", "#,0.00 \"EUR\""),
+    ] {
+        let set = json!({"table": "T", "name": c, "format_string": f});
+        run(&mut s, "column.set", set);
+    }
+    for (n, dax, f) in [
+        ("When", "MAX(T[Stamp])", "mmm yyyy"),
+        ("Total", "SUM(T[Price])", "#,0.0"),
+    ] {
+        let add = json!({"table": "T", "name": n, "expression": dax, "format_string": f});
+        run(&mut s, "measure.add", add);
+    }
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    s
+}
+
+#[test]
+fn a_workbooks_cells_keep_their_values_and_show_them_as_the_report_does() {
+    let mut s = typed();
+    let field = |f: &str| json!({"role": "Values", "field": f});
+    let fields = [
+        "T[Id]", "T[Day]", "T[Stamp]", "T[Clock]", "T[Name]", "T[Share]", "T[Price]", "[When]",
+    ]
+    .map(field);
+    let v = add_visual(&mut s, "tableEx", json!(fields));
+    let out = tmp("typed.xlsx");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    let cells = formatted_cells(&out);
+    let at = |c: &str| {
+        let (text, code, value) = cells.get(c).unwrap_or_else(|| panic!("no {c}: {cells:?}"));
+        (*text, code.as_str(), value.as_str())
+    };
+    // the first row: Id 1
+    assert_eq!(at("A2"), (false, "0", "1"));
+    // no spreadsheet has a day before 1900, and they disagree on January and February 1900
+    assert_eq!(at("B2"), (true, "0", "1850-07-04"));
+    assert_eq!(at("C2"), (true, "0", "1850-07-04 06:30:00"));
+    assert_eq!(at("B3"), (true, "0", "1900-02-28"));
+    assert_eq!(at("B4"), (false, "dd/mm/yyyy", "61"));
+    // a time of day is not a date in 1899, midnight included
+    assert_eq!(at("D2").1, "hh:mm");
+    assert_eq!(at("D3"), (false, "hh:mm", "0"));
+    // text that would read as a character, or run
+    assert_eq!(at("E2").2, "_x005F_x0041_");
+    assert_eq!(at("E3"), (true, "0", "=1+1"));
+    assert_eq!(at("F2"), (false, "0.0%", "0.125"));
+    assert_eq!(at("G2"), (false, "#,0.00&quot; EUR&quot;", "1234.5"));
+    // a date a measure gives, though its column has no type
+    let (text, code, _) = at("H3");
+    assert_eq!((text, code), (false, "mmm yyyy"));
+    // digits a cell's number would lose; a long number that loses none stays one
+    assert_eq!(at("A3"), (true, "0", "9007199254740993"));
+    assert_eq!(at("A4"), (false, "0", "7000000000000000000"));
+    // a text longer than a cell holds is cut, and the answer says so
+    assert_eq!(at("E4").2.chars().count(), CELL_TEXT);
+    assert!(r["warnings"][0].as_str().unwrap().contains("cut"), "{r}");
+    // a column is wide enough for its numbers
+    let (_, sheet) = xlsx_cells(&out);
+    let width = |n: usize| -> usize {
+        let col = sheet.split("<col ").nth(n).unwrap();
+        col.split("width=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert!(width(3) > "1850-07-04 06:30:00".len());
+    assert!(sheet.find("<cols>").unwrap() < sheet.find("<sheetData>").unwrap());
+}
+
+#[test]
+fn a_cross_table_has_its_columns_in_the_matrixs_order() {
+    let mut s = typed();
+    // the first row met (the largest Share comes last) holds the last days
+    let fields = json!([{"role": "Rows", "field": "T[Share]"}, {"role": "Columns", "field": "T[Day]"},
+                        {"role": "Values", "field": "[Total]"}]);
+    let v = add_visual(&mut s, "pivotTable", fields);
+    let out = tmp("ordered.xlsx");
+    let params = json!({"visual": v, "kind": "current_layout", "out": out.display().to_string()});
+    run(&mut s, "visual.export_data", params);
+    let cells = formatted_cells(&out);
+    let head: Vec<&str> = ["B1", "C1", "D1"].iter().map(|c| cells[*c].2.as_str()).collect();
+    assert_eq!(head, ["04/07/1850", "28/02/1900", "01/03/1900"]);
+    // under their own headers, by their formats: the blank share is on the last day
+    assert_eq!(cells["D3"].2, "0");
+    assert_eq!(cells["B4"], (false, "#,0.0".to_string(), "1234.5".to_string()));
+}
+
+/// More column groups than a worksheet has columns.
+#[test]
+fn a_cross_table_stays_within_a_worksheets_columns() {
+    let cols = ["R", "C", "V", "W"].map(Col::text);
+    let rows: Vec<Value> = (0..10_000)
+        .map(|i| json!(["r", format!("{i:05}"), i, i]))
+        .collect();
+    let roles = ["Rows", "Columns", "Values", "Values"];
+    let en = bicraft_locale::Locale::en_us();
+    let grid = cross_table(&cols, &roles, &rows, &AxisOrder::default(), en, &|r, c| {
+        ((r, c) == (3, 2)).then_some("0.0%")
+    });
+    assert!(grid.cols.len() <= 16_384, "{}", grid.cols.len());
+    assert_eq!((grid.cols.len() - 1) / 2 + grid.left_out, 10_000);
+    // a value's own format follows it: the fourth column key's first value
+    assert_eq!(grid.formats, HashMap::from([((0, 7), "0.0%")]));
+    assert_eq!(grid.merges.last().map(|m| m.2 + 1), Some(grid.cols.len()));
+}
+
+/// The sheet of a visual that reads from right to left has its first column at the right; its cells are
+/// where they are in any other.
+#[test]
+fn a_turned_visuals_sheet_reads_from_the_right() {
+    let mut s = shop();
+    let fields =
+        json!([{"role": "Values", "field": "Product[Category]"}, {"role": "Values", "field": "[Total]"}]);
+    let v = add_visual(&mut s, "tableEx", fields);
+    let mut sheet = |direction: &str| {
+        let set = json!({"page": "Main", "visual": v, "direction": direction});
+        run(&mut s, "page.set_direction", set);
+        let out = tmp("turned.xlsx");
+        let params = json!({"visual": v, "out": out.display().to_string()});
+        run(&mut s, "visual.export_data", params);
+        xlsx_cells(&out)
+    };
+    let ((cells, ltr), (turned, rtl)) = (sheet("ltr"), sheet("rtl"));
+    assert_eq!(cells, turned);
+    assert_eq!(cells.get("A1").map(String::as_str), Some("Category"));
+    assert!(!ltr.contains("rightToLeft"), "{ltr}");
+    // the schema wants the views before the rows
+    let view = rtl.find("<sheetView rightToLeft=\"1\"").expect("the view");
+    assert!(view < rtl.find("<sheetData>").unwrap());
 }
 
 #[test]
@@ -2886,13 +3104,14 @@ fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visu
 #[test]
 fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
     let _deadline = SlowMachine::lift_deadline();
-    // the general evaluator takes over 1 ms a group: 6,000 rows are written, not the 30,000 of a
-    // CSV file (the other exports past the caps write those); `BICRAFT_EXPORT_ROWS` sets another
-    // number (30,000 in the nightly run, `xtask/src/heavy.rs`)
+    // the general evaluator takes over 1 ms a group: 3,000 rows are written (more than one block
+    // of groups, and than the first rows held), not the 30,000 of a CSV file (the other exports
+    // past the caps write those); `BICRAFT_EXPORT_ROWS` sets another number (30,000 in the
+    // nightly run, `xtask/src/heavy.rs`)
     let limit = bicraft_env::var("BICRAFT_EXPORT_ROWS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .map_or(6_000, |n| n.clamp(1, 30_000));
+        .map_or(3_000, |n| n.clamp(1, 30_000));
     super::CSV_LIMIT.with(|c| c.set(Some(limit as usize)));
     // 60,000 groups sorted by their sum of K, beside a measure only the general evaluator
     // computes (its filter replaces the group's K): refused before; descending, the largest K
@@ -2949,6 +3168,93 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
     }
     crate::preview::set_cells_off(false);
     super::CSV_LIMIT.with(|c| c.set(None));
+}
+
+/// The blank member of a dimension some sales have no row of, among the groups an export asks for: the
+/// values a table lists in its cells hold the blank row too, though the scan they are read from numbers
+/// the groups asked for.
+#[test]
+fn an_export_lists_the_blank_row_in_the_cells_of_its_blank_group() {
+    let mut s = shop();
+    let table = |s: &mut Session, name: &str, m: &str, columns: &[(&str, &str)]| {
+        run(
+            s,
+            "table.add",
+            json!({"name": name, "partition": {"source_type": "m", "expression": m}}),
+        );
+        for (c, ty) in columns {
+            run(
+                s,
+                "column.add",
+                json!({"table": name, "name": c, "data_type": ty}),
+            );
+        }
+    };
+    // 300 cities of clients, the last ones without a city, enough for the scans of the storage engine, and
+    // sales of 40 unknown clients
+    table(
+        &mut s,
+        "Client",
+        "let n = List.Numbers(0, 70000) in Table.FromColumns({n, \
+         List.Transform(n, each if _ >= 69990 then null else \"v\" & Text.From(Number.Mod(_, 300))), \
+         List.Transform(n, each \"n\" & Text.From(_))}, {\"Id\", \"City\", \"Name\"})",
+        &[("Id", "int64"), ("City", "string"), ("Name", "string")],
+    );
+    table(
+        &mut s,
+        "Buy",
+        "let n = List.Numbers(0, 70000) in Table.FromColumns({\
+         List.Transform(n, each Number.Mod(_ * 7919, 70040)), \
+         List.Transform(n, each Number.Mod(_, 7)), \
+         List.Transform(n, each Number.Mod(_ * 13, 101))}, {\"Id\", \"T\", \"Amount\"})",
+        &[("Id", "int64"), ("T", "int64"), ("Amount", "int64")],
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Buy[Id]", "to": "Client[Id]", "cross_filter": "both"}),
+    );
+    add_measure(&mut s, "Buy", "Bought", "SUM(Buy[Amount])");
+    add_measure(
+        &mut s,
+        "Buy",
+        "Names",
+        "SUMX(VALUES(Buy[T]), CALCULATE(SUMX(VALUES(Client[Name]), 1)))",
+    );
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([
+            {"role": "Values", "field": "Client[City]"},
+            {"role": "Values", "field": "[Bought]"},
+            {"role": "Values", "field": "[Names]"},
+        ]),
+    );
+    for dir in ["desc", "asc"] {
+        run(
+            &mut s,
+            "visual.set_sort",
+            json!({"page": "Main", "visual": v, "field": "[Bought]", "direction": dir}),
+        );
+        let [at_once, one_by_one] = [false, true].map(|off| {
+            let out = tmp(&format!("blank_group_{dir}_{off}.csv"));
+            run(&mut s, "dax.clear_cache", json!({}));
+            crate::preview::set_export_caps(Some(1), None);
+            crate::preview::set_cells_off(off);
+            let r = s.execute(
+                "visual.export_data",
+                &json!({"visual": v, "out": out.display().to_string()}),
+            );
+            crate::preview::set_cells_off(false);
+            crate::preview::set_export_caps(None, None);
+            r.unwrap_or_else(|e| panic!("{dir}: {e}"));
+            read_csv(&out)
+        });
+        let blank = |rows: &[Vec<String>]| rows.iter().find(|r| r[0].is_empty()).cloned();
+        assert!(blank(&one_by_one).is_some());
+        assert_eq!(blank(&at_once), blank(&one_by_one), "{dir}");
+        assert_eq!(at_once, one_by_one, "{dir}");
+    }
 }
 
 #[test]
@@ -3070,10 +3376,11 @@ fn a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives() {
         ("pivotTable", vec!["SaleYTD"], Some((false, "c7"))),
         ("tableEx", vec!["SaleYTD", "SaleQTD"], Some((true, "c7"))),
     ];
+    let mut s = ytd_shop(3001);
+    add_measure(&mut s, "Sale", "SaleQTD", "TOTALQTD([Amt], Sale[Date])");
     for (i, (visual_type, values, filter)) in cases.into_iter().enumerate() {
-        // a session per case, so that the viewer evaluates each visual cold
-        let mut s = ytd_shop(3001);
-        add_measure(&mut s, "Sale", "SaleQTD", "TOTALQTD([Amt], Sale[Date])");
+        // the viewer evaluates each visual cold: alone on its page, nothing kept but the data
+        run(&mut s, "dax.clear_cache", json!({}));
         let group_role = if visual_type == "pivotTable" {
             "Rows"
         } else {
@@ -3140,6 +3447,7 @@ fn a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives() {
         let mut rows = read_csv(&out)[1..].to_vec();
         rows.sort();
         assert!(rows == dax, "case {i}: the export's rows, {q}");
+        run(&mut s, "visual.remove", json!({"page": "Main", "visual": v}));
     }
 }
 

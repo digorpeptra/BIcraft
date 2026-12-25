@@ -76,7 +76,7 @@ pub(crate) fn source(s: &Session, p: &Value) -> Result<(&'static str, String, St
             Ok(("expression", "Query".to_string(), e.to_string()))
         }
         (Some(n), None) => {
-            let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+            let model = crate::commands::model(s)?;
             if partition.is_none()
                 && let Some(e) = model.expressions.iter().find(|e| e.name.eq_ignore_ascii_case(n))
             {
@@ -89,13 +89,13 @@ pub(crate) fn source(s: &Session, p: &Value) -> Result<(&'static str, String, St
                 .tables
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(n))
-                .ok_or_else(|| format!("the model has no query or table `{n}`"))?;
+                .ok_or_else(|| crate::not_found::query(model, n))?;
             let part = match partition {
                 Some(pn) => t
                     .partitions
                     .iter()
                     .find(|x| x.name.eq_ignore_ascii_case(pn))
-                    .ok_or_else(|| format!("table `{}` has no partition `{pn}`", t.name))?,
+                    .ok_or_else(|| crate::not_found::partition(t, pn))?,
                 None => t
                     .partitions
                     .iter()
@@ -151,6 +151,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             "sort",
             "explain",
             "refresh",
+            "of",
         ],
     )?;
     // Home › Refresh preview: every step is read again from its sources
@@ -273,7 +274,7 @@ pub(crate) fn sort_param(p: &Value) -> Result<Option<(String, bool)>, String> {
 }
 
 /// An M text literal of `t` (`"` doubled, `#(` written as an escape, control characters as
-/// their code).
+/// their code). `bicraft_data::m::sources::text_literal` names the line breaks and tabs instead.
 pub(crate) fn m_text(t: &str) -> String {
     let mut out = String::with_capacity(t.len() + 2);
     out.push('"');
@@ -297,7 +298,7 @@ const MAX_DRAFT_BYTES: usize = 64 << 20;
 
 /// The editor's drafts of the other queries (`queries: [{name, expression}]`), read in place of
 /// the model's queries of the same names.
-fn drafts(p: &Value) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn drafts(p: &Value) -> Result<Vec<(String, String)>, String> {
     let list = match p.get("queries") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(a)) if a.len() <= MAX_DRAFTS => a,
@@ -340,6 +341,8 @@ struct Prepared<'a> {
     reuse: StepReuse,
     /// The flags that stop this call (a newer preview, the client gone).
     cancel: Cancel,
+    /// Query diagnostics over the session, when they run (`query_diagnostics.rs`).
+    recording: Option<crate::query_diagnostics::Running>,
 }
 
 impl Prepared<'_> {
@@ -356,12 +359,25 @@ impl Prepared<'_> {
         o.connectors = self.connectors.clone();
         o.reuse = Some(self.reuse.clone());
         o.cancel = Some(self.cancel.clone());
+        o.requests = self.recording.as_ref().map(|r| r.log.clone());
         if !self.drafts.is_empty()
             && let Some(m) = self.s.model.as_ref()
         {
             o.shared = crate::datasrc::shared_with_drafts(m, &self.name, text, &self.drafts);
         }
         o
+    }
+
+    /// The evaluation ended with this many rows or an error: recorded when query diagnostics run
+    /// over the session (`p`'s `of` names the query of a draft).
+    fn recorded(&self, p: &Value, result: Result<usize, String>) {
+        if let Some(run) = &self.recording {
+            let name = p.get("of").and_then(Value::as_str).unwrap_or(&self.name);
+            let report = self.reuse.report();
+            self.s
+                .query_diagnostics
+                .end(run, name, self.step.as_deref(), result, &report);
+        }
     }
 
     /// An evaluation error, said for the caller.
@@ -414,6 +430,7 @@ fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
         started,
         reuse: StepReuse::new(Arc::clone(&s.kept_steps.0)),
         cancel: Cancel::new(s.cancel_flags()),
+        recording: None,
     })
 }
 
@@ -439,9 +456,15 @@ pub(crate) fn stream(
     p: &Value,
     sink: bicraft_data::m::CountingSink<'_>,
 ) -> Result<Option<Streamed>, String> {
-    let pr = prepare(s, p)?;
+    let mut pr = prepare(s, p)?;
+    pr.recording = s.query_diagnostics.begin();
     let opts = pr.opts(&pr.text);
-    match bicraft_data::m::load_m_streamed_counting(&pr.text, &opts, sink) {
+    let read = bicraft_data::m::load_m_streamed_counting(&pr.text, &opts, sink);
+    pr.recorded(
+        p,
+        read.as_ref().map(|(_, rows)| *rows).map_err(|e| pr.describe(e)),
+    );
+    match read {
         // the columns a load leaves out (binary, a connector's structured ones) show as
         // `[Binary]`, `[Record]`…
         Ok((columns, _)) if !columns.left_out().is_empty() => Ok(None),
@@ -573,7 +596,25 @@ pub(crate) fn evaluate_explained(
     limit: Option<usize>,
     count_errors: bool,
 ) -> Result<Evaluated, Failed> {
-    let pr = prepare(s, p)?;
+    let mut pr = prepare(s, p)?;
+    pr.recording = s.query_diagnostics.begin();
+    let r = evaluate_prepared(&pr, p, limit, count_errors);
+    // the rows shown: one more is read to tell there are more
+    let shown = limit.unwrap_or(usize::MAX);
+    let rows = |ev: &Evaluated| {
+        let read = ev.data.columns().first().map_or(0, |c| c.values.len());
+        read.min(shown)
+    };
+    pr.recorded(p, r.as_ref().map(rows).map_err(|f| f.message.clone()));
+    r
+}
+
+fn evaluate_prepared(
+    pr: &Prepared<'_>,
+    p: &Value,
+    limit: Option<usize>,
+    count_errors: bool,
+) -> Result<Evaluated, Failed> {
     // a preview a newer one replaced, or whose client is gone: no rows, never a partial table
     let stopped = || -> Failed { crate::CANCELLED.to_string().into() };
     if pr.cancel.is_raised() {
@@ -621,6 +662,17 @@ pub(crate) fn evaluate_explained(
          then \"[List]\" else if {STEP} is function then \"[Function]\" else if {STEP} is binary then \
          \"[Binary]\" else {STEP}}}}})"
     );
+    // a list (Transform › Convert to list) as a column `List`, its first values only
+    let listed = format!(
+        "let\n    {STEP} =\n{text},\n    __values = if {STEP} is list then {STEP} else error \"not a list\"\nin\n    \
+         Table.FromColumns({{List.Transform({}, (v) => if v is table then \"[Table]\" else if v is \
+         record then \"[Record]\" else if v is list then \"[List]\" else if v is function then \
+         \"[Function]\" else if v is binary then \"[Binary]\" else v)}}, {{\"List\"}})",
+        limit.map_or_else(
+            || "__values".to_string(),
+            |n| format!("List.FirstN(__values, {})", n.saturating_add(1))
+        )
+    );
     let as_value = opt_bool(p, "scalar")?.unwrap_or(false);
     let mut scalar = false;
     // the columns a load leaves out (binary, a connector's structured ones) show as `[Binary]`,
@@ -642,7 +694,10 @@ pub(crate) fn evaluate_explained(
         }
     }
     let tables = match tables {
-        Err(e) if as_value => load(&one).inspect(|_| scalar = true).map_err(|_| e),
+        Err(e) if as_value => load(&listed)
+            .or_else(|_| load(&one))
+            .inspect(|_| scalar = true)
+            .map_err(|_| e),
         other => other,
     };
     let (data, errors) = match tables {

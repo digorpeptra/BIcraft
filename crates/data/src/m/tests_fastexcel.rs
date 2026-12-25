@@ -234,6 +234,30 @@ pub(super) fn xlsx(sheets: &[SheetSpec], shared: &[&str], date1904: bool) -> Vec
     pkg.to_bytes().unwrap()
 }
 
+/// `book` with `names` (the XML of its `definedName` elements).
+pub(super) fn with_names(book: &[u8], names: &str) -> Vec<u8> {
+    let mut pkg = bicraft_opc::Package::read_bytes(book).unwrap();
+    let part = pkg.parts.iter().find(|p| p.name == "xl/workbook.xml").unwrap();
+    let xml = String::from_utf8(part.data.to_vec()).unwrap().replace(
+        "</workbook>",
+        &format!("<definedNames>{names}</definedNames></workbook>"),
+    );
+    pkg.put("xl/workbook.xml", xml.into_bytes(), false);
+    pkg.to_bytes().unwrap()
+}
+
+/// Names of the sheet `S1`: a range that may go past its cells, its first columns, a print area.
+pub(super) fn names_xml(rng: &mut Rng, r0: usize, c0: usize, cols: usize) -> String {
+    let (a, b) = (col_name(c0), col_name(c0 + rng.below(cols + 1)));
+    let from = r0 + 1 + rng.below(4);
+    format!(
+        "<definedName name=\"Closed\">'S1'!${a}${from}:${b}${}</definedName>\
+         <definedName name=\"Columns\">S1!${a}:${b}</definedName>\
+         <definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">S1!${a}${from}</definedName>",
+        from + rng.below(50)
+    )
+}
+
 pub(super) const SHARED: &[&str] = &[
     "<t>Name</t>",
     "<t>Qty</t>",
@@ -318,7 +342,8 @@ pub(super) fn cell(rng: &mut Rng, row: usize, col: usize, r: bool) -> String {
                 "<r><t>a</t></r><r><t>b</t></r>",
                 "<t>x &lt; y</t>",
                 "<t/>",
-                "<t>2026-02-30</t>"
+                "<t>2026-02-30</t>",
+                "<t>ph</t><rPh sb=\"0\" eb=\"1\"><t>ignored</t></rPh>"
             ])
         ),
         12 => format!(
@@ -712,6 +737,7 @@ fn generated_workbooks_read_from_the_file_as_from_memory() {
             SHARED,
             rng.below(5) == 0,
         );
+        let book = with_names(&book, &names_xml(&mut rng, r0, c0, cols));
         let dir = TempDir::new("fastexcel-stream");
         let path = dir.join("book.xlsx");
         std::fs::write(&path, &book).unwrap();
@@ -724,6 +750,8 @@ fn generated_workbooks_read_from_the_file_as_from_memory() {
             "[Item=\"S1\",Kind=\"Sheet\"]",
             "[Item=\"Other\",Kind=\"Sheet\"]",
             "[Item=\"T1\",Kind=\"Table\"]",
+            "[Item=\"Closed\",Kind=\"DefinedName\"]",
+            "[Item=\"Columns\",Kind=\"DefinedName\"]",
         ] {
             for wrap in [
                 "{}",

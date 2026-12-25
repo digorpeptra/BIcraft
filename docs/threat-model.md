@@ -73,7 +73,8 @@ target and its smoke test, `crates/data/tests/fuzz_smoke.rs`).
   parsing depth, evaluation depth (unbounded recursion stops at the cap, not the stack), units
   of work and wall-clock time (`crates/data/src/lib.rs`).
 - File functions (`File.Contents`, `Folder.Files`) read only under the session's `data_root`;
-  without one (the default) they read nothing (`Session::data_root`).
+  without one (the default) they read nothing (`Session::data_root`). The desktop app gives one only when
+  the user allows the folder shown (`crates/ui/src/file_access.rs`); it lasts until the report is closed.
 - External connectors never run unless the caller names their family in `allow_connectors`
   (`databricks`, `snowflake`, `sqlserver`, `postgresql`, `mysql`, `web`, `odata`, `sharepoint`):
   without it, `Sql.Database`, `Web.Contents` and the others fail as external sources, even under
@@ -96,7 +97,8 @@ quotas.
 
 **What BIcraft does.**
 
-- TLS through rustls with the bundled Mozilla roots (`webpki-roots`); no OpenSSL, no system
+- TLS through rustls with the bundled Mozilla roots (`webpki-roots`) and the authorities the operator
+  names (`BICRAFT_CA_FILE`, [auth.md](auth.md#an-organizations-own-authority)); no OpenSSL, no system
   store. Clear-text password methods of MySQL are used over TLS only
   ([formats/mysql.md](formats/mysql.md)).
 - Protocol readers treat answers as hostile and are fuzzed: TDS tokens (`tds_tokens`),
@@ -147,17 +149,25 @@ for the OAuth sign-in.
 - uploads create plain files only; a zipped project is extracted without links, special entries
   or zip-slip names;
 - commands that launch a process (`file.open_in_desktop`) or hold credentials for everyone
-  (`source.credentials`, `source.sign_in`, `source.sign_out`) are denied; connectors need
+  (`source.credentials`, `source.sign_in`, `source.sign_out`), and the proxy's setting (`source.proxy`), are denied; connectors need
   `--allow-network`;
+- with the network allowed, an editor's query still connects neither to the machine that serves
+  (its loopback, its own addresses) nor to its link or its cloud's metadata service, whatever name,
+  redirect or protocol leads there: those would take it for the server. The rule is checked on the
+  addresses a name resolved to, and only they are connected to; the operator names the exceptions
+  (`--connect-near IP:PORT`; [server-mode.md](server-mode.md#where-the-connectors-connect-2026-12-23)). A proxy is
+  asked for the address that was checked, not for the name ([proxy.md](proxy.md#on-a-server));
 - no answer names a server folder (`crates/mcp/src/http/paths.rs`);
 - request bodies, uploads, connections (per server and per address), views and concurrent reads
-  are capped ([web-deployment.md](web-deployment.md), "Flags").
+  are capped ([web-deployment.md](web-deployment.md), "Flags"), and so are the memory, a query's time
+  and a batch's steps ([server-mode.md](server-mode.md), "Caps").
 
 **What it does not do.** A check and its use are separate system calls: a process that can
 change the workspace between them can escape, so BIcraft must be the only writer of a workspace
 volume (residual risks in [server-mode.md](server-mode.md)). Hard links cannot be told apart
-from files. A `batch` is bounded by the body size, not by a step count. A memory budget is not
-mandatory in server mode (the Helm chart sets one).
+from files. A company's own network is where its databases are, so BIcraft does not refuse private
+addresses: with `--allow-network`, an editor's query reaches what the server reaches there, which a
+`NetworkPolicy` or a firewall narrows to the sources meant.
 
 ### Other users of server mode
 
@@ -170,9 +180,34 @@ mandatory in server mode (the Helm chart sets one).
 - A workspace ACL with `editor` and `reader` grants; a closed workspace answers 404 like a missing
   one. Each command declares its effect, `Mutating` by default, so a new command is never
   readable by accident; a test lists every command's class.
-- Readers read saved files, never an editor's unsaved edits; each document view is private to the
-  identity that opened it; exports from the viewer are kept in memory and offered to that view
-  only ([server-mode.md](server-mode.md), "Exports from the viewer").
+- **Who may do what** is one table, and a test asks every route as every caller and every command as
+  every reader (`crates/mcp/tests/http_viewer/table.rs`):
+
+  | Caller | MCP commands | Files | The viewer | Embed tokens, every login |
+  |---|---|---|---|---|
+  | no credential, or a wrong one | no (401) | no | the embed page's own files only | no |
+  | a workspace's caller, on another workspace | no (404, as a missing one) | no | no | no |
+  | a frame (embed token) | no | no | its one file, no export unless the token allows it, no other report | no |
+  | a reader | the read-only ones about the open file | download | saved files, exports within the report's setting | no |
+  | a reader under model roles | the six that read data through the roles | no | the same, through the roles, a file with its own data only | no |
+  | an editor | every one server mode allows | download, upload, delete | their session, the control channel | no |
+  | an owner | as an editor | as an editor | as an editor | yes |
+  | a browser login (cookie) | no | download only | as its identity | the owner's, from its own page |
+
+- Readers read saved files, never an editor's unsaved edits, the DAX query and TMDL script tabs
+  included; they are told nothing of what the session's editors do, and stop no query but their own;
+  each document view is private to the identity that opened it; exports from the viewer are kept in
+  memory and offered to that view only ([server-mode.md](server-mode.md), "Exports from the viewer").
+- A right that ends is felt by what is already open: every request is authenticated and checked
+  against the ACL again, and an open event stream looks every second at the login or the API token
+  that opened it ([auth.md](auth.md), "What an ended right closes").
+- What a server shares between identities (login links, logins, page views, exports waiting to be
+  fetched, revoked embed tokens) has a share for each identity or workspace, so one of them cannot take
+  it all; an upload waits for its own workspace's tool call, not for another's.
+- A provider's logout (`POST /oidc/backchannel-logout`, off unless an issuer lists its clients) is
+  asked without a credential: only a token the issuer signed for a listed client ends anything, a
+  refused one counts as a failed sign-in, and it can only take rights away
+  ([auth.md](auth.md#the-viewer-in-a-browser)).
 - The browser viewer: `Host` allow-list, a one-time login URL, an `HttpOnly` cookie bound to one
   workspace and identity and re-checked against the ACL, CSRF checks (`X-Bicraft-Token`,
   `Origin`, `Sec-Fetch-Site`) on every `POST`; the cookie never reaches the MCP endpoint or the
@@ -201,6 +236,7 @@ mandatory in server mode (the Helm chart sets one).
   |---|---|
   | a client sends the scope header itself, once, repeated or in another case, to gain or drop roles | the gateway removes every copy and writes its own; the pod refuses a repeated header (400) |
   | another pod, or the pod's own network, sends the pod a scope | `NetworkPolicy` admits the controller only, and the pod takes identity and scope from the gateway's address only (400) |
+  | the same, with two controllers (`controller.replicas`) | the pod then trusts a range of addresses, the cluster's pods as a rule, so `NetworkPolicy` alone keeps the others out: enforce it (a network plugin that does), or stay with one controller |
   | the header is lost, cut, malformed or too long on the way | a reader without a scope is closed out (404), anything that does not read back whole is a 400; "no roles" is an explicit empty list |
   | a scope meant for another workspace, or given with editor access | the scope names its workspace; either is closed (404) |
   | a pod too old to apply roles, during a rollout or with a pinned image | the gateway asks `/readyz` before each such request and refuses (503); the reader is in no access group, so an old pod that is reached anyway has no grant for them (404) |
@@ -210,9 +246,14 @@ mandatory in server mode (the Helm chart sets one).
   read-only root file system, all capabilities dropped and `NetworkPolicy` objects
   ([kubernetes.md](kubernetes.md)).
 
-**What it does not do.** No per-identity rate limits (left to the ingress); no `owner` level; no
-row-level security for a reader whose grants name no model roles (View as is their own choice); viewer
-logins are lost on restart and have no logout route ([auth.md](auth.md), "Left for later").
+- Each attack tried on a server is listed with its test: [server-attacks.md](server-attacks.md).
+
+**What it does not do.** No row-level security for a reader whose grants name no model roles (View
+as is their own choice). Rate limits are off unless the operator sets them (`--rate-limit`,
+[auth.md](auth.md), "Rate limits"), and limits and quotas are each process's own: replicas do not
+share them. A workspace takes the disk there is unless the operator sets `--workspace-quota`. What an identity provider or a proxy takes back is felt
+at the next request; a browser login made through one lasts until it expires or an owner ends it
+([auth.md](auth.md), "The viewer in a browser").
 
 ### Other local programs
 
@@ -274,8 +315,12 @@ it locally.
 
 | Date | Change |
 |---|---|
+| 2026-12-24 | A call has a time and a workspace can have a quota of disk ([server-mode.md](server-mode.md#caps-2026-12-11), G568). |
+| 2026-12-24 | The attacks on a server, each with its test ([server-attacks.md](server-attacks.md), G568); what evaluations allocate counts against a server's memory limit. |
 | 2026-12-23 | The browser app's page may frame a `blob:` document, which only its own script can make: the PDF Print prints, blocked until then (`frame-src blob:`). Every route an embed token reaches is listed and tested (G162). |
+| 2026-12-23 | Second review of the server ([web-deployment.md](web-deployment.md#security-review-2026-12-23), G436): the table of who may do what and its test; connectors kept off the machine that serves; readers are not told of the session's other callers nor of unsaved query tabs; frames keep to their file; open streams end with their login or token; shares of what a server's callers have in common. Claims that had become false (no owner level, no logout, no batch cap, no memory limit) are gone. |
 | 2026-12-23 | What a reader or a frame is sent is what they may read: no query text under model roles, no text of the model in a frame, nothing of other callers' activity, no condition of a hidden filter. What a reader leaves in a report is kept per identity and roles (G41, G162). |
+| 2026-12-23 | Two controllers: the range of addresses a workspace pod then trusts, and the rights on one `Lease`; read replicas carry no editor grant, no embed secret and a read-only mount (G432). |
 | 2026-12-23 | Behind the workspace controller, the embed page wakes no workspace for a caller without a token and says nothing of which exist while they sleep; a reader is not told a workspace's other readers, their model roles or custom data; replicas with one private folder share the revoked embed tokens (G162). |
 | 2026-12-02 | First version: assets, eight adversaries, out of scope; claims checked against `main` at bf47078e. |
 | 2026-12-02 | The M evaluator and the Snowflake and Databricks answer readers are fuzzed (`m_evaluate`, `snowflake_answers`, `databricks_answers`; gap G134 closed). |

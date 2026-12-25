@@ -275,7 +275,7 @@ static VIS_HEADER: [Row; 3] = [
     f(
         "vis.header.border",
         "Border color",
-        "Couleur de bordure",
+        "Couleur de la bordure",
         Kind::Color,
         Target::Style(STAR, "visualHeader", None, "border"),
     ),
@@ -367,7 +367,7 @@ static FILTER_PANE: [Row; 4] = [
     f(
         "fp.border",
         "Border color",
-        "Couleur de bordure",
+        "Couleur de la bordure",
         Kind::Color,
         Target::Style(PAGE, "outspacePane", None, "borderColor"),
     ),
@@ -391,7 +391,7 @@ static FILTER_CARDS: [Row; 8] = [
     f(
         "fc.av.border",
         "Border color",
-        "Couleur de bordure",
+        "Couleur de la bordure",
         Kind::Color,
         Target::Style(PAGE, "filterCard", Some("Available"), "borderColor"),
     ),
@@ -413,7 +413,7 @@ static FILTER_CARDS: [Row; 8] = [
     f(
         "fc.ap.border",
         "Border color",
-        "Couleur de bordure",
+        "Couleur de la bordure",
         Kind::Color,
         Target::Style(PAGE, "filterCard", Some("Applied"), "borderColor"),
     ),
@@ -687,7 +687,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(720.0);
+            widgets::dialog_width(ui, 720.0);
             widgets::dialog_body(ui, "bicraft-customize-theme-body", |ui| body(ui, &mut d, l));
             footer(ui, &d, l, &mut call, &mut close);
         });
@@ -1057,6 +1057,7 @@ fn field(ui: &mut Ui, d: &mut Dialog, f: &Field, what: &str, l: Lang, t: &Tokens
                     .range(range)
                     .speed(1.0)
                     .max_decimals(1)
+                    .custom_parser(crate::egui_names::typed(l))
                     .suffix(suffix),
             );
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, what));

@@ -96,6 +96,7 @@ fn type_kind(t: Option<DataType>) -> Option<u8> {
     }
 }
 
+/// A modifier that rolls groups up; `is_grouping_modifier` also takes `NONVISUAL`, which does not.
 fn is_rollup(e: &Expr) -> bool {
     matches!(e, Expr::Call { name, .. } if matches!(
         name.to_ascii_uppercase().as_str(),

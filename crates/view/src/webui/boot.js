@@ -3,7 +3,18 @@
 // cannot run it is told so, with the link to the HTML page.
 
 const place = document.getElementById("bicraft_loading");
-const french = (navigator.language || "").toLowerCase().startsWith("fr");
+// The two sentences of this page, in the languages of the app.
+const words = {
+  en: ["This browser cannot show the BIcraft app: it needs WebAssembly, and WebGL 2 or WebGPU.", "Open the report in the simple page"],
+  fr: ["Ce navigateur ne peut pas afficher l'application BIcraft : il lui faut WebAssembly, et WebGL 2 ou WebGPU.", "Ouvrir le rapport dans la page simple"],
+  de: ["Dieser Browser kann die BIcraft-App nicht anzeigen: Sie braucht WebAssembly und WebGL 2 oder WebGPU.", "Bericht auf der einfachen Seite öffnen"],
+  es: ["Este navegador no puede mostrar la aplicación BIcraft: necesita WebAssembly y WebGL 2 o WebGPU.", "Abrir el informe en la página sencilla"],
+  pt: ["Este navegador não pode mostrar o aplicativo BIcraft: ele precisa de WebAssembly e de WebGL 2 ou WebGPU.", "Abrir o relatório na página simples"],
+  ja: ["このブラウザーではBIcraftアプリを表示できません。WebAssemblyと、WebGL 2またはWebGPUが必要です。", "シンプルなページでレポートを開く"],
+  zh: ["此浏览器无法显示 BIcraft 应用：它需要 WebAssembly，以及 WebGL 2 或 WebGPU。", "在简易页面中打开报表"],
+};
+const tag = (navigator.language || "").toLowerCase();
+const [needs, simple] = words[/^zh.*(hant|tw|hk|mo)/.test(tag) ? "en" : tag.split("-")[0]] || words.en;
 
 // Says that the app cannot run here and why (`detail`: the browser's own words), and leads to the
 // page that needs neither WebAssembly nor WebGL. An embedded report has no such page.
@@ -18,11 +29,9 @@ function cannot(detail) {
   place.textContent = "";
   place.className = "failed";
   place.setAttribute("role", "alert");
-  line("p", french
-    ? "Ce navigateur ne peut pas afficher l'application BIcraft : il lui faut WebAssembly, et WebGL 2 ou WebGPU."
-    : "This browser cannot show the BIcraft app: it needs WebAssembly, and WebGL 2 or WebGPU.");
+  line("p", needs);
   if (!/\/embed(\/(index\.html)?)?$/.test(location.pathname)) {
-    line("a", french ? "Ouvrir le rapport dans la page simple" : "Open the report in the simple page")
+    line("a", simple)
       .setAttribute("href", "../?ui=html");
   }
   if (detail) line("small", String(detail).slice(0, 300));

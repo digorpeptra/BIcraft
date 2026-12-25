@@ -289,7 +289,7 @@ fn every_report_usage_kind() {
     report.filter_config = Some(json!({"filters": [{"name": "f", "field": col("Sales", "Date")}]}));
     report.bookmarks = vec![NamedDocument {
         name: "B1".into(),
-        document: json!({"explorationState": {"sections": {"p1": {"filters": {"byExpr": [{"expression": col("Sales", "Spare")}]}}}}}),
+        document: json!({"explorationState": {"sections": {"p1": {"filters": {"byExpr": [{"expression": col("Sales", "Spare")}]}}}}}).into(),
     }];
     let page = &mut report.pages[0];
     page.filter_config = Some(json!({"filters": [
@@ -915,7 +915,7 @@ fn hostile_inputs_never_crash() {
 }
 
 /// Generated large model: 5,000 measures in chains, 500 columns, 200 visuals. Run with
-/// `cargo test -p bicraft-engine --release usage_bench -- --ignored --nocapture`.
+/// `cargo test -p bicraft-engine-tests --release usage_bench -- --ignored --nocapture`.
 #[test]
 #[ignore = "benchmark"]
 fn usage_bench() {
@@ -1067,4 +1067,27 @@ fn calculated_tables_over_whole_tables_keep_their_columns() {
     assert!(!cols.contains(&"Sales[Spare]".to_string()), "{cols:?}");
     let u = run(&mut s, "model.usage", json!({"object": "[Total]"}));
     assert_eq!(names(&u["depends_on"]), ["Sales[Amount]"]);
+}
+
+/// The names asked for are read before the reports: the error names them, not the missing file.
+#[test]
+fn a_wrong_list_of_names_is_refused_before_the_reports_are_read() {
+    let mut s = session();
+    let missing = json!(["no-such-folder/Sales.pbip"]);
+    for (id, key) in [
+        ("model.unused", "allow"),
+        ("model.remove_unused", "allow"),
+        ("model.remove_unused", "objects"),
+    ] {
+        for wrong in [json!(5), json!([1])] {
+            let e = s
+                .execute(id, &json!({"reports": missing, (key): wrong}))
+                .unwrap_err();
+            assert!(e.starts_with(&format!("`{key}` must be")), "{id}: {e}");
+        }
+    }
+    let e = s
+        .execute("model.unused", &json!({"reports": missing}))
+        .unwrap_err();
+    assert!(e.starts_with("reports:"), "{e}");
 }

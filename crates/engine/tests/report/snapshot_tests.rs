@@ -664,7 +664,7 @@ fn big_reports_skip_the_schema_check() {
 
 /// Timing on a real file (local only; skipped without `BICRAFT_TESTDATA`), as read and with its
 /// pages repeated to 100+. Run in release to check the < 50 ms budget:
-/// `cargo test -p bicraft-engine --release snapshot_timing -- --nocapture`.
+/// `cargo test -p bicraft-engine-tests --release snapshot_timing -- --nocapture`.
 #[test]
 fn snapshot_timing_on_real_files() {
     let Some(root) = bicraft_env::var_os("BICRAFT_TESTDATA") else {
@@ -1171,7 +1171,7 @@ fn snapshot_carries_visual_data() {
 
 /// The data preview on a real file (local only; skipped without `BICRAFT_TESTDATA`). Prints
 /// counts and timings only. Run in release for meaningful timings:
-/// `cargo test -p bicraft-engine --release snapshot_data_on_real -- --nocapture`.
+/// `cargo test -p bicraft-engine-tests --release snapshot_data_on_real -- --nocapture`.
 #[test]
 fn snapshot_data_on_real_files() {
     let Some(root) = bicraft_env::var_os("BICRAFT_TESTDATA") else {
@@ -1543,4 +1543,18 @@ fn a_fluent2_base_theme_gives_desktops_bar_gap_legends_donut_and_matrix() {
             _ => assert_eq!(f["x_axis"]["inner_padding"].as_f64(), Some(inner), "{t}: {f}"),
         }
     }
+}
+
+/// A preview and a check are told apart from a command that did what it says (`dry`).
+#[test]
+fn a_dry_run_says_so() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "M"}));
+    run(&mut s, "report.new", json!({}));
+    let dry = |s: &Session| serde_json::to_value(s.last_command.as_ref().unwrap()).unwrap()["dry"].clone();
+    assert_eq!(dry(&s), Value::Null);
+    run(&mut s, "model.remove_unused", json!({"dry_run": true}));
+    assert_eq!(dry(&s), json!(true));
+    run(&mut s, "page.add", json!({"display_name": "Two"}));
+    assert_eq!(dry(&s), Value::Null);
 }

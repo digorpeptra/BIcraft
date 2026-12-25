@@ -13,8 +13,9 @@
 //! - Images (and canvases too large to record, a visual at a time) are Flate-compressed RGB
 //!   images with a soft mask for their transparency.
 //!
-//! The file layout follows ISO 32000-1 (PDF 1.7): header, numbered objects, a classic
-//! cross-reference table and trailer. The output is deterministic: the same input gives the same
+//! The file layout follows ISO 32000-1 (PDF 1.7): header, numbered objects, the structure tree's in
+//! compressed object streams (§7.5.7: they are many and alike), and a cross-reference stream
+//! (§7.5.8). The output is deterministic: the same input gives the same
 //! bytes (no dates, no random ids).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,8 +24,9 @@ use std::io::Write as _;
 
 use tiny_skia::{PathSegment, Pixmap, Transform};
 
-use crate::canvas::{CellTag, LayerBody, Op, Part, Rgb, TextOp};
+use crate::canvas::{CellTag, LayerBody, LinkTo, Op, Part, Rgb, TextOp};
 use crate::fonts::FontBook;
+use crate::told::Values;
 use crate::ttf_subset::{self, FaceInfo};
 
 /// Points per report pixel (72 / 96).
@@ -58,6 +60,8 @@ struct FaceUse {
 
 struct Doc<'a> {
     objs: Vec<Option<Vec<u8>>>,
+    /// The objects written in object streams.
+    packed: BTreeSet<usize>,
     fonts: &'a FontBook,
     faces: BTreeMap<usize, Option<FaceUse>>,
     gstates: BTreeMap<(u16, u16), String>,
@@ -76,6 +80,52 @@ struct Doc<'a> {
     /// marked-content id.
     parent_tree: Vec<(usize, Vec<usize>)>,
     next_key: usize,
+    /// Where the canvas being written lies on its page, and what of the page it shows (left, top,
+    /// right, bottom), in report pixels.
+    origin: (f32, f32),
+    shown: (f32, f32, f32, f32),
+    /// The names of the document's pages: a link to another is not written.
+    names: Vec<String>,
+    links: Vec<LinkNote>,
+    /// The parent tree's annotations: the `Link` element of each one's `StructParent` key.
+    link_parents: Vec<(usize, usize)>,
+}
+
+/// A link annotation (ISO 32000-1 §12.5.6.5) of a page.
+struct LinkNote {
+    id: usize,
+    /// The page's object, and its height in report pixels.
+    page: usize,
+    to: LinkTo,
+    /// Left, top, right and bottom, in report pixels.
+    rect: (f32, f32, f32, f32),
+    /// Its `StructParent` key and its `Link` element.
+    key: usize,
+    elem: usize,
+    /// What it is, for a reader that does not see it: the text it covers, else where it goes.
+    label: String,
+}
+
+/// Most link annotations of a document.
+const MAX_LINKS: usize = 100_000;
+
+/// A web address as a PDF string: the characters an address cannot hold percent-encoded.
+fn uri_string(url: &str) -> String {
+    let mut out = String::from("(");
+    for b in url.bytes() {
+        match b {
+            b'(' | b')' | b'\\' => {
+                out.push('\\');
+                out.push(char::from(b));
+            }
+            0x21..=0x7E => out.push(char::from(b)),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out.push(')');
+    out
 }
 
 /// A structure element (ISO 32000-1 §14.7.2).
@@ -87,6 +137,17 @@ struct Elem {
     parent: Option<usize>,
     title: Option<String>,
     alt: Option<String>,
+    /// The text it stands for, when that is not (all) drawn (its `ActualText`).
+    said: Option<String>,
+    /// The texts drawn in it, and whether the glyphs do not read as them: a text cut to fit, letters
+    /// laid from right to left. It then says them: beside the glyphs, that would change what a copy
+    /// of the page gives.
+    runs: String,
+    unlike: bool,
+    /// The language of its texts, when it is not the document's.
+    lang: Option<&'static str>,
+    /// What a table holds (its `Summary`).
+    summary: Option<String>,
     /// The page object it is on.
     page: Option<usize>,
     /// Its place among its parent's elements in the reading order (smaller first; elements
@@ -106,6 +167,11 @@ enum Kid {
         stm: Option<usize>,
         mcid: usize,
     },
+    /// Annotation `id` of a page.
+    Object {
+        page: usize,
+        id: usize,
+    },
 }
 
 /// An open element: the visual's alt text, and its `Figure` once its graphics need one.
@@ -118,6 +184,10 @@ struct Frame {
     alt: Option<String>,
     /// The alt text of the graphics' figure when there is no `alt` (a chart's title).
     label: Option<String>,
+    /// The language of `alt` or `label`, when it is not the document's.
+    lang: Option<&'static str>,
+    /// How many of its elements are read before the others: its header and what is said of it.
+    front: usize,
     figure: Option<usize>,
     /// The paragraph the last text run went to: its element, baseline and where the run ended.
     para: Option<(usize, f32, f32)>,
@@ -134,6 +204,8 @@ impl Frame {
             role,
             alt: None,
             label: None,
+            lang: None,
+            front: 0,
             figure: None,
             para: None,
             pass: false,
@@ -152,6 +224,20 @@ struct Mark {
 
 /// Most structure elements a document gets; past it, text and graphics are artifacts.
 const MAX_ELEMS: usize = 500_000;
+
+/// Most objects of an object stream: a reader inflates a whole one to read any of its objects.
+const PACK: usize = 500;
+
+/// The bytes of a cross-reference stream's row: a kind, a place and an index (its `W`).
+const XREF_ROW: usize = 7;
+
+/// The row of an object: `kind` 1 at byte `place`, `kind` 2 the `index`th of object stream `place`,
+/// `kind` 0 none.
+fn xref_row(kind: u8, place: usize, index: u16) -> [u8; XREF_ROW] {
+    let [a, b, c, d] = u32::try_from(place).unwrap_or(u32::MAX).to_be_bytes();
+    let [e, f] = index.to_be_bytes();
+    [kind, a, b, c, d, e, f]
+}
 
 /// A number as PDF writes it: up to 4 decimals, trailing zeros dropped, never NaN.
 fn num(x: f32) -> String {
@@ -194,8 +280,21 @@ fn deflate(b: &[u8]) -> Vec<u8> {
     e.finish().unwrap_or_default()
 }
 
-/// A PDF text string: UTF-16BE with its byte order mark, in hex.
+/// A PDF text string: as it is when it holds ASCII's printable characters only, else UTF-16BE with
+/// its byte order mark, in hex.
 fn text_string(s: &str) -> String {
+    if s.len() <= 4000 && s.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('(');
+        for c in s.chars() {
+            if matches!(c, '(' | ')' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push(')');
+        return out;
+    }
     let mut out = String::from("<FEFF");
     for u in s.encode_utf16().take(4000) {
         let _ = write!(out, "{u:04X}");
@@ -310,6 +409,28 @@ impl<'a> Doc<'a> {
         self.set(id, b);
     }
 
+    /// Writes the packed objects into object streams (ISO 32000-1 §7.5.7): each one's stream and its
+    /// place there.
+    fn pack(&mut self) -> BTreeMap<usize, (usize, u16)> {
+        let ids: Vec<usize> = self.packed.iter().copied().collect();
+        let mut places = BTreeMap::new();
+        for chunk in ids.chunks(PACK) {
+            let (mut head, mut body) = (String::new(), Vec::new());
+            let stream = self.reserve();
+            for (id, at) in chunk.iter().zip(0u16..) {
+                let _ = write!(head, "{id} {} ", body.len());
+                let object = self.objs.get_mut(id.wrapping_sub(1)).and_then(Option::take);
+                body.extend_from_slice(object.as_deref().unwrap_or(b"null"));
+                body.push(b'\n');
+                places.insert(*id, (stream, at));
+            }
+            let dict = format!("/Type /ObjStm /N {} /First {}", chunk.len(), head.len());
+            let data = [head.as_bytes(), &body].concat();
+            self.stream_at(stream, &dict, &data);
+        }
+        places
+    }
+
     /// The name of the graphics state with these fill and stroke opacities.
     fn gs(&mut self, fill: f32, stroke: f32) -> Option<String> {
         let q = |a: f32| (a.clamp(0.0, 1.0) * 1000.0).round() as u16;
@@ -351,6 +472,11 @@ impl<'a> Doc<'a> {
             parent: Some(parent),
             title,
             alt,
+            said: None,
+            runs: String::new(),
+            unlike: false,
+            lang: None,
+            summary: None,
             page: self.mark.as_ref().map(|m| m.page),
             order: None,
             kids: Vec::new(),
@@ -374,19 +500,84 @@ impl<'a> Doc<'a> {
         Some(n)
     }
 
+    /// An element of the open part read before its others, after those already in front.
+    fn front(&mut self, role: &'static str) -> Option<usize> {
+        let parent = self.stack.last()?.elem;
+        let e = self.elem(role, parent, None, None)?;
+        let top = self.stack.last_mut()?;
+        let at = top.front;
+        top.front += 1;
+        let kids = &mut self.elems.get_mut(parent)?.kids;
+        if let Some(k) = kids.pop() {
+            kids.insert(at.min(kids.len()), k);
+        }
+        Some(e)
+    }
+
+    /// What element `elem` says without drawing it: `text` in language `lang` (`None`: the
+    /// document's), over a marked content that holds nothing, which places it on its page.
+    fn said(&mut self, out: &mut String, elem: usize, text: &str, lang: Option<&'static str>) {
+        let Some(n) = self.mcid(elem) else { return };
+        let Some(e) = self.elems.get_mut(elem) else {
+            return;
+        };
+        e.said = Some(text.to_string());
+        e.lang = lang;
+        let _ = writeln!(out, "/{} <</MCID {n}>> BDC EMC", e.role);
+    }
+
+    /// A chart's values as a table that is read, not seen, after what the open part holds.
+    fn values(&mut self, out: &mut String, v: &Values) {
+        let Some(top) = self.stack.last().map(|f| f.elem) else {
+            return;
+        };
+        let Some(table) = self.elem("Table", top, None, None) else {
+            return;
+        };
+        if let Some(e) = self.elems.get_mut(table) {
+            e.summary = Some(v.summary.clone()).filter(|s| !s.is_empty());
+        }
+        for (r, cells) in std::iter::once(&v.columns).chain(&v.rows).enumerate() {
+            let Some(row) = self.elem("TR", table, None, None) else {
+                return;
+            };
+            for (c, text) in cells.iter().enumerate() {
+                let names = r > 0 && c == 0 && v.named_rows;
+                let role = if r == 0 || names { "TH" } else { "TD" };
+                let Some(cell) = self.elem(role, row, None, None) else {
+                    return;
+                };
+                if names && let Some(e) = self.elems.get_mut(cell) {
+                    let tag = CellTag {
+                        row_scope: true,
+                        ..CellTag::default()
+                    };
+                    e.cell = Some((table, tag));
+                }
+                if !text.is_empty() {
+                    self.said(out, cell, text, None);
+                }
+            }
+        }
+    }
+
     /// Opens the marked content of text run `t`: part of the visual's figure when the visual has
     /// alt text (the alt text stands for it), else a paragraph of the open element; a run that
     /// goes on where the last one ended, on its baseline, joins its paragraph (a text box's
-    /// words). An artifact when there is no structure to put it in. Closed with `EMC`.
-    fn open_text(&mut self, out: &mut String, t: &TextOp) {
+    /// words). An artifact when there is no structure to put it in. Closed with `EMC`. The element
+    /// it is the text of (`None`: a figure's, or an artifact).
+    fn open_text(&mut self, out: &mut String, t: &TextOp) -> Option<usize> {
         let (ty, x0) = (t.tf.ty, t.tf.tx);
         let near = t.size.max(1.0) * 0.5;
         let para = match self.stack.last() {
-            Some(Frame { alt: Some(_), .. }) => return self.open_graphic(out),
-            // a table cell's text is the cell's own content
+            Some(Frame { alt: Some(_), .. }) => {
+                self.open_graphic(out);
+                return None;
+            }
+            // the text of a table cell, a header or a link is its own content
             Some(Frame {
                 elem,
-                role: "TH" | "TD",
+                role: "TH" | "TD" | "Link" | "H2" | "P",
                 ..
             }) => Some(*elem),
             Some(Frame {
@@ -406,8 +597,12 @@ impl<'a> Doc<'a> {
         match para.and_then(|p| self.mcid(p)) {
             Some(n) => {
                 let _ = writeln!(out, "/{tag} <</MCID {n}>> BDC");
+                para
             }
-            None => out.push_str("/Artifact BMC\n"),
+            None => {
+                out.push_str("/Artifact BMC\n");
+                None
+            }
         }
     }
 
@@ -423,12 +618,16 @@ impl<'a> Doc<'a> {
                 elem,
                 alt,
                 label,
+                lang,
                 figure: None,
                 ..
             }) if alt.is_some() || label.is_some() => {
-                let elem = *elem;
+                let (elem, lang) = (*elem, *lang);
                 let alt = alt.clone().or_else(|| label.clone());
                 let f = self.elem("Figure", elem, None, alt);
+                if let Some(e) = f.and_then(|f| self.elems.get_mut(f)) {
+                    e.lang = lang;
+                }
                 if let Some(top) = self.stack.last_mut() {
                     top.figure = f;
                 }
@@ -584,9 +783,25 @@ impl<'a> Doc<'a> {
                 if t.glyphs.is_empty() || t.alpha <= 0.0 {
                     return;
                 }
-                self.open_text(out, t);
+                if let Some(e) = self.open_text(out, t).and_then(|e| self.elems.get_mut(e)) {
+                    e.runs.push_str(t.whole.as_ref().unwrap_or(&t.text));
+                    e.unlike |= t.whole.is_some() || crate::bidi::reorders(&t.text);
+                }
+                let link = self.stack.last().filter(|f| f.role == "Link" && !f.pass);
+                if let Some(elem) = link.map(|f| f.elem)
+                    && let Some(l) = self.links.iter_mut().rev().find(|l| l.elem == elem)
+                    && l.label.len() < 500
+                {
+                    l.label.push_str(&t.text);
+                }
+                // what the glyphs cannot say (boxes for the characters no face has, outlines) is
+                // said beside them (ISO 32000-1 §14.9.4)
+                let said = t.glyphs.iter().all(|g| g.face.is_some_and(|f| self.face(f)));
+                if !said {
+                    let _ = writeln!(out, "/Span <</ActualText {}>> BDC", text_string(&t.text));
+                }
                 self.text(out, t);
-                out.push_str("EMC\n");
+                out.push_str(if said { "EMC\n" } else { "EMC\nEMC\n" });
             }
             Op::Image {
                 img,
@@ -612,6 +827,9 @@ impl<'a> Doc<'a> {
                 if let Some(top) = self.stack.last_mut() {
                     top.para = None;
                 }
+                let (origin, shown) = (self.origin, self.shown);
+                self.origin = (origin.0 + *x, origin.1 + *y);
+                self.shown = self.clipped((0.0, 0.0, *w, *h));
                 let _ = writeln!(
                     out,
                     "q 1 0 0 1 {} {} cm 0 0 {} {} re W n",
@@ -653,9 +871,25 @@ impl<'a> Doc<'a> {
                         let _ = writeln!(out, "/{name} Do");
                     }
                 }
+                (self.origin, self.shown) = (origin, shown);
                 out.push_str("Q\n");
             }
-            Op::Begin(part) => self.begin(part),
+            Op::Begin(part) => {
+                self.begin(part);
+                // a cell drawn without its text says it
+                if let Part::HeadCell(CellTag { said: Some(t), .. })
+                | Part::Cell(CellTag { said: Some(t), .. }) = part
+                    && let Some(cell) = self.stack.last().filter(|f| !f.pass).map(|f| f.elem)
+                {
+                    self.said(out, cell, t, None);
+                }
+            }
+            Op::Say(text, lang) => {
+                if let Some(e) = self.front("P") {
+                    self.said(out, e, text, *lang);
+                }
+            }
+            Op::Values(v) => self.values(out, v),
             Op::End => {
                 // the page's own section stays open
                 if self.stack.len() > 1
@@ -670,6 +904,118 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// What a rectangle (`x`, `y`, `w`, `h`) of the canvas being written shows on its page: left,
+    /// top, right, bottom.
+    fn clipped(&self, (x, y, w, h): (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let (ox, oy) = self.origin;
+        let (l, t, r, b) = self.shown;
+        (
+            (ox + x).max(l),
+            (oy + y).max(t),
+            (ox + x + w).min(r),
+            (oy + y + h).min(b),
+        )
+    }
+
+    /// Opens a link: its annotation, under a `Link` element that holds what is drawn (in the
+    /// paragraph it goes on from, else in the open element `top`). What is hidden, or goes to a
+    /// page the document does not have, is drawn as anything else.
+    fn begin_link(&mut self, top: Frame, to: &LinkTo, rect: (f32, f32, f32, f32)) {
+        let shown = self.clipped(rect);
+        let near = rect.3 * 0.5;
+        let para = top
+            .para
+            .filter(|(_, y, end)| (rect.1..=rect.1 + rect.3).contains(y) && (end - rect.0).abs() < near);
+        let known = match to {
+            LinkTo::Url(_) => true,
+            LinkTo::Page(p) => self.names.iter().any(|n| n == p),
+        };
+        let visible = shown.2 - shown.0 > 0.5 && shown.3 - shown.1 > 0.5;
+        let page = self.mark.as_ref().map(|m| m.page);
+        let pass = Frame {
+            pass: true,
+            ..top.clone()
+        };
+        let (true, true, true, Some(page)) = (known, visible, self.links.len() < MAX_LINKS, page) else {
+            self.stack.push(pass);
+            return;
+        };
+        let parent = para.map_or(top.elem, |p| p.0);
+        let Some(elem) = self.elem("Link", parent, None, None) else {
+            self.stack.push(pass);
+            return;
+        };
+        let id = self.reserve();
+        let key = self.next_key;
+        self.next_key += 1;
+        if let Some(e) = self.elems.get_mut(elem) {
+            e.kids.push(Kid::Object { page, id });
+        }
+        self.links.push(LinkNote {
+            id,
+            page,
+            to: to.clone(),
+            rect: shown,
+            key,
+            elem,
+            label: String::new(),
+        });
+        if top.alt.is_some() {
+            // the alt text stands for what is drawn
+            self.stack.push(pass);
+            return;
+        }
+        // the paragraph goes on after the link
+        if let Some(t) = self.stack.last_mut() {
+            t.para = para.map(|(p, y, _)| (p, y, rect.0 + rect.2));
+        }
+        self.stack.push(Frame {
+            label: top.label,
+            ..Frame::new(elem, "Link")
+        });
+    }
+
+    /// Writes the link annotations and gives each page its own: page object to references.
+    fn finish_links(&mut self, kids: &[(usize, String)], heights: &[f32]) -> BTreeMap<usize, String> {
+        let mut out: BTreeMap<usize, String> = BTreeMap::new();
+        for l in std::mem::take(&mut self.links) {
+            let h = kids
+                .iter()
+                .position(|k| k.0 == l.page)
+                .and_then(|i| heights.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            let (action, place) = match &l.to {
+                LinkTo::Url(u) => (format!("/A << /S /URI /URI {} >>", uri_string(u)), u.clone()),
+                LinkTo::Page(p) => {
+                    let target = self.names.iter().position(|n| n == p).and_then(|i| kids.get(i));
+                    let Some((page, title)) = target else { continue };
+                    (format!("/Dest [{page} 0 R /Fit]"), title.clone())
+                }
+            };
+            let label = if l.label.trim().is_empty() {
+                &place
+            } else {
+                &l.label
+            };
+            let at = |x: f32| num(x * PT_PER_PX);
+            let body = format!(
+                "<< /Type /Annot /Subtype /Link /Rect [{} {} {} {}] /Border [0 0 0] /F 4 /P {} 0 R /StructParent {} /Contents {} {action} >>",
+                at(l.rect.0),
+                at(h - l.rect.3),
+                at(l.rect.2),
+                at(h - l.rect.1),
+                l.page,
+                l.key,
+                text_string(label)
+            );
+            self.set(l.id, body.into_bytes());
+            self.link_parents.push((l.key, l.elem));
+            let _ = write!(out.entry(l.page).or_default(), "{} 0 R ", l.id);
+        }
+        out
+    }
+
     /// Opens the element of part `part` under the open one: a `Sect` per visual, a `Table` with
     /// its `TR` rows of `TH` and `TD` cells. Inside a figure with alt text, or where the part
     /// does not fit (a row outside a table, no room left), the content goes to the open element.
@@ -677,10 +1023,19 @@ impl<'a> Doc<'a> {
         let Some(top) = self.stack.last().cloned() else {
             return;
         };
+        if let Part::Link { to, rect } = part {
+            return self.begin_link(top, to, *rect);
+        }
         let pass = Frame {
             pass: true,
             ..top.clone()
         };
+        if let Part::Header { title } = part {
+            let role = if *title { "H2" } else { "P" };
+            let frame = self.front(role).map_or(pass, |e| Frame::new(e, role));
+            self.stack.push(frame);
+            return;
+        }
         if top.alt.is_some() {
             self.stack.push(pass);
             return;
@@ -691,6 +1046,7 @@ impl<'a> Doc<'a> {
                 alt,
                 label,
                 order,
+                ..
             } => (
                 "Sect",
                 Some(title.clone()).filter(|t| !t.trim().is_empty()),
@@ -698,11 +1054,11 @@ impl<'a> Doc<'a> {
                 label.clone(),
                 Some(*order),
             ),
-            Part::Table => ("Table", None, None, None, None),
+            Part::Table(_) => ("Table", None, None, None, None),
             Part::Row if top.role == "Table" => ("TR", None, None, None, None),
             Part::HeadCell(_) if top.role == "TR" => ("TH", None, None, None, None),
             Part::Cell(_) if top.role == "TR" => ("TD", None, None, None, None),
-            Part::Row | Part::HeadCell(_) | Part::Cell(_) => {
+            Part::Row | Part::HeadCell(_) | Part::Cell(_) | Part::Link { .. } | Part::Header { .. } => {
                 self.stack.push(pass);
                 return;
             }
@@ -717,6 +1073,9 @@ impl<'a> Doc<'a> {
                     .map(|f| f.elem);
                 if let Some(e) = self.elems.get_mut(elem) {
                     e.order = order;
+                    if let Part::Table(rows) = part {
+                        e.summary = rows.clone();
+                    }
                     if let (Part::HeadCell(t) | Part::Cell(t), Some(table)) = (part, table) {
                         e.cell = Some((table, t.clone()));
                     }
@@ -727,6 +1086,10 @@ impl<'a> Doc<'a> {
                 self.stack.push(Frame {
                     alt: frame_alt,
                     label,
+                    lang: match part {
+                        Part::Visual { lang, .. } => *lang,
+                        _ => None,
+                    },
                     ..Frame::new(elem, role)
                 });
             }
@@ -853,6 +1216,14 @@ impl<'a> Doc<'a> {
         for (g, c) in uni {
             if seg.iter().any(|x| x.gid == g) {
                 fu.uni.entry(g).or_insert_with(|| c.to_string());
+            }
+        }
+        // a joined letter's glyph is not the letter's own. The glyphs stay in the order they are drawn:
+        // readers put text written from right to left back in order from their places
+        for g in seg {
+            let chars: String = g.chars.iter().filter(|c| **c != '\0').collect();
+            if !chars.is_empty() {
+                fu.uni.entry(g.gid).or_insert(chars);
             }
         }
         let name = fu.name.clone();
@@ -1175,12 +1546,17 @@ pub(crate) struct Writer<'a> {
     struct_root: usize,
     /// The pages written, with their titles (the outline's entries).
     kids: Vec<(usize, String)>,
+    /// Each page's dictionary, written once its links are, and its height in report pixels.
+    dicts: Vec<String>,
+    heights: Vec<f32>,
 }
 
 impl<'a> Writer<'a> {
-    pub(crate) fn new(fonts: &'a FontBook) -> Writer<'a> {
+    /// A document of the report pages named `names`, in order.
+    pub(crate) fn new(fonts: &'a FontBook, names: Vec<String>) -> Writer<'a> {
         let mut d = Doc {
             objs: Vec::new(),
+            packed: BTreeSet::new(),
             fonts,
             faces: BTreeMap::new(),
             gstates: BTreeMap::new(),
@@ -1193,6 +1569,11 @@ impl<'a> Writer<'a> {
             mark: None,
             parent_tree: Vec::new(),
             next_key: 0,
+            origin: (0.0, 0.0),
+            shown: (0.0, 0.0, 0.0, 0.0),
+            names,
+            links: Vec::new(),
+            link_parents: Vec::new(),
         };
         let catalog = d.reserve();
         let tree = d.reserve();
@@ -1206,6 +1587,11 @@ impl<'a> Writer<'a> {
             parent: None,
             title: None,
             alt: None,
+            said: None,
+            runs: String::new(),
+            unlike: false,
+            lang: None,
+            summary: None,
             page: None,
             order: None,
             kids: Vec::new(),
@@ -1218,6 +1604,8 @@ impl<'a> Writer<'a> {
             info,
             struct_root,
             kids: Vec::new(),
+            dicts: Vec::new(),
+            heights: Vec::new(),
         }
     }
 
@@ -1232,7 +1620,14 @@ impl<'a> Writer<'a> {
         if let Some(sect) = d.elem("Sect", 0, Some(title.clone()), None) {
             d.stack.push(Frame::new(sect, "Sect"));
         }
+        (d.origin, d.shown) = ((0.0, 0.0), (0.0, 0.0, w, h));
         let mut c = format!("{PT_PER_PX} 0 0 -{PT_PER_PX} 0 {} cm\n", num(h * PT_PER_PX));
+        // the page's name, which the page does not draw, heads it
+        if !title.trim().is_empty()
+            && let Some(e) = d.front("H1")
+        {
+            d.said(&mut c, e, &title, None);
+        }
         d.ops(&mut c, ops);
         d.stack.clear();
         let marked = d.mark.as_ref().is_some_and(|m| !m.parents.is_empty());
@@ -1243,16 +1638,13 @@ impl<'a> Writer<'a> {
         } else {
             String::new()
         };
-        d.set(
-            page,
-            format!(
-                "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {} {}] /Resources {} 0 R /Contents {content} 0 R{structure} >>",
-                num(w * PT_PER_PX),
-                num(h * PT_PER_PX),
-                d.resources
-            )
-            .into_bytes(),
-        );
+        self.dicts.push(format!(
+            "/Type /Page /Parent {tree} 0 R /MediaBox [0 0 {} {}] /Resources {} 0 R /Contents {content} 0 R{structure}",
+            num(w * PT_PER_PX),
+            num(h * PT_PER_PX),
+            d.resources
+        ));
+        self.heights.push(h);
         self.kids.push((page, title));
     }
 
@@ -1299,7 +1691,7 @@ impl<'a> Writer<'a> {
         for i in (0..n).rev() {
             let k = d.elems.get(i).is_some_and(|e| {
                 e.kids.iter().any(|k| match k {
-                    Kid::Content { .. } => true,
+                    Kid::Content { .. } | Kid::Object { .. } => true,
                     Kid::Elem(c) => keep.get(*c).copied().unwrap_or(false),
                 })
             });
@@ -1315,7 +1707,7 @@ impl<'a> Writer<'a> {
                     .iter()
                     .filter_map(|k| match k {
                         Kid::Elem(c) => Some(*c),
-                        Kid::Content { .. } => None,
+                        Kid::Content { .. } | Kid::Object { .. } => None,
                     })
                     .collect(),
                 _ => continue,
@@ -1330,7 +1722,7 @@ impl<'a> Writer<'a> {
         let orders: Vec<Option<(f32, f32, f32)>> = d.elems.iter().map(|e| e.order).collect();
         let key = |k: &Kid| match k {
             Kid::Elem(c) => orders.get(*c).copied().flatten(),
-            Kid::Content { .. } => None,
+            Kid::Content { .. } | Kid::Object { .. } => None,
         };
         for e in &mut d.elems {
             if e.kids.iter().any(|k| key(k).is_some()) {
@@ -1364,7 +1756,7 @@ impl<'a> Writer<'a> {
         let mut bodies: Vec<(usize, Vec<u8>)> = Vec::new();
         for e in &d.elems {
             let parent = e.parent.and_then(|p| d.elems.get(p)).map_or(root, |p| p.id);
-            let mut b = format!("<< /Type /StructElem /S /{} /P {parent} 0 R", e.role);
+            let mut b = format!("<< /S /{} /P {parent} 0 R", e.role);
             if let Some(pg) = e.page {
                 let _ = write!(b, " /Pg {pg} 0 R");
             }
@@ -1390,6 +1782,9 @@ impl<'a> Writer<'a> {
                     let _ = write!(attrs, " /Headers [{}]", heads.join(" "));
                 }
             }
+            if let Some(s) = &e.summary {
+                let _ = write!(attrs, " /Summary {}", text_string(s));
+            }
             if !attrs.is_empty() {
                 let _ = write!(b, " /A << /O /Table{attrs} >>");
             }
@@ -1402,6 +1797,14 @@ impl<'a> Writer<'a> {
             if let Some(a) = &e.alt {
                 let _ = write!(b, " /Alt {}", text_string(a));
             }
+            // (a link's own element says its own)
+            let drawn = (e.unlike && !e.kids.iter().any(|k| matches!(k, Kid::Elem(_)))).then_some(&e.runs);
+            if let Some(a) = e.said.as_ref().or(drawn) {
+                let _ = write!(b, " /ActualText {}", text_string(a));
+            }
+            if let Some(l) = e.lang {
+                let _ = write!(b, " /Lang ({l})");
+            }
             b.push_str(" /K [");
             for k in &e.kids {
                 match k {
@@ -1412,12 +1815,23 @@ impl<'a> Writer<'a> {
                             let _ = write!(b, "{} 0 R ", ce.id);
                         }
                     }
+                    // content of the element's own page is its id alone
+                    Kid::Content {
+                        page,
+                        stm: None,
+                        mcid,
+                    } if e.page == Some(*page) => {
+                        let _ = write!(b, "{mcid} ");
+                    }
                     Kid::Content { page, stm, mcid } => {
                         let _ = write!(b, "<< /Type /MCR /Pg {page} 0 R /MCID {mcid}");
                         if let Some(s) = stm {
                             let _ = write!(b, " /Stm {s} 0 R");
                         }
                         b.push_str(" >> ");
+                    }
+                    Kid::Object { page, id } => {
+                        let _ = write!(b, "<< /Type /OBJR /Pg {page} 0 R /Obj {id} 0 R >> ");
                     }
                 }
             }
@@ -1429,10 +1843,12 @@ impl<'a> Writer<'a> {
             if keep.get(i).copied().unwrap_or(false) {
                 d.set(id, b);
             }
+            d.packed.insert(id);
         }
         let mut entries = std::mem::take(&mut d.parent_tree);
         entries.sort_by_key(|e| e.0);
         let mut nums = String::new();
+        let mut places: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
         for (key, parents) in &entries {
             let refs: Vec<String> = parents
                 .iter()
@@ -1440,7 +1856,15 @@ impl<'a> Writer<'a> {
                 .map(|e| format!("{} 0 R", e.id))
                 .collect();
             let arr = d.add(format!("[{}]", refs.join(" ")).into_bytes());
-            let _ = write!(nums, "{key} {arr} 0 R ");
+            d.packed.insert(arr);
+            places.push((*key, arr));
+        }
+        // an annotation's key goes to its element itself
+        let links = d.link_parents.iter();
+        places.extend(links.filter_map(|(key, e)| Some((*key, d.elems.get(*e)?.id))));
+        places.sort_unstable();
+        for (key, id) in places {
+            let _ = write!(nums, "{key} {id} 0 R ");
         }
         let tree = d.add(format!("<< /Nums [{nums}] >>").into_bytes());
         // the IDTree: a name tree of one node, its keys in byte order (ISO 32000-1 §7.9.6)
@@ -1477,11 +1901,25 @@ impl<'a> Writer<'a> {
             info,
             struct_root,
             kids,
+            dicts,
+            heights,
         } = self;
         // one title for the information dictionary and the metadata (control characters
         // dropped: XML cannot hold them)
         let title: String = title.chars().filter(|c| !c.is_control()).take(500).collect();
         let notes = d.finish_fonts();
+        let links = d.finish_links(&kids, &heights);
+        for ((page, _), dict) in kids.iter().zip(dicts) {
+            let annots = links
+                .get(page)
+                .map(|a| {
+                    // the tab order PDF/UA asks of a page with annotations
+                    let tabs = if dict.contains("/Tabs") { "" } else { " /Tabs /S" };
+                    format!("{tabs} /Annots [{}]", a.trim_end())
+                })
+                .unwrap_or_default();
+            d.set(*page, format!("<< {dict}{annots} >>").into_bytes());
+        }
         Self::structure(&mut d, struct_root);
         let outline = Self::outline(&mut d, &kids);
         let kids: Vec<usize> = kids.into_iter().map(|k| k.0).collect();
@@ -1571,9 +2009,16 @@ impl<'a> Writer<'a> {
         );
         // the file
         let mut out: Vec<u8> = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
-        let mut offsets = Vec::with_capacity(d.objs.len());
+        let places = d.pack();
+        // an entry per object, as `XREF_ROW` bytes: its kind, then where it is
+        let mut rows: Vec<[u8; XREF_ROW]> = Vec::with_capacity(d.objs.len().saturating_add(2));
+        rows.push(xref_row(0, 0, u16::MAX));
         for (i, o) in d.objs.iter().enumerate() {
-            offsets.push(out.len());
+            if let Some((stream, at)) = places.get(&(i + 1)) {
+                rows.push(xref_row(2, *stream, *at));
+                continue;
+            }
+            rows.push(xref_row(1, out.len(), 0));
             out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
             out.extend_from_slice(o.as_deref().unwrap_or(b"null"));
             out.extend_from_slice(b"\nendobj\n");
@@ -1581,17 +2026,27 @@ impl<'a> Writer<'a> {
         // the file identifier: a digest of the body (deterministic)
         let id = file_id(&out);
         let xref = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", d.objs.len() + 1).as_bytes());
-        for o in offsets {
-            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        rows.push(xref_row(1, xref, 0));
+        // each row less the one above it (PNG's Up predictor), which leaves little to store
+        let mut table = Vec::with_capacity(rows.len().saturating_mul(XREF_ROW + 1));
+        let mut above = [0u8; XREF_ROW];
+        for r in &rows {
+            table.push(2);
+            table.extend(r.iter().zip(&above).map(|(x, y)| x.wrapping_sub(*y)));
+            above = *r;
         }
+        let table = deflate(&table);
+        let n = d.objs.len() + 1;
         out.extend_from_slice(
             format!(
-                "trailer\n<< /Size {} /Root {catalog} 0 R /Info {info} 0 R /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n",
-                d.objs.len() + 1
+                "{n} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root {catalog} 0 R /Info {info} 0 R /ID [<{id}> <{id}>] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {XREF_ROW} >> /Length {} >>\nstream\n",
+                n + 1,
+                table.len()
             )
             .as_bytes(),
         );
+        out.extend_from_slice(&table);
+        out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
         (out, notes)
     }
 }

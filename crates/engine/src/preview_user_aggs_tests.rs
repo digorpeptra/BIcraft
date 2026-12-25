@@ -41,6 +41,7 @@ const AGG_M: &str = "#table(type table [AggRegion = text, AggSum = number, AggCo
 const MEASURES: &[(&str, &str)] = &[
     ("Total", "SUM(Orders[AMOUNT])"),
     ("Rows", "COUNTROWS(Orders)"),
+    ("Own rows", "COUNTROWS()"),
     ("Avg", "AVERAGE(Orders[AMOUNT])"),
     ("Cnt", "COUNT(Orders[AMOUNT])"),
     ("Hi", "MAX(Orders[AMOUNT])"),
@@ -49,6 +50,9 @@ const MEASURES: &[(&str, &str)] = &[
         "Share",
         "DIVIDE(SUM(Orders[AMOUNT]), CALCULATE(SUM(Orders[AMOUNT]), ALL(Orders)))",
     ),
+    ("Spread", "[Total] - [Cnt]"),
+    ("Margin", "[Total] - SUM(Orders[QTY])"),
+    ("Zero", "COALESCE(SUM(Orders[AMOUNT]), 0)"),
 ];
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
@@ -158,7 +162,7 @@ fn session(dir: &TempDir, visuals: &[Value]) -> (Session, Vec<String>) {
     run(
         &mut s,
         "table.import",
-        json!({"name": "Regions", "m": "#table(type table [REGION = text], {{\"North\"}, {\"South\"}, {\"East\"}})"}),
+        json!({"name": "Regions", "m": "#table(type table [REGION = text, CODE = Int64.Type], {{\"North\", 1}, {\"South\", 2}, {\"East\", 3}})"}),
     );
     run(&mut s, "table.import", json!({"name": "Agg", "m": AGG_M}));
     for from in ["Orders[REGION]", "Agg[AggRegion]"] {
@@ -254,6 +258,7 @@ fn covered_visuals() -> Vec<Value> {
     let values = [
         "[Total]",
         "[Rows]",
+        "[Own rows]",
         "[Avg]",
         "[Cnt]",
         "[Hi]",
@@ -311,6 +316,39 @@ fn a_covered_visual_gives_the_detail_values_from_the_aggregation_table() {
     let out = run(&mut s, "perf.refresh", json!({}));
     for e in out["visuals"].as_array().unwrap() {
         assert_eq!(e["detail"]["aggregations"]["tables"], json!(["Agg"]), "{e}");
+    }
+}
+
+/// Orders related to the regions by a second, inactive relationship, whose keys the regions lack in part:
+/// the "(Blank)" region this gives (G687) shows a value every region has, whichever table answers.
+#[test]
+fn an_aggregation_table_keeps_the_blank_member_of_an_inactive_relationship() {
+    let dir = TempDir::new("engine-user-aggs-inactive");
+    let server = FakeServer::start(account());
+    let by =
+        |m: &str| json!([{"role": "Values", "field": "Regions[REGION]"}, {"role": "Values", "field": m}]);
+    let (mut s, names) = session(&dir, &[by("[Zero]"), by("[Total]")]);
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Orders[QTY]", "to": "Regions[CODE]", "active": false}),
+    );
+    connect(&mut s, &server);
+    let blank = |d: &Value| d["rows"].as_array().unwrap().iter().any(|r| r[0].is_null());
+    let detail: Vec<Value> = names.iter().map(|v| data(&s, v)).collect();
+    assert_eq!(
+        (blank(&detail[0]), blank(&detail[1])),
+        (true, false),
+        "{detail:?}"
+    );
+    aggregate(&mut s, "Agg", 0, &[]);
+    for (v, before) in names.iter().zip(&detail) {
+        let d = data(&s, v);
+        assert_eq!(d["aggregations"]["hit"], true, "{d}");
+        assert!(
+            same(&rows(before), &rows(&d)),
+            "{v}:\ndetail {before}\nagg    {d}"
+        );
     }
 }
 
@@ -391,6 +429,88 @@ fn a_filter_on_an_uncovered_column_misses() {
     assert!(same(&rows(&detail), &rows(&d)), "{detail}\n{d}");
 }
 
+/// A server's reader held to a role on the detail table reads that table's rows, never the
+/// aggregation table's sums over every row: no visual is answered from it, no query reads it, and
+/// the model it is told of has none.
+#[test]
+fn a_reader_under_model_roles_gets_no_aggregation_over_hidden_rows() {
+    let dir = TempDir::new("engine-user-aggs-roles");
+    let server = FakeServer::start(account());
+    let fields =
+        json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "[Total]"}]);
+    let (mut s, names) = session(&dir, &[fields]);
+    run(&mut s, "role.add", json!({"name": "Big"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Big", "table": "Orders", "filter_expression": "[QTY] >= 7"}),
+    );
+    connect(&mut s, &server);
+    aggregate(&mut s, "Agg", 0, &[]);
+    let everyone = data(&s, &names[0]);
+    assert_eq!(everyone["aggregations"]["hit"], true, "{everyone}");
+    let _scope = crate::call_scope::served_roles(Some(crate::call_scope::ServedRoles {
+        roles: vec!["Big".into()],
+        user: "reader".into(),
+        custom_data: None,
+    }));
+    let d = data(&s, &names[0]);
+    assert_eq!(rows(&d), json!([["North", 5.5], ["South", 40]]), "{d}");
+    // the source's own count of rows and the statement sent to it are not told
+    assert_eq!(d["direct_query"]["tables"], json!([{"table": "Orders"}]), "{d}");
+    for q in ["EVALUATE Agg", "EVALUATE ROW(\"x\", SUM(Agg[AggSum]))"] {
+        let r = s.execute("dax.evaluate", &json!({"query": q}));
+        assert!(r.is_err(), "{q}: {r:?}");
+    }
+    assert!(s.execute("table.rows", &json!({"table": "Agg"})).is_err());
+    let tables = run(&mut s, "dax.evaluate", json!({"query": "EVALUATE INFO.TABLES()"}));
+    assert!(!tables.to_string().contains("\"Agg\""), "{tables}");
+    assert!(tables.to_string().contains("\"Orders\""), "{tables}");
+}
+
+/// Under roles a DirectQuery table's visuals keep the roles' rows whatever could be sent to the
+/// source for them: a filter, a top N (of the rows the roles keep, not of every row).
+#[test]
+fn a_direct_query_visual_under_roles_keeps_their_rows() {
+    let dir = TempDir::new("engine-direct-query-roles");
+    let server = FakeServer::start(account());
+    let fields =
+        || json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "[Total]"}]);
+    let (mut s, names) = session(&dir, &[fields(), fields(), fields()]);
+    run(&mut s, "role.add", json!({"name": "Low"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Low", "table": "Orders", "filter_expression": "[QTY] <= 5"}),
+    );
+    for (visual, filter) in [
+        (&names[1], json!({"field": "Orders[QTY]", "op": ">=", "value": 3})),
+        (
+            &names[2],
+            json!({"field": "Orders[REGION]", "top": 1, "by": "Sum(Orders[AMOUNT])"}),
+        ),
+    ] {
+        let mut p = filter;
+        p["page"] = json!("Main");
+        p["visual"] = json!(visual);
+        run(&mut s, "visual.filter", p);
+    }
+    connect(&mut s, &server);
+    // every row: South sells the most
+    assert_eq!(rows(&data(&s, &names[2])), json!([["South", 70]]));
+    // the author's View as
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "view_as", "roles": ["Low"]}),
+    );
+    // rows 1, 2, 3 and 6: North 30, South 30, East blank
+    assert_eq!(rows(&data(&s, &names[0])), json!([["North", 30], ["South", 30]]));
+    assert_eq!(rows(&data(&s, &names[1])), json!([["North", 20]]));
+    let top = rows(&data(&s, &names[2])).to_string();
+    assert!(top.contains("30") && !top.contains("70"), "{top}");
+}
+
 /// Of two aggregation tables that answer a visual, the one of higher precedence does.
 #[test]
 fn the_higher_precedence_answers() {
@@ -406,4 +526,216 @@ fn the_higher_precedence_answers() {
     aggregate(&mut s, "Agg", 20, &[]);
     let d = data(&s, &names[0]);
     assert_eq!(d["aggregations"]["tables"], json!(["Agg"]), "{d}");
+}
+
+/// A measure of several aggregations is answered part by part, as Learn's subqueries: whole from
+/// the aggregation table when it holds every part, else each part from where it is held.
+#[test]
+fn a_measure_of_several_aggregations_is_answered_part_by_part() {
+    let dir = TempDir::new("engine-user-aggs-parts");
+    let server = FakeServer::start(account());
+    let field = |f: &str| json!({"role": "Values", "field": f});
+    let visuals: Vec<Value> = [
+        ["Regions[REGION]", "[Spread]"],
+        ["Orders[REGION]", "[Spread]"],
+        ["Regions[REGION]", "[Margin]"],
+        ["Orders[REGION]", "[Margin]"],
+    ]
+    .iter()
+    .map(|fs| Value::Array(fs.iter().map(|f| field(f)).collect()))
+    .collect();
+    let (mut s, names) = session(&dir, &visuals);
+    connect(&mut s, &server);
+    let detail: Vec<Value> = names.iter().map(|v| data(&s, v)).collect();
+    aggregate(&mut s, "Agg", 0, &[]);
+    let got: Vec<Value> = names.iter().map(|v| data(&s, v)).collect();
+    for (d, g) in detail.iter().zip(&got) {
+        assert_eq!(g["status"], "ok", "{g}");
+        assert!(same(&rows(d), &rows(g)), "{d}\n{g}");
+    }
+    for g in &got[..2] {
+        assert_eq!(g["aggregations"]["values"][0]["table"], "Agg", "{g}");
+        assert!(g.get("direct_query").is_none(), "{g}");
+    }
+    let parts = &got[2]["aggregations"]["values"][0]["parts"];
+    let part = |what: &str| {
+        let all = parts.as_array().unwrap();
+        all.iter().find(|p| p["value"] == what).unwrap().clone()
+    };
+    assert_eq!(part("SUM(Orders[AMOUNT])")["table"], "Agg", "{parts}");
+    assert!(part("SUM(Orders[QTY])")["missed"].is_string(), "{parts}");
+    // the group columns of a GroupBy-based hit do not filter the detail table: no part hits
+    assert_eq!(got[3]["aggregations"]["hit"], false, "{}", got[3]);
+}
+
+fn ask(s: &mut Session, q: &str) -> Result<Value, String> {
+    s.execute("dax.evaluate", &json!({"query": q}))
+}
+
+/// `dax.evaluate` reads the aggregation table when it answers the whole query, without the detail
+/// table's source, and gives the detail table's answer under the query's own column names.
+#[test]
+fn a_query_is_answered_from_the_aggregation_table() {
+    let queries = [
+        "EVALUATE SUMMARIZECOLUMNS(Orders[REGION], \"t\", [Total], \"a\", [Avg], \"s\", [Spread]) ORDER BY Orders[REGION]",
+        "EVALUATE SUMMARIZECOLUMNS(Regions[REGION], \"t\", SUM(Orders[AMOUNT]), \"n\", COUNTROWS(Orders)) ORDER BY [t] DESC",
+        "DEFINE MEASURE Orders[Rest] = [Total] - CALCULATE([Total], Orders[REGION] = \"North\") \
+         EVALUATE ROW(\"r\", [Rest]) EVALUATE TOPN(1, VALUES(Orders[REGION]), [Hi])",
+    ];
+    let dir = TempDir::new("engine-user-aggs-query");
+    let server = FakeServer::start(account());
+    let (mut s, _) = session(&dir, &[]);
+    connect(&mut s, &server);
+    let detail: Vec<Value> = queries.iter().map(|q| ask(&mut s, q).unwrap()).collect();
+    assert!(detail.iter().all(|d| d.get("aggregations").is_none()));
+    // the same model with no connector allowed: only the aggregation table can answer
+    let offline = TempDir::new("engine-user-aggs-query-offline");
+    let (mut s, _) = session(&offline, &[]);
+    aggregate(&mut s, "Agg", 0, &[]);
+    for (q, want) in queries.iter().zip(&detail) {
+        let got = ask(&mut s, q).unwrap();
+        assert!(same(&want["results"], &got["results"]), "{q}\n{want}\n{got}");
+        assert_eq!(got["aggregations"]["hit"], true, "{got}");
+        assert_eq!(got["aggregations"]["tables"], json!(["Agg"]), "{got}");
+    }
+    // one value the table does not hold, or the detail table read itself: all of it misses
+    for (q, why) in [
+        (
+            "EVALUATE ROW(\"t\", [Total], \"m\", [Margin])",
+            "SUM(Orders[QTY])",
+        ),
+        // counted by row: the aggregation table has fewer
+        (
+            "EVALUATE SUMMARIZECOLUMNS(Orders[REGION], \"t\", [Total], \"b\", COUNTBLANK(Orders[REGION]) + 1)",
+            "Orders",
+        ),
+        (
+            "EVALUATE ROW(\"t\", [Total], \"q\", COUNTROWS(FILTER(Orders, Orders[QTY] > 2)))",
+            "Orders",
+        ),
+    ] {
+        let e = ask(&mut s, q).unwrap_err();
+        assert!(e.contains("DirectQuery"), "{e}");
+        connect(&mut s, &server);
+        let got = ask(&mut s, q).unwrap();
+        assert_eq!(got["aggregations"]["hit"], false, "{got}");
+        assert!(got["aggregations"].to_string().contains(why), "{got}");
+        run(&mut s, "view.set_direct_query", json!({"allow_connectors": []}));
+    }
+}
+
+/// A query's answer as [`Session::execute_text`] writes it, checked against the text of the value
+/// [`Session::execute`] gives (but the time each took).
+fn ask_text(s: &mut Session, q: &str) -> Value {
+    let params = json!({"query": q});
+    let timeless = |text: &str| {
+        let (before, after) = text.split_once("\"elapsed_ms\":").unwrap();
+        format!(
+            "{before}{}",
+            after.trim_start_matches(|c: char| c.is_ascii_digit())
+        )
+    };
+    // (the first run may read the source, and says so)
+    s.execute("dax.evaluate", &params).unwrap();
+    let value = s.execute("dax.evaluate", &params).unwrap();
+    let text = s.execute_text("dax.evaluate", &params).unwrap();
+    assert_eq!(timeless(&text), timeless(&value.to_string()), "{q}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// A query answered as text gives what it gives as a value: read from the aggregation table, under
+/// the query's own column names, and read again from the detail table when the aggregation table
+/// that should answer holds no loaded data.
+#[test]
+fn a_query_as_text_is_answered_from_either_table() {
+    // (a column named twice, two results, one without a row, a name to escape)
+    let queries = [
+        "EVALUATE SUMMARIZECOLUMNS(Orders[REGION], \"t\", [Total], \"a \"\"b\", [Avg]) ORDER BY Orders[REGION] DESC",
+        "EVALUATE SUMMARIZECOLUMNS(Regions[REGION], \"n\", COUNTROWS(Orders)) ORDER BY [n] DESC, Regions[REGION] \
+         EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Orders[REGION], \"t\", [Total]), Orders[REGION] = \"none\")",
+    ];
+    let unrelated = [
+        queries[0],
+        "EVALUATE ROW(\"n\", [Rows], \"t\", [Total]) \
+         EVALUATE SUMMARIZECOLUMNS(Orders[REGION], \"hi\", [Hi]) ORDER BY [hi]",
+    ];
+    let dir = TempDir::new("engine-user-aggs-text");
+    let server = FakeServer::start(account());
+    let (mut s, _) = session(&dir, &[]);
+    connect(&mut s, &server);
+    let detail: Vec<Value> = queries.iter().map(|q| ask_text(&mut s, q)).collect();
+    let detail_unrelated: Vec<Value> = unrelated.iter().map(|q| ask_text(&mut s, q)).collect();
+    assert!(detail.iter().all(|d| d.get("aggregations").is_none()));
+    assert_eq!(detail[0]["results"][0]["rows"][0]["Orders[REGION]"], "South");
+    aggregate(&mut s, "Agg", 0, &[]);
+    for (q, want) in queries.iter().zip(&detail) {
+        let got = ask_text(&mut s, q);
+        assert!(same(&want["results"], &got["results"]), "{q}\n{want}\n{got}");
+        assert_eq!(got["aggregations"]["hit"], true, "{got}");
+    }
+    // a second aggregation table, never loaded, comes first (related to nothing: the blank row of a
+    // table it is related to would need its keys)
+    let unread = "let Source = Sql.Database(\"server.example\", \"shop\") in Source{[Schema=\"dbo\",Item=\"Agg\"]}[Data]";
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Agg2", "partition": {"source_type": "m", "expression": unread}}),
+    );
+    for (name, ty) in [
+        ("AggRegion", "string"),
+        ("AggSum", "double"),
+        ("AggCount", "int64"),
+        ("AggRows", "int64"),
+        ("AggMax", "double"),
+        ("AggMinQty", "int64"),
+    ] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Agg2", "name": name, "data_type": ty, "source_column": name}),
+        );
+    }
+    aggregate(&mut s, "Agg2", 10, &[]);
+    for (q, want) in unrelated.iter().zip(&detail_unrelated) {
+        let got = ask_text(&mut s, q);
+        assert!(same(&want["results"], &got["results"]), "{q}\n{want}\n{got}");
+        let note = &got["aggregations"];
+        assert_eq!(note["hit"], false, "{got}");
+        assert!(note.to_string().contains(super::FAILED), "{got}");
+    }
+}
+
+/// A function that reads the rows of a column's table, or the table a reference belongs to, is not
+/// asked of an aggregation table, whose rows are others.
+#[test]
+fn what_reads_a_tables_rows_reads_the_detail_table() {
+    let dir = TempDir::new("engine-user-aggs-rows");
+    let (mut s, _) = session(&dir, &[]);
+    let columns = json!([
+        {"column": "AggRegion", "summarization": "groupBy", "base_table": "Orders", "base_column": "REGION"},
+        {"column": "AggRows", "summarization": "groupBy", "base_table": "Orders", "base_column": "ID"},
+        {"column": "AggMinQty", "summarization": "groupBy", "base_table": "Orders", "base_column": "QTY"},
+        {"column": "AggSum", "summarization": "sum", "base_table": "Orders", "base_column": "AMOUNT"},
+    ]);
+    run(
+        &mut s,
+        "table.set_aggregations",
+        json!({"table": "Agg", "precedence": 0, "columns": columns}),
+    );
+    let got = ask(
+        &mut s,
+        "EVALUATE SUMMARIZECOLUMNS(Orders[ID], Orders[QTY], \"t\", [Total])",
+    )
+    .unwrap();
+    assert_eq!(got["aggregations"]["hit"], true, "{got}");
+    // no connector is allowed: the detail table cannot be read
+    for t in [
+        "ROW(\"n\", COUNTROWS(TABLEOF(Orders[REGION])))",
+        "ROW(\"n\", COUNTROWS(TABLEOF([Rows])))",
+        "LINEST(Orders[QTY], Orders[ID])",
+        "ADDCOLUMNS(VALUES(Orders[ID]), \"p\", PATH(Orders[ID], Orders[QTY]))",
+    ] {
+        let e = ask(&mut s, &format!("EVALUATE ROW(\"t\", [Total]) EVALUATE {t}")).unwrap_err();
+        assert!(e.contains("DirectQuery"), "{t}: {e}");
+    }
 }

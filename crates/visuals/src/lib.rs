@@ -39,6 +39,7 @@
 mod build;
 mod check;
 pub mod icons;
+mod node;
 mod roles_bb;
 mod themes;
 
@@ -267,7 +268,8 @@ pub fn suggest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) ->
     let mut best: Option<(usize, &str)> = None;
     for c in candidates {
         let cl: Vec<char> = c.to_lowercase().chars().collect();
-        if cl.len() > MAX_LEN {
+        // the distance is at least the difference of the lengths
+        if cl.len() > MAX_LEN || cl.len().abs_diff(w.len()) > limit {
             continue;
         }
         let d = distance(&w, &cl);

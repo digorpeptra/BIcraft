@@ -3,17 +3,14 @@
 //! missing files, outputs), and nothing it answers (results and errors) may contain the server's
 //! folders; nor may the viewer's snapshot or a reader's answers.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+use crate::tempdir::TempDir;
 use bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
 use bicraft_mcp::{HttpConfig, HttpServer};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 
@@ -81,7 +78,7 @@ fn no_command_answer_carries_a_server_path() {
 
     // (id, whether its parameters name a file or folder)
     let ids: Vec<(String, bool)> = {
-        let list = call(a, "list_commands", json!({}));
+        let list = call(a, "list_commands", json!({"detail": true}));
         let v: Value = serde_json::from_str(&list).unwrap();
         v["result"]["structuredContent"]["commands"]
             .as_array()

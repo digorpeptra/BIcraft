@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use super::table::{col, combine, group_rows, index_of, make};
-use super::{Builtin, arg, b, items, list, mtype, tbl, text};
+use super::{Builtin, arg, b, items, list, mtype, name_taken, tbl, text};
 use crate::m::eval::Interp;
 use crate::m::value::{MType, Res, Table, Value, expr_err};
 
@@ -96,7 +96,7 @@ fn from_partitions(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let combined = combine(interp, &parts)?;
     let combined = tbl(&combined)?;
     if combined.index(&name).is_some() {
-        return expr_err(format!("The column '{name}' already exists in the table."));
+        return name_taken(&name);
     }
     let mut columns = combined.columns.clone();
     columns.push(col(name.as_str(), ty));

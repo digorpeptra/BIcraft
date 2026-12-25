@@ -39,6 +39,12 @@ use std::sync::{Arc, OnceLock};
 use bicraft_env::timings;
 use bicraft_ui::source::Server;
 
+/// Gives back to the system the memory queries free, which the system's allocator keeps
+/// (docs/beyond-ram.md, "What the allocator keeps").
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 Usage: bicraft [FILE] [--lang TAG]
        bicraft --server URL --workspace ID [--lang TAG]
@@ -244,6 +250,12 @@ fn port(s: &str) -> Result<u16, String> {
 fn main() -> ExitCode {
     timings::mark("process started");
     bicraft_http::install_crypto_provider();
+    // what does not fit in this machine's or container's memory is refused, not killed
+    bicraft_mem::follow_system();
+    #[cfg(target_os = "linux")]
+    bicraft_mem::set_give_back(|| mimalloc::collect(true));
+    // the proxy of File > Options > Network
+    bicraft_engine::network::follow_saved();
     let start = match startup(std::env::args().skip(1)) {
         Ok(s) => s,
         Err(e) => {
@@ -286,7 +298,7 @@ fn main() -> ExitCode {
     let renderer = match Renderer::chosen(renderer, bicraft_env::var("BICRAFT_RENDERER").ok().as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("bicraft: {e}");
+            eprintln!("bicraft: {}", bicraft_env::files::plain(&e));
             return ExitCode::from(2);
         }
     };
@@ -319,7 +331,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Err(e) = bicraft_desktop::window_libs::check(renderer == Renderer::Gl) {
         bicraft_desktop::window_libs::exec_bundled();
-        eprintln!("bicraft: {e}");
+        eprintln!("bicraft: {}", bicraft_env::files::plain(&e));
         return ExitCode::FAILURE;
     }
     let mut viewport = egui::ViewportBuilder::default()
@@ -389,7 +401,13 @@ fn main() -> ExitCode {
             if falls_back(renderer, wgpu, created.load(Ordering::SeqCst)) {
                 return restart_with_gl(&e);
             }
-            eprintln!("bicraft: {e}");
+            #[cfg(target_os = "linux")]
+            if matches!(e, eframe::Error::WinitEventLoop(_)) && !created.load(Ordering::SeqCst) {
+                let why = bicraft_desktop::window_libs::no_window(&e.to_string(), |n| std::env::var(n).ok());
+                eprintln!("bicraft: {why}");
+                return ExitCode::FAILURE;
+            }
+            eprintln!("bicraft: {}", bicraft_env::files::plain(&e.to_string()));
             #[cfg(target_os = "linux")]
             if matches!(e, eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..)) {
                 eprintln!("bicraft: {}", bicraft_desktop::window_libs::GRAPHICS_HINT);
@@ -515,7 +533,7 @@ fn render(
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("bicraft: --render: {e}");
+            eprintln!("bicraft: --render: {}", bicraft_env::files::plain(&e));
             ExitCode::FAILURE
         }
     }
@@ -533,7 +551,7 @@ fn report(r: Result<Vec<String>, String>, verb: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("bicraft: {e}");
+            eprintln!("bicraft: {}", bicraft_env::files::plain(&e));
             ExitCode::FAILURE
         }
     }

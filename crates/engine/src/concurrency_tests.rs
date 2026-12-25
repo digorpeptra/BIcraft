@@ -174,6 +174,121 @@ fn a_merge_back_fills_the_main_state() {
     assert!(after > before, "the fork's columns are kept: {before} -> {after}");
 }
 
+/// A short query that finds a long one running starts beside it at once: it does not first wait
+/// the time an evaluation waits for one that has just begun.
+#[test]
+fn a_short_read_does_not_wait_for_a_long_one() {
+    let dir = TempDir::new("conc-short");
+    let mut s = open(&dir);
+    run(&mut s, "dax.evaluate", json!({"query": QUERIES[0]}));
+    let hold = Gate::new("hold-long", usize::MAX);
+    let waits: Vec<_> = std::thread::scope(|sc| {
+        let holder = sc.spawn(|| shared(&s, &format!("{} // gate:hold-long", QUERIES[0])));
+        while hold.arrived() == 0 {
+            std::thread::yield_now();
+        }
+        // the holder has run for a long time once the first of these has waited for it
+        let waits = (0..8)
+            .map(|_| {
+                let asked = std::time::Instant::now();
+                shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap();
+                asked.elapsed()
+            })
+            .collect();
+        hold.open();
+        holder.join().unwrap().unwrap();
+        waits
+    });
+    remove(&hold);
+    assert!(s.preview.fork_counters().0 >= 8, "each ran on a fork");
+    // the quickest of them: a busy machine may delay some
+    let quickest = waits.iter().min().unwrap();
+    assert!(*quickest < crate::preview::FORK_AFTER, "{waits:?}");
+}
+
+/// Readers who open the same page at once: each visual is evaluated once, and each reader gets what one
+/// alone gets. The page known, it is given while a long query holds the evaluation state.
+#[test]
+fn a_page_is_evaluated_once_for_the_readers_who_open_it() {
+    let dir = TempDir::new("conc-page");
+    let page = |s: &mut Session| {
+        // long enough for the readers to ask while it is computed
+        let slow = "SUMX(GENERATESERIES(1, 40), VAR x = [Value] RETURN \
+                    SUMX(Sales, MOD(Sales[Amount] * x, 7) * LEN(Sales[Store])))";
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Sales", "name": "Slow", "expression": slow}),
+        );
+        run(s, "page.add", json!({"display_name": "P"}));
+        for (i, value) in ["Sales[Slow]", "Sum(Sales[Qty])", "Max(Sales[Qty])"]
+            .iter()
+            .enumerate()
+        {
+            run(
+                s,
+                "visual.add",
+                json!({"page": "P", "visual_type": "tableEx", "x": 0, "y": 100 * i, "width": 200, "height": 90,
+                       "force": true, "fields": [{"role": "Values", "field": "Sales[Color]"},
+                                  {"role": "Values", "field": value}]}),
+            );
+        }
+    };
+    // (all of its data in one snapshot, however slow the machine)
+    let whole = crate::SnapshotLimits {
+        data_budget_ms: 600_000,
+        ..crate::SnapshotLimits::default()
+    };
+    let data = |s: &Session| {
+        let snap = s.snapshot_view_with(&crate::Interactions::default(), &whole);
+        let pages = snap.pointer("/report/pages").and_then(Value::as_array).unwrap();
+        let page = pages.iter().find(|p| p["display_name"] == "P").unwrap();
+        let visuals = page["visuals"].as_array().unwrap().iter();
+        visuals.map(|v| v["data"].clone()).collect::<Vec<_>>()
+    };
+    let mut alone = open(&dir);
+    page(&mut alone);
+    let expected = data(&alone);
+    assert_eq!(expected.len(), 3);
+    assert!(expected.iter().all(|d| d["status"] == "ok"), "{expected:?}");
+    let questions = alone.preview.turns();
+
+    let mut s = open(&dir);
+    page(&mut s);
+    // the model open already: they ask at the same time instead of waiting for its opening
+    shared(&s, QUERIES[0]).unwrap();
+    let together = std::sync::Barrier::new(8);
+    let read = || {
+        together.wait();
+        data(&s)
+    };
+    std::thread::scope(|sc| {
+        let readers: Vec<_> = (0..8).map(|_| sc.spawn(read)).collect();
+        for r in readers {
+            assert_eq!(r.join().unwrap(), expected);
+        }
+    });
+    assert_eq!(s.preview.turns(), questions, "each visual once for eight readers");
+
+    let hold = Gate::new("hold3", usize::MAX);
+    std::thread::scope(|sc| {
+        let holder = sc.spawn(|| shared(&s, &format!("{} // gate:hold3", QUERIES[0])));
+        while hold.arrived() == 0 {
+            std::thread::yield_now();
+        }
+        let forks = s.preview.fork_counters().0;
+        assert_eq!(data(&s), expected);
+        assert_eq!(
+            s.preview.fork_counters().0,
+            forks,
+            "no evaluation state was needed"
+        );
+        hold.open();
+        holder.join().unwrap().unwrap();
+    });
+    remove(&hold);
+}
+
 /// The cancel flag of one shared run stops that run only.
 #[test]
 fn cancelling_one_read_leaves_the_others() {

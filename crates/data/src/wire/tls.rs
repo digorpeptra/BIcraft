@@ -1,6 +1,7 @@
 //! TLS of the wire-protocol SQL connectors (feature `tls`): rustls with aws-lc-rs, without an async
 //! runtime or OpenSSL. The server certificate is checked against the bundled Mozilla roots
-//! (`webpki-roots`) and the connector's extra roots, for the host name of the server; trusting
+//! (`webpki-roots`), the system's and the organization's own ([`bicraft_env::authority`]) and the
+//! connector's extra roots, for the host name of the server; trusting
 //! any certificate skips that check (a self-signed certificate) while still checking the
 //! handshake's signatures. Each connector names itself and its environment variables in the
 //! errors through a [`Product`].
@@ -10,6 +11,7 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+use bicraft_env::authority;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -34,11 +36,24 @@ impl Product {
     /// A failed TLS connection, with the settings that accept a self-signed certificate.
     pub fn tls_error(&self, e: &rustls::Error) -> ConnectError {
         let (name, env) = (self.name, self.env);
+        let own = authority::CA_FILE;
+        if authority::self_signed(e) {
+            return ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "{name}: the TLS connection failed: the server signed its certificate itself. Get that \
+                     certificate's file (PEM) from the server's administrator and name it in {env}_CA_FILE \
+                     ({own} for every source), or add it to this system's trusted certificates; \
+                     {env}_TRUST_SERVER_CERTIFICATE=1 connects without checking who the server is"
+                ),
+            );
+        }
         ConnectError::new(
             ConnectErrorKind::Network,
             format!(
                 "{name}: the TLS connection failed ({e}); a server with a self-signed certificate \
-                 needs its CA ({env}_CA_FILE) or {env}_TRUST_SERVER_CERTIFICATE=1"
+                 needs its CA ({env}_CA_FILE, or {own} for every source) or \
+                 {env}_TRUST_SERVER_CERTIFICATE=1"
             ),
         )
     }
@@ -50,31 +65,27 @@ impl Product {
         extra_roots: &[Vec<u8>],
         trust_any: bool,
     ) -> Result<Arc<ClientConfig>, ConnectError> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| self.tls_error(&e))?;
-        let config = if trust_any {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(TrustAny(
-                    provider.signature_verification_algorithms,
-                )))
-                .with_no_client_auth()
-        } else {
-            let mut roots = RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
+        if !trust_any {
+            let mut own = RootCertStore::empty();
             for der in extra_roots {
-                roots.add(CertificateDer::from(der.clone())).map_err(|e| {
+                own.add(CertificateDer::from(der.clone())).map_err(|e| {
                     ConnectError::new(
                         ConnectErrorKind::Unsupported,
                         format!("{} CA certificate: {e}", self.name),
                     )
                 })?;
             }
-            builder.with_root_certificates(roots).with_no_client_auth()
-        };
+            return authority::client_config(extra_roots).map_err(|e| {
+                ConnectError::new(ConnectErrorKind::Unsupported, format!("{}: {e}", self.name))
+            });
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| self.tls_error(&e))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TrustAny(provider.signature_verification_algorithms)))
+            .with_no_client_auth();
         Ok(Arc::new(config))
     }
 
@@ -193,7 +204,7 @@ pub fn pem_certificates(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(text)
         .map(|c| c.map(|c| c.as_ref().to_vec()))
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("not a PEM certificate file ({e:?})"))?;
+        .map_err(|_| "not a PEM certificate file, or a damaged one".to_string())?;
     if certs.is_empty() {
         return Err("no certificate in the file".into());
     }

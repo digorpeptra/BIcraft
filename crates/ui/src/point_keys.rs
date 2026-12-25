@@ -116,6 +116,19 @@ fn what(t: &Target) -> Vec<String> {
     t.tip_head.iter().cloned().chain(rows).collect()
 }
 
+/// `t`, point `i` of table or matrix `visual`, with its own cell before the rest of its row: a row
+/// has a point per category, which would all read alike.
+fn cell_first(app: &App, visual: &str, i: usize, t: &Target) -> Target {
+    let mut t = t.clone();
+    if let Some(own) = crate::cell_select::focused_text(app, visual, i)
+        && let Some(at) = t.tip.iter().position(|row| *row == own)
+    {
+        let own = t.tip.remove(at);
+        t.tip.insert(0, own);
+    }
+    t
+}
+
 /// What a screen reader is told of `t`, point `i` of `n`: the rows of its tooltip and its place.
 fn spoken(l: Lang, t: &Target, i: usize, n: usize) -> String {
     let what = what(t);
@@ -192,7 +205,7 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
             }
             let list = targets(app, &visual);
             if let Some(t) = list.first() {
-                app.status = spoken(app.lang, t, 0, list.len());
+                app.status = spoken(app.lang, &cell_first(app, &visual, 0, t), 0, list.len());
                 set_focus(&ctx, Some((visual, 0)));
                 ctx.request_repaint();
             } else {
@@ -263,7 +276,7 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     if to != at
         && let Some(t) = list.get(to)
     {
-        app.status = spoken(app.lang, t, to, n);
+        app.status = spoken(app.lang, &cell_first(app, &visual, to, t), to, n);
     }
     if to != at || taken {
         set_focus(&ctx, Some((visual, to)));

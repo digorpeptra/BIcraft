@@ -6,46 +6,47 @@
 //! (`bicraft_pbix::fresh`); then the structural save of `crate::pbix_struct` adds every table
 //! with its data, exactly as when tables are added to an existing PBIX: M partitions run in
 //! bicraft's Power Query evaluator (files only under the session's `data_root`), DAX literal
-//! and calculated tables and calculated columns in the DAX evaluator. A table whose source
+//! and calculated tables and calculated columns in the DAX evaluator. The rows a project keeps from
+//! its last refresh (`crate::refresh`) are written as they are. A table whose source
 //! bicraft cannot run (an external connector: SQL, web, …) is refused with its name, unless
 //! `empty_tables` asks for it to be written without rows (Desktop fills it on the next refresh).
 //! See `docs/formats/datamodel-fresh.md`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use bicraft_model::{Column, DataType, SemanticModel, Table};
-use bicraft_opc::Package;
+use bicraft_opc::Part;
 
 /// The `DataModel` part of `model`, built from scratch. `root`: the folder Power Query sources
-/// may read. `empty_tables`: write the tables whose source bicraft cannot run without rows
+/// may read. `kept`: the rows a project keeps from its last refresh, written as they are.
+/// `empty_tables`: write the tables whose source bicraft cannot run without rows
 /// instead of refusing them; their names are returned (with the DirectQuery tables), in model
 /// order.
 pub(crate) fn data_model(
     model: &SemanticModel,
     root: Option<&Path>,
+    kept: Option<Arc<crate::kept_rows::Kept>>,
     empty_tables: bool,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     let model = bicraft_pbix::fresh::with_model_name(model);
     // a DirectQuery table holds no imported rows: it is always written without them
     let (write, direct) = without_rows(&model);
     let now = filetime_now()?;
-    let empty = bicraft_pbix::fresh::empty_data_model_at(&model, now)
+    // the default measure is named once the tables are there, by the save below
+    let mut first = model.clone();
+    first.extra.shift_remove("defaultMeasure");
+    let empty = bicraft_pbix::fresh::empty_data_model_at(&first, now)
         .map_err(|e| format!("the new DataModel cannot be written: {e}"))?;
-    let mut package = Package::default();
-    package.put(bicraft_pbix::DATA_MODEL, empty, true);
+    let empty = Part::new(bicraft_pbix::DATA_MODEL, empty, true);
     // a source that cannot run is found by running it, as the table is written: its query stays
     let unrun = std::sync::Mutex::new(Vec::new());
     let ld = crate::pbix_struct::Load {
         emptied: empty_tables.then_some(&unrun),
+        kept,
         ..crate::pbix_struct::Load::files(root)
     };
-    let mut built = crate::pbix_struct::write_model_with(&package, &write, &ld)?;
-    let mut part = built
-        .parts
-        .iter_mut()
-        .find(|p| p.name.eq_ignore_ascii_case(bicraft_pbix::DATA_MODEL))
-        .map(|p| std::mem::take(&mut p.data))
-        .ok_or("internal error: the built package has no DataModel")?;
+    let mut part = crate::pbix_struct::written_part(&empty, &write, &ld)?;
     if !direct.is_empty() {
         part = restore_queries(&part, &model, &direct)?;
     }
@@ -62,7 +63,7 @@ pub(crate) fn data_model(
 }
 
 /// Windows FILETIME ticks now.
-fn filetime_now() -> Result<i64, String> {
+pub(crate) fn filetime_now() -> Result<i64, String> {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "the system clock is before 1970".to_string())?;
@@ -85,10 +86,6 @@ fn m_type(t: DataType) -> &'static str {
     }
 }
 
-fn m_name(name: &str) -> String {
-    format!("#\"{}\"", name.replace('"', "\"\""))
-}
-
 /// An empty, typed `#table` with the data columns of `t` (by source column).
 pub(crate) fn empty_table_query(t: &Table) -> String {
     let cols: Vec<String> = t
@@ -97,7 +94,11 @@ pub(crate) fn empty_table_query(t: &Table) -> String {
         .filter(|c: &&Column| c.expression.is_none())
         .map(|c| {
             let name = c.source_column.as_deref().unwrap_or(&c.name);
-            format!("{} = {}", m_name(name), m_type(c.data_type))
+            format!(
+                "{} = {}",
+                bicraft_mlang::quoted_identifier(name),
+                m_type(c.data_type)
+            )
         })
         .collect();
     format!("#table(type table [{}], {{}})", cols.join(", "))

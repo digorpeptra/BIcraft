@@ -10,17 +10,18 @@
 use serde_json::{Value, json};
 
 use super::table::{
-    BAR, Scroll, heading, line_of, names_in, opts_of, scroll_bar, value_text_as, whole, zone,
+    BAR, Scroll, anchored, heading, line_of, names_in, opts_of, scroll_bar, value_text_as, whole, zone,
 };
 use super::{
-    Out, PAD, est, fit, grid_line, line, look_of, opt_bool, opt_color, opt_num, options_of, rect, text_in,
+    GRID_STYLES, Out, PAD, est, fit, grid_line, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
+    options_of, rect, styled_line, text_in,
 };
 use crate::inks::Ink;
 use crate::look::{mix, text_w};
-use crate::spec::{Prim, dressed, r2};
+use crate::spec::{Prim, TextOpts, dressed, r2};
 
 /// Most rows, columns, levels and values read.
-pub const MAX_ROWS: usize = 30_000;
+pub use crate::cuts::MAX_ROWS;
 pub const MAX_COLS: usize = 1000;
 pub const MAX_LEVELS: usize = 8;
 pub const MAX_VALUES: usize = 32;
@@ -35,6 +36,8 @@ const BUTTON: f64 = 16.0;
 /// The narrowest and widest automatic column.
 const COL_MIN: f64 = 44.0;
 const COL_MAX: f64 = 220.0;
+/// Where a header or a value stands in its column.
+const ALIGNS: &[&str] = &["auto", "start", "center", "end"];
 
 /// A column: its members' names from the top level (a total's last is its name), each one's own
 /// number, and its value's index.
@@ -104,7 +107,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .map(col_of)
         .collect();
     let n = body.len().min(MAX_ROWS);
-    if !(w >= 24.0 && h >= 24.0 && w.is_finite() && h.is_finite()) || n + cols.len() == 0 {
+    out.cuts.add(
+        "Columns not drawn: {0}",
+        whole(input.get("colsLeft"), 1_000_000_000, 0),
+    );
+    if !(w >= 24.0 && h >= 24.0 && w.is_finite() && h.is_finite()) {
+        return out;
+    }
+    if n == 0 {
+        out.cuts.nothing(false);
         return out;
     }
     let k = look_of(input);
@@ -148,7 +159,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .collect();
     let buttons = measured.iter().any(|r| !r.state.is_empty());
     // where a row's name starts
-    let inset = |r: &Row<'_>| 4.0 + r.depth as f64 * STEP + if buttons { BUTTON } else { 0.0 };
+    let step = opt_num(o, "rowIndent", 0.0, 60.0, STEP);
+    let inset = |r: &Row<'_>| 4.0 + r.depth as f64 * step + if buttons { BUTTON } else { 0.0 };
     let row_name = line_of(input.get("rowName").and_then(Value::as_str).unwrap_or(""), 200);
     let inner = x1 - x0;
     let mut hw = opt_num(o, "rowHeadWidth", 0.0, 2000.0, 0.0);
@@ -224,8 +236,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let right = x.max(x0 + hw);
     let from = whole(input.get("first"), TOTAL, 0).min(m.saturating_sub(vis));
-    let back = |out: &mut Out, y: f64, bh: f64, fill: &str| {
-        let mut p = rect(x0, y, right - x0, bh, fill, 1.0);
+    let back = |out: &mut Out, (xa, xb): (f64, f64), y: f64, bh: f64, fill: &str| {
+        let mut p = rect(xa, y, xb - xa, bh, fill, 1.0);
         if let Prim::Rect { deco, .. } = &mut p {
             deco.role = "band";
         }
@@ -234,7 +246,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let soft = mix(&k.surface, k.label, 0.06);
     let axis = opt_color(o, "axisColor", k.axis);
     // the column headers: a member over all its columns in view
-    back(&mut out, top, y0 - top, &opt_color(o, "colHeadFill", &soft));
+    let head_align = opt_enum(o, "colHeadAlign", ALIGNS, "auto");
+    let value_align = opt_enum(o, "valueAlign", ALIGNS, "auto");
+    let all = (x0, right);
+    back(&mut out, all, top, y0 - top, &opt_color(o, "colHeadFill", &soft));
     let corner = fit(&row_name, cs, hw - 8.0);
     if !corner.is_empty() {
         out.prims.push(dressed(
@@ -277,11 +292,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 let s = fit(label, cs, xb - xa - 12.0);
                 let mut more = Vec::new();
                 if !s.is_empty() {
-                    let (x, a) = if j - i > 1 {
-                        ((xa + xb) / 2.0, "middle")
-                    } else {
-                        (xb - 8.0, "end")
+                    let align = match head_align {
+                        "auto" if j - i > 1 => "center",
+                        "auto" => "end",
+                        a => a,
                     };
+                    let (x, a) = anchored(align, xa + 8.0, xb - 8.0);
                     more.push(out.prims.len());
                     out.prims.push(dressed(
                         text_w(x, y + head_h / 2.0, s, cs, k.label, a, 0.0, 600),
@@ -304,12 +320,37 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out.prims.push(line(x0, y0, right, y0, &axis, 1.0));
     let bands = opt_bool(o, "bands", false);
     let total_fill = opt_color(o, "totalFill", &soft);
+    let band_fill = opt_color(o, "bandColor", &soft);
+    let row_fill = opt_color(o, "rowHeadFill", "");
+    let value_fill = opt_color(o, "valueFill", "");
+    let total_ink = opt_color(o, "totalColor", "");
+    // a total's text in the totals' colour, when one is set
+    let totalled = |p: Prim, t: &TextOpts, total: bool| {
+        let mut p = dressed(p, t);
+        if total
+            && !total_ink.is_empty()
+            && let Prim::Text { fill, .. } = &mut p
+        {
+            fill.clone_from(&total_ink);
+        }
+        p
+    };
     let draw = |out: &mut Out, r: &Row<'_>, at: usize, y: f64| {
         let strong = r.total || r.state == "open";
         if r.total {
-            back(out, y, row_h, &total_fill);
-        } else if bands && at % 2 == 1 {
-            back(out, y, row_h, &soft);
+            back(out, all, y, row_h, &total_fill);
+        } else {
+            if !row_fill.is_empty() && hw > 0.0 {
+                back(out, (x0, x0 + hw), y, row_h, &row_fill);
+            }
+            // a shaded row is one across, a colour of the values or of the row names its own part's
+            let banded = bands && at % 2 == 1;
+            let shade = if banded { &band_fill } else { &value_fill };
+            if !shade.is_empty() {
+                let whole = banded && row_fill.is_empty();
+                let from = if whole { x0 } else { x0 + hw };
+                back(out, (from, right), y, row_h, shade);
+            }
         }
         let cy = y + row_h / 2.0;
         if hw > 0.0 {
@@ -320,17 +361,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if !s.is_empty() {
                 let weight = if strong { 600 } else { 400 };
                 more.push(out.prims.len());
-                out.prims.push(dressed(
-                    text_w(x0 + inset(r), cy, s, rs, k.label, "start", 0.0, weight),
-                    &rt,
-                ));
+                let name = text_w(x0 + inset(r), cy, s, rs, k.label, "start", 0.0, weight);
+                out.prims.push(totalled(name, &rt, r.total));
             }
             let what = |part: &str, more: Vec<usize>| {
                 json!({"with": more, "part": part, "r": at, "c": -1, "level": r.depth, "state": r.state,
                        "label": r.label})
             };
             out.hit_at(at as i64, z, what("row", more));
-            let bx = x0 + 4.0 + r.depth as f64 * STEP;
+            let bx = x0 + 4.0 + r.depth as f64 * step;
             if !r.state.is_empty() && bx + BUTTON <= x0 + hw {
                 let b = out.prims.len();
                 out.prims.push(zone(bx - 2.0, cy - BUTTON / 2.0, BUTTON, BUTTON));
@@ -355,15 +394,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
             let z = out.prims.len();
             out.prims.push(zone(*x, y, *cw, row_h));
-            let weight = if strong || col.ids.contains(&TOTAL) {
-                600
-            } else {
-                400
-            };
-            out.prims.push(dressed(
-                text_w(x + cw - 8.0, cy, s, vs, k.label, "end", 0.0, weight),
-                &vt,
-            ));
+            let summed = col.ids.contains(&TOTAL);
+            let weight = if strong || summed { 600 } else { 400 };
+            let align = if value_align == "auto" { "end" } else { value_align };
+            let (vx, va) = anchored(align, x + 8.0, x + cw - 8.0);
+            let value = text_w(vx, cy, s, vs, k.label, va, 0.0, weight);
+            out.prims.push(totalled(value, &vt, r.total || summed));
             out.hit_at(
                 at as i64,
                 z,
@@ -382,6 +418,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     {
         draw(&mut out, r, m, foot);
         out.prims.push(line(x0, foot, right, foot, &axis, 1.0));
+    }
+    if opt_bool(o, "verticalShow", false) {
+        // between the row names and the values, and between two columns
+        let end = foot
+            + if pinned && foot + row_h <= y1 + 0.01 {
+                row_h
+            } else {
+                0.0
+            };
+        let c = opt_color(o, "gridColor", k.grid);
+        let width = opt_num(o, "gridWidth", 0.5, 10.0, 1.0);
+        let style = opt_enum(o, "gridStyle", GRID_STYLES, "solid");
+        for (_, _, x, _) in &view {
+            styled_line(&mut out.prims, (*x, y0), (*x, end), &c, width, style);
+        }
     }
     let area = [0.0, top, w, y1 - top];
     if down && vis > 0 {

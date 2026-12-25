@@ -67,7 +67,7 @@ fn shop() -> Session {
         ),
         (
             "measure.add",
-            json!({"table": "Sales", "name": "Hard", "expression": "RAND()"}),
+            json!({"table": "Sales", "name": "Hard", "expression": "USEROBJECTID()"}),
         ),
         (
             "relationship.add",
@@ -210,7 +210,11 @@ fn column_only_visuals_list_distinct_values() {
         "slicer",
         json!([{"role": "Values", "field": "Product[Category]"}]),
     );
-    assert_eq!(rows(&data(&s, &v)), vec![json!(["Toys"]), json!(["Wheels"])]);
+    // Kite, sold, has no product row: a slicer offers it as its blank item
+    assert_eq!(
+        rows(&data(&s, &v)),
+        vec![json!([null]), json!(["Toys"]), json!(["Wheels"])]
+    );
 }
 
 #[test]
@@ -219,7 +223,7 @@ fn unsupported_measures_and_missing_data() {
     let hard = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Hard]"}]));
     let d = data(&s, &hard);
     assert_eq!(d["status"], "unsupported", "{d}");
-    assert!(d["reason"].as_str().unwrap().contains("RAND"), "{d}");
+    assert!(d["reason"].as_str().unwrap().contains("USEROBJECTID"), "{d}");
 
     // a table without a partition has no data
     run(&mut s, "table.add", json!({"name": "Empty"}));
@@ -288,6 +292,7 @@ fn zero_budget_computes_nothing_new() {
 
 #[test]
 fn blank_arithmetic_follows_dax() {
+    let eval = |ir: &Ir, leaves: &[Out], kinds: &[super::currency::Kind]| eval(ir, leaves, kinds).unwrap();
     let leaf = |i| Box::new(Ir::Leaf(i));
     let v = [Out::Blank, Out::Num(4.0)];
     assert_eq!(eval(&Ir::Bin(Op::Add, leaf(0), leaf(1)), &v, &[]), Out::Num(4.0));
@@ -309,6 +314,7 @@ fn blank_arithmetic_follows_dax() {
 #[test]
 fn currency_kinds_round_fast_path_results() {
     use super::currency::Kind;
+    let eval = |ir: &Ir, leaves: &[Out], kinds: &[super::currency::Kind]| eval(ir, leaves, kinds).unwrap();
     let leaf = |i| Box::new(Ir::Leaf(i));
     // SUM of a Currency column (37.5005) and a row count (4)
     let v = [Out::Num(37.5005), Out::Num(4.0), Out::Blank];
@@ -393,6 +399,44 @@ fn a_top_n_filter_beside_a_condition_keeps_its_rows() {
         rows(&d),
         vec![json!(["Bike", 150.5]), json!(["Car", 1000])],
         "{d}"
+    );
+}
+
+/// A top N filter over more values than are evaluated one by one (20,000): it was left out, with a
+/// note, and every row shown. By a measure of several aggregations, by an aggregation, the lowest
+/// too, ties at the last place kept.
+#[test]
+fn a_top_n_filter_ranks_more_values_than_are_evaluated_one_by_one() {
+    let mut s = shop();
+    let many = "SELECTCOLUMNS(GENERATESERIES(1, 30000), \"Key\", [Value], \"Amount\", INT(ABS([Value] - 20000) / 2))";
+    run(&mut s, "table.import", json!({"name": "Many", "dax": many}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Many", "name": "Ratio", "expression": "DIVIDE(SUM(Many[Amount]), COUNTROWS(Many))"}),
+    );
+    let by = |s: &mut Session, filter: Value| {
+        let v = add_visual(s, "tableEx", json!([{"role": "Values", "field": "Many[Key]"}]));
+        let mut p = json!({"page": "Main", "visual": v, "field": "Many[Key]"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(filter.as_object().unwrap().clone());
+        run(s, "visual.filter", p);
+        let d = data(s, &v);
+        assert!(d["filters_ignored_reason"].is_null(), "{d}");
+        rows(&d)
+            .iter()
+            .map(|r| r[0].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    // amounts 9999 at 1 and 2, then 9998 at 3 and 4: the third place is tied
+    for measure in ["[Ratio]", "Sum(Many[Amount])"] {
+        assert_eq!(by(&mut s, json!({"top": 3, "by": measure})), [1, 2, 3, 4]);
+    }
+    // 0 at 19999, 20000 and 20001
+    assert_eq!(
+        by(&mut s, json!({"top": 2, "by": "[Ratio]", "direction": "bottom"})),
+        [19_999, 20_000, 20_001]
     );
 }
 
@@ -919,5 +963,108 @@ fn one_series_data_colours_colour_the_measure_on_a_numeric_axis() {
     assert!(
         fills.iter().all(|(_, c)| *c == 1),
         "the fills are on the axis column: {d}"
+    );
+}
+
+/// `USERCULTURE()` is the language the reader chose, in a visual whose answer is kept too; what is
+/// computed for every reader, a role's rows or a calculated table, has none (G442).
+#[test]
+fn the_culture_of_the_reader_follows_the_language_chosen() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Hello",
+               "expression": "SWITCH(LEFT(USERCULTURE(), 2), \"fr\", \"Bonjour\", \"Hello\")"}),
+    );
+    let v = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Hello]"}]));
+    for (tag, word) in [
+        ("en-US", "Hello"),
+        ("fr-CA", "Bonjour"),
+        ("de-DE", "Hello"),
+        ("fr-CA", "Bonjour"),
+    ] {
+        run(&mut s, "view.set_language", json!({"ui_language": tag}));
+        assert_eq!(rows(&data(&s, &v)), vec![json!([word])], "{tag}");
+        let r = run(
+            &mut s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"c\", USERCULTURE())"}),
+        );
+        assert_eq!(r["results"][0]["rows"][0]["[c]"], tag);
+    }
+    // a call of its own language, whose answer is not the session's
+    {
+        let _fr = crate::call_scope::view(Some(crate::UiLanguage::parse("en-GB").unwrap()), None, None);
+        assert_eq!(rows(&data(&s, &v)), vec![json!(["Hello"])]);
+    }
+    assert_eq!(rows(&data(&s, &v)), vec![json!(["Bonjour"])]);
+    // the language of the translations shown is the reader's first
+    {
+        let _de = crate::call_scope::view(None, Some(Some("de-DE".into())), None);
+        assert_eq!(rows(&data(&s, &v)), vec![json!(["Hello"])]);
+    }
+    // a language without a country is not a locale
+    run(&mut s, "view.set_language", json!({"ui_language": "fr"}));
+    let d = data(&s, &v);
+    assert_eq!(d["status"], "unsupported", "{d}");
+    assert!(d["reason"].as_str().unwrap().contains("fr-FR"), "{d}");
+    run(&mut s, "view.set_language", json!({"ui_language": "fr-FR"}));
+
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Words", "partition": {"source_type": "calculated", "expression": "{USERCULTURE()}"}}),
+    );
+    let e = s
+        .execute("dax.evaluate", &json!({"query": "EVALUATE Words"}))
+        .unwrap_err();
+    assert!(e.contains("calculated table"), "{e}");
+    run(&mut s, "role.add", json!({"name": "French"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "French", "table": "Sales", "filter_expression": "LEFT(USERCULTURE(), 2) = \"fr\""}),
+    );
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "view_as", "roles": ["French"]}),
+    );
+    let e = s
+        .execute(
+            "dax.evaluate",
+            &json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(Sales))"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("row filter"), "{e}");
+}
+
+/// What a table is when a call leaves it out, or takes away its filters: a calculated column's own, and
+/// not told where the blank row of a sale without a product would be one of its rows (G442).
+#[test]
+fn a_table_left_out_is_the_columns_own_and_a_doubtful_row_is_refused() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Product", "name": "Of", "expression": "COUNTROWS()"}),
+    );
+    let mut ask = |x: &str| {
+        s.execute(
+            "dax.evaluate",
+            &json!({"query": format!("EVALUATE ROW(\"v\", {x})")}),
+        )
+        .map(|r| r["results"][0]["rows"][0]["[v]"].clone())
+    };
+    let n = ask("COUNTROWS(Product)").unwrap();
+    assert_eq!(ask("MAX(Product[Of])").unwrap(), n);
+    assert!(ask("COUNTROWS()").unwrap_err().contains("without a table"));
+    // the blank row is left by no filter, and not by one on the column kept
+    let kept = "COUNTROWS(ALLEXCEPT(Product, Product[Category]))";
+    assert!(ask(kept).unwrap_err().contains("blank row"));
+    assert_eq!(
+        ask(&format!("CALCULATE({kept}, Product[Category] = \"Toys\")")).unwrap(),
+        ask("CALCULATE(COUNTROWS(Product), Product[Category] = \"Toys\")").unwrap()
     );
 }

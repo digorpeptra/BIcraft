@@ -151,9 +151,14 @@ impl TextOrder {
     /// order of [`TextOrder::compare`].
     pub fn sort_key(self, s: &str) -> Vec<u8> {
         let mut out = Vec::new();
-        self.collation.sort_bytes(s, &mut out);
-        push_code_units(s, &mut out);
+        self.sort_key_into(s, &mut out);
         out
+    }
+
+    /// Appends the [`TextOrder::sort_key`] of `s` to `out`: the keys of many texts are made in one buffer.
+    pub fn sort_key_into(self, s: &str, out: &mut Vec<u8>) {
+        self.collation.sort_bytes(s, out);
+        push_code_units(s, out);
     }
 
     /// [`TextOrder::sort_key`] without its last two levels: the order of
@@ -166,6 +171,10 @@ impl TextOrder {
 
     /// Orders two texts as a stored column sorts them in Desktop ([`TextOrder::sort_key`]).
     pub fn compare(self, a: &str, b: &str) -> Ordering {
+        // (the rows of a grouping hold one text again and again)
+        if a == b {
+            return Ordering::Equal;
+        }
         if let Some(o) = self.compare_ascii(a, b) {
             return o.then_with(|| a.cmp(b));
         }
@@ -175,7 +184,13 @@ impl TextOrder {
     /// Orders two texts as DAX's `<` does ([`TextOrder::sort_key_without_case`]): case ignored in
     /// any script, a ligature as its letters.
     pub fn compare_without_case(self, a: &str, b: &str) -> Ordering {
-        self.compare_ascii(a, b).unwrap_or_else(|| {
+        if a == b {
+            return Ordering::Equal;
+        }
+        if let Some(o) = self.compare_ascii(a, b) {
+            return o;
+        }
+        self.collation.by_letters(a, b).then_with(|| {
             let key = |s| self.collation.sort_key(s);
             key(a).cmp_without_expansions(&key(b))
         })

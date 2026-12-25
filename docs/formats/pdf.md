@@ -1,10 +1,14 @@
 # PDF files (`Pdf.Tables`, `crates/data/src/pdf/`)
 
-Status (G108, 2026-12-12): `Pdf.Tables` gives each page of an unencrypted PDF file as a row of a
-navigation table, the page's text in rows and columns, then the tables found inside pages
-(`Kind` "Table": ruled grids and aligned text, joined across pages). Nothing here was compared
+Status (G108, 2026-12-12; G440, 2026-12-23): `Pdf.Tables` gives each page of an unencrypted PDF file
+as a row of a navigation table, the page's text in rows and columns, then the tables found inside
+pages (`Kind` "Table": ruled grids and aligned text, joined across pages). Nothing here was compared
 with Desktop: the reader is tested on files BIcraft's tests write and on mutated copies of them
-(the `pdf_read` fuzz smoke test).
+(the `pdf_read` fuzz smoke test and fuzz target). Tried once by hand on 2026-12-23 on 2,076 tables
+drawn at random by our own scripts (ruled wholly or in part, merged cells, stripes, wrapped text,
+no line at all) and printed to PDF by Chromium 159 and ReportLab 5.2.0, files kept out of the
+repository: 2,053 come out cell for cell, against 1,161 before the rules below; most of the others
+have no line and rows too far apart to be sure of.
 
 **Sources.** ISO 32000-1:2008 (*Document management — Portable document format — Part 1:
 PDF 1.7*, as Adobe published it): §7.2–§7.5 (syntax, objects, filters, file structure,
@@ -13,8 +17,16 @@ graphics state), §8.5 (path construction and painting), §8.8–§8.10 (images,
 simple and composite fonts, CMaps, `ToUnicode`), Annex D (the Latin character set and its codes
 in the standard encodings); Adobe's public glyph naming conventions (the `uniXXXX`/`uXXXX`
 forms, suffixes, ligature components); the Microsoft Learn page of `Pdf.Tables` (its syntax,
-its options and their defaults, and the `Name`, `Kind`, `Data` columns of its example). No PDF library's code was read;
-no crate is used beyond `miniz_oxide` (already a dependency) for `FlateDecode`.
+its options, their valid values and their defaults, and the `Name`, `Kind`, `Data` columns of its
+example); Learn's page of the
+[PDF connector](https://learn.microsoft.com/power-query/connectors/pdf) (rows of several lines are to
+be put together by the user, `Table.FillDown` or `Table.Group`). The codes of the `Symbol` and
+`ZapfDingbats` fonts (Annex D.5, D.6) were taken from ReportLab 5.2.0's tables (BSD-3-Clause) and their
+characters from the Adobe Glyph List as fontTools 4.69.1 carries it (BSD-3-Clause); the widths of the
+standard fonts were measured on Liberation Sans and Serif 2.1.5 (SIL OFL 1.1), drawn to the same
+metrics: of 224 codes they agree with ReportLab's but for five signs (`¯`, `±`, `µ`, `·`, `÷`). No PDF
+library's code was read; no crate is used beyond `miniz_oxide` (already a dependency) for
+`FlateDecode`.
 
 ## What is read
 
@@ -24,8 +36,8 @@ no crate is used beyond `miniz_oxide` (already a dependency) for `FlateDecode`.
   `n g obj` headers (a later definition wins) and its last `trailer` (else an xref stream's
   dictionary, else the first `/Type /Catalog`).
 - **Filters.** `FlateDecode` (zlib, or raw deflate when the header is missing; a wrong checksum
-  alone is accepted), its PNG predictors 10–15, `ASCIIHexDecode`, `ASCII85Decode`,
-  `RunLengthDecode`.
+  alone is accepted) and `LZWDecode` (`EarlyChange` 0 and 1), their PNG predictors 10–15 and TIFF
+  predictor 2 (8-bit components), `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`.
 - **Pages.** The page tree in order, with inherited `Resources`; `StartPage` and `EndPage`
   (whole numbers from 1) select pages. `Contents` as one stream or an array of streams.
 - **Text.** The graphics state (`q`, `Q`, `cm`), the text state (`Tc`, `Tw`, `Tz`, `TL`, `Ts`,
@@ -35,17 +47,24 @@ no crate is used beyond `miniz_oxide` (already a dependency) for `FlateDecode`.
   a recognised text layer) is read like any other.
 - **Fonts.** A `ToUnicode` CMap first (code space ranges, `bfchar`, `bfrange` with a string or an
   array). Otherwise simple fonts (`Type1`, `TrueType`, `Type3`, `MMType1`) by their encoding:
-  `StandardEncoding`, `WinAnsiEncoding`, `MacRomanEncoding`, `Differences` by glyph name; a
-  non-symbolic font without an encoding uses `StandardEncoding`. Composite fonts (`Type0`) with
-  `Identity-H` or an embedded CMap (`cidrange`, `cidchar`) split codes by their code space and
-  take widths from `W` and `DW`. A simple font without `Widths` nor `MissingWidth` is given 600
-  units for Courier and 500 for the others (BIcraft's estimate, only used to place text that follows in the same
-  string).
+  `StandardEncoding`, `WinAnsiEncoding`, `MacRomanEncoding`, `Differences` by glyph name (the Latin
+  set, the `Symbol` font's names, the `ff` ligatures); the standard fonts `Symbol` and `ZapfDingbats`
+  by their own encodings; a non-symbolic font without an encoding uses `StandardEncoding`.
+  Composite fonts (`Type0`) with `Identity-H` or an embedded CMap (`cidrange`, `cidchar`) split codes
+  by their code space and take widths from `W` and `DW`. A simple font without `Widths` nor
+  `MissingWidth` (the 14 standard fonts may leave them out, and common libraries do) is given its own
+  widths: Courier's 600, Helvetica's and Times' by character, 500 for what these do not have.
 - **Ruled lines.** Paths built with `m`, `l`, `h` and `re` (curves `c`, `v`, `y` only move the
   current point) and painted by `S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*` give their
   straight horizontal and vertical segments, in user space, at least 2 units long (a thin filled
   rectangle is two lines); `n` (a clipping path) paints nothing. Colours and line widths are not
-  read: a white line counts as a line.
+  read: a white line counts as a line. Lines that continue one another are one.
+- **Which way the page reads.** Each glyph has the direction its text runs in. The page is read in
+  the direction, among the four right angles, that most of its characters run in: a landscape table
+  drawn sideways reads upright, whether or not the page's `Rotate` entry turns it. Text that runs
+  another way (a header turned to save room, a stamp across the page) is kept apart: turned by a
+  right angle inside a ruled cell, it is that cell's text, read in its own direction; elsewhere it is
+  in no table, and closes the page's rows, one row per line.
 
 ## Rows and columns (BIcraft's rules)
 
@@ -65,31 +84,74 @@ The Learn page does not say how a page's text becomes its table; these rules are
 ## Tables in pages (BIcraft's rules)
 
 No public text describes how Power Query finds tables in a page; these rules are BIcraft's own and
-were not compared with Desktop:
+were not compared with Desktop. A table that cannot be found surely is not given: its text is on the
+page's row.
 
-- **Ruled grids first.** Horizontal and vertical lines that cross (within 2 units) form groups;
-  in a group, line positions within 2 units of each other are one edge. A group with at least 3
-  row edges and 3 column edges (two rows and two columns) is a grid, its cells the rectangles
-  between consecutive edges; merged cells are not recognised, so their text lands in the grid
-  cell containing it. Each glyph goes to the cell containing its middle (horizontally the middle
-  of its advance, vertically its baseline plus 0.3 of its font size); a cell's text is its words
-  in reading order, joined by spaces, an empty cell null. A grid without text is not a table. The
-  text placed in a grid is not used again below.
-- **Then aligned text.** The rest of the page's text in rows and cells (the rules above) gives
-  blocks of consecutive rows at most 2.5 font sizes apart. A block starts at a row of two cells or
-  more, whose cells are its first column bands. A row of several cells continues it when each
-  cell overlaps at most one band and no two cells overlap the same band; bands widen to the cells,
-  a cell beside every band starts a new one, and bands must not come to overlap. A row of one
-  cell continues it when the cell overlaps exactly one band, but such rows at the block's end are
-  left out. A block of at least two rows and two bands is a table, its cells placed in the bands
-  as on the page table. A title or a paragraph line that crosses two bands ends a block.
+### Ruled grids
+
+- **The grid.** Horizontal and vertical lines that cross (within 2 units) form a group, with the
+  horizontal lines that go on above or below them, as long as they are, one line of text apart. In a
+  group, line positions within 2 units of each other are one edge; where at least half of the lines
+  across run 4 units or more past the outermost line (a table with inner borders only), their ends are
+  an edge too. The cells are the rectangles between consecutive edges. A side of a cell is *drawn*
+  when lines cover at least half of it.
+- **Main and short edges.** An edge drawn along at least half of the grid is a main one, and so is
+  every edge of a grid ruled throughout (at least 70 % of the sides between its cells are drawn).
+  The others are short: a line under the header only, above a total, the side of a bar.
+- **`EnforceBorderLines = true`**: lines are cell boundaries, and nothing else is. Cells with no line
+  between them are one merged cell.
+- **`EnforceBorderLines = false`**, the default: lines are one hint among others.
+  - *Merged cells.* Where a main edge is not drawn, the cells on both sides are merged. Two texts at
+    least one font size apart on one line of such a cell keep their columns (a total's row without
+    vertical lines), and lines of text as far apart as the rows keep their rows.
+  - *Short edges* cut the whole table. A run of words that crosses one stays whole, in the first
+    column it touches.
+  - *Columns the lines leave out.* A ruled column whose cells each hold one line of text is cut into
+    the columns these lines up in (the rule of aligned text below, over at least two lines, which are
+    at least half of them; a header over them all is let through).
+  - *Rows the lines leave out.* A ruled row is cut into its lines of text when these are records: a
+    column holds only numbers (a digit, no letter), one per line, at least three, starting on the
+    row's first line or found on at least half of its lines, and the first column with text has text
+    beside each. In a grid of at most three rows, two lines are enough when every column with text has
+    it on both. Another line of the row (a description that wraps) is a row of its own, as Learn's
+    page of the connector expects.
+  - *Rows outside the lines.* Where vertical lines are missing from at least 30 % of the rows (stripes
+    under every other row, boxes around the header only), the line of text just above the grid and the
+    one just below, at most a row's height away, are rows of it when their cells are in different
+    columns.
+- **Merged cells** put their text in their first cell (top left), the others null, so
+  `Table.FillDown` completes a group's rows wherever its label is drawn.
+- **Text in cells.** A glyph goes to the cell containing its middle (horizontally the middle of its
+  advance, vertically its baseline plus 0.3 of its font size); a cell's text is its words in reading
+  order, joined by spaces, an empty cell null. The text placed in a grid is not used again below.
+- **Not a table**: fewer than two rows or two columns, no text, more than 65,536 cells, text in at
+  most half of the columns. Nor is a grid in which at most half of the rows with text have it in two
+  columns or more (the labels of a chart, of a diagram), unless it has no short edge and one column
+  has text in more than half of these rows (a form left blank); with short edges, more than half of all
+  rows must have text too.
+
+### Aligned text
+
+The rest of the page's text in rows and cells (the rules above) gives blocks of consecutive rows at
+most 2.5 font sizes apart, or 6 when one horizontal line (or two within 4 units) runs between them
+along both. A block starts at a row of two cells or more, whose cells are its first column bands. A
+row of several cells continues it when each cell overlaps at most one band and no two cells overlap
+the same band; bands widen to the cells, a cell beside every band starts a new one, and bands must
+not come to overlap. A row of one cell continues it when the cell overlaps exactly one band, but such
+rows at the block's end are left out. A block of at least two rows and two bands is a table, its
+cells placed in the bands as on the page table. A title or a paragraph line that crosses two bands
+ends a block. Text set in columns, as in a newspaper, is not a table: more than half of the block's
+cells are at least five words that fill 70 % of their column.
+
+### Columns and pages
+
 - **Columns** are `Column1`, `Column2`, … of nullable text; the first row is not promoted to
   column names (the Learn page says nothing of headers; `Table.PromoteHeaders` does it).
 - **Across pages** (`MultiPageTables`, true by default as the Learn page says): a page's first
   table continues the previous page's last table when both have as many columns and each column
   overlaps the other's; its first row is dropped when it equals the table's first row (a header
-  printed again on each page). A table needs two rows on each page to be found, so a single row
-  carried over to the next page is not joined.
+  printed again on each page). A single ruled row above everything else found on a page continues
+  the previous page's last table when its column edges are the same (within 2 units).
 
 ## The result
 
@@ -125,43 +187,37 @@ BIcraft's choice: **not compared with Desktop's PDF Navigator**.
 
 - **Encrypted files** (a trailer `/Encrypt`), even with an empty password: the whole call is
   refused.
-- **Options.** `StartPage`, `EndPage` and `MultiPageTables` (a logical) are honoured;
-  `EnforceBorderLines = true` is accepted, since ruled lines are always cell boundaries here.
+- **Options.** `StartPage`, `EndPage`, `MultiPageTables` and `EnforceBorderLines` are honoured.
   `Implementation = "1.3"`, the version Power BI Desktop's navigator writes, is accepted so that
   Desktop's queries run: BIcraft's own detection stands in for it, and its tables may differ from
   Desktop's (not compared; M results carry no warning, so this note is the only place that says
-  so). Refused when set: any other `Implementation` (a version of Power Query's own detection,
-  which BIcraft does not have), `EnforceBorderLines = false` (lines as one hint among others, which
-  BIcraft does not do; the Learn page gives false as the default, so BIcraft's default behaves
-  like true), and any other name. `EndPage` before `StartPage`, and a `MultiPageTables` or
-  `EnforceBorderLines` that is not a logical, are errors.
+  so). `"1.2"` and `"1.1"`, the older versions Learn lists, are refused by name: they ask for the
+  results of an older detection of Power Query's, which BIcraft does not have. Any other
+  `Implementation` is an error, and any other option refused by name. `EndPage` before `StartPage`,
+  and a `MultiPageTables` or `EnforceBorderLines` that is not a logical, are errors.
 - **A page whose text cannot be known** gives an error in its `Data` (the other pages still read),
   never text that may be wrong: a composite font without `ToUnicode`, a symbolic font's built-in
-  encoding (`Symbol`, `ZapfDingbats`, an embedded symbolic font without `Encoding`), a glyph name
+  encoding (an embedded font without `Encoding`), `MacExpertEncoding`, a glyph name
   with no known character, an encoding CMap built on another (`usecmap`), vertical writing
   (`Identity-V`, `WMode 1`), a damaged content stream (the text after the damage would be
   lost), a font the page does not define.
 - **A page with images and no text** (a scanned page) gives an error in its `Data`: BIcraft does not
   read text from images.
-- **Filters** `LZWDecode`, the TIFF predictor and the image filters (only image data uses them);
+- **Filters** of images (`DCTDecode`, `CCITTFaxDecode`, `JBIG2Decode`, `JPXDecode`), and `Crypt`;
   a page whose content needs one gives the reason in its `Data`.
 
 ## Caps
 
 Input files are hostile: objects in the cross-reference (2^20), bytes one stream decodes to (the
 evaluator's source size, 256 MB by default) and all streams together (4 times that), objects
-fetched plus content operators (50 million), pages (100 000), characters per page (the
-evaluator's cell size, 1 MB by default), codes per CMap (2^20), nesting of objects (64), of
-reference chains and nested fetches (16), of saved graphics states (256), of form XObjects (12)
-and of the page tree (64). Reaching a cap stops the evaluation with the cap's message. Table
-detection keeps the first 4096 ruled lines of a page (the others are not used), ignores a grid of
-more than 65 536 cells and starts no aligned table of more than 256 columns.
+fetched plus content operators, characters shown and pairs of lines compared (50 million), pages
+(100 000), characters per page (the evaluator's cell size, 1 MB by default), codes per CMap (2^20),
+nesting of objects (64), of reference chains and nested fetches (16), of saved graphics states (256),
+of form XObjects (12) and of the page tree (64), and the evaluation's own deadline (120 s by
+default). Reaching a cap stops the evaluation with the cap's message. A page that draws more than
+65,536 lines, or 4,096 once those that continue one another are joined, gives no ruled table: a grid
+read in part would be a wrong one. No aligned table has more than 256 columns.
 
 ## Left
 
-Merged cells of ruled grids; tables whose rows are not separated by lines nor aligned (text
-wrapped inside an unruled cell is two rows); a single row carried over to the next page;
-`EnforceBorderLines = false`; rotated
-pages (`/Rotate`) and rotated text are placed as drawn, not turned upright; the standard
-security handler's decryption; `LZWDecode`; Type 3 glyph procedures and fonts' own programs
-(their built-in encodings); predefined CJK CMaps' CIDs (widths then fall back to `DW`).
+In [G440](../gaps-open.md#g440-tables-read-from-pdf-files-what-is-left-2026-12-23).

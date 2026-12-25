@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bicraft_data::{Limits, SourceOptions};
 use bicraft_hive::{Credential, Flavor, HiveConnector, Password, Settings, server};
 use serde_json::{Value, json};
 
@@ -273,13 +272,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value, flavor: Flavor) -> Result<
         }
         _ => check_server(flavor, server)?,
     }
-    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, kind)?;
     let nav = bicraft_data::m::navigate::hive_llap;
     let database = database.unwrap_or_default();
     let (items, stopped) = match flavor {
@@ -296,10 +289,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value, flavor: Flavor) -> Result<
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     let mut out = json!({
         "kind": kind,
         "server": server,

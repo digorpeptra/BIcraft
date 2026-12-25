@@ -1036,7 +1036,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
         }
     }
     let pane = &mut app.cmd.dax_query.data;
-    let name = l.t("Search the fields", "Rechercher des champs");
+    let name = l.t("Search the fields", "Rechercher dans les champs");
     ui.add(
         crate::text_box::TextEdit::singleline(&mut pane.search)
             .char_limit(MAX_SEARCH)

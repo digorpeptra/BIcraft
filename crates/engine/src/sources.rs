@@ -11,6 +11,7 @@
 //! regard to case and with `\` and `/` alike, POSIX paths exactly; a root matches whole folder
 //! names only (`C:\data` is not a prefix of `C:\database`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bicraft_data::Limits;
@@ -222,10 +223,12 @@ pub(crate) fn path_under(path: &str, root: &str) -> bool {
 // The model's M objects, sources and parameters
 // ---------------------------------------------------------------------------------------------
 
-/// An M object of the model: a partition (table, partition index) or a shared expression.
+/// An M object of the model: a partition (table, partition index), a text of a table's refresh policy
+/// that no partition holds (table, its name there) or a shared expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ObjKey {
     Partition(usize, usize),
+    Policy(usize, &'static str),
     Expression(usize),
 }
 
@@ -239,6 +242,11 @@ pub(crate) fn object_json(m: &SemanticModel, k: ObjKey) -> Value {
                 "partition": table.and_then(|t| t.partitions.get(p)).map(|p| p.name.as_str()),
             })
         }
+        ObjKey::Policy(t, text) => json!({
+            "kind": "refresh_policy",
+            "table": m.tables.get(t).map(|t| t.name.as_str()),
+            "property": text,
+        }),
         ObjKey::Expression(e) => json!({
             "kind": "expression",
             "name": m.expressions.get(e).map(|e| e.name.as_str()),
@@ -246,33 +254,54 @@ pub(crate) fn object_json(m: &SemanticModel, k: ObjKey) -> Value {
     }
 }
 
-fn object_text(m: &SemanticModel, k: ObjKey) -> Option<&str> {
-    match k {
-        ObjKey::Partition(t, p) => m.tables.get(t)?.partitions.get(p)?.expression.as_deref(),
-        ObjKey::Expression(e) => m.expressions.get(e).map(|e| e.expression.as_str()),
-    }
+fn object_text(m: &SemanticModel, k: ObjKey) -> Option<Cow<'_, str>> {
+    Some(match k {
+        ObjKey::Partition(t, p) => m.tables.get(t)?.partitions.get(p)?.expression.as_deref()?.into(),
+        ObjKey::Policy(t, text) => {
+            let own = crate::refresh_policy::own_texts(m.tables.get(t)?);
+            own.into_iter().find(|(k, _)| *k == text)?.1.into()
+        }
+        ObjKey::Expression(e) => m.expressions.get(e)?.expression.as_str().into(),
+    })
 }
 
-fn object_text_mut(m: &mut SemanticModel, k: ObjKey) -> Option<&mut String> {
+/// Writes `new` as the text of `k`; `None`: the object is gone.
+fn set_object_text(m: &mut SemanticModel, k: ObjKey, new: String) -> Option<()> {
     match k {
-        ObjKey::Partition(t, p) => m.tables.get_mut(t)?.partitions.get_mut(p)?.expression.as_mut(),
-        ObjKey::Expression(e) => m.expressions.get_mut(e).map(|e| &mut e.expression),
+        ObjKey::Partition(t, p) => {
+            let t = m.tables.get_mut(t)?;
+            let old = t.partitions.get_mut(p)?.expression.replace(new.clone())?;
+            crate::refresh_policy::follow_query(t, &old, &new);
+        }
+        ObjKey::Policy(t, text) => {
+            let _ = crate::refresh_policy::each_text::<()>(m.tables.get_mut(t)?, |k, old| {
+                if k == text {
+                    new.clone_into(old);
+                }
+                Ok(())
+            });
+        }
+        ObjKey::Expression(e) => m.expressions.get_mut(e)?.expression = new,
     }
+    Some(())
 }
 
 /// Every M object of the model with its text.
-pub(crate) fn m_objects(m: &SemanticModel) -> Vec<(ObjKey, &str)> {
+pub(crate) fn m_objects(m: &SemanticModel) -> Vec<(ObjKey, Cow<'_, str>)> {
     let mut out = Vec::new();
     for (ti, t) in m.tables.iter().enumerate() {
         for (pi, p) in t.partitions.iter().enumerate() {
             if let (true, Some(e)) = (is_m(&p.source_type), p.expression.as_deref()) {
-                out.push((ObjKey::Partition(ti, pi), e));
+                out.push((ObjKey::Partition(ti, pi), e.into()));
             }
+        }
+        for (k, text) in crate::refresh_policy::own_texts(t) {
+            out.push((ObjKey::Policy(ti, k), text.into()));
         }
     }
     for (ei, e) in m.expressions.iter().enumerate() {
         if is_m(&e.kind) {
-            out.push((ObjKey::Expression(ei), e.expression.as_str()));
+            out.push((ObjKey::Expression(ei), e.expression.as_str().into()));
         }
     }
     out
@@ -346,7 +375,7 @@ pub(crate) fn scan(m: &SemanticModel) -> Scan {
     let mut calls = Vec::new();
     let mut unparsed = Vec::new();
     for (k, text) in m_objects(m) {
-        match source_calls(text) {
+        match source_calls(&text) {
             Ok(list) => calls.extend(list.into_iter().map(|c| (k, c))),
             Err(e) => unparsed.push((k, e)),
         }
@@ -514,7 +543,7 @@ pub(crate) fn sources_list(s: &Session, p: &Value) -> Result<Value, String> {
     let mut sources = Vec::new();
     for (k, c) in &sc.calls {
         let text = object_text(m, *k).unwrap_or_default();
-        let args: Vec<Value> = c.args.iter().map(|a| arg_json(&sc, &queries, text, a)).collect();
+        let args: Vec<Value> = c.args.iter().map(|a| arg_json(&sc, &queries, &text, a)).collect();
         for a in &args {
             if let Some(f) = a.get("form").and_then(Value::as_str) {
                 let n = forms.entry(f.to_string()).or_default();
@@ -738,10 +767,10 @@ pub(crate) fn plan(m: &SemanticModel, maps: &Mappings, values: &BTreeMap<String,
                     }) {
                         Some(n) => json!({"reason": "parameter", "parameter": n}),
                         None => {
-                            json!({"reason": "computed", "form": "concat", "text": shown(text, a.start, a.end)})
+                            json!({"reason": "computed", "form": "concat", "text": shown(&text, a.start, a.end)})
                         }
                     },
-                    _ => json!({"reason": "computed", "text": shown(text, a.start, a.end)}),
+                    _ => json!({"reason": "computed", "text": shown(&text, a.start, a.end)}),
                 };
                 out.unchanged.push(entry(why));
                 continue;
@@ -871,7 +900,8 @@ impl Plan {
         }
         for (k, mut list) in by_key {
             list.sort_by_key(|r| r.start);
-            let text = object_text_mut(m, k).ok_or("internal: an M object of the plan is gone")?;
+            let gone = "internal: an M object of the plan is gone";
+            let text = object_text(m, k).ok_or(gone)?;
             let mut out = String::with_capacity(text.len());
             let mut at = 0usize;
             for r in list {
@@ -887,7 +917,7 @@ impl Plan {
             }
             out.push_str(text.get(at..).ok_or("internal: rewrite outside the text")?);
             source_calls(&out).map_err(|e| format!("internal: a rewritten M text does not parse: {e}"))?;
-            *text = out;
+            set_object_text(m, k, out).ok_or(gone)?;
         }
         if let Some((name, expression)) = &self.new_param {
             let a = analyze_all(vec![expression.clone()], &Limits::default())

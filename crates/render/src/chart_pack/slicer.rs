@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::table::{BAR, Scroll, heading, line_of, opts_of, scroll_bar, value_text, whole, zone};
 use super::{
-    Out, PAD, circle, fit, lang_of, line, look_of, opt_bool, opt_color, opt_enum, options_of, rect,
+    Out, PAD, circle, fit, lang_of, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, rect,
     respelled_in, rows_of, text,
 };
 use crate::canvas::Canvas;
@@ -24,7 +24,7 @@ use crate::spec::{Prim, dressed, r2};
 use crate::visual_words::word;
 
 /// Most items read, and most characters of a search.
-pub const MAX_ITEMS: usize = 30_000;
+pub const MAX_ITEMS: usize = crate::cuts::MAX_ROWS;
 pub const MAX_SEARCH: usize = 200;
 /// A check box's side, and the space between two buttons.
 const BOX: f64 = 14.0;
@@ -148,6 +148,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let it = opts_of(o, "item", k.name, k.label);
     let size = it.set.size;
     let ink = opt_color(o, "itemFill", &k.color(0));
+    let ink_on = opt_color(o, "itemChosenText", "");
+    let back = opt_color(o, "itemBack", "");
+    let edge = opt_color(o, "itemEdge", k.text);
+    // the space between two items, and above and below an item's text
+    let gap = opt_num(o, "itemGap", 0.0, 40.0, if buttons { GAP } else { 0.0 });
+    let pad = opt_num(o, "itemPadding", 0.0, 60.0, if buttons { 16.0 } else { 14.0 });
     let all = items_of(input);
     let chosen = chosen_of(input, &all);
     let inverted = input.get("inverted") == Some(&Value::Bool(true));
@@ -224,21 +230,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     };
-    let pitch = if buttons { size + 16.0 + GAP } else { size + 14.0 };
+    let pitch = size + pad + gap;
     let inner = w - 2.0 * PAD;
     let mut c = 1;
     if buttons {
         c = whole(o.get("slicerColumns"), 50, 0);
         if c == 0 {
-            c = (((inner + GAP) / (BUTTON_W + GAP)).floor().max(1.0) as usize).max(1);
+            c = (((inner + gap) / (BUTTON_W + gap)).floor().max(1.0) as usize).max(1);
         }
         c = c.min(n);
     }
     let total = n.div_ceil(c);
-    let vis = (((room + if buttons { GAP } else { 0.0 }) / pitch)
-        .floor()
-        .max(1.0) as usize)
-        .min(total);
+    let vis = (((room + gap) / pitch).floor().max(1.0) as usize).min(total);
     let width = if vis < total { w - PAD - BAR } else { inner };
     let from = (whole(input.get("first"), 1_000_000_000, 0) / c).min(total.saturating_sub(vis));
     for i in from * c..((from + vis) * c).min(n) {
@@ -248,28 +251,34 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let part = if i < lead { "all" } else { "item" };
         let mut with = Vec::new();
         if buttons {
-            let bw = (width - GAP * (c as f64 - 1.0)) / c as f64;
+            let bw = (width - gap * (c as f64 - 1.0)) / c as f64;
             if bw < 6.0 {
                 return out;
             }
-            let x = PAD + (i % c) as f64 * (bw + GAP);
+            let x = PAD + (i % c) as f64 * (bw + gap);
             let fill = if state == 1 {
                 ink.as_str()
-            } else {
+            } else if back.is_empty() {
                 k.surface.as_str()
+            } else {
+                back.as_str()
             };
-            let t = k.tile(x, top, bw, pitch - GAP, fill, 6.0, false);
-            let edge = if state == 0 { k.text } else { ink.as_str() };
+            let t = k.tile(x, top, bw, pitch - gap, fill, 6.0, false);
+            let edge = if state == 0 { &edge } else { &ink };
             out.prims
                 .push(edged(t, edge, if state == 2 { 2.0 } else { 1.0 }, 0.0));
             let s = fit(label, size, bw - 12.0);
             if !s.is_empty() {
-                let cy = top + (pitch - GAP) / 2.0;
+                let cy = top + (pitch - gap) / 2.0;
                 let mut t = dressed(text(x + bw / 2.0, cy, s, size, k.label, "middle"), &it);
                 if state == 1
                     && let Prim::Text { fill, .. } = &mut t
                 {
-                    *fill = k.on(&ink, &ink);
+                    *fill = if ink_on.is_empty() {
+                        k.on(&ink, &ink)
+                    } else {
+                        ink_on.clone()
+                    };
                 }
                 with.push(out.prims.len());
                 out.prims.push(t);
@@ -282,13 +291,26 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             continue;
         }
         out.prims.push(zone(0.0, top, PAD + width, pitch));
-        let cy = top + pitch / 2.0;
+        let cy = top + (pitch - gap) / 2.0;
+        if !back.is_empty() {
+            let mut b = rect(PAD - 4.0, top, width + 4.0, pitch - gap, &back, 1.0);
+            if let Prim::Rect { deco, .. } = &mut b {
+                deco.role = "band";
+            }
+            out.prims.push(b);
+        }
         let marks = check_box(&mut out, &k, PAD + 1.0, cy - BOX / 2.0, state, single, &ink);
         let s = fit(label, size, width - BOX - 10.0);
         if !s.is_empty() {
             with.push(out.prims.len());
-            out.prims
-                .push(dressed(text(PAD + BOX + 9.0, cy, s, size, k.label, "start"), &it));
+            let mut l = dressed(text(PAD + BOX + 9.0, cy, s, size, k.label, "start"), &it);
+            if state == 1
+                && !ink_on.is_empty()
+                && let Prim::Text { fill, .. } = &mut l
+            {
+                *fill = ink_on.clone();
+            }
+            out.prims.push(l);
         }
         out.hit_at(
             row,

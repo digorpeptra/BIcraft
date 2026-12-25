@@ -347,7 +347,7 @@ fn the_formula_guard_keeps_texts_exactly() {
 fn quotes_and_line_breaks_round_trip() {
     let tmp = TempDir::new("engine-translations-io-quotes");
     let mut s = session();
-    let text = "Il a dit \"oui\", puis\r\nune ligne\net une autre";
+    let text = "Il a dit \"oui\", puis\r\nune ligne\net une autre _x0041_ é_x";
     run(
         &mut s,
         "translation.set",
@@ -363,7 +363,7 @@ fn quotes_and_line_breaks_round_trip() {
     }
     let csv = read(&tmp.path().join("t.csv"));
     assert!(
-        csv.contains("\"Il a dit \"\"oui\"\", puis\r\nune ligne\net une autre\""),
+        csv.contains("\"Il a dit \"\"oui\"\", puis\r\nune ligne\net une autre _x0041_ é_x\""),
         "{csv}"
     );
     // a hand-written file: quoted fields, a doubled quote and a line break in a cell

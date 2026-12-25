@@ -79,8 +79,8 @@ fn count(x: u64, l: Lang) -> String {
     crate::answer::count(usize::try_from(x).unwrap_or(usize::MAX), l)
 }
 
-fn bytes(x: u64) -> String {
-    crate::backstage::fmt_bytes(x)
+fn bytes(x: u64, l: Lang) -> String {
+    crate::backstage::fmt_bytes(x, l)
 }
 
 /// Adds `rows` to `out`, at most [`MAX_ROWS`].
@@ -215,7 +215,7 @@ fn kind_word(kind: &str, l: Lang) -> &str {
         "tooltip page" => l.t("Tooltip page", "Page d'info-bulle"),
         "page formatting" => l.t("Page formatting", "Mise en forme de page"),
         "page property" => l.t("Page setting", "Réglage de page"),
-        "report filter" => l.t("Report filter", "Filtre du rapport"),
+        "report filter" => l.t("Report filter", "Filtre de rapport"),
         "report formatting" => l.t("Report formatting", "Mise en forme du rapport"),
         "report property" => l.t("Report setting", "Réglage du rapport"),
         "bookmark" => l.t("Bookmark", "Signet"),
@@ -252,12 +252,12 @@ fn use_words(app: &App, u: &Value) -> (String, Option<Go>) {
     if !page.is_empty() {
         parts.push(page.to_string());
         let id = app.loaded.as_ref().and_then(|x| {
-            let pages = list(&x.snap, "/report/pages");
-            pages
-                .iter()
-                .find(|p| s(p, "display_name") == page)
-                .or_else(|| pages.iter().find(|p| s(p, "name") == page))
-                .map(|p| s(p, "name").to_string())
+            crate::problem_rows::page_name(Some(&x.snap), page, s(u, "visual"))
+                .or_else(|| {
+                    let mut names = list(&x.snap, "/report/pages").iter().map(|p| s(p, "name"));
+                    names.find(|n| *n == page)
+                })
+                .map(str::to_string)
         });
         if let Some(id) = &id {
             at.insert("page_name".into(), id.clone().into());
@@ -368,7 +368,7 @@ fn usage(app: &App, v: &Value) -> Vec<Line> {
         } else if flag(o, "used") {
             l.t("Used by the model only", "Utilisé par le modèle seulement")
         } else {
-            l.t("Not used", "Inutilisé")
+            l.t("Not used", "Non utilisé")
         }
     };
     if let Some(o) = v.get("object") {
@@ -453,15 +453,15 @@ fn usage(app: &App, v: &Value) -> Vec<Line> {
             l,
         );
     }
-    out.extend(warnings(v));
+    out.extend(warnings(v, l));
     out
 }
 
-fn warnings(v: &Value) -> impl Iterator<Item = Line> {
+fn warnings(v: &Value, l: Lang) -> impl Iterator<Item = Line> {
     list(v, "/warnings")
         .iter()
         .filter_map(Value::as_str)
-        .map(|w| Line::Note(format!("⚠ {w}")))
+        .map(move |w| Line::Note(format!("⚠ {}", crate::engine_words::said(l, w))))
 }
 
 fn unused(v: &Value, l: Lang) -> Vec<Line> {
@@ -488,7 +488,7 @@ fn unused(v: &Value, l: Lang) -> Vec<Line> {
                 .to_string(),
         ));
     }
-    out.extend(warnings(v));
+    out.extend(warnings(v, l));
     out
 }
 
@@ -501,7 +501,7 @@ fn finding(app: &App, f: &Value) -> Line {
     };
     Line::Row {
         severity: Some(severity),
-        text: crate::problems_pane::message(f).to_string(),
+        text: crate::engine_words::said(app.lang, crate::problems_pane::message(f)).into_owned(),
         detail: crate::problems_pane::where_text(app, f),
         go: f
             .get("location")
@@ -519,20 +519,48 @@ fn model_findings(app: &App, v: &Value) -> Vec<Line> {
         .filter(|f| !report.contains(f))
         .collect();
     let mut out = vec![Line::Head(l.t("Model", "Modèle").to_string())];
-    if found.is_empty() {
+    let omitted = n(v, "findings_omitted");
+    if found.is_empty() && omitted == 0 {
         out.push(Line::Text(
             l.t("✓ No model problem found", "✓ Aucun problème de modèle")
                 .to_string(),
         ));
     }
     rows(&mut out, found.iter().map(|f| finding(app, f)), l);
+    if omitted > 0 {
+        out.push(more(omitted, l));
+    }
+    // a rule that did not judge everything says why
+    let unsure = |r: &&Value| ["partial", "not_evaluated"].contains(&s(r, "status"));
+    let judged = list(v, "/rules").iter().filter(unsure).take(MAX_ROWS);
+    out.extend(judged.map(|r| {
+        let (rule, why) = (s(r, "rule_name"), s(r, "reason"));
+        Line::Note(crate::tr!(
+            l,
+            "{rule}: not fully checked. {why}",
+            "{rule} : vérification incomplète. {why}",
+            rule,
+            why
+        ))
+    }));
     out
+}
+
+/// The line for the `x` findings an answer counts and does not list.
+fn more(x: u64, l: Lang) -> Line {
+    let omitted = count(x, l);
+    Line::Note(crate::tr!(
+        l,
+        "{omitted} more not listed",
+        "{omitted} de plus non listés",
+        omitted
+    ))
 }
 
 /// What a validation found, as the Problems pane lists it.
 fn checks(app: &App, check: Check, v: &Value, snap: Option<&Value>) -> Vec<Line> {
     let l = app.lang;
-    let found = crate::problem_rows::collect(vec![(check, Ok(v.clone()))], snap, MAX_ROWS);
+    let found = crate::problem_rows::collect(vec![(check, Ok(v.clone()))], snap, MAX_ROWS, l);
     let mut out = Vec::new();
     if found.findings.is_empty() {
         out.push(Line::Text(
@@ -541,13 +569,7 @@ fn checks(app: &App, check: Check, v: &Value, snap: Option<&Value>) -> Vec<Line>
     }
     out.extend(found.findings.iter().map(|f| finding(app, f)));
     if found.omitted > 0 {
-        let omitted = count(found.omitted, l);
-        out.push(Line::Note(crate::tr!(
-            l,
-            "{omitted} more not listed",
-            "{omitted} de plus non listés",
-            omitted
-        )));
+        out.push(more(found.omitted, l));
     }
     out
 }
@@ -576,7 +598,10 @@ fn contrast(v: &Value, l: Lang) -> Vec<Line> {
     let line = |p: &Value| {
         let ratio = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
         let (color, background) = (s(p, "color"), s(p, "background"));
-        let (have, want) = (format!("{:.2}", ratio("ratio")), ratio("min").to_string());
+        let (have, want) = (
+            l.decimals(format!("{:.2}", ratio("ratio"))),
+            l.decimals(ratio("min").to_string()),
+        );
         let quoted = match s(p, "text") {
             "" => s(p, "part").to_string(),
             t => t.to_string(),
@@ -603,6 +628,16 @@ fn contrast(v: &Value, l: Lang) -> Vec<Line> {
         }
     };
     rows(&mut out, low.into_iter().map(line), l);
+    let omitted = n(v, "omitted");
+    if omitted > 0 {
+        let omitted = count(omitted, l);
+        out.push(Line::Note(crate::tr!(
+            l,
+            "{omitted} colour pairs not listed",
+            "{omitted} paires de couleurs non listées",
+            omitted
+        )));
+    }
     out.extend(
         list(v, "/notes")
             .iter()
@@ -667,7 +702,7 @@ fn aggregations(v: &Value, l: Lang) -> Vec<Line> {
             list(fact, "/aggregations").iter().map(|a| {
                 let grain: Vec<&str> = list(a, "/grain").iter().map(|g| s(g, "column")).collect();
                 let rows_n = crate::answer::rows_text(usize::try_from(n(a, "rows")).unwrap_or(0), l);
-                let size = bytes(n(a, "bytes"));
+                let size = bytes(n(a, "bytes"), l);
                 let covers = usize::try_from(n(a, "covers")).unwrap_or(0);
                 let covers = crate::trn!(
                     l,
@@ -687,14 +722,14 @@ fn aggregations(v: &Value, l: Lang) -> Vec<Line> {
 
 fn memory(v: &Value, l: Lang) -> Vec<Line> {
     let budget = match v.get("budget").and_then(Value::as_u64) {
-        Some(b) if b > 0 => bytes(b),
+        Some(b) if b > 0 => bytes(b, l),
         _ => l.t("none", "aucun").to_string(),
     };
-    let held = bytes(n(v, "counted_bytes"));
-    let peak = bytes(n(v, "peak_counted_bytes"));
+    let held = bytes(n(v, "counted_bytes"), l);
+    let peak = bytes(n(v, "peak_counted_bytes"), l);
     let columns = count(n(v, "columns"), l);
-    let data = bytes(n(v, "column_bytes"));
-    let cache = bytes(n(v, "storage_cache_bytes"));
+    let data = bytes(n(v, "column_bytes"), l);
+    let cache = bytes(n(v, "storage_cache_bytes"), l);
     let mut out = vec![
         Line::Text(crate::tr!(l, "Budget: {budget}", "Budget : {budget}", budget)),
         Line::Text(crate::tr!(
@@ -814,7 +849,7 @@ pub fn show(ui: &mut Ui, lines: &[Line], l: Lang, t: &Tokens) -> Option<Go> {
                             let r = ui.button(label);
                             crate::widgets::about(&r, &format!("{text} {detail}"));
                             ui.ctx()
-                                .accesskit_node_builder(r.id, |n| n.set_position_in_set(i + 1));
+                                .accesskit_node_builder(r.id, |n| n.set_position_in_set(i));
                             if r.clicked() {
                                 picked = Some(go.clone());
                             }

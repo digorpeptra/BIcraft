@@ -641,6 +641,82 @@ fn a_column_chart_of_5000_categories_scrolls_to_its_last_category() {
     assert!(h.state().rows.held_rows() <= WINDOW);
 }
 
+/// What the page drawn notes of visual `name` (the words under it say the same).
+fn note(h: &Harness<'_, App>, name: &str) -> String {
+    let Some((_, Ok(img))) = h.state().shown.as_ref() else {
+        return String::new();
+    };
+    let v = img.visuals.iter().find(|v| v.name == name);
+    v.and_then(|v| v.note.clone()).unwrap_or_default()
+}
+
+/// G165: a chart whose categories past the first cannot be read says so where it is drawn.
+#[test]
+fn a_chart_that_cannot_be_read_further_says_so_on_the_page() {
+    const PLAIN: &[(&str, &str, &str)] = &[
+        COLUMNS,
+        (
+            "w",
+            "waterfallChart",
+            r#"[{"role": "Category", "field": "Big[N]"}, {"role": "Breakdown", "field": "Big[P]"}, {"role": "Y", "field": "Sum(Big[N])"}]"#,
+        ),
+    ];
+    let h = chart_app(1500, PLAIN);
+    let why = h.state().rows.refused("w").unwrap_or_default().to_string();
+    assert!(!why.is_empty(), "the waterfall is read further");
+    let said = note(&h, "w");
+    assert!(
+        said.contains("only the first 1000 rows") && said.contains(&why),
+        "{said:?}"
+    );
+    assert_eq!(note(&h, "c"), "");
+}
+
+/// G165: a table whose rows are read up to one ends its scroll range there: scrolled past it, the
+/// app reads the rows that end on it, once.
+#[test]
+fn a_table_read_up_to_a_row_ends_there() {
+    use crate::visual_rows::{Step, answer};
+    let mut h = app(5000);
+    h.state_mut().rows.stalled = true;
+    h.state_mut().scroll.insert("rows".into(), 4_900);
+    h.step();
+    let to = 2_500;
+    // what `visual.rows` answers of a result it reads up to row 2,500
+    let reply = |offset: usize| {
+        let rows: Vec<Value> = (offset..to.max(offset))
+            .take(WINDOW)
+            .map(|n| json!([n]))
+            .collect();
+        json!({"data": {"status": "ok", "columns": [{"name": "N", "role": "Values", "kind": "column", "data_type": "int64"}],
+                        "rows": rows, "offset": offset, "total_rows": 5000, "truncated": true,
+                        "unread": {"from": to, "why": "too many rows"}}})
+    };
+    let mut asked: Vec<Step> = Vec::new();
+    for _ in 0..10 {
+        while let Some(step) = h.state().rows.asked("rows") {
+            asked.push(step.clone());
+            answer(h.state_mut(), step.clone(), Ok(reply(step.offset)));
+            assert!(asked.len() < 5, "{asked:?}");
+        }
+        h.step();
+    }
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let v = view(&h);
+    assert_eq!(v["count"], to, "{v}");
+    assert_eq!(
+        v["first"].as_u64(),
+        Some(to as u64 - v["shown"].as_u64().unwrap_or(0)),
+        "{v}"
+    );
+    assert!(drawn(&h).contains(&(to as i64 - 1)), "{:?}", drawn(&h));
+    assert!(
+        note(&h, "rows").contains("2500 rows of 5000"),
+        "{:?}",
+        note(&h, "rows")
+    );
+}
+
 #[test]
 fn a_charts_500_small_multiples_scroll_to_the_last() {
     // a column chart of S split by K into 500 multiples (1,500 rows, the snapshot 1,000), its
@@ -946,6 +1022,48 @@ fn a_dropdown_slicers_list_scrolls_past_the_snapshots_values() {
     assert!(!last.contains(&0), "{last:?}");
     assert!(windows_read(&h) >= 1);
     assert!(h.state().rows.held_rows() <= WINDOW);
+}
+
+/// From right to left the list's boxes are at the right of their labels, and a click on a label
+/// selects its value as a click on the box does.
+#[test]
+fn a_turned_dropdown_slicers_list_reads_from_the_right() {
+    let mut h = dropdown_app(3);
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["name"].clone();
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "page.set_direction",
+            params: json!({"page": page, "direction": "rtl"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    settle(&mut h);
+    open_list(&mut h);
+    let role = |n: &egui_kittest::Node<'_>| n.accesskit_node().role();
+    let check = h
+        .query_all_by_label("2")
+        .find(|n| role(n) == egui::accesskit::Role::CheckBox)
+        .unwrap_or_else(|| panic!("no item 2"))
+        .rect();
+    let label = h
+        .query_all_by_value("2")
+        .chain(h.query_all_by_label("2"))
+        .find(|n| role(n) == egui::accesskit::Role::Label)
+        .unwrap_or_else(|| panic!("no label 2"));
+    assert!(
+        label.rect().right() <= check.left(),
+        "{:?} {check:?}",
+        label.rect()
+    );
+    label.click();
+    settle(&mut h);
+    // a choice closes the list; opened again, it shows it
+    assert!(h.state().popup.is_none());
+    open_list(&mut h);
+    let on = h
+        .query_all_by_label("2")
+        .any(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True));
+    assert!(on, "the value is not selected");
 }
 
 #[test]

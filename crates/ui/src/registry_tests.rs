@@ -91,7 +91,7 @@ fn generated() -> String {
         s.push_str(&format!(
             "    Cmd {{\n        id: {:?},\n        label: {:?},\n        params: {:?},\n        at: {at},\n        \
              button: {:?},\n        icon: {:?},\n        shortcut: {},\n        needs: &[{}],\n        \
-             form: &[{}],\n        effect: {effect},\n    }},\n",
+             form: &[{}],\n        effect: {effect},\n        not_undone: {:?},\n    }},\n",
             c.id,
             c.label,
             c.params,
@@ -103,6 +103,7 @@ fn generated() -> String {
             },
             needs.join(", "),
             form.join(", "),
+            c.info().not_undone,
         ));
     }
     s.push_str("];\n");
@@ -113,6 +114,26 @@ fn root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
+}
+
+/// The app says before a command runs that Undo does not take it back, in both languages, for each
+/// command the engine names so.
+#[test]
+fn the_app_says_what_undo_does_not_take_back() {
+    let os = egui::os::OperatingSystem::Nix;
+    let mut told = 0;
+    for c in COMMANDS {
+        let engine = bicraft_engine::find_command(c.id).and_then(|e| e.info().not_undone);
+        assert_eq!(c.undo_note(Lang::En), engine, "{}", c.id);
+        let Some(en) = engine else { continue };
+        let fr = c.undo_note(Lang::Fr).unwrap_or_default();
+        assert_ne!(fr, en, "{}: no French", c.id);
+        for (l, note) in [(Lang::En, en), (Lang::Fr, fr)] {
+            assert!(c.tooltip(l, &Ok(()), false, os, false).contains(note), "{}", c.id);
+        }
+        told += 1;
+    }
+    assert!(told > 0);
 }
 
 /// `registry_table.rs` is the engine's registry: the same ids in the same order, with their

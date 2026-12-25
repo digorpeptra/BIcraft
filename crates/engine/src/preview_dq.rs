@@ -35,6 +35,8 @@
 #[path = "preview_dq_agg.rs"]
 mod agg;
 pub(super) use agg::formats::DONE as FORMATS_DONE;
+pub(in crate::preview) use agg::others::{distinct_keys, unmatched};
+pub(in crate::preview) use agg::valued_by_rows;
 #[path = "preview_dq_codes.rs"]
 pub(super) mod codes;
 #[path = "preview_dq_runs.rs"]
@@ -158,6 +160,14 @@ fn cache(s: &Session) -> std::sync::MutexGuard<'_, Cache> {
         .dq
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps what a source told of a query (`put`), unless the call was stopped while it asked: its time was over
+/// or its caller left, and that nothing came back says nothing of the source.
+fn learn<T>(s: &Session, put: impl FnOnce(&mut Cache) -> T) {
+    if !s.is_cancelled() {
+        put(&mut cache(s));
+    }
 }
 
 /// One condition sent to the source: the M comparison of a source column.
@@ -324,8 +334,7 @@ fn options(
     // the rows' text is stored as the model stores it (`run`) and the filters applied again
     opts.stored_text = true;
     let (clock, _) = crate::refresh::now();
-    opts.clock_utc_ms = Some(clock);
-    opts.clock_local_offset_minutes = Some(crate::clock::offset_at_serial_ms(clock));
+    crate::clock::set_on(&mut opts, clock, None);
     Ok(opts)
 }
 
@@ -799,7 +808,7 @@ fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<
         Some(Arc::new(values))
     };
     let got = read();
-    cache(s).texts.insert(key, got.clone());
+    learn(s, |c| c.texts.insert(key, got.clone()));
     got
 }
 
@@ -939,6 +948,38 @@ fn computed_over(model: &SemanticModel, t: &Table) -> bool {
         })
 }
 
+/// Whether the source of `t` runs the query `text` whole.
+fn runs_whole(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> bool {
+    let key = key_of(s, t, text);
+    let known = cache(s).folds.get(&key).copied();
+    known.unwrap_or_else(|| {
+        let expr = crate::direct_query::source_query(t).unwrap_or_default();
+        let whole = options(s, model, t, expr.as_str(), text)
+            .ok()
+            .is_some_and(|opts| {
+                bicraft_data::m::folding::probe(text, &opts)
+                    .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded)
+            });
+        learn(s, |c| c.folds.insert(key, whole));
+        whole
+    })
+}
+
+/// `conds`, text conditions among them ([`text_condition`]), without those the source of `t` does
+/// not take: a text condition names one of the texts its source finds equal (`East` for `East `
+/// too), and evaluated here, beside a condition that does not fold, it would drop the others.
+fn taken(s: &Session, model: &SemanticModel, t: &Table, mut conds: Vec<Pushed>) -> Vec<Pushed> {
+    let expr = crate::direct_query::source_query(t).unwrap_or_default();
+    let whole = |c: &[Pushed]| runs_whole(s, model, t, &wrap(expr.as_str(), None, c, None));
+    if !whole(&conds) {
+        conds.retain(|c| whole(std::slice::from_ref(c)));
+        if !whole(&conds) {
+            conds.clear();
+        }
+    }
+    conds
+}
+
 /// The DirectQuery tables of `v`'s evaluation whose filters can go to the source, each with
 /// them; empty when none can (see the module docs).
 fn pushable<'m>(
@@ -983,8 +1024,9 @@ fn pushable<'m>(
             None => by.push((t, vec![(col, c)])),
         }
     }
-    // what could reach rows outside the filters
+    // what could reach rows outside the filters, the items with no data among them
     if by.is_empty()
+        || agg::shows_all(v)
         || model
             .tables
             .iter()
@@ -993,23 +1035,31 @@ fn pushable<'m>(
     {
         return Vec::new();
     }
+    let strict = agg::valued_by_rows(model, v, applied);
     let mut kept = Vec::new();
     for (t, leaves) in by {
-        if computed_over(model, t) {
+        // the rows a filter drops may be those that give a table related to theirs its blank row,
+        // which a value that has one everywhere shows, and a column alone
+        if computed_over(model, t) || !(strict || agg::others::no_blank_row(s, model, t)) {
             continue;
         }
         let Some(types) = schema(s, model, t) else {
             continue;
         };
         let mut conds: Vec<Pushed> = Vec::new();
+        let mut texts = false;
         for (col, cond) in leaves {
             let source = col.source_column.clone().unwrap_or_else(|| col.name.clone());
             let src = types.get(&source).copied();
             if let Some(c) = pushed_of(s, model, t, col, src, cond)
                 && !conds.contains(&c)
             {
+                texts |= col.data_type == DataType::String;
                 conds.push(c);
             }
+        }
+        if texts {
+            conds = taken(s, model, t, conds);
         }
         if !conds.is_empty() {
             kept.push((t, conds));
@@ -1029,6 +1079,8 @@ pub(super) fn isolated(st: &State) -> State {
         source_fp: st.source_fp,
         generation: st.generation,
         store: st.store.clone(),
+        opened: st.opened.clone(),
+        view: st.view.clone(),
         own: st.own.clone(),
         literal: st.literal.clone(),
         literal_inputs: st.literal_inputs,
@@ -1042,8 +1094,10 @@ pub(super) fn isolated(st: &State) -> State {
             ..st.aggs_config
         },
         activity: Arc::clone(&st.activity),
+        security: st.security.clone(),
         user: st.user.clone(),
         custom_data: st.custom_data.clone(),
+        asked_who: Arc::clone(&st.asked_who),
         memory: mem,
         dq_model: st.dq_model.clone(),
         ..State::default()
@@ -1060,6 +1114,12 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Value {
+    // under roles the source is asked nothing about this visual: the rows they keep are places in
+    // the table as it was read whole for them (`preview_rls.rs`), which another read of the source
+    // may give in another order, and a top N of every row is not the caller's
+    if st.security.is_some() {
+        return over_rows(s, st, v, applied, limits);
+    }
     let over = st.dq_model.clone();
     let tops = over
         .as_deref()
@@ -1094,7 +1154,9 @@ fn compute_under(
     if let Some(d) = agg::compute(s, st, model, v, applied, limits, &mut why) {
         return d;
     }
-    let wanted = if s.direct_query.every_column {
+    // under roles, the state holds which rows of each table they keep, by their place in the rows it
+    // read: another read of fewer columns may send them in another order
+    let wanted = if s.direct_query.every_column || st.security.is_some() {
         HashMap::new()
     } else {
         wanted_columns(model, v, applied)
@@ -1124,12 +1186,23 @@ fn compute_under(
         rows_because(&mut d, why);
         return d;
     }
+    let mut d = over_rows(s, st, v, applied, limits);
+    rows_because(&mut d, why);
+    d
+}
+
+/// The data of visual `v` under `applied` over the rows `st` has of each table, those of a
+/// DirectQuery table read whole, with their note.
+fn over_rows(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
+    let over = st.dq_model.clone();
+    let Some(model) = over.as_deref().or(s.model.as_ref()) else {
+        return compute_visual(s, st, v, applied, limits);
+    };
     let before = std::mem::take(&mut st.dq_used);
     let mut d = compute_visual(s, st, v, applied, limits);
     let used = std::mem::replace(&mut st.dq_used, before);
     let used = bound(s, model, v, used);
     note(s, model, &mut d, &used, &HashMap::new());
-    rows_because(&mut d, why);
     d
 }
 
@@ -1342,13 +1415,15 @@ pub(super) fn note(
         return;
     }
     let last = cache(s).last.clone();
+    // a server's model roles: the read counts the rows they hide, its statements name what they may
+    let told = crate::call_scope::served_now().is_none();
     let mut aggregated = false;
     let tables: Vec<Value> = used
         .iter()
         .map(|lower| {
             let name = model_table(model, lower).map_or(lower.as_str(), |t| t.name.as_str());
             let parts = model_table(model, lower).map_or(0, |t| t.partitions.len());
-            match metas.get(lower).or_else(|| last.get(lower)) {
+            match metas.get(lower).or_else(|| last.get(lower)).filter(|_| told) {
                 Some(m) => {
                     aggregated |= m.path == "aggregate";
                     let mut entry = json!({

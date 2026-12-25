@@ -328,7 +328,7 @@ fn new_report_gets_current_schema_versions() {
         bookmarks: vec![NamedDocument {
             name: "b1".into(),
             document: json!({"displayName": "B", "name": "b1",
-                "explorationState": {"version": "1.3", "activeSection": "p1", "sections": {"p1": {"visualContainers": {}}}}}),
+                "explorationState": {"version": "1.3", "activeSection": "p1", "sections": {"p1": {"visualContainers": {}}}}}).into(),
         }],
         ..Default::default()
     };
@@ -353,6 +353,57 @@ fn new_report_gets_current_schema_versions() {
     );
     let bytes = &written[0].1;
     assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]) && !bytes.contains(&b'\r') && !bytes.ends_with(b"\n"));
+}
+
+/// A report saved with an older minor: the documents an edit gave a newer property declare the
+/// newest minor of their major, the others keep their bytes, and one that follows no version
+/// keeps its own.
+#[test]
+fn a_newer_property_raises_the_schema_of_its_document_only() {
+    let older: Docs = fixture_docs()
+        .into_iter()
+        .map(|(p, b)| {
+            if !p.starts_with("definition/") {
+                return (p, b);
+            }
+            let t = String::from_utf8(b)
+                .unwrap()
+                .replace("/report/3.3.0/", "/report/3.0.0/")
+                .replace("/page/2.1.0/", "/page/2.0.0/");
+            (p, t.into_bytes())
+        })
+        .collect();
+    assert_valid(&older);
+    let mut report = read_documents(&older).unwrap();
+    let schema = |docs: &Docs, path: &str| -> String {
+        let bytes = &docs.iter().find(|(p, _)| p == path).unwrap().1;
+        let doc: Value = serde_json::from_slice(bytes).unwrap();
+        doc["$schema"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        sorted(write_documents(&report)),
+        sorted(older.clone()),
+        "nothing edited"
+    );
+
+    // `locale` came with report 3.x later than 3.0.0
+    report.extra["settings"]["locale"] = json!("fr-FR");
+    let written = write_documents(&report);
+    assert_valid(&written);
+    assert!(schema(&written, "definition/report.json").contains("/report/3.3.0/"));
+    for (path, bytes) in &older {
+        if path != "definition/report.json" {
+            assert_eq!(
+                &written.iter().find(|(p, _)| p == path).unwrap().1,
+                bytes,
+                "{path}"
+            );
+        }
+    }
+
+    report.extra["settings"]["notASetting"] = json!(1);
+    let written = write_documents(&report);
+    assert!(schema(&written, "definition/report.json").contains("/report/3.0.0/"));
 }
 
 #[test]
@@ -468,6 +519,49 @@ impl TapBookmarks for Report {
         self.resources.sort_by(|a, b| a.path.cmp(&b.path));
         self
     }
+}
+
+/// Found by the generated reports (`generated.rs`): a page renamed only by letter case kept its old
+/// folder next to the new one, and the reader refuses paths that differ only by case.
+#[test]
+fn a_page_renamed_by_letter_case_leaves_one_folder() {
+    let mut report = read_dir(&fixture_dir()).unwrap();
+    let (_tmp, dir) = tmp_dir("case");
+    write_dir(&report, &dir).unwrap();
+    for p in &mut report.pages {
+        p.name = p.name.to_uppercase();
+    }
+    report.active_page = report.active_page.map(|a| a.to_uppercase());
+    write_dir(&report, &dir).unwrap();
+    let back = read_dir(&dir).unwrap();
+    let names = |r: &Report| r.pages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&back), names(&report));
+    assert_eq!(
+        std::fs::read_dir(dir.join("definition/pages")).unwrap().count(),
+        report.pages.len() + 1,
+        "a folder per page, and pages.json"
+    );
+}
+
+/// Found by the generated reports: a number of 17 digits was read one unit off in the last one, so
+/// a report saved without an edit had other coordinates.
+#[test]
+fn numbers_of_17_digits_are_written_as_read() {
+    let mut docs = fixture_docs();
+    let path = format!("definition/pages/{PAGE_A}/page.json");
+    let page = docs.iter_mut().find(|(p, _)| *p == path).unwrap();
+    let mut json: Value = serde_json::from_slice(&page.1).unwrap();
+    json["height"] = Value::Null;
+    json["annotations"] = json!([{"name": "n", "value": Value::Null}]);
+    let text = serde_json::to_string_pretty(&json).unwrap();
+    let text = text
+        .replacen("null", "3844.4744006151614", 1)
+        .replacen("null", "979.0531594784353", 1);
+    page.1 = text.clone().into_bytes();
+    let report = read_documents(&docs).unwrap();
+    let written = write_documents(&report);
+    let page = written.iter().find(|(p, _)| *p == path).unwrap();
+    assert_eq!(String::from_utf8_lossy(&page.1), text);
 }
 
 #[test]

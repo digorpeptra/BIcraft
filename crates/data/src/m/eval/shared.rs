@@ -30,7 +30,7 @@ fn library_names() -> &'static [&'static str] {
     static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
     NAMES.get_or_init(|| {
         let mut set: BTreeSet<&'static str> = BTreeSet::new();
-        set.extend(crate::m::lib::table().into_keys());
+        set.extend(crate::m::lib::table().keys().copied());
         set.extend(bicraft_mlang::functions().iter().map(|f| f.name));
         set.extend(bicraft_mlang::constants().iter().map(|c| c.name));
         set.extend(crate::m::catalog::documented_names());

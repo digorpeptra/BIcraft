@@ -78,6 +78,8 @@ const WORDS: &[&str] = &[
     "å",
     "AA",
     "10",
+    "😀x",
+    "X\u{1f601}",
 ];
 
 fn lit(t: &str) -> String {
@@ -179,9 +181,56 @@ fn list(r: &mut Rng) -> String {
     format!("{{{}}}", items.join(", "))
 }
 
+/// A condition on what a function of `W[Word]` gives, its other arguments constant or not.
+fn part_of_word(r: &mut Rng) -> String {
+    let word = r.pick(&[
+        "W[Word]",
+        "W[Word]",
+        "W[Word]",
+        "UPPER(W[Word])",
+        "LEFT(W[Word], 3)",
+    ]);
+    let mut find: String = r.pick(WORDS).chars().take(1 + r.below(2) as usize).collect();
+    if r.below(4) == 0 {
+        find.insert_str(0, r.pick(&["?", "*", "~*", "x*"]));
+    }
+    let find = match r.below(12) {
+        0 => value(r),
+        _ => lit(&find),
+    };
+    let n = r.below(4);
+    match r.below(10) {
+        0 => format!("SEARCH({find}, {word}, 1, 0) >= 1"),
+        1 => format!("SEARCH({find}, {word}, 1, 0) = 1"),
+        2 => format!(
+            "{}({find}, {word}, {n}, BLANK()) > {n}",
+            r.pick(&["SEARCH", "FIND"])
+        ),
+        3 => format!(
+            "NOT(ISBLANK({}({find}, {word}, , BLANK())))",
+            r.pick(&["SEARCH", "FIND"])
+        ),
+        4 => format!("CONTAINSSTRING({word}, {find})"),
+        5 => format!("CONTAINSSTRINGEXACT({word}, {find})"),
+        6 => format!("{}({word}, {n}) = {find}", r.pick(&["LEFT", "RIGHT"])),
+        7 => format!(
+            "MID({word}, {}, {n}) {} {find}",
+            1 + r.below(3),
+            r.pick(&["=", "<", "=="])
+        ),
+        8 => format!(
+            "{}({word}) {} {find}",
+            r.pick(&["UPPER", "LOWER"]),
+            r.pick(&["=", "=="])
+        ),
+        _ => format!("{}(LEN({word}) = {n})", r.pick(&["", "NOT"])),
+    }
+}
+
 /// A condition on `W[Word]` alone (`one`), or on `W`'s columns.
 fn condition(r: &mut Rng, one: bool, depth: u64) -> String {
-    match r.below(12) {
+    match r.below(16) {
+        12..=15 => part_of_word(r),
         0 | 1 if depth < 2 => {
             let (a, b) = (condition(r, one, depth + 1), condition(r, one, depth + 1));
             format!("({a} {} {b})", r.pick(&["&&", "||"]))
@@ -261,7 +310,7 @@ fn item(r: &mut Rng) -> String {
 #[test]
 fn text_matching_agrees_with_the_reference_in_every_culture() {
     let mut r = Rng(env("BICRAFT_FUZZ_SEED", 0x243));
-    let cases = env("BICRAFT_FUZZ_CASES", 640);
+    let cases = env("BICRAFT_FUZZ_CASES", 800);
     let mut answered = 0u64;
     let mut s = Session::new();
     for i in 0..cases {
@@ -292,6 +341,20 @@ fn text_matching_agrees_with_the_reference_in_every_culture() {
         answered * 10 > cases * 9,
         "most queries have an answer: {answered} of {cases}"
     );
+}
+
+/// A function of a constant is a constant: a column of many values matches it as it stores its texts, where
+/// `=` equates more of them.
+#[test]
+fn a_function_of_a_constant_matches_as_the_constant() {
+    let mut s = words(&mut Rng(1), "en-US", false);
+    for (f, constant) in [("UPPER(\"жук\")", "\"ЖУК\""), ("LEFT(\"éa\", 1)", "\"é\"")] {
+        let mut kept = |t: &str| {
+            let q = format!("EVALUATE CALCULATETABLE(VALUES(W[Word]), W[Word] = {t})");
+            check(&mut s, &q).unwrap()["results"][0]["rows"].clone()
+        };
+        assert_eq!(kept(f), kept(constant), "{f}");
+    }
 }
 
 /// The case the gap reported, and its sisters: a value computed from data, held by a variable,
@@ -512,10 +575,10 @@ fn windows_joins_and_topnskip_keep_apart_the_texts_a_column_stores_apart() {
                 let out = evaluate(&mut s, &q, storage).unwrap_or_else(|e| panic!("{culture} {q}: {e}"));
                 out["results"][0]["rows"][0]["[n]"].as_f64().unwrap_or(0.0)
             };
+            // (the column's own blank among them, which `ALLNOBLANKROW` keeps: G458)
             let all = n("COUNTROWS(DISTINCT(ALLNOBLANKROW(W[Word])))");
             for one_each in [
-                "COUNTROWS(INDEX(1, FILTER(ALL(W[Word], W[N]), NOT ISBLANK(W[Word])), ORDERBY(W[N]), \
-                 PARTITIONBY(W[Word])))",
+                "COUNTROWS(INDEX(1, ALL(W[Word], W[N]), ORDERBY(W[N]), PARTITIONBY(W[Word])))",
                 "COUNTROWS(NATURALINNERJOIN(ALLNOBLANKROW(W[Word]), DISTINCT(W[Word])))",
                 "COUNTROWS(NATURALLEFTOUTERJOIN(ALLNOBLANKROW(W[Word]), DISTINCT(W[Word])))",
                 // each word finds itself: one row before it, and every one but the first has one
@@ -615,12 +678,7 @@ fn views_keep_apart_the_items_a_column_stores_apart() {
     let rows = of(&s, &table)["data"]["rows"].clone();
     assert_eq!(
         rows,
-        json!([
-            ["Ωmega", 5, 5.0],
-            ["éa", 2, 7.0],
-            ["apple", 1, 8.0],
-            ["ωmega", 10, 18.0]
-        ])
+        json!([["Ωmega", 5, 5], ["éa", 2, 7], ["apple", 1, 8], ["ωmega", 10, 18]])
     );
     // one point selected, one row highlighted
     s.execute(
@@ -727,10 +785,10 @@ fn a_visual_calculation_orders_and_compares_texts_as_dax() {
     assert_eq!(
         out["data"]["rows"],
         json!([
-            ["apple", 4, 4.0, 0.0],
-            ["éa", 2, 6.0, 1.0],
-            ["Œuf", 8, 14.0, 1.0],
-            ["zoo", 1, 15.0, 0.0]
+            ["apple", 4, 4, 0],
+            ["éa", 2, 6, 1],
+            ["Œuf", 8, 14, 1],
+            ["zoo", 1, 15, 0]
         ])
     );
 }

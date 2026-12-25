@@ -3,7 +3,7 @@
 //! (`Limits::max_bytes`) still previews; the caps stay on what is materialized. The caps are
 //! lowered here so small generated files are "large".
 
-use bicraft_parquet::write::{Column as PqColumn, Encoding as PqEncoding, File as PqFile, Logical};
+use bicraft_parquet::write::{Column as PqColumn, Encoding as PqEncoding, File as PqFile, Logical, Unit};
 
 use super::navigate::{NavKind, NavOptions, navigate};
 use super::*;
@@ -92,6 +92,88 @@ fn repeated_parquet_file(dir: &TempDir) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Times, timestamps, truth values and texts, with blanks: texts that repeat or not, given by a
+/// dictionary, by one that is full halfway, or by none, some not UTF-8; a moment before the first the
+/// engine holds, in a column of its own.
+fn moments_parquet_file(dir: &TempDir) -> String {
+    let some = |i: usize, every: usize| !i.is_multiple_of(every);
+    let stamp = |utc, unit| Logical::Timestamp { utc, unit };
+    let at = (0..ROWS).map(|i| some(i, 5).then_some(1_600_000_000_123_456 + i as i64 * 7_654_321_987));
+    let before = (0..ROWS).map(|i| some(i, 6).then_some(-(i as i64) * 86_399_999 * 40));
+    let old = (0..ROWS).map(|i| Some(if i == 7 { i64::MIN / 90_000 } else { i as i64 }));
+    let time = (0..ROWS).map(|i| some(i, 4).then_some((i as i32 * 7_919) % 86_400_000));
+    let yes = (0..ROWS).map(|i| some(i, 3).then_some(i % 7 > 2));
+    let no = (0..ROWS).map(|i| Some(i % 1000 > 400));
+    let text = |i: usize, of: usize| match i % 9 {
+        0 => None,
+        1 => Some(Vec::new()),
+        2 if of > 500 => Some(vec![b'a', 0xff, b'0' + (i % 10) as u8]),
+        _ => Some(format!("é{}", i * 7919 % of).into_bytes()),
+    };
+    let texts = |name: &str, of: usize, e: PqEncoding| {
+        let values = (0..ROWS).map(|i| text(i, of)).collect();
+        PqColumn::bytes(name, values).logical(Logical::String).encoding(e)
+    };
+    let bytes = PqFile::new()
+        .group_rows(1000)
+        .page_rows(170)
+        .column(PqColumn::int64("At", at.collect()).logical(stamp(false, Unit::Micros)))
+        .column(PqColumn::int64("Before", before.collect()).logical(stamp(true, Unit::Millis)))
+        .column(PqColumn::int64("Old", old.collect()).logical(stamp(false, Unit::Millis)))
+        .column(PqColumn::int32("Time", time.collect()).logical(Logical::Time {
+            utc: false,
+            unit: Unit::Millis,
+        }))
+        .column(PqColumn::boolean("Yes", yes.collect()))
+        .column(PqColumn::boolean("No", no.collect()).required())
+        .column(texts("Few", 9, PqEncoding::Plain))
+        .column(texts("Many", 100_000, PqEncoding::Plain))
+        .column(texts("Full", 100_000, PqEncoding::DictionaryFirst))
+        .column(texts("Again", 60, PqEncoding::DictionaryFirst))
+        .column(texts("Coded", 100_000, PqEncoding::Dictionary))
+        .to_bytes();
+    let path = dir.join("moments.parquet");
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Texts of all lengths, each its own, in plain pages, with blanks and without. One that stops in the
+/// middle of a character comes before one whose length starts, in the page, with the byte that would end
+/// that character: the page's bytes are UTF-8 there where the text is not. No other length starts with a
+/// byte that is not ASCII, which would make the page's bytes no UTF-8 whatever the texts.
+fn long_texts_parquet_file(dir: &TempDir) -> String {
+    let text = |i: usize| match i % 50 {
+        3 => [format!("{i}").as_bytes(), &[0xc3]].concat(),
+        4 => format!("{i:0>169}").into_bytes(),
+        5 => Vec::new(),
+        6 => format!("{i:é>150}").into_bytes(),
+        _ => format!("é{i}{}", "à".repeat(i * 37 % 60)).into_bytes(),
+    };
+    let texts = |name: &str, every: usize| {
+        let values = (0..600).map(|i| (i % every != 1).then(|| text(i))).collect();
+        PqColumn::bytes(name, values)
+            .logical(Logical::String)
+            .encoding(PqEncoding::Plain)
+    };
+    let bytes = PqFile::new()
+        .group_rows(400)
+        .page_rows(70)
+        .column(texts("Long", 1000))
+        .column(texts("Blank", 8))
+        .to_bytes();
+    let path = dir.join("long.parquet");
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The default limits but the time one: these tests read large files, which a busy machine does slowly.
+fn untimed() -> Limits {
+    Limits {
+        max_millis: 3_600_000,
+        ..Limits::default()
+    }
+}
+
 /// File access under `dir`, with a byte cap far under the files' sizes.
 fn small_caps(dir: &TempDir) -> SourceOptions {
     SourceOptions {
@@ -99,7 +181,7 @@ fn small_caps(dir: &TempDir) -> SourceOptions {
         culture: Some("en-US".into()),
         limits: Limits {
             max_bytes: 256 << 10,
-            ..Limits::default()
+            ..untimed()
         },
         ..SourceOptions::default()
     }
@@ -141,7 +223,7 @@ fn the_first_rows_of_a_csv_file_over_the_byte_cap_load() {
     assert_eq!(filtered.column("Id").unwrap().values[0], CellValue::Int(501));
     // the same rows as the whole file read without the cap
     let open = SourceOptions {
-        limits: Limits::default(),
+        limits: untimed(),
         ..opts.clone()
     };
     let expected = load_m_with(
@@ -245,7 +327,7 @@ fn a_streamed_count_reads_past_the_row_cap_and_counts_errors() {
     assert_eq!(errors, [0, 0, ROWS / 1000]);
     // the evaluator, whole, counts the same errors (under a cap it fits)
     let open = SourceOptions {
-        limits: Limits::default(),
+        limits: untimed(),
         ..opts.clone()
     };
     let (_, whole) = load_m_counting_errors(&csv_query(&path), &open).unwrap();
@@ -287,7 +369,7 @@ fn a_sorted_step_of_a_csv_file_over_the_byte_cap_previews() {
     );
     // the same rows as the whole file read without the cap
     let open = SourceOptions {
-        limits: Limits::default(),
+        limits: untimed(),
         ..opts.clone()
     };
     let expected = load_m_with(&format!("Table.FirstN(Table.Buffer({q}), 1500)"), &open).unwrap();
@@ -465,7 +547,7 @@ fn a_failing_row_group_stops_a_parallel_parquet_load() {
         file_roots: vec![dir.to_path_buf()],
         limits: Limits {
             max_cell_bytes: 16 << 10,
-            ..Limits::default()
+            ..untimed()
         },
         ..SourceOptions::default()
     };
@@ -487,7 +569,11 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
     let plain = parquet_file(&dir);
     let big = big_parquet_file(&dir);
     let repeated = repeated_parquet_file(&dir);
+    let moments = moments_parquet_file(&dir);
+    let long = long_texts_parquet_file(&dir);
     let cases = [
+        format!("let Source = Parquet.Document(File.Contents(\"{long}\")) in Source"),
+        format!("let Source = Parquet.Document(File.Contents(\"{moments}\")) in Source"),
         format!("let Source = Parquet.Document(File.Contents(\"{repeated}\")) in Source"),
         format!(
             "let Source = Parquet.Document(File.Contents(\"{repeated}\")), Typed = \
@@ -531,12 +617,20 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
         for (p, c) in packed.into_iter().zip(&cells) {
             for (i, col) in p.columns().iter().enumerate() {
                 assert_eq!(p.date_kind(i), c.date_kind(i), "{}", col.name);
+                if let crate::Values::Texts(rows) = &col.values {
+                    // a column that holds the texts finds them all again
+                    let mut held = bicraft_vertipaq::CodedColumn::from_values(rows.to_vec()).unwrap();
+                    let distinct = held.distinct().len();
+                    held.append_texts(rows).unwrap();
+                    assert_eq!(held.distinct().len(), distinct, "{}", col.name);
+                }
                 if matches!(col.values, crate::Values::Coded(_)) {
                     coded.insert(col.name.clone());
                 }
                 kinds.insert(match &col.values {
                     crate::Values::Cells(_) => "cells",
                     crate::Values::Coded(_) => "coded",
+                    crate::Values::Texts(_) => "texts",
                     crate::Values::Int { .. } => "int",
                     crate::Values::Decimal { .. } => "decimal",
                     crate::Values::Real { .. } => "real",
@@ -558,13 +652,120 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
         }
         assert_eq!(from, whole.row_count());
     }
-    // every packed form, and the cells of the converted column
+    // every packed form, for the columns a type step converts too
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
-        ["cells", "coded", "datetime", "decimal", "int", "real"]
+        ["coded", "datetime", "decimal", "int", "real", "texts"]
     );
     assert_eq!(
         coded.into_iter().collect::<Vec<_>>(),
-        ["Day", "Name", "Price", "Rate", "Shop"]
+        ["Day", "No", "Price", "Rate", "Shop", "Yes"]
     );
+}
+
+/// Type steps over a Parquet file whose conversions are made without the evaluator, or once for each
+/// entry of a dictionary: its values, whatever the caller's time zone, amounts of more digits than a
+/// currency's rounding keeps, whole numbers past its range; an error counted for each row it is in.
+#[test]
+fn type_steps_over_a_parquet_file_give_the_evaluators_values() {
+    let dir = TempDir::new("large-parquet-steps");
+    let every = |n: usize| (0..ROWS).map(move |i| i % n);
+    let some = |i: usize| !i.is_multiple_of(11);
+    let utc = Logical::Timestamp {
+        utc: true,
+        unit: Unit::Millis,
+    };
+    let at = |i: usize| Some(1_600_000_000_000 + i as i64 * 3_600_000);
+    let amounts = [
+        0.1,
+        -0.0,
+        12_345_678_901_234.567,
+        2.000_05,
+        1e-7,
+        -99.995,
+        1e10,
+        0.3,
+    ];
+    let words = ["12", "x", "1.5", "", "1e3"];
+    let coded = |c: PqColumn| c.encoding(PqEncoding::Dictionary);
+    let ints = |big: i64| {
+        every(9)
+            .map(|i| Some(i as i64 * 1_000 - 4))
+            .chain([Some(big)])
+            .skip(1)
+    };
+    let file = |big: i64| {
+        let bytes = PqFile::new()
+            .group_rows(1000)
+            .column(PqColumn::int64("At", (0..ROWS).map(at).collect()).logical(utc))
+            .column(PqColumn::double(
+                "Amount",
+                every(8).map(|i| Some(amounts[i])).collect(),
+            ))
+            .column(coded(PqColumn::double(
+                "Coded",
+                every(8).map(|i| Some(amounts[i])).collect(),
+            )))
+            .column(PqColumn::int64("Whole", ints(big).collect()))
+            .column(coded(PqColumn::text(
+                "Word",
+                (0..ROWS).map(|i| some(i).then_some(words[i % 5])).collect(),
+            )))
+            .to_bytes();
+        let path = dir.join("steps.parquet");
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().replace('\\', "/")
+    };
+    let path = file(7);
+    let mut opts = small_caps(&dir);
+    for (offset, moment) in [(None, "datetime"), (Some(150), "datetime"), (Some(-600), "date")] {
+        opts.clock_local_offset_minutes = offset;
+        let q = format!(
+            "let Source = Parquet.Document(File.Contents(\"{path}\")), Typed = \
+             Table.TransformColumnTypes(Source, {{{{\"At\", type {moment}}}, {{\"Amount\", Currency.Type}}, \
+             {{\"Coded\", Currency.Type}}, {{\"Whole\", Currency.Type}}, {{\"Word\", type number}}}}, \"en-US\") \
+             in Typed"
+        );
+        let whole = load_m_with(&format!("Table.Buffer({q})"), &opts).unwrap();
+        let (mut chunks, mut errors) = (Vec::new(), [0; 5]);
+        let mut sink = |c: crate::Chunk, erred: &[usize]| -> Result<(), Error> {
+            for (all, n) in errors.iter_mut().zip(erred) {
+                *all += n;
+            }
+            chunks.push(c.into_table()?);
+            Ok(())
+        };
+        let main = parser::parse(&q, &opts.limits).unwrap();
+        let mut interp = eval::Interp::new(&opts, Vec::new());
+        let done = fastparquet::try_load_into(&main, &mut interp, &opts, Some(&mut sink), true);
+        assert_eq!(done.unwrap().unwrap().1, ROWS);
+        let mut from = 0;
+        for c in chunks {
+            for (got, want) in c.columns().iter().zip(whole.columns()) {
+                let want = &want.values[from..from + c.row_count()];
+                assert_eq!(got.values, want, "{}, {offset:?}", got.name);
+            }
+            from += c.row_count();
+        }
+        assert_eq!(from, ROWS);
+        // "x" is no number, "" is a blank
+        let wrong = (0..ROWS).filter(|i| some(*i) && i % 5 == 1).count();
+        assert_eq!(errors, [0, 0, 0, 0, wrong]);
+    }
+    // a whole number no currency holds is an error of its cell, on either path
+    let path = file(i64::MAX / 9_999);
+    let q = format!(
+        "let Source = Parquet.Document(File.Contents(\"{path}\")) in \
+         Table.TransformColumnTypes(Source, {{{{\"Whole\", Currency.Type}}}})"
+    );
+    let mut fast = Vec::new();
+    let mut keep = |c: crate::Chunk| -> Result<(), Error> {
+        fast.extend(c.into_table()?.column("Whole").unwrap().values.clone());
+        Ok(())
+    };
+    load_m_chunks(&q, &opts, &mut keep).unwrap();
+    let slow = load_m_with(&format!("Table.Buffer({q})"), &opts).unwrap();
+    let slow = &slow.column("Whole").unwrap().values;
+    assert!(&fast == slow);
+    assert_eq!(slow.last(), Some(&CellValue::Null));
 }

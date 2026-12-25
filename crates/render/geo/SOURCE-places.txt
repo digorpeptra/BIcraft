@@ -1,0 +1,19 @@
+ne_10m_places.bin: the towns of the renderer's maps and the continent of each country
+(crates/render/src/towns.rs), made by `cargo xtask geo-bundle --places DIR`
+(xtask/src/geo_places.rs) from Natural Earth.
+
+Upstream:  Natural Earth, 1:10m Cultural Vectors (https://www.naturalearthdata.com/):
+           Populated Places, Admin 0 - Countries (attributes only)
+Mirror:    https://github.com/nvkelso/natural-earth-vector, commit ca96624a56bd078437bca8184e78163e5039ad19
+Sources:
+           geojson/ne_10m_populated_places.geojson (19359003 bytes)
+             SHA-256 9b8e3de09048ef00dfc70357dbb9fa324493f214b5e0ae4daf1aa79a8d10116b
+           geojson/ne_10m_admin_0_countries.geojson (13287234 bytes)
+             SHA-256 239eec57ac17f100a11e2536cffc56752c318b50ae765b0918ff7aab4ce8f255
+Licence:   public domain (https://www.naturalearthdata.com/about/terms-of-use/)
+Kept:      places NAME, NAMEASCII, NAMEPAR, NAMEALT, MEGANAME, NAME_EN, NAME_FR, NAME_DE, NAME_ES, NAME_PT,
+           and down to SCALERANK 4 NAME_JA, NAME_ZH, those matched alike, that
+           another place is named or that are its country's left out; ADM0_A3, ADM1NAME, LONGITUDE and LATITUDE to 0.01 degree,
+           SCALERANK, ADM0CAP, POP_MAX in thousands; countries ADM0_A3, CONTINENT
+Output:    7342 places with 6585 other names in 2645 states of 258 countries, 236014 bytes
+           SHA-256 95aaa1eac2d3dfc41b227f7d9a09da588ce14fae4a9f3518875d309d7661e740

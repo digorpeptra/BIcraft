@@ -8,6 +8,8 @@
 //! gives reads a window from a little above the reader's first item.
 //! Role: find row visual
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 /// Rows one window holds (the engine's cap, the snapshot's rows of a visual).
@@ -50,7 +52,8 @@ impl Further {
     }
 }
 
-/// Whether visual type `kind` scrolls its categories (the engine's `category_chart`).
+/// Whether visual type `kind` scrolls its categories along a scroll bar: column, bar and combo charts, a waterfall
+/// (with a breakdown), and line and area charts over a categorical axis.
 pub fn category_chart(kind: &str) -> bool {
     matches!(
         kind.to_ascii_lowercase().as_str(),
@@ -136,6 +139,12 @@ pub fn further(v: &Value) -> Option<Further> {
     })
 }
 
+/// Why a visual drawn from data that ends before its result (`cut`) says so when nothing reads
+/// its rows past the snapshot's: a pie, a treemap, a map or a scatter chart draws the first ones.
+pub(crate) fn first_only(v: &Value, cut: bool) -> Option<&'static str> {
+    (cut && further(v).is_none()).then_some("this visual draws the first rows")
+}
+
 /// Where window `d` (the `data` of `visual.rows`, asked from `asked`) lies among the visual's
 /// items, and how many it holds: a matrix's body rows, a chart's categories, a waterfall's steps
 /// (from its first category's first step), its small multiples, else its rows.
@@ -160,10 +169,79 @@ pub fn window_span(d: &Value, asked: usize) -> (usize, usize) {
     }
 }
 
+/// How many rows of result `d` can be read, when it says that the rest cannot
+/// (`data.unread.from`, the first row not read).
+pub fn read_to(d: &Value) -> Option<usize> {
+    usize::try_from(d.pointer("/unread/from")?.as_u64()?).ok()
+}
+
+/// The visuals of page `page` of `snap` that have rows past those it gives, for a page drawn from
+/// the snapshot alone ([`crate::RenderOptions::unread`]).
+pub fn given_only(snap: &Value, page: usize) -> HashMap<String, String> {
+    let visuals = snap
+        .pointer("/report/pages")
+        .and_then(|p| p.get(page)?.get("visuals")?.as_array());
+    let name = |v: &Value| v.get("name").and_then(Value::as_str).map(str::to_string);
+    let more = visuals.into_iter().flatten().filter(|v| further(v).is_some());
+    more.filter_map(|v| {
+        Some((
+            name(v)?,
+            "this view holds the first rows of each visual".to_string(),
+        ))
+    })
+    .collect()
+}
+
+/// The item a reader scrolled to `first` sees of the visual whose window is `d`: the last row read
+/// when `first` lies past it.
+pub fn within(d: &Value, first: usize) -> usize {
+    read_to(d).map_or(first, |n| first.min(n.saturating_sub(1)))
+}
+
+/// The rows of a visual that are not read: how many are, of how many when that is known, and why
+/// the rest is not. The visual says so under what it draws, and its
+/// [`note`](crate::VisualNote::note) says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    pub read: usize,
+    pub all: Option<usize>,
+    pub why: String,
+}
+
+impl Unread {
+    /// Of a visual drawn from `d`: past what `d` says is read (`data.unread`), or past the rows it
+    /// gives when its windows were `refused`.
+    pub fn of(d: &Value, refused: Option<&str>) -> Option<Unread> {
+        let n = |v: Option<&Value>| usize::try_from(v?.as_u64()?).ok();
+        let all = n(d.get("total_rows"));
+        if let Some(read) = read_to(d) {
+            let why = d.pointer("/unread/why").and_then(Value::as_str).unwrap_or("");
+            return Some(Unread {
+                read,
+                all,
+                why: why.to_string(),
+            });
+        }
+        Some(Unread {
+            read: d.get("rows").and_then(Value::as_array).map_or(0, Vec::len),
+            all,
+            why: refused?.to_string(),
+        })
+    }
+
+    /// What the visual's note says.
+    pub fn note(&self) -> String {
+        let of = self.all.map(|n| format!(" of {n}")).unwrap_or_default();
+        format!("only the first {} rows{of} are read: {}", self.read, self.why)
+    }
+}
+
 /// Whether window `d`, asked from `asked`, holds every item in view from `first` (`in_view` of
-/// them), or ends the result after `first`.
+/// them), or ends the result, or what is read of it, after `first`.
 pub fn covers(d: &Value, asked: usize, first: usize, in_view: usize) -> bool {
     let (offset, rows) = window_span(d, asked);
-    let ends = d.get("truncated").and_then(Value::as_bool) == Some(false);
+    let held = offset.saturating_add(rows);
+    let ends = d.get("truncated").and_then(Value::as_bool) == Some(false)
+        || read_to(d).is_some_and(|n| rows > 0 && n <= held);
     offset <= first && (ends || first.saturating_add(in_view) <= offset.saturating_add(rows.max(1)))
 }

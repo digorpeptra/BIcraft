@@ -22,9 +22,9 @@ texts in the seven languages of the visuals' one catalogue
 | display name | BIcraft Card | BIcraft List slicer | BIcraft Matrix |
 | guid (visual type) | `bicraftCard6B1E9D3A7C5F2084E1D6A9B3C7F` | `bicraftListSlicer3D8C1F6A9E2B7054C6A1F8E3` | `bicraftMatrix7F2A5C9D1E8B4036A7D2C5E9` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftCard` | `bicraftListSlicer` | `bicraftMatrix` |
-| version | 1.0.2.0 | 1.0.2.0 | 1.0.2.0 |
+| version | 1.0.3.0 | 1.0.3.0 | 1.0.3.0 |
 | data roles | `category` (Grouping), `values` (Measure, required, up to 12 fields), `tooltips` (Measure, up to 10) | `field` (Grouping, required, one field) | `Rows`, `Columns` (Grouping, up to 8 fields each), `Values` (Measure, required, up to 32) |
-| data view | categorical: `category` (top 1,000), `values`, `tooltips` | categorical: `field` (top 30,000) | matrix: `Rows` (top 30,000), `Columns` (top 1,000), `Values` |
+| data view | categorical: `category` (top 30,000; 1,000 before 1.0.3.0), `values`, `tooltips` | categorical: `field` (top 30,000) | matrix: `Rows` (top 30,000), `Columns` (top 1,000), `Values` |
 | format objects | `layout`: `columns`, `align`; `heading`: `show`, `text`, font, `color`; `cardTitle`: font, `color`; `labels` (Value: the text card with units and decimals); `categoryLabels` (Labels): `show`, `position`, font, `color`; `style` | `selection`: `strictSingleSelect`, `singleSelect`, `selectAllCheckboxEnabled`; `items`: `mode` (`list`, `buttons`), `columns`, `chosen`, font, `color`; `search`: `show`; `heading`; `style`; `general.filter`, not shown | `columnHeaders`: font, `color`, `background`; `rowHeaders`: font, `color`; `labels` (Values: the text card); `subTotals`: `rowSubtotals`, `columnSubtotals`, `label`, `background`; `widths`: `rowHead`, `column`; `grid`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`, `bands`, `rowPadding`; `heading`; `style`; `subtotalLevels` and `general.formatString`, not shown |
 
 ## What the three share
@@ -46,6 +46,27 @@ texts in the seven languages of the visuals' one catalogue
   zero or that are no number) draw something sensible and never throw: a test runs them all.
 - A name is shortened with an ellipsis when its place is too narrow, and its tooltip has it whole. Widths are
   estimated, as in the pack.
+
+## Format options (G151)
+
+Since 1.0.2.0 (2026-12-23), over those of the first table; unset, each visual draws as before (no earlier
+golden case moved).
+
+| Visual | Object | Properties |
+|---|---|---|
+| all | `heading`, and each text's own (`cardTitle`, `categoryLabels`, `items`, `columnHeaders`, `rowHeaders`) | `bold`, `italic`, `underline` |
+| Card | `cards` | `background`; `accentShow`, `accentColor`: a 4 px bar at the start side of each card; `spacing` between cards (0 to 40 px, default 8); `padding` inside them (0 to 60 px, default 8) |
+| Card | `outline` | `show`, `color`, `width` (0.5 to 10 px): each card's border |
+| List slicer | `items` | `chosenText`; `background`, `borderColor` (the buttons' when not chosen); `spacing` (default 6 between buttons, 0 in a list); `rowPadding` (default 16 for buttons, 14 in a list) |
+| Matrix | `labels` | `background` of the values; `align`: `auto` (at the end), `start`, `center`, `end` |
+| Matrix | `columnHeaders` | `align`: `auto` (a member over several columns in their middle, the others at the end), `start`, `center`, `end` |
+| Matrix | `rowHeaders` | `background`; `indent` of each level (0 to 60 px, default 14) |
+| Matrix | `subTotals` | `color`: the text of the grand total and of the totals' columns |
+| Matrix | `grid` | `bandColor` of the shaded rows; `verticalShow`: lines between the columns, drawn as the gridlines are |
+
+A shaded row is one from edge to edge, unless the row headers have a background of their own. Left: colours
+from a measure on a value of the three (Microsoft Learn's conditional formatting page says table and matrix
+visuals do not support it; the card's could), values as rows, a total's own font.
 
 ## Card
 
@@ -112,7 +133,9 @@ texts in the seven languages of the visuals' one catalogue
   row's `formats` holds them, null where the column's stands.
 - A click selects: a row's name its members, a column header its own, a cell both. The arrows go from cell to cell
   (past blank ones); on a row's name the arrow that goes on expands it, the other collapses it.
-- At most 30,000 rows, 1,000 columns, 8 levels a side and 32 values.
+- At most 30,000 rows, 1,000 columns, 8 levels a side and 32 values. Rows and columns past them are counted under the
+  drawing since 1.0.3.0 ([drawing-limits.md](../drawing-limits.md)); levels and values are not
+  ([G546](../gaps-open.md#g546-limits-still-without-a-word-2026-12-24)).
 
 ## Checks
 

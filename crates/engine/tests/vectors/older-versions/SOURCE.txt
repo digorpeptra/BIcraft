@@ -1,0 +1,37 @@
+One folder a released version of BIcraft, each file written by that version's own binary (the public
+Linux archive of the release), from our own synthetic data. No Microsoft or client content. The tests
+(crates/engine/tests/files/older_versions_tests.rs, crates/ui/src/prefs.rs,
+crates/mcp/src/http/older_versions_tests.rs) open every folder found here with the current code.
+
+- make.json: the commands that make the sample (a model of six tables, three pages); edits.json: the
+  edits made after it. Both use only commands 0.9.0 has, and are not changed: a feature that came
+  later gets files of its own.
+- commands.json: the parameters 0.14.0 says it expects when each of its commands is given one it does not
+  know (`bicraft-cli run --cmd 'ID={"no such parameter":0}'`), for crates/engine/tests/commands/tests.rs; the
+  four commands that answer otherwise are left out. 0.2.0 to 0.8.0 and 0.12.0, asked too, had no name that
+  0.14.0 lacks.
+- expected.json: what 0.9.0 answered on its own files (`made`), and with the edits (`recovered`): a
+  selection of model.get, report.summary, bookmark.list, theme.get, translation.list and
+  report_measure.list, and the rows of queries over every table and measure. The other versions answered the same.
+- <version>/project.zip: make.json, then project.new (`Shop`) and model.refresh: the PBIP project with its
+  .pbi/bicraft-data.bin.
+- <version>/Shop.pbix, Shop.pbit: file.save_as of the same session.
+- <version>/recovery.jsonl: the journal the desktop app left when it was killed after edits.json, run on that
+  project. Its path, key and base are those of the machine it ran on: the test puts its own.
+- <version>/untitled.zip: the journal and the recovery copy the app left when it was killed on a model never
+  saved: make.json from `model.new`, then the import of `Csv` made again with `replace`, which writes a copy.
+- <version>/desktop.json: the settings the app wrote back when started on a file whose every option is
+  away from its default.
+- <version>/server: the `--viewer-logins-dir` of `bicraft-cli serve`, killed, with one browser login, one
+  embed token revoked and one valid, and a reader's page (what the version keeps of these). Tokens
+  and keys were made for this and are nowhere else; the files hold hashes only.
+
+To add a version when it is released (its archive unpacked, `$B` its bin folder, an empty folder as HOME):
+
+  $B/bicraft-cli run --file make.json --cmd 'project.new={"dir":"/srv/samples","name":"Shop"}' \
+    --cmd 'model.refresh' --cmd 'file.save_as={"path":"Shop.pbit"}' --cmd 'file.save_as={"path":"Shop.pbix"}'
+  $B/bicraft /srv/samples/Shop.pbip --control 0      then each command of edits.json with
+  $B/bicraft-cli ui command ID 'PARAMS'              then kill -9 the app: its journal is in
+                                                     $HOME/.local/state/bicraft/recovery
+An answer with `opened` ran nothing: the app shows a form for the value it wants (`column.add` of make.json
+wants `"data_type": "int64"` there).

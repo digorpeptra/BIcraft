@@ -8,7 +8,10 @@
 //!
 //! The commands capture and restore the state BIcraft's report model carries:
 //!
-//! - `explorationState.activeSection`: the page shown when the bookmark was captured;
+//! - `explorationState.activeSection`: the page shown when the bookmark was captured, and the
+//!   only one it has a section for: a bookmark captures the state of a report page (Microsoft
+//!   Learn, "Create report bookmarks in Power BI"). BIcraft wrote a section per page before
+//!   2026-12-24; those bookmarks still apply to every page they name;
 //! - `sections[<page>].visualContainers[<visual>].singleVisual.display.mode`: `"hidden"` for a
 //!   visual hidden with the Selection pane (a visual left out shows), `"spotlight"` for the
 //!   reader's spotlight; a container-level `display` (which BIcraft wrote before 2026-11-19, not
@@ -21,7 +24,8 @@
 //!   `sections[p].visualContainers[v].singleVisual.objects` (`merge.general` with the filter,
 //!   `merge.data` with the range properties, or `remove` of `general.filter`; see
 //!   `interact_bookmark.rs`). Applying it writes the selection back into the slicer's
-//!   `objects` and drops the reader's own selection of that slicer.
+//!   `objects` and drops the reader's own selection of that slicer. The slicers synced with it on
+//!   the pages the bookmark has no section for take the same selection, as a click gives it to them.
 //!
 //! `options` says what applying the bookmark changes, as Desktop's Data / Display / Current page
 //! checkboxes do: `suppressData`, `suppressDisplay`, `suppressActiveSection` (written only when
@@ -43,6 +47,9 @@
 //! The other reader state (drill) is not captured: a bookmark captured
 //! here holds what the file holds plus the slicers' and data points' selections. A bookmark written by Desktop is applied for
 //! the parts this module knows and its other sections are left alone.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bicraft_report::{NamedDocument, Report, Resource};
 use serde_json::{Map, Value, json};
@@ -95,6 +102,12 @@ pub(crate) fn bookmarks_view(s: &Session) -> Value {
     let meta = meta(r).unwrap_or_else(|_| json!({"items": []}));
     let mut list: Vec<Value> = Vec::new();
     let mut groups: Vec<Value> = Vec::new();
+    // the documents by name (the first of a name), and those listed already
+    let mut named: HashMap<&str, &NamedDocument> = HashMap::new();
+    for b in &r.bookmarks {
+        named.entry(b.name.as_str()).or_insert(b);
+    }
+    let mut listed: HashSet<&str> = HashSet::new();
     for item in items(&meta) {
         if let Some(children) = item.get("children").and_then(Value::as_array) {
             let name = item
@@ -115,19 +128,23 @@ pub(crate) fn bookmarks_view(s: &Session) -> Value {
                 "children": names,
             }));
             for child in &names {
-                push_entry(&mut list, r, child, Some((&name, &display)));
+                if let Some(b) = named.get(child.as_str()) {
+                    listed.insert(&b.name);
+                    push_entry(&mut list, b, Some((&name, &display)));
+                }
             }
         } else if let Some(name) = item.get("name").and_then(Value::as_str) {
-            push_entry(&mut list, r, name, None);
+            // listed in bookmarks.json but its document is gone: the writer drops it
+            if let Some(b) = named.get(name) {
+                listed.insert(&b.name);
+                push_entry(&mut list, b, None);
+            }
         }
     }
     // hand-edited files: a document no item lists still exists
     for b in &r.bookmarks {
-        if !list
-            .iter()
-            .any(|x| x.get("name").and_then(Value::as_str) == Some(b.name.as_str()))
-        {
-            push_entry(&mut list, r, &b.name, None);
+        if listed.insert(&b.name) {
+            push_entry(&mut list, b, None);
         }
     }
     let count = list.len();
@@ -135,11 +152,7 @@ pub(crate) fn bookmarks_view(s: &Session) -> Value {
 }
 
 /// One bookmark's entry of [`bookmarks_view`].
-fn push_entry(list: &mut Vec<Value>, r: &Report, name: &str, group: Option<(&str, &str)>) {
-    let Some(b) = r.bookmarks.iter().find(|b| b.name == name) else {
-        // listed in bookmarks.json but its document is gone: the writer drops it
-        return;
-    };
+fn push_entry(list: &mut Vec<Value>, b: &NamedDocument, group: Option<(&str, &str)>) {
     let doc = &b.document;
     let options = doc.get("options").cloned().unwrap_or(Value::Null);
     let flag = |k: &str| options.get(k).and_then(Value::as_bool) == Some(true);
@@ -239,7 +252,7 @@ pub(crate) fn bookmark_capture(s: &mut Session, p: &Value) -> Result<Value, Stri
         if r.bookmarks.len() >= MAX_BOOKMARKS {
             return Err(format!("a report holds at most {MAX_BOOKMARKS} bookmarks"));
         }
-        let page = current_page_name(r)?;
+        let page = shown_page_name(r, &view)?;
         if let Some(list) = &targets {
             check_targets(r, &page, list)?;
         }
@@ -288,7 +301,7 @@ pub(crate) fn bookmark_capture(s: &mut Session, p: &Value) -> Result<Value, Stri
         meta_save(r, &meta)?;
         r.bookmarks.push(NamedDocument {
             name: name.clone(),
-            document: Value::Object(doc),
+            document: Arc::new(Value::Object(doc)),
         });
         json!({
             "bookmark": name,
@@ -312,13 +325,13 @@ pub(crate) fn bookmark_update(s: &mut Session, p: &Value) -> Result<Value, Strin
     let (name, changed, page) = {
         let (_, r) = parts(s)?;
         let i = bookmark_index(r, key)?;
-        let page = current_page_name(r)?;
+        let page = shown_page_name(r, &view)?;
         let state = state_of(r, &view, shown.as_ref(), &page, culture);
         let Some(b) = r.bookmarks.get_mut(i) else {
             return Err("internal: bookmark index out of range".into());
         };
         let changed = b.document.get("explorationState") != Some(&state);
-        if changed && let Some(o) = b.document.as_object_mut() {
+        if changed && let Some(o) = Arc::make_mut(&mut b.document).as_object_mut() {
             o.insert("explorationState".into(), state);
         }
         (b.name.clone(), changed, page)
@@ -401,7 +414,7 @@ pub(crate) fn bookmark_set(s: &mut Session, p: &Value) -> Result<Value, String> 
         .get(i)
         .map(|b| b.document.clone())
         .ok_or("internal: bookmark index out of range")?;
-    let mut doc = existing.clone();
+    let mut doc = Value::clone(&existing);
     let opts = doc.get("options").cloned().unwrap_or(Value::Null);
     if let Some(o) = doc.as_object_mut() {
         if let Some(n) = display_name
@@ -442,7 +455,7 @@ pub(crate) fn bookmark_set(s: &mut Session, p: &Value) -> Result<Value, String> 
         }
     }
     if changed && let Some(b) = r.bookmarks.get_mut(i) {
-        b.document = doc;
+        b.document = Arc::new(doc);
     }
     // the metadata: the group and the position
     if group.is_some() || index.is_some() {
@@ -502,7 +515,7 @@ pub(crate) fn bookmark_remove(s: &mut Session, p: &Value) -> Result<Value, Strin
         .cloned()
         .collect();
     if removed.is_empty() && !names.iter().any(|n| n == key) {
-        return Err(format!("the report has no bookmark named `{key}`"));
+        return Err(crate::not_found::bookmark(r, key));
     }
     r.bookmarks.retain(|b| !names.contains(&b.name));
     remove_items(&mut meta, &names);
@@ -823,6 +836,27 @@ pub(crate) fn apply_document(r: &mut Report, doc: &Value) -> Result<Value, Strin
             }
         }
     }
+    // the slicers synced with those restored, on the other pages
+    if let Some(sections) = state.get("sections").and_then(Value::as_object) {
+        let restored: Vec<(String, String)> = slicers
+            .iter()
+            .filter_map(|x| Some((x["page"].as_str()?.to_string(), x["visual"].as_str()?.to_string())))
+            .collect();
+        for (page_name, visual, i) in synced_elsewhere(r, sections, &restored) {
+            let container = restored
+                .get(i)
+                .and_then(|(p, v)| sections.get(p)?.get("visualContainers")?.get(v));
+            let slicer = r
+                .pages
+                .iter_mut()
+                .find(|p| p.name == page_name)
+                .and_then(|p| p.visual_mut(&visual));
+            if let (Some(c), Some(v)) = (container, slicer) {
+                let changed = crate::interact::bookmark::restore_slicer(v, c);
+                slicers.push(json!({"page": page_name, "visual": visual, "changed": changed}));
+            }
+        }
+    }
     if !flag("suppressData")
         && let Some(f) = state.get("filters")
         && restore_filters(&mut r.filter_config, f)
@@ -855,7 +889,7 @@ fn shown_report(s: &Session) -> Option<Report> {
 
 /// The `explorationState` of the report now: its page, its hidden and spotlit visuals, the
 /// reader's sorts, its filters and its slicers' selections as `shown` shows them, every visual
-/// of every page (a bookmark of some visuals applies to those only, as Desktop's). `culture`
+/// of `page` (a bookmark of some visuals applies to those only, as Desktop's). `culture`
 /// formats the cached values of data-point selections.
 fn state_of(
     r: &Report,
@@ -867,7 +901,7 @@ fn state_of(
     let mut sections = Map::new();
     // a data-point selection or a drill state makes it version 1.3
     let mut points = false;
-    for pg in &r.pages {
+    for pg in r.pages.iter().filter(|p| p.name == page) {
         let mut containers = Map::new();
         let shown_page = shown.and_then(|s| s.pages.iter().find(|p| p.name == pg.name));
         for v in &pg.visuals {
@@ -1092,7 +1126,16 @@ fn meta(r: &Report) -> Result<Value, String> {
 }
 
 fn meta_save(r: &mut Report, doc: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec(doc).map_err(|e| format!("{META} cannot be written: {e}"))?;
+    // a group whose bookmarks all went is no longer written (`crates/pbir`): it goes here too
+    let mut doc = doc.clone();
+    if let Some(Value::Array(list)) = doc.get_mut("items") {
+        list.retain(|i| {
+            !i.get("children")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        });
+    }
+    let bytes = serde_json::to_vec(&doc).map_err(|e| format!("{META} cannot be written: {e}"))?;
     match r.resources.iter_mut().find(|x| x.path == META) {
         Some(res) => res.bytes = bytes,
         None => r.resources.push(Resource {
@@ -1295,7 +1338,7 @@ pub(crate) fn bookmark_index(r: &Report, key: &str) -> Result<usize, String> {
                 .iter()
                 .position(|b| bookmark_name(b).eq_ignore_ascii_case(key))
         })
-        .ok_or_else(|| format!("the report has no bookmark named `{key}` (bookmark.list lists them)"))
+        .ok_or_else(|| crate::not_found::bookmark(r, key))
 }
 
 fn unique_name(r: &Report, base: &str) -> String {
@@ -1334,20 +1377,12 @@ fn unique_group_name(doc: &Value, base: &str) -> String {
 
 fn check_display_name(name: &str) -> Result<(), String> {
     crate::edit::check_name("bookmark", name)?;
-    if name.chars().count() > MAX_NAME {
-        return Err(format!("a bookmark name is longer than {MAX_NAME} characters"));
-    }
-    Ok(())
+    crate::edit::check_name_length("bookmark", name, MAX_NAME)
 }
 
 fn check_group_name(name: &str) -> Result<(), String> {
     crate::edit::check_name("bookmark group", name)?;
-    if name.chars().count() > MAX_NAME {
-        return Err(format!(
-            "a bookmark group name is longer than {MAX_NAME} characters"
-        ));
-    }
-    Ok(())
+    crate::edit::check_name_length("bookmark group", name, MAX_NAME)
 }
 
 /// The page a capture starts from: the active one, else the first.
@@ -1359,7 +1394,48 @@ pub(crate) fn current_page_name(r: &Report) -> Result<String, String> {
         .ok_or_else(|| "the report has no page to capture".to_string())
 }
 
-/// `visuals`: the visuals of the active page a bookmark applies to.
+/// The page a capture takes: the one the reader is on, else [`current_page_name`].
+fn shown_page_name(r: &Report, view: &Interactions) -> Result<String, String> {
+    match view.current_page() {
+        Some(p) if r.pages.iter().any(|x| x.name == p) => Ok(p.to_string()),
+        _ => current_page_name(r),
+    }
+}
+
+/// The slicers synced with the ones bookmark sections `sections` restored (`restored`: page and
+/// visual), on the pages without a section: (page, visual, index in `restored`).
+pub(crate) fn synced_elsewhere(
+    r: &Report,
+    sections: &Map<String, Value>,
+    restored: &[(String, String)],
+) -> Vec<(String, String, usize)> {
+    let mut groups: HashMap<String, usize> = HashMap::new();
+    for (i, (page, visual)) in restored.iter().enumerate() {
+        let group = r
+            .pages
+            .iter()
+            .find(|p| p.name == *page)
+            .and_then(|p| p.visual(visual))
+            .and_then(crate::interact::sync_group);
+        if let Some(g) = group {
+            groups.entry(g).or_insert(i);
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let others = r.pages.iter().filter(|p| !sections.contains_key(&p.name));
+    others
+        .flat_map(|p| p.visuals.iter().map(move |v| (p, v)))
+        .filter(|(_, v)| crate::preview::filters::is_slicer(v))
+        .filter_map(|(p, v)| {
+            let i = *groups.get(&crate::interact::sync_group(v)?)?;
+            Some((p.name.clone(), v.name.clone(), i))
+        })
+        .collect()
+}
+
+/// `visuals`: the visuals of the page shown a bookmark applies to.
 fn targets_param(p: &Value) -> Result<Option<Vec<String>>, String> {
     let Some(v) = p.get("visuals") else {
         return Ok(None);

@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A",
     name: "bicraftBoxPlot",
     display_name: "BIcraft Box Plot",
-    version: "1.10.0.0",
+    version: "1.11.0.0",
     description: "Quartiles, whiskers at 1.5 IQR and outliers of a measure over a column's items (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -146,7 +146,7 @@ fn mappings() -> Value {
         "categorical": {
             "categories": {
                 "select": [{"bind": {"to": "category"}}, {"bind": {"to": "sample"}}],
-                "dataReductionAlgorithm": {"top": {"count": 30000}}
+                "dataReductionAlgorithm": {"top": {"count": bicraft_render::cuts::MAX_ROWS}}
             },
             "values": {"select": [{"bind": {"to": "value"}}]}
         }

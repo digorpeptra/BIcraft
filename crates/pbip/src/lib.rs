@@ -20,6 +20,7 @@ mod dax_queries;
 mod editor_settings;
 mod extras;
 mod report;
+mod save;
 
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,7 @@ pub use extras::{
     read_report_files, write_cache_abf, write_copilot_files, write_diagram_layout, write_legacy_report,
 };
 pub use report::{read_report, save_report};
+pub use save::{Beside, Save, create_files, create_whole, finish_interrupted_save, replace_files, save};
 
 /// Largest JSON file read from a project. Input is hostile.
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -54,6 +56,13 @@ pub enum Error {
     Io(PathBuf, std::io::Error),
     #[error("{0} is larger than {MAX_FILE_BYTES} bytes")]
     TooLarge(PathBuf),
+    #[error(transparent)]
+    Write(bicraft_env::changes::CommitError),
+    /// A save another process was making was cut short, and could not be finished.
+    #[error("{0}: the last save of this project was interrupted and could not be finished: {1}")]
+    Interrupted(PathBuf, std::io::Error),
+    #[error("{0}")]
+    Create(String),
     #[error("{0}: {1}")]
     Text(PathBuf, bicraft_opc::Error),
     #[error("{0}: {1}")]
@@ -142,13 +151,13 @@ pub struct Project {
 /// When several projects share a folder, a `.pbip` file or item folder selects the items with the
 /// same name (`Sales.pbip` → `Sales.SemanticModel`, `Sales.Report`); otherwise the first item of
 /// each kind in name order is used.
+///
+/// A save that was interrupted in the folder is finished first ([`finish_interrupted_save`]), so
+/// what is read is a whole project.
 pub fn locate(path: &Path) -> Result<Project, Error> {
-    let item_dir = path.is_dir() && (is_item(path, SEMANTIC_MODEL) || is_item(path, REPORT));
-    let (root, stem) = if path.is_dir() && !item_dir {
-        (path.to_path_buf(), None)
-    } else {
-        (parent_dir(path), project_stem(path))
-    };
+    finish_interrupted_save(path)?;
+    let root = root_of(path);
+    let stem = if root == path { None } else { project_stem(path) };
     let entries = std::fs::read_dir(&root).map_err(|e| Error::Io(root.clone(), e))?;
     let mut items: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -178,6 +187,15 @@ pub fn locate(path: &Path) -> Result<Project, Error> {
 
 const SEMANTIC_MODEL: &str = ".SemanticModel";
 const REPORT: &str = ".Report";
+
+/// The folder of the project `path` names: itself, or the one holding a `.pbip` file or an item.
+pub(crate) fn root_of(path: &Path) -> PathBuf {
+    if path.is_dir() && !is_item(path, SEMANTIC_MODEL) && !is_item(path, REPORT) {
+        path.to_path_buf()
+    } else {
+        parent_dir(path)
+    }
+}
 
 /// The folder holding `path`. A bare name (`Sales.pbip`) has an empty parent, which means the
 /// current directory.

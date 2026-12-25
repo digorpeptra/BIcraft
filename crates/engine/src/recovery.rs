@@ -18,7 +18,7 @@
 //! **Recovery copies.** A command with external inputs ([`Replay::Copy`]: imports, refresh, a
 //! theme file), an undo or redo that goes back past the journal's start, and a journal past
 //! [`RecoveryConfig::max_bytes`] write a full copy of the session's model and report instead
-//! (`<journal>.copy.json`, the session's own JSON form) and restart the journal after it. The
+//! (`<journal>.<n>.copy.json`, the session's own JSON form) and restart the journal after it. The
 //! journal never grows beyond its cap.
 //!
 //! **Lifetime.** A save deletes the journal (the file holds the edits); so does a session whose
@@ -41,8 +41,10 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bicraft_env::files::{Replacement, TMP_SUFFIX};
 use bicraft_model::SemanticModel;
 use bicraft_report::Report;
 use serde::{Deserialize, Serialize};
@@ -144,7 +146,7 @@ impl RecoveryConfig {
     /// The owner as a hash of `identity` (a server's user key): journals never hold the user's
     /// name or id.
     pub fn with_owner_of(mut self, identity: &str) -> Self {
-        self.owner = Some(format!("u{:016x}", fnv(identity.as_bytes(), FNV_START)));
+        self.owner = Some(identity_key(identity));
         self
     }
 
@@ -240,14 +242,19 @@ fn fnv(bytes: &[u8], mut h: u64) -> u64 {
 
 const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 
-fn mtime_ms(m: &std::fs::Metadata) -> u64 {
+/// A server's user key as journals and history steps hold it: a hash, never the name or id.
+pub(crate) fn identity_key(identity: &str) -> String {
+    format!("u{:016x}", fnv(identity.as_bytes(), FNV_START))
+}
+
+pub(crate) fn mtime_ms(m: &std::fs::Metadata) -> u64 {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn file_identity(path: &Path, kind: &str) -> Result<Identity, String> {
+pub(crate) fn file_identity(path: &Path, kind: &str) -> Result<Identity, String> {
     let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Identity {
         kind: kind.into(),
@@ -258,7 +265,18 @@ fn file_identity(path: &Path, kind: &str) -> Result<Identity, String> {
     })
 }
 
-/// Every file under `dir` but `.pbi` folders: (path relative to `root`, size, mtime).
+/// Files and folders that are not the project's: `.pbi` (data kept on this machine), those of git, an
+/// editor or macOS (hidden ones), and what Windows writes in a folder it shows.
+fn beside(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    (name.starts_with('.') && name != ".platform")
+        || name.starts_with("~$")
+        || ["desktop.ini", "thumbs.db"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// Every file under `dir` but those [`beside`] it: (path relative to `root`, size, mtime).
 fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64)>) -> Result<(), String> {
     if depth > MAX_DEPTH || out.len() >= MAX_WALK {
         return Ok(());
@@ -269,11 +287,11 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64)>
             break;
         }
         let Ok(ft) = e.file_type() else { continue };
+        if beside(&e.file_name()) {
+            continue;
+        }
         let p = e.path();
         if ft.is_dir() {
-            if e.file_name() == ".pbi" {
-                continue;
-            }
             walk(root, &p, depth.saturating_add(1), out)?;
         } else if ft.is_file()
             && let Ok(m) = e.metadata()
@@ -289,7 +307,8 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64)>
     Ok(())
 }
 
-fn project_identity(project: &bicraft_pbip::Project) -> Result<Identity, String> {
+/// A project's identity, and its files (path relative to the project, size, time).
+fn project_identity(project: &bicraft_pbip::Project) -> Result<(Identity, Files), String> {
     let mut files = Vec::new();
     for dir in [&project.semantic_model, &project.report].into_iter().flatten() {
         walk(&project.root, dir, 0, &mut files)?;
@@ -304,18 +323,21 @@ fn project_identity(project: &bicraft_pbip::Project) -> Result<Identity, String>
         size = size.saturating_add(*len);
         newest = newest.max(*t);
     }
-    Ok(Identity {
+    let identity = Identity {
         kind: "project".into(),
         size,
         mtime_ms: newest,
         files: u64::try_from(files.len()).unwrap_or(u64::MAX),
         hash: format!("{h:016x}"),
-    })
+    };
+    Ok((identity, files))
 }
+
+type Files = Vec<(String, u64, u64)>;
 
 /// The key path of an open file (one journal name per file, however it was opened): the
 /// absolute file path; for a project, its semantic model folder (else its report or root).
-fn key_path(source: &Source) -> PathBuf {
+pub(crate) fn key_path(source: &Source) -> PathBuf {
     let p = match source {
         Source::Package { path, .. } | Source::Bim { path } => path.clone(),
         Source::Project { project, .. } => project
@@ -332,17 +354,26 @@ fn display_path(source: &Source) -> PathBuf {
     std::path::absolute(&p).unwrap_or(p)
 }
 
-fn identity(source: &Source) -> Result<Identity, String> {
+pub(crate) fn identity(source: &Source) -> Result<Identity, String> {
+    identity_and_files(source).map(|(identity, _)| identity)
+}
+
+/// [`identity`], and the files of a project.
+pub(crate) fn identity_and_files(source: &Source) -> Result<(Identity, Files), String> {
+    let alone = |identity| (identity, Vec::new());
     match source {
-        Source::Package { path, .. } => file_identity(path, "package"),
-        Source::Bim { path } => file_identity(path, "bim"),
+        Source::Package { path, .. } => file_identity(path, "package").map(alone),
+        Source::Bim { path } => file_identity(path, "bim").map(alone),
         Source::Project { project, .. } => project_identity(project),
     }
 }
 
-/// The journal name prefix of a key path.
+/// The journal name prefix of a key path: the same for every spelling of it (a link, a short
+/// Windows name, the `\\?\` form a server works with).
 fn key_of(path: &Path) -> String {
-    let s = path.to_string_lossy();
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = crate::sandbox::plain(&real);
+    let s = real.to_string_lossy();
     let s = if cfg!(windows) {
         s.to_lowercase()
     } else {
@@ -443,6 +474,8 @@ struct Writer {
     file: File,
     path: PathBuf,
     bytes: u64,
+    /// Where what the cap counts starts: the last copy, in a journal that could not be restarted.
+    counted_from: u64,
     /// Commands journaled since the start or the last copy.
     edits: usize,
     unsynced: u32,
@@ -478,7 +511,7 @@ pub(crate) struct Recovery {
     base: Option<Base>,
     writer: Option<Writer>,
     seq: u64,
-    /// History entries numbered up to this one predate the journal's start.
+    /// History entries numbered up to this one predate the journal's start, or its last copy.
     floor: u64,
     /// The steps of the atomic batch in progress.
     tx: Option<Vec<(Step, Vec<String>)>>,
@@ -488,6 +521,8 @@ pub(crate) struct Recovery {
     offers: Vec<Value>,
     /// The last journal write error (the snapshot shows it).
     error: Option<String>,
+    /// An edit is missing from the journal since that error: the next one writes a copy.
+    lost: bool,
     /// The view settings last written to the journal (header or line).
     view: Option<Value>,
     /// The data sources ([`data_json`]) last written to the journal (header or line).
@@ -521,13 +556,6 @@ fn copy_first(s: &Session) -> bool {
     untitled_base(s) && s.recovery.writer.is_none()
 }
 
-fn steps_of(p: &Value) -> usize {
-    p.get("steps")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(1)
-}
-
 /// Called by [`Session::execute`] before a command runs: `None` when nothing is journaled.
 pub(crate) fn before(s: &mut Session, id: &str, params: &Value) -> Option<Pre> {
     s.recovery.cfg.as_ref()?;
@@ -542,10 +570,21 @@ pub(crate) fn before(s: &mut Session, id: &str, params: &Value) -> Option<Pre> {
             outer: None,
         });
     }
+    // the file is read again over unsaved edits because another program changed it: the lines do
+    // not replay onto the file as it is now, a copy brings the edits back
+    if id == "file.open"
+        && dirty(s)
+        && s.recovery.writer.is_some()
+        && let (Some(base), Some(source)) = (&s.recovery.base, &s.source)
+        && !base.untitled()
+        && identity(source).ok().as_ref() != Some(&base.identity)
+    {
+        write_copy(s);
+    }
     let journaled = matches!(replay, Replay::Exact | Replay::Copy) && s.recovery.base.is_some();
     let crosses = match id {
-        "edit.undo" => crate::history::crosses_floor(s, true, steps_of(params), s.recovery.floor),
-        "edit.redo" => crate::history::crosses_floor(s, false, steps_of(params), s.recovery.floor),
+        "edit.undo" => crate::history::crosses_floor(s, true, params, s.recovery.floor),
+        "edit.redo" => crate::history::crosses_floor(s, false, params, s.recovery.floor),
         // an image read from a file: a journal line could not replay it
         _ => crate::rich::reads_file(id, params),
     };
@@ -560,6 +599,14 @@ pub(crate) fn before(s: &mut Session, id: &str, params: &Value) -> Option<Pre> {
 /// Called by [`Session::execute`] after a command ran (and the revision moved).
 pub(crate) fn after(s: &mut Session, id: &str, params: &Value, pre: Option<Pre>, ok: bool) {
     let Some(pre) = pre else { return };
+    // a refresh writes the open PBIX itself: the next edits are made on that file
+    if ok
+        && id == "model.refresh"
+        && let (Some(base), Some(source)) = (s.recovery.base.as_mut(), &s.source)
+        && let Some(now) = s.disk.as_ref().and_then(|d| d.identity_of(source))
+    {
+        base.identity = now.clone();
+    }
     let guids = match pre.outer {
         Some(outer) => tape_record_take(outer),
         None => Vec::new(),
@@ -591,18 +638,27 @@ pub(crate) fn after(s: &mut Session, id: &str, params: &Value, pre: Option<Pre>,
             } else if copy {
                 write_copy(s);
             } else {
-                let line = json!({
+                let line = signed(json!({
                     "seq": s.recovery.seq.saturating_add(1),
                     "at_ms": now_ms(),
                     "rev": s.revision,
                     "cmd": id,
                     "params": params,
                     "guids": guids,
-                });
+                }));
                 append(s, &line, 1);
             }
         }
     }
+}
+
+/// A journal line with who made its edit, where several people edit the session: a replayed undo
+/// takes back the same steps.
+fn signed(mut line: Value) -> Value {
+    if let (Some(by), Some(o)) = (crate::call_scope::author_now(), line.as_object_mut()) {
+        o.insert("by".into(), json!(&*by));
+    }
+    line
 }
 
 /// An atomic batch starts ([`Session::batch_atomic`]).
@@ -634,13 +690,13 @@ pub(crate) fn tx_commit(s: &mut Session) {
     let n = steps.len();
     let guids: Vec<&String> = steps.iter().flat_map(|(_, g)| g.iter()).collect();
     let batch: Vec<&Step> = steps.iter().map(|(st, _)| st).collect();
-    let line = json!({
+    let line = signed(json!({
         "seq": s.recovery.seq.saturating_add(1),
         "at_ms": now_ms(),
         "rev": s.revision,
         "batch": batch,
         "guids": guids,
-    });
+    }));
     append(s, &line, n);
 }
 
@@ -678,6 +734,14 @@ fn base_changed(s: &mut Session, id: &str, was_dirty: bool) {
             drop_writer(s, true);
             set_base(s);
         }
+        // the edits are now made on the file as it is, with what the other program changed
+        "file.take_changes" => {
+            let read = s.source.as_ref().zip(s.disk.as_ref());
+            let read = read.and_then(|(source, d)| d.identity_of(source).cloned());
+            if read.is_some() && read.as_ref() != s.recovery.base.as_ref().map(|b| &b.identity) {
+                moved_on(s);
+            }
+        }
         "project.new" if was_untitled => {
             drop_writer(s, true);
             set_base(s);
@@ -695,18 +759,25 @@ fn base_changed(s: &mut Session, id: &str, was_dirty: bool) {
 fn set_base(s: &mut Session) {
     s.recovery.sid = new_sid();
     s.recovery.seq = 0;
+    s.recovery.lost = false;
     s.recovery.floor = crate::history::entry_floor(s);
     s.recovery.view = None;
     s.recovery.data = None;
     s.recovery.base = match &s.source {
-        Some(src) => identity(src).ok().map(|identity| {
-            let kp = key_path(src);
-            Base {
-                path: display_path(src),
-                key: key_of(&kp),
-                identity,
-            }
-        }),
+        // as the session read it: a change made since is one
+        Some(src) => s
+            .disk
+            .as_ref()
+            .and_then(|d| d.identity_of(src).cloned())
+            .or_else(|| identity(src).ok())
+            .map(|identity| {
+                let kp = key_path(src);
+                Base {
+                    path: display_path(src),
+                    key: key_of(&kp),
+                    identity,
+                }
+            }),
         // a model never saved (`model.new`, an import read into a new model)
         None if s.model.is_some() || s.report.is_some() => Some(Base {
             path: PathBuf::new(),
@@ -723,11 +794,31 @@ fn set_base(s: &mut Session) {
     };
 }
 
+/// The edits of the journal are made on another state of the file: a journal of their own, with a copy,
+/// takes its place; it stays (as an offer) when that one could not be written.
+fn moved_on(s: &mut Session) {
+    let old = s.recovery.writer.take().map(|w| (w, s.recovery.name()));
+    set_base(s);
+    if dirty(s) {
+        write_copy(s);
+    }
+    let written = s.recovery.error.is_none();
+    if let Some((w, name)) = old {
+        let path = w.path.clone();
+        drop(w);
+        if written && let (Some(cfg), Some(name)) = (&s.recovery.cfg, name) {
+            let _ = std::fs::remove_file(path);
+            remove_copies(&cfg.dir, &name, None);
+        }
+    }
+}
+
 /// The session is back at its saved state: the journal goes.
 fn clean(s: &mut Session) {
     drop_writer(s, true);
     s.recovery.sid = new_sid();
     s.recovery.seq = 0;
+    s.recovery.lost = false;
     s.recovery.floor = crate::history::entry_floor(s);
 }
 
@@ -747,7 +838,7 @@ fn drop_writer(s: &mut Session, delete: bool) {
         }
     }
     if delete && let (Some(cfg), Some(name)) = (&s.recovery.cfg, name) {
-        let _ = std::fs::remove_file(cfg.dir.join(format!("{name}{COPY_EXT}")));
+        remove_copies(&cfg.dir, &name, None);
     }
 }
 
@@ -835,7 +926,11 @@ fn ensure_writer(s: &mut Session) -> Result<(), String> {
     let h = header(s).ok_or("no journal base")?;
     let head = line_bytes(&h)?;
     let mut file = file;
-    file.write_all(&head).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(&head) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{}: {}", path.display(), bicraft_env::files::explain(&e)));
+    }
     let owner = cfg.dir.join(format!("{name}{OWNER_EXT}"));
     // best effort: without it, a listing cannot name the instance holding the journal
     let _ = write_owner(&owner, &h);
@@ -845,6 +940,7 @@ fn ensure_writer(s: &mut Session) -> Result<(), String> {
         file,
         path,
         bytes: u64::try_from(head.len()).unwrap_or(u64::MAX),
+        counted_from: 0,
         edits: 0,
         unsynced: 1,
         last_sync: Instant::now(),
@@ -865,16 +961,12 @@ fn write_owner(path: &Path, h: &Value) -> Result<(), String> {
             }
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, line_bytes(&o)?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    bicraft_env::files::replace(path, &line_bytes(&o)?).map_err(|e| e.to_string())
 }
 
 /// Appends one line for `edits` commands (or writes a copy past the cap).
 fn append(s: &mut Session, line: &Value, edits: usize) {
+    let lost = s.recovery.lost;
     let result = (|| -> Result<bool, String> {
         let bytes = line_bytes(line)?;
         ensure_writer(s)?;
@@ -882,11 +974,12 @@ fn append(s: &mut Session, line: &Value, edits: usize) {
             return Err("no journal".into());
         };
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if w.bytes.saturating_add(len) > cfg.max_bytes {
+        // a line is missing (a full disk): the next ones do not replay without it, a copy does
+        if lost || w.bytes.saturating_sub(w.counted_from).saturating_add(len) > cfg.max_bytes {
             return Ok(false);
         }
-        w.file.write_all(&bytes).map_err(|e| e.to_string())?;
-        w.bytes = w.bytes.saturating_add(len);
+        bicraft_env::quota::room_for_a_line(&w.path).map_err(|e| e.to_string())?;
+        put_line(w, &bytes)?;
         w.edits = w.edits.saturating_add(edits);
         w.unsynced = w.unsynced.saturating_add(1);
         if w.unsynced >= cfg.sync_every.max(1) || w.last_sync.elapsed() >= cfg.sync_interval {
@@ -903,7 +996,10 @@ fn append(s: &mut Session, line: &Value, edits: usize) {
         }
         // past the cap: a copy replaces the lines
         Ok(false) => write_copy(s),
-        Err(e) => s.recovery.error = Some(e),
+        Err(e) => {
+            s.recovery.error = Some(e);
+            s.recovery.lost = true;
+        }
     }
 }
 
@@ -953,6 +1049,116 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// Whether `name` is a recovery copy of journal `id`: `<id>.<n>.copy.json` (without the number up
+/// to 0.14).
+fn own_copy(id: &str, name: &str) -> bool {
+    name.strip_prefix(id)
+        .and_then(|r| r.strip_suffix(COPY_EXT))
+        .is_some_and(|n| {
+            n.is_empty()
+                || n.strip_prefix('.')
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Removes the copies of journal `id` but `keep`, and what an interrupted write left of them.
+fn remove_copies(dir: &Path, id: &str, keep: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let tmp = name.starts_with(id) && (name.ends_with(TMP_SUFFIX) || name.ends_with(".tmp"));
+        if (tmp || own_copy(id, &name)) && Some(name.as_str()) != keep {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Puts `head` and `mark` in the journal's place, at once: until then the lines it held stay.
+/// Where an open file cannot be replaced, the mark goes after them (the last copy counts).
+fn restart(w: &mut Writer, head: &[u8], mark: &[u8]) -> Result<(), String> {
+    let fresh = || -> std::io::Result<File> {
+        let r = Replacement::begin(&w.path)?;
+        let mut f = r.file()?;
+        f.write_all(head)?;
+        f.write_all(mark)?;
+        // locked before it has the journal's name, so no other session ever sees it free
+        let mine = OpenOptions::new().read(true).write(true).open(r.temp_path())?;
+        mine.try_lock().map_err(std::io::Error::from)?;
+        r.commit(None)?;
+        Ok(mine)
+    };
+    let len = |b: &[u8]| u64::try_from(b.len()).unwrap_or(u64::MAX);
+    match fresh() {
+        Ok(mut f) => {
+            f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            w.file = f;
+            w.bytes = len(head).saturating_add(len(mark));
+            w.counted_from = 0;
+        }
+        Err(_) => {
+            w.counted_from = w.bytes;
+            put_line(w, mark)?;
+            w.file.sync_data().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes one line at the end of the journal, or nothing: a part of a line (a full disk) would
+/// hide every line after it.
+fn put_line(w: &mut Writer, line: &[u8]) -> Result<(), String> {
+    if let Err(e) = w.file.write_all(line) {
+        let _ = w.file.set_len(w.bytes);
+        let _ = w.file.seek(SeekFrom::Start(w.bytes));
+        return Err(bicraft_env::files::explain(&e));
+    }
+    w.bytes = w
+        .bytes
+        .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+    Ok(())
+}
+
+/// Notes in the journal that a save is about to put `files` on the disk (`{path, size, sum}` or
+/// `{path, gone}` from the project's folder; `{size, mtime_ms}` for a single file). A process
+/// stopped between the save and the end of its journal would else offer edits the file has.
+pub(crate) fn note_saving(s: &mut Recovery, files: Value) {
+    let Some(w) = s.writer.as_mut() else { return };
+    if let Ok(line) = line_bytes(&json!({"saving": files}))
+        && put_line(w, &line).is_ok()
+    {
+        let _ = w.file.sync_data();
+    }
+}
+
+/// Whether the file `path` holds what the save noted by `files` was writing.
+fn saved(path: &Path, files: &Value) -> bool {
+    let number = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let Some(list) = files.as_array() else {
+        return std::fs::metadata(path).is_ok_and(|m| {
+            number(files, "size") == Some(m.len()) && number(files, "mtime_ms") == Some(mtime_ms(&m))
+        });
+    };
+    let root = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(Path::new("")).to_path_buf()
+    };
+    !list.is_empty()
+        && list.iter().all(|f| {
+            let Some(rel) = f.get("path").and_then(Value::as_str) else {
+                return false;
+            };
+            let file = root.join(rel);
+            if f.get("gone").is_some() {
+                return file.symlink_metadata().is_err();
+            }
+            std::fs::metadata(&file).is_ok_and(|m| m.is_file() && number(f, "size") == Some(m.len()))
+                && std::fs::read(&file).is_ok_and(|b| number(f, "sum") == Some(bicraft_env::files::fnv(&b)))
+        })
+}
+
 /// Writes the copy (through a temporary file) and restarts the journal after it.
 fn write_copy(s: &mut Session) {
     let result = (|| -> Result<(), String> {
@@ -980,40 +1186,37 @@ fn write_copy(s: &mut Session) {
             report_dirty: s.report_dirty,
             resources,
         };
-        let copy_name = format!("{name}{COPY_EXT}");
-        let path = cfg.dir.join(&copy_name);
-        let tmp = cfg.dir.join(format!("{copy_name}.tmp"));
-        {
-            let f = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let mut w = std::io::BufWriter::new(f);
-            serde_json::to_writer(&mut w, &state).map_err(|e| e.to_string())?;
-            let f = w.into_inner().map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {e}", path.display())
-        })?;
+        // the journal first: what is in the folder without one is a leftover ([`sweep`])
         ensure_writer(s)?;
-        let head = line_bytes(&header(s).ok_or("no journal base")?)?;
         let seq = s.recovery.seq.saturating_add(1);
+        // a name of its own: the journal goes on naming the copy before until it is restarted
+        let copy_name = format!("{name}.{seq}{COPY_EXT}");
+        let path = cfg.dir.join(&copy_name);
+        let fail = |e: std::io::Error| format!("{}: {}", path.display(), bicraft_env::files::explain(&e));
+        let r = Replacement::begin(&path).map_err(fail)?;
+        {
+            let mut w = std::io::BufWriter::new(r.file().map_err(fail)?);
+            serde_json::to_writer(&mut w, &state).map_err(|e| fail(e.into()))?;
+            w.flush().map_err(fail)?;
+        }
+        r.commit(None).map_err(fail)?;
+        let head = line_bytes(&header(s).ok_or("no journal base")?)?;
         let mark = line_bytes(&json!({"seq": seq, "at_ms": now_ms(), "rev": s.revision, "copy": copy_name}))?;
         let w = s.recovery.writer.as_mut().ok_or("no journal")?;
-        w.file.set_len(0).map_err(|e| e.to_string())?;
-        w.file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        w.file.write_all(&head).map_err(|e| e.to_string())?;
-        w.file.write_all(&mark).map_err(|e| e.to_string())?;
-        w.file.sync_data().map_err(|e| e.to_string())?;
-        w.bytes = u64::try_from(head.len().saturating_add(mark.len())).unwrap_or(u64::MAX);
+        restart(w, &head, &mark)?;
+        remove_copies(&cfg.dir, &name, Some(&copy_name));
         w.edits = 0;
         w.unsynced = 0;
         w.last_sync = Instant::now();
         w.copy = true;
         s.recovery.seq = seq;
+        // a replay starts at the copy: it cannot undo what came before
+        s.recovery.floor = crate::history::entry_floor(s);
         s.recovery.view = Some(view_json(s));
         s.recovery.data = Some(data_json(s));
         Ok(())
     })();
+    s.recovery.lost = result.is_err();
     s.recovery.error = result.err();
 }
 
@@ -1044,12 +1247,15 @@ impl Entry {
 struct Parsed {
     header: Value,
     copy: Option<String>,
-    entries: Vec<Entry>,
+    /// Each edit and who made it ([`signed`]).
+    entries: Vec<(Entry, Option<Arc<str>>)>,
     last_ms: u64,
     /// The last view settings written (header or line).
     view: Option<Value>,
     /// The last data sources written (header or line).
     data: Option<Value>,
+    /// What a save after the last edit was writing ([`note_saving`]).
+    saving: Option<Value>,
 }
 
 impl Parsed {
@@ -1081,6 +1287,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
         header,
         copy: None,
         entries: Vec::new(),
+        saving: None,
     };
     for line in lines {
         if line.trim().is_empty() {
@@ -1095,6 +1302,10 @@ fn parse(text: &str) -> Result<Parsed, String> {
         if let Some(t) = v.get("at_ms").and_then(Value::as_u64) {
             p.last_ms = p.last_ms.max(t);
         }
+        if let Some(files) = v.get("saving") {
+            p.saving = Some(files.clone());
+            continue;
+        }
         let view = v.get("view").filter(|v| v.is_object());
         let data = v.get("data").filter(|v| v.is_object());
         if view.is_some() || data.is_some() {
@@ -1104,21 +1315,28 @@ fn parse(text: &str) -> Result<Parsed, String> {
             if let Some(data) = data {
                 p.data = Some(data.clone());
             }
-        } else if let Some(c) = v.get("copy").and_then(Value::as_str) {
+            continue;
+        }
+        // an edit after a save that did not happen
+        p.saving = None;
+        let by: Option<Arc<str>> = v.get("by").and_then(Value::as_str).map(Arc::from);
+        if let Some(c) = v.get("copy").and_then(Value::as_str) {
             p.copy = Some(c.to_string());
             p.entries.clear();
         } else if let Some(cmd) = v.get("cmd").and_then(Value::as_str) {
-            p.entries.push(Entry::Cmd {
+            let e = Entry::Cmd {
                 cmd: cmd.to_string(),
                 params: v.get("params").cloned().unwrap_or(Value::Null),
                 guids: strings(v.get("guids")),
-            });
+            };
+            p.entries.push((e, by));
         } else if let Some(b) = v.get("batch") {
             let steps: Vec<Step> = serde_json::from_value(b.clone()).map_err(|e| e.to_string())?;
-            p.entries.push(Entry::Batch {
+            let e = Entry::Batch {
                 steps,
                 guids: strings(v.get("guids")),
-            });
+            };
+            p.entries.push((e, by));
         }
     }
     Ok(p)
@@ -1147,9 +1365,42 @@ struct Found {
     parsed: Parsed,
 }
 
+/// Removes what stopped processes left in the folder: copies, holder files and temporary files
+/// whose journal is gone, and journals cut before their first line.
+fn sweep(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten().take(MAX_LISTED.saturating_mul(4)) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((id, rest)) = name.split_at_checked(33).filter(|(id, _)| valid_id(id)) else {
+            continue;
+        };
+        let journal = dir.join(format!("{id}{JOURNAL_EXT}"));
+        let leftover = if rest == JOURNAL_EXT {
+            // a session being opened writes its header at once
+            e.metadata().is_ok_and(|m| {
+                m.len() == 0
+                    && m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(60))
+            })
+        } else {
+            rest.starts_with('.') && journal.symlink_metadata().is_err()
+        };
+        if leftover {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Journals of the folder (not held by a live session), of key `key` when given, of the
 /// config's owner. Journals without edits or copy are deleted on the way.
 fn scan(cfg: &RecoveryConfig, key: Option<&str>, skip: Option<&str>) -> Vec<Found> {
+    if key.is_none() {
+        sweep(&cfg.dir);
+    }
     let Ok(dir) = std::fs::read_dir(&cfg.dir) else {
         return Vec::new();
     };
@@ -1179,6 +1430,15 @@ fn scan(cfg: &RecoveryConfig, key: Option<&str>, skip: Option<&str>) -> Vec<Foun
             remove_journal(cfg, id);
             continue;
         }
+        let path = parsed.header.get("path").and_then(Value::as_str).unwrap_or("");
+        if let Some(files) = &parsed.saving
+            && !parsed.untitled()
+            && saved(Path::new(path), files)
+        {
+            // the process stopped once the edits were in the file
+            remove_journal(cfg, id);
+            continue;
+        }
         out.push(Found {
             id: id.to_string(),
             parsed,
@@ -1193,7 +1453,8 @@ fn identity_of_path(path: &Path, kind: &str) -> Option<Identity> {
     match kind {
         "project" => bicraft_pbip::locate(path)
             .ok()
-            .and_then(|p| project_identity(&p).ok()),
+            .and_then(|p| project_identity(&p).ok())
+            .map(|(identity, _)| identity),
         k => file_identity(path, k).ok(),
     }
 }
@@ -1218,7 +1479,7 @@ fn offer_json(s_root: Option<&Path>, f: &Found, current: Option<&Identity>) -> V
         _ => "changed",
     };
     let copy = f.parsed.copy.is_some();
-    let edits: usize = f.parsed.entries.iter().map(Entry::edits).sum();
+    let edits: usize = f.parsed.entries.iter().map(|(e, _)| e.edits()).sum();
     let recoverable = status == "same" || (copy && status != "missing");
     let why = match status {
         "same" => None,
@@ -1481,7 +1742,7 @@ pub(crate) fn recovery_list(s: &Session, p: &Value) -> Result<Value, String> {
 fn remove_journal(cfg: &RecoveryConfig, id: &str) -> bool {
     let j = cfg.dir.join(format!("{id}{JOURNAL_EXT}"));
     let removed = std::fs::remove_file(&j).is_ok();
-    let _ = std::fs::remove_file(cfg.dir.join(format!("{id}{COPY_EXT}")));
+    remove_copies(&cfg.dir, id, None);
     let _ = std::fs::remove_file(cfg.dir.join(format!("{id}{OWNER_EXT}")));
     removed
 }
@@ -1547,6 +1808,18 @@ pub(crate) fn recovery_discard(s: &mut Session, p: &Value) -> Result<Value, Stri
     Ok(json!({"discarded": gone, "offers": s.recovery.offers}))
 }
 
+/// Takes the journal another session left. A process this one is starting holds a copy of every open
+/// file for an instant, a listing's shared lock with it: hence a few tries.
+fn lock_left(f: &File) -> Result<(), String> {
+    for _ in 0..20 {
+        if f.try_lock().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err("these edits are open in another session".into())
+}
+
 /// `recovery.apply {id?}`: replays a journal of the open file. Runs outside the command's own
 /// history step ([`Session::execute`] calls it directly): every replayed command is its own
 /// step, journaled again in this session's journal.
@@ -1591,8 +1864,7 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
     }
     let jpath = cfg.dir.join(format!("{id}{JOURNAL_EXT}"));
     let mut f = File::open(&jpath).map_err(|e| format!("journal {id}: {e}"))?;
-    f.try_lock()
-        .map_err(|_| "these edits are open in another session".to_string())?;
+    lock_left(&f)?;
     let parsed = parse(&read_bounded(&mut f, MAX_READ_BYTES)?)?;
     if parsed.header.get("owner").and_then(Value::as_str) != cfg.owner.as_deref() {
         return Err("that journal is not yours".into());
@@ -1603,7 +1875,7 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
         .and_then(|b| serde_json::from_value(b.clone()).ok());
     let same = recorded.as_ref() == Some(&base.identity);
     let copy_path = match &parsed.copy {
-        Some(c) if *c == format!("{id}{COPY_EXT}") => Some(cfg.dir.join(c)),
+        Some(c) if own_copy(&id, c) => Some(cfg.dir.join(c)),
         Some(_) => return Err("the journal names a recovery copy that is not its own".into()),
         None => None,
     };
@@ -1641,8 +1913,7 @@ fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str) -> Result<Val
     }
     let jpath = cfg.dir.join(format!("{id}{JOURNAL_EXT}"));
     let mut f = File::open(&jpath).map_err(|e| format!("journal {id}: {e}"))?;
-    f.try_lock()
-        .map_err(|_| "these edits are open in another session".to_string())?;
+    lock_left(&f)?;
     let parsed = parse(&read_bounded(&mut f, MAX_READ_BYTES)?)?;
     if parsed.header.get("owner").and_then(Value::as_str) != cfg.owner.as_deref() {
         return Err("that journal is not yours".into());
@@ -1651,7 +1922,7 @@ fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str) -> Result<Val
         return Err("that journal is not a new model's".into());
     }
     let copy_path = match &parsed.copy {
-        Some(c) if *c == format!("{id}{COPY_EXT}") => cfg.dir.join(c),
+        Some(c) if own_copy(id, c) => cfg.dir.join(c),
         Some(_) => return Err("the journal names a recovery copy that is not its own".into()),
         None => {
             return Err(
@@ -1687,7 +1958,7 @@ fn replay(s: &mut Session, parsed: &Parsed, copy: Option<&Path>) -> Result<Value
 }
 
 fn replay_from(s: &mut Session, parsed: &Parsed, state: Option<CopyState>) -> Result<Value, String> {
-    let total: usize = parsed.entries.iter().map(Entry::edits).sum();
+    let total: usize = parsed.entries.iter().map(|(e, _)| e.edits()).sum();
     let mut used_copy = false;
     if let Some(state) = state {
         overlay(s, state);
@@ -1695,7 +1966,9 @@ fn replay_from(s: &mut Session, parsed: &Parsed, state: Option<CopyState>) -> Re
     }
     let mut applied = 0usize;
     let mut failed = Value::Null;
-    for (i, e) in parsed.entries.iter().enumerate() {
+    for (i, (e, by)) in parsed.entries.iter().enumerate() {
+        // a line of one person's session is the caller's
+        let _by = by.clone().map(|by| crate::call_scope::author_key(Some(by)));
         let r = match e {
             Entry::Cmd { cmd, params, guids } => replayable(cmd, params).and_then(|()| {
                 tape_play(guids);
@@ -1879,7 +2152,7 @@ fn overlay(s: &mut Session, mut state: CopyState) {
             }
         }
     }
-    let before = crate::history::before(s, "recovery.apply");
+    let before = crate::history::before(s, "recovery.apply", false);
     s.model = state.model;
     s.report = state.report;
     s.model_error = state.model_error;
@@ -1996,7 +2269,7 @@ impl Session {
                 .entries
                 .iter()
                 .skip(i)
-                .map(|e| match e {
+                .map(|(e, _)| match e {
                     Entry::Cmd { cmd, .. } => json!({"command": cmd}),
                     Entry::Batch { steps, .. } => json!({
                         "command": "batch",
@@ -2041,10 +2314,101 @@ pub struct PendingEdits {
 impl PendingEdits {
     /// How many edits (a batch counts its steps).
     pub fn len(&self) -> usize {
-        self.parsed.entries.iter().map(Entry::edits).sum()
+        self.parsed.entries.iter().map(|(e, _)| e.edits()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.parsed.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir::TempDir;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    fn measure(s: &mut Session, name: &str) {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "T", "name": name, "expression": "1"}),
+        );
+    }
+
+    /// The disk is full for one line (the journal is a file that takes none), then is not: the
+    /// edit whose line is missing comes back with the others.
+    #[test]
+    fn an_edit_the_journal_could_not_take_is_in_the_next_copy() {
+        let dir = TempDir::new("recovery-full");
+        let mut s = Session::new();
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Shop"}));
+        run(&mut s, "table.import", json!({"name": "T", "csv": "A\n1\n"}));
+        run(&mut s, "file.save", json!({}));
+        drop(s);
+        let cfg = RecoveryConfig::new(dir.join("recovery"));
+        let open = || {
+            let mut s = Session::new();
+            s.set_recovery(Some(cfg.clone()));
+            run(&mut s, "file.open", json!({"path": dir.join("Shop.pbip")}));
+            s
+        };
+        let mut s = open();
+        measure(&mut s, "One");
+        let w = s.recovery.writer.as_mut().unwrap();
+        let read_only = File::open(&w.path).unwrap();
+        let file = std::mem::replace(&mut w.file, read_only);
+        measure(&mut s, "Two");
+        assert!(s.recovery.error.is_some());
+        s.recovery.writer.as_mut().unwrap().file = file;
+        measure(&mut s, "Three");
+        assert!(s.recovery.error.is_none());
+        measure(&mut s, "Four");
+        drop(s);
+
+        let mut s = open();
+        run(&mut s, "recovery.apply", json!({}));
+        let names: Vec<_> = s.model.as_ref().unwrap().tables[0]
+            .measures
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, ["One", "Two", "Three", "Four"]);
+    }
+
+    /// A process stopped while it wrote a copy, at every point of it: the journal still names a
+    /// copy that is there, and what is left of the other one goes.
+    #[test]
+    fn a_copy_cut_short_leaves_the_journal_before_it() {
+        let dir = TempDir::new("recovery-copy-cut");
+        let cfg = RecoveryConfig::new(dir.join("recovery"));
+        let mut s = Session::new();
+        s.set_recovery(Some(cfg.clone()));
+        run(&mut s, "model.new", json!({"name": "New"}));
+        run(&mut s, "table.import", json!({"name": "T", "csv": "A\n1\n"}));
+        measure(&mut s, "One");
+        let id = s.recovery.name().unwrap();
+        drop(s);
+        // the copy after it was written, and the journal not restarted yet
+        std::fs::write(cfg.dir.join(format!("{id}.99{COPY_EXT}")), "{}").unwrap();
+        std::fs::write(cfg.dir.join(format!("{id}.100{COPY_EXT}{TMP_SUFFIX}")), "{").unwrap();
+        // and the leftovers of a journal that is gone
+        let gone = id.replace(|c: char| c.is_ascii_hexdigit(), "0");
+        std::fs::write(cfg.dir.join(format!("{gone}.3{COPY_EXT}")), "{}").unwrap();
+        // and a journal cut before its first line, once no session can be about to write it
+        let empty = File::create(cfg.dir.join(gone.replace("0-", "1-") + JOURNAL_EXT)).unwrap();
+        let minutes_ago = std::time::SystemTime::now() - Duration::from_secs(300);
+        empty.set_modified(minutes_ago).unwrap();
+        let mut s = Session::new();
+        s.set_recovery(Some(cfg.clone()));
+        let list = run(&mut s, "recovery.list", json!({"all": true}));
+        assert_eq!(list["offers"][0]["recoverable"], true, "{list}");
+        run(&mut s, "recovery.apply", json!({"id": id}));
+        assert!(s.model.as_ref().unwrap().tables[0].measures[0].name == "One");
+        s.recovery_close();
+        assert_eq!(std::fs::read_dir(&cfg.dir).unwrap().count(), 0);
     }
 }

@@ -103,8 +103,26 @@ pub fn table_model_items(table: &str, hidden: bool, l: Lang) -> Vec<Item> {
     ]
 }
 
-/// A column's Hide (or Unhide) and New group (the Groups dialog).
-pub fn column_items(table: &str, column: &str, hidden: bool, l: Lang) -> Vec<Item> {
+/// What the menu item of the Groups dialog says on a column: Edit groups on a group column
+/// (`grouped`), New group on any other.
+pub fn group_text(grouped: bool, l: Lang) -> &'static str {
+    if grouped {
+        l.t("Edit groups", "Modifier les groupes")
+    } else {
+        l.t("New group", "Nouveau groupe")
+    }
+}
+
+/// Whether column `column` of table `table` of the snapshot's model `model` is a group column.
+pub fn is_group(model: &Value, table: &str, column: &str) -> bool {
+    named(model.get("tables"), table)
+        .and_then(|t| named(t.get("columns"), column))
+        .is_some_and(|c| c.get("group").is_some_and(|g| !g.is_null()))
+}
+
+/// A column's Hide (or Unhide) and New group, or Edit groups on a group column (`grouped`; the
+/// Groups dialog).
+pub fn column_items(table: &str, column: &str, hidden: bool, grouped: bool, l: Lang) -> Vec<Item> {
     vec![
         item(
             "column.set",
@@ -114,7 +132,7 @@ pub fn column_items(table: &str, column: &str, hidden: bool, l: Lang) -> Vec<Ite
         item(
             "column.group",
             json!({"table": table, "column": column}),
-            l.t("New group", "Nouveau groupe"),
+            group_text(grouped, l),
         ),
     ]
 }
@@ -222,7 +240,8 @@ pub fn model_menu(
     let items = match sel {
         Some(Sel::Table(t)) => table_model_items(t, is_hidden(model, t, None), l),
         Some(Sel::Column { table, name }) => {
-            column_items(table, name, is_hidden(model, table, Some(name)), l)
+            let hidden = is_hidden(model, table, Some(name));
+            column_items(table, name, hidden, is_group(model, table, name), l)
         }
         Some(Sel::Measure { table, name }) => {
             measure_items(table, name, is_measure_hidden(model, table, name), l)

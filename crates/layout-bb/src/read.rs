@@ -492,7 +492,7 @@ fn read_bookmarks(v: &Value, at: &At, report: &mut Report, un: &mut Unmapped) {
                         names.push(json!(n));
                         report.bookmarks.push(NamedDocument {
                             name: n.to_string(),
-                            document: c.clone(),
+                            document: std::sync::Arc::new(c.clone()),
                         });
                     }
                     _ => un.put(&bat.key("children").index(j), c.clone()),
@@ -518,7 +518,7 @@ fn read_bookmarks(v: &Value, at: &At, report: &mut Report, un: &mut Unmapped) {
             items.push(json!({"name": name}));
             report.bookmarks.push(NamedDocument {
                 name: name.to_string(),
-                document: b.clone(),
+                document: std::sync::Arc::new(b.clone()),
             });
         }
     }
@@ -850,6 +850,9 @@ fn read_pod(pod: &Object, at: &At, un: &mut Unmapped) -> Value {
     Value::Object(b)
 }
 
+/// The numbers of a layout's position that are the visual's own.
+const POSITION_NUMBERS: [&str; 6] = ["x", "y", "z", "width", "height", "tabOrder"];
+
 /// The position keys of a PBIR mobile state, in Desktop's order.
 const POSITION_ORDER: [&str; 7] = ["x", "y", "z", "height", "width", "tabOrder", "angle"];
 
@@ -932,10 +935,26 @@ fn read_visual(container: &Object, index: usize) -> Visual {
                     un.put(&at, val.clone());
                     continue;
                 };
+                let mut desktop = false;
                 for (i, l) in list.iter().enumerate() {
                     let lat = at.index(i);
                     match (l.get("id").and_then(Value::as_i64), l.get("position")) {
-                        (Some(0), Some(_)) if l.as_object().map(Map::len) == Some(2) => {}
+                        // The desktop layout is the visual's own position, read above (the first of
+                        // that id): only what else it says is unmapped, or its old numbers would
+                        // come back over an edit.
+                        (Some(0), Some(Value::Object(p))) if !desktop => {
+                            desktop = true;
+                            for (lk, lv) in l.as_object().into_iter().flatten() {
+                                if lk != "id" && lk != "position" {
+                                    un.put(&lat.key(lk), lv.clone());
+                                }
+                            }
+                            for (pk, pv) in p {
+                                if !POSITION_NUMBERS.contains(&pk.as_str()) || !pv.is_number() {
+                                    un.put(&lat.key("position").key(pk), pv.clone());
+                                }
+                            }
+                        }
                         (Some(1), Some(Value::Object(p))) if mobile.is_none() => {
                             let mut pos = Map::new();
                             for key in POSITION_ORDER {

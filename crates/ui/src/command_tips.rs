@@ -16,6 +16,7 @@ pub fn of(id: &str, l: Lang) -> Option<&'static str> {
 const TIPS: &[(&str, &str, &str)] = &[
     ("file.open", "Open a report, a project or a model", "Ouvrir un rapport, un projet ou un modèle"),
     ("file.inspect", "Show what the open file contains", "Afficher le contenu du fichier ouvert"),
+    ("file.take_changes", "Bring in what another program changed in the file, beside your unsaved changes", "Intégrer ce qu'un autre programme a modifié dans le fichier, à côté de vos modifications non enregistrées"),
     ("file.set_cache_abf", "Read this project's data from a cache file you choose", "Lire les données de ce projet dans un fichier de cache choisi"),
     ("file.save", "Save the changes to the open file", "Enregistrer les modifications dans le fichier ouvert"),
     ("file.save_as", "Save under a new name or in another format", "Enregistrer sous un autre nom ou dans un autre format"),
@@ -44,7 +45,7 @@ const TIPS: &[(&str, &str, &str)] = &[
     ("table.add", "Add a table", "Ajouter une table"),
     ("model.add_date_table", "Create a calendar table with year, month and day columns", "Créer une table de calendrier avec les colonnes année, mois et jour"),
     ("source.navigate", "Load data from a file, a folder, the web or a database", "Charger des données d'un fichier, d'un dossier, du web ou d'une base de données"),
-    ("source.settings", "Set the credentials and privacy level of each data source", "Régler les identifiants et le niveau de confidentialité de chaque source de données"),
+    ("source.settings", "Set the credentials and privacy level of each data source", "Régler les informations d'identification et le niveau de confidentialité de chaque source de données"),
     ("table.enter_data", "Type or paste a small table", "Saisir ou coller une petite table"),
     ("table.import", "Add a table from a file, a query or a DAX expression", "Ajouter une table à partir d'un fichier, d'une requête ou d'une expression DAX"),
     ("table.add_refresh_info", "Add a table that says when the data was last refreshed", "Ajouter une table qui indique la dernière actualisation des données"),
@@ -209,7 +210,10 @@ mod tests {
         let save = crate::registry::find("file.save").map(|c| c.tooltip(Lang::Fr, &Ok(()), false, os, false));
         assert_eq!(
             save.as_deref(),
-            Some("Enregistrer les modifications dans le fichier ouvert (Ctrl+S)")
+            Some(
+                "Enregistrer les modifications dans le fichier ouvert (Ctrl+S)\n\
+                 Annuler ne défait pas le fichier écrit"
+            )
         );
     }
 }

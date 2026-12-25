@@ -22,13 +22,15 @@
 //! Each is one command, so one undo step; each refuses (changing nothing) when it would not
 //! remove the reference it is asked about.
 
+use std::sync::Arc;
+
 use bicraft_dax::ast::Expr;
-use bicraft_report::{FieldRef, Visual, query};
+use bicraft_report::{FieldRef, Report, Visual, query};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::edit::{Edit, apply};
-use crate::params::{allow, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::{ModelChange, ParsedField, SiteKind, apply_change, field_text, find_refs, parse_field};
 use crate::report::{page_index, parts, visual_index};
 
@@ -659,10 +661,10 @@ pub(crate) fn report_remove_reference(s: &mut Session, p: &Value) -> Result<Valu
                 .get_mut(i)
                 .ok_or("internal: bookmark index out of range")?;
             at.insert("bookmark".into(), json!(b.name));
-            let mut doc = b.document.clone();
+            let mut doc = Value::clone(&b.document);
             let st = strip_bookmark(&mut doc, &f);
             if st.clean() {
-                b.document = doc;
+                b.document = Arc::new(doc);
             }
             st
         }
@@ -829,6 +831,32 @@ fn rebind_level(v: &mut Value, scope: &[(String, String)], from: &Level, to: &Le
     (1, 0)
 }
 
+/// The table the report's references give the measure `name`, which must be one.
+fn measure_table(r: &Report, name: &str) -> Result<String, String> {
+    let mut tables: Vec<String> = Vec::new();
+    for (_, doc) in crate::refs::raw_documents_ref(r) {
+        crate::refs::find_refs(doc, &mut |site| {
+            if site.kind == crate::refs::SiteKind::Measure
+                && site.property.eq_ignore_ascii_case(name)
+                && !tables.iter().any(|t| t.eq_ignore_ascii_case(site.entity))
+            {
+                tables.push(site.entity.to_string());
+            }
+        });
+    }
+    match tables.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!("the report has no measure reference to [{name}]")),
+        many => Err(format!(
+            "[{name}] is a measure of several tables in the report: name one of {}",
+            many.iter()
+                .map(|t| crate::edit::dax_column(t, name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 /// `report.rebind` of a hierarchy level the model lacks to another level.
 fn rebind_hierarchy_level(s: &mut Session, from: &Level, to_text: &str) -> Result<Value, String> {
     let (model, r) = parts(s)?;
@@ -892,9 +920,10 @@ fn rebind_hierarchy_level(s: &mut Session, from: &Level, to_text: &str) -> Resul
     )
 }
 
-/// `report.rebind {from, to}`.
+/// `report.rebind {from, to, replace?}`.
 pub(crate) fn report_rebind(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["from", "to"])?;
+    allow(p, &["from", "to", "replace"])?;
+    let replace = opt_bool(p, "replace")?.unwrap_or(false);
     let from_text = str_param(p, "from")?;
     let to_text = str_param(p, "to")?;
     if let Some(from) = parse_level(from_text) {
@@ -902,6 +931,11 @@ pub(crate) fn report_rebind(s: &mut Session, p: &Value) -> Result<Value, String>
     }
     let (table, name) = match parse_field(from_text)? {
         ParsedField::Qualified { table, name } => (table, name),
+        // as report.validate names a measure: the table the report's references give it
+        ParsedField::Measure(name) => {
+            let (_, r) = parts(s)?;
+            (measure_table(r, &name)?, name)
+        }
         _ => {
             return Err(format!(
                 "`from` must name the field as Table[Name], not `{from_text}`"
@@ -921,10 +955,11 @@ pub(crate) fn report_rebind(s: &mut Session, p: &Value) -> Result<Value, String>
     } else {
         model.table(&table).is_some_and(|t| t.column(&name).is_some())
     };
-    if present {
+    if present && !replace {
         return Err(format!(
             "{from_text} is in the model: report.rebind re-points references the model cannot \
-             resolve; use visual.bind, or rename the field with update_report"
+             resolve; to show {to_text} in its place everywhere in the report, pass \"replace\": true; to \
+             give the field another name, rename it with update_report"
         ));
     }
     let change = ModelChange::Rebound {
@@ -1110,9 +1145,7 @@ fn param_row(
     table: &str,
     f: &FieldName,
 ) -> Result<(String, Vec<bicraft_dax::Span>, usize, bicraft_dax::Span), String> {
-    let t = m
-        .table(table)
-        .ok_or_else(|| format!("the model has no table `{table}`"))?;
+    let t = m.table(table).ok_or_else(|| crate::not_found::table(m, table))?;
     if !t.columns.iter().any(crate::parameters::is_fields_column) {
         return Err(format!("table `{}` is not a field parameter", t.name));
     }

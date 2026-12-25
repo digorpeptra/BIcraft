@@ -57,7 +57,7 @@ fn display_names(v: &Value, out: &mut BTreeSet<String>) {
 }
 
 /// The packages: name, `.pbiviz.json`.
-fn packages() -> Vec<(&'static str, Value)> {
+pub(crate) fn packages() -> Vec<(&'static str, Value)> {
     use bicraft_engine::{bvis as b, chart_pack as c, spec_visual as s};
     let mut out: Vec<(&str, Value)> = c::VISUALS
         .iter()
@@ -75,8 +75,8 @@ fn packages() -> Vec<(&'static str, Value)> {
 /// The catalogue holds the phrases the visuals and their renderer ask for, no fewer and no more.
 #[test]
 fn the_catalogue_holds_the_phrases_the_visuals_ask_for() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let render = Path::new(env!("CARGO_MANIFEST_DIR")).join("../render/src");
+    let src = Path::new(crate::ENGINE).join("src");
+    let render = Path::new(crate::ENGINE).join("../render/src");
     let ts: Vec<(String, String)> = [
         "visual_runtime",
         "spec_visual",
@@ -284,7 +284,7 @@ fn the_chart_visuals_draw_alike_in_every_language() {
         }
     }
     let body = "var V = M[c.kind]; var o = {units: [], hits: []}; \
-                return V.turn(V.layout(V.dataFromJson(c.data), c.opts, c.w, c.h, o), c.opts, c.data.locale || '', c.w);";
+                return V.turn(V.layoutSaid(V.layout, V.dataFromJson(c.data), c.opts, c.w, c.h, o), c.opts, c.data.locale || '', c.w);";
     if let Some(ts) = node(&lib, body, &cases) {
         compare(&ts, &rust);
     }
@@ -327,8 +327,14 @@ fn formatted_numbers_match_in_every_language() {
         "#,0.0,,\"M\"",
         "0.00E+00",
         "\\$#,0.00;(\\$#,0.00)",
+        // a dynamic format that writes the value out has no digit of it (G345)
+        "\"2 h 05\"",
+        "\"-\"",
+        "#,0;\"neg\"",
+        "# ##0 \"€\"",
+        "h:mm",
     ];
-    let values = [0.0, 7.5, -1234.5, 98_765.432, 1_234_567.891, 0.256];
+    let values = [0.0, 0.5, 7.5, -1234.5, 98_765.432, 1_234_567.891, 0.256];
     let mut cases = Vec::new();
     let mut rust: Vec<(String, Value)> = Vec::new();
     for (lang, _) in visual_words::languages() {
@@ -492,5 +498,47 @@ fn a_broken_spec_is_explained_in_the_readers_language() {
     .enumerate()
     {
         assert!(got[i].as_str().is_some_and(|s| s.contains(want)), "{want}: {}", got[i]);
+    }
+}
+
+/// The previous value and the target are written with their own formats, the difference with the
+/// field's: a value in millions does not make the thousands beside it "0.0M".
+#[test]
+fn a_gauges_reference_keeps_its_own_format() {
+    let rows = json!([["2024-01-01", 40000, 40000], ["2024-02-01", 1500000, 40000]]);
+    let mut cases = Vec::new();
+    for to in ["previous", "target"] {
+        cases.push(
+            json!({"rows": rows, "formats": ["", "#,0", "#,0"], "names": ["", "V", "T"],
+            "own": [null, ["#,0,\"K\"", "#,0.0,,\"M\""], null],
+            "options": {"gaugeStyle": "kpi", "compareTo": to}, "lang": "en"}),
+        );
+    }
+    let texts = |v: &Value| -> Vec<String> {
+        let prims = v["prims"].as_array().unwrap();
+        prims
+            .iter()
+            .filter_map(|p| p["text"].as_str().map(str::to_string))
+            .collect()
+    };
+    let mut drawn: Vec<Value> = cases
+        .iter()
+        .map(|c| chart_pack::layout("gauge", c, 700.0, 400.0).json())
+        .collect();
+    let lib = bicraft_engine::chart_pack::layout_script().unwrap();
+    if let Some(ts) = node(&lib, "return M.layout('gauge', c, 700, 400);", &cases) {
+        drawn.extend(ts.as_array().unwrap().iter().cloned());
+    }
+    for (i, d) in drawn.iter().enumerate() {
+        let t = texts(d);
+        assert!(t.iter().any(|t| t == "1.5M"), "{t:?}");
+        assert!(!t.iter().any(|t| t.contains("0.0M")), "{t:?}");
+        let want = if i % 2 == 0 {
+            "Previous: 40K"
+        } else {
+            "Target: 40,000"
+        };
+        assert!(t.iter().any(|t| t == want), "{want}: {t:?}");
+        assert!(t.iter().any(|t| t.starts_with("+1,460,000")), "{t:?}");
     }
 }

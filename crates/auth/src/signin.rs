@@ -324,15 +324,15 @@ pub(crate) fn form(fields: &[(&str, &str)]) -> String {
 
 fn agent(url: &str) -> ureq::Agent {
     let https = url.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("https://"));
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .https_only(https)
         .max_redirects(0)
         .proxy(None)
         .timeout_global(Some(HTTP_TIMEOUT))
         .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+        .build();
+    bicraft_env::authority::http_agent(config)
 }
 
 /// POSTs a form to `url` and reads its JSON answer: (status, object).

@@ -314,7 +314,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(860.0);
+            widgets::dialog_width(ui, 860.0);
             let mut action = widgets::dialog_body(ui, "bicraft-viscalc-body", |ui| body(app, ui, &mut e, l));
             footer(ui, &mut e, l, &mut action, &mut close);
             if let Some(c) = action {
@@ -693,6 +693,7 @@ fn matrix(ui: &mut Ui, v: Option<&Value>, l: Lang, t: &Tokens) {
         .max_height(300.0)
         .max_width(580.0)
         .show(ui, |ui| {
+            widgets::page_keys(ui);
             egui::Grid::new("bicraft-viscalc-grid")
                 .striped(true)
                 .spacing(egui::vec2(14.0, 3.0))

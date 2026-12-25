@@ -1,8 +1,11 @@
 //! DAX tokens: identifiers, `'quoted table'` names, `[bracketed]` column/measure names, string and
-//! number literals, operators, and the three comment forms (`//`, `--`, `/* */`).
+//! number literals, dates (`dt"2024-02-29"`), operators, and the three comment forms (`//`, `--`,
+//! `/* */`).
 //!
 //! DAX queries ([`lex_query`]) add three tokens that expressions never contain: `@name` XMLA
 //! parameters, `:` (type hints of user-defined function parameters) and `=>` (function bodies).
+
+use bicraft_locale::calendar;
 
 use crate::{Raw, Span};
 
@@ -15,6 +18,8 @@ pub enum TokenKind {
     /// `[Amount]` with `]]` unescaped.
     Bracket(String),
     Str(String),
+    /// `dt"2024-02-29"`: a date or a date and time, what its quotes hold.
+    Date(String),
     Number(String),
     /// `@name`: an XMLA query parameter (DAX queries only); holds the name without `@`.
     Param(String),
@@ -185,6 +190,32 @@ fn lex_mode(text: &str, diags: &mut Vec<Raw>, query: bool) -> Vec<Token> {
             b':' if query => out.push(single(TokenKind::Op(":"))),
             // A lone `.` (not a number's) separates a column from its variation: `T[Date].[Year]`.
             b'.' => out.push(single(TokenKind::Op("."))),
+            b'd' | b'D' if is_date_start(rest) => {
+                let (s, end) = delimited(text, i + 2, '"');
+                i = end.unwrap_or(text.len());
+                let span = Span { start, end: i };
+                if end.is_none() {
+                    diags.push(Raw::error(
+                        "unterminated-string",
+                        span,
+                        "unterminated date literal",
+                    ));
+                } else if date_serial(&s).is_none() {
+                    diags.push(Raw::error(
+                        "invalid-date-literal",
+                        span,
+                        format!(
+                            "\"{s}\" is not a date DAX has: write dt\"YYYY-MM-DD\", dt\"YYYY-MM-DDThh:mm:ss\" \
+                             or dt\"YYYY-MM-DD hh:mm:ss\", from the year 100 to 9999-12-31"
+                        ),
+                    ));
+                }
+                out.push(Token {
+                    kind: TokenKind::Date(s),
+                    span,
+                });
+                continue;
+            }
             _ if is_ident_start(rest) => {
                 let len = rest
                     .char_indices()
@@ -213,7 +244,14 @@ fn lex_mode(text: &str, diags: &mut Vec<Raw>, query: bool) -> Vec<Token> {
                     diags.push(Raw::error(
                         "unexpected-character",
                         Span { start, end },
-                        format!("unexpected character `{ch}`"),
+                        // what separates arguments where the decimal separator is a comma
+                        if ch == ';' {
+                            "unexpected character `;`: DAX separates arguments with a comma (`,`) and writes decimals \
+                             with a point (`.`)"
+                                .to_string()
+                        } else {
+                            format!("unexpected character `{ch}`")
+                        },
                     ));
                     i = end;
                     continue;
@@ -230,6 +268,48 @@ fn lex_mode(text: &str, diags: &mut Vec<Raw>, query: bool) -> Vec<Token> {
         },
     });
     out
+}
+
+/// Whether `rest` starts with `dt"`: DAX keywords have no case.
+fn is_date_start(rest: &str) -> bool {
+    rest.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("dt\""))
+}
+
+/// The day number (from 1899-12-30, the time as the fraction) of what a `dt"…"` literal holds: `YYYY-MM-DD`,
+/// alone or before `T` or a space and `hh:mm:ss`, the month and the day of one digit or two
+/// (<https://learn.microsoft.com/dax/dax-syntax-reference>, "Date and time literal", whose example has
+/// `2015-1-9T02:30:00`). `None` for another text, a date the calendar does not have, or one past
+/// 9999-12-31 00:00:00, the last the same page gives.
+pub(crate) fn date_serial(text: &str) -> Option<f64> {
+    fn part(t: &str, digits: std::ops::RangeInclusive<usize>) -> Option<i64> {
+        let ok = digits.contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
+        ok.then(|| t.parse().ok()).flatten()
+    }
+    let (date, time) = match text.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (text, None),
+    };
+    let mut parts = date.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let day = calendar::serial_of_valid(part(y, 4..=4)?, part(m, 1..=2)?, part(d, 1..=2)?)?;
+    let mut seconds = 0;
+    if let Some(time) = time {
+        let mut parts = time.split(':');
+        for most in [23, 59, 59] {
+            let n = part(parts.next()?, 2..=2).filter(|n| *n <= most)?;
+            seconds = seconds * 60 + n;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    let serial = day as f64 + seconds as f64 / 86_400.0;
+    (calendar::SERIAL_MIN as f64..=calendar::SERIAL_MAX as f64)
+        .contains(&serial)
+        .then_some(serial)
 }
 
 fn is_param_char(c: char) -> bool {

@@ -500,7 +500,8 @@ What the engine showed (each rule is implemented and has entries):
   measure references are not transformed. Higher precedence applies first. Once applied, a group
   is consumed: measure references inside the measure or the item are not transformed again,
   until a `CALCULATE` filter or a context transition sets or removes a filter on its table.
-  `SELECTEDMEASURE()` outside an item is an error. Result columns of measures are untyped
+  `SELECTEDMEASURE()` outside an item is an error. Selection expressions, and `SELECTEDMEASURE()` over
+  the rows of an iterator, follow Microsoft's page and are not recorded here (G592). Result columns of measures are untyped
   (variant) in a model with calculation groups.
 - **Format strings**: `[_<measure> FormatString]` (what Power BI's visual queries read) and
   `SELECTEDMEASUREFORMATSTRING()` give the first applied item's format string expression, else
@@ -548,6 +549,119 @@ What the engine showed (each rule is implemented and has entries):
 ### Results (2026-10-23)
 
 See the test output; the figures are in `docs/formats/dax-functions.md` §"Evaluator coverage".
+
+## Everyday measures: `tests/everyday` (G526, 2026-12-24)
+
+The recorded verdicts above come from Microsoft's engine, and the random comparisons of
+[G285](gaps-open.md#g285-every-fast-path-gives-the-general-evaluators-answer-2026-12-23) hold BIcraft's fast
+paths to BIcraft's own evaluator: a mistake in both is not seen. Here 230 measures analysts write every day
+are asked a second time in SQL, written from the words of the question, and answered by DuckDB 2.0.1.
+
+| File | What it is |
+|---|---|
+| `crates/engine/tests/everyday/{sales,hospital,sensors}.bim` | Three synthetic models: a shop (95 questions), hospital stays (67), machine sensors (68) |
+| `crates/engine/tests/everyday/{sales,hospital,sensors}.json` | Each question's words, DAX, SQL and DuckDB's value for every cell, subtotals, totals and blanks included (8,014 cells) |
+| `oracles/everyday-measures/` | Makes both (`python oracles/everyday-measures/make.py`); a development check, neither built nor shipped |
+| `crates/engine/tests/model/everyday_tests.rs` | Saves each model as a PBIX, opens it and asks each question twice: as a visual does (`SUMMARIZECOLUMNS` with subtotals), and row by row over the members, where blanks show. `BICRAFT_EVERYDAY=<id>` runs one |
+
+The data has what breaks measures: incomplete first and last years, a February 29, a month without sales,
+products and customers the tables do not list, blank countries, unshipped orders and patients still there,
+products never sold, a silent machine, readings without a value, alarms that pass midnight. The questions
+cover the calendar (to date, last year, fiscal years, moving averages, running totals), shares, ranks with
+ties, ABC classes, baskets, new, returning and lost customers, stock at the last count, budgets at another
+grain, weighted averages, percentiles, bridges, two dates of one table, settings chosen on the page and
+joined texts.
+
+**What differed.** Two faults of BIcraft, corrected ([G526](gaps-open.md#g526-everyday-measures-against-another-engine-2026-12-24)).
+Every other difference was the question's DAX not asking what its words say, and BIcraft's answer is the one
+the reference describes; the usual traps, kept here for whoever writes measures:
+
+- `VALUES(Customer[CustomerKey])` has the blank row when a sale names an unknown customer; `DISTINCT` has not
+  ([VALUES](https://learn.microsoft.com/dax/values-function-dax)).
+- The date table has it too when an inactive relationship leaves rows without a day (stays not ended, orders not sent;
+  G687, 2026-12-24): under `USERELATIONSHIP`, `Calendar[Day] <= Last` keeps those rows, a blank being before every
+  day, and `NOT ISBLANK(Calendar[Day])` leaves them out; days are counted with `DISTINCT`.
+- An average over `DATESINPERIOD(…)` as its table keeps the page's filter on the month: days outside it are
+  blank. The period goes in a `CALCULATE` around the average.
+- `CALCULATETABLE(VALUES('Date'[Date]), 'Date'[Date] <= …)` over a marked date table replaces the filters of the
+  whole table; `FILTER(VALUES('Date'[Date]), …)` keeps them.
+- `TOPN(1, …)` over members that are all blank returns them all.
+- A blank is less than any positive number: the total of a class by share is "A" unless `HASONEVALUE` guards it.
+- Money divided by a whole number is money, with four decimals
+  ([currency arithmetic](formats/dax-functions.md#currency-arithmetic)).
+
+SQL and DAX agree here on what a question means, not on what Power BI Desktop shows: none of the 230 was opened
+there.
+
+## Twelve businesses: `tests/businesses` (G642, 2026-12-24)
+
+An engine can be right on the data it was written with only. Here twelve businesses that look nothing alike are
+drawn from fixed seeds, each with the fifteen measures people of its trade ask for, and each question is
+worked out a second time by DuckDB 2.0.1 from the same raw files, cleaning included.
+
+| Business | What makes it hard |
+|---|---|
+| `stays`: a hospital's stays | stays sent again when corrected (the last sending counts), patients still there, wards not on the list |
+| `payroll` | posts held from one date to another, pay for an earlier month, a person listed twice |
+| `meters`: electricity every ten minutes | readings missing, sent twice or corrected later, -1 for no answer |
+| `ledger` | five currencies at the month's rate, one rate missing, currencies in two cases, entries after the calendar |
+| `parts`: a parts list | six levels under parents, one parent unknown, parts nobody uses |
+| `calls`: a call centre | shifts and calls across midnight, a day of work that begins at six |
+| `subscriptions` | customers who change plan, leave and come back, ends before the start |
+| `lots`: stock by lot | expiry dates, some missing, codes with zeros in front, lots below zero |
+| `marks`: a school | decimal commas, "ABS" for a mark, tests out of 10, 20 or 100, ties |
+| `claims`: insurance | payments by year of accident and of development, recoveries, reserves estimated again |
+| `sessions`: a web site | campaign tags in addresses, robots, unknown visitors, visits across midnight |
+| `building`: a site's progress | progress written "45%", going down or past 100 %, weeks without a report |
+
+- `oracles/businesses/` makes the files, the models (Power Query over the CSV files, as an author writes it) and the
+  answers: `python oracles/businesses/make.py [--rows N] [--out FOLDER] [NAME...]`. A development check,
+  neither built nor shipped.
+- `crates/engine/tests/businesses/` holds the small size (about 600 rows a business, 180 questions, 6,649 cells).
+- `crates/engine/tests/model/businesses_tests.rs` loads the files, saves the PBIX and opens it, then asks each question three
+  ways: as a visual of a page (chart, matrix or table), as a query with its subtotals, and row by row.
+  `BICRAFT_BUSINESSES=FOLDER` reads another size and prints the times, and `BICRAFT_BUSINESSES_ONLY=NAME` asks one question.
+
+**Three sizes.** At about 600, 100,000 and 1,000,000 rows (the largest file of each), every answer given is DuckDB's.
+On a page, all are answered at the first two sizes and all but one at the third.
+What is not answered in time is listed in [G643](gaps-open.md#g643-a-measure-for-each-row-of-a-large-table-2026-12-24).
+Two faults of BIcraft were found and corrected ([G642](gaps-open.md#g642-twelve-businesses-against-another-engine-2026-12-24)).
+Every other difference was a mistake of the question's DAX or SQL; those worth knowing:
+
+- `CALCULATE(…, USERELATIONSHIP(…), 'Date'[Date] >= d)` over a marked date table forgets the page's month: the
+  condition goes in `KEEPFILTERS`.
+- `VALUES` and `SUMMARIZE` count the blank member of unmatched rows as a pupil: `NOT ISBLANK` leaves it out.
+- `Before`, `After`, `Call`, `Post`, `Move`, `Use` and `Work` are [reserved words](formats/dax-functions.md#reserved-words).
+- `SAMEPERIODLASTYEAR` of the whole of February 2025 is the whole of February 2024, the 29th included.
+- Money times a rate is rounded line by line, on ten-thousandths ([currency arithmetic](formats/dax-functions.md#currency-arithmetic)).
+
+None of these was opened in Power BI Desktop.
+
+## Every function at its edges: `tests/dax_edges` (G584, 2026-12-24)
+
+Each function called with what a formula seldom gets, and compared with what its page of the public reference says.
+A Python program works the values out, with exact fractions and 60 digits, and shares no code with BIcraft; where the
+page is silent on a blank argument, it follows the answers of the engine recorded above. What neither settles is
+not guessed: the case says why, and only has to be the same on every path.
+
+| File | What it is |
+|---|---|
+| `oracles/dax-edges/` | Makes the cases (`python oracles/dax-edges/make.py`): `values.py` (conversions, blanks, errors), `scalars.py`, `money.py`, `tables.py`, `context.py`. A development check, neither built nor shipped |
+| `crates/engine/tests/dax_edges/cases.json` (format in `SOURCE.txt`) | 13,325 cases of 343 functions, 840 of them open: calls with their arguments, questions over tables, measures by group and in total |
+| `crates/engine/src/preview_eval_edges_tests.rs` | Asks them all, in about a second |
+
+A call is asked with its arguments written in it, by the reference evaluator and with the storage engine; then with
+its arguments in the columns of a table, by the paths a report takes: row by row, a measure by category, an
+iterator, a filter, and the total. A measure is asked in groups that are empty, of one row, of blanks only, of zeros,
+of ties, negative, very large and very small, and in their total. `BICRAFT_EDGES=all` prints what is given where the
+reference is silent.
+
+**Not in it**, of the 472 functions: the 72 `INFO.*`, which take no value; the 34 refused; `USERCULTURE`; the time functions over calendars and
+weeks, compared elsewhere (G570); visual calculations and calculation groups, whose values are those of the
+functions inside; what reads the clock, the reader or chance beyond a relation (`TODAY() = INT(NOW())`).
+
+What differed, and the readings taken where the pages are open:
+[dax-functions.md](formats/dax-functions.md#every-function-at-its-edges).
 
 ## Leftovers and calendars: `tests/dax_leftovers` (G30, 2026-12-01)
 
@@ -733,6 +847,13 @@ implemented (regression tests in `crates/dax/src/tests_rules.rs`):
 
 The development engine does not evaluate Power Query: the M functions are recorded with Power BI
 Desktop instead (*M signatures* below).
+
+The evaluator is held to the same verdicts since 2026-12-23 (G442): 910 of the probes are measures the
+engine then evaluated, with or without a value, and
+`a_call_has_a_value_where_the_engine_gave_one` (`crates/engine/src/preview_eval_catalog_tests.rs`)
+gives a value and an error in the same places, but for the calls of its list `APART`, each with its
+reason. The corpus holds no values, so this checks which arguments a function takes, not what it
+computes.
 
 ## M signatures (M11.40, 2026-11-23)
 

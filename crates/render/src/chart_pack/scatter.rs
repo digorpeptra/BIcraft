@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, dashes, est, fit, grid_line, highlighted,
-    hl_num, lang_of, legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
-    opt_num_or_none, opt_text, options_of, pct_label, plot_back, poly, rows_of, text, text_in,
+    hl_num, lang_of, legend, legend_aside, legend_extra, legend_place, legend_title, line, look_of, opt_bool,
+    opt_color, opt_enum, opt_num, opt_num_or_none, opt_text, options_of, other_ink, pct_label, places_of,
+    plot_back, poly, rows_of, text, text_in,
 };
 use crate::inks::Ink;
 use crate::look::{Look, dim, mix, text_w};
@@ -22,10 +23,11 @@ use crate::spec::{
 };
 use crate::visual_words;
 
+pub use crate::cuts::MAX_ROWS;
 /// Most points drawn (every one of them; the rows after it are left out and the visual says
 /// so).
 pub const MAX_POINTS: usize = 10_000;
-/// Most legend groups with their own colour (later groups take the last one's).
+/// Most legend groups; past them the last one, Other, holds the rest.
 pub const MAX_GROUPS: usize = 12;
 /// Most point labels.
 pub const MAX_LABELS: usize = 50;
@@ -140,25 +142,27 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let lang = lang_of(input);
     let mut out = Out::default();
     let rows = rows_of(input, MAX_POINTS);
-    let total = input.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
     let lit = highlighted(input);
     let mut groups: Vec<String> = Vec::new();
-    let mut group_ix: HashMap<String, usize> = HashMap::new();
+    // the groups past the last place are one, Other
+    let drawn = |r: &&&[Value]| cell_num(r.get(2)).is_some() && cell_num(r.get(3)).is_some();
+    let names = rows.iter().filter(drawn).map(|r| cell_text(r.get(1)));
+    let (group_ix, more) = places_of(names, MAX_GROUPS);
+    let other = |g: usize| more > 0 && g + 1 == MAX_GROUPS;
+    out.cuts.add("Series grouped as Other: {0}", more);
     let mut pts: Vec<Pt> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let (Some(x), Some(y)) = (cell_num(r.get(2)), cell_num(r.get(3))) else {
             continue;
         };
-        let key = cell_text(r.get(1));
-        let g = match group_ix.get(&key) {
-            Some(&g) => g,
-            None if groups.len() < MAX_GROUPS => {
-                group_ix.insert(key, groups.len());
-                groups.push(cell_label(input, 1, r.get(1)));
-                groups.len() - 1
-            }
-            None => MAX_GROUPS - 1,
-        };
+        let g = group_ix.get(&cell_text(r.get(1))).copied().unwrap_or(0);
+        if g == groups.len() {
+            groups.push(if other(g) {
+                visual_words::word(lang, "Other").to_string()
+            } else {
+                cell_label(input, 1, r.get(1))
+            });
+        }
         pts.push(Pt {
             row: i,
             x,
@@ -169,6 +173,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         });
     }
     if pts.is_empty() {
+        out.cuts.nothing(false);
         return out;
     }
     let size = opt_num(o, "markerSize", 2.0, 20.0, 5.0);
@@ -203,7 +208,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let label_count = opt_num(o, "labelCount", 1.0, MAX_LABELS as f64, 5.0).floor() as usize;
     let tg = text_in(input, "legend", k.name, k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
-    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let place = legend_place(input, "Top");
+    let legend_top = place != "Bottom";
+    let lg_title = legend_title(input, 1);
     let font_size = tl.set.size;
     let tx = text_in(input, "x", k.tick, k.text);
     let ty = text_in(input, "y", k.tick, k.text);
@@ -247,10 +254,35 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     );
     // the groups' colours, or the one marker colour set
     let colors: Vec<String> = (0..groups.len())
-        .map(|i| opt_color(o, "markerColor", &k.color(i)))
+        .map(|i| {
+            if other(i) {
+                other_ink(&k)
+            } else {
+                opt_color(o, "markerColor", &k.color(i))
+            }
+        })
         .collect();
     k.push_card(&mut out.prims, w, h);
-    let with_legend = show_legend && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
+    let named = show_legend && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
+    // the legend at the left or right takes its column from the plot
+    let side = if named {
+        let size = (w, h);
+        legend_aside(
+            &mut out,
+            &k,
+            place,
+            &lg_title,
+            &groups,
+            &colors,
+            size,
+            &tg,
+            &Ink::Shape,
+        )
+    } else {
+        0.0
+    };
+    let w = w - side;
+    let with_legend = named && side == 0.0;
     let mut top = PAD;
     // the legend's row: at the top, or at the bottom under the x title
     let legend_row = if with_legend {
@@ -263,6 +295,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &k,
+            &lg_title,
             &groups,
             &colors,
             PAD,
@@ -304,7 +337,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 &tyt,
             ));
         }
-        top += 16.0 + grow;
+        top += 20.0 + grow;
     } else {
         top += 6.0;
     }
@@ -382,6 +415,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &k,
+            &lg_title,
             &groups,
             &colors,
             PAD,
@@ -393,12 +427,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // the notes: the points left out past the cap, the density view
     let mut notes: Vec<String> = Vec::new();
-    if total > MAX_POINTS {
+    if let Some((read, Some(total))) = crate::cuts::unread(input, MAX_POINTS) {
         let (a, b) = (
-            local_num(&fmt_fixed(MAX_POINTS as f64, 0), lang),
+            local_num(&fmt_fixed(read as f64, 0), lang),
             local_num(&fmt_fixed(total as f64, 0), lang),
         );
         notes.push(visual_words::fill(lang, "First {0} of {1} points", &[&a, &b]));
+        out.cuts.drawn("First {0} of {1} points", &[read, total]);
     }
     let use_density = density == "on" || (density == "auto" && pts.len() as f64 > threshold);
     if use_density {

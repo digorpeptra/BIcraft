@@ -23,7 +23,7 @@ use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use super::filters::{self, Cond, Item, Operand, Val};
-use super::{Ctx, Fail, Miss, Plan, Query, data_type_name, finish_data, format, grid, whole};
+use super::{Ctx, Fail, Plan, Query, data_type_name, finish_data, format, grid, whole};
 
 /// Most levels shown (Desktop takes one per Explain-by field).
 const MAX_LEVELS: usize = 16;
@@ -287,12 +287,6 @@ struct Level {
     tips: Tips,
 }
 
-fn reason(f: Fail) -> String {
-    match f {
-        Fail::Unsupported(r) | Fail::Miss(Miss::Unavailable(r) | Miss::Error(r)) => r,
-    }
-}
-
 /// `v` reduced to `fields` (no query state, no expansion): its sort definition is kept.
 fn sub_visual(v: &Visual, fields: Vec<FieldBinding>) -> Visual {
     let mut d = v.clone();
@@ -322,8 +316,12 @@ fn run(
     filters: &[Item],
     plan: &Plan,
 ) -> Result<(Vec<Value>, usize, Vec<String>), String> {
-    let q = Query { filters, extra: &[] };
-    let grid = grid(ctx, v, &q).map_err(reason)?;
+    let q = Query {
+        filters,
+        extra: &[],
+        conditions: false,
+    };
+    let grid = grid(ctx, v, &q).map_err(Fail::reason)?;
     let level_plan = Plan {
         items: filters.to_vec(),
         values: plan.values.clone(),
@@ -331,7 +329,18 @@ fn run(
     };
     let rules = format::Rules::of(v, None);
     let mut notes = Vec::new();
-    let d = finish_data(ctx, v, grid, &[], &level_plan, &rules, Vec::new(), &[], false, 0);
+    let (d, _) = finish_data(
+        ctx,
+        v,
+        grid,
+        &[],
+        &level_plan,
+        &rules,
+        Vec::new(),
+        &[],
+        super::Keep::First,
+        0,
+    );
     if let Some(r) = d.get("filters_ignored_reason").and_then(Value::as_str) {
         notes.push(r.to_string());
     }
@@ -933,7 +942,11 @@ pub(crate) fn decomp_action(v: &Visual, state: Value, action: &str, p: &Value) -
             spec.scroll.truncate(level - 1);
             spec.shift = spec.shift.min(spec.levels.len());
         }
-        other => return Err(format!("unknown tree action `{other}`")),
+        other => {
+            return Err(format!(
+                "unknown tree action `{other}` (decomp_path, decomp_expand, decomp_collapse or decomp_scroll)"
+            ));
+        }
     }
     Ok(spec.to_state())
 }

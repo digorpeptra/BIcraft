@@ -59,7 +59,7 @@ use super::super::{
     order_spec, rank_classes, rank_keys, row_by_row,
 };
 use super::storage::Wanted;
-use super::{ColId, Engine, FCtx, Field, MAX_TIME, TabId, candidate_row, out_v, visible, visual_fields};
+use super::{ColId, Engine, FCtx, Field, TabId, candidate_row, out_v, visible, visual_fields, visual_time};
 
 #[cfg(test)]
 thread_local! {
@@ -77,7 +77,9 @@ pub(in crate::preview) fn set_deadline(d: Option<Duration>) {
 fn deadline(budget: Duration) -> Duration {
     #[cfg(test)]
     {
-        DEADLINE.with(std::cell::Cell::get).unwrap_or(budget)
+        DEADLINE
+            .with(std::cell::Cell::get)
+            .unwrap_or_else(|| super::query::time_budget(budget))
     }
     #[cfg(not(test))]
     {
@@ -170,8 +172,9 @@ pub(in crate::preview) fn first_rows(
         .filter_map(|(g, _)| groups.get(*g).copied())
         .collect();
     // an evaluation begun before the deadline has the preview's time to finish
-    eng.max_time = until.saturating_add(MAX_TIME);
+    eng.max_time = until.saturating_add(visual_time());
     eng.group_values = true;
+    let named = |i: usize, e: Fail| super::super::in_field(v, q, i, e);
     let mut made = Made {
         kept: Vec::new(),
         n,
@@ -181,6 +184,7 @@ pub(in crate::preview) fn first_rows(
         shown,
         base: &base,
         groups: &groups,
+        named: &named,
     };
     let total = match by_value {
         None => {
@@ -360,6 +364,7 @@ fn valued(
     let q1 = Query {
         filters: q.filters,
         extra: &[],
+        conditions: false,
     };
     // ascending, every row (up to `MAX_COUNTED`): the groups whose value is blank, which sort
     // first, are then told apart without evaluating them
@@ -405,6 +410,8 @@ struct Made<'f> {
     shown: usize,
     base: &'f FCtx,
     groups: &'f [ColId],
+    /// The error of a field ([`candidate_row`]).
+    named: &'f dyn Fn(usize, Fail) -> Fail,
 }
 
 impl Made<'_> {
@@ -424,7 +431,16 @@ impl Made<'_> {
         }
         // each group gets the preview's work cap
         eng.work = 0;
-        match candidate_row(eng, self.fields, self.shown, self.base, self.groups, cand, held) {
+        match candidate_row(
+            eng,
+            self.fields,
+            self.shown,
+            self.base,
+            self.groups,
+            cand,
+            held,
+            self.named,
+        ) {
             Ok(Some(row)) => {
                 if blank_at.is_none_or(|i| row.get(i).is_none_or(|o| *o == Out::Blank)) {
                     self.kept.push(row);

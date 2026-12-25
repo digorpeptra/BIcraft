@@ -157,6 +157,14 @@ script and this rule. The DAX validator reports it as the error `columns-of-one-
 first column from another table (`crates/dax/src/typecheck.rs`); a measure that needs both
 filters removed writes one `REMOVEFILTERS` per table.
 
+As tables (2026-12-24, G458): `ALLSELECTED` of one or several columns is their values, or existing
+combinations, that the visual's or query's outer filters leave
+([ALLSELECTED](https://learn.microsoft.com/dax/allselected-function-dax)); `ALLNOBLANKROW` leaves out the
+blank row that unmatched rows of another table add, and keeps the table's own blanks
+([ALLNOBLANKROW](https://learn.microsoft.com/dax/allnoblankrow-function-dax)); `REMOVEFILTERS` and `ALLCROSSFILTERED`
+are no tables and an error there. What is not observed is in
+[G545](../gaps-open.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24).
+
 ## VALUES, ALL and ALLNOBLANKROW take a reference
 
 Power BI Desktop 2.161.732.0 (Store), 2026-12-17: DAX queries we wrote (`cargo xtask oracle-gen
@@ -267,9 +275,20 @@ Rounding is half away from zero on the exact scaled result: `CURRENCY(0.0001) / 
 `CURRENCY(0.0003) / 2`).
 
 BIcraft's viewer evaluator (`crates/engine/src/preview_currency.rs`) follows this table in the fast
-path and the general evaluator. One approximation: a double operand holding a whole value counts as
-a whole number (`c + 2.0` stays Currency where the engine gives a Double; the value is the same).
+path and the general evaluator. A double without a fraction, or blank, is still a Double beside a
+Currency: its expression gives the type (a column, a measure, a variable; since 2026-12-24, before
+which `[Sales] - [Cost]` passed for a Currency when the sales were a round number, and the margin rate
+after it lost its digits past the fourth). Where the expression does not tell, such a value counts as a
+whole number ([G526](../gaps-open.md#g526-everyday-measures-against-another-engine-2026-12-24)). A blank Currency plus
+or minus a whole number is a Currency, by the same types.
 `c * int` overflow is an error instead of wrapping.
+
+An error is the same from every evaluator (since 2026-12-24,
+[G597](../gaps-open.md#g597-a-visual-shows-a-number-where-dax-gives-an-error-2026-12-24)): a
+result past what a Currency holds, and a Currency divided by 0 or by a blank. An error in one row is the
+iterator's, whatever it does of the rows (`COUNTX` too); one in a branch not taken, or under an aggregation the
+branch taken does not read, is none. `+`, `-`, and `*` and `/` by a whole number are computed on the scaled integers,
+so they are exact to the last unit: 922 337 203 685 477.5807 + 0 is itself, where a double took it past the range.
 
 ## Gaps in the type vocabulary
 
@@ -287,6 +306,20 @@ it stands (`crates/dax/src/typecheck_modifiers.rs`; the engine's placement rules
 
 Still open: `SAMPLEAXISWITHLOCALMINMAX`'s two repeating sections, which the engine lists without
 groups.
+
+## Date literals
+
+`dt"2024-02-29"`, `dt"2024-02-29T10:30:00"` and `dt"2024-02-29 10:30:00"` are dates (2026-12-24, G585; source: the
+[syntax page](https://learn.microsoft.com/dax/dax-syntax-reference), "Date and time literal"). Each is the value `DATE(…)`, or `DATE(…) + TIME(…)`, gives, and a constant: it
+may stand where `DATE` may not, in the rows of `DATATABLE`.
+
+| What | BIcraft | From |
+|---|---|---|
+| The month and the day | one digit or two | the page's example, `2015-1-9T02:30:00` |
+| The year; the hour, the minute and the second | four digits; two digits each | the page's forms |
+| The range | 0100-01-01 to 9999-12-31 00:00:00 | the last from the page, the first as `DATE` |
+| `DT"…"`; `dt "…"` | the same date; a syntax error | not on the page |
+| A day the calendar does not have, any other text | `invalid-date-literal`, on the literal | |
 
 ## Reserved words
 
@@ -342,7 +375,7 @@ Added on 2026-10-23 (branch `feat/dax-coverage`):
 |---|---|
 | `preview_eval_math.rs` | `PI`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `SINH`, `COSH`, `TANH`, `ASINH`, `ACOSH`, `ATANH`, `COT`, `COTH`, `DEGREES`, `RADIANS`, `EXP`, `LN`, `LOG`, `LOG10`, `SQRTPI`, `FACT`, `COMBIN`, `COMBINA`, `PERMUT`, `GCD`, `LCM`, `EVEN`, `ODD`, `QUOTIENT`, `CEILING`, `FLOOR`, `ISO.CEILING`, `MROUND`, `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`, `BITRSHIFT`, `ISEVEN`, `ISODD`, `ISNUMBER`, `ISTEXT`, `ISNONTEXT`, `ISLOGICAL`, `ISERROR`, `IFERROR`, `CONVERT`, `TIME`, `TIMEVALUE`, `DATEVALUE`, `YEARFRAC`, `NETWORKDAYS`, `FIXED`, `PATHITEM`, `PATHITEMREVERSE`, `PATHLENGTH`, `PATHCONTAINS`, `COMBINEVALUES` |
 | `preview_eval_more.rs` | `LOOKUPVALUE`, `CONTAINS`, `CONTAINSROW`, `HASONEFILTER`, `ISCROSSFILTERED`, `FILTERS`, `FIRSTNONBLANK`, `LASTNONBLANK`, `FIRSTNONBLANKVALUE`, `LASTNONBLANKVALUE`, `RELATEDTABLE`, `PRODUCT`, `PRODUCTX`, `GEOMEAN`, `GEOMEANX`, `MEDIANX`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `PERCENTILEX.INC`, `PERCENTILEX.EXC`, `STDEVX.S`, `STDEVX.P`, `VARX.S`, `VARX.P`, `MAXA`, `MINA`, `AVERAGEA`, `RANK.EQ`, `ERROR` |
-| `preview_eval_calc.rs` | calculation groups (items applied to measure references, precedence), `SELECTEDMEASURE`, `SELECTEDMEASURENAME`, `ISSELECTEDMEASURE`, `SELECTEDMEASUREFORMATSTRING`, dynamic format strings, `[_<measure> FormatString]` |
+| `preview_eval_calc.rs` | calculation groups (items applied to measure references, precedence, selection expressions), `SELECTEDMEASURE`, `SELECTEDMEASURENAME`, `ISSELECTEDMEASURE`, `SELECTEDMEASUREFORMATSTRING`, dynamic format strings, `[_<measure> FormatString]` |
 | general evaluator | `IGNORE` (in `SUMMARIZECOLUMNS`), `SAMPLEAXISWITHLOCALMINMAX` (a table not larger than its size), `UTCNOW`/`UTCTODAY` apart from `NOW`/`TODAY` (`utc_offset_minutes`) |
 
 Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/target-app-parity.md`):
@@ -487,7 +520,8 @@ context clearing), and for `TOPNSKIP` the public description on
 - Without `utc_offset_minutes`, `NOW()`/`TODAY()` are the process's local time and `UTCNOW()`/
   `UTCTODAY()` that minus its offset at the instant (`crate::clock`: the machine's time zone in
   the desktop app and the CLI, UTC or `--local-offset` in `bicraft-cli serve`), in `dax.evaluate`,
-  visuals, the viewer and RLS; an `as_of` is local time, read in the same zone. The parameter,
+  visuals, the viewer and RLS; an `as_of` is local time, with the offset the zone has at that local
+  time (G676: the night the clocks change, not the offset of the same clock time in UTC). The parameter,
   when given, still wins. Calculated tables and columns read the same clock since the
   "Calendar-based time intelligence" lot below.
 
@@ -657,9 +691,7 @@ number conversion reads dates and times (culture of the model), dates and boolea
 arguments, date arithmetic result types, `ROUND`/`TRUNC` of integers stay integers, `POWER` of
 blank is blank, `IF` and other conditions accept the texts `"TRUE"`, `"FALSE"` and `""`.
 
-Still refused (deliberately or not yet): `RAND`, `RANDBETWEEN` (not deterministic), `USERNAME`,
-`USERPRINCIPALNAME` (outside View as and a server's model roles), `USEROBJECTID`, `USERCULTURE` (no user), and the rest of the catalog not listed here or in the evaluator's module
-headers.
+What is still refused, and why: "Functions refused" below.
 
 `CUSTOMDATA()` (2026-12-22, G162) returns the text a server gives its reader (a grant's or an embed
 token's `custom_data`, [auth.md](../auth.md), "Model roles"), else blank, as Microsoft Learn's page of
@@ -772,6 +804,273 @@ type, so a blank or a sum of integers can come out typed `double` where the engi
 `1E+15`), `ISERROR(1 / 0)` is FALSE (TRUE in the engine), `AVERAGEX` over Currency values is
 typed `double`.
 
+## Functions evaluated since 2026-12-23 (G442)
+
+A test calls every function of the catalogue once (`crates/engine/src/preview_eval_catalog_tests.rs`),
+so the count is measured, and a function that starts or stops being evaluated fails it. On
+2026-12-23: **437 of 472 evaluated**, 306 before; since 2026-12-24 **438**, with `USERCULTURE`; 34 refused, listed below. The row-by-row evaluator
+(`preview.rs`), a fast path over one table, computes 36 of them and none the general evaluator does
+not.
+
+| Module | Functions |
+|---|---|
+| `preview_eval_finance.rs` | `PMT`, `PV`, `FV`, `NPER`, `RATE`, `IPMT`, `PPMT`, `ISPMT`, `CUMIPMT`, `CUMPRINC`, `EFFECT`, `NOMINAL`, `PDURATION`, `RRI`, `SLN`, `SYD`, `DB`, `DDB`, `VDB`, `AMORLINC`, `DOLLARDE`, `DOLLARFR`, `XNPV`, `XIRR` |
+| `preview_eval_bonds.rs` | `COUPDAYBS`, `COUPDAYS`, `COUPDAYSNC`, `COUPNCD`, `COUPNUM`, `COUPPCD`, `PRICE`, `YIELD`, `DURATION`, `MDURATION`, `ODDFPRICE`, `ODDFYIELD`, `ODDLPRICE`, `ODDLYIELD`, `PRICEMAT`, `YIELDMAT`, `ACCRINT`, `ACCRINTM`, `DISC`, `INTRATE`, `RECEIVED`, `PRICEDISC`, `YIELDDISC`, `TBILLEQ`, `TBILLPRICE`, `TBILLYIELD` |
+| `preview_eval_stats.rs` | `NORM.DIST`, `NORM.INV`, `NORM.S.DIST`, `NORM.S.INV`, `CHISQ.DIST`, `CHISQ.DIST.RT`, `CHISQ.INV`, `CHISQ.INV.RT`, `T.DIST`, `T.DIST.2T`, `T.DIST.RT`, `T.INV`, `T.INV.2T`, `BETA.DIST`, `BETA.INV`, `EXPON.DIST`, `POISSON.DIST`, `CONFIDENCE.NORM`, `CONFIDENCE.T` |
+| `preview_eval_linest.rs` | `LINEST`, `LINESTX` |
+| `preview_eval_outer.rs` | `EARLIER`, `EARLIEST`, `ISAFTER`, `ISONORAFTER`, `PATH` |
+| `preview_eval_described.rs` | `TOCSV`, `TOJSON`, `COLUMNSTATISTICS` |
+| `preview_eval_metadata.rs` | 36 `INFO.*` functions ("INFO functions" below) |
+| `preview_eval_math.rs` | `ACOT`, `ACOTH`, `ISNUMERIC`, `ISSTRING`, `ISBOOLEAN`, `ISDATETIME`, `ISCURRENCY`, `ISDECIMAL`, `ISINTEGER`, `ISINT64`, `ISDOUBLE` |
+| `preview_eval.rs` | `RAND`, `RANDBETWEEN`, `EVALUATEANDLOG`, `DETAILROWS`, `TABLEOF` |
+
+Sources: each function's page of the public DAX reference
+(`https://learn.microsoft.com/dax/<name>-function-dax`, read 2026-12-23), whose examples are tests
+(`crates/engine/tests/model/dax_functions_tests.rs`). **Documented, not compared with the engine**,
+but for one thing: the engine's verdicts in the signature corpus
+(`crates/dax/tests/oracle/signatures.json`), which say of 910 calls whether they have a value,
+are compared by `a_call_has_a_value_where_the_engine_gave_one`; its list `APART` names every call
+where BIcraft and the engine differ, and why. Four rules of the pages gave way to them: `ACCRINTM`
+takes an issue equal to the maturity (0), `ISPMT` a period past the last, `XNPV` cash flows of one
+sign, and `BETA.INV` refuses a probability of 1. Where a page leaves a rule open, the call is refused
+in words; [G442](../gaps-open.md#g442-dax-functions-still-refused-2026-12-23) lists each one, to be
+settled in Power BI Desktop.
+
+### Functions refused
+
+| Functions | Why |
+|---|---|
+| `EXTERNALMEASURE`, `APPROXIMATEDISTINCTCOUNT` | they need a model of a service, or a DirectQuery source that has the function |
+| `USEROBJECTID` | the reader's identifier in Microsoft Entra ID, which the evaluator is not given |
+| `TEXTCONTAINS`, `TEXTSIMILARITY` | they read the engine's full-text index |
+| `AMORDEGRC` | its page does not say how the amount of a period is rounded |
+| `SAMPLECARTESIANPOINTSBYCOVER` | its page does not say which points it keeps (an empty table for a size of 0 or less) |
+| `NATURALJOINUSAGE` | it has no page |
+| `INFO.CALCDEPENDENCY`, `INFO.DEPENDENCIES`, `INFO.FUNCTIONS`, `INFO.CSDLMETADATA`, `INFO.CATALOGS`, `INFO.PROPERTIES` | what a running engine works out, or knows of its server and connection |
+| the other 20 `INFO.*` functions: `ATTRIBUTEHIERARCHIES`, `ATTRIBUTEHIERARCHYSTORAGES`, `COLUMNPARTITIONSTORAGES`, `COLUMNSTORAGES`, `DELTATABLEMETADATASTORAGES`, `DICTIONARYSTORAGES`, `GENERALSEGMENTMAPSEGMENTMETADATASTORAGES`, `HIERARCHYSTORAGES`, `PARQUETFILESTORAGES`, `PARTITIONSTORAGES`, `RELATIONSHIPINDEXSTORAGES`, `RELATIONSHIPSTORAGES`, `SEGMENTMAPSTORAGES`, `SEGMENTSTORAGES`, `STORAGEFILES`, `STORAGEFOLDERS`, `STORAGETABLECOLUMNS`, `STORAGETABLECOLUMNSEGMENTS`, `STORAGETABLES`, `TABLESTORAGES` | how the engine stores a loaded model |
+
+`USERNAME` and `USERPRINCIPALNAME` have a value under View as and a server's model roles only.
+
+### Rows around the current one
+
+- `EARLIER(column [, n])` is the value of the column `n` passes further out, 1 when left out. A pass
+  is a row context that holds the column: that of its table, or of a table a query made with it.
+  Fewer passes than asked for is an error, as the page says, and so is an `n` that is not a whole
+  number from 1. `EARLIEST(column)` is the outer one of two passes; with more, the page does not say
+  whether it is the first or the last, and the call is refused with the `EARLIER` to write instead.
+  Where only one of several row contexts holds the column, both are refused.
+- In the condition of a `FILTER` or the expression of an iterator, an `EARLIER` outside any inner row or
+  filter context has one value for all the rows: it is read once and stands as a variable, so the
+  condition takes the paths of a comparison with one ([storage-engine.md](../storage-engine.md)
+  "Conditions of a `FILTER`").
+- `ISONORAFTER(a, b [, order], …)` tells whether a row sorts after the values `b`, or at them;
+  `ISAFTER` the same without the equal ones. The first pair that differs decides, as `ORDER BY a, …
+  START AT b, …` would: a blank is before every other value, and `DESC` turns one pair around.
+  Texts compare as `ORDER BY` sorts them. An order other than `ASC` or `DESC` is refused.
+- `PATH(id, parent)`: the parents are read from the whole table. A blank identifier has a blank path;
+  a parent the table does not hold, a parent on several rows with different parents, an identifier
+  with a vertical bar, columns that are not both whole numbers or both texts, and parents that go
+  round in a circle are errors. Refused: an identifier on several rows with one parent (the page
+  tells two results), and a parent the filters or the roles hide.
+
+### Financial functions
+
+- Numbers: a blank is 0; the arguments the pages round are rounded to the nearest whole number, halves
+  away from zero; a result that is not a finite number is an error. Annuities are computed through
+  `ln(1 + rate)` and keep their digits for small rates. `RATE` stops after 20 steps, as its page says.
+  A payment type other than 0 or 1 is refused.
+- Days are counted as `YEARFRAC` counts them, which the engine confirmed. Coupon dates go back from the
+  maturity by whole months; a maturity on the last day of a short month, where the page does not say
+  whether the other coupons fall on their month's last day, is refused when it matters. So are:
+  30/360 counts whose two parts do not make a coupon period, a whole coupon period by actual/360 or
+  actual/365, `ODDFPRICE` and `ODDFYIELD` with a first coupon longer than the others, `PRICEMAT`
+  and `YIELDMAT` by actual days over years of different lengths, `ACCRINT` with `calc_method` FALSE
+  (the page's text and example disagree), `VDB` from the middle of a period, and `VDB` and `DDB` of an
+  asset worth more at the end than it cost.
+- `YIELD` and `ODDFYIELD` are solved to the last digits; the pages' results differ from them at the
+  tenth.
+- `XIRR` does not depend on the order of the rows. `XNPV` discounts from its first row's date and is
+  refused when a row is earlier.
+
+### Distributions, regressions, random numbers and types
+
+- Distributions are computed from their definitions (NIST Digital Library of Mathematical Functions) and
+  agree with 378 values worked out with mpmath 1.4.1 within 2·10⁻¹³ of each (measured; two more of its
+  values, about 10⁻⁵⁷, were negative by its own rounding). The
+  example of `CHISQ.INV`'s page (5.318520074 for a probability of 0.93 and 1 degree of freedom) is the value for
+  2 degrees; for 1, the definition gives 3.28302, and so does BIcraft. Refused: degrees of freedom of
+  the t distribution and parameters of the beta distribution that are not whole, `T.DIST.2T` of a
+  negative number, and more than 10¹⁰ events of `POISSON.DIST` or an `alpha` or `beta` above 10¹⁰, whose
+  series would need too many terms.
+- The t distribution holds its digits for any degrees of freedom: from 10⁶ to 10¹⁶, 50 values agree within
+  2·10⁻¹⁴ with its expansion around the normal distribution, or the integral itself where that expansion
+  has fewer digits (measured 2026-12-24). The density of the
+  beta distribution at a bound is its limit: 0, or the other parameter when the bound's own is 1. An
+  infinite bound is an error.
+- `LINEST` and `LINESTX` give one row with the page's columns. Refused: a row without a value,
+  `const` FALSE, an x that is constant or depends on the others, as many coefficients as rows.
+- `RAND` and `RANDBETWEEN` draw another number at each call and evaluation. They are never kept nor
+  shared by a fast path.
+- `ISCURRENCY` and `ISDECIMAL` are true of a fixed decimal number; `ISINT64`, `ISINTEGER` and `ISDOUBLE`
+  go by the type of the expression, a number without decimals whose type is not known being
+  refused. `ACOT` of a negative number is refused.
+- `EVALUATEANDLOG` gives its argument, without a trace event. `DETAILROWS([Measure])` evaluates the
+  measure's detail rows expression, else its table's, else gives the table's rows. `TABLEOF` takes a
+  column, a measure or a calendar.
+
+### Tables left out, the reader's language
+
+Added on 2026-12-24 (G442), from the pages of
+[COUNTROWS](https://learn.microsoft.com/dax/countrows-function-dax),
+[ALLEXCEPT](https://learn.microsoft.com/dax/allexcept-function-dax),
+[FIRSTNONBLANK](https://learn.microsoft.com/dax/firstnonblank-function-dax) and
+[USERCULTURE](https://learn.microsoft.com/dax/userculture-function-dax); documented, not compared with the engine, which only says that
+the first two and `USERCULTURE()` have a value (signature corpus).
+
+- `COUNTROWS()` counts the home table of the expression that calls it: that of the measure (its dynamic format string and
+  detail rows included) or of the calculated column, whichever measure or query calls that one. A query and a calculated
+  table have none: refused there. It is a dependency on that table (`crates/dax/src/home.rs`).
+- `ALLEXCEPT(table, column, …)` read as a table has the rows of the table that the filters on these columns leave, and no
+  other filter: neither those on its other columns nor those of related tables, unless the column named is one of theirs.
+  A row context is not a filter. Refused when the table has a blank row for facts without a match and the filters kept leave
+  it: `ALL` has that row, and the page does not say of `ALLEXCEPT`.
+- `FIRSTNONBLANK` and `LASTNONBLANK` take "a table with a single column": its values in the current context, in their order,
+  the expression evaluated with each as the row context. A table of several columns is refused.
+- `USERCULTURE()` is the culture whose translations are shown (`view.set_culture`, `report.render {culture}`), else the
+  language of the visuals' texts (`view.set_language`, `report.render {ui_language}`, which the app sets to its own), `en-US`
+  when none was chosen. One without a country (`fr`) is refused, the page giving "language code-country code". So is a call in
+  a calculated table or column, whose value a refresh fixes, and in the row filter of a role. Kept answers follow the language.
+
+### Tables as text
+
+`TOCSV(table [, rows [, delimiter [, headers]]])` and `TOJSON(table [, rows])` write 10 rows unless told
+otherwise, the columns named `'Table'[Column]`, in the layout of the pages' examples (`rowCount` is the
+whole table's). Those hold whole numbers and texts: a table with another type, a blank, or, in
+`TOCSV`, a text with a quote, a line end or the delimiter is refused, the pages not saying how
+they are written.
+
+`COLUMNSTATISTICS()` gives, for each column of the model, its smallest and largest value, how many
+different values it holds (a blank is one) and the length of its longest text. It is an error under a
+filter and refused under the model's roles.
+
+### Odd calendars
+
+Added on 2026-12-24 (G570). The time functions are compared with rows a separate program makes from
+the reference pages, over retail years of 52 and 53 weeks (4-5-4 and 4-4-5), ISO weeks, April years over a
+date table cut inside its months with facts on both sides, working days with a month missing and a time of
+day, several moments a day, and the automatic date table
+(`crates/engine/tests/odd_calendars/`, `SOURCE.txt` there). Nothing in it was compared with Desktop: where
+the page leaves a doubt, the reading taken is below, and [G571](../gaps-open.md#g571-time-functions-what-only-desktop-can-settle-2026-12-24)
+lists what to try there.
+
+- **`year_end_date`.** The page of `STARTOFYEAR` takes "any string that resolves to a month/day": month and day in the
+  culture's order (`6/30`, `30/06`; `ja-JP` is month first; a model without a culture reads as `en-US`), a year
+  first (`2023-06-30`) or a month's name, in the culture's language or in English (`Jun 30`, `30 juin`). The
+  year is dropped. A day no year has (`6/31`) is refused.
+- **February.** `2/28` is that day in every year: February 29 then opens the next one. `2/29` is February's
+  last day.
+- **Dates that hold a time.** A period has every value of its days, and the shifts and `DATESBETWEEN` work on days:
+  a start or an end at 10:00 counts for its whole day. `FIRSTDATE`, `LASTDATE`, `STARTOF*` and `ENDOF*` give one
+  value, the balances read a whole day.
+- **`DATESINPERIOD` from a month's last day** ends on a month's last day: February 28 a month back starts on
+  February 1.
+- **Days that do not follow each other.** The page of `DATEADD` says it is an error. BIcraft moves each run of days
+  by itself and gives a value, also for `SAMEPERIODLASTYEAR`.
+- **A date table that stops early.** `ENDOF*` and `CLOSINGBALANCE*` read its last day in the period. `OPENINGBALANCE*`
+  reads the day before the period, and is blank when the table lacks that very day (a Sunday, in a table of
+  working days).
+- **Facts beyond the date table** are the blank member of its columns, whichever relationship leaves them out,
+  active or not ("The blank member of a table", below).
+- **Week 53.** Over a calendar, the last week of a 53-week year has no week a year before (`BLANKS`), and the last
+  week of a 52-week one takes both weeks 52 and 53 of a longer year (`EXTENDING`).
+
+### Every function at its edges
+
+Added on 2026-12-24 (G584). Blank, empty text, 0, negative, very large and very small numbers, dates before 1900,
+texts that look like numbers, True, empty tables, one row, ties, arguments left out, errors inside and
+totals, each compared with what a separate program works out from the reference pages
+([dax-oracle.md](../dax-oracle.md#every-function-at-its-edges-testsdax_edges-g584-2026-12-24)). Corrected, from
+the page of each function unless said otherwise:
+
+- **A blank number.** `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `SQRT` of a blank are blank, as the engine gave for
+  every other function of a number whose result for 0 is 0; `MOD` too, by its page's formula. They were 0.
+- **Rounding.** A number with no more decimals than asked for stays as it is: `ROUNDUP(0.07, 2)` was 0.08,
+  `ROUNDDOWN(0.29, 2)` 0.28 and `ROUNDUP(700, -2)` 800. `FLOOR(0.3, 0.1)` is 0.3, "an exact multiple"; it was 0.2.
+  `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `MOD` of a fixed decimal number are one.
+- **`IFERROR` and `ISERROR`** take infinity and what is not a number for errors: `IFERROR([A] / [B], 0)` gave infinity
+  where `[B]` is 0 (`ISERROR(1 / 0)` is TRUE in the engine).
+- **`OR`** stops at the first TRUE.
+- **Dates.** `EDATE` and `EOMONTH` round their months (1.5 is 2) and refuse a result past 9999; `DATEVALUE` reads
+  `20/4/2018` in a month-first culture, and a date without its year as one of this year; `MIN` and `MAX` of two
+  dates are a date; `CONVERT` to a date refuses what is after 9999; `NETWORKDAYS` of two blanks is blank.
+- **Texts.** `SEARCH` and `CONTAINSSTRING` take hiragana, katakana, half-width and full-width letters for the same;
+  `REPT` zero times is blank, and past 32,767 characters an error; `UNICHAR` refuses what XML has no character for.
+- **Tables.** `FIRSTNONBLANKVALUE` and `LASTNONBLANKVALUE` add the column's value to the filter context: over
+  `SUM(…)`, without a measure, they gave the sum of every row. `GENERATESERIES` of fixed decimal numbers counts in
+  ten thousandths: from 0 to 0.3 by 0.1 it lost 0.3. `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` join columns made in
+  the query by their name. `RANK.EQ` of a value that is not in the column is blank.
+- **Bounds.** `GCD` and `LCM` refuse 2^53 and more, `COT` angles of 2^27 and more, `PERMUT` a number of 0;
+  `PERMUT` counts past 170; `PATHITEM` of a blank path is blank, and refuses a type other than 0 and 1.
+- **Digits.** `NPER` keeps its digits for a small rate or a large payment, `ACOT` for a large number.
+
+**What the pages leave open**, and what BIcraft gives. Each is in the corpus with its reason, and only has to be the
+same on every path; [G584](../gaps-open.md#g584-every-dax-function-at-its-edges-what-only-desktop-can-settle-2026-12-24)
+lists those to try first in Desktop.
+
+| Functions | What the page does not settle | BIcraft gives |
+|---|---|---|
+| `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `WEEKDAY`, `WEEKNUM`, `EDATE`, `EOMONTH` | a blank date | blank |
+| `YEARFRAC` | a blank date | that of 1899-12-30 |
+| `CALENDAR` | a blank date | an error |
+| `DATEVALUE`, `TIMEVALUE` | a blank text; for the first, a time alone | blank; 1899-12-30 |
+| `HOUR`, `MINUTE`, `SECOND` | a time before 1899-12-30 | that of the day it falls in (−0.25 is 18:00) |
+| `TIME` | one negative part, the whole being positive | the time they add up to |
+| `WEEKDAY`, `WEEKNUM`, `NETWORKDAYS` | a return type or a weekend number not listed | an error |
+| `ACOSH`, `ACOTH` | a blank, 0 being out of their domain | not a number |
+| `COT`, `COTH` | a blank | an error |
+| `ACOT` | a negative number | refused |
+| `POWER` | 0 to a negative power | an error |
+| `DIVIDE` | a blank divided by 0 | the alternate result |
+| `GCD`, `LCM` | blanks only; a blank | 0 |
+| `FLOOR`, `ISO.CEILING`, `MROUND` | a multiple of 0 | 0 (as the engine for `CEILING`) |
+| `ROUND`, `MROUND` | 1.005 at two decimals, whose binary value is below | that of the binary value (1) |
+| `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `FIXED` | a number of digits that is not whole | truncated |
+| `QUOTIENT` | 0.6 by 0.2, whose binary quotient is below 3 | 2 |
+| `FACT` | −0.5 | 1 |
+| `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`, `BITRSHIFT` | a number that is not whole: "truncated", where the engine rounds in `GCD` and `ISEVEN` | rounded |
+| `BITLSHIFT`, `BITRSHIFT` | 64 bits and more; a negative number to the right | shifted by 63 at most; its sign comes in |
+| `LEFT`, `RIGHT`, `MID`, `REPLACE`, `FIND`, `SEARCH`, `SUBSTITUTE`, `REPT` | negative counts, positions and instances below 1 | an error, or for the searches the value when not found |
+| the same | counts that are not whole | truncated |
+| `REPLACE` | a position past the end; a blank by a blank | added at the end; an empty text |
+| `FIND`, `SEARCH` | an empty text looked for from another start, or in an empty text | the start |
+| `UNICODE` | an empty text, a blank | an error |
+| `UPPER` | `ß`, whose capital is two letters | `SS` |
+| `FIXED` | a blank; −0.001 at two decimals | `0.00` |
+| `FORMAT` | a text or a logical value under a number's format | the text's number, or the text; −1 for TRUE |
+| `VALUE` | which signs of currency, percentages, brackets and exponents are "recognized" | `$12`, `(5)`, `1e3` yes, `12%` no |
+| `CONVERT` | to a date, a text that writes a number | an error |
+| `AND`, `OR`, `NOT`, `IF`, `CONVERT` | an empty text as a condition | FALSE |
+| `AND` | an error after a FALSE | the error |
+| `IF.EAGER` | an error in the branch not taken | the other branch |
+| `SWITCH` | a blank beside 0, an empty text or FALSE | they do not match |
+| `MIN`, `MAX` (two values) | a date and a number; a text or a logical value | a number; an error for a text, 0 or 1 |
+| `MIN`, `MINX` | a blank among positive values ("blanks are counted") | the smallest value |
+| `MAXA`, `MINA` | no value: "returns 0", which would show every category without a row | blank |
+| `STDEV.*`, `VAR.*` and their `X` | fewer than two values: "an error", which would empty a visual with one such group | blank; 0 for `.P` of one value |
+| `AVERAGE`, `AVERAGEX` | rows of blanks only: blank, or the 0 the page speaks of | blank |
+| `AVERAGEA` | whether a blank cell counts; whether fixed decimal numbers give one | no; no |
+| `MEDIANX` | a blank: "does not ignore blanks", and "equivalent" to `MEDIAN`, which does | left out |
+| `MEDIAN`, `PRODUCT`, `GEOMEAN`, `PERCENTILE.*`, `DISTINCTCOUNTNOBLANK`, `CONCATENATEX` | no value at all | blank |
+| `GEOMEAN`, `GEOMEANX` | 0 or a negative number | an error |
+| `PATHITEM`, `PATHCONTAINS` | an empty item; a position that is not whole; a blank item | an empty text; rounded; found in a path with an empty item |
+| `LOOKUPVALUE` | rows found whose value is a blank, with an alternate result | the blank |
+| `TREATAS` read as a table | whether a value the column lacks is a row; as a filter it changes nothing | it is |
+| `PMT` and the other annuities | a type other than 0 or 1 | refused |
+| securities | a date before 1900 | 1899-12-30 and after |
+| `DOLLARDE`, `DOLLARFR` | a fraction of 1 or a power of ten | as the formula |
+| time functions | no date in the filter context; `DATESINPERIOD` of no interval | an empty table |
+| `NORM.*`, `T.*`, `CHISQ.INV*`, `DB`, `DDB`, `RRI` | an argument out of its range that the page does not list | an error, or refused |
+
 ## Calendar
 
 Date serials are OLE Automation dates: days from 1899-12-30, the time of day as the fraction.
@@ -822,8 +1121,10 @@ shift 91 ns, an ISO week 40 ns against 37 ns; the end-to-end benches were not re
 
 The `INFO.*` functions return the model's metadata as DAX tables, with the columns of the
 matching `TMSCHEMA_*` schema rowsets; the four `INFO.VIEW.*` return the same objects with names
-instead of IDs. BIcraft evaluates ten of them (`crates/engine/src/preview_eval_info.rs`); the
-others are in the catalog (the validator knows them) and are refused by the evaluator by name.
+instead of IDs. BIcraft evaluates 46 of the 72: ten over the tables, columns, measures, partitions,
+relationships and the model (`crates/engine/src/preview_eval_info.rs`), and 36 over the other objects
+(`preview_eval_metadata.rs`, "The model's other objects" below). The others are in the catalog (the
+validator knows them) and are refused by the evaluator by name ("Functions refused" above).
 
 Source: Microsoft's DAX reference (learn.microsoft.com/dax), the overview page "INFO functions"
 (updated 2026-04-13) and each function's page (column tables and the "Applies to" line, updated
@@ -944,6 +1245,28 @@ Values:
   the value (text without regard to case, numbers by value); a name that is not a column is an
   error. `INFO.VIEW.*` take no argument.
 
+### The model's other objects
+
+`INFO.ALTERNATEOFDEFINITIONS`, `ANNOTATIONS`, `CALCULATIONGROUPS`, `CALCULATIONITEMS`,
+`CALENDARCOLUMNGROUPS`, `CALENDARCOLUMNREFERENCES`, `CALENDARS`, `CHANGEDPROPERTIES`,
+`COLUMNPERMISSIONS`, `CULTURES`, `DATACOVERAGEDEFINITIONS`, `DATASOURCES`, `DETAILROWSDEFINITIONS`,
+`EXCLUDEDARTIFACTS`, `EXPRESSIONS`, `EXTENDEDPROPERTIES`, `FORMATSTRINGDEFINITIONS`, `GROUPBYCOLUMNS`,
+`HIERARCHIES`, `KPIS`, `LEVELS`, `LINGUISTICMETADATA`, `OBJECTTRANSLATIONS`, `PERSPECTIVECOLUMNS`,
+`PERSPECTIVEHIERARCHIES`, `PERSPECTIVEMEASURES`, `PERSPECTIVES`, `PERSPECTIVETABLES`, `QUERYGROUPS`,
+`REFRESHPOLICIES`, `RELATEDCOLUMNDETAILS`, `ROLEMEMBERSHIPS`, `ROLES`, `TABLEPERMISSIONS`,
+`USERDEFINEDFUNCTIONS` and `VARIATIONS` (2026-12-23, G442). Documented, not measured: the columns are
+those of each function's page (`crates/dax/src/info.rs`), the values these conventions:
+
+- The rows are the objects of the model's TMSL document in its order, numbered 1, 2, … per kind, as the
+  ten functions above number theirs: `INFO.LEVELS()[HierarchyID]` joins `INFO.HIERARCHIES()[ID]`.
+- `ObjectType` is the TOM `ObjectType` code and `ObjectID` the identifier of the owner. Codes and names of
+  properties are the public TOM reference's ([metadata-sqlitedb.md](metadata-sqlitedb.md)); a code the
+  model leaves out is its default.
+- Blank: times, `State`, `ErrorMessage` and storage identifiers, which only the engine knows, and the
+  connection string, password and credential of a data source, on purpose.
+- Refused under View as and a server's model roles, since which of these objects a role may see is not
+  settled.
+
 ## RELATED, RELATEDTABLE and the relationships a CALCULATE changes (G204)
 
 Observed 2026-12-20 in Power BI Desktop 2.161.851.0 (Store, locale 1033), on the engine of a PBIX
@@ -969,9 +1292,28 @@ BIcraft wrote from `crates/engine/tests/dax_related_active/model.bim` (a `Sales`
 | `USERELATIONSHIP` of columns no relationship links, or outside `CALCULATE` | refused |
 
 BIcraft follows every row (`preview_eval.rs`: `expanded_in`, `related_value`, `FKind::Link`,
-`check_rel_args`, `propagate_codes`, `own_blank_row`; `preview_eval_storage.rs`: `row_deps`);
+`check_rel_args`, `propagate_codes`, `has_blank_row`; `preview_eval_storage.rs`: `row_deps`);
 `related_active_oracle_matches_the_engine` replays the 161 answers. One answer differed for
 another reason until a variable got its expression's type (G205, 2026-12-21): all 161 agree.
+
+## The blank member of a table (G687)
+
+A table has one more member, blank in every column, when a table related to it has rows without a match: a key it
+does not hold, or a blank one. Since 2026-12-24 an inactive relationship counts as an active one does.
+
+| Question | Answer | From |
+|---|---|---|
+| Rows unmatched through an inactive relationship only | the member is there: a slicer of the date table offers a blank because some ship dates are blank, table expansion taking in the inactive relationships | Microsoft Learn, "Active vs inactive relationship guidance" (<https://learn.microsoft.com/power-bi/guidance/relationships-active-inactive>), page of 2026-12-16 |
+| Who lists it | `VALUES`, `ALL`, slicers, the groups of a visual where a value is not blank; `DISTINCT`, `ALLNOBLANKROW` and the rows of the table do not | Microsoft Learn, `VALUES`, `ALLNOBLANKROW`; `tests/dax_rls` |
+| What falls under it | the unmatched rows of the relationship a value follows: under `USERELATIONSHIP` those of the inactive one, without it none of them | the same page |
+| A snowflake, a one-to-one relationship | a table's blank member reaches the next table, and either side of a one-to-one gives it to the other | Desktop, for active relationships (G204, `tests/dax_rls`); taken alike for inactive ones |
+| A many-to-many relationship | gives none | Microsoft Learn, "Model relationships in Power BI Desktop" |
+| Roles | a role that filters the table hides the member unless its condition keeps a blank; one that filters the related rows leaves it | Desktop, for active relationships (`tests/dax_rls`); taken alike |
+
+Not seen in Desktop yet, and listed in [G742](../gaps-open.md#g742-the-blank-member-of-an-inactive-relationship-what-waits-for-desktop-2026-12-24):
+`VALUES` and the visual themselves with an inactive relationship alone, the snowflake and one-to-one steps, and
+roles. `Engine::has_blank_row` (`preview_eval.rs`) decides it for the general evaluator, the storage engine and
+the slicers; `preview_dq_others.rs` for the groups a DirectQuery source computes.
 
 ## Sources
 

@@ -125,7 +125,8 @@ pub(crate) fn fetch(app: &mut App) {
     app.run(
         Call {
             id: "perf.results",
-            params: json!({}),
+            // every storage request: the pane lists them
+            params: json!({"requests": true}),
         },
         Then::Perf("perf.results"),
     );
@@ -313,8 +314,7 @@ fn collect_refreshed(app: &mut App) {
 
 /// Milliseconds as the pane shows them: one decimal, a comma in French.
 pub fn ms_text(ms: f64, l: Lang) -> String {
-    let s = format!("{ms:.1}");
-    s.replace('.', l.separators().1.encode_utf8(&mut [0; 4]))
+    l.decimals(format!("{ms:.1}"))
 }
 
 /// The name a row shows: the visual's title in the snapshot, else its type and name.
@@ -609,7 +609,7 @@ fn row(app: &mut App, ui: &mut Ui, e: &Value, t: &Tokens) {
                     "Rows read past the first ones",
                     "Lignes lues au-delà des premières",
                 ),
-                _ => l.t("Report view", "Vue Rapport"),
+                _ => l.t("Report view", "Vue rapport"),
             };
             line(ui, l.t("Cause", "Origine"), cause.into());
             if let Some(st) = e.get("status").and_then(Value::as_str).filter(|s| *s != "ok") {

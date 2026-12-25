@@ -685,7 +685,7 @@ fn attribute_text(out: &mut Imported, attributes: &str) -> Option<String> {
 
 fn read_pqt(name: &str, bytes: &[u8]) -> Result<Imported, String> {
     let pkg = bicraft_opc::Package::read_bytes_with(bytes, &ZIP_LIMITS)
-        .map_err(|e| format!("the Power Query template is not a ZIP bicraft can read: {e}"))?;
+        .map_err(|e| format!("the Power Query template cannot be read: {e}"))?;
     let pq = pkg
         .parts
         .iter()
@@ -859,7 +859,7 @@ pub(crate) fn pbids_navigate(c: &Value, i: usize) -> Result<(Value, bool), Strin
                 .unwrap_or_default();
             let kind = match ext.as_str() {
                 "csv" | "txt" | "tsv" => "csv",
-                "xlsx" | "xlsm" => "excel",
+                "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => "excel",
                 "json" => "json",
                 _ => {
                     return Err(format!(
@@ -988,7 +988,7 @@ pub(crate) fn file_query(path: &str) -> String {
             "let\n    Source = Csv.Document({contents}, [Delimiter = \"{}\", Encoding = 65001, QuoteStyle = QuoteStyle.Csv]),\n    Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars = true])\nin\n    Promoted",
             if ext == "tsv" { "#(tab)" } else { "," }
         ),
-        "xlsx" | "xlsm" | "xls" | "xlsb" => format!("Excel.Workbook({contents}, null, true)"),
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => format!("Excel.Workbook({contents}, null, true)"),
         "json" => format!("Json.Document({contents})"),
         "xml" => format!("Xml.Tables({contents})"),
         "parquet" => format!("Parquet.Document({contents})"),
@@ -1035,7 +1035,7 @@ fn num(v: Option<&Value>) -> u64 {
 
 fn read_vpax(name: &str, bytes: &[u8]) -> Result<Imported, String> {
     let pkg = bicraft_opc::Package::read_bytes_with(bytes, &ZIP_LIMITS)
-        .map_err(|e| format!("the VPAX file is not a ZIP bicraft can read: {e}"))?;
+        .map_err(|e| format!("the VPAX file cannot be read: {e}"))?;
     let part = |n: &str| pkg.parts.iter().find(|p| p.name.eq_ignore_ascii_case(n));
     let dax = part("DaxModel.json").ok_or("the VPAX file has no DaxModel.json")?;
     let doc = parse_json(&dax.data, "DaxModel.json")?;

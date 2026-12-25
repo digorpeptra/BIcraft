@@ -28,7 +28,7 @@ use super::carried::{Carried, Got, Own, Plain};
 use super::{BinOp, Env, Expr, Func, Interp, Slot, UnOp, Value, cmp_text, kind_conforms, lib};
 use crate::SourceOptions;
 use crate::m::ast::{Bindings, Handler, ListItem, TypeExpr};
-use crate::m::cols::{Builder, Cell, Cells, Col, Cols, Joined, NONE, View, tag};
+use crate::m::cols::{Builder, Cell, Cells, Col, Cols, Joined, NONE, View, ready, tag};
 use crate::m::convert::CultureInfo;
 use crate::m::value::{Flow, Kind, Record, Res, Table};
 
@@ -60,6 +60,7 @@ const PURE: &[&str] = &[
     "Date.DayOfWeekName",
     "Date.DayOfYear",
     "Date.DaysInMonth",
+    "Date.EndOfDay",
     "Date.EndOfMonth",
     "Date.EndOfQuarter",
     "Date.EndOfWeek",
@@ -70,6 +71,7 @@ const PURE: &[&str] = &[
     "Date.Month",
     "Date.MonthName",
     "Date.QuarterOfYear",
+    "Date.StartOfDay",
     "Date.StartOfMonth",
     "Date.StartOfQuarter",
     "Date.StartOfWeek",
@@ -94,11 +96,20 @@ const PURE: &[&str] = &[
     "Int64.From",
     "Logical.From",
     "Number.Abs",
+    "Number.Acos",
+    "Number.Asin",
+    "Number.Atan",
+    "Number.Cos",
+    "Number.Exp",
+    "Number.Factorial",
     "Number.From",
     "Number.IntegerDivide",
     "Number.IsEven",
     "Number.IsNaN",
     "Number.IsOdd",
+    "Number.Ln",
+    "Number.Log",
+    "Number.Log10",
     "Number.Mod",
     "Number.Power",
     "Number.Round",
@@ -107,7 +118,9 @@ const PURE: &[&str] = &[
     "Number.RoundTowardZero",
     "Number.RoundUp",
     "Number.Sign",
+    "Number.Sin",
     "Number.Sqrt",
+    "Number.Tan",
     "Number.ToText",
     "Text.AfterDelimiter",
     "Text.BeforeDelimiter",
@@ -130,9 +143,11 @@ const PURE: &[&str] = &[
     "Text.TrimEnd",
     "Text.TrimStart",
     "Text.Upper",
+    "Time.EndOfHour",
     "Time.Hour",
     "Time.Minute",
     "Time.Second",
+    "Time.StartOfHour",
 ];
 
 /// The library functions of a list run by the workers as [`PURE`] are, on a list written in the row
@@ -165,6 +180,17 @@ const TO_LIST: &[&str] = &[
     "Text.ToList",
 ];
 
+/// The library functions that also give a cell to literals: they read nothing but them, or the clock,
+/// which one evaluation reads once.
+const OF_LITERALS: &[&str] = &[
+    "#date",
+    "#datetime",
+    "#duration",
+    "#time",
+    "DateTime.FixedLocalNow",
+    "DateTime.LocalNow",
+];
+
 /// Most expressions of a row function compiled, those of the functions it calls included.
 const MOST_NODES: usize = 2_000;
 
@@ -187,6 +213,10 @@ enum Node {
     /// The cell of an input column, and the steps of reading it.
     Read(usize, u64),
     Const(Cell<'static>),
+    /// A call of literals alone (`#date(2024, 1, 1)`), and the steps of making its value.
+    Made(Cell<'static>, u64),
+    /// Whether every cell of a row of so many columns is in the list ([`Compiler::blank`]).
+    Blank(Box<Among>, usize),
     /// What only the evaluator can do, should a row reach it.
     Slow,
     /// `[A]?` of a column there is not.
@@ -393,18 +423,94 @@ impl<'a> Compiler<'a> {
     /// The library function `name` called with `args`.
     fn call(&mut self, name: &str, args: &'a [Expr]) -> Option<Node> {
         let b = self.library(name)?;
-        let args = if listed(PURE, b.name) {
+        let literals = listed(OF_LITERALS, b.name);
+        let args = if literals || listed(PURE, b.name) {
             args.iter().map(|a| self.node(a)).collect::<Option<Vec<_>>>()?
         } else if listed(OF_LIST, b.name) || listed(TO_LIST, b.name) {
             args.iter().map(|a| self.arg(a)).collect::<Option<Vec<_>>>()?
         } else {
             return None;
         };
-        Some(if args.len() < b.min || args.len() > b.max {
-            Node::Slow
-        } else {
-            Node::Call(b, args, true)
-        })
+        if args.len() < b.min || args.len() > b.max {
+            return Some(Node::Slow);
+        }
+        match self.made(b, &args) {
+            Some(made) => Some(made),
+            None if literals => None,
+            None => Some(Node::Call(b, args, true)),
+        }
+    }
+
+    /// The value of the library function `b` of `args`, made once for every row when they are literals;
+    /// `None`: they are not, or it has no cell.
+    fn made(&mut self, b: &'static lib::Builtin, args: &[Node]) -> Option<Node> {
+        if listed(OF_LIST, b.name) || listed(TO_LIST, b.name) {
+            return None;
+        }
+        // the call, the name and calling it
+        let mut steps = 3u64;
+        let mut vals = Vec::with_capacity(b.max);
+        for a in args {
+            let (c, n) = match a {
+                Node::Const(c) => (c, 1),
+                Node::Made(c, n) => (c, *n),
+                Node::Unary(UnOp::Neg, x) => match &**x {
+                    Node::Const(c) => {
+                        steps = steps.saturating_add(2);
+                        vals.push(self.interp.unary(UnOp::Neg, c.value()).ok()?);
+                        continue;
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            steps = steps.saturating_add(n);
+            vals.push(c.value());
+        }
+        vals.resize(b.max, Value::Null);
+        lib::check_args(b, &vals).ok()?;
+        let before = self.interp.steps;
+        let v = (b.f)(self.interp, &vals);
+        let inside = self.interp.steps.saturating_sub(before);
+        self.interp.steps = before;
+        let c = Cell::of(&v.ok()?)?.into_owned();
+        Some(Node::Made(c, steps.saturating_add(inside)))
+    }
+
+    /// `List.IsEmpty(List.RemoveMatchingItems(Record.FieldValues(_), {…}))` of a row and a list of
+    /// literals, which the editor's Remove Blank Rows writes.
+    fn blank(&mut self, args: &'a [Expr]) -> Option<Node> {
+        let Input::Row(t) = self.input else { return None };
+        let called = |me: &Self, e: &'a Expr, name: &str| -> Option<&'a [Expr]> {
+            let Expr::Call(f, args) = e else { return None };
+            let Expr::Ident(n) = &**f else { return None };
+            me.library(n)
+                .is_some_and(|b| b.name == name)
+                .then_some(args.as_slice())
+        };
+        let [inner] = args else { return None };
+        let [of, Expr::List(items)] = called(self, inner, "List.RemoveMatchingItems")? else {
+            return None;
+        };
+        let [Expr::Ident(row)] = called(self, of, "Record.FieldValues")? else {
+            return None;
+        };
+        if !self.is_param(row) {
+            return None;
+        }
+        let literal = |i: &ListItem| match i {
+            ListItem::One(Expr::Const(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let values = items.iter().map(literal).collect::<Option<Vec<_>>>()?;
+        // three calls, the row, the list and its literals, then each cell against each of them
+        let (n, width) = (values.len() as u64, t.columns.len());
+        let steps = (width as u64)
+            .saturating_mul(n)
+            .saturating_add(n)
+            .saturating_add(11);
+        self.reaches(self.depth.saturating_add(4))?;
+        Some(Node::Blank(Box::new(Among::of(values.iter(), steps)?), width))
     }
 
     /// The function `name` of the query called with `args`: its body in the place of the call.
@@ -579,6 +685,11 @@ impl<'a> Compiler<'a> {
                 let Some(b) = self.library(name) else {
                     return self.apply(name, args);
                 };
+                if b.name == "List.IsEmpty"
+                    && let Some(n) = self.blank(args)
+                {
+                    return Some(n);
+                }
                 if let [list, x] = args.as_slice()
                     && b.name == "List.Contains"
                     && let Some(n) = self.among(list, x)
@@ -1018,6 +1129,8 @@ impl Worker<'_> {
             // the call and the name, or none of them
             Node::Call(_, _, named) => u64::from(*named) * 2,
             Node::Among(list, _) => list.steps.saturating_add(2),
+            Node::Made(_, steps) => *steps,
+            Node::Blank(list, _) => list.steps,
             Node::Missing => 2,
             _ => 1,
         };
@@ -1030,7 +1143,7 @@ impl Worker<'_> {
                 .and_then(|c| c.cell(row.at))
                 .ok_or(Slow),
             Node::Missing => Ok(Cell::Null),
-            Node::Const(c) => Ok(borrowed(c)),
+            Node::Const(c) | Node::Made(c, _) => Ok(borrowed(c)),
             Node::Slow => Err(Slow),
             Node::If(parts) => {
                 let [c, t, f] = &**parts;
@@ -1159,6 +1272,17 @@ impl Worker<'_> {
                     }
                 }
                 self.eval(body, row)
+            }
+            Node::Blank(list, width) => {
+                let mut blank = true;
+                for c in 0..*width {
+                    let v = row.cols.get(c).copied().flatten().ok_or(Slow)?;
+                    if v.tag(row.at) == tag::ODD {
+                        return Err(Slow);
+                    }
+                    blank = blank && list.has(&v.cell(row.at).ok_or(Slow)?);
+                }
+                Ok(Cell::Logical(blank))
             }
             // a list has no cell, and the others are not here
             _ => Err(Slow),
@@ -1556,6 +1680,7 @@ impl Interp {
                 }
                 Way::Carried(_, used) => used.clone(),
             };
+            ready(cols.iter().zip(&used).filter(|(_, u)| **u).map(|(c, _)| *c));
             let flat: Vec<Option<Cow<'_, Cells>>> = cols
                 .iter()
                 .zip(&used)
@@ -1618,7 +1743,8 @@ fn reads(n: &Node, used: &mut [bool]) {
             }
         }
         // a binding is marked with the others
-        Node::Const(_) | Node::Slow | Node::Missing | Node::Local(_) | Node::Record(_) => {}
+        Node::Blank(..) => used.fill(true),
+        Node::Const(_) | Node::Made(..) | Node::Slow | Node::Missing | Node::Local(_) | Node::Record(_) => {}
         Node::If(p) => p.iter().for_each(|n| reads(n, used)),
         Node::Unary(_, x) | Node::Let(x) | Node::Among(_, x) | Node::Typed(x, ..) => reads(x, used),
         Node::Part(x, ..) | Node::Apply(_, x) => reads(x, used),

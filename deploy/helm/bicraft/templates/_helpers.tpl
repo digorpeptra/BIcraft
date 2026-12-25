@@ -56,6 +56,15 @@ bicraft.dev/workspace: {{ .Values.workspace.id | quote }}
 {{- if and .Values.recovery.enabled (not .Values.server.readOnly) -}}true{{- end -}}
 {{- end -}}
 
+{{/* The viewer's logins kept on a volume. */}}
+{{- define "bicraft.logins" -}}
+{{- if and .Values.viewer.enabled .Values.viewer.logins.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- define "bicraft.loginsClaimName" -}}
+{{- default (printf "%s-logins" (include "bicraft.fullname" .)) .Values.viewer.logins.persistence.existingClaim -}}
+{{- end -}}
+
 {{- define "bicraft.recoveryClaimName" -}}
 {{- default (printf "%s-recovery" (include "bicraft.fullname" .)) .Values.recovery.persistence.existingClaim -}}
 {{- end -}}
@@ -146,6 +155,18 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- if and .Values.recovery.enabled (hasPrefix (printf "%s/" (trimSuffix "/" .Values.workspace.root)) (printf "%s/" (trimSuffix "/" .Values.recovery.mountPath))) -}}
 {{- fail "recovery.mountPath must be outside workspace.root (journals hold users' edits; workspace files are listed and downloaded)" -}}
 {{- end -}}
+{{- if include "bicraft.logins" . -}}
+{{- $dir := toString .Values.viewer.logins.mountPath -}}
+{{- if not (hasPrefix "/" $dir) -}}
+{{- fail "viewer.logins.mountPath must be an absolute path" -}}
+{{- end -}}
+{{- if hasPrefix (printf "%s/" (trimSuffix "/" .Values.workspace.root)) (printf "%s/" (trimSuffix "/" $dir)) -}}
+{{- fail "viewer.logins.mountPath must be outside workspace.root (workspace files are listed and downloaded)" -}}
+{{- end -}}
+{{- if gt (int .Values.replicaCount) 1 -}}
+{{- fail "viewer.logins.enabled cannot go with replicaCount above 1: each pod writes its own list of logins over the others'" -}}
+{{- end -}}
+{{- end -}}
 {{- if lt (int .Values.replicaCount) 1 -}}
 {{- fail "replicaCount must be at least 1" -}}
 {{- end -}}
@@ -198,3 +219,36 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- fail "auth.requireBoundTokens needs a source of client certificates: tls.clientCa or auth.trustedProxy.cidrs (or auth.config)" -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The variables of the network's proxy and of the organization's authorities (`network`; docs/proxy.md), as a
+list of EnvVar objects: {"env": [...]}. The authorities' file is mounted by the pod's own template.
+*/}}
+{{- define "bicraft.proxyEnv" -}}
+{{- $p := .Values.network.proxy -}}
+{{- if and $p.existingSecret (not $p.url) -}}
+{{- fail "network.proxy.existingSecret needs network.proxy.url" -}}
+{{- end -}}
+{{- if regexMatch "^[^/]*//[^/]*@" (toString $p.url) -}}
+{{- fail "network.proxy.url holds a user or a password: put them in network.proxy.existingSecret" -}}
+{{- end -}}
+{{- $env := list -}}
+{{- with $p.url -}}
+{{- $env = append $env (dict "name" "BICRAFT_PROXY" "value" (toString .)) -}}
+{{- $env = append $env (dict "name" "BICRAFT_NO_PROXY" "value" (join "," $p.noProxy)) -}}
+{{- end -}}
+{{- with $p.existingSecret -}}
+{{- $env = append $env (dict "name" "BICRAFT_PROXY_USER" "valueFrom" (dict "secretKeyRef" (dict "name" . "key" $p.userKey))) -}}
+{{- $env = append $env (dict "name" "BICRAFT_PROXY_PASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" . "key" $p.passwordKey))) -}}
+{{- end -}}
+{{- dict "env" $env | toJson -}}
+{{- end }}
+
+{{/* The volume of the organization's authorities, when one is named (network.ca). */}}
+{{- define "bicraft.networkCa" -}}
+{{- $ca := .Values.network.ca -}}
+{{- if and $ca.secretName $ca.configMapName -}}
+{{- fail "network.ca: secretName or configMapName, not both" -}}
+{{- end -}}
+{{- if or $ca.secretName $ca.configMapName -}}true{{- end -}}
+{{- end }}

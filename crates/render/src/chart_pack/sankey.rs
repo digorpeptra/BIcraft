@@ -11,7 +11,7 @@
 //! BIcraft's look (docs/formats/visual-look.md): nodes in its colours, rounded and shaded as its
 //! bars, labels bolder in Bold. The Rust twin of `crates/engine/src/chart_pack/sankey.ts`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ use crate::look::text_w;
 use crate::visual_words;
 
 /// Most link rows read.
-pub const MAX_ROWS: usize = 3000;
+pub use crate::cuts::MAX_ROWS;
 /// Most distinct nodes (sources and destinations).
 pub const MAX_NODES: usize = 100;
 /// Most distinct source and destination pairs.
@@ -285,11 +285,33 @@ pub fn path_of(r: &[Value]) -> Vec<(usize, String)> {
     out
 }
 
-/// Whether the path of a row runs straight from `s` to `t` (one of its links).
-pub fn path_links(r: &[Value], s: &str, t: &str) -> bool {
-    path_of(r)
-        .windows(2)
-        .any(|w| matches!(w, [a, b] if a.1 == s && b.1 == t))
+/// The rows whose path runs through each link (a source's and a destination's text) and each node.
+#[derive(Debug, Default)]
+pub struct Paths {
+    pub links: HashMap<(String, String), Vec<usize>>,
+    pub nodes: HashMap<String, Vec<usize>>,
+}
+
+impl Paths {
+    pub fn of(rows: &[&[Value]]) -> Paths {
+        let mut out = Paths::default();
+        let once = |l: &mut Vec<usize>, r: usize| {
+            if l.last() != Some(&r) {
+                l.push(r);
+            }
+        };
+        for (i, r) in rows.iter().enumerate() {
+            let path = path_of(r);
+            for w in path.windows(2) {
+                let [a, b] = w else { continue };
+                once(out.links.entry((a.1.clone(), b.1.clone())).or_default(), i);
+            }
+            for (_, t) in path {
+                once(out.nodes.entry(t).or_default(), i);
+            }
+        }
+        out
+    }
 }
 
 /// Lays out `{rows: [[source, destination, weight, step…]], options, lang}` in a `w`×`h` visual.
@@ -320,32 +342,57 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut node_ix: HashMap<String, usize> = HashMap::new();
     let mut links: Vec<Link> = Vec::new();
     let mut link_ix: HashMap<(usize, usize), usize> = HashMap::new();
+    // the values below zero, and whether there is a value
+    let (mut negative, mut any) = (0, false);
+    // the nodes and the links past the limits, by their texts, and the weight they take from the
+    // nodes drawn: a node's incoming and outgoing totals count every link
+    let mut left_nodes: HashSet<String> = HashSet::new();
+    let mut left_links: HashSet<(String, String)> = HashSet::new();
+    let mut lost: Vec<(f64, f64)> = vec![(0.0, 0.0); MAX_NODES];
+    let mut lose = |s: Option<usize>, t: Option<usize>, v: f64| {
+        if let Some(x) = s.and_then(|s| lost.get_mut(s)) {
+            x.1 += v;
+        }
+        if let Some(x) = t.and_then(|t| lost.get_mut(t)) {
+            x.0 += v;
+        }
+    };
     for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
         let Some(v) = cell_num(r.get(2)) else { continue };
+        any = true;
         if v <= 0.0 {
+            negative += usize::from(v < 0.0);
             continue;
         }
-        // the row's nodes in order, then each consecutive pair a link of its weight (a node
-        // past MAX_NODES ends the row's path there)
-        let mut hops: Vec<usize> = Vec::new();
+        // the row's nodes in order (none for one past MAX_NODES), then each consecutive pair a
+        // link of its weight
+        let mut hops: Vec<(Option<usize>, String)> = Vec::new();
         for (k, name) in path_of(r) {
-            match node_of(
+            let x = node_of(
                 &mut nodes,
                 &mut node_ix,
-                name,
+                name.clone(),
                 || cell_label(input, k, r.get(k)),
                 i,
-            ) {
-                Some(x) => hops.push(x),
-                None => break,
+            );
+            if x.is_none() {
+                left_nodes.insert(name.clone());
             }
+            hops.push((x, name));
         }
         for pair in hops.windows(2) {
-            let &[si, ti] = pair else { continue };
+            let [(s, from), (t, to)] = pair else { continue };
+            let (Some(si), Some(ti)) = (*s, *t) else {
+                left_links.insert((from.clone(), to.clone()));
+                lose(*s, *t, v);
+                continue;
+            };
             let li = match link_ix.get(&(si, ti)) {
                 Some(&li) => li,
                 None => {
                     if links.len() >= MAX_LINKS {
+                        left_links.insert((from.clone(), to.clone()));
+                        lose(*s, *t, v);
                         continue;
                     }
                     link_ix.insert((si, ti), links.len());
@@ -418,7 +465,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
+    for l in links.iter().filter(|l| !l.kept) {
+        lose(Some(l.s), Some(l.t), l.value);
+    }
+    let lost_at = |i: usize| lost.get(i).copied().unwrap_or_default();
     let broken = links.iter().filter(|l| !l.kept).count();
+    match broken {
+        0 => {}
+        1 => out.cuts.drawn("1 link in a cycle not drawn", &[1]),
+        n => out.cuts.drawn("{0} links in cycles not drawn", &[n]),
+    }
     let mut ins: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut kept_outs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg = vec![0usize; n];
@@ -466,11 +522,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let drawn: Vec<usize> = (0..n)
         .filter(|&i| nodes.get(i).is_some_and(|x| x.value() > 0.0))
         .collect();
+    // the nodes left out, and those whose links all are
+    let bare = (0..n).filter(|i| {
+        let cut = left_nodes.len() + left_links.len() > 0;
+        cut && lost_at(*i).0 + lost_at(*i).1 > 0.0 && !drawn.contains(i)
+    });
+    out.cuts
+        .add("Nodes not drawn: {0}", left_nodes.len() + bare.count());
+    out.cuts.add("Links not drawn: {0}", left_links.len());
+    out.cuts.add("Negative values not drawn: {0}", negative);
     let Some(ncols) = drawn
         .iter()
         .filter_map(|&i| nodes.get(i).map(|x| x.col + 1))
         .max()
     else {
+        out.cuts.nothing(any);
         return out;
     };
     // the pieces of the links: a link that skips columns gets a waypoint in each column between
@@ -741,7 +807,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     for &i in &drawn {
         let Some(x) = nodes.get(i) else { continue };
-        let mut hit = json!({"node": i, "name": x.name, "label": x.label, "value": x.value(), "inflow": x.inflow, "outflow": x.outflow});
+        let mut hit = json!({"node": i, "name": x.name, "label": x.label, "value": x.value(),
+            "inflow": x.inflow + lost_at(i).0, "outflow": x.outflow + lost_at(i).1});
         // highlighted: a node none of whose links is highlighted is dimmed
         if lit
             && !links
@@ -752,7 +819,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         out.hit(x.first as i64, hit);
         out.prims
-            .push(k.bar(x_of(x.col), x.y, node_w, x.h, &color(i), ""));
+            .push(k.bar(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i), ""));
     }
     let weight = if k.bold() { 600 } else { 400 };
     if show_labels {

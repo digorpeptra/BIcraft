@@ -257,7 +257,7 @@ pub(super) fn page_visuals() -> Vec<(&'static str, [i64; 4], Value)> {
 
 /// The session's snapshot and images, as the desktop's local source publishes them
 /// (`apps/bicraft-desktop/src/local.rs`); whether visuals still wait for their data.
-fn publish(session: &Session, seq: &mut u64, link: &Link) -> bool {
+pub(super) fn publish(session: &Session, seq: &mut u64, link: &Link) -> bool {
     let pending = send(session, session.snapshot(), seq, link);
     session.background_work();
     pending
@@ -328,7 +328,7 @@ fn serve(mut session: Session, link: &Link) {
 }
 
 /// A desktop shell whose source is [`serve`] over [`session`]`(rows)` on a worker thread.
-fn threaded_shell(rows: usize) -> Shell {
+pub(super) fn threaded_shell(rows: usize) -> Shell {
     shell_of(move || session(rows))
 }
 
@@ -979,7 +979,7 @@ fn a_million_row_report_stays_responsive() {
 
 /// A model of `n` tables `T0`… of six columns, each but the first related to its parent in a
 /// tree (`T{i}[Parent]` many-to-one `T{(i-1)/2}[Key]`), no data and no report.
-fn big_model(n: usize) -> Session {
+pub(super) fn big_model(n: usize) -> Session {
     let mut s = Session::new();
     s.execute("model.new", &json!({"name": "Wide"})).unwrap();
     for i in 0..n {

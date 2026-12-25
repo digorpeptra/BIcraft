@@ -159,6 +159,9 @@ pub struct Idp {
     pub discovery_fetches: Arc<AtomicUsize>,
     /// Discovery answers with another `issuer` (a mix-up the client must refuse).
     pub lie: Arc<AtomicBool>,
+    /// What its introspection endpoint ([`Idp::introspection_endpoint`]) answers to every token.
+    pub introspection: Arc<Mutex<Value>>,
+    pub introspections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
 
@@ -183,8 +186,11 @@ impl Idp {
             jwks_fetches: Arc::default(),
             discovery_fetches: Arc::default(),
             lie: Arc::default(),
+            introspection: Arc::new(Mutex::new(json!({"active": false}))),
+            introspections: Arc::default(),
             stop: Arc::default(),
         };
+        let (answer, asked) = (Arc::clone(&idp.introspection), Arc::clone(&idp.introspections));
         let (jwks, jf, df, lie, stop) = (
             Arc::clone(&idp.jwks),
             Arc::clone(&idp.jwks_fetches),
@@ -208,6 +214,22 @@ impl Idp {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
+                // the rest of a form: closing with it unread would reset the connection
+                let head_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(buf.len(), |i| i + 4);
+                let length = String::from_utf8_lossy(&buf[..head_end])
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + length.min(16384) {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
                 let text = String::from_utf8_lossy(&buf);
                 let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
                 let (status, body) = if path == "/realms/test/.well-known/openid-configuration" {
@@ -224,6 +246,9 @@ impl Idp {
                 } else if path == "/realms/test/certs" {
                     jf.fetch_add(1, Ordering::SeqCst);
                     ("200 OK", jwks.lock().unwrap().to_string())
+                } else if path == "/realms/test/introspect" {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", answer.lock().unwrap().to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())
                 };
@@ -235,6 +260,10 @@ impl Idp {
             }
         });
         idp
+    }
+
+    pub fn introspection_endpoint(&self) -> String {
+        format!("{}/introspect", self.issuer)
     }
 
     /// Replaces the published keys.

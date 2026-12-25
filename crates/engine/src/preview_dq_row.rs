@@ -81,6 +81,14 @@ const MAX_LISTED: usize = 1000;
 /// 2^53 ten-thousandths, so the double is exact.
 const UNITS_MAX: i64 = 900_719_925_474;
 
+/// The largest whole number Currency holds.
+const CURRENCY_MAX: i64 = i64::MAX / 10_000;
+
+/// The M condition that the Currency `m` is past what Currency holds.
+fn past_currency(m: &str) -> String {
+    format!("((({m}) ?? 0) > {CURRENCY_MAX}) or ((({m}) ?? 0) < -{CURRENCY_MAX})")
+}
+
 /// The largest double of ten-thousandths a guard lets the source round (2^52): its rounding is a
 /// whole number the double holds exactly, far within the Currency's range.
 const ROUNDED_MAX: i64 = 4_503_599_627_370_496;
@@ -345,18 +353,12 @@ fn number(text: &str) -> Option<(String, Kind, bool)> {
     if x.fract() == 0.0 && x.abs() < 9.0e15 {
         return Some((format!("{}", x as i64), Kind::Whole, true));
     }
+    // a whole number the evaluator holds as such (G286), of which a double loses the last digits
+    if text.trim().parse::<i64>().is_ok() {
+        return None;
+    }
     let shown = format!("{x}");
     (shown.len() <= 40).then_some((shown, Kind::Double, false))
-}
-
-/// `e` when it is a number constant (`2`, `-0.5`).
-fn constant(e: &Expr) -> Option<f64> {
-    match e {
-        Expr::Number { text, .. } => text.trim().parse().ok(),
-        Expr::Unary { op, operand, .. } if op == "-" => constant(operand).map(|x| -x),
-        Expr::Unary { op, operand, .. } if op == "+" => constant(operand),
-        _ => None,
-    }
 }
 
 /// The rank of each class `reps` of two text columns for an order (`sides`: which column holds
@@ -569,6 +571,22 @@ fn whole_constant(e: &Expr) -> Option<i64> {
     }
 }
 
+/// Whether `e` is a value the model stores, not one computed from them.
+fn is_stored(e: &Expr) -> bool {
+    match e {
+        Expr::Column { .. } => true,
+        Expr::Call { name, .. } => name.eq_ignore_ascii_case("RELATED"),
+        _ => false,
+    }
+}
+
+/// The guard ([`Bound::guards`]) of the iterated value `value`, bound as `b`, for a count of it: a Currency
+/// past its range is not in what it gives, as it is in a total.
+pub(super) fn uncounted(value: &Expr, b: &Bound<'_>) -> Option<String> {
+    (b.kind == Kind::Currency && !is_stored(value))
+        .then(|| format!("if {} then 1 else null", past_currency(&b.m)))
+}
+
 impl<'m> Binder<'_, 'm> {
     fn tick(&mut self) -> Option<()> {
         self.nodes += 1;
@@ -698,7 +716,7 @@ impl<'m> Binder<'_, 'm> {
         divisor: &Expr,
         rounds: usize,
     ) -> Option<(String, Kind)> {
-        let over = |b: &str| match constant(divisor) {
+        let over = |b: &str| match divisor.constant_number() {
             Some(n) if n != 0.0 => format!("({b})"),
             _ => format!("(if ({b}) = 0 then null else ({b}))"),
         };
@@ -706,7 +724,7 @@ impl<'m> Binder<'_, 'm> {
             (Kind::Currency, Kind::Whole | Kind::Double) => {
                 // a whole divisor other than 0, or a constant of at least 1, keeps the quotient
                 // within the dividend's ten-thousandths
-                let small = kb == Kind::Whole || constant(divisor).is_some_and(|x| x.abs() >= 1.0);
+                let small = kb == Kind::Whole || divisor.constant_number().is_some_and(|x| x.abs() >= 1.0);
                 let q = format!("{} / {}", self.units(a), over(b));
                 self.round(&q, small, rounds).map(|m| (m, Kind::Currency))
             }
@@ -767,7 +785,7 @@ impl<'m> Binder<'_, 'm> {
                             ((b, rhs), (a, lhs))
                         };
                         let q = format!("{} * ({d})", self.units(&c));
-                        let small = constant(other).is_some_and(|x| x.abs() <= 1.0);
+                        let small = other.constant_number().is_some_and(|x| x.abs() <= 1.0);
                         self.round(&q, small, rounds).map(|m| (m, Kind::Currency))
                     }
                     // two Currency values: a double
@@ -822,13 +840,13 @@ impl<'m> Binder<'_, 'm> {
             // Currency dividend, which DAX refuses to divide by 0, a divisor that may be -0), they
             // are counted by the guard
             Expr::Binary { op, lhs, rhs, .. } if op == "/" => {
-                if constant(rhs) == Some(0.0) {
+                if rhs.constant_number() == Some(0.0) {
                     return None;
                 }
                 let rounds = self.rounds;
                 let (a, ka) = self.value(lhs)?;
                 let (b, kb) = self.value(rhs)?;
-                if constant(rhs).is_none() {
+                if rhs.constant_number().is_none() {
                     let zero = format!("(({a}) <> null) and ((({b}) ?? 0) = 0)");
                     match tail {
                         Some(negated) if ka != Kind::Currency && kb == Kind::Whole && plus_zero(rhs) => {
@@ -1355,7 +1373,10 @@ impl<'m> Binder<'_, 'm> {
             self.tick()?;
             return Some(format!("({n})"));
         }
-        let (m, _) = self.value(e)?;
+        let (m, kind) = self.value(e)?;
+        if kind == Kind::Currency && !is_stored(e) {
+            self.guard(past_currency(&m));
+        }
         Some(format!("(({m}) ?? 0)"))
     }
 }

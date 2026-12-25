@@ -386,6 +386,28 @@ pub(crate) fn names(report: &Report) -> Vec<&str> {
         .collect()
 }
 
+/// Whether the report names the custom visual `name`: embedded, from AppSource or from its
+/// organization's store.
+pub(crate) fn is_listed(report: &Report, name: &str) -> bool {
+    let list = |key: &str| {
+        report
+            .extra
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    registered(report)
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        || list("publicCustomVisuals").any(|x| x.as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        || list("organizationCustomVisuals").any(|x| {
+            x.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+}
+
 /// What the `.pbiviz.json` of the embedded custom visual `name` says, but for its `content` (the
 /// script), which is not read.
 pub(crate) fn document(report: &Report, name: &str) -> Option<Value> {

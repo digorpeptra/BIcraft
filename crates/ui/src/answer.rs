@@ -6,6 +6,7 @@
 //! The answer is read once into an [`Answer`] (cells as text, numbers kept for sorting); each
 //! frame only draws it.
 
+use bicraft_locale::cellformat::unrun;
 use egui::{CornerRadius, FontId, Label, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 use serde_json::{Map, Value};
 
@@ -107,9 +108,10 @@ impl Grid {
     }
 
     /// The grid as tab-separated text in display order, its header first (tabs and line breaks
-    /// inside a cell become spaces).
+    /// inside a cell become spaces, and a text a spreadsheet would run as a formula gets a `'`).
     pub fn tsv(&self) -> String {
-        let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+        let flat = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+        let clean = |s: &str| flat(&unrun(s));
         let mut out = self
             .columns
             .iter()
@@ -119,7 +121,16 @@ impl Grid {
         for i in &self.order {
             let Some(row) = self.rows.get(*i) else { continue };
             out.push('\n');
-            let cells: Vec<String> = row.iter().map(|c| clean(&c.text)).collect();
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| {
+                    if c.num.is_some() {
+                        flat(&c.text)
+                    } else {
+                        clean(&c.text)
+                    }
+                })
+                .collect();
             out.push_str(&cells.join("\t"));
         }
         out
@@ -482,16 +493,7 @@ fn value_text(s: &str, tone: Tone, t: &Tokens) -> RichText {
 
 /// `n` with its thousands grouped (`100,000`, `100 000` in French).
 pub fn count(n: usize, l: Lang) -> String {
-    let digits = n.to_string();
-    let sep = l.separators().0;
-    let mut out = String::new();
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(sep);
-        }
-        out.push(ch);
-    }
-    out
+    crate::i18n::grouped(u64::try_from(n).unwrap_or(u64::MAX), l)
 }
 
 /// `1 row`, `12,345 rows`.

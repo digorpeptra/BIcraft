@@ -104,7 +104,7 @@ pub(crate) fn ui(args: &[String]) -> Result<u8, Failure> {
     if let Some(path) = &out {
         save_png(&mut reply, path)?;
     }
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(&reply).unwrap_or_else(|_| reply.to_string())
     );
@@ -323,13 +323,15 @@ impl Target {
                 http_reply(&raw)
             }
             Target::Serve { url, token, bearer } => {
-                let agent = ureq::Agent::config_builder()
-                    .http_status_as_error(false)
-                    .timeout_connect(Some(Duration::from_secs(10)))
-                    .timeout_global(Some(WAIT))
-                    .user_agent(concat!("bicraft-ui/", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .new_agent();
+                let agent = bicraft_env::authority::http_agent(
+                    ureq::Agent::config_builder()
+                        .http_status_as_error(false)
+                        .proxy(None)
+                        .timeout_connect(Some(Duration::from_secs(10)))
+                        .timeout_global(Some(WAIT))
+                        .user_agent(concat!("bicraft-ui/", env!("CARGO_PKG_VERSION")))
+                        .build(),
+                );
                 let mut r = agent
                     .post(url)
                     .header("Content-Type", "application/json")
@@ -382,7 +384,7 @@ fn save_png(reply: &mut Value, path: &Path) -> Result<(), Failure> {
         return Ok(());
     };
     let png = unbase64(b64).ok_or((INVALID, "ui: the screenshot is not base64".to_string()))?;
-    std::fs::write(path, &png).map_err(|e| (USAGE_ERROR, format!("{}: {e}", path.display())))?;
+    crate::files::write_whole(path, &png).map_err(|e| (USAGE_ERROR, format!("{}: {e}", path.display())))?;
     if let Some(r) = reply.get_mut("result").and_then(Value::as_object_mut) {
         r.insert(
             "png".into(),

@@ -10,6 +10,7 @@
 //! changed.
 //! Role: create dax-expression query
 
+use bicraft_daxlang::{bracket, column_ref, quote_table};
 use bicraft_model::DataType;
 use serde_json::{Value, json};
 
@@ -30,21 +31,6 @@ pub(crate) const KINDS: &[&str] = &[
     "define_new_function",
 ];
 
-/// `'Sales'`: a table name as the queries write it (always quoted, as the view inserts it).
-fn quote_table(t: &str) -> String {
-    format!("'{}'", t.replace('\'', "''"))
-}
-
-/// `[Amount]`.
-fn bracket(n: &str) -> String {
-    format!("[{}]", n.replace(']', "]]"))
-}
-
-/// `'Sales'[Amount]`.
-fn column_ref(t: &str, c: &str) -> String {
-    format!("{}{}", quote_table(t), bracket(c))
-}
-
 /// The model's table `name` (its name as the model has it) and its column `column`'s name and
 /// type, when given.
 fn find(
@@ -57,7 +43,7 @@ fn find(
         .tables
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(table))
-        .ok_or_else(|| format!("no table named `{table}`"))?;
+        .ok_or_else(|| crate::not_found::table(m, table))?;
     let col = match column {
         None => None,
         Some(c) => {
@@ -65,7 +51,7 @@ fn find(
                 .columns
                 .iter()
                 .find(|x| !x.is_row_number() && x.name.eq_ignore_ascii_case(c))
-                .ok_or_else(|| format!("table `{}` has no column `{c}`", t.name))?;
+                .ok_or_else(|| crate::not_found::column(t, c))?;
             Some((x.name.clone(), x.data_type))
         }
     };

@@ -17,6 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod order;
+
 /// Unmodelled properties, keyed by TMSL name, in source order.
 pub type Properties = serde_json::Map<String, serde_json::Value>;
 
@@ -275,23 +277,37 @@ impl DataType {
 
 impl SemanticModel {
     /// Finds a table by name. DAX and the engine compare object names case-insensitively.
+    ///
+    /// Reads the tables one by one: a pass over the model's objects that looks a name up for each
+    /// keeps an index of its own.
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables.iter().find(|t| named(&t.name, name))
     }
 
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
-        self.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables.iter_mut().find(|t| named(&t.name, name))
     }
 
     /// Finds a measure anywhere in the model (measure names are unique per model).
     pub fn measure(&self, name: &str) -> Option<(&Table, &Measure)> {
-        self.tables.iter().find_map(|t| {
-            t.measures
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(name))
-                .map(|m| (t, m))
-        })
+        self.tables
+            .iter()
+            .find_map(|t| t.measures.iter().find(|m| named(&m.name, name)).map(|m| (t, m)))
     }
+}
+
+/// Whether a lookup by `name` finds the object called `own`.
+fn named(own: &str, name: &str) -> bool {
+    #[cfg(feature = "count-lookups")]
+    NAMES_READ.with(|n| n.set(n.get().saturating_add(1)));
+    own.eq_ignore_ascii_case(name)
+}
+
+#[cfg(feature = "count-lookups")]
+thread_local! {
+    /// How many names [`SemanticModel::table`] and [`SemanticModel::measure`] read on this thread:
+    /// tests and `wide_bench` tell from it a pass whose work grows faster than the model.
+    pub static NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// One entry of a column's TMSL `variations` collection (kept in [`Column::extra`]).
@@ -390,24 +406,27 @@ impl Column {
 
 impl SemanticModel {
     /// The relationships `self` renamed from `before` (`relationship.set {new_name}`), as
-    /// (old name, new name): same position, same ends, the old name gone and the new one new.
-    /// Savers keep such a relationship (and its storage) under its new name.
+    /// (old name, new name): same ends, the old name gone and the new one new, wherever each is in its
+    /// list (a structural save writes them in another order). Savers keep such a relationship (and its
+    /// storage) under its new name.
     pub fn relationship_renames(&self, before: &SemanticModel) -> Vec<(String, String)> {
-        before
+        let has = |m: &SemanticModel, name: &str| m.relationships.iter().any(|x| x.name == name);
+        let mut new: Vec<&Relationship> = self
             .relationships
             .iter()
-            .zip(&self.relationships)
-            .filter(|(o, r)| {
-                o.name != r.name
-                    && o.from_table == r.from_table
+            .filter(|r| !has(before, &r.name))
+            .collect();
+        let gone = before.relationships.iter().filter(|o| !has(self, &o.name));
+        gone.filter_map(|o| {
+            let i = new.iter().position(|r| {
+                o.from_table == r.from_table
                     && o.from_column == r.from_column
                     && o.to_table == r.to_table
                     && o.to_column == r.to_column
-                    && !self.relationships.iter().any(|x| x.name == o.name)
-                    && !before.relationships.iter().any(|x| x.name == r.name)
-            })
-            .map(|(o, r)| (o.name.clone(), r.name.clone()))
-            .collect()
+            })?;
+            Some((o.name.clone(), new.remove(i).name.clone()))
+        })
+        .collect()
     }
 
     /// The table a variation of `table[column]` points to: the other end of its relationship,
@@ -473,6 +492,34 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save lists the relationships in another order: the renamed one is found by its ends.
+    #[test]
+    fn a_renamed_relationship_is_found_wherever_it_is() {
+        let of = |names: &[(&str, &str)]| SemanticModel {
+            relationships: names
+                .iter()
+                .map(|(name, column)| Relationship {
+                    name: (*name).into(),
+                    from_table: "Sales".into(),
+                    from_column: (*column).into(),
+                    to_table: "Product".into(),
+                    to_column: "Id".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let before = of(&[("a", "X"), ("b", "Y")]);
+        let after = of(&[("b", "Y"), ("c", "X")]);
+        assert_eq!(after.relationship_renames(&before), [("a".into(), "c".into())]);
+        // another pair of columns is another relationship
+        assert!(
+            of(&[("a", "X"), ("c", "Z")])
+                .relationship_renames(&before)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn lookups_are_case_insensitive() {

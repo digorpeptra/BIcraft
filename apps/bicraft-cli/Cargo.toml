@@ -11,17 +11,30 @@ exclude.workspace = true
 readme = "../../README.md"
 keywords = ["power-bi", "pbix", "pbip", "dax", "mcp"]
 categories = ["command-line-utilities", "parser-implementations", "development-tools"]
+# Every test binary links all the crate uses again, so the files of `tests/` are modules of `it`
+# (docs/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
+autotests = false
+
+[[test]]
+name = "browser_control"
+path = "tests/browser_control.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [[bin]]
 name = "bicraft-cli"
 path = "src/main.rs"
 
 [dependencies]
-bicraft-env.workspace = true
+bicraft-env = { workspace = true, features = ["authority"] }
 bicraft-engine.workspace = true
 # `clock`: the machine's time zone for M's local clock (jiff's system time zone; docs/formats/data-sources.md)
 bicraft-locale = { workspace = true, features = ["clock"] }
 bicraft-mcp.workspace = true
+# `suggest`, the "did you mean" of a mistyped subcommand or option.
+bicraft-visuals.workspace = true
 # `bicraft-cli lsp`: the language server for a project's DAX, M and TMDL files (docs/lsp.md)
 bicraft-lsp.workspace = true
 bicraft-auth.workspace = true
@@ -45,6 +58,44 @@ rpassword = "7"
 # drain of `bicraft-cli serve` (MIT OR Apache-2.0; its platform calls are the crate's own, our crates stay
 # free of unsafe code).
 ctrlc = { version = "3.5", features = ["termination"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The allocator (src/main.rs; MIT, `licenses/mimalloc`): it gives back to the system what queries free,
+# which glibc's keeps for each thread and musl's makes every thread wait for (docs/beyond-ram.md).
+mimalloc = "3.7"
+
+[dev-dependencies]
+# every client of the workspace, asked to trust a company's own authority (tests/own_authority.rs):
+# the connectors, and a TLS server whose certificate the test's own authority signed
+aws-lc-rs.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+bicraft-data.workspace = true
+bicraft-amazons3.workspace = true
+bicraft-athena.workspace = true
+bicraft-azstorage.workspace = true
+bicraft-bigquery.workspace = true
+bicraft-clickhouse.workspace = true
+bicraft-cosmosdb.workspace = true
+bicraft-databricks.workspace = true
+bicraft-db2.workspace = true
+bicraft-deltasharing.workspace = true
+bicraft-exasol.workspace = true
+bicraft-fhir.workspace = true
+bicraft-hana.workspace = true
+bicraft-hive.workspace = true
+bicraft-kusto.workspace = true
+bicraft-ldap.workspace = true
+bicraft-opensearch.workspace = true
+bicraft-oracle.workspace = true
+bicraft-resourcegraph.workspace = true
+bicraft-salesforce.workspace = true
+bicraft-snowflake.workspace = true
+bicraft-trino.workspace = true
+bicraft-webdata.workspace = true
+bicraft-xmla.workspace = true
+bicraft-mysql = { workspace = true, features = ["fake-server"] }
+bicraft-postgres = { workspace = true, features = ["fake-server"] }
+bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
 
 [build-dependencies]
 bicraft-env.workspace = true

@@ -46,6 +46,13 @@ pub fn machine_offset_minutes(unix_ms: i64) -> Option<i32> {
     Some(jiff::tz::TimeZone::system().to_offset(at).seconds() / 60)
 }
 
+/// Whether the machine's time zone was found: without it (`TZ` names a zone of which the machine has no
+/// file, as in an image without `/usr/share/zoneinfo`) [`machine_offset_minutes`] answers UTC.
+#[cfg(feature = "clock")]
+pub fn machine_zone_is_known() -> bool {
+    !jiff::tz::TimeZone::system().is_unknown()
+}
+
 /// The jiff date of a Unix day, inside jiff's range.
 pub fn date_of_days(z: i64) -> Option<Date> {
     let span = SignedDuration::from_secs(z.checked_mul(DAY_SECS)?);
@@ -88,6 +95,21 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 fn carry_month(y: i64, m: i64) -> (i64, i64) {
     let k = m.saturating_sub(1);
     (y.saturating_add(k.div_euclid(12)), k.rem_euclid(12) + 1)
+}
+
+/// The year two digits are: 1950 to 2049, the hundred years Windows takes by default, which .NET reads
+/// (<https://learn.microsoft.com/en-us/dotnet/core/compatibility/globalization/8.0/twodigityearmax-default>).
+pub fn four_digit_year(year: i64) -> i64 {
+    year.saturating_add(if (50..100).contains(&year) { 1900 } else { 2000 })
+}
+
+/// The Gregorian year two digits are in a calendar `offset` years ahead
+/// ([`crate::Locale::two_digit_year`]).
+pub fn two_digit_year(year: i64, offset: i64) -> i64 {
+    match offset {
+        0 => four_digit_year(year),
+        _ => gregorian_year(year.saturating_add(2500), offset),
+    }
 }
 
 /// The Gregorian year of `year` as a culture whose years run `offset` ahead writes it

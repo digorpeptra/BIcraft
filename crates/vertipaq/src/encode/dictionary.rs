@@ -3,11 +3,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::huffman::limited_code_lengths;
+use super::ids::Entries;
 use super::{EncodeOptions, StringCompression};
 use crate::Error;
 use crate::dictionary::{
-    CHARSET_MULTIPLE, CHARSET_SINGLE, DictionaryValues, INVALID_BIN_COUNT, PAGE_BEGIN_MARK, PAGE_END_MARK,
-    XM_TYPE_LONG, XM_TYPE_REAL, XM_TYPE_STRING,
+    CHARSET_MULTIPLE, CHARSET_SINGLE, INVALID_BIN_COUNT, PAGE_BEGIN_MARK, PAGE_END_MARK, XM_TYPE_LONG,
+    XM_TYPE_REAL, XM_TYPE_STRING,
 };
 use crate::huffman::{BitWriter, HuffmanCode};
 
@@ -42,10 +43,10 @@ fn header(out: &mut Vec<u8>, type_tag: i32, h: (i32, u32, u32, u32)) {
     out.extend_from_slice(&INVALID_BIN_COUNT.to_le_bytes());
 }
 
-pub(super) fn write(values: &DictionaryValues, options: &EncodeOptions) -> Result<Written, Error> {
+pub(super) fn write(values: &Entries<'_>, options: &EncodeOptions) -> Result<Written, Error> {
     let mut out = Vec::new();
     match values {
-        DictionaryValues::Long(v) => {
+        Entries::Long(v) => {
             let narrow = !options.wide_long_dictionary && v.iter().all(|&n| i32::try_from(n).is_ok());
             header(
                 &mut out,
@@ -64,7 +65,7 @@ pub(super) fn write(values: &DictionaryValues, options: &EncodeOptions) -> Resul
             }
             Ok(numeric(out, v.len(), size))
         }
-        DictionaryValues::Real(v) => {
+        Entries::Real(v) => {
             header(&mut out, XM_TYPE_REAL, REAL_HASH);
             out.extend_from_slice(&(v.len() as u64).to_le_bytes());
             out.extend_from_slice(&8u32.to_le_bytes());
@@ -73,7 +74,7 @@ pub(super) fn write(values: &DictionaryValues, options: &EncodeOptions) -> Resul
             }
             Ok(numeric(out, v.len(), 8))
         }
-        DictionaryValues::Text(v) => strings(out, v, options),
+        Entries::Text(v) => strings(out, v, options),
     }
 }
 
@@ -97,13 +98,18 @@ struct Page {
 }
 
 impl Page {
-    fn of(strings: &[String]) -> Self {
+    fn of(strings: &[impl AsRef<str>]) -> Self {
         let mut page = Page {
             units: Vec::new(),
             ends: Vec::with_capacity(strings.len()),
         };
         for s in strings {
-            page.units.extend(s.encode_utf16());
+            let s = s.as_ref();
+            if s.is_ascii() {
+                page.units.extend(s.bytes().map(u16::from));
+            } else {
+                page.units.extend(s.encode_utf16());
+            }
             page.ends.push(page.units.len());
         }
         page
@@ -136,7 +142,7 @@ struct Store {
 const PARALLEL_PAGES: usize = if cfg!(test) { 2 } else { 4 };
 
 /// The stores of `pages` (each some of the column's strings), in order.
-fn stores(pages: &[&[String]], mode: StringCompression) -> Result<Vec<Store>, Error> {
+fn stores<S: AsRef<str> + Sync>(pages: &[&[S]], mode: StringCompression) -> Result<Vec<Store>, Error> {
     let one = |i: usize| page_store(&Page::of(pages.get(i).copied().unwrap_or_default()), mode);
     if pages.len() < PARALLEL_PAGES {
         return (0..pages.len()).map(one).collect();
@@ -144,9 +150,18 @@ fn stores(pages: &[&[String]], mode: StringCompression) -> Result<Vec<Store>, Er
     on_threads(pages.len(), one).into_iter().collect()
 }
 
+/// The most threads some work is shared by.
+const MOST_THREADS: usize = 16;
+
+/// The threads some work is shared by. Asked of the system once: it reads several files for its answer.
+pub(crate) fn threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_THREADS)))
+}
+
 /// `one(i)` for each `i` in `0..n`, on several threads, in order.
 pub(crate) fn on_threads<T: Send>(n: usize, one: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+    let threads = threads();
     if n < 2 || threads < 2 {
         return (0..n).map(one).collect();
     }
@@ -184,14 +199,18 @@ pub(crate) fn on_threads<T: Send>(n: usize, one: impl Fn(usize) -> T + Sync) -> 
         .collect()
 }
 
-fn strings(mut out: Vec<u8>, values: &[String], options: &EncodeOptions) -> Result<Written, Error> {
+fn strings<S: AsRef<str> + Sync>(
+    mut out: Vec<u8>,
+    values: &[S],
+    options: &EncodeOptions,
+) -> Result<Written, Error> {
     header(&mut out, XM_TYPE_STRING, STRING_HASH);
     let limit = options.max_page_chars.clamp(1, u64::from(u32::MAX));
     // Split into pages by character count (terminators included).
     let mut starts: Vec<usize> = Vec::new();
     let mut chars_on_page = 0u64;
     let mut longest = 0u64;
-    for (i, s) in values.iter().enumerate() {
+    for (i, s) in values.iter().map(S::as_ref).enumerate() {
         let units = if s.is_ascii() {
             s.len()
         } else {
@@ -208,7 +227,7 @@ fn strings(mut out: Vec<u8>, values: &[String], options: &EncodeOptions) -> Resu
     if u32::try_from(starts.len()).is_err() {
         return Err(Error::LimitExceeded(format!("{} dictionary pages", starts.len())));
     }
-    let pages: Vec<&[String]> = starts
+    let pages: Vec<&[S]> = starts
         .iter()
         .enumerate()
         .map(|(i, &from)| {
@@ -229,7 +248,7 @@ fn strings(mut out: Vec<u8>, values: &[String], options: &EncodeOptions) -> Resu
         let page_no = page_no as u32;
         // mask: 1 on compressed pages, 0 on plain ones (engine-written dictionaries)
         out.extend_from_slice(&u64::from(store.compressed).to_le_bytes());
-        out.push(u8::from(page.iter().any(String::is_empty)));
+        out.push(u8::from(page.iter().any(|s| s.as_ref().is_empty())));
         out.extend_from_slice(&(*start as u64).to_le_bytes());
         out.extend_from_slice(&(page.len() as u64).to_le_bytes());
         out.push(u8::from(store.compressed));
@@ -386,6 +405,7 @@ fn compressed(page: &Page, least: usize) -> Option<(Vec<u8>, Vec<u32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DictionaryValues;
 
     /// A dictionary whose pages are written by several threads is the one written page after page,
     /// and reads back as its texts: every compression, texts of one or several character sets, empty
@@ -422,9 +442,16 @@ mod tests {
                 string_compression: mode,
                 ..EncodeOptions::default()
             };
-            let written = strings(Vec::new(), &values, &options).unwrap();
+            let texts: Vec<&str> = values.iter().map(String::as_str).collect();
+            let written = strings(Vec::new(), &texts, &options).unwrap();
             let read = crate::parse_dictionary(&written.bytes).unwrap();
             assert_eq!(read.values, DictionaryValues::Text(values.clone()));
+            if let DictionaryValues::Text(t) = &read.values {
+                assert!(
+                    t.iter().all(|t| t.capacity() == t.len()),
+                    "no text holds spare room"
+                );
+            }
             // a page is full when the next text would not fit, terminators counted
             let chars = |from: usize, to: usize| -> u64 {
                 let units = |s: &String| s.encode_utf16().count() as u64 + 1;
@@ -438,7 +465,7 @@ mod tests {
                 assert!(to == values.len() || chars(from, to + 1) > limit);
             }
             // cut anywhere, the pages are those `page_store` gives one by one
-            let pages: Vec<&[String]> = values.chunks(1 + below(700) as usize).collect();
+            let pages: Vec<&[&str]> = texts.chunks(1 + below(700) as usize).collect();
             let together = stores(&pages, mode).unwrap();
             assert_eq!(together.len(), pages.len());
             for (page, store) in pages.iter().zip(together) {

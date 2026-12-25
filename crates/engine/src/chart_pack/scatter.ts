@@ -6,16 +6,17 @@
 // The TypeScript twin of crates/render/src/chart_pack/scatter.rs.
 "use strict";
 
-import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendExtra, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, plotBack, poly, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, placesOf, plotBack, poly, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { rowColorIn } from "./runtime/fills";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { Cut, cut, nothing, unread } from "./runtime/cuts";
 import { word } from "./runtime/strings";
 
 /** Most points drawn (every one of them; the rows after it are left out and the visual says so). */
 export const MAX_POINTS = 10000;
-/** Most legend groups with their own colour (later groups take the last one's). */
+/** Most legend groups; past them the last one, Other, holds the rest. */
 export const MAX_GROUPS = 12;
 /** Most point labels. */
 export const MAX_LABELS = 50;
@@ -88,13 +89,16 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
     const lang = langOf(input);
-    const out: Out = { prims: [], hits: [] };
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], cuts };
     const p = out.prims;
     const rows = rowsOf(input, MAX_POINTS);
-    const total = input && Array.isArray(input.rows) ? input.rows.length : 0;
     const lit = highlighted(input);
     const groups: string[] = [];
-    const groupIx = new Map<string, number>();
+    // the groups past the last place are one, Other
+    const places = placesOf(rows.filter((r) => cellNum(r[2]) !== null && cellNum(r[3]) !== null).map((r) => cellText(r[1])), MAX_GROUPS);
+    const other = (g: number) => places.more > 0 && g + 1 === MAX_GROUPS;
+    cut(cuts, "Series grouped as Other: {0}", places.more);
     const pts: Pt[] = [];
     for (let i = 0; i < rows.length; i++) {
         const x = cellNum(rows[i][2]);
@@ -102,20 +106,14 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         if (x === null || y === null) {
             continue;
         }
-        const key = cellText(rows[i][1]);
-        let g = groupIx.get(key);
-        if (g === undefined) {
-            if (groups.length < MAX_GROUPS) {
-                g = groups.length;
-                groupIx.set(key, g);
-                groups.push(cellLabel(input, 1, rows[i][1]));
-            } else {
-                g = MAX_GROUPS - 1;
-            }
+        const g = places.at.get(cellText(rows[i][1])) as number;
+        if (g === groups.length) {
+            groups.push(other(g) ? word(lang, "Other") : cellLabel(input, 1, rows[i][1]));
         }
         pts.push({ row: i, x, y, s: cellNum(rows[i][4]), g, lit: !lit || hlNum(input, i) !== null });
     }
     if (pts.length === 0) {
+        nothing(cuts, false);
         return out;
     }
     const size = optNum(o, "markerSize", 2, 20, 5);
@@ -139,7 +137,9 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const labelCount = Math.floor(optNum(o, "labelCount", 1, MAX_LABELS, 5));
     const tg = textIn(input, "legend", k.name, k.label);
     const showLegend = shownOr(tg, optBool(o, "showLegend", true));
-    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
+    const place = legendPlace(input, "Top");
+    const legendTop = place !== "Bottom";
+    const lgTitle = legendTitle(input, 1);
     const fontSize = tl.set.size;
     const tx = textIn(input, "x", k.tick, k.text);
     const ty = textIn(input, "y", k.tick, k.text);
@@ -166,14 +166,18 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const xd = domain(xs, false, optNumOrNull(o, "xStart"), optNumOrNull(o, "xEnd"), 5);
     const yd = domain(ys, false, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     // the groups' colours, or the one marker colour set
-    const colors = groups.map((g, i) => optColor(o, "markerColor", color(k, i)));
+    const colors = groups.map((g, i) => (other(i) ? otherInk(k) : optColor(o, "markerColor", color(k, i))));
     pushCard(p, k, w, h);
-    const withLegend = showLegend && !(groups.length === 1 && groups[0] === "");
+    const named = showLegend && !(groups.length === 1 && groups[0] === "");
+    // the legend at the left or right takes its column from the plot
+    const side = named ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
+    w -= side;
+    const withLegend = named && side === 0;
     let top = PAD;
     // the legend's row: at the top, or at the bottom under the x title
     const legendRow = withLegend ? 20 + legendExtra(k, tg) : 0;
     if (withLegend && legendTop) {
-        legend(out, input, k, groups, colors, PAD, PAD + 4, w - PAD, tg, "shape");
+        legend(out, input, k, lgTitle, groups, colors, PAD, PAD + 4, w - PAD, tg, "shape");
         top = PAD + legendRow;
     }
     const bottom = legendTop ? 0 : legendRow;
@@ -192,7 +196,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         if (s !== "") {
             p.push(dressed(text(PAD, top + 6 + grow / 2, s, tyt.set.size, k.text, "start"), tyt));
         }
-        top += 16 + grow;
+        top += 20 + grow;
     } else {
         top += 6;
     }
@@ -233,13 +237,14 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     p.push(line(x0, y1, x1, y1, axis, 1));
     p.push(line(x0, y0, x0, y1, axis, 1));
     if (withLegend && !legendTop) {
-        legend(out, input, k, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "shape");
+        legend(out, input, k, lgTitle, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "shape");
     }
     // the notes: the points left out past the cap, the density view
     const notes: string[] = [];
-    if (total > MAX_POINTS) {
-        const a = localNum(fmtFixed(MAX_POINTS, 0), lang);
-        const b = localNum(fmtFixed(total, 0), lang);
+    const read = unread(input, MAX_POINTS);
+    if (read !== null && read.length > 1) {
+        const a = localNum(fmtFixed(read[0], 0), lang);
+        const b = localNum(fmtFixed(read[1], 0), lang);
         notes.push(word(lang, "First {0} of {1} points", a, b));
     }
     const useDensity = density === "on" || (density === "auto" && pts.length > threshold);

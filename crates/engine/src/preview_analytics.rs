@@ -11,11 +11,19 @@ use bicraft_render::forecast::{self, Forecast, Refusal};
 use bicraft_render::limits::Limit;
 use bicraft_render::lines::{self, Asked, Cell};
 
+use super::columns::ColumnRows;
 use super::*;
 use crate::visual_extras::{AnomalySpec, ForecastSpec};
 
 /// Most legend series forecast (the renderer's own bound).
 const MAX_SERIES: usize = 12;
+
+/// A visual's sorted rows: evaluated one by one, or kept as columns (no estimate is asked then).
+#[derive(Clone, Copy)]
+pub(super) enum Sorted<'a> {
+    Rows(&'a [Vec<Out>]),
+    Columns(&'a ColumnRows),
+}
 
 /// Adds the estimates, the lines' values and the limits to `o`, the data of `v`: `columns` and
 /// `rows` its sorted result, `whole` when they are all its rows, `cap` how many of them the data
@@ -24,12 +32,16 @@ pub(super) fn add(
     o: &mut Map<String, Value>,
     v: &Visual,
     model: &SemanticModel,
-    (columns, rows): (&[Value], &[Vec<Out>]),
+    (columns, sorted): (&[Value], Sorted<'_>),
     whole: bool,
     cap: usize,
     bars: (usize, usize),
 ) {
     let mut limits = crate::visual_extras::spec_limits(v, Some(model));
+    let rows = match sorted {
+        Sorted::Rows(rows) => rows,
+        Sorted::Columns(_) => &[],
+    };
     let mut say = |code: &str| limits.extend(Limit::of(code));
     if bars.1 < bars.0 {
         say("error_bounds");
@@ -63,7 +75,10 @@ pub(super) fn add(
     }
     if whole && let Some(asked) = asked(v, Some(model)) {
         let leave = shown_as(v);
-        let l = lines::of_rows(&asked, columns, &leave, &Evaluated(rows));
+        let l = match sorted {
+            Sorted::Rows(rows) => lines::of_rows(&asked, columns, &leave, &Evaluated(rows)),
+            Sorted::Columns(c) => lines::of_rows(&asked, columns, &leave, c),
+        };
         if let Some(l) = l {
             o.insert(LINES.into(), l);
         }
@@ -124,13 +139,20 @@ fn shown_as(v: &Visual) -> Vec<usize> {
 /// A stored value as the lines tell it apart: as its JSON does ([`cell_json`]).
 pub(super) fn line_cell(c: &CellValue) -> Cell<'_> {
     match c {
-        CellValue::Null => Cell::Blank,
+        CellValue::Text(t) => Cell::Text(t),
+        c => line_plain(c),
+    }
+}
+
+/// [`line_cell`] of any value but a text.
+pub(super) fn line_plain(c: &CellValue) -> Cell<'static> {
+    match c {
+        CellValue::Null | CellValue::Text(_) => Cell::Blank,
         CellValue::Int(n) => Cell::Num(*n as f64),
         CellValue::Real(x) if x.is_finite() => Cell::Num(*x),
         CellValue::Real(_) => Cell::Blank,
         CellValue::Decimal(n) => Cell::Num(*n as f64 / 10_000.0),
         CellValue::Bool(b) => Cell::Bool(*b),
-        CellValue::Text(t) => Cell::Text(t),
         // the milliseconds rounded, then the second written (`ole_to_iso`)
         CellValue::DateTime(x) if x.is_finite() && x.abs() <= 3_000_000.0 => {
             let days = x.floor();
@@ -202,9 +224,14 @@ impl lines::Rows for Written<'_> {
 }
 
 /// The lines of `v`, whose values "Show value as" or visual calculations changed after the
-/// evaluation: from the rows of its data `d` when they are all there, else the lines that follow
-/// such a value are said to read the first rows only.
-pub(super) fn add_changed(d: &mut Value, v: &Visual, model: Option<&SemanticModel>) {
+/// evaluation: from every row (`every`, or the rows of its data `d` when they are all there), else
+/// the lines that follow such a value are said to read the first rows only.
+pub(super) fn add_changed(
+    d: &mut Value,
+    v: &Visual,
+    model: Option<&SemanticModel>,
+    every: Option<&ColumnRows>,
+) {
     let (Some(asked), Some(o)) = (asked(v, model), d.as_object_mut()) else {
         return;
     };
@@ -217,7 +244,9 @@ pub(super) fn add_changed(d: &mut Value, v: &Visual, model: Option<&SemanticMode
     if columns.len() != v.fields.len() || o.get("status").and_then(Value::as_str) != Some("ok") {
         return;
     }
-    if o.get("truncated").and_then(Value::as_bool) != Some(false) {
+    let total = o.get("total_rows").and_then(Value::as_u64);
+    let every = every.filter(|e| total.is_some_and(|t| usize::try_from(t).is_ok_and(|t| t <= e.len())));
+    if every.is_none() && o.get("truncated").and_then(Value::as_bool) != Some(false) {
         let mut changed = shown_as(v);
         changed.extend((0..columns.len()).filter(|i| {
             columns
@@ -247,7 +276,10 @@ pub(super) fn add_changed(d: &mut Value, v: &Visual, model: Option<&SemanticMode
         .get("rows")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let made = lines::of_rows(&asked, &columns, &[], &Written { rows, dates });
+    let made = match every {
+        Some(e) => lines::of_rows(&asked, &columns, &[], e),
+        None => lines::of_rows(&asked, &columns, &[], &Written { rows, dates }),
+    };
     match made {
         Some(l) => o.insert(LINES.into(), l),
         None => o.remove(LINES),
@@ -311,7 +343,7 @@ fn forecasts(rows: &[Vec<Out>], v: &Visual, spec: &ForecastSpec) -> (Option<Valu
             r.get(ci).and_then(|o| match o {
                 Out::Num(x) => Some(*x),
                 Out::Cell(c) => as_num(c),
-                Out::Blank => None,
+                Out::Blank | Out::Wrong(_) => None,
             }),
             r.get(spec.series).and_then(out_num),
         ) else {

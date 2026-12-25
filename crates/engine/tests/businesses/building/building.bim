@@ -1,0 +1,293 @@
+{
+ "name": "building",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Task",
+    "columns": [
+     {
+      "name": "Task",
+      "dataType": "string",
+      "sourceColumn": "Task"
+     },
+     {
+      "name": "Name",
+      "dataType": "string",
+      "sourceColumn": "Name"
+     },
+     {
+      "name": "Trade",
+      "dataType": "string",
+      "sourceColumn": "Trade"
+     },
+     {
+      "name": "Zone",
+      "dataType": "string",
+      "sourceColumn": "Zone"
+     },
+     {
+      "name": "Planned Start",
+      "dataType": "dateTime",
+      "sourceColumn": "Planned Start"
+     },
+     {
+      "name": "Planned End",
+      "dataType": "dateTime",
+      "sourceColumn": "Planned End"
+     },
+     {
+      "name": "Budget",
+      "dataType": "double",
+      "sourceColumn": "Budget"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Task",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"tasks.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Task\", Text.Trim, type text}, {\"Name\", Text.Trim, type text}, {\"Trade\", Text.Trim, type text}, {\"Zone\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Task\", \"Name\", \"Trade\", \"Zone\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Task\", type text}, {\"Name\", type text}, {\"Trade\", type text}, {\"Zone\", type text}, {\"Planned Start\", type date}, {\"Planned End\", type date}, {\"Budget\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Report",
+    "columns": [
+     {
+      "name": "Task",
+      "dataType": "string",
+      "sourceColumn": "Task"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Done",
+      "dataType": "double",
+      "sourceColumn": "Done"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Report",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"reports.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Task\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Task\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Task\", type text}, {\"Day\", type date}, {\"Done\", Percentage.Type}}, \"en-US\"),\n    #\"At Most All\" = Table.TransformColumns(#\"Changed Type\", {{\"Done\", each List.Min({_, 1}), type number}}),\n    #\"One Report a Day\" = Table.Group(#\"At Most All\", {\"Task\", \"Day\"}, {{\"Done\", each List.Max([Done]), type nullable number}})\nin\n    #\"One Report a Day\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Planned Value",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN SUMX(FILTER(Task, Task[Planned Start] <= Last && NOT ISBLANK(Task[Task])), Task[Budget] * MIN(1, DIVIDE(DATEDIFF(Task[Planned Start], Last, DAY) + 1, DATEDIFF(Task[Planned Start], Task[Planned End], DAY) + 1)))"
+     },
+     {
+      "name": "Earned Value",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN SUMX(Task, Task[Budget] * CALCULATE(MAXX(TOPN(1, Report, Report[Day], DESC), Report[Done]), 'Date'[Date] <= Last))"
+     },
+     {
+      "name": "Actual Cost",
+      "expression": "CALCULATE(SUMX(Labour, Labour[Hours] * Labour[Rate]), 'Date'[Date] <= MAX('Date'[Date]))"
+     },
+     {
+      "name": "Schedule Index",
+      "expression": "DIVIDE([Earned Value], [Planned Value])"
+     },
+     {
+      "name": "Cost Index",
+      "expression": "DIVIDE([Earned Value], [Actual Cost])"
+     },
+     {
+      "name": "Progress",
+      "expression": "DIVIDE([Earned Value], SUM(Task[Budget]))"
+     },
+     {
+      "name": "Estimate at Completion",
+      "expression": "DIVIDE(SUM(Task[Budget]), [Cost Index])"
+     },
+     {
+      "name": "Tasks Late",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN COUNTROWS(FILTER(Task, Task[Planned End] <= Last && NOT ISBLANK(Task[Task]) && CALCULATE(MAXX(TOPN(1, Report, Report[Day], DESC), Report[Done]), 'Date'[Date] <= Last) < 1))"
+     },
+     {
+      "name": "Tasks Done",
+      "expression": "CALCULATE(DISTINCTCOUNT(Report[Task]), Report[Done] >= 1, 'Date'[Date] <= MAX('Date'[Date]))"
+     },
+     {
+      "name": "Tasks without News",
+      "expression": "VAR Last = MIN(MAX('Date'[Date]), DATE(2025, 6, 27)) RETURN COUNTROWS(FILTER(Task, VAR Told = CALCULATE(MAX(Report[Day]), 'Date'[Date] <= Last) RETURN NOT ISBLANK(Told) && Told < Last - 14 && CALCULATE(MAXX(TOPN(1, Report, Report[Day], DESC), Report[Done]), 'Date'[Date] <= Last) < 1))"
+     },
+     {
+      "name": "Hours Worked",
+      "expression": "SUM(Labour[Hours])"
+     },
+     {
+      "name": "Workers a Day",
+      "expression": "AVERAGEX(VALUES(Labour[Day]), CALCULATE(DISTINCTCOUNT(Labour[Worker])))"
+     },
+     {
+      "name": "Overtime",
+      "expression": "SUMX(SUMMARIZE(Labour, Labour[Worker], Labour[Day]), MAX(CALCULATE(SUM(Labour[Hours])) - 8, 0))"
+     },
+     {
+      "name": "Cost of an Hour",
+      "expression": "DIVIDE(SUMX(Labour, Labour[Hours] * Labour[Rate]), SUM(Labour[Hours]))"
+     },
+     {
+      "name": "Hours off the Plan",
+      "expression": "DIVIDE(SUMX(FILTER(Labour, ISBLANK(RELATED(Task[Task]))), Labour[Hours]), SUM(Labour[Hours]))"
+     }
+    ]
+   },
+   {
+    "name": "Labour",
+    "columns": [
+     {
+      "name": "Worker",
+      "dataType": "string",
+      "sourceColumn": "Worker"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Task",
+      "dataType": "string",
+      "sourceColumn": "Task"
+     },
+     {
+      "name": "Hours",
+      "dataType": "double",
+      "sourceColumn": "Hours"
+     },
+     {
+      "name": "Rate",
+      "dataType": "double",
+      "sourceColumn": "Rate"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Labour",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"hours.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Worker\", Text.Trim, type text}, {\"Task\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Worker\", \"Task\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Worker\", type text}, {\"Day\", type date}, {\"Task\", type text}, {\"Hours\", type number}, {\"Rate\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Report_Task",
+    "fromTable": "Report",
+    "fromColumn": "Task",
+    "toTable": "Task",
+    "toColumn": "Task"
+   },
+   {
+    "name": "Report_Day",
+    "fromTable": "Report",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Labour_Task",
+    "fromTable": "Labour",
+    "fromColumn": "Task",
+    "toTable": "Task",
+    "toColumn": "Task"
+   },
+   {
+    "name": "Labour_Day",
+    "fromTable": "Labour",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

@@ -79,17 +79,41 @@ pub(crate) fn at_open(s: &Session) -> Option<String> {
     source_text(s).ok().flatten()
 }
 
-/// What a save over the open file writes as its layout: the session's when it differs from the
-/// file's, an empty layout when the session has none but the file has one (a move undone past a
-/// save), else nothing (the file keeps its own bytes).
-pub(crate) fn to_write(s: &Session) -> Option<String> {
-    let file = source_text(s).ok().flatten();
-    match (&s.diagram_layout, file) {
-        (Some(t), Some(f)) if *t == f => None,
-        (Some(t), _) => Some(t.clone()),
-        (None, Some(_)) => serde_json::to_string(&Value::Object(new_layout())).ok(),
-        (None, None) => None,
+/// What a save over the open file does with a file (or part) kept beside the model: the diagram
+/// here, the editor settings in `editor_settings.rs`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Beside {
+    /// The file keeps its own bytes.
+    Keep,
+    Write(String),
+    /// The file has one and the session none: what added it was undone past a save.
+    Remove,
+}
+
+impl Beside {
+    /// `session` over `file`, the open file's own text.
+    pub(crate) fn of(session: Option<&str>, file: Option<&str>) -> Beside {
+        match (session, file) {
+            (Some(t), f) if f != Some(t) => Beside::Write(t.to_string()),
+            (None, Some(_)) => Beside::Remove,
+            _ => Beside::Keep,
+        }
     }
+
+    /// The same for the save of a project.
+    pub(crate) fn in_project(&self) -> bicraft_pbip::Beside<'_> {
+        match self {
+            Beside::Keep => bicraft_pbip::Beside::Keep,
+            Beside::Write(text) => bicraft_pbip::Beside::Write(text),
+            Beside::Remove => bicraft_pbip::Beside::Remove,
+        }
+    }
+}
+
+/// What a save over the open file does with its layout.
+pub(crate) fn to_write(s: &Session) -> Beside {
+    let file = source_text(s).ok().flatten();
+    Beside::of(s.diagram_layout.as_deref(), file.as_deref())
 }
 
 /// The index of the diagram named `name`, else of `selectedDiagram`, `defaultDiagram`, the first.
@@ -238,7 +262,7 @@ fn places(s: &Session, p: &Value) -> Result<Vec<Place>, String> {
             .tables
             .iter()
             .find(|t| t.name == table)
-            .ok_or_else(|| format!("no table `{table}` in the model"))?;
+            .ok_or_else(|| crate::not_found::table(m, table))?;
         Ok(Place {
             table: table.to_string(),
             x,
@@ -413,7 +437,17 @@ fn named_index(diagrams: &[Value], name: &str) -> Result<usize, String> {
                 .iter()
                 .position(|d| diagram_name(d).eq_ignore_ascii_case(name))
         })
-        .ok_or_else(|| format!("no layout named `{name}` in the model diagram"))
+        .ok_or_else(|| {
+            crate::not_found::with_names(
+                format!(
+                    "the model diagram has no layout named {}",
+                    crate::not_found::quoted(name)
+                ),
+                name,
+                "layouts",
+                diagrams.iter().map(diagram_name),
+            )
+        })
 }
 
 /// A new layout name: not empty, not too long, not another layout's (ignoring case).
@@ -421,9 +455,7 @@ fn check_new_name(diagrams: &[Value], name: &str, except: Option<usize>) -> Resu
     if name.trim().is_empty() {
         return Err("a layout's name must not be empty".into());
     }
-    if name.chars().count() > MAX_NAME {
-        return Err(format!("a layout's name has at most {MAX_NAME} characters"));
-    }
+    crate::edit::check_name_length("layout", name, MAX_NAME)?;
     if let Some((_, d)) = diagrams
         .iter()
         .enumerate()
@@ -453,7 +485,7 @@ pub(crate) fn diagram_add(s: &mut Session, p: &Value) -> Result<Value, String> {
                     .tables
                     .iter()
                     .find(|x| x.name == t)
-                    .ok_or_else(|| format!("no table `{t}` in the model"))?;
+                    .ok_or_else(|| crate::not_found::table(m, t))?;
                 if !out.iter().any(|(n, _)| *n == table.name) {
                     out.push((table.name.clone(), table.lineage_tag.clone()));
                 }
@@ -722,11 +754,15 @@ pub(crate) fn part_bytes(text: &str) -> Vec<u8> {
 
 /// Writes the layout a save writes (`to_write`) into `package`, built from the open file.
 pub(crate) fn put_in_package(s: &Session, package: &mut bicraft_opc::Package) {
-    if let Some(text) = &to_write(s) {
-        // the part keeps its name's case and its compression
-        let (name, stored) = package
-            .get(PART)
-            .map_or((PART.to_string(), false), |p| (p.name.clone(), p.stored));
-        package.put(&name, part_bytes(text), stored);
+    match to_write(s) {
+        Beside::Write(text) => {
+            // the part keeps its name's case and its compression
+            let (name, stored) = package
+                .get(PART)
+                .map_or((PART.to_string(), false), |p| (p.name.clone(), p.stored));
+            package.put(&name, part_bytes(&text), stored);
+        }
+        Beside::Remove => package.parts.retain(|p| !p.name.eq_ignore_ascii_case(PART)),
+        Beside::Keep => {}
     }
 }

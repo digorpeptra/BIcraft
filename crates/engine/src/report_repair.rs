@@ -8,8 +8,15 @@
 //!   repair points every projection of the field at its first queryRef, which also drops the
 //!   duplicate select item of a legacy `prototypeQuery` on save. Projections of different fields
 //!   are never touched, whatever their names.
+//! - **Shifted group members.** Up to 0.9.0 bicraft saved a group member's position on the page;
+//!   the format's is relative to the group (docs/formats/pbir.md, "Visual groups"), so Desktop, and
+//!   bicraft since, draw it off by the group's own position (gap G645). A group is the box of its
+//!   members: one whose members leave it as the format reads them, and all fit in it as positions on
+//!   the page, was saved so. The repair puts them back; a group without a doubt is not touched.
 
-use bicraft_report::{Report, Visual, query};
+use std::collections::HashMap;
+
+use bicraft_report::{Page, Position, Report, Visual, query};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -38,6 +45,110 @@ pub(crate) fn validation_issues(r: &Report) -> Vec<(bool, Value, String)> {
                     message(&v.name, &kept, &duplicate),
                 ));
             }
+        }
+    }
+    for page in &r.pages {
+        for g in shifted_groups(page) {
+            out.push((
+                false,
+                json!({"page": page.display_name, "visual": g.name}),
+                format!(
+                    "the {} visuals of this group are drawn outside it, as Power BI Desktop draws them: \
+                     BIcraft 0.9.0 and before saved their positions wrongly; run report.repair to put them \
+                     back in the group",
+                    g.members.len()
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// How far a member may stick out of its group: positions are rounded when written.
+const EDGE: f64 = 1.0;
+/// Deepest nesting of groups followed.
+const MAX_GROUPS: usize = 32;
+
+/// The members of the group at `group`, nested groups' included, each with its parent's index.
+/// `children`: the page's visuals by the lower-case name of their group.
+fn members_of(page: &Page, children: &HashMap<String, Vec<usize>>, group: usize) -> HashMap<usize, usize> {
+    let mut out = HashMap::new();
+    let mut level = vec![group];
+    for _ in 0..MAX_GROUPS {
+        let mut next = Vec::new();
+        for g in level {
+            let name = page.visuals.get(g).map(|v| v.name.to_lowercase());
+            for i in name.and_then(|n| children.get(&n)).into_iter().flatten() {
+                if *i != group && !out.contains_key(i) {
+                    out.insert(*i, g);
+                    next.push(*i);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    out
+}
+
+/// An outermost group whose members were saved with their positions on the page.
+struct Shifted {
+    /// The group's index on its page.
+    group: usize,
+    name: String,
+    /// Each member's index and the position it had on the page.
+    members: Vec<(usize, f64, f64)>,
+}
+
+/// The groups of `page` saved shifted.
+fn shifted_groups(page: &Page) -> Vec<Shifted> {
+    let within = |x: f64, y: f64, v: &Position, gx: f64, gy: f64, g: &Position| {
+        x >= gx - EDGE
+            && y >= gy - EDGE
+            && x + v.width <= gx + g.width + EDGE
+            && y + v.height <= gy + g.height + EDGE
+    };
+    let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, v) in page.visuals.iter().enumerate() {
+        if let Some(parent) = &v.parent_group {
+            children.entry(parent.to_lowercase()).or_default().push(i);
+        }
+    }
+    let mut out = Vec::new();
+    for (g, group) in page.visuals.iter().enumerate() {
+        if group.visual_type.is_some() || group.parent_group.is_some() {
+            continue;
+        }
+        let members = members_of(page, &children, g);
+        let at = |i: usize| page.visuals.get(i).map(|v| &v.position);
+        // the position in the file: on the page less the parent's
+        let saved = |i: usize| match members.get(&i) {
+            Some(parent) => {
+                let (v, p) = (at(i)?, at(*parent)?);
+                Some((v.x - p.x, v.y - p.y))
+            }
+            None => at(i).map(|v| (v.x, v.y)),
+        };
+        let mut back = Vec::new();
+        let mut outside = false;
+        let mut fits = true;
+        for (i, parent) in &members {
+            let (Some(v), Some(p), Some(xy), Some(pxy)) = (at(*i), at(*parent), saved(*i), saved(*parent))
+            else {
+                continue;
+            };
+            outside |= !within(v.x, v.y, v, p.x, p.y, p);
+            fits &= within(xy.0, xy.1, v, pxy.0, pxy.1, p);
+            back.push((*i, xy.0, xy.1));
+        }
+        if outside && fits {
+            out.push(Shifted {
+                group: g,
+                name: group.name.clone(),
+                members: back,
+            });
         }
     }
     out
@@ -127,6 +238,25 @@ pub(crate) fn report_repair(s: &mut Session, p: &Value) -> Result<Value, String>
             None => (0..page.visuals.len()).collect(),
         };
         let display = page.display_name.clone();
+        for g in shifted_groups(page) {
+            let members = g.members;
+            // one visual asked for: its whole group, or nothing
+            if visual_key.is_some()
+                && !visuals
+                    .iter()
+                    .any(|i| *i == g.group || members.iter().any(|m| m.0 == *i))
+            {
+                continue;
+            }
+            let moved = members.len();
+            for (i, x, y) in members {
+                if let Some(v) = page.visuals.get_mut(i) {
+                    v.position.x = x;
+                    v.position.y = y;
+                }
+            }
+            fixed.push(json!({"page": display, "visual": g.name, "kind": "shifted_group", "moved": moved}));
+        }
         for vi in visuals {
             let Some(v) = page.visuals.get_mut(vi) else {
                 continue;

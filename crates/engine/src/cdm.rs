@@ -48,11 +48,11 @@ fn m_type(t: &str) -> Option<&'static str> {
     })
 }
 
-fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+pub(crate) fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice)
 }
 

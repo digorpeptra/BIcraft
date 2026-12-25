@@ -231,7 +231,9 @@ pub(crate) struct Focus {
 /// The data and display reports of [`Interactions::effective`].
 pub(crate) struct Effective {
     pub data: Report,
-    pub display: Report,
+    /// What the visuals are described from; `None`: the data report itself (no pending slicer, no
+    /// cross-filter tells them apart).
+    pub display: Option<Report>,
     /// The highlight report: on pages with a selection, the slicers and the visuals the
     /// selection highlights, those filtered by it (`None`: nothing is highlighted). Its values
     /// are each highlighted row's part ([`merge_highlights`]).
@@ -280,6 +282,20 @@ impl Interactions {
                 if r.eq_ignore_ascii_case(old) {
                     *r = new.to_string();
                 }
+            }
+        }
+    }
+
+    /// View as follows the roles an undo or a redo renames: from the names `before` to those `now`,
+    /// each at its place.
+    pub(crate) fn follow_role_names(&mut self, before: &[String], now: &[String]) {
+        let at = |names: &[String], r: &str| names.iter().position(|n| n.eq_ignore_ascii_case(r));
+        for r in self.view_as.iter_mut().flat_map(|v| &mut v.roles) {
+            let there = at(before, r).filter(|_| at(now, r).is_none());
+            if let Some(new) = there.and_then(|i| now.get(i))
+                && at(before, new).is_none()
+            {
+                r.clone_from(new);
             }
         }
     }
@@ -344,8 +360,8 @@ impl Interactions {
         reader::apply_sorts(self, &mut data);
         reader::apply_nodes(self, &mut data);
         reader::apply_gantt(self, &mut data);
-        let mut display = data.clone();
-        for page in &mut display.pages {
+        let mut display = (!self.pending.is_empty() || !self.selections.is_empty()).then(|| data.clone());
+        for page in display.iter_mut().flat_map(|d| &mut d.pages) {
             for v in &mut page.visuals {
                 if let Some(st) = self.pending.get(&(page.name.clone(), v.name.clone())) {
                     put_slicer(v, st);
@@ -604,20 +620,93 @@ impl Session {
     /// session is not changed (nor its revision or last command): a server keeps one state per
     /// viewer over a shared session ([`Session::snapshot_view`]). On error `view` is unchanged.
     pub fn interact_view(&self, view: &mut Interactions, p: &Value) -> Result<Value, String> {
-        let mut out = interact_on(self, view, p)?;
+        let _within = self.within_limits(["view.interact"]);
+        let given = self.given_back(p);
+        let before = view.clone();
+        let mut out = interact_on(self, view, given.as_ref().unwrap_or(p))?;
+        if let Some(why) = crate::server_limits::out_of_time("view.interact") {
+            *view = before;
+            return Err(why);
+        }
         // under a server's model roles, nothing naming what they hide (role_metadata.rs)
         if let Some(state) = out.get_mut("state") {
             self.conceal_state(view, state);
         }
+        // nor a value the report names that no row they keep holds (role_values.rs)
+        self.tell_answer(view, &mut out);
         Ok(out)
     }
 }
+
+/// Every parameter one of the actions takes.
+pub(crate) const ACTION_PARAMS: &[&str] = &[
+    "action",
+    "page",
+    "visual",
+    "value",
+    "values",
+    "ctrl",
+    "inverted",
+    "from",
+    "to",
+    "text",
+    "range",
+    "duration",
+    "period",
+    "point",
+    "points",
+    "measure",
+    "destination",
+    "bookmark",
+    "level",
+    "start",
+    "shift",
+    "path",
+    "column",
+    "columns",
+    "ai",
+    "mode",
+    "index",
+    "role",
+    "target",
+    "report",
+    "context",
+    "source",
+    "on",
+    "all",
+    "layout",
+    "limit",
+    "offset",
+    "search",
+    "sort",
+    "as_table",
+    "roles",
+    "user",
+    "field",
+    "direction",
+    "then",
+    "id",
+    "collapsed",
+    "in",
+    "not_in",
+    "op",
+    "conditions",
+    "logic",
+    "relative",
+    "top",
+    "by",
+];
 
 fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Value, String> {
     let action = p
         .get("action")
         .and_then(Value::as_str)
-        .ok_or("`action` is required (see the command's params)")?;
+        .ok_or("`action` is required, e.g. {action: \"page\", page: \"Overview\"}")?;
+    // what no action takes is a misspelling; the filter actions check their own, and say what stays
+    // the author's
+    if !matches!(action, "filter" | "filter_clear") {
+        crate::params::allow(p, ACTION_PARAMS)?;
+    }
     if action == "view_as" {
         return view_as_action(s, current, p);
     }
@@ -639,7 +728,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         };
         return Ok(json!({"action": action, "changed": changed, "state": current.state_json()}));
     }
-    let report = s.report.as_ref().ok_or("the session has no report")?;
+    let report = crate::report::report_ref(s)?;
     let mut next = current.clone();
     let mut result = Map::new();
     match action {
@@ -721,17 +810,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 Some(point) => {
                     // several points selected together (a histogram bin, a box, a Venn set, a
                     // Sankey node of BIcraft's visuals: every row of it), else the one point
-                    let group: Vec<Vec<Pv>> = match p.get("points").and_then(Value::as_array) {
-                        Some(list) if list.len() > 1 => {
-                            if list.len() > MAX_POINTS {
-                                return Err(format!("`points` holds at most {MAX_POINTS} points"));
-                            }
-                            list.iter()
-                                .map(|x| resolve_point(&shown_full, x, s.model.as_ref()))
-                                .collect::<Result<_, _>>()?
-                        }
-                        _ => vec![resolve_point(&shown_full, point, s.model.as_ref())?],
-                    };
+                    let group = point_group(&shown_full, point, p.get("points"), s.model.as_ref())?;
                     let point = group
                         .first()
                         .cloned()
@@ -885,10 +964,15 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             Some(pt) => {
                 let (page, v) = find_visual(report, p)?;
                 let normal = s.model.as_ref().and_then(|m| crate::preview::normalized(m, v));
-                let target = drill::tooltip_page(report, normal.as_ref().unwrap_or(v))
+                let target = drill::Destinations::of(report)
+                    .tooltip_page(normal.as_ref().unwrap_or(v))
                     .ok_or("the visual has no report-page tooltip")?;
                 let shown_full = next.shown_visual(page, v);
-                let point = resolve_point(&shown_full, pt, s.model.as_ref())?;
+                // a mark that stands for several points (a set, a node, a bin) shows them all
+                let points = p
+                    .get("points")
+                    .filter(|l| l.as_array().is_some_and(|l| l.len() > 1));
+                let group = point_group(&shown_full, pt, points, s.model.as_ref())?;
                 // a line chart's legend value does not filter its tooltip page (Microsoft Learn)
                 let shown = displayed(s.model.as_ref(), &shown_full);
                 let skip: Vec<usize> = if v.visual_type.as_deref() == Some("lineChart") {
@@ -904,7 +988,17 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 } else {
                     Vec::new()
                 };
-                let mut filters = drill::point_filters(&point, &skip);
+                let mut filters = match group.as_slice() {
+                    [point] => drill::point_filters(point, &skip),
+                    _ => {
+                        let sel = Selection {
+                            visual: v.name.clone(),
+                            points: group,
+                            measure: None,
+                        };
+                        selection_filter(&sel).into_iter().collect()
+                    }
+                };
                 let mut base = next.clone();
                 base.tip = None;
                 filters.extend(match base.effective(report) {
@@ -915,6 +1009,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                     page: page.name.clone(),
                     visual: v.name.clone(),
                     point: pt.clone(),
+                    points: points.cloned().unwrap_or(Value::Null),
                     target: target.name.clone(),
                     filters,
                 });
@@ -1048,7 +1143,11 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             }
         }
         "spotlight" => reader::spotlight(&mut next, report, p)?,
-        "sort" => reader::sort(&mut next, report, s.model.as_ref(), p)?,
+        // (the fields a server's model roles hide are not found)
+        "sort" => {
+            let named = s.named_model();
+            reader::sort(&mut next, report, named.as_ref().or(s.model.as_ref()), p)?
+        }
         "tree_toggle" => reader::tree_toggle(
             &mut next,
             report,
@@ -1062,7 +1161,9 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             &crate::datasrc::member_keys(s.model.as_ref()),
         )?,
         "filter" | "filter_clear" => {
-            reader::filter(&mut next, report, s.model.as_ref(), p, action == "filter_clear")?
+            let named = s.named_model();
+            let model = named.as_ref().or(s.model.as_ref());
+            reader::filter(&mut next, report, model, p, action == "filter_clear")?
         }
         "clear_selection" => {
             let page = find_page(report, p.get("page"))?;
@@ -1189,7 +1290,15 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 }
             }
         }
-        other => return Err(format!("unknown action `{other}` (see the command's params)")),
+        other => {
+            let actions = crate::commands::INTERACT_ACTIONS;
+            return Err(crate::not_found::with_names(
+                format!("unknown action {}", crate::not_found::quoted(other)),
+                other,
+                "actions",
+                actions.iter().copied(),
+            ));
+        }
     }
     let changed = !same_state(&next, &*current);
     if changed {
@@ -1207,7 +1316,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
 /// changes); `roles: null` (or no role) without a user stops viewing. The model, the report, the
 /// revision and the unsaved-changes flags are never changed.
 fn view_as_action(s: &Session, current: &mut Interactions, p: &Value) -> Result<Value, String> {
-    let model = s.model.as_ref().ok_or("no model is open")?;
+    let model = crate::commands::model(s)?;
     let mut roles: Vec<String> = Vec::new();
     match p.get("roles") {
         None | Some(Value::Null) => {}
@@ -1222,7 +1331,7 @@ fn view_as_action(s: &Session, current: &mut Interactions, p: &Value) -> Result<
                     .iter()
                     .find(|x| x.name == name)
                     .or_else(|| model.roles.iter().find(|x| x.name.eq_ignore_ascii_case(name)))
-                    .ok_or_else(|| format!("the model has no role `{name}`"))?;
+                    .ok_or_else(|| crate::not_found::role(model, name))?;
                 if !roles.contains(&role.name) {
                     roles.push(role.name.clone());
                 }
@@ -1276,7 +1385,7 @@ fn view_as_action(s: &Session, current: &mut Interactions, p: &Value) -> Result<
 /// or the one named; those visuals then show the saved state and their reader state is dropped.
 pub(crate) fn view_keep_drill(s: &mut Session, p: &Value) -> Result<Value, String> {
     crate::params::allow(p, &["page", "visual"])?;
-    let report = s.report.as_ref().ok_or("the session has no report")?;
+    let report = crate::report::report_ref(s)?;
     let only: Option<(String, String)> = match p.get("visual").and_then(Value::as_str) {
         Some(_) => {
             let (page, v) = find_visual(report, p)?;
@@ -1438,6 +1547,8 @@ impl Interactions {
         let Some(pages) = snap.pointer_mut("/report/pages").and_then(Value::as_array_mut) else {
             return;
         };
+        // read once: every visual looks for its own among them
+        let special = drill::Destinations::of(r);
         for p in pages {
             let Some(page_name) = p.get("name").and_then(Value::as_str).map(str::to_string) else {
                 continue;
@@ -1475,7 +1586,8 @@ impl Interactions {
                 }
                 let shown_full = self.shown_visual(page, v);
                 let shown = displayed(model, &shown_full);
-                let mut targets: Vec<Value> = drill::drillthrough_targets(r, &shown)
+                let mut targets: Vec<Value> = special
+                    .drillthrough_targets(&shown)
                     .into_iter()
                     .filter(|(t, _)| t.name != page.name)
                     .map(|(t, cols)| {
@@ -1493,7 +1605,9 @@ impl Interactions {
                     }
                 }
                 let normal = model.and_then(|m| crate::preview::normalized(m, v));
-                let tip = drill::tooltip_page(r, normal.as_ref().unwrap_or(v)).map(|t| t.name.clone());
+                let tip = special
+                    .tooltip_page(normal.as_ref().unwrap_or(v))
+                    .map(|t| t.name.clone());
                 if targets.is_empty() && tip.is_none() {
                     continue;
                 }
@@ -1681,7 +1795,7 @@ fn find_page<'a>(r: &'a Report, which: Option<&Value>) -> Result<&'a Page, Strin
         .iter()
         .find(|p| p.name == name)
         .or_else(|| r.pages.iter().find(|p| p.display_name == name))
-        .ok_or_else(|| format!("no page `{name}`"))
+        .ok_or_else(|| crate::not_found::page(r, name))
 }
 
 pub(crate) fn find_visual<'a>(r: &'a Report, p: &Value) -> Result<(&'a Page, &'a Visual), String> {
@@ -1694,7 +1808,7 @@ pub(crate) fn find_visual<'a>(r: &'a Report, p: &Value) -> Result<(&'a Page, &'a
         .visuals
         .iter()
         .find(|v| v.name == name)
-        .ok_or_else(|| format!("no visual `{name}` on page `{}`", page.display_name))?;
+        .ok_or_else(|| crate::not_found::visual(page, name))?;
     Ok((page, v))
 }
 
@@ -2048,7 +2162,7 @@ pub(crate) fn has_button(page: &Page, kind: &str) -> bool {
 
 /// The sync group a slicer's filter follows (`visual.syncGroup.groupName`, unless
 /// `filterChanges` is off).
-fn sync_group(v: &Visual) -> Option<String> {
+pub(crate) fn sync_group(v: &Visual) -> Option<String> {
     let g = v.visual_extra.get("syncGroup")?;
     if g.get("filterChanges").and_then(Value::as_bool) == Some(false) {
         return None;
@@ -2086,9 +2200,29 @@ fn data_type(model: Option<&SemanticModel>, table: &str, column: &str) -> DataTy
 // ---------------------------------------------------------------------------------------------
 // Slicers
 
+impl Interactions {
+    /// Whether what this view shows of `r` changes within the day, by a relative time filter saved in
+    /// it or set by the reader ([`crate::filter_relative::within_the_day`]).
+    pub(crate) fn within_the_day(&self, r: &Report) -> bool {
+        use crate::filter_relative::within_the_day as changes;
+        let saved = |c: &Option<Value>| c.as_ref().is_some_and(changes);
+        saved(&r.filter_config)
+            || r.pages.iter().any(|p| {
+                saved(&p.filter_config)
+                    || p.visuals
+                        .iter()
+                        .any(|v| saved(&v.filter_config) || filters::slicer_filter(v).is_some_and(changes))
+            })
+            || self.applied.values().any(|st| saved(&st.filter))
+            || self.filters.values().any(saved)
+            || self.through.values().any(|t| t.context.iter().any(changes))
+    }
+}
+
 /// The selection the file stores for `v`, as a starting point.
 fn stored_state(v: &Visual) -> SlicerState {
-    let sel = filters::selection_json(v);
+    // only its values are read, not a relative condition's days
+    let sel = filters::selection_json(v, 0.0);
     let values = sel
         .as_ref()
         .and_then(|s| s.get("selected"))
@@ -2146,7 +2280,7 @@ pub(crate) fn effective_shown(s: &Session, view: &Interactions, r: &Report) -> O
     let derived = effective.is_some();
     let mut e = effective.unwrap_or_else(|| Effective {
         data: r.clone(),
-        display: r.clone(),
+        display: None,
         highlight: None,
         highlight_targets: Vec::new(),
     });
@@ -2156,7 +2290,7 @@ pub(crate) fn effective_shown(s: &Session, view: &Interactions, r: &Report) -> O
     }
     // the display report draws the slicer with its item; the highlight report filters by it
     for (page, visual, st) in &firsts {
-        for rep in std::iter::once(&mut e.display).chain(e.highlight.as_mut()) {
+        for rep in e.display.iter_mut().chain(e.highlight.as_mut()) {
             if let Some(v) = rep
                 .pages
                 .iter_mut()
@@ -2411,7 +2545,12 @@ fn slicer_action(
                 return Err("`duration` must be a whole number from 1 to 10000".into());
             }
             let (a, b) = filters::relative_days(&range, duration, &period, today)
-                .ok_or_else(|| format!("unsupported relative date `{range} {duration} {period}`"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "`{range} {duration} {period}` is not a relative period: `range` is last, next or this, and \
+                         `period` days, weeks, calendar weeks, months, calendar months, years or calendar years"
+                    )
+                })?;
             let from = date_literal(&filters::iso_day(a), 0)?;
             let to = date_literal(&filters::iso_day(b), 1)?;
             let cond = and_all(vec![cmp(2, column, &from), cmp(3, column, &to)]);
@@ -2552,6 +2691,20 @@ fn clicked_measure(v: &Visual, p: &Value) -> Result<Option<String>, String> {
         .and_then(|b| bicraft_report::query::default_query_ref(&b.field)))
 }
 
+/// The points of a mark: `points` when it stands for several, else `point` alone.
+fn point_group(
+    v: &Visual,
+    point: &Value,
+    points: Option<&Value>,
+    model: Option<&SemanticModel>,
+) -> Result<Vec<Vec<Pv>>, String> {
+    match points.and_then(Value::as_array) {
+        Some(list) if list.len() > MAX_POINTS => Err(format!("`points` holds at most {MAX_POINTS} points")),
+        Some(list) if list.len() > 1 => list.iter().map(|x| resolve_point(v, x, model)).collect(),
+        _ => Ok(vec![resolve_point(v, point, model)?]),
+    }
+}
+
 /// The grouping values of a clicked point: `[{c, v}]` with `c` a data column of the visual (at
 /// its displayed drill level) bound to a model column; other entries are refused.
 pub(crate) fn resolve_point(
@@ -2605,7 +2758,7 @@ pub(crate) fn resolve_point(
 /// displayed drill level, as bound (a `GroupRef` or a hierarchy level as written, not read as its
 /// column), for Group data (`visual.group_points`).
 pub(crate) fn point_fields(s: &Session, p: &Value) -> Result<Vec<FieldRef>, String> {
-    let report = s.report.as_ref().ok_or("no report is open")?;
+    let report = crate::report::report_ref(s)?;
     let (page, v) = find_visual(report, p)?;
     let shown = s.interactions.shown_visual(page, v);
     let d = crate::preview::at_drill_level(&shown).unwrap_or(shown);
@@ -2616,7 +2769,7 @@ pub(crate) fn point_fields(s: &Session, p: &Value) -> Result<Vec<FieldRef>, Stri
 /// data-point selection when it is in that visual (Ctrl+click), else `point` (`[{c, v}]`, the
 /// point right-clicked).
 pub(crate) fn given_points(s: &Session, p: &Value) -> Result<Vec<Vec<Pv>>, String> {
-    let report = s.report.as_ref().ok_or("no report is open")?;
+    let report = crate::report::report_ref(s)?;
     let (page, v) = find_visual(report, p)?;
     let shown = s.interactions.shown_visual(page, v);
     let model = s.model.as_ref();

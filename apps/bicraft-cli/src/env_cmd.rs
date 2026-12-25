@@ -12,29 +12,6 @@ use serde_json::{Map, Value, json};
 
 use super::{Failure, INVALID, OK, USAGE_ERROR, open_with, print_json, usage, value};
 
-pub(crate) const SOURCES_HELP: &str = "usage: bicraft-cli sources PATH
-       bicraft-cli sources rebase PATH [--from ROOT] [--to ROOT] [--param NAME]
-                                  [--server OLD=NEW]... [--database OLD=NEW]... [--host OLD=NEW]...
-                                  [--http-path OLD=NEW]... [--url OLD=NEW]... [--dry-run]
-  sources          list the M data sources (JSON): files, folders, databases, Databricks, web
-  rebase           move file paths from ROOT to ROOT (or make them relative to the text parameter
-                   NAME, added when missing), map servers, databases, hosts, URL prefixes; only
-                   literals are rewritten; the file is saved unless --dry-run
-Exit codes: 0 done, 1 the edit or the save failed, 2 usage error or unreadable file.";
-
-pub(crate) const ENV_HELP: &str = "usage: bicraft-cli env apply PATH PROFILE [--env-file FILE] [--dry-run]
-       bicraft-cli env check PATH PROFILE [--env-file FILE]
-  apply   set the profile's parameters and map its paths, servers, hosts, URLs (one edit); the
-          file is saved unless --dry-run
-  check   what the profile does not cover and what would change (read-only)
-  --env-file  the profile file (default: bicraft.env.yaml, .yml or .json next to the project)
-Exit codes: 0 done / covered, 1 check found gaps or errors, or the edit or the save failed,
-2 usage error, unreadable file or profile file, unknown profile.";
-
-fn help_asked(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--help" || a == "-h")
-}
-
 /// Runs a mutating command, then saves unless `dry_run`.
 fn edit_and_save(session: &mut Session, id: &str, params: Value, dry_run: bool) -> Result<u8, Failure> {
     let mut v = session.execute(id, &params).map_err(|e| (INVALID, e))?;
@@ -49,17 +26,11 @@ fn edit_and_save(session: &mut Session, id: &str, params: Value, dry_run: bool) 
 }
 
 pub(crate) fn sources(args: &[String]) -> Result<u8, Failure> {
-    if help_asked(args) {
-        outln!("{SOURCES_HELP}");
-        return Ok(OK);
-    }
     match args.first().map(String::as_str) {
         Some("rebase") => rebase(args.get(1..).unwrap_or(&[])),
         Some(path) if !path.starts_with('-') => {
             if let Some(extra) = args.get(1) {
-                return Err(usage(format!(
-                    "sources: unexpected argument `{extra}`\n\n{SOURCES_HELP}"
-                )));
+                return Err(usage(format!("sources: unexpected argument `{extra}`")));
             }
             let mut session = Session::new();
             open_with(&mut session, path, None)?;
@@ -69,7 +40,7 @@ pub(crate) fn sources(args: &[String]) -> Result<u8, Failure> {
             print_json(&v);
             Ok(OK)
         }
-        _ => Err(usage(SOURCES_HELP)),
+        _ => Err(usage("sources needs a PATH, or rebase PATH")),
     }
 }
 
@@ -111,9 +82,7 @@ fn rebase(args: &[String]) -> Result<u8, Failure> {
                 }
             }
             other if other.starts_with("--") => {
-                return Err(usage(format!(
-                    "sources rebase: unknown option `{other}`\n\n{SOURCES_HELP}"
-                )));
+                return Err(usage(format!("sources rebase: unknown option `{other}`")));
             }
             other => {
                 if path.replace(other).is_some() {
@@ -122,7 +91,7 @@ fn rebase(args: &[String]) -> Result<u8, Failure> {
             }
         }
     }
-    let path = path.ok_or_else(|| usage(format!("sources rebase needs a PATH\n\n{SOURCES_HELP}")))?;
+    let path = path.ok_or_else(|| usage("sources rebase needs a PATH"))?;
     for (_, key, m) in maps {
         if !m.is_empty() {
             params.insert(key.into(), Value::Object(m));
@@ -135,13 +104,9 @@ fn rebase(args: &[String]) -> Result<u8, Failure> {
 }
 
 pub(crate) fn env(args: &[String]) -> Result<u8, Failure> {
-    if help_asked(args) {
-        outln!("{ENV_HELP}");
-        return Ok(OK);
-    }
     let action = args.first().map(String::as_str);
     if !matches!(action, Some("apply" | "check")) {
-        return Err(usage(ENV_HELP));
+        return Err(usage("env needs apply or check"));
     }
     let mut positional = Vec::new();
     let mut env_file = None;
@@ -152,13 +117,13 @@ pub(crate) fn env(args: &[String]) -> Result<u8, Failure> {
             "--env-file" => env_file = Some(value(&mut it, a)?),
             "--dry-run" if action == Some("apply") => dry_run = true,
             other if other.starts_with("--") => {
-                return Err(usage(format!("env: unknown option `{other}`\n\n{ENV_HELP}")));
+                return Err(usage(format!("env: unknown option `{other}`")));
             }
             other => positional.push(other),
         }
     }
     let [path, profile] = positional.as_slice() else {
-        return Err(usage(format!("env needs PATH and PROFILE\n\n{ENV_HELP}")));
+        return Err(usage("env needs PATH and PROFILE"));
     };
     let mut params = json!({"profile": profile});
     if let Some(f) = env_file {

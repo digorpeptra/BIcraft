@@ -126,16 +126,12 @@ fn credential(
              SQL Server or Windows login"
         ));
     }
-    let user = bicraft_env::var(bicraft_sqlserver::USER_ENV)
-        .ok()
-        .filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(bicraft_sqlserver::PASSWORD_ENV).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential::Sql {
+    match bicraft_env::sign_in(bicraft_sqlserver::USER_ENV, bicraft_sqlserver::PASSWORD_ENV) {
+        Some((user, password)) => Ok(Credential::Sql {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no SQL Server credentials for `{server}`: enter them in Get data › SQL Server database \
              (source.credentials), or set {} and {} in the shell that runs bicraft; they are kept in \
              memory only, never stored",

@@ -107,6 +107,38 @@ pub struct Settings {
     pub web_retry: bicraft_data::retry::Retry,
     /// How a connector that retries throttled requests (Google Analytics) retries them.
     pub retry: bicraft_data::retry::Retry,
+    /// Certificates of private authorities (DER) trusted besides the bundled roots
+    /// ([`CA_FILE_ENV`]).
+    pub extra_roots: Vec<Vec<u8>>,
+}
+
+/// The PEM file of the private authorities whose web servers are trusted besides those of the
+/// bundled roots (G434).
+pub const CA_FILE_ENV: &str = "BICRAFT_WEB_CA_FILE";
+
+impl Settings {
+    /// The defaults with the authorities of [`CA_FILE_ENV`].
+    pub fn from_env() -> Result<Self, String> {
+        let mut s = Self::default();
+        if let Some(path) = bicraft_env::var_os(CA_FILE_ENV).filter(|p| !p.is_empty()) {
+            let text = std::fs::read(&path).map_err(|e| format!("{CA_FILE_ENV}: {e}"))?;
+            s.extra_roots = Self::roots_of(&text);
+            if s.extra_roots.is_empty() {
+                return Err(format!("{CA_FILE_ENV}: no certificate in the file"));
+            }
+        }
+        Ok(s)
+    }
+
+    /// The certificates of a PEM text, as [`Settings::extra_roots`] takes them.
+    pub fn roots_of(pem: &[u8]) -> Vec<Vec<u8>> {
+        ureq::tls::parse_pem(pem)
+            .filter_map(|item| match item {
+                Ok(ureq::tls::PemItem::Certificate(c)) => Some(c.der().to_vec()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl Default for Settings {
@@ -125,6 +157,7 @@ impl Default for Settings {
                 first_backoff: Duration::from_secs(1),
             },
             retry: bicraft_data::retry::Retry::default(),
+            extra_roots: Vec::new(),
         }
     }
 }

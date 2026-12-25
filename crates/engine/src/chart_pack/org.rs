@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B",
     name: "bicraftOrgChart",
     display_name: "BIcraft Org Chart",
-    version: "1.4.10.0",
+    version: "1.4.11.0",
     description: "An organization or hierarchy chart from id and parent id columns, drawn as a tidy tree with collapsible nodes (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -148,7 +148,7 @@ fn categorical() -> Value {
     json!({
         "categories": {
             "select": [{"bind": {"to": "id"}}, {"bind": {"to": "parent"}}, {"bind": {"to": "label"}}, {"bind": {"to": "image"}}],
-            "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::org::MAX_NODES}}
+            "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::org::MAX_ROWS}}
         },
         "values": {"select": [{"bind": {"to": "value"}}]}
     })

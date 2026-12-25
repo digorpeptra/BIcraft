@@ -757,6 +757,7 @@ fn opaque_tokens_are_introspected() {
         json!({"endpoint": endpoint, "client_id": "x"}),
         json!({"endpoint": "http://idp.example.com/i", "client_id": "x", "client_secret_file": "client.secret"}),
         json!({"endpoint": endpoint, "client_id": "x", "client_secret_file": "client.secret", "cache_secs": 3600}),
+        json!({"endpoint": endpoint, "client_id": "x", "client_secret_file": "client.secret", "jwt": "yes"}),
     ] {
         let doc = json!({"oidc": [{"issuer": issuer, "introspection": bad}], "acl": [{"subject": "*", "workspaces": "*"}]});
         std::fs::write(&path, doc.to_string()).unwrap();

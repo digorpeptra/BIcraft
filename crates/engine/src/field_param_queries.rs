@@ -13,7 +13,7 @@ use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Report, query};
 use serde_json::Value;
 
-use crate::parameters::{FieldParam, field_param};
+use crate::parameters::{FieldParam, field_params};
 
 fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -26,12 +26,7 @@ pub(crate) fn sync(model: Option<&SemanticModel>, report: Option<&mut Report>) -
     let (Some(m), Some(r)) = (model, report) else {
         return false;
     };
-    let params: Vec<FieldParam> = m
-        .tables
-        .iter()
-        .filter_map(|t| field_param(m, &t.name))
-        .filter(|p| !p.rows.is_empty())
-        .collect();
+    let params: Vec<FieldParam> = field_params(m).filter(|p| !p.rows.is_empty()).collect();
     if params.is_empty() {
         return false;
     }
@@ -118,12 +113,7 @@ pub(crate) fn adopt_legacy(model: Option<&SemanticModel>, report: Option<&mut Re
     let (Some(m), Some(r)) = (model, report) else {
         return false;
     };
-    let params: Vec<FieldParam> = m
-        .tables
-        .iter()
-        .filter_map(|t| field_param(m, &t.name))
-        .filter(|p| !p.rows.is_empty())
-        .collect();
+    let params: Vec<FieldParam> = field_params(m).filter(|p| !p.rows.is_empty()).collect();
     if params.is_empty() {
         return false;
     }

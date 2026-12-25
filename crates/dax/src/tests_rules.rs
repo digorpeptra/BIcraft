@@ -1438,12 +1438,11 @@ fn a_switch_of_many_branches_is_checked_once() {
         text.push_str(&format!(", {i}, {i}"));
     }
     text.push_str(", \"text\", 1)");
-    let t0 = std::time::Instant::now();
-    warns(M, &text, "runtime-incompatible-comparison");
-    let took = t0.elapsed().as_secs_f64();
-    println!("SWITCH of {n} branches: {took:.2} s");
     // quadratic work took over a minute in a test build
-    assert!(took < 15.0, "{took:.1} s");
+    crate::pace::within(std::time::Duration::from_secs(15), || {
+        warns(M, &text, "runtime-incompatible-comparison");
+    })
+    .unwrap_or_else(|e| panic!("SWITCH of {n} branches {e}"));
 }
 
 /// `EXTERNALMEASURE` needs a connection to a remote model; one of any kind is enough.

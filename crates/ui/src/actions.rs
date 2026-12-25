@@ -7,6 +7,10 @@
 
 use serde_json::{Map, Value, json};
 
+/// What the engine says of a formula or a query that is another than the `expected_expression` the new
+/// one was written from.
+pub const CHANGED_SINCE: &str = "changed since it was read";
+
 /// An engine command and its parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
@@ -119,9 +123,17 @@ pub fn file_diff(a: &str, b: &str) -> Call {
     call("file.diff", json!({"a": a, "b": b, "format": "text"}))
 }
 
-/// A blank PBIP project `<dir>/<name>.pbip` (a fresh session has no model or report: both blank).
-pub fn project_new(dir: &str, name: &str) -> Call {
-    call("project.new", json!({"dir": dir, "name": name}))
+/// A blank PBIP project `<dir>/<name>.pbip` (a fresh session has no model or report: both blank) for
+/// the interface language `tag`: its page is named in it, and its model writes numbers and dates as
+/// it does.
+pub fn project_new(dir: &str, name: &str, tag: &str) -> Call {
+    let page = new_page_name(crate::i18n::Lang::from_tag(tag).t("Page", "Page"), &[]);
+    let culture = bicraft_locale::Locale::find(tag).map_or("en-US", |c| c.name);
+    let culture = if culture.is_empty() { "en-US" } else { culture };
+    call(
+        "project.new",
+        json!({"dir": dir, "name": name, "page": page, "culture": culture}),
+    )
 }
 
 /// Adds the reader's scroll positions `scroll` to an export's params (`report.render`,
@@ -367,7 +379,7 @@ mod tests {
             file_save_as("a"),
             file_convert("a", "b", "pbix"),
             file_diff("a", "b"),
-            project_new("d", "n"),
+            project_new("d", "n", "de"),
             report_render("p", "o.png"),
             report_export_pdf("o.pdf", json!("all"), false, false, false),
             report_print(json!("current"), false, None),

@@ -129,6 +129,51 @@ pub(crate) fn at_open(s: &mut Session) {
     }
 }
 
+/// The tabs of the session and of a file another program changed, put together ([`merged`]).
+pub(crate) struct Merged {
+    states: [(View, State); 2],
+    /// The file's are others than those the session read or saved last.
+    pub(crate) changed: bool,
+}
+
+/// The tabs of the file as `fresh` read it, or the session's where they are not saved and the file's did
+/// not change (`file.take_changes`); `Err` when both changed.
+pub(crate) fn merged(s: &Session, fresh: &Session) -> Result<Merged, String> {
+    // a PBIX or a model.bim holds no tabs: they are the session's
+    let in_file = matches!(s.source, Some(Source::Project { .. }));
+    let read = s.disk.as_ref().map(|d| &d.tabs);
+    let mut changed = false;
+    let mut of = |view: View, i: usize| {
+        let (mine, theirs) = (view.state(s), view.state(fresh));
+        if !in_file {
+            return Ok((view, mine.clone()));
+        }
+        let same = read.and_then(|t| t.get(i)?.as_ref()).unwrap_or(&mine.queries) == &theirs.queries;
+        changed |= !same;
+        if same || mine.queries == theirs.queries {
+            let mut kept = mine.clone();
+            kept.dirty &= mine.queries != theirs.queries;
+            return Ok((view, kept));
+        }
+        if mine.dirty {
+            return Err(match view {
+                View::Dax => "both changed the DAX query tabs",
+                View::Tmdl => "both changed the TMDL script tabs",
+            });
+        }
+        Ok((view, theirs.clone()))
+    };
+    let states = [of(View::Dax, 0)?, of(View::Tmdl, 1)?];
+    Ok(Merged { states, changed })
+}
+
+/// Gives the session the tabs `m`.
+pub(crate) fn put(s: &mut Session, m: Merged) {
+    for (view, state) in m.states {
+        *view.state_mut(s) = state;
+    }
+}
+
 /// `model.new`: no queries.
 pub(crate) fn reset(s: &mut Session) {
     at_open(s);
@@ -155,6 +200,19 @@ pub(crate) fn snapshot(s: &Session) -> Value {
 /// snapshot).
 pub(crate) fn unsaved(s: &Session) -> bool {
     (s.dax_queries.dirty || s.tmdl_scripts.dirty) && saved_in(s) == "project"
+}
+
+impl Session {
+    /// Whether the DAX query or TMDL script tabs hold text the open file does not: the ones changed
+    /// since it was opened or saved, and every one of a file that cannot keep them. A server shows
+    /// a reader the saved file, so not these (`crates/mcp`, "Read views").
+    pub fn unsaved_tabs(&self) -> bool {
+        let kept = saved_in(self) == "project";
+        View::ALL.iter().any(|v| {
+            let st = v.state(self);
+            st.dirty && (kept || !st.queries.tabs.is_empty())
+        })
+    }
 }
 
 fn listing(s: &Session, view: View, p: &Value) -> Result<Value, String> {

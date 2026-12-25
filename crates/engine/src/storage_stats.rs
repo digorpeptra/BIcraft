@@ -15,6 +15,7 @@ use bicraft_vertipaq::{Compression, InnerCompression, parse_idfmeta};
 use serde_json::{Value, json};
 
 use crate::params::{allow, opt_bool, opt_str};
+use crate::preview::store::{by_id, int, sql_rows};
 use crate::{Session, Source};
 
 type SqlRow = std::collections::BTreeMap<String, Sql>;
@@ -203,14 +204,6 @@ pub(crate) fn load(s: &Session) -> Result<Storage, String> {
     Ok(st)
 }
 
-fn int(row: &SqlRow, col: &str) -> Option<i64> {
-    match row.get(col)? {
-        Sql::Integer(n) => Some(*n),
-        Sql::Real(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => Some(*x as i64),
-        _ => None,
-    }
-}
-
 fn uint(row: &SqlRow, col: &str) -> u64 {
     int(row, col).and_then(|n| u64::try_from(n).ok()).unwrap_or(0)
 }
@@ -220,10 +213,6 @@ fn text(row: &SqlRow, col: &str) -> String {
         Some(Sql::Text(s)) => s.clone(),
         _ => String::new(),
     }
-}
-
-fn by_id(rows: &[SqlRow]) -> HashMap<i64, &SqlRow> {
-    rows.iter().filter_map(|r| Some((int(r, "ID")?, r))).collect()
 }
 
 /// TOM data type name of a `Column.ExplicitDataType` / `InferredDataType` code.
@@ -255,12 +244,7 @@ fn segment_size(meta: &bicraft_vertipaq::SegmentMeta, blocks: Option<(u64, Optio
 /// The statistics of a backup's files (`metadata.sqlitedb` plus the `.idfmeta` files).
 pub(crate) fn from_files(files: &bicraft_pbix::storage::StorageFiles) -> Result<Storage, String> {
     let db = bicraft_sqlite::Database::from_bytes(&files.sqlitedb).map_err(|e| e.to_string())?;
-    let load = |name: &str| -> Result<Vec<SqlRow>, String> {
-        if db.table(name).is_none() {
-            return Ok(Vec::new());
-        }
-        db.query_all(name).map_err(|e| format!("{name}: {e}"))
-    };
+    let load = |name: &str| sql_rows(&db, name);
     let tables = load("Table")?;
     let table_storage = load("TableStorage")?;
     let columns = load("Column")?;

@@ -90,9 +90,27 @@ fn columns() -> Vec<C> {
                 .collect(),
         ),
         C::int32("unk", r.clone().map(|_| None).collect()).logical(Logical::Unknown),
-        C::int32("i16", r.map(|i| opt(i, i as i32 - 150)).collect()).converted(16),
+        C::int32("i16", r.clone().map(|i| opt(i, i as i32 - 150)).collect()).converted(16),
+        C::fixed(
+            "half",
+            2,
+            r.map(|i| opt(i, HALVES[i % HALVES.len()].0.to_le_bytes().to_vec()))
+                .collect(),
+        )
+        .logical(Logical::Float16),
     ]
 }
+
+/// Half-precision numbers and their values: one, the largest, the least normal, subnormal ones, an infinity.
+const HALVES: [(u16, f64); 7] = [
+    (0x3c00, 1.0),
+    (0xfbff, -65_504.0),
+    (0x0400, 6.103_515_625e-5),
+    (0x3555, 0.333_251_953_125),
+    (0x0001, 5.960_464_477_539_063e-8),
+    (0x83ff, -6.097_555_160_522_461e-5),
+    (0x7c00, f64::INFINITY),
+];
 
 fn file(e: E, codec: Codec, v2: bool) -> Vec<u8> {
     let mut f = File::new().codec(codec).group_rows(128).page_rows(50);
@@ -132,6 +150,7 @@ fn types_follow_the_mapping_and_values_convert() {
             T::DateTime,
             T::Null,
             T::Int16,
+            T::Single,
         ]
     );
     let at = |c: &str, r: usize| doc.columns.iter().find(|x| x.name == c).unwrap().values[r].clone();
@@ -176,6 +195,30 @@ fn types_follow_the_mapping_and_values_convert() {
     assert_eq!(at("i96", 0), V::Timestamp(86_400_000 + 1000));
     assert_eq!(at("unk", 0), V::Null);
     assert_eq!(at("i16", 0), V::Int(-150));
+    for (row, (_, value)) in HALVES.iter().enumerate() {
+        let want = if row % 4 == 3 { V::Null } else { V::Double(*value) };
+        assert_eq!(at("half", row), want);
+    }
+}
+
+/// A stream another encoder wrote (Arrow's, of a text of ours): its codes, copies and dictionary, where the
+/// test writer's have none.
+#[test]
+fn a_brotli_stream_of_another_writer_reads() {
+    const STREAM: [u8; 34] = [
+        0x1b, 0x97, 0x01, 0x00, 0x24, 0x41, 0x58, 0xc2, 0xc0, 0x21, 0x07, 0xec, 0xff, 0x3c, 0x69, 0x91, 0x52,
+        0xb0, 0x31, 0x36, 0xe4, 0x3b, 0x02, 0xcf, 0xa8, 0x4b, 0xe3, 0x82, 0xea, 0x02, 0x4b, 0x0f, 0xa3, 0x02,
+    ];
+    let text = b"a column store, a column, a store ".repeat(12);
+    let read = |b: &[u8], size| {
+        let page = crate::codec::decompress(crate::codec::BROTLI, b, size, Vec::new());
+        page.map(std::borrow::Cow::into_owned)
+    };
+    assert_eq!(read(&STREAM, text.len()).unwrap(), text);
+    // another size than the page says, and a stream cut short
+    assert!(read(&STREAM, text.len() - 1).is_err());
+    assert!(read(&STREAM, text.len() + 1).is_err());
+    assert!(read(&STREAM[..20], text.len()).is_err());
 }
 
 #[test]
@@ -193,6 +236,7 @@ fn every_encoding_codec_and_page_version_reads_the_same() {
             Codec::Uncompressed,
             Codec::Snappy,
             Codec::Gzip,
+            Codec::Brotli,
             Codec::Zstd,
             Codec::Lz4Raw,
             Codec::Lz4Hadoop,
@@ -362,6 +406,13 @@ fn first_rows_read_only_the_groups_they_need() {
     assert_eq!(r.read_rows(Some(2050)).unwrap(), doc);
 }
 
+/// The rows that definition levels, 1 or 0, describe.
+fn validity(levels: &[u32]) -> crate::Validity {
+    let mut valid = crate::Validity::default();
+    levels.iter().for_each(|l| valid.push_bits(u64::from(*l), 1));
+    valid
+}
+
 /// Every row group of `f` decoded into typed buffers (`read`'s typed twin).
 fn typed_read(f: &[u8], caps: &Caps) -> crate::Result<Vec<Vec<crate::ColumnValues>>> {
     let mut r = crate::Reader::open(f, caps)?;
@@ -399,15 +450,18 @@ fn every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns() {
     for e in [
         E::Plain,
         E::Dictionary,
+        E::DictionaryFirst,
         E::Delta,
         E::DeltaByteArray,
         E::ByteStreamSplit,
         E::Rle,
     ] {
+        let coded = matches!(e, E::Dictionary | E::DictionaryFirst);
         for codec in [
             Codec::Uncompressed,
             Codec::Snappy,
             Codec::Gzip,
+            Codec::Brotli,
             Codec::Zstd,
             Codec::Lz4Raw,
             Codec::Lz4Hadoop,
@@ -435,16 +489,153 @@ fn every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns() {
                     // page, offsets and bytes when its pages are plain
                     match typed_groups.get(5) {
                         Some(crate::ColumnValues::Text(crate::TextValues::Dictionary { codes, .. })) => {
-                            assert_eq!(e, E::Dictionary, "{e:?} {codec:?} v2={v2}: dictionary");
+                            assert!(coded, "{e:?} {codec:?} v2={v2}: dictionary");
                             assert_eq!(codes.len(), groups.get(5).map_or(0, Vec::len));
                         }
                         Some(crate::ColumnValues::Text(crate::TextValues::Plain { offsets, .. })) => {
-                            assert_ne!(e, E::Dictionary, "{e:?} {codec:?} v2={v2}: plain");
+                            assert!(!coded, "{e:?} {codec:?} v2={v2}: plain");
                             assert_eq!(offsets.len(), groups.get(5).map_or(0, Vec::len) + 1);
                         }
                         other => panic!("{e:?} {codec:?} v2={v2}: text is {other:?}"),
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The rows of a column cut anywhere and decoded range by range, in any order, are the column's, from a
+/// chunk held whole or read again page by page; cut where the pages start, no page is read twice.
+#[test]
+fn ranges_of_rows_decode_to_the_rows_of_the_column() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 20) % n.max(1) as u64) as usize
+    };
+    let mut files = Vec::new();
+    for e in [
+        E::Plain,
+        E::Dictionary,
+        E::DictionaryFirst,
+        E::Delta,
+        E::DeltaByteArray,
+        E::ByteStreamSplit,
+        E::Rle,
+    ] {
+        for (codec, v2) in [
+            (Codec::Uncompressed, false),
+            (Codec::Snappy, true),
+            (Codec::Snappy, false),
+        ] {
+            files.push((format!("{e:?} {codec:?} v2={v2}"), file(e, codec, v2)));
+        }
+    }
+    // few values in many rows, which a column of numbers may be given by
+    let some = |i: i64| (i % 13 != 5).then_some(i * i % 11);
+    let numbers = |name: &str| C::int64(name, (0..3000).map(some).collect()).encoding(E::Dictionary);
+    let all = C::double("d", (0..3000).map(|i| Some((i / 7 % 9) as f64)).collect());
+    let few = File::new()
+        .page_rows(170)
+        .column(numbers("a"))
+        .column(all.encoding(E::Dictionary))
+        .to_bytes();
+    files.push(("few".into(), few));
+    let tag: crate::Tag = |t| t.iter().fold(7, |h, b| h * 31 % 65_521 + u32::from(*b));
+    let (mut coded, mut paged) = (0, 0);
+    for (name, f) in &files {
+        let caps = Caps::default();
+        let mut r = crate::Reader::open(&f[..], &caps).unwrap();
+        let tagged = below(4) > 0;
+        if tagged {
+            r.tag_texts(tag);
+        }
+        for (i, rows) in r.groups().to_vec().into_iter().enumerate() {
+            let mut budget = crate::Budget::new(caps.max_value_bytes, caps.max_value_total);
+            let want = r.read_group(i, rows, &mut budget).unwrap();
+            let open = |c| r.open_column(&mut &f[..], i, c, &mut crate::Budget::new(1 << 20, 1 << 30));
+            let columns: Vec<_> = (0..r.width()).map(|c| open(c).unwrap()).collect();
+            let cuts = crate::cuts(&columns.iter().collect::<Vec<_>>(), rows, 4);
+            assert!(cuts.first() == Some(&0) && cuts.last() == Some(&rows) && cuts.is_sorted());
+            for (c, want) in columns.iter().zip(&want) {
+                let mut at = [0, below(rows + 1), below(rows + 1), rows];
+                at.sort_unstable();
+                // forwards too: a range may start in the page the one before it ended in
+                let ranges = at.windows(2).rev().chain(at.windows(2));
+                for w in ranges.chain(cuts.windows(2)) {
+                    let mut budget = crate::Budget::new(1 << 20, 1 << 30);
+                    let may = below(3) > 0;
+                    let got = r
+                        .read_piece(&mut &f[..], c, w[0]..w[1], may, &mut budget)
+                        .unwrap();
+                    assert_eq!(got.to_values(), want[w[0]..w[1]], "{name} rows {w:?}");
+                    if let crate::ColumnValues::Text(crate::TextValues::Pages { ends, tags, .. }) = &got {
+                        let texts = want[w[0]..w[1]].iter().filter_map(|v| match v {
+                            crate::Value::Text(t) => Some(tag(t.as_bytes())),
+                            _ => None,
+                        });
+                        assert!(tagged && ends.len() == tags.len());
+                        assert_eq!(*tags, texts.collect::<Vec<_>>(), "{name} rows {w:?}");
+                        paged += 1;
+                    }
+                    if let crate::ColumnValues::Coded { codes, .. } = &got {
+                        // in the order the rows first have them
+                        let mut most = 0;
+                        assert!(codes.iter().all(|code| {
+                            let next = *code <= most + 1;
+                            most = most.max(*code);
+                            next
+                        }));
+                        coded += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(coded > 5 && paged > 5, "{coded} {paged}");
+}
+
+/// Texts in pages with blanks, without, and of blanks alone, given by a dictionary, by one that is
+/// full halfway, or by none: the texts written, what is not UTF-8 in them replaced.
+#[test]
+fn text_pages_with_and_without_blanks_decode_to_the_texts_written() {
+    const ROWS: usize = 1200;
+    let texts: [&[u8]; 5] = [
+        b"",
+        b"a",
+        "\u{e9}t\u{e9}".as_bytes(),
+        &[b'x', 0xff, b'y'],
+        b"a longer text",
+    ];
+    for blanks in 0..3usize {
+        // page by page: no blank, some, only blanks
+        let some = |i: usize| match (blanks, i / 100 % 3) {
+            (0, _) | (_, 0) => true,
+            (1, _) | (_, 1) => i % 4 != 1,
+            _ => false,
+        };
+        let text = |i: usize| [texts[i % 5], (i / 7).to_string().as_bytes()].concat();
+        let values: Vec<Option<Vec<u8>>> = (0..ROWS).map(|i| some(i).then(|| text(i))).collect();
+        let want: Vec<V> = values
+            .iter()
+            .map(|v| match v {
+                Some(b) => V::Text(String::from_utf8_lossy(b).into_owned()),
+                None => V::Null,
+            })
+            .collect();
+        for e in [E::Plain, E::Dictionary, E::DictionaryFirst, E::DeltaByteArray] {
+            for required in [false, true] {
+                if required && blanks > 0 {
+                    continue;
+                }
+                let column = C::bytes("t", values.clone()).logical(Logical::String).encoding(e);
+                let column = if required { column.required() } else { column };
+                let f = File::new().page_rows(100).column(column).to_bytes();
+                let (read, typed) = read_both(&f, &Caps::default()).unwrap();
+                assert_eq!(read[0][0], want, "{e:?}, blanks {blanks}");
+                assert_eq!(typed[0][0].to_values(), want, "{e:?}, blanks {blanks}, typed");
             }
         }
     }
@@ -461,7 +652,7 @@ fn long_pages_decode_to_the_values_written() {
         let at = |i: usize| i.wrapping_mul(7919) % distinct;
         let int = |i: usize| some(i).then(|| at(i) as i64 - 3);
         let small = |i: usize| some(i).then(|| (at(i) as i32).wrapping_mul(-61_000));
-        for e in [E::Plain, E::Dictionary] {
+        for e in [E::Plain, E::Dictionary, E::DictionaryFirst] {
             let ints = |v: Vec<Option<i32>>| C::int32("c", v).encoding(e);
             let small_values = || (0..ROWS).map(small).collect::<Vec<_>>();
             let f = File::new()
@@ -615,7 +806,7 @@ fn an_all_blank_dictionary_page_without_values_decodes_to_blanks() {
         let page = t.page(
             &mut crate::encoding::Cur::new(&[]),
             crate::encoding::RLE_DICTIONARY,
-            Some(&[0, 0, 0]),
+            Some(&validity(&[0, 0, 0])),
             0,
             None,
             &mut budget,
@@ -712,7 +903,7 @@ fn a_column_given_by_its_codes_holds_the_same_rows() {
                 t.page(
                     &mut cur,
                     *encoding,
-                    levels.as_deref(),
+                    levels.as_deref().map(validity).as_ref(),
                     *nn,
                     Some(&dict),
                     &mut budget,

@@ -23,6 +23,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::diagram_layout::Beside;
 use crate::{Session, Source};
 
 /// Largest text read or kept.
@@ -123,13 +124,10 @@ pub(crate) fn at_open(s: &Session) -> Option<String> {
     source_text(s).ok().flatten()
 }
 
-/// What a save over the open file writes: the session's text when it differs from the file's.
-pub(crate) fn to_write(s: &Session) -> Option<String> {
-    let text = s.editor_settings.as_ref()?;
-    match source_text(s) {
-        Ok(Some(f)) if f == *text => None,
-        _ => Some(text.clone()),
-    }
+/// What a save over the open file does with its settings.
+pub(crate) fn to_write(s: &Session) -> Beside {
+    let file = source_text(s).ok().flatten();
+    Beside::of(s.editor_settings.as_deref(), file.as_deref())
 }
 
 /// Writes the settings a save writes (`to_write`) into `package`, built from the open PBIX, as
@@ -137,8 +135,13 @@ pub(crate) fn to_write(s: &Session) -> Option<String> {
 /// Desktop writes it). A project-form text (a package without the part) is turned into the
 /// package's form first.
 pub(crate) fn put_in_package(s: &Session, package: &mut bicraft_opc::Package) -> Result<(), String> {
-    let Some(text) = to_write(s) else {
-        return Ok(());
+    let text = match to_write(s) {
+        Beside::Write(t) => t,
+        Beside::Remove => {
+            package.parts.retain(|p| !p.name.eq_ignore_ascii_case(PART));
+            return Ok(());
+        }
+        Beside::Keep => return Ok(()),
     };
     let o = parse(&text)?;
     let text = if is_package_form(&o) {

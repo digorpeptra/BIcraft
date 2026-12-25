@@ -14,20 +14,25 @@
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bicraft_dax::ast::Expr;
 use bicraft_locale::collation::TextOrder;
+use bicraft_scan::pool;
+
+use crate::preview::limit;
 
 use super::super::Fail;
-use super::super::store::ColData;
+use super::super::sort::BLOCK;
+use super::super::store::{ColData, Head, Values};
 use super::super::whole;
-use super::ranks::first_texts;
+use super::leading::Kept;
+use super::ranks::{first_codes, first_texts, in_order};
 use super::storage::{Quick, VecPlan};
 use super::tables::{pairs, sort_cmp};
-use super::{Bind, ColId, Combos, Engine, Env, FCtx, MeasureDef, Scope, TCol, Tab, V, arg, num};
+use super::{Agg, Bind, ColId, Combos, Engine, Env, FCtx, MeasureDef, Scope, TCol, Tab, V, arg, num};
 
 /// One order key of every row, read once.
 pub(super) enum TopKey {
@@ -169,7 +174,7 @@ fn cmp_f(x: &(u8, f64), y: &(u8, f64)) -> Ordering {
 }
 
 /// The fewest rows of a key a thread takes when it is read or bounded on several.
-const PAR_ROWS: usize = 1 << 17;
+const PAR_ROWS: usize = 1 << 14;
 
 /// The shares a key of `len` rows is read in: one per thread, of at least [`PAR_ROWS`] rows.
 fn par_shares(len: usize) -> usize {
@@ -178,6 +183,15 @@ fn par_shares(len: usize) -> usize {
     #[cfg(not(test))]
     let per = PAR_ROWS;
     bicraft_scan::configured_threads().min(len / per.max(1)).max(1)
+}
+
+/// The parts the threads take by turns where some take longer than others: a few for each thread, and one
+/// for what one thread does alone (more would wake the others for nothing).
+pub(super) fn finer_shares(len: usize) -> usize {
+    match par_shares(len) {
+        1 => 1,
+        n => n.saturating_mul(4),
+    }
 }
 
 /// The positions of `v` not after its `take`-th value in ascending (or descending) order.
@@ -258,7 +272,7 @@ fn on_shares<R: Send>(shares: usize, f: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> 
     if shares < 2 {
         return (0..shares).map(f).collect();
     }
-    bicraft_scan::pool::map(shares, f).unwrap_or_else(|| (0..shares).map(f).collect())
+    pool::map(shares, f).unwrap_or_else(|| (0..shares).map(f).collect())
 }
 
 /// [`Engine::grouping_top`] when its first key is item `key` (`desc`: descending), read from the
@@ -267,25 +281,18 @@ fn on_shares<R: Send>(shares: usize, f: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> 
 /// (the kept combinations not after the `take`-th on that key, in order) and their key. Two
 /// passes by shares on several threads, nothing stored per combination: the first counts the
 /// kept ones and keeps each share's `take` best keys (a top-k with a threshold), whose `take`-th
-/// bounds the candidates; the second lists them. `None` when some item's value is not one number
+/// bounds the candidates; the second lists them, in the blocks whose best key is not after it. `None` when some item's value is not one number
 /// read so (another aggregation, an overflow, a NaN): the values are then built, as
 /// `SUMMARIZECOLUMNS` builds them.
 fn quick_top(
     plans: &[VecPlan],
     combos: &Combos,
-    counted: &[usize],
+    (counted, cond): (&[usize], Option<(&Kept, TextOrder)>),
     key: usize,
     n: f64,
     desc: bool,
 ) -> Option<(usize, Vec<u32>, TopKey)> {
-    let q = Quicks {
-        plans,
-        codes: combos.codes.as_slice(),
-        width: combos.width,
-        len: combos.len(),
-        counted,
-        key,
-    };
+    let q = Quicks::new(plans, combos, (counted, cond), key);
     // the key's kind: Currency units or whole numbers, else doubles (one kind per item: its scan's)
     if plans.get(key)?.in_units() {
         let read = |v: Quick| match v {
@@ -306,39 +313,124 @@ fn quick_top(
     }
 }
 
+/// Combinations whose best key [`quick_top`] keeps from its first pass to its second.
+const TOP_BLOCK: usize = 64;
+
+/// How the group of a combination is found in an item's scan.
+enum GroupsOf<'a> {
+    /// The groups of the combinations, in turn ([`VecPlan::listed`]).
+    Known(&'a [u32]),
+    /// The code of one column (its position, its codes).
+    Column(usize, usize),
+    /// [`VecPlan::group_of`].
+    Plan,
+}
+
 /// The combinations of a grouping and the scans of its items, read by [`quick_top`].
 struct Quicks<'a> {
     plans: &'a [VecPlan],
+    /// How each plan's groups are found, and whether a value of its keeps the combination.
+    groups: Vec<(GroupsOf<'a>, bool)>,
+    /// Every combination is kept.
+    all: bool,
+    /// The condition on the items' values that keeps one.
+    cond: Option<(&'a Kept, TextOrder)>,
     codes: &'a [u32],
     width: usize,
     len: usize,
-    counted: &'a [usize],
     key: usize,
 }
 
-impl Quicks<'_> {
+impl<'a> Quicks<'a> {
+    fn new(
+        plans: &'a [VecPlan],
+        combos: &'a Combos,
+        (counted, cond): (&[usize], Option<(&'a Kept, TextOrder)>),
+        key: usize,
+    ) -> Quicks<'a> {
+        let group = |(i, p): (usize, &'a VecPlan)| {
+            let of = match (p.listed(combos.numbers.as_ref()), p.one_column()) {
+                (Some(groups), _) => GroupsOf::Known(groups),
+                (None, Some((at, card))) => GroupsOf::Column(at, card),
+                (None, None) => GroupsOf::Plan,
+            };
+            (of, counted.contains(&i))
+        };
+        Quicks {
+            plans,
+            groups: plans.iter().enumerate().map(group).collect(),
+            all: counted.is_empty(),
+            cond,
+            codes: &combos.codes,
+            width: combos.width,
+            len: combos.len(),
+            key,
+        }
+    }
+
+    /// The kept combinations, in order, their values read from the scans and none built; `None` when a
+    /// value is not read so.
+    fn kept(&self) -> Option<Vec<u32>> {
+        let blank = |_: Quick| Some(());
+        let shares = par_shares(self.len);
+        let chunk = self.len.div_ceil(shares).max(1);
+        let lists = on_shares(shares, &|s| {
+            let lo = s.saturating_mul(chunk).min(self.len);
+            let mut out = Vec::new();
+            for ci in lo..lo.saturating_add(chunk).min(self.len) {
+                if self.key_of(ci, &blank)?.is_some() {
+                    out.push(u32::try_from(ci).ok()?);
+                }
+            }
+            Some(out)
+        });
+        Some(pool::joined(
+            lists.into_iter().collect::<Option<Vec<Vec<u32>>>>()?,
+        ))
+    }
+
     /// The first key of combination `ci` as `read` gives it, `Some(None)` when the combination
     /// is not kept, `None` when a value is not read so.
-    fn key_of<T>(
-        &self,
-        ci: usize,
-        vals: &mut [Quick],
-        read: &impl Fn(Quick) -> Option<T>,
-    ) -> Option<Option<T>> {
+    #[inline]
+    fn key_of<T>(&self, ci: usize, read: &impl Fn(Quick) -> Option<T>) -> Option<Option<T>> {
         let at = ci.checked_mul(self.width)?;
         let combo = self.codes.get(at..at.checked_add(self.width)?)?;
-        for (o, p) in vals.iter_mut().zip(self.plans) {
-            *o = p.quick(p.group_of(combo))?;
+        let mut keep = self.all;
+        let mut key = None;
+        let value = |p: &VecPlan, groups: &GroupsOf<'_>| {
+            let g = match groups {
+                GroupsOf::Known(groups) => groups.get(ci).map(|g| *g as usize),
+                GroupsOf::Column(at, card) => combo.get(*at).map(|c| *c as usize).filter(|c| c < card),
+                GroupsOf::Plan => p.group_of(combo),
+            };
+            p.quick(g)
+        };
+        for (i, (p, (groups, counted))) in self.plans.iter().zip(&self.groups).enumerate() {
+            let v = value(p, groups)?;
+            keep |= *counted && !matches!(v, Quick::Blank);
+            if i == self.key {
+                key = Some(v);
+            }
         }
-        let keep = self.counted.is_empty()
-            || self
-                .counted
-                .iter()
-                .any(|ii| vals.get(*ii).is_some_and(|v| !matches!(v, Quick::Blank)));
         if !keep {
             return Some(None);
         }
-        read(*vals.get(self.key)?).map(Some)
+        if let Some((cond, lang)) = self.cond {
+            // (an item's value read above is one again)
+            let item = |i: usize| match (self.plans.get(i), self.groups.get(i)) {
+                (Some(p), Some((groups, _))) => match value(p, groups) {
+                    Some(Quick::Cur(x)) => V::Cur(x),
+                    Some(Quick::Whole(x)) => V::whole(x),
+                    Some(Quick::Num(x)) => V::Num(x),
+                    Some(Quick::Blank) | None => V::Blank,
+                },
+                _ => V::Blank,
+            };
+            if !cond.holds(lang, &item)? {
+                return Some(None);
+            }
+        }
+        read(key.unwrap_or(Quick::Blank)).map(Some)
     }
 
     /// See [`quick_top`]: `cmp` orders the keys ascending.
@@ -357,42 +449,54 @@ impl Quicks<'_> {
         let chunk = nc.div_ceil(shares).max(1);
         let rows = |s: usize| {
             let lo = s.saturating_mul(chunk).min(nc);
-            lo..lo.saturating_add(chunk).min(nc)
+            (lo..lo.saturating_add(chunk).min(nc))
+                .step_by(TOP_BLOCK)
+                .map(move |at| at..at.saturating_add(TOP_BLOCK).min(lo.saturating_add(chunk)).min(nc))
         };
         // 1: each share's kept combinations and its `most` best keys
         let firsts = on_shares(shares, &|s| {
-            let mut vals = vec![Quick::Blank; self.plans.len()];
             let cap = most.saturating_mul(2).max(1);
             let mut buf: Vec<T> = Vec::with_capacity(cap.min(chunk));
             let mut worst: Option<T> = None;
             let mut kept = 0usize;
-            for ci in rows(s) {
-                let Some(k) = self.key_of(ci, &mut vals, read)? else {
-                    continue;
-                };
-                kept = kept.saturating_add(1);
-                if most == 0 || worst.as_ref().is_some_and(|w| ord(&k, w) != Ordering::Less) {
-                    continue;
+            // the best key of each block (`None`: no combination kept)
+            let mut bests: Vec<Option<T>> = Vec::with_capacity(chunk.div_ceil(TOP_BLOCK));
+            for block in rows(s) {
+                let mut best: Option<T> = None;
+                for ci in block {
+                    let Some(k) = self.key_of(ci, read)? else {
+                        continue;
+                    };
+                    kept = kept.saturating_add(1);
+                    if best.as_ref().is_none_or(|b| ord(&k, b) == Ordering::Less) {
+                        best = Some(k);
+                    }
+                    if most == 0 || worst.as_ref().is_some_and(|w| ord(&k, w) != Ordering::Less) {
+                        continue;
+                    }
+                    buf.push(k);
+                    if buf.len() >= cap && buf.len() > most {
+                        buf.select_nth_unstable_by(most.saturating_sub(1), ord);
+                        buf.truncate(most);
+                        worst = buf.get(most.saturating_sub(1)).copied();
+                    }
                 }
-                buf.push(k);
-                if buf.len() >= cap && buf.len() > most {
-                    buf.select_nth_unstable_by(most.saturating_sub(1), ord);
-                    buf.truncate(most);
-                    worst = buf.get(most.saturating_sub(1)).copied();
-                }
+                bests.push(best);
             }
             if buf.len() > most {
                 buf.select_nth_unstable_by(most.saturating_sub(1), ord);
                 buf.truncate(most);
             }
-            Some((kept, buf))
+            Some((kept, buf, bests))
         });
         let mut len = 0usize;
         let mut best: Vec<T> = Vec::new();
+        let mut bests: Vec<Vec<Option<T>>> = Vec::with_capacity(shares);
         for f in firsts {
-            let (k, b) = f?;
+            let (k, b, of_blocks) = f?;
             len = len.saturating_add(k);
             best.extend(b);
+            bests.push(of_blocks);
         }
         // the bound: the `take`-th best key, unless every kept combination is a candidate
         let take = most.min(len);
@@ -406,15 +510,20 @@ impl Quicks<'_> {
         drop(best);
         // 2: the candidates of each share, in order
         let lists = on_shares(shares, &|s| {
-            let mut vals = vec![Quick::Blank; self.plans.len()];
             let (mut cands, mut keys) = (Vec::new(), Vec::new());
-            for ci in rows(s) {
-                let Some(k) = self.key_of(ci, &mut vals, read)? else {
+            let within = |k: &T| thr.as_ref().is_none_or(|t| ord(k, t) != Ordering::Greater);
+            for (block, best) in rows(s).zip(bests.get(s)?) {
+                if !best.as_ref().is_some_and(within) {
                     continue;
-                };
-                if thr.as_ref().is_none_or(|t| ord(&k, t) != Ordering::Greater) {
-                    cands.push(u32::try_from(ci).ok()?);
-                    keys.push(k);
+                }
+                for ci in block {
+                    let Some(k) = self.key_of(ci, read)? else {
+                        continue;
+                    };
+                    if within(&k) {
+                        cands.push(u32::try_from(ci).ok()?);
+                        keys.push(k);
+                    }
                 }
             }
             Some((cands, keys))
@@ -452,13 +561,384 @@ pub(super) fn top_rows(
     cands
 }
 
+#[path = "preview_eval_topn_narrow.rs"]
+pub(super) mod narrow;
+use narrow::{Reads, few_to_order, first_by_groups, top_rows_by};
+
+/// Most collation keys [`top_by`] holds for all the rows at once: past them each row compared makes
+/// its own.
+pub(super) const SHARED_KEYS: usize = limit(1 << 18, 64);
+
+/// A row [`top_by`] compares: its place among the candidates, and the collation key of each of its
+/// texts once made, unless all the rows' are together.
+type Compared = (usize, Vec<OnceLock<Vec<u8>>>);
+
+/// [`top_rows`] where some keys may be texts, whose comparison makes the collation key of both each
+/// time: `at(row, k)` gives the row's `k`-th key and `descs` its direction, `k0` the first key when it
+/// is typed. Each text's key is made once by the tasks that compare it, only where the keys before it
+/// tie, and the rows are compared on the pool.
+pub(super) fn top_by<'v>(
+    lang: TextOrder,
+    cands: Vec<usize>,
+    take: usize,
+    descs: &[bool],
+    k0: Option<&TopKey>,
+    at: impl Fn(usize, usize) -> &'v V + Sync,
+) -> Vec<usize> {
+    let typed = |k: usize| k0.filter(|_| k == 0);
+    let first = |of: &dyn Fn(usize) -> Ordering| {
+        for (k, desc) in descs.iter().enumerate() {
+            let o = of(k);
+            if o != Ordering::Equal {
+                return if *desc { o.reverse() } else { o };
+            }
+        }
+        Ordering::Equal
+    };
+    let (mut texts, mut nan) = (false, false);
+    for k in (0..descs.len()).filter(|k| typed(*k).is_none()) {
+        for r in &cands {
+            match at(*r, k) {
+                V::Text(_) => texts = true,
+                // (equal to every number: no place among the others)
+                V::Num(x) | V::Date(x) => nan |= x.is_nan(),
+                _ => {}
+            }
+        }
+    }
+    if !texts || nan || take == 0 {
+        return top_rows(cands, take, &|a, b| {
+            first(&|k| match typed(k) {
+                Some(k0) => k0.cmp_rows(a, b),
+                None => sort_cmp(lang, at(a, k), at(b, k)),
+            })
+        });
+    }
+    let width = descs.len();
+    let keys = cands.len().saturating_mul(width);
+    // (one allocation, freed by one thread: the keys' own would have the threads wait for one another)
+    let mut shared: Vec<OnceLock<Vec<u8>>> = Vec::new();
+    if keys <= SHARED_KEYS {
+        shared.resize_with(keys, OnceLock::new);
+    }
+    let of = |i: usize| -> Compared {
+        let own = if shared.is_empty() { width } else { 0 };
+        (i, vec![OnceLock::new(); own])
+    };
+    let text_key = |row: &'_ Compared, k: usize, text: &str, other: &dyn Fn(&[u8]) -> Ordering| {
+        let made = row
+            .1
+            .get(k)
+            .or_else(|| shared.get(row.0.checked_mul(width)?.checked_add(k)?));
+        made.map_or(Ordering::Equal, |m| {
+            other(m.get_or_init(|| {
+                #[cfg(test)]
+                super::ranks::TEXTS_KEYED.with(|n| n.set(n.get().saturating_add(1)));
+                lang.sort_key_without_case(text)
+            }))
+        })
+    };
+    let row = |c: &Compared| cands.get(c.0).copied().unwrap_or(0);
+    let cmp = |a: &Compared, b: &Compared| {
+        let (x, y) = (row(a), row(b));
+        first(&|k| match (typed(k), at(x, k), at(y, k)) {
+            (Some(k0), ..) => k0.cmp_rows(x, y),
+            (None, V::Text(s), V::Text(t)) => text_key(a, k, s, &|s| text_key(b, k, t, &|t| s.cmp(t))),
+            (None, v, w) => sort_cmp(lang, v, w),
+        })
+    };
+    if !shared.is_empty() && cands.len() <= BLOCK {
+        let places = (0..cands.len()).collect();
+        let picked = top_rows(places, take, &|a, b| cmp(&(a, Vec::new()), &(b, Vec::new())));
+        return picked.into_iter().filter_map(|i| cands.get(i).copied()).collect();
+    }
+    let kept =
+        super::super::sort::first(cands.len(), take, of, cmp).unwrap_or_else(|| (0..cands.len()).collect());
+    let of = |i: usize| of(kept.get(i).copied().unwrap_or(0));
+    let order = super::super::sort::ordered(kept.len(), of, cmp);
+    let ties = super::super::sort::ties(&order, |i, _| of(i), cmp);
+    let more = ties.iter().skip(take).take_while(|t| **t).count();
+    let len = take.saturating_add(more).min(order.len());
+    let sorted = order.into_iter().take(len);
+    let place = |i: u32| cands.get(*kept.get(i as usize)?).copied();
+    sorted.filter_map(place).collect()
+}
+
+/// The place of each of `codes` (codes of `d`, repeated or not) in the order [`sort_cmp`] gives their
+/// values, equal values having one. `None`: a value has no place among the others (a NaN).
+fn turns_by_code(lang: TextOrder, d: &ColData, codes: &[u32]) -> Option<TopKey> {
+    let mut met = codes.to_vec();
+    pool::sort(&mut met);
+    met.dedup();
+    d.values.ready();
+    let shares = met.len().div_ceil(BLOCK);
+    let read = |s: usize| -> Vec<V> {
+        let from = s.saturating_mul(BLOCK);
+        let of = met
+            .get(from..from.saturating_add(BLOCK).min(met.len()))
+            .unwrap_or(&[]);
+        of.iter()
+            .map(|c| d.values.with(*c as usize, V::of_cell))
+            .collect()
+    };
+    let mut vals: Vec<V> = Vec::with_capacity(met.len());
+    vals.extend(on_shares(shares, &read).into_iter().flatten());
+    if vals
+        .iter()
+        .any(|v| matches!(v, V::Num(x) | V::Date(x) if x.is_nan()))
+    {
+        return None;
+    }
+    let at = |i: usize| vals.get(i).unwrap_or(&V::Blank);
+    let key = match TopKey::read(met.len(), at) {
+        Some(key) => key,
+        None => {
+            let all: Vec<usize> = (0..met.len()).collect();
+            let mut turns = vec![(0u8, 0i64); met.len()];
+            let mut n = 0i64;
+            for (i, other) in in_order(lang, &all, false, at) {
+                n = n.saturating_add(i64::from(other));
+                if let Some(t) = turns.get_mut(i) {
+                    t.1 = n;
+                }
+            }
+            TopKey::Int(turns)
+        }
+    };
+    let place = |c: &u32| met.binary_search(c).unwrap_or(usize::MAX);
+    Some(key.at(&codes.iter().map(place).collect::<Vec<usize>>()))
+}
+
+/// The functions whose groups [`Engine::top_n_grouping`] reads.
+fn groups_rows(name: &str) -> bool {
+    ["SUMMARIZECOLUMNS", "SUMMARIZE", "ADDCOLUMNS"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// The grouping `e` is, or whose rows it filters by their values, with that condition.
+fn grouping_of(e: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    let Expr::Call { name, args, .. } = e else {
+        return None;
+    };
+    if groups_rows(name) {
+        return Some((e, None));
+    }
+    match args.as_slice() {
+        [Some(of @ Expr::Call { name: of_name, .. }), Some(cond)]
+            if name.eq_ignore_ascii_case("FILTER") && of_name.eq_ignore_ascii_case("SUMMARIZECOLUMNS") =>
+        {
+            Some((of, Some(cond)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a variable of the query defined as `e` is evaluated on first use: a `TOPN` over a grouping
+/// builds only the rows it keeps, and a `FILTER` used as a filter can be read from codes without
+/// its table.
+pub(in crate::preview) fn waits(e: &Expr) -> bool {
+    let Expr::Call { name, args, .. } = e else {
+        return false;
+    };
+    let of = |f: &str| name.eq_ignore_ascii_case(f);
+    of("FILTER")
+        || of("SUMMARIZECOLUMNS")
+        || of("SUMMARIZE")
+        || (of("ADDCOLUMNS")
+            && matches!(arg(args, 0), Some(Expr::Call { name, .. }) if name.eq_ignore_ascii_case("SUMMARIZE")))
+}
+
+/// The turn of each code of `head` ([`first_codes`]: the values of a column in order) that some group has,
+/// equal values having one, until `take` groups are met (`groups_of`: how many have each code); `None`:
+/// the head ends before.
+fn turns_of(head: &Head, groups_of: &[u32], take: usize) -> Option<HashMap<u32, i64>> {
+    let mut turns = HashMap::new();
+    let (mut groups, mut n) = (0usize, 0i64);
+    for (code, other) in head.codes.iter() {
+        if *other {
+            if groups >= take {
+                return Some(turns);
+            }
+            n = n.saturating_add(1);
+        }
+        let of = groups_of.get(*code as usize).map_or(0, |n| *n as usize);
+        if of > 0 {
+            groups = groups.saturating_add(of);
+            turns.insert(*code, n);
+        }
+    }
+    (groups >= take).then_some(turns)
+}
+
+/// No turn: a value none of the first groups has.
+const NO_TURN: i64 = i64::MIN;
+
+/// The groups among `kept` that are not after the `take`-th by the value of one of their columns,
+/// in order, with that key (for texts, their turn): the column holds `values`, `code` is a group's
+/// code there. The values are compared once each, however many groups have them.
+fn first_by_code(
+    lang: TextOrder,
+    kept: &[u32],
+    data: Option<&ColData>,
+    code: impl Fn(u32) -> Option<u32> + Sync,
+    take: usize,
+    desc: bool,
+) -> (Vec<u32>, Option<TopKey>) {
+    let values = data.map(|d| &d.values);
+    let given = |i: usize| kept.get(i).and_then(|ci| code(*ci)).unwrap_or(0);
+    // (read once and kept where several threads look them up)
+    let codes = match finer_shares(kept.len()) {
+        1 => Vec::new(),
+        _ => pool::table(kept.len(), given),
+    };
+    let code = |i: usize| codes.get(i).copied().unwrap_or_else(|| given(i)) as usize;
+    let mut groups_of = vec![0u32; values.map_or(0, Values::len).max(1)];
+    for i in 0..kept.len() {
+        if let Some(n) = groups_of.get_mut(code(i)) {
+            *n = n.saturating_add(1);
+        }
+    }
+    // the groups `some` gives a key, in order, with it
+    let kept_with = |some: &(dyn Fn(usize) -> Option<i64> + Sync)| -> (Vec<u32>, Vec<i64>) {
+        let shares = finer_shares(kept.len());
+        let chunk = kept.len().div_ceil(shares).max(1);
+        let lists = on_shares(kept.len().div_ceil(chunk), &|s| {
+            let from = s.saturating_mul(chunk);
+            let of = || {
+                let of = (from..).zip(kept.iter().skip(from).take(chunk));
+                of.filter_map(|(i, ci)| Some((*ci, some(i)?)))
+            };
+            // (counted first: a list that grows is copied over and over)
+            let n = of().count();
+            let (mut cands, mut keys) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            for (ci, key) in of() {
+                cands.push(ci);
+                keys.push(key);
+            }
+            (cands, keys)
+        });
+        let (cands, keys): (Vec<Vec<u32>>, Vec<Vec<i64>>) = lists.into_iter().unzip();
+        (pool::joined(cands), pool::joined(keys))
+    };
+    // the column's own first texts, which every query finds where the one before left them
+    if let Some(d) = data
+        && let Some(head) = first_codes(lang, d, take, kept.len(), desc)
+        && let Some(turns) = turns_of(&head, &groups_of, take)
+    {
+        #[cfg(test)]
+        super::ranks::read_head();
+        let mut turn_of = vec![NO_TURN; groups_of.len()];
+        for (c, n) in turns {
+            if let Some(t) = turn_of.get_mut(c as usize) {
+                *t = if desc { n.saturating_neg() } else { n };
+            }
+        }
+        let turn = |i: usize| turn_of.get(code(i)).copied().filter(|t| *t != NO_TURN);
+        let (cands, turns) = kept_with(&turn);
+        let keys = pool::table(turns.len(), |i| (0u8, turns.get(i).copied().unwrap_or(0)));
+        return (cands, Some(TopKey::Int(keys)));
+    }
+    let met: Vec<usize> = (0..groups_of.len())
+        .filter(|c| groups_of.get(*c).is_some_and(|n| *n > 0))
+        .collect();
+    // a text of the file is decoded where it is read (the file is read by this thread, which
+    // reserves it)
+    if let Some(v) = values {
+        v.ready();
+    }
+    let value = |c: &usize| values.map_or(V::Blank, |v| v.with(*c, V::of_cell));
+    let parts: Vec<&[usize]> = met.chunks(BLOCK).collect();
+    let read = |p: usize| {
+        parts
+            .get(p)
+            .map_or_else(Vec::new, |c| c.iter().map(value).collect())
+    };
+    let vals: Vec<V> = on_shares(parts.len(), &read).into_iter().flatten().collect();
+    // (equal to every number: no place among the others)
+    if vals
+        .iter()
+        .any(|v| matches!(v, V::Num(x) | V::Date(x) if x.is_nan()))
+    {
+        return (kept.to_vec(), None);
+    }
+    let at = |i: usize| vals.get(i).unwrap_or(&V::Blank);
+    // (each value has a group at least: those of the first `take` groups are among as many values)
+    let most = take.min(met.len());
+    let (order, key): (Vec<(usize, bool)>, _) = match TopKey::read(met.len(), at) {
+        Some(k) => {
+            let by = |a: usize, b: usize| {
+                let o = k.cmp_rows(a, b);
+                if desc { o.reverse() } else { o }
+            };
+            let mut order = k.candidates(most, desc);
+            order.sort_by(|a, b| by(*a, *b));
+            let other = |j: usize| match (j.checked_sub(1).and_then(|i| order.get(i)), order.get(j)) {
+                (Some(a), Some(b)) => by(*a, *b) != Ordering::Equal,
+                _ => true,
+            };
+            let other: Vec<bool> = (0..order.len()).map(other).collect();
+            (order.into_iter().zip(other).collect(), Some(k))
+        }
+        None => {
+            let some =
+                first_texts(lang, met.len(), most, desc, at).unwrap_or_else(|| (0..met.len()).collect());
+            (in_order(lang, &some, desc, at), None)
+        }
+    };
+    // the place in `met` of each code kept, and in the order of the texts
+    let mut place = vec![usize::MAX; groups_of.len()];
+    let mut turn = vec![(0u8, 0i64); if key.is_some() { 0 } else { met.len() }];
+    let (mut groups, mut n) = (0usize, 0i64);
+    for (i, other) in order {
+        if other && groups >= take {
+            break;
+        }
+        n = n.saturating_add(i64::from(other));
+        if let Some(t) = turn.get_mut(i) {
+            t.1 = if desc { n.saturating_neg() } else { n };
+        }
+        if let Some(c) = met.get(i) {
+            groups = groups.saturating_add(groups_of.get(*c).map_or(0, |n| *n as usize));
+            if let Some(p) = place.get_mut(*c) {
+                *p = i;
+            }
+        }
+    }
+    let key = key.unwrap_or(TopKey::Int(turn));
+    let (cands, places) = kept_with(&|i| i64::try_from(*place.get(code(i))?).ok());
+    let place = |i: usize| places.get(i).and_then(|p| usize::try_from(*p).ok());
+    let k0 = key.at(&pool::table(cands.len(), |i| place(i).unwrap_or(usize::MAX)));
+    (cands, Some(k0))
+}
+
 impl Engine<'_, '_> {
+    /// [`first_by_code`] of the combinations `kept` of `combos` by their column `gi` (`data`: the columns).
+    pub(super) fn first_groups(
+        &self,
+        kept: &[u32],
+        combos: &Combos,
+        gi: usize,
+        data: &[Arc<ColData>],
+        take: usize,
+        desc: bool,
+    ) -> (Vec<u32>, Option<TopKey>) {
+        let (codes, width) = (&combos.codes, combos.width);
+        let code = |ci: u32| {
+            codes
+                .get((ci as usize).checked_mul(width)?.checked_add(gi)?)
+                .copied()
+        };
+        first_by_code(self.lang, kept, data.get(gi).map(|d| &**d), code, take, desc)
+    }
+
     /// `TOPN(n, SUMMARIZECOLUMNS(…), keys…)` without building every group's row, when the
     /// grouping has only group-by columns, filter tables and items that are one aggregation each
     /// (computed by grouped scans), and every key is one of its items (`[name]`) or group-by
     /// columns (`T[c]`). The grouping may come through a variable defined by the query and not
-    /// evaluated yet (Desktop's `VAR __DS0Core = SUMMARIZECOLUMNS(…)`). `None`: another shape, or
-    /// the grouping is already kept (the generic path reads it).
+    /// evaluated yet (Desktop's `VAR __DS0Core = SUMMARIZECOLUMNS(…)`). Also over `SUMMARIZE(T, D[c],
+    /// …)`, the rows of a table by its columns or related ones, with the measures `ADDCOLUMNS` adds.
+    /// `None`: another shape, or the grouping is already kept (the generic path reads it).
     pub(super) fn top_n_grouping(
         &mut self,
         n: f64,
@@ -474,8 +954,8 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         match source {
-            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("SUMMARIZECOLUMNS") => {
-                self.grouping_top(n, args, keys_of, s, exact)
+            Expr::Call { .. } if grouping_of(source).is_some() => {
+                self.grouping_top(n, source, keys_of, s, exact, Reads::Likely)
             }
             Expr::Name { name, .. } => {
                 let lower = name.to_lowercase();
@@ -483,10 +963,7 @@ impl Engine<'_, '_> {
                     return Ok(None);
                 };
                 let l = Rc::clone(l);
-                let Expr::Call { name, args, .. } = &l.expr else {
-                    return Ok(None);
-                };
-                if l.cell.get().is_some() || !name.eq_ignore_ascii_case("SUMMARIZECOLUMNS") {
+                if l.cell.get().is_some() || grouping_of(&l.expr).is_none() {
                     return Ok(None);
                 }
                 // evaluated where the variable is defined: the query's top level
@@ -499,7 +976,7 @@ impl Engine<'_, '_> {
                     mdepth: 0,
                 };
                 let saved = self.take_dynamic();
-                let r = self.grouping_top(n, args, keys_of, &scope, exact);
+                let r = self.grouping_top(n, &l.expr, keys_of, &scope, exact, Reads::Likely);
                 self.restore_dynamic(saved);
                 r
             }
@@ -510,12 +987,25 @@ impl Engine<'_, '_> {
     fn grouping_top(
         &mut self,
         n: f64,
-        args: &[Option<Expr>],
+        source: &Expr,
         keys_of: &[(&Expr, bool)],
         s: &Scope,
         exact: bool,
+        reads: Reads,
     ) -> Result<Option<(Tab, usize)>, Fail> {
-        let f = "SUMMARIZECOLUMNS";
+        // (with its condition: what is asked again when the first values are not enough)
+        let whole = source;
+        let Some((source, cond)) = grouping_of(source) else {
+            return Ok(None);
+        };
+        let Expr::Call { name, args, .. } = source else {
+            return Ok(None);
+        };
+        if exact && cond.is_some() {
+            return Ok(None);
+        }
+        let up = name.to_ascii_uppercase();
+        let f = up.as_str();
         if let Some(k) = self.table_cache_key(f, args, s)?
             && self.cached_table(&k)?.is_some()
         {
@@ -525,6 +1015,21 @@ impl Engine<'_, '_> {
         let mut groups: Vec<ColId> = Vec::new();
         let mut filters: Vec<Option<Expr>> = vec![None];
         let mut i = 0usize;
+        // or a table and columns its rows give, and the measures `ADDCOLUMNS` adds to them
+        let mut rows_of = None;
+        let added = f == "ADDCOLUMNS";
+        if added || f == "SUMMARIZE" {
+            let rows = if added { arg(args, 0) } else { Some(source) };
+            let found = match rows {
+                Some(rows) if s.rc.is_empty() => self.summarized(rows, s)?,
+                _ => None,
+            };
+            let Some((t, cols)) = found else {
+                return Ok(None);
+            };
+            (rows_of, groups) = (Some(t), cols);
+            i = if added { 1 } else { args.len() };
+        }
         while let Some(a) = arg(args, i) {
             match a {
                 Expr::Str { .. } => break,
@@ -547,9 +1052,19 @@ impl Engine<'_, '_> {
         let Ok(items) = pairs(args, i, f) else {
             return Ok(None);
         };
-        if items.is_empty() || groups.is_empty() {
+        if groups.is_empty() {
             return Ok(None);
         }
+        // (another expression than a measure reads the row, without a context of its own)
+        if added && !items.iter().all(|(_, e)| matches!(e, Expr::Column { .. })) {
+            return Ok(None);
+        }
+        let names: Vec<&str> = items.iter().map(|(n, _)| n.as_str()).collect();
+        let cond = match cond.map(|c| Kept::of(c, &names, 0)) {
+            Some(None) => return Ok(None),
+            Some(k) => k,
+            None => None,
+        };
         // every item one aggregation (`IGNORE` noted: it does not decide which rows stay)
         let mut direct = Vec::with_capacity(items.len());
         let mut ignored = Vec::with_capacity(items.len());
@@ -561,7 +1076,8 @@ impl Engine<'_, '_> {
                         None => return Ok(None),
                     }
                 }
-                other => (*other, false),
+                // (`ADDCOLUMNS` keeps the rows without a value)
+                other => (*other, added),
             };
             let Some(d) = self.direct_agg(e, s.env, 0) else {
                 return Ok(None);
@@ -625,16 +1141,43 @@ impl Engine<'_, '_> {
         let counted: Vec<usize> = (0..direct.len())
             .filter(|ii| !ignored.get(*ii).copied().unwrap_or(false))
             .collect();
+        // the first values of the first key alone, when there are many groups
+        let narrowed = match exact || rows_of.is_some() || groups.len() < 2 {
+            true => None,
+            false => {
+                let items: Vec<(Agg, ColId)> =
+                    counted.iter().filter_map(|ii| direct.get(*ii).copied()).collect();
+                self.narrowed_groups(n, &fc, &groups, &items, &keys, reads)?
+            }
+        };
+        let (narrowed, values_read) = narrowed.unzip();
+        let outer_fc = self.shadow.then(|| fc.child());
+        let fc = narrowed.unwrap_or(fc);
         // the groups and one value per group and item, as SUMMARIZECOLUMNS computes them
         let saved = std::mem::replace(&mut self.group_cols, groups.clone());
-        let saved_outer = self
-            .shadow
-            .then(|| std::mem::replace(&mut self.outer, fc.child()));
+        let saved_outer = outer_fc.map(|fc| std::mem::replace(&mut self.outer, fc));
         let computed = (|| -> Result<Option<Computed>, Fail> {
-            let combos = self.listing(!direct.is_empty(), |eng| {
-                eng.combos(&fc, &groups, super::Narrowed::Own)
-            })?;
-            self.prefetch_sums(&direct, &fc, &groups)?;
+            let values = counted.iter().filter_map(|ii| direct.get(*ii));
+            let values = values.map(|(agg, c)| super::storage::cells::CellItem::Agg(*agg, *c));
+            let behind = match counted.is_empty() {
+                true => None,
+                false => self.rows_behind(values, s.env, &fc, &groups),
+            };
+            let combos = match rows_of {
+                Some(t) => match self.rows_combos(t, &fc, &groups)? {
+                    Some(c) => c,
+                    None => return Ok(None),
+                },
+                None => self.listing(!direct.is_empty(), |eng| {
+                    eng.combos(&fc, &groups, super::Narrowed::Own, behind.as_deref())
+                })?,
+            };
+            // the context of a value: a row's own replaces the filters on its columns
+            let mut values_fc = fc.child();
+            if added {
+                self.remove_cols(&mut values_fc.filters, &groups.iter().copied().collect())?;
+            }
+            self.prefetch_sums(&direct, &values_fc, &groups)?;
             let nc = combos.len();
             // the values, the kept positions and the first key of every group
             let per = std::mem::size_of::<V>()
@@ -649,8 +1192,9 @@ impl Engine<'_, '_> {
                 width: cols.len(),
                 exact,
             };
+            let blocks = rows_of.is_none() && cond.is_none();
             // an exact cut keeps only its rows: block by block under a cap, whatever the room
-            if self.mem.on() && (exact || nc.saturating_mul(per) > self.mem.room()) {
+            if blocks && self.mem.on() && (exact || nc.saturating_mul(per) > self.mem.room()) {
                 // over what the query's cap leaves: block by block, keeping only candidates
                 return Ok(self.grouping_top_blocks(&pick, &combos, &fc)?.map(Computed::Done));
             }
@@ -665,7 +1209,7 @@ impl Engine<'_, '_> {
                 )?;
                 let mut plans = Vec::with_capacity(direct.len());
                 for (agg, c) in &direct {
-                    match self.vector_plan(*agg, *c, &fc, &groups)? {
+                    match self.vector_plan(*agg, *c, &values_fc, &groups)? {
                         Some(p) => plans.push(p),
                         None => return Ok(None),
                     }
@@ -676,7 +1220,7 @@ impl Engine<'_, '_> {
                 Ok(Some((plans, charge))) => Ok(Some(Computed::Whole(combos, plans, charge))),
                 Ok(None) => Ok(None),
                 // the values fit, not with the grouped scans that compute them: block by block
-                Err(_) if self.mem.refused > refused => {
+                Err(_) if self.mem.refused > refused && blocks => {
                     self.mem.refused = refused;
                     Ok(self.grouping_top_blocks(&pick, &combos, &fc)?.map(Computed::Done))
                 }
@@ -697,13 +1241,14 @@ impl Engine<'_, '_> {
             Some(Computed::Whole(c, p, ch)) => (c, p, ch),
         };
         let first = keys.first().copied();
+        let asked = (counted.as_slice(), cond.as_ref().map(|k| (k, self.lang)));
         let gdata = groups
             .iter()
             .map(|c| self.col(*c))
             .collect::<Result<Vec<_>, _>>()?;
         let group_value = |gi: usize, ci: usize| -> V {
             match (gdata.get(gi), combos.get(ci).and_then(|cb| cb.get(gi))) {
-                (Some(d), Some(code)) => d.values.get(*code as usize).map_or(V::Blank, V::of_cell),
+                (Some(d), Some(code)) => V::of_code(&d.values, *code),
                 _ => V::Blank,
             }
         };
@@ -715,32 +1260,45 @@ impl Engine<'_, '_> {
                 for _ in &plans {
                     self.tick(combos.len())?;
                 }
-                quick_top(&plans, &combos, &counted, ii, n, desc)
+                quick_top(&plans, &combos, asked, ii, n, desc).map(|(len, cands, k0)| (len, cands, Some(k0)))
             }
             _ => None,
         };
+        // by a grouping column: the kept groups are listed without building the values, and the
+        // candidates found by the values of the keys
+        let by_groups = match first {
+            Some((KeyAt::Group(_), _)) => {
+                self.tick(combos.len())?;
+                let kept = Quicks::new(&plans, &combos, asked, usize::MAX).kept();
+                kept.map(|kept| {
+                    let len = kept.len();
+                    let take = if n >= len as f64 { len } else { n as usize };
+                    (
+                        len,
+                        first_by_groups(self.lang, kept, &combos, &gdata, &keys, take),
+                    )
+                })
+            }
+            _ => None,
+        };
+        let mut turns = None;
         let (len, cands, k0, vectors) = match quick {
             Some((len, cands, k0)) => {
                 #[cfg(test)]
                 QUICK_TOPS.with(|c| c.set(c.get().saturating_add(1)));
-                (len, cands, Some(k0), None)
+                (len, cands, k0, None)
+            }
+            None if let Some((len, (cands, own))) = by_groups => {
+                #[cfg(test)]
+                QUICK_TOPS.with(|c| c.set(c.get().saturating_add(1)));
+                turns = own;
+                (len, cands, None, None)
             }
             None => {
                 // every group's values, as SUMMARIZECOLUMNS builds them
                 let mut vectors = Vec::with_capacity(plans.len());
                 for plan in &plans {
-                    vectors.push(self.vector_fill(plan, combos.len(), |i, pos, out| {
-                        let Some(combo) = combos.get(i) else {
-                            return false;
-                        };
-                        for (o, p) in out.iter_mut().zip(pos) {
-                            match combo.get(*p) {
-                                Some(x) => *o = *x,
-                                None => return false,
-                            }
-                        }
-                        true
-                    })?);
+                    vectors.push(self.plan_values(plan, &combos)?);
                 }
                 let item = |ii: usize, ci: usize| -> &V {
                     vectors
@@ -748,8 +1306,17 @@ impl Engine<'_, '_> {
                         .and_then(|v: &Vec<V>| v.get(ci))
                         .unwrap_or(&V::Blank)
                 };
+                let lang = self.lang;
+                let holds = |k: &Kept, ci: usize| k.holds(lang, &|ii: usize| item(ii, ci).clone());
+                // (a value that compares with no number: the rows are built, and the condition says why)
+                if let Some(k) = &cond
+                    && (0..combos.len()).any(|ci| holds(k, ci).is_none())
+                {
+                    return Ok(None);
+                }
                 let kept: Vec<u32> = (0..combos.len())
                     .filter(|ci| counted.is_empty() || counted.iter().any(|ii| !item(*ii, *ci).is_blank()))
+                    .filter(|ci| cond.as_ref().is_none_or(|k| holds(k, *ci) == Some(true)))
                     .filter_map(|ci| u32::try_from(ci).ok())
                     .collect();
                 let len = kept.len();
@@ -757,29 +1324,30 @@ impl Engine<'_, '_> {
                 let kept_at = |p: usize| kept.get(p).map_or(usize::MAX, |ci| *ci as usize);
                 // the first key once for every kept group: its `take`-th value bounds the
                 // candidates
-                let mut texts = None;
-                let key = match first {
-                    Some((KeyAt::Item(ii), _)) => TopKey::read(len, |p| item(ii, kept_at(p))),
-                    Some((KeyAt::Group(gi), desc)) => {
-                        let vals: Vec<V> = (0..len).map(|p| group_value(gi, kept_at(p))).collect();
-                        let at = |p: usize| vals.get(p).unwrap_or(&V::Blank);
-                        let key = TopKey::read(len, at);
-                        if key.is_none() {
-                            texts = first_texts(self.lang, len, take, desc, at);
-                        }
-                        key
+                let (cands, k0) = match first {
+                    Some((KeyAt::Item(ii), desc)) => {
+                        let key = TopKey::read(len, |p| item(ii, kept_at(p)));
+                        let at = match &key {
+                            Some(k) => k.candidates(take, desc),
+                            None => (0..len).collect(),
+                        };
+                        let cands = at.iter().filter_map(|p| kept.get(*p).copied()).collect();
+                        (cands, key.map(|k| k.at(&at)))
                     }
-                    None => None,
+                    Some((KeyAt::Group(gi), desc)) => {
+                        self.first_groups(&kept, &combos, gi, &gdata, take, desc)
+                    }
+                    None => (kept, None),
                 };
-                let at: Vec<usize> = match (&key, first) {
-                    (Some(k), Some((_, desc))) => k.candidates(take, desc),
-                    _ => texts.unwrap_or_else(|| (0..len).collect()),
-                };
-                let cands: Vec<u32> = at.iter().filter_map(|p| kept.get(*p).copied()).collect();
-                let k0 = key.map(|k| k.at(&at));
                 (len, cands, k0, Some(vectors))
             }
         };
+        // the first values of the first key have fewer groups than thought
+        if let Some(values) = values_read
+            && n > len as f64
+        {
+            return self.grouping_top(n, whole, keys_of, s, exact, reads.more(values, len, n));
+        }
         let take = if n >= len as f64 { len } else { n as usize };
         let cand = |j: usize| cands.get(j).map_or(usize::MAX, |ci| *ci as usize);
         // the items' values of the candidates, read from their scans when none was built
@@ -792,10 +1360,9 @@ impl Engine<'_, '_> {
         let mut vals: Vec<Vec<V>> = Vec::with_capacity(if read > 0 { nk } else { 0 });
         if read > 0 {
             for j in 0..nk {
-                let combo = combos.get(cand(j));
                 let mut r = Vec::with_capacity(plans.len());
                 for plan in &plans {
-                    let g = combo.and_then(|c| plan.group_of(c));
+                    let g = plan.group_at(&combos, cand(j));
                     r.push(self.plan_value(plan, g)?);
                 }
                 vals.push(r);
@@ -808,29 +1375,46 @@ impl Engine<'_, '_> {
                 None => vals.get(j).and_then(|r| r.get(ii)).unwrap_or(&V::Blank),
             }
         };
-        // every key of the candidates, then the exact selection among them
-        let mut mini: Vec<Vec<V>> = Vec::with_capacity(nk);
-        for j in 0..nk {
-            mini.push(
-                keys.iter()
-                    .map(|(at, _)| match at {
-                        KeyAt::Item(ii) => item_value(*ii, j).clone(),
-                        KeyAt::Group(gi) => group_value(*gi, cand(j)),
-                    })
-                    .collect(),
-            );
-        }
-        let blank = V::Blank;
+        // every key of the candidates, then the exact selection among them: a grouping column's by the
+        // order of its values, each compared once however many candidates have it
         let lang = self.lang;
+        // (the numbers the first key's texts were given sort as they do)
+        let by_turns = turns.is_some();
+        let k0 = k0.or_else(|| Some(TopKey::Int(turns.take()?.into_iter().map(|t| (0, t)).collect())));
+        let texts = self.texts_compared(nk, keys.len());
+        // (made when two candidates tie on the keys before it)
+        let made: Vec<OnceCell<(Option<TopKey>, Vec<V>)>> = keys.iter().map(|_| OnceCell::new()).collect();
+        let make = |at: &KeyAt| -> (Option<TopKey>, Vec<V>) {
+            match at {
+                KeyAt::Item(ii) => match TopKey::read(nk, |j| item_value(*ii, j)) {
+                    Some(key) => (Some(key), Vec::new()),
+                    None => (None, (0..nk).map(|j| item_value(*ii, j).clone()).collect()),
+                },
+                KeyAt::Group(gi) => {
+                    let code = |ci: &u32| combos.get(*ci as usize).and_then(|c| c.get(*gi)).copied();
+                    let codes: Vec<u32> = cands.iter().map(|ci| code(ci).unwrap_or(0)).collect();
+                    let many = gdata.get(*gi).filter(|_| nk > BLOCK);
+                    match many.and_then(|d| turns_by_code(lang, d, &codes)) {
+                        Some(key) => (Some(key), Vec::new()),
+                        None => (None, (0..nk).map(|j| group_value(*gi, cand(j))).collect()),
+                    }
+                }
+            }
+        };
+        let blank = V::Blank;
         let cmp = |a: usize, b: usize| -> Ordering {
-            for (k, (_, desc)) in keys.iter().enumerate() {
+            for (k, (at, desc)) in keys.iter().enumerate() {
                 let o = match (&k0, k) {
                     (Some(k0), 0) => k0.cmp_rows(a, b),
-                    _ => {
-                        let x = mini.get(a).and_then(|r| r.get(k)).unwrap_or(&blank);
-                        let y = mini.get(b).and_then(|r| r.get(k)).unwrap_or(&blank);
-                        sort_cmp(lang, x, y)
-                    }
+                    _ => match made.get(k).map(|m| m.get_or_init(|| make(at))) {
+                        Some((Some(key), _)) => key.cmp_rows(a, b),
+                        Some((None, v)) => texts.compare(
+                            k,
+                            (a, v.get(a).unwrap_or(&blank)),
+                            (b, v.get(b).unwrap_or(&blank)),
+                        ),
+                        None => Ordering::Equal,
+                    },
                 };
                 let o = if *desc { o.reverse() } else { o };
                 if o != Ordering::Equal {
@@ -839,7 +1423,27 @@ impl Engine<'_, '_> {
             }
             Ordering::Equal
         };
-        let picked = top_rows((0..nk).collect(), take, &cmp);
+        let desc: Vec<bool> = keys.iter().map(|(_, desc)| *desc).collect();
+        let picked = if few_to_order(nk, take) {
+            let first = match &k0 {
+                Some(TopKey::Int(t)) if by_turns => Some(t),
+                _ => None,
+            };
+            let mini: Vec<Vec<V>> = (0..nk)
+                .map(|j| {
+                    let value = |(k, (at, _)): (usize, &(KeyAt, bool))| match (first, at) {
+                        (Some(t), _) if k == 0 => t.get(j).map_or(V::Blank, |(_, t)| V::Num(*t as f64)),
+                        (_, KeyAt::Item(ii)) => item_value(*ii, j).clone(),
+                        (_, KeyAt::Group(gi)) => group_value(*gi, cand(j)),
+                    };
+                    keys.iter().enumerate().map(value).collect()
+                })
+                .collect();
+            let at = |j: usize, k: usize| mini.get(j).and_then(|r| r.get(k)).unwrap_or(&blank);
+            top_rows_by(lang, (0..nk).collect(), take, &desc, &at, &cmp)
+        } else {
+            top_rows((0..nk).collect(), take, &cmp)
+        };
         // only the kept rows are built
         let mut rows = Vec::with_capacity(picked.len());
         for j in picked {
@@ -1138,6 +1742,8 @@ impl Engine<'_, '_> {
 thread_local! {
     /// How many `TOPN`s the grouping path answered on this thread (tests check it runs).
     pub(super) static GROUPING_TOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many `SUMMARIZECOLUMNS` of composed measures made only their first rows.
+    pub(super) static FIRST_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many of them read their items' values from the scans without building them.
     pub(super) static QUICK_TOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the fewest rows of a share (instead of [`PAR_ROWS`]), so small data goes by shares.
@@ -1150,6 +1756,11 @@ thread_local! {
     pub(super) static TEST_RANGE_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(super) fn first_rows_hit() {
+    FIRST_ROWS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
 /// Groups of one range of [`Engine::grouping_top_ranges`] to start with: as many as fit in half
 /// of `room` at `per` bytes per group, at least one, at most every group (a range whose scan is
 /// then refused is halved).
@@ -1160,7 +1771,7 @@ fn range_len(room: usize, per: usize, groups: usize) -> usize {
 /// The value of grouping column `col` of combination `ci`.
 fn group_value(gdata: &[Arc<ColData>], combos: &Combos, col: usize, ci: usize) -> V {
     match (gdata.get(col), combos.get(ci).and_then(|cb| cb.get(col))) {
-        (Some(d), Some(code)) => d.values.get(*code as usize).map_or(V::Blank, V::of_cell),
+        (Some(d), Some(code)) => V::of_code(&d.values, *code),
         _ => V::Blank,
     }
 }
@@ -1456,10 +2067,14 @@ enum KeyAt {
 
 /// `ROLLUPADDISSUBTOTAL` and the other grouping modifiers (not filter tables).
 fn is_grouping_modifier(e: &Expr) -> bool {
-    matches!(e, Expr::Call { name, .. } if matches!(
+    matches!(e, Expr::Call { name, .. } if is_grouping_modifier_name(name))
+}
+
+pub(super) fn is_grouping_modifier_name(name: &str) -> bool {
+    matches!(
         name.to_ascii_uppercase().as_str(),
         "ROLLUPADDISSUBTOTAL" | "ROLLUPGROUP" | "NONVISUAL" | "ROLLUP"
-    ))
+    )
 }
 
 /// State saved by [`Engine::take_dynamic`].

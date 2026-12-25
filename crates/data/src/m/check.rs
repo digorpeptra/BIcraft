@@ -39,6 +39,22 @@ pub struct Reference {
     pub span: Option<(usize, usize)>,
 }
 
+/// A call of a name the expression does not define.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub function: Reference,
+    /// How many arguments it is given.
+    pub arguments: usize,
+}
+
+/// One parameter of a function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parameter {
+    pub name: String,
+    /// Its declared type (`text`, `number`…; `any` when it has none).
+    pub ty: &'static str,
+}
+
 /// What [`analyze`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Analysis {
@@ -46,6 +62,8 @@ pub struct Analysis {
     pub syntax: Option<SyntaxError>,
     /// Free names in source order, every occurrence.
     pub references: Vec<Reference>,
+    /// The calls of free names, in no set order.
+    pub calls: Vec<Call>,
     /// The variable names of the outermost `let` (Power Query's steps), in order.
     pub steps: Vec<String>,
     /// The kind of value the expression evaluates to when it can be told from its text without
@@ -53,6 +71,9 @@ pub struct Analysis {
     /// `Duration`, `List`, `Record`, `Function`), as Power BI Desktop names it in the
     /// `PBI_ResultType` annotation.
     pub result_type: Option<&'static str>,
+    /// The parameters, in order, when the expression's value is a function written in its text
+    /// (`result_type` is then `Function`).
+    pub parameters: Option<Vec<Parameter>>,
     /// The columns the query declares a date/time type for (typed `#table`,
     /// `Table.TransformColumnTypes`, typed `Table.AddColumn`), last declaration winning.
     pub date_kinds: Vec<(String, crate::DateKind)>,
@@ -148,6 +169,7 @@ fn analyze_here(expression: &str, limits: &Limits) -> Analysis {
     let at: HashMap<usize, &IdentAt> = idents.iter().map(|i| (key(&i.name), i)).collect();
     let Walked {
         mut references,
+        calls,
         texts,
         fields,
         names,
@@ -160,8 +182,21 @@ fn analyze_here(expression: &str, limits: &Limits) -> Analysis {
     Analysis {
         syntax: None,
         references,
+        calls,
         steps,
         result_type: result_type(&tree),
+        parameters: match result(&tree) {
+            Expr::Func(params, _) => Some(
+                params
+                    .iter()
+                    .map(|p| Parameter {
+                        name: p.name.to_string(),
+                        ty: p.ty.as_ref().map_or("any", |t| t.name()),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        },
         date_kinds: super::coltypes::date_kinds(&tree),
         texts,
         fields,
@@ -192,6 +227,7 @@ enum Work<'a> {
 #[derive(Default)]
 struct Walked {
     references: Vec<Reference>,
+    calls: Vec<Call>,
     texts: Vec<String>,
     fields: Vec<String>,
     names: Vec<String>,
@@ -278,18 +314,8 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
             Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => {}
             Expr::Ident(name) | Expr::Inclusive(name) => {
                 let inclusive = matches!(e, Expr::Inclusive(_));
-                let bound = scope
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| **s == **name && (inclusive || !hidden.contains(&i)));
-                if !bound {
-                    let pos = at.get(&key(name));
-                    found.references.push(Reference {
-                        name: name.to_string(),
-                        line: pos.map(|p| p.line),
-                        column: pos.map(|p| p.column),
-                        span: pos.map(|p| (p.start, p.end)),
-                    });
+                if !bound(&scope, &hidden, name, inclusive) {
+                    found.references.push(reference(name, at));
                 }
             }
             Expr::Let(bindings, body) => {
@@ -319,6 +345,14 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
                 stack.push(Work::Expr(c));
             }
             Expr::Call(f, args) => {
+                if let Expr::Ident(name) = &**f
+                    && !bound(&scope, &hidden, name, false)
+                {
+                    found.calls.push(Call {
+                        function: reference(name, at),
+                        arguments: args.len(),
+                    });
+                }
                 for a in args.iter().rev() {
                     stack.push(Work::Expr(a));
                 }
@@ -376,6 +410,24 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
     found
 }
 
+/// Whether `name` is a name of `scope`, the `hidden` entries left out unless `inclusive`.
+fn bound(scope: &[Rc<str>], hidden: &[usize], name: &Rc<str>, inclusive: bool) -> bool {
+    scope
+        .iter()
+        .enumerate()
+        .any(|(i, s)| **s == **name && (inclusive || !hidden.contains(&i)))
+}
+
+fn reference(name: &Rc<str>, at: &HashMap<usize, &IdentAt>) -> Reference {
+    let pos = at.get(&key(name));
+    Reference {
+        name: name.to_string(),
+        line: pos.map(|p| p.line),
+        column: pos.map(|p| p.column),
+        span: pos.map(|p| (p.start, p.end)),
+    }
+}
+
 /// Pushes the initializers of `bindings` (scope entries from `base` on) to be visited in source
 /// order, each one that names its own binding with that binding hidden from plain references
 /// (a plain `x` in `[x = x]` reads the enclosing scope, as in the evaluator and Power BI Desktop).
@@ -391,10 +443,9 @@ fn push_initializers<'a>(stack: &mut Vec<Work<'a>>, bindings: &'a [(Rc<str>, Rc<
     }
 }
 
-/// The value kind of `e` when its text tells it.
-fn result_type(e: &Expr) -> Option<&'static str> {
-    let mut e = e;
-    // Follow `let … in Step` to the step's expression (a bounded number of times).
+/// The expression `e`'s value is written as: `let … in Step` followed to the step's expression (a
+/// bounded number of times), metadata left out.
+fn result(mut e: &Expr) -> &Expr {
     for _ in 0..64 {
         match e {
             Expr::Let(bindings, body) => {
@@ -408,6 +459,12 @@ fn result_type(e: &Expr) -> Option<&'static str> {
             _ => break,
         }
     }
+    e
+}
+
+/// The value kind of `e` when its text tells it.
+fn result_type(e: &Expr) -> Option<&'static str> {
+    let e = result(e);
     Some(match e {
         Expr::Const(Value::Text(_)) => "Text",
         Expr::Const(Value::Number(_)) => "Number",

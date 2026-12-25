@@ -348,3 +348,32 @@ fn every_option_is_found_by_its_own_label_and_drawn_on_its_page() {
         steps(&mut h, 2);
     }
 }
+
+/// The Network page opens the form of the network's proxy, and is there again once the form closes; the
+/// password is neither shown nor kept in the window's history.
+#[test]
+fn the_network_page_opens_the_proxys_form() {
+    let mut h = app("en-US");
+    crate::options_dialog::open(h.state_mut(), Page::Network);
+    steps(&mut h, 3);
+    h.get_by_label("Set the proxy…").click();
+    steps(&mut h, 4);
+    let form = h.state().form.as_ref().map(|f| f.id);
+    assert_eq!(form, Some("source.proxy"));
+    h.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Password");
+    // (refused before anything is kept: an address with a user name in it)
+    let params =
+        json!({"address": "http://jane@proxy.example.test:1", "user": "jane", "password": "hunter2"});
+    let call = crate::actions::Call {
+        id: "source.proxy",
+        params,
+    };
+    h.state_mut().run(call, crate::app::Then::Nothing);
+    let sent = &h.state().sent;
+    assert_eq!(sent.last().map(|c| c.id), Some("source.proxy"));
+    assert!(sent.iter().all(|c| !c.params.to_string().contains("hunter2")));
+    h.key_press(Key::Escape);
+    steps(&mut h, 4);
+    assert!(h.state().form.is_none());
+    assert_eq!(page(&h), Some(Page::Network));
+}

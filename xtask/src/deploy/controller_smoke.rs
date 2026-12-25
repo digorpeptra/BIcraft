@@ -15,7 +15,10 @@
 //!    volume: `open_file` and the DAX query again);
 //! 8. a declarative workspace (`kubectl apply`) with `reclaimPolicy: Delete`; both deleted, the
 //!    retained volume stays, the other goes;
-//! 9. always (unless `--keep`): the cluster, the images and the build cache removed.
+//! 9. two controllers and read replicas ([`several`]): one leads; a workspace with two read
+//!    replicas serves its reader from them; the leader killed (SIGKILL), then stopped, another takes
+//!    over and the workspace's pods stay;
+//! 10. always (unless `--keep`): the cluster, the images and the build cache removed.
 
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
@@ -748,10 +751,197 @@ fn flow(
          retained PVC bws-sales-data {kept}, PVC bws-scratch-data deleted",
         v["volume"]
     ));
+    let cluster = Cluster {
+        ctx: &ctx,
+        k: &k,
+        k_quiet: &k_quiet,
+        probe: &probe,
+    };
+    several(&cluster, chart, &values_s, &svc, &viewer)?;
     let panics: Vec<String> = lrx.try_iter().filter(|l| l.contains("panicked")).collect();
     if !panics.is_empty() {
         return Err(format!("the controller panicked: {panics:?}"));
     }
+    Ok(())
+}
+
+/// A pod of this name that fetches a URL with a header: whether it could, and the answer.
+type Probe<'a> = dyn Fn(&str, &str, Option<&str>) -> Result<(bool, String), String> + 'a;
+
+/// What a part of the smoke test drives the cluster with.
+struct Cluster<'a> {
+    ctx: &'a str,
+    k: &'a dyn Fn(&[&str]) -> Result<String, String>,
+    k_quiet: &'a dyn Fn(&[&str]) -> Option<String>,
+    probe: &'a Probe<'a>,
+}
+
+/// Two controllers, one leader, and a workspace with two read replicas (docs/kubernetes.md).
+fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) -> Result<(), String> {
+    let Cluster {
+        ctx,
+        k,
+        k_quiet,
+        probe,
+    } = *c;
+    let mut args = vec![
+        "--kube-context",
+        ctx,
+        "upgrade",
+        RELEASE,
+        chart,
+        "-n",
+        NAMESPACE,
+        "-f",
+        values,
+    ];
+    // kind's pod range; no idle stop while this part waits
+    for v in [
+        "controller.replicas=2",
+        "workspaces.gatewayTrustedCidrs={10.244.0.0/16}",
+        "workspaces.pod.viewerLogins=true",
+        "workspaces.defaultIdleTimeoutSeconds=0",
+        // three pods of one workspace on one small node
+        "workspaces.classes.tiny.cpuRequest=100m",
+    ] {
+        args.extend(["--set", v]);
+    }
+    tool("helm", &args)?;
+    let controllers = "app.kubernetes.io/name=bicraft-controller";
+    // who holds the lease (a pod's name, `_`, digits of its process), once that pod is the only
+    // Ready one
+    let leader = |not: &str| -> Option<String> {
+        let holder = k_quiet(&["get", "lease", svc, "-o", "jsonpath={.spec.holderIdentity}"])
+            .filter(|h| !h.is_empty() && h != not)?;
+        let ready = k_quiet(&[
+            "get",
+            "pods",
+            "-l",
+            controllers,
+            "-o",
+            "jsonpath={range .items[?(@.status.containerStatuses[0].ready==true)]}{.metadata.name}{\" \"}{end}",
+        ])?;
+        (Some(ready.trim()) == holder.split('_').next()).then_some(holder)
+    };
+    let (first, _) = wait_until(Duration::from_secs(90), "a leading controller", || leader(""))?;
+    step(&format!(
+        "two controllers: {first} holds the lease and is the only one Ready"
+    ));
+
+    let object = json!({"apiVersion": "bicraft.dev/v1alpha1", "kind": "BicraftWorkspace", "metadata": {"name": "shared"},
+        "spec": {"grants": ["token:agent"], "readers": ["token:viewer"], "readReplicas": 2,
+                 "volume": {"reclaimPolicy": "Delete"}}});
+    let scratch = bicraft_env::scratch::Scratch::new("shared-workspace").map_err(|e| e.to_string())?;
+    let file = scratch.path().join("workspace.json");
+    std::fs::write(&file, object.to_string()).map_err(|e| e.to_string())?;
+    k(&["apply", "-f", &file.to_string_lossy()])?;
+    wait_until(Duration::from_secs(30), "the workspace's objects", || {
+        k_quiet(&["get", "deploy", "bwr-shared", "-o", "name"]).filter(|s| !s.is_empty())
+    })?;
+    let read = |name: &str| -> Result<(), String> {
+        let bearer = format!("Authorization: Bearer {viewer}");
+        let url = format!("http://{svc}:7878/w/shared/files/");
+        // the probe gives up before a workspace has woken: once more
+        for n in 0..8 {
+            if probe(&format!("{name}-{n}"), &url, Some(&bearer))?.0 {
+                return Ok(());
+            }
+        }
+        Err(format!("{name}: the reader is not served"))
+    };
+    read("probe-wake")?;
+    wait_until(Duration::from_secs(120), "two read replicas", || {
+        k_quiet(&[
+            "get",
+            "bws",
+            "shared",
+            "-o",
+            "jsonpath={.status.readyReadReplicas}",
+        ])
+        .filter(|n| n == "2")
+    })?;
+    let pods = || -> Result<String, String> {
+        k(&[
+            "get",
+            "pods",
+            "-l",
+            "bicraft.dev/workspace=shared",
+            "--sort-by=.metadata.name",
+            "-o",
+            "jsonpath={range .items[*]}{.metadata.uid}/{.status.containerStatuses[0].restartCount}{\" \"}{end}",
+        ])
+    };
+    let before = pods()?;
+    step("a workspace with readReplicas 2: its pod and two read-only ones Ready on one ReadWriteOnce volume");
+
+    // killed (its process, started again, may be the next to lead), then stopped in order: another leads, the workspace's pods are the same
+    let node = format!("{}-control-plane", ctx.trim_start_matches("kind-"));
+    let mut gone = first;
+    for how in ["killed", "stopped"] {
+        let pod = gone.split('_').next().unwrap_or_default().to_owned();
+        if how == "killed" {
+            // on the node: deleting a pod, even by force, lets it stop in order
+            let kill = format!(
+                "kill -9 $(crictl inspect --output go-template --template '{{{{.info.pid}}}}' \
+                 $(crictl ps -q --label io.kubernetes.pod.name={pod}))"
+            );
+            tool("docker", &["exec", &node, "sh", "-c", &kill])?;
+        } else {
+            k(&["delete", "pod", pod.as_str(), "--wait=false"])?;
+        }
+        let (next, took) = wait_until(Duration::from_secs(60), "another controller to lead", || {
+            leader(&gone)
+        })?;
+        read(&format!("probe-{how}"))?;
+        if pods()? != before {
+            return Err(format!(
+                "a take-over restarted the workspace's pods: {before} -> {}",
+                pods()?
+            ));
+        }
+        step(&format!(
+            "leader {how}: {next} leads after {:.0} s, the reader is served, the workspace's pods are the same",
+            took.as_secs_f64()
+        ));
+        gone = next;
+    }
+    // where the reader went: after the first take-over the replicas were there to be found
+    let logs = k(&["logs", "-l", "app.kubernetes.io/instance=bwr-shared", "--tail=-1"])?;
+    if !logs.contains("\"route\":\"files\"") {
+        return Err(format!("the reader never reached a read replica: {logs}"));
+    }
+    k(&[
+        "patch",
+        "bws",
+        "shared",
+        "--type=merge",
+        "-p",
+        r#"{"spec":{"readReplicas":0}}"#,
+    ])?;
+    wait_until(Duration::from_secs(90), "no read replica left", || {
+        k_quiet(&[
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/instance=bwr-shared",
+            "-o",
+            "name",
+        ])
+        .filter(|p| p.is_empty())
+    })?;
+    k(&["delete", "bws", "shared"])?;
+    wait_until(Duration::from_secs(90), "the garbage collector", || {
+        k_quiet(&[
+            "get",
+            "deploy,svc,networkpolicy",
+            "-l",
+            "bicraft.dev/workspace=shared",
+            "-o",
+            "name",
+        ])
+        .filter(|p| p.is_empty())
+    })?;
+    step("the reader was served by a read replica; readReplicas 0 removes the pods, deletion the rest");
     Ok(())
 }
 

@@ -1,0 +1,5 @@
+Meter,Site,Use,Area,Subscribed kW
+M-001,Pool,Lighting,480,12
+M-002,Town hall,Heating,,36
+M-003,Pool,Pumps,250,18
+M-004,Pool,,,12

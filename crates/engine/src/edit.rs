@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::commands::model;
 use crate::dax_rename::{DaxChange, dependants, refusal, rename_in_model};
-use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
+use crate::params::{allow, change_str, force, opt_bool, opt_str, opt_text, str_param};
 use crate::refs::{ModelChange, apply_change};
 use crate::rename_refs::{NameChange, follow as follow_names};
 
@@ -66,7 +66,7 @@ pub(crate) struct Edit {
     /// Non-DAX warnings.
     pub(crate) notes: Vec<String>,
     /// What the edit means for report bindings.
-    report_change: Option<ModelChange>,
+    pub(crate) report_change: Option<ModelChange>,
     /// A rename (or measure move) to carry into the report-level measures' DAX: the object
     /// (named as before the edit) and what happens to it.
     report_dax: Option<(ObjectRef, DaxChange)>,
@@ -181,10 +181,21 @@ fn apply_boxed(s: &mut Session, params: &Value, f: EditFn<'_>) -> Result<Value, 
     // With auto date/time on, a new date column gets its hidden date table (G106).
     let auto_date = crate::auto_date::follow(current, &mut next);
     edit.notes.extend(auto_date);
+    crate::twin_names::check(current, &next)?;
+    if let Some(r) = s.report.as_ref()
+        && let Some(name) = crate::report_measures::name_taken(r, current, &next)
+    {
+        return Err(format!(
+            "the report has a measure of its own named `{name}`; pick another name, or remove that \
+             one first (report_measure.remove)"
+        ));
+    }
     // Translations of objects the edit removed go with them (M10.4).
     let translations_dropped = crate::translations::drop_dangling(&mut next);
     // So do their perspective memberships.
     let perspective_entries_dropped = crate::perspectives::drop_dangling(&mut next);
+    // And what else names them (calendars, the columns a role hides, …).
+    let references_dropped = crate::remove_refs::drop_dangling(current, &mut next);
 
     let mut diagnostics = Vec::new();
     let mut errors = Vec::new();
@@ -318,6 +329,9 @@ fn apply_boxed(s: &mut Session, params: &Value, f: EditFn<'_>) -> Result<Value, 
     out.insert("diagnostics".into(), json!(diagnostics));
     if !translations_dropped.is_empty() {
         out.insert("translations_dropped".into(), json!(translations_dropped));
+    }
+    if !references_dropped.is_empty() {
+        out.insert("references_dropped".into(), json!(references_dropped));
     }
     if !perspective_entries_dropped.is_empty() {
         out.insert(
@@ -535,22 +549,50 @@ fn check_removal(s: &Session, p: &Value, what: &str, target: &ObjectRef) -> Resu
 // Names and helpers
 // ---------------------------------------------------------------------------------------------
 
+/// `name` as a message shows it: control characters escaped, a long one cut.
+pub(crate) fn shown_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().take(40) {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if name.chars().nth(40).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Refuses a name of more than `max` characters.
+pub(crate) fn check_name_length(kind: &str, name: &str, max: usize) -> Result<(), String> {
+    match name.chars().count() {
+        n if n > max => Err(format!(
+            "{kind} name `{}` has {n} characters; the most is {max}",
+            shown_name(name)
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn check_name(kind: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(format!("{kind} name must not be empty"));
     }
     if name.trim() != name {
         return Err(format!(
-            "{kind} name `{name}` must not start or end with whitespace"
+            "{kind} name `{}` must not start or end with whitespace",
+            shown_name(name)
         ));
     }
     if name.chars().any(char::is_control) {
-        return Err(format!("{kind} name must not contain control characters"));
+        return Err(format!(
+            "{kind} name `{}` must not contain control characters (a line break, a tab)",
+            shown_name(name)
+        ));
     }
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(format!("{kind} name is longer than {MAX_NAME_CHARS} characters"));
-    }
-    Ok(())
+    check_name_length(kind, name, MAX_NAME_CHARS)
 }
 
 /// A table name as messages and report field references show it: `Sales` or `'Order Lines'`.
@@ -580,7 +622,7 @@ pub(crate) fn table_index(m: &SemanticModel, name: &str) -> Result<usize, String
     m.tables
         .iter()
         .position(|t| t.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| format!("no table named `{name}`"))
+        .ok_or_else(|| crate::not_found::table(m, name))
 }
 
 pub(crate) fn table_at(m: &mut SemanticModel, i: usize) -> Result<&mut Table, String> {
@@ -608,7 +650,7 @@ fn column_index(t: &Table, name: &str) -> Result<usize, String> {
             t.name
         ));
     }
-    Err(format!("table `{}` has no column `{name}`", t.name))
+    Err(crate::not_found::column(t, name))
 }
 
 /// `(table index, measure index)` of a measure anywhere in the model.
@@ -622,7 +664,7 @@ pub(crate) fn measure_position(m: &SemanticModel, name: &str) -> Result<(usize, 
                 .position(|x| x.name.eq_ignore_ascii_case(name))
                 .map(|mi| (ti, mi))
         })
-        .ok_or_else(|| format!("no measure named `{name}`"))
+        .ok_or_else(|| crate::not_found::measure(m, name))
 }
 
 /// A measure name must be unique in the model and differ from every column of its table.
@@ -960,7 +1002,7 @@ pub(crate) fn table_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["name", "description", "hidden", "partition", "force"])?;
     let name = str_param(p, "name")?.to_string();
     check_name("table", &name)?;
-    let description = opt_str(p, "description")?.map(str::to_string);
+    let description = opt_text(p, "description")?.map(str::to_string);
     let hidden = opt_bool(p, "hidden")?.unwrap_or(false);
     let partition = match p.get("partition") {
         None | Some(Value::Null) => None,
@@ -1085,6 +1127,15 @@ pub(crate) fn table_rename(s: &mut Session, p: &Value) -> Result<Value, String> 
         );
         let t = table_at(m, i)?;
         let old = std::mem::replace(&mut t.name, new_name.to_string());
+        // what a refresh policy polls reads the table's query by its name
+        let _ = crate::refresh_policy::each_text::<()>(t, |what, text| {
+            if what == crate::refresh_policy::POLLING
+                && let Some((new, _)) = crate::partition::rewrite(text, &old, new_name)
+            {
+                *text = new;
+            }
+            Ok(())
+        });
         let followed = if old == new_name {
             Vec::new()
         } else {
@@ -1152,7 +1203,7 @@ pub(crate) fn table_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         && date.row_label.is_none()
     {
         return Err(
-            "table.set needs at least one of `description`, `hidden`, `data_category`, `key_column`,              `row_label`"
+            "table.set needs at least one of `description`, `hidden`, `data_category`, `key_column`, `row_label`"
                 .into(),
         );
     }
@@ -1230,10 +1281,10 @@ pub(crate) fn column_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             Some(_) => None,
             None => Some(source_column.unwrap_or(name).to_string()),
         },
-        format_string: opt_str(p, "format_string")?.map(str::to_string),
-        display_folder: opt_str(p, "display_folder")?.map(str::to_string),
+        format_string: opt_text(p, "format_string")?.map(str::to_string),
+        display_folder: opt_text(p, "display_folder")?.map(str::to_string),
         summarize_by,
-        description: opt_str(p, "description")?.map(str::to_string),
+        description: opt_text(p, "description")?.map(str::to_string),
         lineage_tag: Some(new_guid()),
         is_hidden: opt_bool(p, "hidden")?.unwrap_or(false),
         ..Default::default()
@@ -1517,6 +1568,12 @@ pub(crate) fn remove_column_in(
     let column = t.columns.remove(ci);
     if let (Some(e), Some(p)) = (&rewritten, t.partitions.first_mut()) {
         p.expression = Some(e.clone());
+        // which names them as the model does, whatever its first expression called them
+        for c in &mut t.columns {
+            if c.extra.get("type").and_then(Value::as_str) == Some("calculatedTableColumn") {
+                c.source_column = Some(format!("[{}]", c.name));
+            }
+        }
     }
     let table_name = t.name.clone();
     for other in &mut t.columns {
@@ -1569,9 +1626,9 @@ pub(crate) fn measure_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let measure = Measure {
         name: name.to_string(),
         expression: expression.to_string(),
-        format_string: opt_str(p, "format_string")?.map(str::to_string),
-        display_folder: opt_str(p, "display_folder")?.map(str::to_string),
-        description: opt_str(p, "description")?.map(str::to_string),
+        format_string: opt_text(p, "format_string")?.map(str::to_string),
+        display_folder: opt_text(p, "display_folder")?.map(str::to_string),
+        description: opt_text(p, "description")?.map(str::to_string),
         lineage_tag: Some(new_guid()),
         is_hidden: opt_bool(p, "hidden")?.unwrap_or(false),
         ..Default::default()
@@ -1845,7 +1902,9 @@ pub(crate) fn measure_move(s: &mut Session, p: &Value) -> Result<Value, String> 
             &x.expression,
             Some(&t.name),
         );
-        t.measures.push(x);
+        // one already there keeps its place
+        let at = if ti == target { mi } else { t.measures.len() };
+        t.measures.insert(at, x);
         Ok(edit)
     })
 }
@@ -1911,7 +1970,7 @@ pub(crate) fn relationship_remove(s: &mut Session, p: &Value) -> Result<Value, S
                 .relationships
                 .iter()
                 .position(|r| r.name.eq_ignore_ascii_case(n))
-                .ok_or_else(|| format!("no relationship named `{n}`"))?,
+                .ok_or_else(|| crate::not_found::relationship(n))?,
             (None, Some(f), Some(t)) => {
                 let (ft, fc) = parse_column_ref(f)?;
                 let (tt, tc) = parse_column_ref(t)?;
@@ -1960,7 +2019,7 @@ fn role_index(m: &SemanticModel, name: &str) -> Result<usize, String> {
     m.roles
         .iter()
         .position(|r| r.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| format!("no role named `{name}`"))
+        .ok_or_else(|| crate::not_found::role(m, name))
 }
 
 pub(crate) fn role_add(s: &mut Session, p: &Value) -> Result<Value, String> {

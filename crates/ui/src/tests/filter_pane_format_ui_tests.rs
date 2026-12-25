@@ -109,10 +109,10 @@ fn the_format_tab_formats_the_filters_pane_with_nothing_selected() {
 fn the_page_cards_speak_french() {
     let mut h = open_in("fr-FR");
     h.get_by_label("Mettre en forme la page");
-    click(&mut h, "Volet Filtre");
-    h.get_by_label("Volet Filtre Couleur de police et d'icône");
-    h.get_by_label("Volet Filtre Taille du texte du titre");
-    click(&mut h, "Volet Filtre Bordure");
+    click(&mut h, "Volet Filtres");
+    h.get_by_label("Volet Filtres Couleur de police et d'icône");
+    h.get_by_label("Volet Filtres Taille du texte du titre");
+    click(&mut h, "Volet Filtres Bordure");
     assert_eq!(format(&h)["pane"]["border"], true);
     click(&mut h, "Cartes de filtre");
     h.get_by_label("Cartes de filtre Appliquer les paramètres à");

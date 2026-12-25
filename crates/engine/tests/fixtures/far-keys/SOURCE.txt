@@ -1,0 +1,7 @@
+offsets.pbix is written by BIcraft itself (0.14.0, before G652's correction of 2026-12-24) from our own
+synthetic tables, written in the queries: Dim, 60 keys 8,191 apart from 1, and Fact, 400 rows whose key is
+the ((row x 7) mod 60)-th of them and whose Qty is row mod 13, with a relationship between the two.
+
+Its Fact[Key] is stored as offsets from its smallest value and the relationship's index has an entry for each
+number up to the largest: the form later releases replace by a dictionary. A release that writes it no more
+still has to open it, so the file cannot be made again by the current code.

@@ -32,6 +32,8 @@ pub const REPORT_SETTINGS: &str = "report.settings";
 pub const MODEL_SET: &str = "model.set";
 pub const QUERY_REDUCTION: &str = "report.query_reduction";
 pub const FIREWALL: &str = "source.firewall";
+/// The command the Network page opens the form of.
+pub const NETWORK_PROXY: &str = "source.proxy";
 
 /// Type scale (docs/design.md §3): the dialog's title is `Heading`, a page title and a section
 /// heading are semibold, the rest `Body` and `Small`.
@@ -42,11 +44,13 @@ const BODY_PT: f32 = 13.0;
 const SMALL_PT: f32 = 12.0;
 /// The dialog's largest size; it shrinks with the window.
 const MAX_W: f32 = 980.0;
-const MAX_H: f32 = 800.0;
+const MAX_H: f32 = 828.0;
 const MIN_W: f32 = 560.0;
-const MIN_H: f32 = 420.0;
+const MIN_H: f32 = 320.0;
 /// The page list's width, its rows' height and the header's and footer's heights.
 const NAV_W: f32 = 236.0;
+/// A page narrower than this may not hold its lists.
+const PAGE_NARROW: f32 = 520.0;
 const ROW_H: f32 = 26.0;
 const HEAD_H: f32 = 46.0;
 const FOOT_H: f32 = 52.0;
@@ -95,6 +99,7 @@ pub enum Page {
     RScripting,
     PythonScripting,
     Security,
+    Network,
     GlobalPrivacy,
     GlobalRegional,
     Updates,
@@ -114,13 +119,14 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 22] = [
+    pub const ALL: [Page; 23] = [
         Page::GlobalDataLoad,
         Page::PowerQueryEditor,
         Page::DirectQuery,
         Page::RScripting,
         Page::PythonScripting,
         Page::Security,
+        Page::Network,
         Page::GlobalPrivacy,
         Page::GlobalRegional,
         Page::Updates,
@@ -165,6 +171,7 @@ impl Page {
             Page::RScripting => ("R scripting", "Scripts R"),
             Page::PythonScripting => ("Python scripting", "Scripts Python"),
             Page::Security => ("Security", "Sécurité"),
+            Page::Network => ("Network", "Réseau"),
             Page::GlobalPrivacy | Page::FilePrivacy => ("Privacy", "Confidentialité"),
             Page::GlobalRegional | Page::FileRegional => ("Regional settings", "Paramètres régionaux"),
             Page::Updates => ("Updates", "Mises à jour"),
@@ -281,6 +288,8 @@ pub enum Control {
     FirewallAsk,
     /// Opens the Data source settings dialog.
     SourceSettings,
+    /// Opens the form of the network's proxy.
+    NetworkProxy,
     /// A paragraph of the section (searched with the section's options).
     Text,
     /// One of Desktop's options BIcraft does not apply; the helper text says why.
@@ -359,13 +368,14 @@ const SLICERS: EnFr = ("Slicers", "Segments");
 const FILTERS: EnFr = ("Filters", "Filtres");
 const PERSISTENT: EnFr = ("Persistent filters", "Filtres persistants");
 const VISUALS: EnFr = ("Visual options", "Options des visuels");
-const EXPORT: EnFr = ("Export data", "Exporter des données");
+const EXPORT: EnFr = ("Export data", "Exporter les données");
 const FILTERING: EnFr = ("Filtering experience", "Expérience de filtrage");
 const DRILLTHROUGH: EnFr = ("Cross-report drillthrough", "Extraction entre rapports");
 const PERSONALIZE: EnFr = ("Personalize visuals", "Personnaliser les visuels");
 const DEVELOP: EnFr = ("Develop a visual", "Développer un visuel");
 const TOOLTIPS: EnFr = ("Tooltips", "Info-bulles");
 const FIELDS: EnFr = ("Field names and parameters", "Noms et paramètres de champ");
+const PROXY: EnFr = ("Proxy", "Proxy");
 const SERVICE: EnFr = ("Power BI service", "Service Power BI");
 const VIEWER: EnFr = ("What BIcraft applies", "Ce que BIcraft applique");
 
@@ -501,6 +511,24 @@ pub const ITEMS: &[Item] = &[
             "ces options concernent les composants de Power BI Desktop ; BIcraft n'a pas de réglage pour elles.",
         ),
     ),
+    text(
+        P::Network,
+        PROXY,
+        (
+            "Web pages, web services, storage and sign-ins go through this proxy. Databases are reached directly.",
+            "Les pages web, les services web, le stockage et les connexions passent par ce proxy. Les bases de données sont jointes directement.",
+        ),
+    ),
+    it(
+        P::Network,
+        PROXY,
+        ("Set the proxy…", "Définir le proxy…"),
+        Some((
+            "Without a choice here, BIcraft follows the variables HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY. The password is kept with your sign-ins.",
+            "Sans choix ici, BIcraft suit les variables HTTPS_PROXY, HTTP_PROXY, ALL_PROXY et NO_PROXY. Le mot de passe est gardé avec vos connexions.",
+        )),
+        Control::NetworkProxy,
+    ),
     note(
         P::GlobalPrivacy,
         PRIVACY_LEVELS,
@@ -621,7 +649,7 @@ pub const ITEMS: &[Item] = &[
         ),
         (
             "BIcraft's Save As dialog asks for the folder each time.",
-            "la boîte Enregistrer sous de BIcraft demande le dossier à chaque fois.",
+            "la boîte de dialogue Enregistrer sous de BIcraft demande le dossier à chaque fois.",
         ),
     ),
     note(
@@ -1492,6 +1520,10 @@ enum Out {
 
 /// Draws the dialog while it is open; OK applies the changes, Cancel and Escape drop them.
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    // the proxy's form, opened from here, is alone until it closes
+    if app.form.is_some() {
+        return;
+    }
     let Some(mut d) = app.cmd.options.take() else {
         return;
     };
@@ -1535,6 +1567,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let area = ctx.content_rect();
     let w = (area.width() - 48.0).clamp(MIN_W, MAX_W);
     let h = (area.height() - 64.0).clamp(MIN_H, MAX_H);
+    let nav_w = NAV_W.min(w * 0.36);
     let mut open_sources = false;
     let title = l.t("Options", "Options");
     egui::Window::new(title)
@@ -1566,7 +1599,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let body_h = (h - HEAD_H - FOOT_H).max(120.0);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(NAV_W);
+                    ui.set_width(nav_w);
                     ui.set_height(body_h);
                     nav(ui, &mut d, l, &t, &results, has_doc, now, body_h);
                 });
@@ -1805,11 +1838,17 @@ fn page(
     let no_report =
         matches!(pg, Page::ReportSettings | Page::QueryReduction) && !snap(app).is_some_and(has_report);
     ui.add_space(4.0);
-    egui::ScrollArea::vertical()
+    // in a narrow window what cannot wrap scrolls sideways
+    let w = ui.available_width();
+    let narrow = w < PAGE_NARROW;
+    egui::ScrollArea::new([narrow, true])
         .id_salt(("bicraft-options-page", pg))
         .auto_shrink([false, false])
         .max_height((h - 36.0).max(60.0))
         .show(ui, |ui| {
+            if narrow {
+                ui.set_max_width(w - 12.0);
+            }
             ui.spacing_mut().item_spacing.y = 6.0;
             if no_report {
                 dim(
@@ -2099,6 +2138,15 @@ fn item_ui(
             let r = crate::panes::reason(r, l, &can);
             if r.clicked() {
                 *open_sources = true;
+            }
+            Some(r)
+        }
+        Control::NetworkProxy => {
+            let can = crate::ribbon::state(app, NETWORK_PROXY);
+            let r = ui.add_enabled(can.is_ok(), egui::Button::new(label));
+            let r = crate::panes::reason(r, l, &can);
+            if r.clicked() {
+                crate::form::open(app, NETWORK_PROXY, json!({}));
             }
             Some(r)
         }

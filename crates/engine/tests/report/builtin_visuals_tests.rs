@@ -487,8 +487,8 @@ fn every_bicraft_visual_exports_and_imports_back() {
     );
     assert_eq!(out["count"], 17, "{out}");
     assert_eq!(s.revision, revision);
-    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/report/powerbi-visuals-api/schema.capabilities.json");
+    let schema_path =
+        std::path::Path::new(crate::ENGINE).join("tests/report/powerbi-visuals-api/schema.capabilities.json");
     let schema: Value = serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
     for f in out["files"].as_array().unwrap() {
         let (guid, version) = (f["guid"].as_str().unwrap(), f["version"].as_str().unwrap());

@@ -367,6 +367,39 @@ fn refresh_reads_the_source_again() {
     assert_eq!(count(&server), 2);
 }
 
+/// The checks of the Problems pane run after each edit: they read the rows the session holds, never a
+/// DirectQuery table's from its source.
+#[test]
+fn the_checks_of_a_model_ask_the_source_nothing() {
+    let dir = TempDir::new("engine-dq-checks");
+    let server = FakeServer::start(account());
+    let (mut s, _, _) = project(&dir, &server);
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Orders", "name": "In the west",
+               "expression": "CALCULATE(COUNTROWS(Orders), Orders[REGION] = \"West\")"}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Region", "csv": "Region\nNorth\nSouth\n"}),
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Orders[REGION]", "to": "Region[Region]"}),
+    );
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    let before = server.statements();
+    let found = run(&mut s, "model.analyze", json!({}));
+    assert_eq!(server.statements(), before, "{found}");
+}
+
 #[test]
 fn hostile_settings_are_errors() {
     let mut s = Session::new();

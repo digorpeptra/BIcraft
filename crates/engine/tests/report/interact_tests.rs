@@ -157,8 +157,12 @@ fn slicer_clicks_follow_desktop_and_never_touch_the_report() {
         visual_json(&snap, &slicer)["slicer"]["selected"],
         json!(["Wheels"])
     );
-    // the slicer is not filtered by its own selection (the all-blank row is dropped)
-    assert_eq!(rows_of(&snap, &slicer).len(), 2);
+    // the slicer is not filtered by its own selection; its blank item is the sales of Kite, which has
+    // no product row (`VALUES`, docs/interaction-oracle.md rule 3)
+    assert_eq!(
+        rows_of(&snap, &slicer),
+        vec![json!([null]), json!(["Toys"]), json!(["Wheels"])]
+    );
     // Ctrl+click adds an item; a plain click on another one replaces the selection
     act(
         &mut s,
@@ -1158,16 +1162,20 @@ fn set_strict_single(s: &mut Session, visual: &str) {
     });
 }
 
-/// Stores `Product[Category] = value` as visual `visual`'s selection (what Desktop saves).
-fn store_category(s: &mut Session, visual: &str, value: &str) {
-    let (name, value) = (visual.to_string(), value.to_string());
+/// Stores `Product[Category] = value` (`None`: the blank item) as visual `visual`'s selection (what
+/// Desktop saves).
+fn store_category(s: &mut Session, visual: &str, value: Option<&str>) {
+    let (name, value) = (
+        visual.to_string(),
+        value.map_or("null".to_string(), |v| format!("'{v}'")),
+    );
     edit(s, |r| {
         for p in &mut r.pages {
             for v in &mut p.visuals {
                 if v.name == name {
                     let f = json!({"Version": 2, "From": [{"Name": "p", "Entity": "Product", "Type": 0}],
                         "Where": [{"Condition": {"In": {"Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "p"}}, "Property": "Category"}}],
-                                                         "Values": [[{"Literal": {"Value": format!("'{value}'")}}]]}}}]});
+                                                         "Values": [[{"Literal": {"Value": value}}]]}}}]});
                     let o = v.visual_extra.entry("objects".to_string()).or_insert(json!({}));
                     o["general"] = json!([{"properties": {"filter": {"filter": f}}}]);
                 }
@@ -1296,10 +1304,14 @@ fn a_saved_selection_wins_over_single_selects_first_item() {
         .find(|x| Some(*x) != items[0][0].as_str())
         .unwrap()
         .to_string();
-    store_category(&mut s, &slicer, &saved);
+    store_category(&mut s, &slicer, Some(&saved));
     let snap = s.snapshot();
     assert_eq!(visual_json(&snap, &slicer)["slicer"]["selected"], json!([saved]));
-    let want = if saved == "Wheels" { 1150.5 } else { 5.0 };
+    let want = if saved == "Wheels" {
+        json!(1150.5)
+    } else {
+        json!(5)
+    };
     assert_eq!(rows_of(&snap, &card), vec![json!([want])]);
     assert_ne!(rows_of(&snap, &card), first_total);
 }
@@ -1397,9 +1409,9 @@ fn single_selects_first_item_is_drawn_selected() {
         }
         set_strict_single(&mut s, &slicer);
         assert_eq!(visual_json(&s.snapshot(), &slicer)["slicer"]["mode"], style);
-        let first = rows(&s, &slicer)[0][0].as_str().unwrap().to_string();
+        let first = rows(&s, &slicer)[0][0].clone();
         let automatic = render(&s, page);
-        store_category(&mut s, &slicer, &first);
+        store_category(&mut s, &slicer, first.as_str());
         let saved = render(&s, page);
         if automatic != saved {
             not_drawn.push(style);

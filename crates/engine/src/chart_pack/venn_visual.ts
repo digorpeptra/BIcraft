@@ -6,11 +6,12 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { Look, color as colorOf } from "./runtime/style";
-import { MAX_ROWS, layoutVenn } from "./venn";
+import { layoutVenn } from "./venn";
+import { MAX_ROWS } from "./runtime/cuts";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, dropdown, group, number, toggle } from "./runtime/formatting";
@@ -46,6 +47,7 @@ export class Visual extends PackVisual implements IVisual {
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
+            names: namesOfColumns(this.cols),
             options: {
                 // no colour set: the layout takes the look's
                 color1: objectValue(dv, "sets", "color1", ""),
@@ -58,6 +60,8 @@ export class Visual extends PackVisual implements IVisual {
                 emptyDotColor: objectValue(dv, "sets", "emptyDotColor", ""),
                 showCounts: objectValue(dv, "labels", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Top"),
+                legendTitleShow: objectValue(dv, "legend", "showTitle", false),
+                legendTitle: objectValue(dv, "legend", "titleText", ""),
                 // unset: the look's text size, as report.render draws it
                 fontSize: objectValue(dv, "labels", "fontSize", NaN),
             },
@@ -138,7 +142,7 @@ export class Visual extends PackVisual implements IVisual {
                 number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", 12 + k.value - 10), 8, 24),
             ]),
         ]);
-        const legend = card("legend", L("Legend"), [group("legend_group", L("Legend"), [this.legendPositionRow()])]);
+        const legend = card("legend", L("Legend"), [group("legend_group", L("Legend"), [...this.legendRows()])]);
         return this.pane([sets, labels, legend]) as any;
     }
 }

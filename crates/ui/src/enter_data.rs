@@ -25,12 +25,13 @@ pub const MAX_ROWS: usize = 3000;
 pub const MAX_COLUMNS: usize = 200;
 
 /// The column types offered: (command value, English, French). `auto`: detected on Load.
-pub const TYPES: [(&str, &str, &str); 8] = [
+pub const TYPES: [(&str, &str, &str); 9] = [
     ("auto", "Detect", "Détecter"),
     ("text", "Text", "Texte"),
     ("whole", "Whole number", "Nombre entier"),
     ("number", "Decimal number", "Nombre décimal"),
     ("fixed", "Fixed decimal number", "Nombre décimal fixe"),
+    ("percentage", "Percentage", "Pourcentage"),
     ("date", "Date", "Date"),
     ("datetime", "Date/Time", "Date/Heure"),
     ("logical", "True/False", "Vrai/Faux"),
@@ -403,7 +404,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(760.0);
+            widgets::dialog_width(ui, 760.0);
             widgets::dialog_body(ui, "bicraft-enter-data-body", |ui| {
                 body(ui, &mut g, l, &t, &mut acts)
             });

@@ -63,6 +63,23 @@ pub(crate) fn filetime_iso(ticks: i64) -> Option<String> {
     })
 }
 
+/// The FILETIME value of a UTC time as [`filetime_iso`] writes it, whole seconds; `None` for another text.
+pub(crate) fn iso_filetime(iso: &str) -> Option<i64> {
+    let number = |r: std::ops::Range<usize>| iso.get(r).and_then(|x| x.parse::<u32>().ok()).map(i64::from);
+    let [y, mo, d, h, mi, s] = [0..4, 5..7, 8..10, 11..13, 14..16, 17..19].map(number);
+    let days = bicraft_locale::calendar::days_from_civil(y?, mo?, d?);
+    if !iso.ends_with('Z') || bicraft_locale::calendar::civil_from_days(days) != (y?, mo?, d?) {
+        return None;
+    }
+    let of_day = h?
+        .checked_mul(3600)?
+        .checked_add(mi?.checked_mul(60)?)?
+        .checked_add(s?)?;
+    let secs = days.checked_mul(86_400)?.checked_add(of_day)?;
+    secs.checked_add(FILETIME_UNIX_OFFSET_SECS)?
+        .checked_mul(TICKS_PER_SECOND)
+}
+
 /// Days from 1601-01-01 (the FILETIME epoch) to 1899-12-30 (the DAX date serial 0).
 const FILETIME_SERIAL_OFFSET_DAYS: f64 = 109_205.0;
 /// FILETIME ticks per day.
@@ -182,6 +199,13 @@ impl RefreshInfo {
         self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
     }
 
+    /// When each table's rows were read, `{table: time}`: its oldest partition's.
+    pub fn read_at(&self) -> Value {
+        let oldest = |t: &TableRefresh| time(t.partitions.iter().filter_map(|p| p.refreshed).min());
+        let tables = self.tables.iter();
+        Value::Object(tables.map(|t| (t.name.clone(), oldest(t))).collect())
+    }
+
     /// The model-level block: last refresh (latest partition), partitions not ready, times.
     pub fn json(&self) -> Value {
         let parts = || self.tables.iter().flat_map(|t| t.partitions.iter());
@@ -292,15 +316,21 @@ pub(crate) fn load(s: &Session) -> Option<Arc<RefreshInfo>> {
 fn read(s: &Session) -> Result<Option<RefreshInfo>, String> {
     let none = |_: &bicraft_abf::FileEntry| false;
     let limits = bicraft_pbix::DataModelLimits::default();
-    let (source, files) = match &s.source {
+    let (source, sqlitedb) = match &s.source {
         Some(Source::Package { package, .. }) => {
             let Some(part) = package.get(bicraft_pbix::DATA_MODEL) else {
                 return Ok(None);
             };
-            (
-                "DataModel",
-                bicraft_pbix::storage::read_part(part, &none, &limits).map_err(|e| e.to_string())?,
-            )
+            // of a large part, only the blocks that hold the metadata are decompressed
+            let sqlitedb = match crate::preview::open_ranged(part) {
+                Some((_, sqlitedb)) => sqlitedb,
+                None => {
+                    bicraft_pbix::storage::read_part(part, &none, &limits)
+                        .map_err(|e| e.to_string())?
+                        .sqlitedb
+                }
+            };
+            ("DataModel", sqlitedb)
         }
         Some(Source::Project { .. }) => {
             let Some(path) = crate::cache_abf::path(s)? else {
@@ -308,12 +338,14 @@ fn read(s: &Session) -> Result<Option<RefreshInfo>, String> {
             };
             (
                 crate::cache_abf::label(s),
-                bicraft_pbix::storage::read_file(&path, &none, &limits).map_err(|e| e.to_string())?,
+                bicraft_pbix::storage::read_file(&path, &none, &limits)
+                    .map_err(|e| e.to_string())?
+                    .sqlitedb,
             )
         }
         _ => return Ok(None),
     };
-    let db = bicraft_sqlite::Database::from_bytes(&files.sqlitedb).map_err(|e| e.to_string())?;
+    let db = bicraft_sqlite::Database::from_bytes(&sqlitedb).map_err(|e| e.to_string())?;
     let mut info = from_db(&db)?;
     info.source = source;
     Ok(Some(info))

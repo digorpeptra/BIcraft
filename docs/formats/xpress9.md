@@ -121,6 +121,13 @@ A faithful port of the ESE source decodes Desktop's `DataModel` and produces str
 | `Balanced` | One encoder per chunk, started fresh (block indices from 0, MTF offsets reset), then *primed*: the 256 KiB of input before the chunk are loaded into its window and hash chains without being encoded, so matches can reach back into earlier chunks. Chunks run on up to 8 threads; afterwards each block's index (header word 6) is rewritten to continue the count and its header CRC recomputed. | A different but valid single session: the decoder has the earlier chunks in its history, and every block header carries its own MTF state. About as small as `Exact` |
 | `Fast` (default) | `Balanced` with the lookup depth capped at 1, which also selects upstream's 2^12-entry hash table | 2.5–4% larger than `Exact`; 5–10× faster per thread than `Balanced` |
 
+`Fast` looks for no matches where they are few (G736, 2026-12-24): packed ids and distinct numbers, most of a large
+backup, hold next to none. The chunk is read by pieces of 32 KiB. When the matches of a piece saved less than one bit
+in 50 over literals, the next piece is written as literals, Huffman coded as before; two after the next such piece,
+then four, eight at most. A piece is searched all the same when four bytes come again in more than one place out of 32
+of two samples of 1 KiB. Parts of 37 to 94 MB grow by 0.01 to 0.06 %, and compressing them takes about two thirds of
+the time. `Balanced` and `Exact` are as they were.
+
 All modes are deterministic: the output depends only on the input and the plan, not on the
 thread count, the scheduling or the platform (checked on Windows and WSL with the same hashes).
 Priming is a BIcraft addition to the encoder (`Encoder::prime`); the format is unchanged.
@@ -139,6 +146,24 @@ Checks:
   than 2 MiB, and blocks encoded independently within one session.
 - Single-threaded parts of 113, 578 and 845 MB of ABF load in the engine's `ImageLoad`
   ([`vertipaq-large.md`](vertipaq-large.md)); question 3 is settled for the loader (Desktop itself was checked up to 5.5 MB of ABF, §6.2).
+
+### 6.1.1 Writing a new version over the stored one (G438, 2026-12-24)
+
+`recompress_datamodel(old, info, new, same, until)` (`crates/xpress9/src/enc_reuse.rs`) writes the same single-threaded
+layout from the stored part `old` and the ranges of the backup that hold the same bytes at the same place:
+
+- A block carries its Huffman tables and its match state, so it decodes to the same bytes wherever those its
+  matches reach, at most a window (4 MiB) back within its session, are the same. A stored chunk is copied when it covers
+  exactly one chunk of the new part, its blocks have the plan's window, MTF and match lengths, and neither it nor the
+  window before it changed. Its blocks get the new part's session signature (word 5), index (word 6) and header CRC (word 7).
+- The other chunks are compressed in `Fast` mode; each is decoded again after the bytes before it and compared.
+- For a part written in `Fast` mode the result is byte for byte what `compress_datamodel` writes from the whole.
+  A part of Desktop's (one session whose chunks reach back a window, or one session a thread) gives one session that
+  mixes its blocks with ours. The reference decoder reads it; Desktop has not opened such a file yet.
+- The new backup may be read by ranges: neither version is held.
+
+Checks: `a_new_version_copies_what_did_not_change`, `chunks_of_other_writers_are_copied_into_one_session` and
+`a_stored_part_that_changed_is_an_error` (`crates/xpress9/tests/datamodel_writer.rs`).
 
 ### 6.2 What the loader accepts (G17, 2026-10-15)
 
@@ -260,7 +285,13 @@ the rest left compressed.
   bytes it was copied from, in its own job or in earlier ones, which are decoded in their turn and
   followed in the same way (in steps of 64 bytes). A match reads earlier bytes than it writes, so
   one walk back is enough. The matches found are then copied, first to last.
-- Decoded jobs are kept, up to 32 MiB, with the matches not copied yet.
+- Decoded jobs are kept with the matches not copied yet: those decoded ahead until they are read, then up to 32 MiB, 16 of them in jobs that hardly compress. A
+  range is given as the pieces of the jobs it is in (`Pieces`), without a copy.
+- A thread decodes two jobs at once (2026-12-24, `decode_beside`), where their blocks hardly compress (seven bits a byte or
+  more): the literals of both, up to eight bytes each from one filled bit buffer, in one loop, until either meets a
+  match. One block is a chain of dependent reads, the place of a codeword following from the length of the one before; two
+  keep more of the processor busy. On one thread of a cloud machine, 124 MB of packed columns: 244 to 306 MB/s; on
+  its four, 662 to 730 (medians of three runs).
 - Anything the fast decoder does not read is an error here: the caller decompresses the whole part.
 - The compressed bytes come from a `PartSource`, in memory or in the package file: opening reads the
   chunk envelopes and block headers, decoding a job the bytes of its blocks, whose headers must be those

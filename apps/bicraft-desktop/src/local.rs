@@ -1,6 +1,7 @@
 //! A local file or project: an engine session on the worker thread, as `bicraft-cli view` runs it
 //! (`apps/bicraft-cli/src/view_cmd.rs`): the page shown is published as soon as its visuals have
-//! their data, then the other pages, the files are watched ([`bicraft_engine::watch`]) and re-read when they change,
+//! their data, then the other pages, the files are watched ([`bicraft_engine::watch`]), and what another
+//! program changes in them comes in beside the unsaved edits (`file.take_changes`, [`outside`]),
 //! clicks run as `view.interact` on the session (reader state only), and the window's buttons run
 //! engine commands on it ([`Request::Command`]: pages, Save, Save As, Export). A command that
 //! moves the session to another file (Save As, a new project) moves the watcher with it.
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_engine::watch::{POLL, Watcher, data_pending, visuals_waiting};
 use bicraft_engine::{RecoveryConfig, Session, SnapshotLimits, Source, UiLanguage};
@@ -17,6 +18,7 @@ use bicraft_env::timings;
 use serde_json::json;
 
 use bicraft_ui::app::with_path;
+use bicraft_ui::other_program::Outside;
 use bicraft_ui::source::{Link, Loaded, Request, Update};
 
 /// The longest a snapshot computes the shown page's visuals before it is sent with those that are
@@ -105,15 +107,96 @@ fn open(session: &mut Session, path: &Path, link: &Link) {
     link.send(Update::Status(format!("{}…", path.display())));
     let shown = path.display().to_string();
     timings::mark("file.open starts");
-    let opened = session.execute("file.open", &json!({"path": path}));
+    let mut params = json!({"path": path});
+    // read again: the data goes on coming from where the user said
+    let given = [
+        ("data_root", &session.data_root),
+        ("cache_abf", &session.cache_abf),
+    ];
+    if let Some(o) = params.as_object_mut()
+        && session_path(session).as_deref() == Some(path)
+    {
+        let there = |p: &&PathBuf| p.exists();
+        let kept = given
+            .iter()
+            .filter_map(|(k, p)| Some((*k, p.as_ref().filter(there)?)));
+        o.extend(kept.map(|(k, p)| (k.to_string(), json!(p))));
+    }
+    let opened = session.execute("file.open", &params);
     timings::mark("file.open done");
     match opened {
-        Ok(_) => {
-            if let Some(why) = &session.report_error {
-                link.send(Update::Error(with_path(&shown, why)));
-            }
-        }
+        Ok(_) => link.send(match &session.report_error {
+            Some(why) => Update::Error(with_path(&shown, why)),
+            None => Update::Read,
+        }),
         Err(e) => link.send(Update::Error(with_path(&shown, &e))),
+    }
+}
+
+/// When the file another program changed is read again after it did not read, a client still writing it or
+/// holding it: sooner first, [`Retry::MOST`] times at most.
+#[derive(Default)]
+struct Retry {
+    at: Option<Instant>,
+    done: u32,
+}
+
+impl Retry {
+    const FIRST: Duration = Duration::from_millis(500);
+    const MOST: u32 = 7;
+
+    fn due(&self) -> bool {
+        self.at.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// The file did not read: once more later.
+    fn failed(&mut self) {
+        let wait = Self::FIRST.saturating_mul(1 << self.done.min(Self::MOST));
+        self.at = (self.done < Self::MOST)
+            .then(|| Instant::now().checked_add(wait))
+            .flatten();
+        self.done = self.done.saturating_add(1);
+    }
+}
+
+/// Another program changed the files of `path`: what changed comes into the session, and the window is
+/// told; a file imported into a model of its own is read again as long as that model was not edited
+/// (`untouched`). Answers what to tell once the session is shown, `None` when nothing changed.
+fn outside(
+    session: &mut Session,
+    path: &Path,
+    untouched: bool,
+    retry: &mut Retry,
+    link: &Link,
+) -> Option<Option<Update>> {
+    if !session.follows_its_file() {
+        *retry = Retry::default();
+        return untouched.then(|| {
+            open(session, path, link);
+            None
+        });
+    }
+    match session.execute("file.take_changes", &json!({})) {
+        Ok(v) => {
+            *retry = Retry::default();
+            link.send(Update::Read);
+            let edits = session.dirty || session.report_dirty;
+            (v.get("changed") == Some(&json!(true))).then(|| Some(Update::Outside(Outside::In { edits })))
+        }
+        Err(e) if bicraft_engine::is_clash(&e) => {
+            *retry = Retry::default();
+            link.send(Update::Read);
+            link.send(Update::Outside(Outside::Clash(e)));
+            None
+        }
+        Err(e) => {
+            // said once: the tries after it say the same
+            if retry.done == 0 {
+                link.send(Update::Error(e));
+            }
+            retry.failed();
+            None
+        }
     }
 }
 
@@ -131,11 +214,13 @@ pub fn create(
     dir: &Path,
     name: &str,
     template: Option<&Path>,
+    lang: &str,
 ) -> Result<PathBuf, String> {
     let target = dir.join(format!("{name}.pbip"));
     match template {
         None => {
-            session.execute("project.new", &json!({"dir": dir, "name": name}))?;
+            let c = bicraft_ui::actions::project_new(&dir.to_string_lossy(), name, lang);
+            session.execute(c.id, &c.params)?;
         }
         Some(t) => {
             session.execute(
@@ -237,6 +322,11 @@ fn recover(session: &mut Session, id: &str, link: &Link) {
 fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
     let mut session = Session::new();
     session.ui_language = UiLanguage::parse(lang).unwrap_or_default();
+    // a test's own folder, not the user's: a slow load kept there would answer the next test
+    #[cfg(test)]
+    if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
+        session.set_table_cache(dir.join("kept-tables"));
+    }
     // unsaved edits are journaled in the per-user recovery folder (docs/recovery.md)
     session.set_recovery(journal);
     // the window's Cancel stops a running DAX query before the queue reaches `dax.cancel`
@@ -248,10 +338,11 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
         told.store(true, Ordering::SeqCst);
         say(Update::Loading(table.to_string()));
     });
+    let mut watcher = Watcher::new(&path, &session);
     match &start {
         Start::New((dir, name, template)) => {
             link.send(Update::Status(format!("{}…", path.display())));
-            match create(&mut session, dir, name, template.as_deref()) {
+            match create(&mut session, dir, name, template.as_deref(), lang) {
                 Ok(p) => path = p,
                 Err(e) => link.send(Update::Error(with_path(&path.display().to_string(), &e))),
             }
@@ -276,15 +367,25 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     let mut seq = 0u64;
     let mut left = publish_opened(&session, &mut seq, link);
     link.send(Update::Status(String::new()));
-    let mut watcher = Watcher::new(&path, &session);
+    match start {
+        Start::Open => watcher.reloaded(&path, &session),
+        _ => watcher = Watcher::new(&path, &session),
+    }
     let mut pause = Duration::ZERO;
+    let mut retry = Retry::default();
+    // the revision the last read of the file left
+    let mut read = session.revision;
     loop {
         if loading.swap(false, Ordering::SeqCst) {
             link.send(Update::Status(String::new()));
         }
         // the window's requests go first; with none, what is left to publish does not wait
-        let wait = if left.is_some() { pause } else { POLL };
-        match link.requests.recv_timeout(wait) {
+        let wait = if left.is_some() { pause } else { watcher.wait() };
+        let asked = link.requests.recv_timeout(wait);
+        if asked.is_ok() {
+            watcher.used();
+        }
+        match asked {
             Ok(Request::Interact(action)) => {
                 let r = session.execute("view.interact", &action);
                 link.cancel.store(false, Ordering::SeqCst);
@@ -304,7 +405,11 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                 if let Some(p) = session_path(&session) {
                     path = p;
                 }
-                if result.is_ok() && (id.starts_with("file.") || id.starts_with("project.")) {
+                // (a read, as `file.inspect`, leaves what other programs changed to be noticed)
+                if result.is_ok()
+                    && session.revision != before
+                    && (id.starts_with("file.") || id.starts_with("project."))
+                {
                     watcher = Watcher::new(&path, &session);
                 }
                 // read-only commands change nothing: no new snapshot, no new render
@@ -329,19 +434,32 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                 left = publish(&session, Part::Shown, &mut seq, link);
             }
             Ok(Request::Reload) => {
+                watcher.reading();
+                retry = Retry::default();
                 open(&mut session, &path, link);
+                read = session.revision;
                 left = publish_opened(&session, &mut seq, link);
                 watcher.reloaded(&path, &session);
                 link.send(Update::Status(String::new()));
             }
-            Ok(Request::Changed) => {}
+            Ok(Request::Changed | Request::Shown(_)) => {}
             Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                if watcher.poll() {
-                    open(&mut session, &path, link);
-                    left = publish_opened(&session, &mut seq, link);
+                let changed = watcher.poll();
+                if changed {
+                    retry = Retry::default();
+                }
+                if changed || retry.due() {
+                    let untouched = session.revision == read;
+                    if let Some(tell) = outside(&mut session, &path, untouched, &mut retry, link) {
+                        left = publish_opened(&session, &mut seq, link);
+                        link.send(Update::Status(String::new()));
+                        if let Some(tell) = tell {
+                            link.send(tell);
+                        }
+                    }
+                    read = if untouched { session.revision } else { read };
                     watcher.reloaded(&path, &session);
-                    link.send(Update::Status(String::new()));
                 } else if let Some(l) = left {
                     let next = publish(&session, l.part, &mut seq, link);
                     // a visual that stays without data is asked for again, but not in a tight loop

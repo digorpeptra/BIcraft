@@ -86,6 +86,24 @@ fn result_types() {
 }
 
 #[test]
+fn a_functions_parameters_are_read_through_its_steps() {
+    let p = |s: &str| {
+        let read = analyze(s, &Limits::default()).parameters;
+        read.map(|v| v.into_iter().map(|p| (p.name, p.ty)).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        p("(price as nullable number, optional rate) => price * rate"),
+        Some(vec![("price".to_string(), "number"), ("rate".to_string(), "any")])
+    );
+    assert_eq!(
+        p("let Source = (x) => let y = x in y in Source"),
+        Some(vec![("x".to_string(), "any")])
+    );
+    assert_eq!(p("() => 1"), Some(Vec::new()));
+    assert_eq!(p("let f = (x) => x in f(1)"), None);
+}
+
+#[test]
 fn library_names() {
     assert_eq!(library_name("Table.SelectRows"), LibraryName::Evaluated);
     assert_eq!(library_name("Databricks.Catalogs"), LibraryName::Connector);
@@ -162,4 +180,23 @@ fn date_kinds_come_from_typed_tables_type_changes_and_added_columns() {
         [k("d", DateTime)]
     );
     assert!(kinds("let a = 1 in a").is_empty());
+}
+
+/// The calls of names the expression does not define, with how many arguments each gets.
+#[test]
+fn calls_of_free_names_are_counted() {
+    let src =
+        "let f = (x) => x, T = Table.FirstN(Source, 5) in {f(1, 2), Text.Upper(), T, [g = 1, h = g(2)]}";
+    let a = analyze(src, &Limits::default());
+    assert_eq!(a.syntax, None);
+    let mut calls: Vec<(&str, usize)> = a
+        .calls
+        .iter()
+        .map(|c| (c.function.name.as_str(), c.arguments))
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, [("Table.FirstN", 2), ("Text.Upper", 0)]);
+    let upper = a.calls.iter().find(|c| c.function.name == "Text.Upper").unwrap();
+    let (start, end) = upper.function.span.unwrap();
+    assert_eq!(&src[start..end], "Text.Upper");
 }

@@ -45,18 +45,24 @@
 //!   columns are in one table and the order is theirs: the groups are found in that order a batch
 //!   at a time and the general evaluator computes only those, until the first rows are made or
 //!   the export's time budget runs out (the rows made are written, with a warning; G142).
-//! - CSV is UTF-8 with a byte order mark, CRLF lines, RFC 4180 quoting; a text value starting
-//!   with `=`, `+`, `-` or `@` gets a leading `'` so a spreadsheet does not run it as a formula.
+//! - CSV is UTF-8 with a byte order mark, CRLF lines, RFC 4180 quoting; a text (a value or a
+//!   column's name) starting as a formula does (`cellformat::starts_formula`) gets a leading `'` so a
+//!   spreadsheet does not run it, in a number whose format string writes such a text too.
 //!   Its values are written as Power BI Desktop 2.160 writes them (`docs/formats/export-data.md`):
 //!   `true` / `false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format
 //!   string, a number with a format string formatted by it without digit-group separators (in
 //!   `format_culture`, default the model's culture), one without as its exact text with a `.`.
 //! - XLSX is a minimal SpreadsheetML workbook (ECMA-376: one sheet, inline strings, dates as
-//!   serial numbers with a date format) written through `bicraft-opc`.
+//!   serial numbers) written through `bicraft-opc`. A number or a date is shown by its format
+//!   string (`bicraft_locale::cellformat`). What a spreadsheet's numbers would change is text: a
+//!   date before March 1900, a whole number of more than 15 digits.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use bicraft_locale::cellformat::{unrun, without_bare_point};
+use bicraft_render::chart_pack::gauge::scale_commas;
 use bicraft_report::Report;
 use serde_json::{Value, json};
 
@@ -87,6 +93,11 @@ fn csv_rows() -> usize {
 pub(crate) const XLSX_ROWS: usize = 150_000;
 /// Most columns written.
 const MAX_COLUMNS: usize = 1_000;
+/// Most columns of a worksheet, most characters (UTF-16 units) of a cell and most digits of a number
+/// (Microsoft Support, "Excel specifications and limits", as LibreOffice's: 16,384 columns).
+const SHEET_COLUMNS: usize = 16_384;
+const CELL_TEXT: usize = 32_767;
+const CELL_DIGITS: usize = 15;
 
 /// What a report lets its readers export (`settings.exportDataMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,7 +343,14 @@ pub(crate) fn export_data_on(
         Format::Csv => csv_rows(),
         Format::Xlsx => XLSX_ROWS,
     };
-    let d = crate::preview::export_rows(s, data_report, page, v, underlying, limit);
+    let (d, hidden) = shown_only(crate::preview::export_rows(
+        s,
+        data_report,
+        page,
+        v,
+        underlying,
+        limit,
+    ));
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         let why = d
             .get("reason")
@@ -360,11 +378,21 @@ pub(crate) fn export_data_on(
     let mut cols: Vec<Col> = columns.iter().map(|c| Col::of(c)).collect();
     // each column's format string: a CSV file writes formatted numbers as Desktop does
     let model = s.model.as_ref();
-    for (c, f) in cols
-        .iter_mut()
-        .zip(crate::preview::export_fields(s, v, underlying))
-    {
-        c.format = model.and_then(|m| format_of(m, &f.field));
+    let mut exported = v.clone();
+    exported.fields = crate::preview::export_fields(s, v, underlying);
+    // (what the visual hides, a calculation's input, is not exported)
+    let mut kept = hidden.iter().map(|h| !h);
+    exported.fields.retain(|_| kept.next().unwrap_or(true));
+    let names = crate::snapshot::shown_names(s, &exported);
+    for (c, (f, name)) in cols.iter_mut().zip(exported.fields.iter().zip(names)) {
+        // (the visual's own format of the field, a percentage of the total: with the data)
+        if c.format.is_none() {
+            c.format = model.and_then(|m| format_of(m, &f.field));
+        }
+        // (a percentage of the total is named after it)
+        if let Some(name) = name.filter(|_| f.show_as.is_none()) {
+            c.name = name;
+        }
     }
     let loc = culture.unwrap_or_else(|| {
         model
@@ -372,29 +400,66 @@ pub(crate) fn export_data_on(
             .and_then(bicraft_locale::Locale::find)
             .unwrap_or_else(bicraft_locale::Locale::en_us)
     });
-    // the role of each exported column: the visual's fields, in the order export_rows keeps
-    let mut roles: Vec<(&bicraft_report::FieldRef, &str)> = Vec::new();
-    for f in &v.fields {
-        if bicraft_report::query::sparkline(&f.field).is_none() && !roles.iter().any(|r| *r.0 == f.field) {
-            roles.push((&f.field, f.role.as_str()));
-        }
-    }
-    let roles: Vec<&str> = roles.into_iter().map(|r| r.1).collect();
+    // the role of each exported column
+    let roles: Vec<&str> = exported
+        .fields
+        .iter()
+        .map(|f| {
+            let bound = v.fields.iter().find(|b| b.field == f.field);
+            bound.map_or("Values", |b| b.role.as_str())
+        })
+        .collect();
     let applied = crate::preview::applied_filters(s, data_report, page, v);
     let note = (!applied.is_empty()).then(|| format!("Applied filters: {}", applied.join("; ")));
     let note = note.as_deref();
-    let mut truncated = truncated;
     let crossed = layout && v.visual_type.as_deref() == Some("pivotTable") && roles.contains(&"Columns");
+    let rtl = crate::direction::visual_rtl(v, page, model.and_then(|m| m.culture.as_deref()));
+    let own = |r: usize, c: usize| crate::preview::own_format(&d, r, c);
+    // the columns of a cross table left out, and the texts cut to what a cell holds
+    let (mut left_out, mut cut) = (0, 0);
+    // the rows of a cross table left out: written and in all
+    let mut cells_past = None;
     let bytes = match format {
-        Format::Csv => csv(&cols, rows, loc, &|r, c| crate::preview::own_format(&d, r, c)).into_bytes(),
+        Format::Csv => csv(&cols, rows, loc, &own).into_bytes(),
         Format::Xlsx if crossed => {
-            let grid = cross_table(&cols, &roles, rows);
-            truncated |= grid.truncated;
-            xlsx(note, &grid.head, &grid.cols, &grid.rows, &grid.merges, truncated)?
+            let order = AxisOrder {
+                rows: axis_order(s, data_report, page, v, "Rows"),
+                columns: axis_order(s, data_report, page, v, "Columns"),
+            };
+            let grid = cross_table(&cols, &roles, rows, &order, loc, &own);
+            if grid.truncated {
+                cells_past = Some((grid.rows.len(), grid.all));
+            }
+            left_out = grid.left_out;
+            let book = xlsx(&Sheet {
+                note,
+                head: &grid.head,
+                cols: &grid.cols,
+                rows: &grid.rows,
+                merges: &grid.merges,
+                truncated: truncated || grid.truncated,
+                rtl,
+                loc,
+                own: &|r, c| grid.formats.get(&(r, c)).copied(),
+            })?;
+            cut = book.cut;
+            book.bytes
         }
         Format::Xlsx => {
             let head = vec![cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
-            xlsx(note, &head, &cols, rows, &[], truncated)?
+            let book = xlsx(&Sheet {
+                note,
+                head: &head,
+                cols: &cols,
+                rows,
+                merges: &[],
+                truncated,
+                rtl,
+                loc,
+                own: &own,
+            })?;
+            cut = book.cut;
+            book.bytes
         }
     };
     let mut r = json!({
@@ -407,7 +472,7 @@ pub(crate) fn export_data_on(
         "rows": rows.len(),
         "total_rows": total,
         "limit": limit,
-        "truncated": truncated,
+        "truncated": truncated || cells_past.is_some(),
         "export_data_mode": mode.as_str(),
         "applied_filters": applied,
     });
@@ -432,16 +497,43 @@ pub(crate) fn export_data_on(
             ),
         }]);
     }
+    let mut more = Vec::new();
+    if let Some((written, all)) = cells_past {
+        more.push(format!(
+            "the matrix has {all} rows; the file holds the first {written} of them, {LAYOUT_CELLS} values at most (Power BI's limit)"
+        ));
+    }
+    if let Some(why) = d.get("order_reason").and_then(Value::as_str) {
+        more.push(format!(
+            "the rows are in the order of their own values, not of the visual's axis: {why}"
+        ));
+    }
+    if exported.fields.len() >= MAX_COLUMNS {
+        more.push(format!("the file holds the first {MAX_COLUMNS} columns at most"));
+    }
+    if left_out > 0 {
+        more.push(format!(
+            "{left_out} column groups of the matrix were left out: a worksheet has at most {SHEET_COLUMNS} columns"
+        ));
+    }
+    if cut > 0 {
+        more.push(format!(
+            "{cut} text(s) were cut: a cell holds at most {CELL_TEXT} characters (a CSV file holds them whole)"
+        ));
+    }
     if d.get("filters_ignored").and_then(Value::as_bool) == Some(true) {
         let why = d
             .get("filters_ignored_reason")
             .and_then(Value::as_str)
             .unwrap_or("");
+        more.push(format!("some filters were not applied: {why}"));
+    }
+    if !more.is_empty() {
         if r.get("warnings").is_none() {
             r["warnings"] = json!([]);
         }
         if let Some(a) = r.get_mut("warnings").and_then(Value::as_array_mut) {
-            a.push(json!(format!("some filters were not applied: {why}")));
+            a.extend(more.into_iter().map(Value::from));
         }
     }
     // Desktop's own default name for a visual's data
@@ -456,23 +548,122 @@ pub(crate) fn export_data_on(
     })
 }
 
+/// Table result `d` without the columns the visual hides, and whether it hid each.
+fn shown_only(mut d: Value) -> (Value, Vec<bool>) {
+    let hidden: Vec<bool> = d
+        .get("columns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| c.get("hidden").and_then(Value::as_bool) == Some(true))
+        .collect();
+    if !hidden.contains(&true) {
+        return (d, hidden);
+    }
+    let is_shown = |c: usize| hidden.get(c) != Some(&true);
+    let keep = |row: &mut Value| {
+        if let Some(cells) = row.as_array_mut() {
+            let mut at = 0..cells.len();
+            cells.retain(|_| at.next().is_none_or(is_shown));
+        }
+    };
+    if let Some(columns) = d.get_mut("columns") {
+        keep(columns);
+    }
+    if let Some(rows) = d.get_mut("rows").and_then(Value::as_array_mut) {
+        rows.iter_mut().for_each(keep);
+    }
+    if let Some(formats) = d.pointer_mut("/formats/columns").and_then(Value::as_array_mut) {
+        for f in formats {
+            let c = f.get("c").and_then(Value::as_u64);
+            if let Some(c) = c.and_then(|c| usize::try_from(c).ok()) {
+                f["c"] = if is_shown(c) {
+                    json!((0..c).filter(|i| is_shown(*i)).count())
+                } else {
+                    Value::Null
+                };
+            }
+        }
+    }
+    (d, hidden)
+}
+
 /// Most data intersections (cells of values) a current-layout export writes (Microsoft Learn).
 const LAYOUT_CELLS: usize = 150_000;
 
 /// A matrix's data as a cross table: its header rows, its columns (row fields, then a value
 /// per column key), its rows, the merged header cells (first row, first column, last column,
 /// 0-based, of the header rows) and whether rows were left out.
-struct Grid {
+struct Grid<'f> {
     head: Vec<Vec<String>>,
     cols: Vec<Col>,
     rows: Vec<Value>,
     merges: Vec<(usize, usize, usize)>,
+    /// The values' own formats (a dynamic format string), by row and column.
+    formats: HashMap<(usize, usize), &'f str>,
     truncated: bool,
+    /// The matrix's rows, written or not.
+    all: usize,
+    /// The column keys past a worksheet's columns.
+    left_out: usize,
+}
+
+/// The place of each row key and column key of a matrix, by its values ([`axis_order`]).
+#[derive(Default)]
+struct AxisOrder {
+    rows: HashMap<String, usize>,
+    columns: HashMap<String, usize>,
+}
+
+/// The order the matrix shows the members of an axis in: that of its column fields alone, or of its
+/// row field with the values (a matrix sorted by a value sorts its rows by their totals). Empty for
+/// several row fields, whose rows are exported in their order already.
+fn axis_order(
+    s: &Session,
+    report: &Report,
+    page: &bicraft_report::Page,
+    v: &bicraft_report::Visual,
+    axis: &str,
+) -> HashMap<String, usize> {
+    let mut one = v.clone();
+    let columns = axis == "Columns";
+    one.fields
+        .retain(|f| f.role == axis || (!columns && f.role != "Columns"));
+    // the axis's fields first: their values are the row's first cells
+    one.fields.sort_by_key(|f| f.role != axis);
+    let fields = crate::preview::export_fields(s, &one, false);
+    let n = one.fields.iter().filter(|f| f.role == axis).count();
+    if n == 0 || (!columns && n > 1) || fields.len() < n {
+        return HashMap::new();
+    }
+    let d = crate::preview::export_rows(s, report, page, &one, false, XLSX_ROWS);
+    let rows = d
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let key: Vec<Value> = r
+            .as_array()
+            .map(|a| a.iter().take(n).cloned().collect())
+            .unwrap_or_default();
+        let at = out.len();
+        out.entry(Value::from(key).to_string()).or_insert(at);
+    }
+    out
 }
 
 /// The cross table of a matrix's summarized `rows` (`roles` says which columns are row fields,
-/// column fields and values): column keys and row keys in the order they first appear.
-fn cross_table(cols: &[Col], roles: &[&str], rows: &[Value]) -> Grid {
+/// column fields and values): column keys and row keys as `order` places them, the others after
+/// in the order they first appear. `own`: the values' own formats, by row and column of `rows`.
+fn cross_table<'f>(
+    cols: &[Col],
+    roles: &[&str],
+    rows: &[Value],
+    order: &AxisOrder,
+    loc: &bicraft_locale::Locale,
+    own: &dyn Fn(usize, usize) -> Option<&'f str>,
+) -> Grid<'f> {
     let pick = |want: &dyn Fn(&str) -> bool| -> Vec<usize> {
         (0..cols.len())
             .filter(|i| want(roles.get(*i).copied().unwrap_or("Values")))
@@ -488,10 +679,11 @@ fn cross_table(cols: &[Col], roles: &[&str], rows: &[Value]) -> Grid {
     };
     let mut col_keys: Vec<Vec<Value>> = Vec::new();
     let mut row_keys: Vec<Vec<Value>> = Vec::new();
-    let mut cells: std::collections::HashMap<(usize, usize), Vec<Value>> = Default::default();
-    let mut col_at: std::collections::HashMap<String, usize> = Default::default();
-    let mut row_at: std::collections::HashMap<String, usize> = Default::default();
-    for row in rows {
+    // the row of `rows` that holds the values of a row key and a column key
+    let mut cells: HashMap<(usize, usize), usize> = Default::default();
+    let mut col_at: HashMap<String, usize> = Default::default();
+    let mut row_at: HashMap<String, usize> = Default::default();
+    for (n, row) in rows.iter().enumerate() {
         let ck = key(row, &c_i);
         let rk = key(row, &r_i);
         let c = *col_at
@@ -506,24 +698,43 @@ fn cross_table(cols: &[Col], roles: &[&str], rows: &[Value]) -> Grid {
                 row_keys.push(rk);
                 row_keys.len() - 1
             });
-        cells.insert((r, c), key(row, &v_i));
+        cells.insert((r, c), n);
     }
-    let per_row = (col_keys.len() * v_i.len()).max(1);
-    let keep = (LAYOUT_CELLS / per_row).min(row_keys.len());
-    let truncated = keep < row_keys.len();
-    let label = |v: &Value| match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+    // each key's index as met, in the order they are written
+    let placed = |keys: &[Vec<Value>], order: &HashMap<String, usize>| -> Vec<usize> {
+        let mut at: Vec<usize> = (0..keys.len()).collect();
+        if !order.is_empty() {
+            at.sort_by_cached_key(|i| {
+                keys.get(*i)
+                    .and_then(|k| order.get(&Value::from(k.clone()).to_string()))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        at
     };
     let lead = r_i.len();
+    let mut col_order = placed(&col_keys, &order.columns);
+    let fit = SHEET_COLUMNS.saturating_sub(lead) / v_i.len().max(1);
+    let left_out = col_order.len().saturating_sub(fit);
+    col_order.truncate(fit);
+    let row_order = placed(&row_keys, &order.rows);
+    let per_row = (col_order.len() * v_i.len()).max(1);
+    let keep = (LAYOUT_CELLS / per_row).min(row_keys.len());
+    let truncated = keep < row_keys.len();
     let mut head = Vec::new();
     let mut merges = Vec::new();
     for (j, _) in c_i.iter().enumerate() {
         let mut line = vec![String::new(); lead];
-        for (k, ck) in col_keys.iter().enumerate() {
+        let col = c_i.get(j).and_then(|i| cols.get(*i));
+        for (k, ck) in col_order.iter().filter_map(|c| col_keys.get(*c)).enumerate() {
             let first = lead + k * v_i.len();
-            line.push(ck.get(j).map(label).unwrap_or_default());
+            line.push(
+                ck.get(j)
+                    .zip(col)
+                    .map(|(v, c)| shown(v, c, None, loc))
+                    .unwrap_or_default(),
+            );
             line.extend(std::iter::repeat_n(String::new(), v_i.len().saturating_sub(1)));
             if v_i.len() > 1 {
                 merges.push((j, first, first + v_i.len() - 1));
@@ -534,20 +745,29 @@ fn cross_table(cols: &[Col], roles: &[&str], rows: &[Value]) -> Grid {
     let name = |i: &usize| cols.get(*i).map(|c| c.name.clone()).unwrap_or_default();
     let mut last: Vec<String> = r_i.iter().map(name).collect();
     let mut out_cols: Vec<Col> = r_i.iter().filter_map(|i| cols.get(*i).cloned()).collect();
-    for _ in &col_keys {
+    for _ in &col_order {
         last.extend(v_i.iter().map(name));
         out_cols.extend(v_i.iter().filter_map(|i| cols.get(*i).cloned()));
     }
     head.push(last);
-    let out_rows = row_keys
+    let mut formats = HashMap::new();
+    let out_rows = row_order
         .iter()
         .take(keep)
         .enumerate()
-        .map(|(r, rk)| {
-            let mut line = rk.clone();
-            for c in 0..col_keys.len() {
-                match cells.get(&(r, c)) {
-                    Some(vals) => line.extend(vals.iter().cloned()),
+        .map(|(at, r)| {
+            let mut line = row_keys.get(*r).cloned().unwrap_or_default();
+            for c in &col_order {
+                match cells.get(&(*r, *c)) {
+                    Some(n) => {
+                        for i in &v_i {
+                            if let Some(f) = own(*n, *i) {
+                                formats.insert((at, line.len()), f);
+                            }
+                            let v = rows.get(*n).and_then(|row| row.get(*i));
+                            line.push(v.cloned().unwrap_or(Value::Null));
+                        }
+                    }
                     None => line.extend(std::iter::repeat_n(Value::Null, v_i.len())),
                 }
             }
@@ -559,17 +779,59 @@ fn cross_table(cols: &[Col], roles: &[&str], rows: &[Value]) -> Grid {
         cols: out_cols,
         rows: out_rows,
         merges,
+        formats,
         truncated,
+        all: row_keys.len(),
+        left_out,
     }
 }
 
-/// A column of the export: its header, whether it holds text or dates, and the format string
-/// of its field (a CSV file writes numbers through it).
+/// A value as the report shows it, by its own format `own` or its column's, in culture `loc`.
+fn shown(v: &Value, col: &Col, own: Option<&str>, loc: &bicraft_locale::Locale) -> String {
+    use bicraft_locale::vb;
+    let format = own.or(col.format.as_deref());
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => match (!col.text).then(|| serial(s)).flatten() {
+            Some((x, _)) => format
+                .and_then(|f| vb::format(vb::Value::Date(x), f, loc))
+                .unwrap_or_else(|| iso_text(s)),
+            None => s.clone(),
+        },
+        Value::Number(n) => format
+            .filter(|f| number_format(f))
+            .zip(number_of(n))
+            .and_then(|(f, x)| {
+                let f = &scale_commas(f);
+                let t = vb::format(x, f, loc)?;
+                Some(without_bare_point(t, f, loc.decimal))
+            })
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| n.to_string()),
+        other => other.to_string(),
+    }
+}
+
+/// A number to format: a whole one with all its digits.
+fn number_of(n: &serde_json::Number) -> Option<bicraft_locale::vb::Value<'static>> {
+    use bicraft_locale::vb;
+    match n.as_i64() {
+        Some(n) => Some(vb::Value::Whole(n)),
+        None => n.as_f64().map(vb::Value::Number),
+    }
+}
+
+/// An ISO date or date-time as text: `1850-07-04`, `1850-07-04 06:30:00`.
+fn iso_text(s: &str) -> String {
+    s.replacen('T', " ", 1)
+}
+
+/// A column of the export: its header, whether it holds text only (else a text that reads as a date
+/// is one), and the format string of its field.
 #[derive(Clone)]
 pub(crate) struct Col {
     pub(crate) name: String,
     text: bool,
-    date: bool,
     format: Option<String>,
 }
 
@@ -579,7 +841,6 @@ impl Col {
         Col {
             name: name.to_string(),
             text: true,
-            date: false,
             format: None,
         }
     }
@@ -593,8 +854,14 @@ impl Col {
         Col {
             name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
             text: ty == "string" || ty == "text",
-            date: ty.contains("date"),
-            format: None,
+            format: c
+                .get("format_string")
+                .and_then(Value::as_str)
+                .filter(|f| !f.trim().is_empty())
+                .map(|f| match c.get("visual_format") {
+                    Some(Value::Bool(true)) => bicraft_render::visual_date_format(f).into_owned(),
+                    _ => f.to_string(),
+                }),
         }
     }
 }
@@ -603,9 +870,22 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    bicraft_env::files::replace(path, bytes).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            path.display(),
+            bicraft_env::files::explain(&e)
+        )
+    })
+}
+
+/// A formatted number kept from being a formula: its sign is no harm, but the format string is the
+/// file's and may write any text around the digits.
+fn no_formula_number(t: String) -> String {
+    let signed = t.starts_with(['+', '-']) && !t.contains(['=', '(', '|', '!', '@', '&']);
+    if signed { t } else { unrun(&t).into_owned() }
 }
 
 /// A cell as CSV text (before quoting).
@@ -614,13 +894,10 @@ pub(crate) fn csv_text(v: &Value, col: &Col) -> String {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => {
-            if col.text && s.starts_with(['=', '+', '-', '@']) {
-                format!("'{s}")
-            } else {
-                s.clone()
-            }
-        }
+        // a measure's column has no type: its texts are text all the same, but a date or a number
+        // written as text keeps its sign
+        Value::String(s) if !col.text && (serial(s).is_some() || s.parse::<f64>().is_ok()) => s.clone(),
+        Value::String(s) => unrun(s).into_owned(),
         other => other.to_string(),
     }
 }
@@ -643,13 +920,21 @@ pub(crate) fn visual_csv_text(
         Value::Number(n) => own
             .or(col.format.as_deref())
             .filter(|f| number_format(f))
-            .zip(match n.as_i64() {
-                Some(n) => Some(vb::Value::Whole(n)),
-                None => n.as_f64().map(vb::Value::Number),
+            .zip(number_of(n))
+            .and_then(|(f, x)| {
+                // rounded as it is drawn
+                let long = n.as_i64().is_some_and(|n| !fits_a_number(n));
+                let drawn = n.as_f64().filter(|_| !long);
+                let drawn = drawn.and_then(|x| bicraft_render::number_text_ungrouped(x, f, loc.name));
+                if drawn.is_some() {
+                    return drawn;
+                }
+                let f = &scale_commas(f);
+                let t = vb::format_ungrouped(x, f, loc)?;
+                Some(without_bare_point(t, f, loc.decimal))
             })
-            .and_then(|(f, x)| vb::format_ungrouped(x, f, loc))
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| n.to_string()),
+            .map_or_else(|| n.to_string(), no_formula_number),
         Value::String(s) if !col.text && serial(s).is_some() => desktop_date_time(s),
         other => csv_text(other, col),
     }
@@ -706,7 +991,14 @@ fn format_of(m: &bicraft_model::SemanticModel, f: &bicraft_report::FieldRef) -> 
             table,
             column: c,
             function,
-        } if !function.to_ascii_lowercase().starts_with("count") => column(table, c),
+        } if !function.to_ascii_lowercase().contains("count") => column(table, c),
+        FieldRef::Other { raw } => {
+            let (table, hierarchy, level) = bicraft_report::query::hierarchy_level(raw)?;
+            column(
+                &table,
+                &crate::hierarchy::level_column(m, &table, &hierarchy, &level)?,
+            )
+        }
         _ => None,
     }
 }
@@ -734,7 +1026,7 @@ fn csv<'f>(
         if i > 0 {
             out.push(',');
         }
-        csv_field(&mut out, &c.name);
+        csv_field(&mut out, &unrun(&c.name));
     }
     out.push_str("\r\n");
     for (k, r) in rows.iter().enumerate() {
@@ -767,13 +1059,21 @@ fn escape_into(o: &mut String, s: &str) {
     // most cells need no escape: copied at once
     let plain = s
         .bytes()
-        .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'"' | 0xEF));
+        .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'"' | b'_' | 0xEF));
     if plain {
         o.push_str(s);
         return;
     }
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
         match c {
+            // `_x0041_` stands for a character (ECMA-376 Part 1, §22.9.2.19): its first `_` is
+            // written so itself where it is only text
+            '_' if s.as_bytes().get(i..i.saturating_add(7)).is_some_and(
+                |b| matches!(b, [_, b'x', hex @ .., b'_'] if hex.iter().all(u8::is_ascii_hexdigit)),
+            ) =>
+            {
+                o.push_str("_x005F_");
+            }
             '&' => o.push_str("&amp;"),
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
@@ -784,6 +1084,33 @@ fn escape_into(o: &mut String, s: &str) {
             c => o.push(c),
         }
     }
+}
+
+/// The text of a workbook's cell whose characters are written `_x0041_` ([`xml_escape`]).
+pub(crate) fn unescape_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("_x") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let code = from
+            .get(2..6)
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let c = code
+            .filter(|_| from.get(6..7) == Some("_"))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(char::from_u32);
+        let used = if let Some(c) = c {
+            out.push(c);
+            7
+        } else {
+            out.push('_');
+            1
+        };
+        rest = from.get(used..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The spreadsheet column letters of 0-based column `i` (A, B, …, Z, AA, …).
@@ -832,17 +1159,180 @@ fn serial(s: &str) -> Option<(f64, bool)> {
     Some((days as f64 + frac, frac != 0.0))
 }
 
-/// The XLSX workbook: one sheet `Data`, the applied filters' row (`note`, when there is one), the
-/// header rows (bold; `merges` joins header cells: row, first and last column, 0-based, of the
-/// header rows), the rows; a last row notes a truncation.
-pub(crate) fn xlsx(
-    note: Option<&str>,
-    head: &[Vec<String>],
-    cols: &[Col],
-    rows: &[Value],
-    merges: &[(usize, usize, usize)],
-    truncated: bool,
-) -> Result<Vec<u8>, String> {
+/// The first cell style after those every workbook has ([`workbook`]).
+const FIRST_FORMAT: usize = 4;
+/// Most formats of a workbook's own; past them a cell keeps the default one.
+const MAX_FORMATS: usize = 200;
+/// The serial number of 1900-03-01: spreadsheets have no day before 1900, and count a 29 February
+/// 1900 that never was, so those that follow Excel show the days before one off.
+const FIRST_DATE: f64 = 61.0;
+/// Rows whose texts and dates a column's width is taken from.
+const WIDTH_ROWS: usize = 1_000;
+
+/// What [`xlsx`] writes: one sheet `Data`.
+pub(crate) struct Sheet<'a> {
+    /// The applied filters' row, when there is one.
+    pub(crate) note: Option<&'a str>,
+    /// The header rows, bold.
+    pub(crate) head: &'a [Vec<String>],
+    pub(crate) cols: &'a [Col],
+    pub(crate) rows: &'a [Value],
+    /// Header cells joined: row, first and last column, 0-based, of the header rows.
+    pub(crate) merges: &'a [(usize, usize, usize)],
+    /// A last row notes that rows were left out.
+    pub(crate) truncated: bool,
+    /// The first column is at the right, as in a visual that reads from right to left.
+    pub(crate) rtl: bool,
+    /// The culture of the `Currency` format's symbol.
+    pub(crate) loc: &'a bicraft_locale::Locale,
+    /// The own format of the value at a row and a column (a dynamic format string).
+    pub(crate) own: &'a dyn Fn(usize, usize) -> Option<&'a str>,
+}
+
+/// A workbook and how many of its texts were cut to what a cell holds.
+pub(crate) struct Book {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) cut: usize,
+}
+
+/// The cell styles made for a workbook's formats, by format string and whether for a date.
+#[derive(Default)]
+struct Styles<'a> {
+    formats: Vec<String>,
+    known: HashMap<(&'a str, bool), Option<usize>>,
+}
+
+impl<'a> Styles<'a> {
+    /// The style of format string `f`; `None` when a cell cannot show it. A date's format is taken
+    /// for a time of day only when it shows no date.
+    fn of(&mut self, f: &'a str, date: bool, time: bool, loc: &bicraft_locale::Locale) -> Option<usize> {
+        use bicraft_locale::cellformat;
+        if let Some(known) = self.known.get(&(f, date)) {
+            return *known;
+        }
+        // (a visual reads the commas after the last decimal as those before the point)
+        let read = if date { f.to_string() } else { scale_commas(f) };
+        let style = cellformat::cell_format(&read, date, loc)
+            .filter(|c| !time || cellformat::is_time_only(c))
+            .and_then(|c| self.add(c));
+        self.known.insert((f, date), style);
+        style
+    }
+
+    /// The style of cell format `code`.
+    fn add(&mut self, code: String) -> Option<usize> {
+        let at = match self.formats.iter().position(|f| *f == code) {
+            Some(at) => at,
+            None if self.formats.len() >= MAX_FORMATS => return None,
+            None => {
+                self.formats.push(code);
+                self.formats.len().saturating_sub(1)
+            }
+        };
+        at.checked_add(FIRST_FORMAT)
+    }
+}
+
+/// What the dates of a column are.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Dates {
+    /// Times of day only (Power BI keeps them on 1899-12-30).
+    time_only: bool,
+    /// Some have a time.
+    timed: bool,
+}
+
+/// What the dates of column `i` are, and its smallest and largest numbers.
+fn scan_column(rows: &[Value], i: usize, col: &Col) -> (Dates, Option<(f64, f64)>) {
+    let mut dates = Dates {
+        time_only: true,
+        timed: false,
+    };
+    let mut any = false;
+    let mut range: Option<(f64, f64)> = None;
+    for v in rows.iter().filter_map(|r| r.get(i)) {
+        match v {
+            Value::String(s) if !col.text => {
+                if let Some((x, time)) = serial(s) {
+                    any = true;
+                    dates.timed |= time;
+                    dates.time_only &= (0.0..1.0).contains(&x);
+                }
+            }
+            Value::Number(n) => {
+                if let Some(x) = n.as_f64() {
+                    range = Some(range.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+                }
+            }
+            _ => {}
+        }
+    }
+    dates.time_only &= any;
+    (dates, range)
+}
+
+/// Whether a cell's number holds every digit of whole number `n`.
+fn fits_a_number(n: i64) -> bool {
+    n.unsigned_abs().to_string().trim_end_matches('0').len() <= CELL_DIGITS
+}
+
+/// The places a text takes on its widest line, a Chinese or Japanese character two.
+fn places(s: &str) -> usize {
+    let line = |l: &str| {
+        l.chars()
+            .take(100)
+            .map(|c| if c >= '\u{1100}' { 2 } else { 1 })
+            .sum::<usize>()
+    };
+    s.lines().take(20).map(line).max().unwrap_or(0)
+}
+
+/// The `cols` of a sheet: each as wide as what it shows, within bounds. A number or a date wider than
+/// its column would show as `###`.
+fn widths(sheet: &Sheet<'_>, scans: &[(Dates, Option<(f64, f64)>)]) -> String {
+    let mut out = String::from("<cols>");
+    for (i, col) in sheet.cols.iter().enumerate() {
+        // a label over several columns does not widen the first
+        let over = |r: usize| sheet.merges.iter().any(|(row, a, _)| *row == r && *a == i);
+        let head = sheet.head.iter().enumerate().filter(|(r, _)| !over(*r));
+        let mut n = head
+            .filter_map(|(_, line)| line.get(i))
+            .map(|t| places(t))
+            .max()
+            .unwrap_or(0);
+        for (r, row) in sheet.rows.iter().enumerate().take(WIDTH_ROWS) {
+            if let Some(v) = row.get(i) {
+                n = n.max(places(&shown(v, col, (sheet.own)(r, i), sheet.loc)));
+            }
+        }
+        if let Some((a, b)) = scans.get(i).and_then(|s| s.1) {
+            for x in [a, b] {
+                n = n.max(places(&shown(&json!(x), col, None, sheet.loc)));
+            }
+        }
+        let at = i.saturating_add(1);
+        let width = n.clamp(8, 60).saturating_add(2);
+        let _ = write!(
+            out,
+            "<col min=\"{at}\" max=\"{at}\" width=\"{width}\" customWidth=\"1\"/>"
+        );
+    }
+    out.push_str("</cols>");
+    if sheet.cols.is_empty() { String::new() } else { out }
+}
+
+/// The XLSX workbook of `data`: the applied filters' row, the header rows, the rows, and a last row
+/// that notes a truncation.
+pub(crate) fn xlsx(data: &Sheet<'_>) -> Result<Book, String> {
+    let Sheet {
+        note,
+        head,
+        cols,
+        rows,
+        merges,
+        loc,
+        ..
+    } = *data;
     // about 40 bytes a cell: one allocation for most sheets
     let mut sheet = String::with_capacity(
         rows.len()
@@ -852,8 +1342,20 @@ pub(crate) fn xlsx(
             .min(64 << 20),
     );
     sheet.push_str(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
     );
+    if data.rtl {
+        sheet.push_str("<sheetViews><sheetView rightToLeft=\"1\" workbookViewId=\"0\"/></sheetViews>");
+    }
+    let scans: Vec<_> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| scan_column(rows, i, c))
+        .collect();
+    sheet.push_str(&widths(data, &scans));
+    sheet.push_str("<sheetData>");
+    let mut styles = Styles::default();
+    let mut cut = 0usize;
     // each column's letters once, not once a cell
     let width = head
         .iter()
@@ -864,20 +1366,37 @@ pub(crate) fn xlsx(
         .max(1);
     let letters: Vec<String> = (0..width).map(col_letters).collect();
     let letter = |i: usize| letters.get(i).map_or("A", String::as_str);
-    // `<c r="{letters}{n}"`
-    let open = |out: &mut String, letters: &str, n: usize| {
+    // `<c r="{letters}{n}" s="{style}"`
+    let open = |out: &mut String, letters: &str, n: usize, style: usize| {
         out.push_str("<c r=\"");
         out.push_str(letters);
         let _ = write!(out, "{n}\"");
-    };
-    let inline = |out: &mut String, letters: &str, n: usize, s: &str, style: u8| {
-        open(out, letters, n);
-        out.push_str(" t=\"inlineStr\"");
         if style > 0 {
             let _ = write!(out, " s=\"{style}\"");
         }
-        out.push_str("><is><t xml:space=\"preserve\">");
-        escape_into(out, s);
+    };
+    let mut inline = |out: &mut String, letters: &str, n: usize, s: &str, style: usize| {
+        open(out, letters, n, style);
+        out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+        // a UTF-8 text has no more UTF-16 units than bytes
+        if s.len() > CELL_TEXT && s.encode_utf16().count() > CELL_TEXT {
+            cut = cut.saturating_add(1);
+            let mut left = CELL_TEXT.saturating_sub(1);
+            let kept: String = s
+                .chars()
+                .take_while(|c| match left.checked_sub(c.len_utf16()) {
+                    Some(n) => {
+                        left = n;
+                        true
+                    }
+                    None => false,
+                })
+                .collect();
+            escape_into(out, &kept);
+            out.push('…');
+        } else {
+            escape_into(out, s);
+        }
         out.push_str("</t></is></c>");
     };
     let mut n = 0usize;
@@ -898,35 +1417,52 @@ pub(crate) fn xlsx(
         }
         sheet.push_str("</row>");
     }
-    for r in rows {
+    for (k, r) in rows.iter().enumerate() {
         n += 1;
         let _ = write!(sheet, "<row r=\"{n}\">");
         let cells = r.as_array().map_or(&[][..], Vec::as_slice);
         for (i, c) in cols.iter().enumerate() {
             let at = letter(i);
+            let format = || (data.own)(k, i).or(c.format.as_deref());
             match cells.get(i).unwrap_or(&Value::Null) {
                 Value::Null => {}
+                Value::Number(x) if x.as_i64().is_some_and(|x| !fits_a_number(x)) => {
+                    inline(&mut sheet, at, n, &x.to_string(), 0);
+                }
                 Value::Number(x) => {
-                    open(&mut sheet, at, n);
+                    let style = format().and_then(|f| styles.of(f, false, false, loc));
+                    open(&mut sheet, at, n, style.unwrap_or(0));
                     let _ = write!(sheet, "><v>{x}</v></c>");
                 }
                 Value::Bool(b) => {
-                    open(&mut sheet, at, n);
+                    open(&mut sheet, at, n, 0);
                     let _ = write!(sheet, " t=\"b\"><v>{}</v></c>", u8::from(*b));
                 }
-                Value::String(s) => match (c.date, serial(s)) {
-                    (true, Some((v, time))) => {
-                        open(&mut sheet, at, n);
-                        let _ = write!(sheet, " s=\"{}\"><v>{v}</v></c>", if time { 2 } else { 1 });
+                Value::String(s) => match (!c.text).then(|| serial(s)).flatten() {
+                    Some((v, _)) => {
+                        let dates = scans.get(i).map(|s| s.0).unwrap_or_default();
+                        if v < FIRST_DATE && !dates.time_only {
+                            inline(&mut sheet, at, n, &iso_text(s), 0);
+                            continue;
+                        }
+                        let style = format()
+                            .and_then(|f| styles.of(f, true, dates.time_only, loc))
+                            .or_else(|| {
+                                let time = bicraft_locale::cellformat::TIME;
+                                dates.time_only.then(|| styles.add(time.into())).flatten()
+                            })
+                            .unwrap_or(if dates.timed { 2 } else { 1 });
+                        open(&mut sheet, at, n, style);
+                        let _ = write!(sheet, "><v>{v}</v></c>");
                     }
-                    _ => inline(&mut sheet, at, n, s, 0),
+                    None => inline(&mut sheet, at, n, s, 0),
                 },
                 other => inline(&mut sheet, at, n, &other.to_string(), 0),
             }
         }
         sheet.push_str("</row>");
     }
-    if truncated {
+    if data.truncated {
         n += 1;
         let _ = write!(sheet, "<row r=\"{n}\">");
         inline(
@@ -954,13 +1490,17 @@ pub(crate) fn xlsx(
         sheet.push_str("</mergeCells>");
     }
     sheet.push_str("</worksheet>");
-    workbook(vec![("Data", sheet)])
+    Ok(Book {
+        bytes: workbook(vec![("Data", sheet)], &styles.formats)?,
+        cut,
+    })
 }
 
 /// A workbook of `sheets` (name, worksheet XML) in their order, written through `bicraft-opc`.
-/// Cell styles: 0 general, 1 date, 2 date and time, 3 bold (headers). The names are the
-/// caller's: at most 31 characters, unique, without `[ ] : * ? / \`.
-pub(crate) fn workbook(sheets: Vec<(&str, String)>) -> Result<Vec<u8>, String> {
+/// Cell styles: 0 general, 1 date, 2 date and time, 3 bold (headers), then one per format of
+/// `formats`, from [`FIRST_FORMAT`]. The names are the caller's: at most 31 characters, unique,
+/// without `[ ] : * ? / \`.
+pub(crate) fn workbook(sheets: Vec<(&str, String)>, formats: &[String]) -> Result<Vec<u8>, String> {
     let mut types = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
@@ -1013,12 +1553,29 @@ pub(crate) fn workbook(sheets: Vec<(&str, String)>) -> Result<Vec<u8>, String> {
         false,
     );
     pkg.put("xl/_rels/workbook.xml.rels", rels.into_bytes(), false);
-    // styles: 0 general, 1 date, 2 date and time, 3 bold (the header)
+    let (mut codes, mut styles) = (String::new(), String::new());
+    if !formats.is_empty() {
+        let _ = write!(codes, "<numFmts count=\"{}\">", formats.len());
+        // the first number a workbook's own formats take
+        for (n, f) in (164usize..).zip(formats) {
+            let _ = write!(
+                codes,
+                "<numFmt numFmtId=\"{n}\" formatCode=\"{}\"/>",
+                xml_escape(f)
+            );
+            let _ = write!(
+                styles,
+                "<xf numFmtId=\"{n}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+            );
+        }
+        codes.push_str("</numFmts>");
+    }
+    let count = formats.len().saturating_add(FIRST_FORMAT);
     pkg.put(
         "xl/styles.xml",
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs></styleSheet>"#
-            .to_vec(),
+        format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{codes}<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="{count}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>{styles}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#)
+            .into_bytes(),
         false,
     );
     for (i, (_, xml)) in sheets.into_iter().enumerate() {
@@ -1230,6 +1787,18 @@ impl Session {
         id: &str,
         params: &Value,
     ) -> Result<ViewExport, String> {
+        let _within = self.within_limits([id]);
+        let made = self.export_view_now(view, id, params);
+        // what there was no time for may be missing from it
+        crate::server_limits::out_of_time(id).map_or(made, Err)
+    }
+
+    fn export_view_now(
+        &self,
+        view: &crate::Interactions,
+        id: &str,
+        params: &Value,
+    ) -> Result<ViewExport, String> {
         let Some(cmd) = crate::find_command(id)
             .filter(|c| VIEW_EXPORTS.contains(&c.id) || c.id == VIEW_CONVERT || c.id == VIEW_REDACT)
         else {
@@ -1256,7 +1825,7 @@ impl Session {
                 }
             };
             return std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-                .unwrap_or_else(|_| Err(format!("internal error in `{id}`")));
+                .unwrap_or_else(|_| Err(crate::refusal::fault(id, "")));
         }
         let params = crate::sandbox::prepare(self.server_config(), cmd, params)?;
         let run = || match cmd.id {
@@ -1266,7 +1835,7 @@ impl Session {
             _ => crate::export_pdf::pdf_on(self, view, &params),
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-            .unwrap_or_else(|_| Err(format!("internal error in `{id}`")))
+            .unwrap_or_else(|_| Err(crate::refusal::fault(id, "")))
     }
 
     /// Whether a reader may run a view's export `id` with `params` ([`view_export_request`]):
@@ -1286,3 +1855,7 @@ impl Session {
 #[cfg(test)]
 #[path = "export_data_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "export_agree_tests.rs"]
+mod agree_tests;

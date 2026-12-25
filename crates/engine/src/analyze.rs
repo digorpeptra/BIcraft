@@ -5,8 +5,9 @@
 //! rules (`crate::report_lint`: references to the model that no longer resolve) run too unless
 //! `report_rules` is false, and so do BIcraft's model, Power Query and report-layout rules
 //! (`crate::model_lint`) unless `model_rules` (the model and query ones) or `report_rules` (the
-//! layout ones) is false. With a report open, the measures it uses are no finding of the rule on
-//! unnecessary measures (`UNNECESSARY_MEASURES`), as they are used for `model.unused`.
+//! layout ones) is false. With a report open, the measures and columns it uses are no finding of the
+//! rules on unnecessary ones (`UNNECESSARY_MEASURES`, `UNNECESSARY_COLUMNS`), as they are used for
+//! `model.unused`.
 
 use bicraft_bpa::{Options, Rule, RuleSet};
 use serde_json::{Value, json};
@@ -17,6 +18,9 @@ use crate::params::{allow, opt_bool};
 
 /// Largest rule file read, in bytes.
 const MAX_RULE_FILE: u64 = 16 * 1024 * 1024;
+
+/// Info findings past which the answer says how to leave them out.
+const MANY_INFO: u64 = 10;
 
 fn read_file(path: &str) -> Result<RuleSet, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("rules: cannot read {path}: {e}"))?;
@@ -52,6 +56,7 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             "max_findings",
             "report_rules",
             "model_rules",
+            "all_rules",
         ],
     )?;
     let m = model(s)?;
@@ -104,10 +109,10 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         rule_ids,
         severity_min,
         max_findings,
-        report_measures: s
+        report_fields: s
             .report
             .as_ref()
-            .map(|r| crate::usage::measures_used_by_report(m, r))
+            .map(|r| crate::usage::fields_used_by_report(m, r))
             .unwrap_or_default(),
     };
     let report_rules = opt_bool(p, "report_rules")?.unwrap_or(true);
@@ -244,7 +249,7 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             .filter(|f| f.get("severity").and_then(Value::as_str) == Some(sev))
             .count()
     };
-    Ok(json!({
+    let mut out = json!({
         "summary": {
             "rules": outcomes.len(),
             "evaluated": count("evaluated"),
@@ -258,7 +263,31 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         },
         "findings": findings,
         "findings_omitted": a.findings_omitted,
-        "rules": outcomes,
         "invalid_rules": invalid,
-    }))
+    });
+    // a rule that ran and found nothing is an id: the list of all is longer than most findings
+    let passed = |r: &Value| {
+        r.get("status").and_then(Value::as_str) == Some("evaluated")
+            && r.get("findings").and_then(Value::as_u64) == Some(0)
+    };
+    let (quiet, listed): (Vec<Value>, Vec<Value>) = if opt_bool(p, "all_rules")?.unwrap_or(false) {
+        (Vec::new(), outcomes)
+    } else {
+        outcomes.into_iter().partition(passed)
+    };
+    let quiet: Vec<&Value> = quiet.iter().filter_map(|r| r.get("rule_id")).collect();
+    let info = out.pointer("/summary/info").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("rules".into(), json!(listed));
+        o.insert("rules_without_findings".into(), json!(quiet));
+        if info > MANY_INFO {
+            o.insert(
+                "next".into(),
+                json!(format!(
+                    "severity_min: \"warning\" leaves the {info} info findings out"
+                )),
+            );
+        }
+    }
+    Ok(out)
 }

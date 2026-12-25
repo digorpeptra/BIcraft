@@ -9,7 +9,24 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[features]
+# The organization's own authorities, for the TLS clients (`authority`).
+authority = ["dep:base64", "dep:rustls", "dep:rustls-native-certs", "dep:ureq", "dep:webpki", "dep:webpki-roots"]
+
 [dependencies]
+# `authority`: the TLS and the HTTP client every connector already uses, no new crate. Licences:
+# Apache-2.0/ISC/MIT (rustls), MIT/Apache-2.0 (ureq), CDLA-Permissive-2.0 (webpki-roots);
+# THIRD_PARTY_NOTICES.md.
+# The sign-in on a proxy (RFC 7617); already in the build.
+base64 = { version = "0.22", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+# The system's certificate store: OpenSSL's files, Windows' and macOS's store (Apache-2.0/ISC/MIT, with
+# openssl-probe, schannel and security-framework: MIT or MIT/Apache-2.0).
+rustls-native-certs = { version = "0.8", optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls"], optional = true }
+# rustls's own certificate check, for the name of one of its errors (ISC).
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [lints]
 workspace = true

@@ -24,7 +24,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-pub use crate::m::{ColumnChunk, ColumnChunks, Handed, ValueWriter};
+pub use crate::m::{ChunkMaker, ColumnChunk, ColumnChunks, Handed, MadeChunks, ValueWriter};
 
 /// A connector family the caller explicitly allowed (`--allow-connector databricks`).
 pub trait Connector: Send + Sync {
@@ -240,6 +240,26 @@ pub trait Source {
     /// [`RemoteQuery::group`]): only when [`Source::folds_group`].
     fn folds_having(&self) -> bool {
         false
+    }
+    /// Whether the source compares a join's key of type `a` with one of type `b` as M does, both
+    /// comparable and of one type or both numbers: only when [`Source::folds_join`].
+    fn joins_types(&self, a: RemoteType, b: RemoteType) -> bool {
+        let _ = (a, b);
+        true
+    }
+    /// What the source runs of the steps that need more than one `SELECT` over its tables (the rows
+    /// of a query as a table, [`RemoteQuery::rows`]; [`RemoteQuery::skip`]; [`RemoteQuery::join_rules`]);
+    /// `None`: nothing, the evaluator runs them. Only with [`Source::folds_sort`],
+    /// [`Source::folds_group`], [`Source::folds_having`] and [`Source::folds_join`].
+    fn folds_rows(&self) -> Option<RowsFolding> {
+        None
+    }
+    /// The columns of the table at `path` that hold no null and the sets of them that tell its rows
+    /// apart, as the source's catalog says and enforces them; asked for only with
+    /// [`Source::folds_rows`]. Nothing said: nothing known.
+    fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {
+        let _ = path;
+        Ok(TableKeys::default())
     }
     /// Whether a joined table may be cut to its first rows ([`RemoteQuery::join_limits`]): only
     /// when [`Source::folds_join`].
@@ -930,6 +950,17 @@ pub enum Pred {
 }
 
 impl Pred {
+    /// Whether one of the constants the predicate compares with is `such`.
+    pub fn compares(&self, such: &dyn Fn(&Literal) -> bool) -> bool {
+        match self {
+            Pred::Compare { value, .. } => such(value),
+            Pred::In { values, .. } => values.iter().any(such),
+            Pred::And(v) | Pred::Or(v) => v.iter().any(|p| p.compares(such)),
+            Pred::Collated { pred, .. } => pred.compares(such),
+            Pred::IsNull(_) | Pred::NotNull(_) => false,
+        }
+    }
+
     /// Whether the predicate keeps a row whose cells `cell` gives by column name, in M
     /// semantics; `None` when it compares a value of another type than its literal, names a
     /// column `cell` does not give, or is [`Pred::Collated`] (left to the source's collation).
@@ -1045,6 +1076,51 @@ pub struct SortKey {
     pub descending: bool,
 }
 
+/// What a source runs beside [`RemoteQuery::rows`] ([`Source::folds_rows`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowsFolding {
+    /// [`JoinKind::Full`].
+    pub full_join: bool,
+    /// [`ListFn::Median`].
+    pub median: bool,
+    /// A text constant the statement writes as a column's value (the names of
+    /// [`Change::Unpivot`]) compares as M compares it.
+    pub exact_texts: bool,
+}
+
+/// What a source's catalog says of a table ([`Source::table_keys`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableKeys {
+    /// The columns whose values, as M reads them, are never null.
+    pub not_null: Vec<String>,
+    /// Sets of columns no two rows have the same values of (nulls apart).
+    pub unique: Vec<Vec<String>>,
+}
+
+impl TableKeys {
+    /// From a listing whose rows are the name of an index and one of its columns, an index's
+    /// together, or null and a column that holds no null.
+    pub fn from_rows(rows: &[Vec<RemoteValue>]) -> TableKeys {
+        let mut out = TableKeys::default();
+        let mut last: Option<&str> = None;
+        for row in rows {
+            let [index, RemoteValue::Text(column)] = row.as_slice() else {
+                continue;
+            };
+            let RemoteValue::Text(index) = index else {
+                out.not_null.push(column.clone());
+                continue;
+            };
+            match out.unique.last_mut() {
+                Some(key) if last == Some(index) => key.push(column.clone()),
+                _ => out.unique.push(vec![column.clone()]),
+            }
+            last = Some(index);
+        }
+        out
+    }
+}
+
 /// What the evaluator asks a connector for: the table at `table` (navigation names from the
 /// root), only `columns` (in that order; `None`: all, in table order), the rows where every
 /// `filter` holds, ordered by `sort` (empty: the source's order; set only when
@@ -1066,6 +1142,11 @@ pub struct SortKey {
 /// `table` are those of every branch one after the other, duplicates kept (`UNION ALL`) and in
 /// no order, before anything else applies: each branch's columns have the names and
 /// [`RemoteColumn`]s (types and comparisons) of `table`'s, which is the first branch's table.
+///
+/// With `rows` (set only when [`Source::folds_rows`], and then with no `union`), the rows are those
+/// another query over the same table gives, in no order: `table` only says which table that is.
+/// `skip` leaves out the first rows after the sort, before `limit` counts. `join_rules` gives, for
+/// the join at an index, how it joins when it is not a left outer one by keys that are not null.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteQuery {
     pub table: Vec<String>,
@@ -1078,6 +1159,74 @@ pub struct RemoteQuery {
     pub union: Vec<Branch>,
     pub having: Vec<Pred>,
     pub join_limits: Vec<(usize, u64)>,
+    pub rows: Option<Box<Rows>>,
+    pub skip: u64,
+    pub join_rules: Vec<(usize, JoinRule)>,
+    /// The sums of whole numbers of `group` are M's (`List.Sum`, a double): one past 64 bits is
+    /// a number, not an error nor a value cut to 64 bits. Set for every evaluation but
+    /// DirectQuery's ([`crate::SourceOptions::stored_text`]), whose sums are the model's 64-bit
+    /// ones; a connector that does not read it gives the 64-bit sum.
+    pub wide_sums: bool,
+}
+
+/// The rows of a query, read as a table ([`RemoteQuery::rows`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rows {
+    pub query: RemoteQuery,
+    /// What is done to them first; `None`: they are read as they are.
+    pub change: Option<Change>,
+}
+
+/// A step over the rows of a query, in **M semantics** the library function it names.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    /// `Table.Unpivot(rows, columns, attribute, value)`: a row for each of `columns` that is not
+    /// null, its name in the text column `attribute` and its value in `value`, after the other
+    /// columns.
+    Unpivot {
+        columns: Vec<String>,
+        attribute: String,
+        value: String,
+    },
+    /// `Table.ReplaceValue(rows, old, new, Replacer.ReplaceValue, columns)`: `to` (`None`: null) in
+    /// each column where its condition, that it equals `old`, holds.
+    Replace {
+        columns: Vec<(String, Pred)>,
+        to: Option<Literal>,
+    },
+    /// `Table.ReplaceValue(rows, from, to, Replacer.ReplaceText, columns)`: `from`, not empty, is
+    /// `to` wherever it is in the texts of `columns`.
+    ReplaceText {
+        columns: Vec<String>,
+        from: String,
+        to: String,
+    },
+}
+
+/// How a [`Join`] joins ([`RemoteQuery::join_rules`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinRule {
+    pub kind: JoinKind,
+    /// The keys, by their index, whose two nulls match, as in M: both sides may hold one.
+    pub nulls: Vec<usize>,
+}
+
+/// The kind of a join: M's `JoinKind.*` once the nested tables are expanded, or left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinKind {
+    /// Each row, with nulls when no row of the joined table matches.
+    #[default]
+    Left,
+    /// The rows that match.
+    Inner,
+    /// Each row of the joined table, with nulls in the columns before when none matches.
+    Right,
+    /// The rows of [`JoinKind::Left`] and of [`JoinKind::Right`].
+    Full,
+    /// The rows no row of the joined table matches, once each: the join adds no column.
+    Anti,
+    /// The rows some row of the joined table matches, once each: the join adds no column.
+    Semi,
 }
 
 /// One part of a [`RemoteQuery::union`], in **M semantics** an item of `Table.Combine` whose
@@ -1207,6 +1356,34 @@ pub enum AggFn {
     /// one (a row past it fails the query) and one with a decimal the source's exact decimal; one
     /// with a double among its parts is a double.
     Row(ListFn, RowExpr),
+}
+
+impl AggFn {
+    /// The type of the aggregate over rows of `columns`, whole numbers added in 64 bits:
+    /// [`RemoteType::Any`] when it reads another column.
+    pub fn column_type(&self, columns: &[RemoteColumn]) -> RemoteType {
+        let of = |n: &str| columns.iter().find(|c| c.name == n).map(|c| c.ty);
+        let ty = match self {
+            AggFn::Sum(c) => of(c).map(|t| match t {
+                RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 => RemoteType::Int64,
+                t => t,
+            }),
+            AggFn::Min(c) | AggFn::Max(c) => of(c),
+            AggFn::Count(_) | AggFn::Rows | AggFn::Row(ListFn::Count, _) => Some(RemoteType::Int64),
+            AggFn::Row(ListFn::Median, _) => Some(RemoteType::Double),
+            AggFn::Row(_, e) => e.kind(&of).map(|k| match k {
+                RowKind::Whole => RemoteType::Int64,
+                RowKind::Double => RemoteType::Double,
+                RowKind::Decimal => RemoteType::Decimal,
+            }),
+        };
+        ty.unwrap_or(RemoteType::Any)
+    }
+
+    /// Whether it adds numbers up ([`AggFn::Sum`], or a sum of row expressions).
+    pub fn is_sum(&self) -> bool {
+        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum, _))
+    }
 }
 
 /// Most nodes of a [`RowExpr`] (its columns, constants and operators, conditions included).
@@ -1771,6 +1948,9 @@ pub enum ListFn {
     Max,
     /// `List.NonNullCount`.
     Count,
+    /// `List.Median` of numbers: the mean of the middle two of an even count, null when there is
+    /// no value (only with [`RowsFolding::median`], of a column of whole numbers).
+    Median,
 }
 
 impl ListFn {
@@ -1781,6 +1961,7 @@ impl ListFn {
             ListFn::Min => "MIN",
             ListFn::Max => "MAX",
             ListFn::Count => "COUNT",
+            ListFn::Median => "MEDIAN",
         }
     }
 }

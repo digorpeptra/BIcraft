@@ -1,0 +1,8 @@
+Ward Code,Ward,Division,Beds
+CAR,Cardiology,Medicine,30
+PNE,Pneumology ,Medicine,24
+ORT,Orthopaedics,Surgery,28
+VIS,Visceral surgery,Surgery,22
+PED,Paediatrics,Children,18
+MAT,Maternity,Children,20
+GER,Geriatrics,,26

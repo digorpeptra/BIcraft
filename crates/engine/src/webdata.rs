@@ -6,7 +6,8 @@
 //! web}`, anonymous otherwise). All need network access (refused in server mode unless the server
 //! allows it). See docs/formats/odata.md, docs/formats/sharepoint.md, docs/formats/hdfs.md and
 //! docs/formats/data-sources.md, *Web*. The SDMX connector is anonymous only (Microsoft Learn's
-//! *SIS-CC SDMX* page): it sends no stored credential (docs/formats/sdmx.md).
+//! *SIS-CC SDMX* page): it sends no stored credential (docs/formats/sdmx.md). A server whose
+//! certificate a private authority signed is trusted through `BICRAFT_WEB_CA_FILE`.
 
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ fn lookup(s: &Session) -> bicraft_webdata::auth::Lookup {
 pub(crate) fn web(s: &Session) -> Result<Arc<WebConnector>, String> {
     crate::sandbox::require_network(s, "the Web connector")?;
     Ok(Arc::new(WebConnector::with_credentials(
-        Settings::default(),
+        Settings::from_env()?,
         Some(lookup(s)),
     )))
 }
@@ -38,7 +39,7 @@ pub const BUSINESS_CENTRAL_ROOT_ENV: &str = "BICRAFT_BUSINESSCENTRAL_API_ROOT";
 
 pub(crate) fn odata(s: &Session) -> Result<Arc<ODataConnector>, String> {
     crate::sandbox::require_network(s, "the OData connector")?;
-    let c = ODataConnector::with_credentials(Settings::default(), Some(lookup(s)));
+    let c = ODataConnector::with_credentials(Settings::from_env()?, Some(lookup(s)));
     let c = match bicraft_env::var(BUSINESS_CENTRAL_ROOT_ENV) {
         Ok(root) if !root.trim().is_empty() => c
             .with_business_central_root(&root)
@@ -57,17 +58,20 @@ pub(crate) fn odata(s: &Session) -> Result<Arc<ODataConnector>, String> {
 pub(crate) fn sharepoint(s: &Session) -> Result<Arc<SharePointConnector>, String> {
     crate::sandbox::require_network(s, "the SharePoint connector")?;
     Ok(Arc::new(SharePointConnector::new(
-        Settings::default(),
+        Settings::from_env()?,
         Some(lookup(s)),
     )))
 }
 
 pub(crate) fn hdfs(s: &Session) -> Result<Arc<HdfsConnector>, String> {
     crate::sandbox::require_network(s, "the HDFS connector")?;
-    Ok(Arc::new(HdfsConnector::new(Settings::default(), Some(lookup(s)))))
+    Ok(Arc::new(HdfsConnector::new(
+        Settings::from_env()?,
+        Some(lookup(s)),
+    )))
 }
 
 pub(crate) fn sdmx(s: &Session) -> Result<Arc<SdmxConnector>, String> {
     crate::sandbox::require_network(s, "the SDMX connector")?;
-    Ok(Arc::new(SdmxConnector::new(Settings::default())))
+    Ok(Arc::new(SdmxConnector::new(Settings::from_env()?)))
 }

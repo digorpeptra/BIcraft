@@ -9,7 +9,9 @@
 //!
 //! `GET /api/drawn/<page>` answers the same for the page drawn in its own colours: page.html
 //! shows a report-page tooltip with it (the tooltip page under the hovered point, as the
-//! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/view-snapshot.md).
+//! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/view-snapshot.md), and
+//! each visual that reads from right to left with its part of it (docs/right-to-left.md): every hit
+//! and plot names its `visual`.
 //!
 //! Both take the reader's scroll positions (#35) as the query's `s` ([`scroll_of`]): the page is
 //! drawn from them (`RenderOptions::scroll`), and the hit map carries each `scroll_view` region,
@@ -41,7 +43,7 @@ const MAX_PAGE: usize = 10_000;
 /// Most scroll positions one drawing takes.
 const MAX_SCROLLED: usize = 64;
 /// The farthest item a scroll position names (the renderer clamps it to the items it has).
-const MAX_SCROLL: usize = 1_000_000;
+const MAX_SCROLL: usize = 2_000_000_000;
 
 /// A page drawn (in high contrast, or in its own colours for `DRAWN_ROUTE`).
 pub(crate) struct Drawn {
@@ -94,7 +96,7 @@ fn scroll_of(snap: &Value, page: usize, raw: Option<&str>) -> Result<HashMap<Str
         .pointer(&format!("/report/pages/{page}/visuals"))
         .and_then(Value::as_array);
     let number = |t: &str, most: usize| -> Result<usize, String> {
-        if t.is_empty() || t.len() > 7 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        if t.is_empty() || t.len() > 10 || !t.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("malformed scroll position {t:?}"));
         }
         t.parse::<usize>()
@@ -179,6 +181,7 @@ pub(crate) fn draw(
         whole_trees: true,
         high_contrast,
         scroll: positions,
+        unread: bicraft_render::further::given_only(snap, page),
         ..RenderOptions::default()
     };
     let img = bicraft_render::render_page(snap, page, assets, &fonts, &opts)
@@ -190,8 +193,13 @@ pub(crate) fn draw(
     let hits: Vec<Value> = img
         .hits
         .iter()
-        .filter_map(bicraft_render::hits::Hit::to_json)
+        .filter_map(|h| Some(of_visual(h.to_json()?, &h.visual)))
         .take(MAX_HITS)
+        .collect();
+    let plots: Vec<Value> = bicraft_render::hover::plots_json(&img.plots)
+        .into_iter()
+        .zip(&img.plots)
+        .map(|(j, p)| of_visual(j, &p.visual))
         .collect();
     let body = json!({
         "seq": seq,
@@ -200,9 +208,18 @@ pub(crate) fn draw(
         "width": f64::from(img.width) / scale,
         "height": f64::from(img.height) / scale,
         "hits": hits,
-        "plots": bicraft_render::hover::plots_json(&img.plots),
+        "plots": plots,
     });
     Ok((body, img.png))
+}
+
+/// `region` (a hit or a plot) with the name of its visual, by which the page shows one visual of the
+/// drawing.
+fn of_visual(mut region: Value, visual: &str) -> Value {
+    if let Some(o) = region.as_object_mut() {
+        o.insert("visual".into(), json!(visual));
+    }
+    region
 }
 
 /// The page key of page `page` drawn in high contrast or not.

@@ -11,8 +11,8 @@ import { MAX_FIELDS, layoutCard } from "./card";
 import { TableVisual, roleColumns } from "./host";
 import { Hit } from "./kit";
 import { Drawn } from "./parts";
-import { Card, card, dropdown, group, number, textInput } from "./runtime/formatting";
-import { Look } from "./runtime/style";
+import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { Look, color as ink } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -50,19 +50,21 @@ export class Visual extends TableVisual implements IVisual {
             options: {
                 cardColumns: this.value("layout", "columns", 0),
                 cardAlign: this.value("layout", "align", ""),
+                cardFill: this.value("cards", "background", ""),
+                accentShow: this.value("cards", "accentShow", false),
+                accentColor: this.value("cards", "accentColor", ""),
+                cardGap: this.value("cards", "spacing", NaN),
+                cardPadding: this.value("cards", "padding", NaN),
+                outlineShow: this.value("outline", "show", false),
+                outlineColor: this.value("outline", "color", ""),
+                outlineWidth: this.value("outline", "width", NaN),
                 headingShow: this.value("heading", "show", true),
                 headingText: this.value("heading", "text", ""),
-                headingFamily: this.value("heading", "fontFamily", ""),
-                headingSize: this.value("heading", "fontSize", NaN),
-                headingColor: this.value("heading", "color", ""),
-                cardTitleFamily: this.value("cardTitle", "fontFamily", ""),
-                cardTitleSize: this.value("cardTitle", "fontSize", NaN),
-                cardTitleColor: this.value("cardTitle", "color", ""),
+                ...this.font("heading", "heading"),
+                ...this.font("cardTitle", "cardTitle"),
                 labelShow: this.value("categoryLabels", "show", true),
                 labelPosition: this.value("categoryLabels", "position", "below"),
-                labelFamily: this.value("categoryLabels", "fontFamily", ""),
-                labelSize: this.value("categoryLabels", "fontSize", NaN),
-                labelColor: this.value("categoryLabels", "color", ""),
+                ...this.font("label", "categoryLabels"),
             },
         };
     }
@@ -98,11 +100,27 @@ export class Visual extends TableVisual implements IVisual {
                     dropdown("layout", "align", this.say("Alignment"), align, this.items(ALIGN)),
                 ]),
             ]),
-            this.textCard("heading", this.say("Title"), true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
-            this.textCard("cardTitle", this.say("Card titles"), null, k.name + 1, k.label, []),
+            card("cards", this.say("Cards"), [
+                group("cards_group", this.say("Cards"), [
+                    color("cards", "background", this.say("Background color"), this.value("cards", "background", k.surface)),
+                    toggle("cards", "accentShow", this.say("Accent bar"), this.value("cards", "accentShow", false)),
+                    color("cards", "accentColor", this.say("Color of the accent bar"), this.value("cards", "accentColor", ink(k, 0))),
+                    number("cards", "spacing", this.say("Spacing"), this.value("cards", "spacing", 8), 0, 40),
+                    number("cards", "padding", this.say("Inner margin"), this.value("cards", "padding", 8), 0, 60),
+                ]),
+            ]),
+            card("outline", this.say("Outline"), [
+                group("outline_group", this.say("Outline"), [
+                    toggle("outline", "show", this.say("Show"), this.value("outline", "show", false)),
+                    color("outline", "color", this.say("Color"), this.value("outline", "color", k.label)),
+                    number("outline", "width", this.say("Width"), this.value("outline", "width", 1), 0.5, 10),
+                ]),
+            ]),
+            this.textCard("heading", this.say("Title"), true, true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
+            this.textCard("cardTitle", this.say("Card titles"), null, true, k.name + 1, k.label, []),
             // the text cards' Value joins this one
             card("labels", this.say("Value"), []),
-            this.textCard("categoryLabels", this.say("Labels"), true, k.name, k.text, [
+            this.textCard("categoryLabels", this.say("Labels"), true, false, k.name, k.text, [
                 dropdown("categoryLabels", "position", this.say("Position"), this.value("categoryLabels", "position", "below"), this.items(POSITION)),
             ]),
         ];

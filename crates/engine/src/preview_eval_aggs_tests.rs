@@ -84,6 +84,16 @@ fn aggs(s: &mut Session) -> Value {
     s.execute("dax.aggregations", &json!({})).unwrap()
 }
 
+/// Waits for the background jobs to end. No query runs meanwhile: each would put them off (they work
+/// while the session is idle), on a slow machine for ever.
+fn wait_jobs(s: &Session) {
+    let since = std::time::Instant::now();
+    while !super::storage::aggs::jobs_ended_for_tests(&s.preview.state.0.lock().unwrap()) {
+        assert!(since.elapsed().as_secs() < 240, "a background job never ended");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// The query with aggregations off then on (cold, then warm), each from emptied caches.
 fn both(
     s: &mut Session,
@@ -463,9 +473,8 @@ fn aggregations_build_in_the_background_off_the_query_path() {
     );
     assert_eq!(a["jobs"].as_u64().unwrap_or(0), 1, "a job started after it: {a}");
     let mut answered = false;
-    // the job works while the session is idle (no query for 200 ms)
     for _ in 0..60 {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_jobs(&s);
         s.execute("dax.clear_cache", &json!({})).unwrap();
         let again = evaluate(&mut s, Q, true).unwrap();
         s.background_work();
@@ -771,7 +780,7 @@ fn background_jobs_keep_aggregations_across_report_changes() {
             if a["jobs"].as_u64() == Some(0) && a["hits"].as_u64().unwrap_or(0) > 0 {
                 return a;
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            wait_jobs(s);
         }
         panic!("the background job never finished: {}", aggs(s));
     };
@@ -961,7 +970,7 @@ fn files_in(d: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// another language make them be built again.
 #[test]
 fn aggregations_are_kept_between_sessions() {
-    use super::storage::aggs::disk::set_test_dir;
+    use super::storage::aggs::disk::{load, set_test_dir};
     let dir = kept_dir("sessions");
     let sp = Spec {
         rows: 3_000,
@@ -1048,6 +1057,11 @@ fn aggregations_are_kept_between_sessions() {
     let (built, _) = report(&mut s4);
     assert!(built > 0, "a truncated file is not read");
     assert_eq!(answers(&mut s4), want);
+    // too short to hold a CRC: not read, and removed like the others
+    let short = dir.join("short.aggs");
+    std::fs::write(&short, b"BC").unwrap();
+    assert!(load(&short, 1, &mut |_, _| None).is_none());
+    assert!(!short.exists(), "a file of two bytes is removed");
     // other data (another identity): built again
     set_test_dir(Some(dir.to_path_buf()), Some(8));
     let mut s5 = session(&sp);
@@ -1106,7 +1120,7 @@ fn aggregations_build_eagerly_after_a_refresh() {
     // the first query once the job is done is answered by its aggregations
     let mut answered = false;
     for _ in 0..60 {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_jobs(&s);
         let jobs_left = aggs(&mut s)["jobs"].as_u64().unwrap_or(0);
         s.execute("dax.clear_cache", &json!({})).unwrap();
         evaluate(&mut s, Q, true).unwrap();

@@ -56,7 +56,7 @@ pub(crate) fn compare(a: &Report, b: &Report, opts: &Options, out: &mut Vec<Chan
     report_props(&mut cx, a, b);
     pages(&mut cx, a, b);
     bookmarks(&mut cx, a, b);
-    resources(&mut cx, &a.resources, &b.resources);
+    resources(&mut cx, a, b);
 }
 
 fn report_props(cx: &mut Ctx<'_>, a: &Report, b: &Report) {
@@ -360,14 +360,14 @@ fn page_pair<'r>(
         c.how = Some(How::Name);
     }
     let p = &mut c.properties;
-    opt_str(
-        p,
-        "display_option",
-        pa.display_option.as_deref(),
-        pb.display_option.as_deref(),
-    );
+    // PBIR always says the option, a page without one fits its page; it says no size for a dynamic one
+    let option = |pg: &'r Page| pg.display_option.as_deref().unwrap_or("FitToPage");
+    opt_str(p, "display_option", Some(option(pa)), Some(option(pb)));
     if !cx.opts.ignore_positions {
-        let size = |pg: &Page| format!("{}x{}", num(pg.width), num(pg.height));
+        let size = |pg: &'r Page| match option(pg) {
+            "DeprecatedDynamic" => "dynamic".to_string(),
+            _ => format!("{}x{}", num(pg.width), num(pg.height)),
+        };
         opt_str(p, "size", Some(&size(pa)), Some(&size(pb)));
     }
     opt_str(
@@ -691,8 +691,28 @@ fn resource_path(r: &Resource) -> String {
     r.path.replace('\\', "/")
 }
 
-fn resources(cx: &mut Ctx<'_>, a: &[Resource], b: &[Resource]) {
-    let (ma, mb) = (resource_map(a), resource_map(b));
+/// The list of the bookmarks (their order and groups), which PBIR keeps in a document of its own.
+const BOOKMARK_LIST: &str = "definition/bookmarks/bookmarks.json";
+
+/// The bookmark list a report without that document stands for: the one of its legacy layout, or
+/// its bookmarks in order, which is what a PBIR writer makes of them.
+fn bookmark_list(r: &Report) -> Option<Resource> {
+    if r.bookmarks.is_empty() || r.resources.iter().any(|x| resource_path(x) == BOOKMARK_LIST) {
+        return None;
+    }
+    let list = r.extra.get("legacy:bookmarks").cloned().unwrap_or_else(|| {
+        let items = r.bookmarks.iter().map(|b| json!({"name": b.name}));
+        json!({"items": items.collect::<Vec<_>>()})
+    });
+    Some(Resource {
+        path: BOOKMARK_LIST.into(),
+        bytes: list.to_string().into_bytes(),
+    })
+}
+
+fn resources(cx: &mut Ctx<'_>, a: &Report, b: &Report) {
+    let (la, lb) = (bookmark_list(a), bookmark_list(b));
+    let (ma, mb) = (resource_map(a, la.as_ref()), resource_map(b, lb.as_ref()));
     let paths: BTreeSet<&String> = ma.keys().chain(mb.keys()).collect();
     for path in paths {
         let id = format!("resource {path}");
@@ -744,8 +764,9 @@ fn resources(cx: &mut Ctx<'_>, a: &[Resource], b: &[Resource]) {
     }
 }
 
-fn resource_map(v: &[Resource]) -> BTreeMap<String, &Resource> {
-    v.iter().map(|r| (resource_path(r), r)).collect()
+fn resource_map<'r>(r: &'r Report, list: Option<&'r Resource>) -> BTreeMap<String, &'r Resource> {
+    let all = r.resources.iter().chain(list);
+    all.map(|r| (resource_path(r), r)).collect()
 }
 
 fn is_empty_object(v: &Value) -> bool {

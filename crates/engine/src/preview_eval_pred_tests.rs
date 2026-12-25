@@ -1,0 +1,103 @@
+//! The direct comparison of plain numbers against the comparison of values it stands for.
+
+use super::*;
+
+/// A predicate over a row: comparisons of the column with constants, and what joins them.
+fn predicate(next: &mut impl FnMut(u64) -> u64, constants: &[V], depth: u32) -> P {
+    let pick = |n: u64| constants[n as usize % constants.len()].clone();
+    if depth == 0 || next(3) == 0 {
+        // the column against a constant as it stores texts, or a list of them
+        match next(6) {
+            0 => {
+                let op = [Cmp::Eq, Cmp::StrictEq, Cmp::Ne][next(3) as usize];
+                return P::Stored(op, Box::new(P::Col), pick(next(64)), storage(next(3)));
+            }
+            1 => {
+                let set = (0..1 + next(3)).map(|_| pick(next(64))).collect();
+                return P::In(Box::new(P::Col), set, Some(storage(next(3))));
+            }
+            _ => {}
+        }
+        let op = ["=", "==", "<>", "<", "<=", ">", ">="][next(7) as usize];
+        let (a, b) = (P::Col, P::Const(pick(next(64))));
+        let (a, b) = if next(2) == 0 { (a, b) } else { (b, a) };
+        return P::Cmp(
+            Cmp::of(op).unwrap(),
+            Box::new(a),
+            Box::new(b),
+            TextOrder::default(),
+        );
+    }
+    let mut two = || {
+        let (a, b) = (
+            predicate(next, constants, depth - 1),
+            predicate(next, constants, depth - 1),
+        );
+        (Box::new(a), Box::new(b))
+    };
+    let ((a, b), join) = (two(), next(4));
+    match join {
+        0 => P::AndThen(a, b),
+        1 => P::OrElse(a, b),
+        2 => P::And(a, b),
+        _ => P::Not(a),
+    }
+}
+
+/// How a column stores texts: imported or not, in a model of one language or another.
+fn storage(n: u64) -> TextStorage {
+    match n {
+        0 => TextStorage::for_culture("en-US", false),
+        1 => TextStorage::for_culture("fr-FR", true),
+        _ => TextStorage::for_culture("en-US", true),
+    }
+}
+
+/// The direct tests are [`P::holds`] wherever they answer, and answer for plain numbers (whole ones,
+/// Currency, doubles and dates, a NaN, both zeros) and for texts matched with constant ones (case,
+/// accents, trailing blanks); blanks, booleans and whole numbers past the doubles' go the general
+/// way, errors included.
+#[test]
+fn numbers_and_texts_are_tested_as_their_values() {
+    let cells = [
+        CellValue::Null,
+        CellValue::Int(0),
+        CellValue::Int(-3),
+        CellValue::Int(42),
+        CellValue::Int(9_100_000_000_000_001),
+        CellValue::Int(9_100_000_000_000_002),
+        CellValue::Decimal(420_000),
+        CellValue::Decimal(-1),
+        CellValue::Real(-0.0),
+        CellValue::Real(0.1),
+        CellValue::Real(42.0),
+        CellValue::Real(f64::NAN),
+        CellValue::Real(f64::INFINITY),
+        CellValue::DateTime(42.0),
+        CellValue::Text("42".into()),
+        CellValue::Text("Été ".into()),
+        CellValue::Text("ete".into()),
+        CellValue::Text("ÉTÉ".into()),
+        CellValue::Text("ETE ".into()),
+        CellValue::Bool(true),
+    ];
+    let constants: Vec<V> = cells.iter().map(V::of_cell).collect();
+    let mut x = 7u64;
+    let mut next = |n: u64| {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33) % n
+    };
+    let (mut direct, mut texts) = (0, 0);
+    for _ in 0..4_000 {
+        let p = predicate(&mut next, &constants, 3);
+        for cell in &cells {
+            let general = p.holds(0, &V::of_cell(cell)).ok();
+            assert_eq!(p.holds_cell(cell), general, "{p:?} for {cell:?}");
+            direct += usize::from(plain_cell(cell).and_then(|x| p.holds_number(0, x)).is_some());
+            texts += usize::from(matches!(cell, CellValue::Text(x) if p.holds_text(x).is_some()));
+        }
+    }
+    assert!(direct > 5_000 && texts > 500, "{direct} {texts}");
+}

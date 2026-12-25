@@ -35,6 +35,9 @@ use crate::widgets;
 const ROW_H: f32 = 22.0;
 /// Indent of each level.
 const INDENT: f32 = 14.0;
+/// Rows laid out past each edge of what is seen: Tab and the arrows reach the next one there,
+/// and the tree scrolls to it.
+const SPARE: f32 = 3.0;
 /// Longest name drawn (characters).
 const MAX_LABEL: usize = 60;
 /// Most rows a node lists (the snapshot caps its lists too).
@@ -117,6 +120,21 @@ pub struct Explorer {
     pub query: String,
     /// `query` in lower case, for this frame.
     needle: String,
+    laid: Laid,
+}
+
+/// Which rows of the tree are laid out this frame: those in view and [`SPARE`] more, the one with
+/// the keyboard's focus and its neighbours wherever they are. The others only take their height
+/// (and their id, so that a row keeps its own as the tree scrolls).
+#[derive(Debug, Clone, Default)]
+struct Laid {
+    /// Rows passed so far this frame.
+    n: usize,
+    /// The row with the focus, this frame and the one before.
+    focus: Option<usize>,
+    was: Option<usize>,
+    /// Every row: a menu is open on one of them or one is dragged, which ends with its row.
+    all: bool,
 }
 
 impl Default for Explorer {
@@ -128,6 +146,7 @@ impl Default for Explorer {
             drawing: Vec::new(),
             query: String::new(),
             needle: String::new(),
+            laid: Laid::default(),
         }
     }
 }
@@ -272,6 +291,11 @@ impl Explorer {
     pub fn tree_ui(&mut self, ui: &mut Ui, cx: &Cx<'_>, out: &mut Out) {
         let l = cx.l;
         self.drawing.clear();
+        self.laid = Laid {
+            was: self.laid.focus,
+            all: egui::Popup::is_any_open(ui.ctx()) || ui.ctx().dragged_id().is_some(),
+            ..Laid::default()
+        };
         let name = l.t("Search the model", "Rechercher dans le modèle");
         ui.add(
             crate::text_box::TextEdit::singleline(&mut self.query)
@@ -335,6 +359,24 @@ impl Explorer {
         }
     }
 
+    /// Whether the next row is laid out ([`Laid`]); else its place is taken here.
+    fn seen(&mut self, ui: &mut Ui) -> bool {
+        let at = self.laid.n;
+        self.laid.n = at.saturating_add(1);
+        if ui.memory(egui::Memory::focused) == Some(ui.next_auto_id()) {
+            self.laid.focus = Some(at);
+        }
+        let near = |f: Option<usize>| f.is_some_and(|f| f.abs_diff(at) <= 1);
+        let size = row_size(ui);
+        let rect = Rect::from_min_size(ui.cursor().min, size);
+        let in_view = ui.clip_rect().expand2(vec2(0.0, SPARE * ROW_H)).intersects(rect);
+        if self.laid.all || in_view || near(self.laid.focus) || near(self.laid.was) {
+            return true;
+        }
+        ui.allocate_space(size);
+        false
+    }
+
     /// Whether a row named `text` matches the search (every row without one).
     fn hit(&self, text: &str) -> bool {
         self.needle.is_empty() || text.to_lowercase().contains(&self.needle)
@@ -349,7 +391,7 @@ impl Explorer {
     /// Properties pane shows it), its menu runs `menu`. Nothing when it does not match the search.
     #[allow(clippy::too_many_arguments)]
     fn item_row(
-        &self,
+        &mut self,
         ui: &mut Ui,
         cx: &Cx<'_>,
         out: &mut Out,
@@ -360,7 +402,7 @@ impl Explorer {
         drag: bool,
         menu: &[(&'static str, Value, Via)],
     ) -> Option<egui::Response> {
-        if !self.hit(text) {
+        if !self.hit(text) || !self.seen(ui) {
             return None;
         }
         let sel = Sel::Item(item);
@@ -398,6 +440,12 @@ impl Explorer {
         body: impl FnOnce(&mut Self, &mut Ui, &mut Out),
     ) {
         let open = self.is_open(key);
+        if !self.seen(ui) {
+            if open {
+                body(self, ui, out);
+            }
+            return;
+        }
         let selected = sel.as_ref().is_some_and(|x| cx.on(x));
         let r = row(ui, cx.l, depth, icon, text, Some(open), selected, false, false);
         if r.clicked() || crate::keyboard::tree_toggle(ui, &r, open) {
@@ -560,7 +608,7 @@ impl Explorer {
                     |me, ui, out| {
                         for (_, f) in &functions {
                             let name = s(f, "name");
-                            if !me.hit(name) {
+                            if !me.hit(name) || !me.seen(ui) {
                                 continue;
                             }
                             let resp = row(
@@ -625,7 +673,7 @@ impl Explorer {
                     None,
                     |me, ui, out| {
                         for (table, x) in &measures {
-                            if me.hit(s(x, "name")) {
+                            if me.hit(s(x, "name")) && me.seen(ui) {
                                 measure_row(ui, cx, out, table, x, 2);
                             }
                         }
@@ -649,7 +697,10 @@ impl Explorer {
                     &menu,
                     None,
                     |me, ui, out| {
-                        for p in perspectives.iter().filter(|p| me.hit(p)) {
+                        for p in &perspectives {
+                            if !me.hit(p) || !me.seen(ui) {
+                                continue;
+                            }
                             let resp = row(ui, cx.l, 2, Icon::Eye, p, None, false, false, false);
                             menu_on(
                                 &resp,
@@ -681,7 +732,10 @@ impl Explorer {
                     &menu,
                     None,
                     |me, ui, out| {
-                        for (i, r) in rels.iter().filter(|(_, r)| me.hit(&rel_text(r))) {
+                        for (i, r) in &rels {
+                            if !me.hit(&rel_text(r)) || !me.seen(ui) {
+                                continue;
+                            }
                             let sel = Sel::Rel(*i);
                             let on = cx.sel == Some(&sel);
                             let dim = r.get("active").and_then(Value::as_bool) == Some(false);
@@ -891,6 +945,75 @@ impl Explorer {
     /// A table with its columns and measures.
     fn table_ui(&mut self, ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, t: &Value, depth: usize) {
         let name = s(t, "name").to_string();
+        // the search: the table when its name or one of its fields holds the text
+        let all = self.hit(&name);
+        let fields = || {
+            ["columns", "measures"]
+                .into_iter()
+                .flat_map(|k| objects(t, k).into_iter().map(|(_, x)| s(x, "name")))
+                .chain(strings(t.get("hierarchies")))
+        };
+        if !all && !fields().any(|n| self.hit(n)) {
+            return;
+        }
+        let open = self.is_open(&format!("t:{name}"));
+        self.drawing.push(Sel::Table(name.clone()));
+        if self.seen(ui) {
+            self.table_row(ui, cx, out, t, depth, open);
+        }
+        if !open {
+            return;
+        }
+        // the display folders, each with its menu and, open, its fields (G190), then the fields
+        // at the table's root
+        for (path, d) in crate::folder_menu::folders(t, false) {
+            let parts: Vec<&str> = path.split('\\').collect();
+            let above_open = (1..parts.len()).all(|n| {
+                parts
+                    .get(..n)
+                    .is_some_and(|p| self.is_open(&format!("f:{name}:{}", p.join("\\"))))
+            });
+            if !above_open {
+                continue;
+            }
+            let key = format!("f:{name}:{path}");
+            let fopen = self.is_open(&key);
+            if !self.seen(ui) {
+                if fopen {
+                    self.fields_ui(ui, cx, out, t, all, depth + 1 + d, &path);
+                }
+                continue;
+            }
+            let leaf = parts.last().copied().unwrap_or_default();
+            let r = row(
+                ui,
+                cx.l,
+                depth + 1 + d,
+                Icon::Folder,
+                leaf,
+                Some(fopen),
+                false,
+                false,
+                false,
+            );
+            if r.clicked() || crate::keyboard::tree_toggle(ui, &r, fopen) {
+                self.toggle(&key);
+            }
+            crate::keyboard::context_menu(&r, |ui| {
+                if let Some(x) = crate::folder_menu::items(ui, t, &path, |id| state(cx, id), cx.l) {
+                    out.extra = Some(crate::object_menus::Extra::Folder(x));
+                }
+            });
+            if fopen {
+                self.fields_ui(ui, cx, out, t, all, depth + 1 + d, &path);
+            }
+        }
+        self.fields_ui(ui, cx, out, t, all, depth, "");
+    }
+
+    /// The row of table `t`, which shows its fields when `open`, and its menu.
+    fn table_row(&mut self, ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, t: &Value, depth: usize, open: bool) {
+        let name = s(t, "name").to_string();
         let menu = [
             ("table.rename", json!({"name": name}), Via::Invoke),
             ("table.remove", json!({"name": name}), Via::Invoke),
@@ -904,17 +1027,6 @@ impl Explorer {
                 Via::Invoke,
             ),
         ];
-        // the search: the table when its name or one of its fields holds the text
-        let all = self.hit(&name);
-        let fields = || {
-            ["columns", "measures"]
-                .into_iter()
-                .flat_map(|k| objects(t, k).into_iter().map(|(_, x)| s(x, "name")))
-                .chain(strings(t.get("hierarchies")))
-        };
-        if !all && !fields().any(|n| self.hit(n)) {
-            return;
-        }
         // a layout other than the one of all tables: Add to layout, or Add related tables and
         // Remove from layout for a table it shows
         let mut add = None;
@@ -959,8 +1071,6 @@ impl Explorer {
                 );
             }
         }
-        let key = format!("t:{name}");
-        let open = self.is_open(&key);
         let sel = Sel::Table(name.clone());
         let selected = cx.on(&sel);
         let r = row(
@@ -974,11 +1084,10 @@ impl Explorer {
             yes(t, "hidden"),
             false,
         );
-        self.drawing.push(sel.clone());
         // a plain click opens or closes it too, as Right / Left on the focused row
         let clicked = r.clicked() && pick(ui, out, sel);
         if clicked || crate::keyboard::tree_toggle(ui, &r, open) {
-            self.toggle(&key);
+            self.toggle(&format!("t:{name}"));
         }
         let l = cx.l;
         crate::keyboard::context_menu(&r, |ui| {
@@ -1010,48 +1119,6 @@ impl Explorer {
                 out.extra = Some(x);
             }
         });
-        if !open {
-            return;
-        }
-        // the display folders, each with its menu and, open, its fields (G190), then the fields
-        // at the table's root
-        for (path, d) in crate::folder_menu::folders(t, false) {
-            let parts: Vec<&str> = path.split('\\').collect();
-            let above_open = (1..parts.len()).all(|n| {
-                parts
-                    .get(..n)
-                    .is_some_and(|p| self.is_open(&format!("f:{name}:{}", p.join("\\"))))
-            });
-            if !above_open {
-                continue;
-            }
-            let key = format!("f:{name}:{path}");
-            let fopen = self.is_open(&key);
-            let leaf = parts.last().copied().unwrap_or_default();
-            let r = row(
-                ui,
-                cx.l,
-                depth + 1 + d,
-                Icon::Folder,
-                leaf,
-                Some(fopen),
-                false,
-                false,
-                false,
-            );
-            if r.clicked() || crate::keyboard::tree_toggle(ui, &r, fopen) {
-                self.toggle(&key);
-            }
-            crate::keyboard::context_menu(&r, |ui| {
-                if let Some(x) = crate::folder_menu::items(ui, t, &path, |id| state(cx, id), cx.l) {
-                    out.extra = Some(crate::object_menus::Extra::Folder(x));
-                }
-            });
-            if fopen {
-                self.fields_ui(ui, cx, out, t, all, depth + 1 + d, &path);
-            }
-        }
-        self.fields_ui(ui, cx, out, t, all, depth, "");
     }
 
     /// The columns, hierarchies and measures of table `t` directly in display folder `folder`
@@ -1079,6 +1146,10 @@ impl Explorer {
                 table: name.clone(),
                 name: cname.to_string(),
             };
+            self.drawing.push(sel.clone());
+            if !self.seen(ui) {
+                continue;
+            }
             let icon = if yes(c, "calculated") {
                 Icon::Calculator
             } else {
@@ -1095,7 +1166,6 @@ impl Explorer {
                 yes(c, "hidden"),
                 false,
             );
-            self.drawing.push(sel.clone());
             if resp.clicked() {
                 pick(ui, out, sel.clone());
             }
@@ -1129,7 +1199,7 @@ impl Explorer {
                 ),
             ];
             // and Hide or Unhide (New group is in the list above)
-            let hide = crate::object_menus::column_items(&name, cname, yes(c, "hidden"), cx.l);
+            let hide = crate::object_menus::column_items(&name, cname, yes(c, "hidden"), false, cx.l);
             let hide = hide.get(..1).unwrap_or_default();
             crate::keyboard::context_menu(&resp, |ui| {
                 ui.set_min_width(200.0);
@@ -1149,13 +1219,18 @@ impl Explorer {
             if !all && !self.hit(hname) {
                 continue;
             }
-            let item = Item::Hierarchy {
-                table: name.clone(),
-                name: hname.to_string(),
-            };
-            let sel = Sel::Item(item.clone());
             let hkey = format!("h:{name}:{hname}");
             let hopen = self.open.contains(&hkey);
+            if !self.seen(ui) {
+                if hopen {
+                    self.levels_ui(ui, cx, h, depth + 2);
+                }
+                continue;
+            }
+            let sel = Sel::Item(Item::Hierarchy {
+                table: name.clone(),
+                name: hname.to_string(),
+            });
             let resp = row(
                 ui,
                 cx.l,
@@ -1185,19 +1260,7 @@ impl Explorer {
                 ],
             );
             if hopen {
-                for (_, level) in objects(h, "levels") {
-                    row(
-                        ui,
-                        cx.l,
-                        depth + 2,
-                        Icon::Column,
-                        s(level, "name"),
-                        None,
-                        false,
-                        false,
-                        false,
-                    );
-                }
+                self.levels_ui(ui, cx, h, depth + 2);
             }
         }
         for (_, x) in objects(t, "measures").iter().filter(here) {
@@ -1209,7 +1272,19 @@ impl Explorer {
                 table: name.clone(),
                 name: s(x, "name").to_string(),
             });
-            measure_row(ui, cx, out, &name, x, depth + 1);
+            if self.seen(ui) {
+                measure_row(ui, cx, out, &name, x, depth + 1);
+            }
+        }
+    }
+
+    /// The levels of hierarchy `h`.
+    fn levels_ui(&mut self, ui: &mut Ui, cx: &Cx<'_>, h: &Value, depth: usize) {
+        for (_, level) in objects(h, "levels") {
+            if self.seen(ui) {
+                let name = s(level, "name");
+                row(ui, cx.l, depth, Icon::Column, name, None, false, false, false);
+            }
         }
     }
 }
@@ -1377,6 +1452,11 @@ fn items(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, menu: &[(&'static str, Value, 
     }
 }
 
+/// The room a row takes.
+fn row_size(ui: &Ui) -> egui::Vec2 {
+    vec2(ui.available_width().max(60.0), ROW_H)
+}
+
 /// One row: a chevron for a branch (`open`), the icon, the name; selected rows are lit, hidden
 /// or inactive objects dimmed. Its accessible label is its text (a generic name when empty).
 #[allow(clippy::too_many_arguments)]
@@ -1397,7 +1477,7 @@ pub(crate) fn row(
     } else {
         Sense::click()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(60.0), ROW_H), sense);
+    let (rect, resp) = ui.allocate_exact_size(row_size(ui), sense);
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, CornerRadius::same(4), t.selected);

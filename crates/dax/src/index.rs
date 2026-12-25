@@ -105,6 +105,12 @@ impl<'m> ModelIndex<'m> {
         self.column_of(t, name).map(|c| (t.table, c))
     }
 
+    /// Same as `model.table(table)?.measure(name)` ([`Table::measure`]).
+    pub fn table_measure(&self, table: &str, name: &str) -> Option<(&'m Table, &'m Measure)> {
+        let t = self.table_at(table)?;
+        self.measure_of(t, name).map(|m| (t.table, m))
+    }
+
     fn table_at(&self, name: &str) -> Option<TableAt<'m>> {
         let &idx = get(&self.tables, name)?;
         self.model.tables.get(idx).map(|table| TableAt { idx, table })

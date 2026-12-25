@@ -423,7 +423,7 @@ fn show_replace(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(860.0);
+            widgets::dialog_width(ui, 860.0);
             widgets::dialog_body(ui, "bicraft-replace-dax-body", |ui| {
                 replace_body(ui, &mut d, l, &mut calls);
             });
@@ -725,7 +725,7 @@ fn show_template(app: &mut App, ctx: &egui::Context) {
     .open(&mut open)
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
-        ui.set_width(860.0);
+        widgets::dialog_width(ui, 860.0);
         widgets::dialog_body(ui, "bicraft-measure-template-body", |ui| {
             template_body(ui, &mut d, &all, l, &mut calls);
         });
@@ -747,7 +747,7 @@ fn inherit_row(ui: &mut Ui, l: Lang, label: &str, v: &mut Option<String>) {
         let text = crate::tr!(
             l,
             "{label}: the base measure's",
-            "{label} : celui de la mesure de base",
+            "{label} : comme la mesure de base",
             label
         );
         if ui.checkbox(&mut keep, text).changed() {

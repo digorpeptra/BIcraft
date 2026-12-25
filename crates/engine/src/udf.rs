@@ -18,6 +18,7 @@ use crate::commands::model;
 use crate::dax_rename::{model_sites, refusal, rewrite_sites};
 use crate::edit::{self, Edit, apply};
 use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
+use crate::translations::name_of;
 
 /// The compatibility level user-defined functions need (Learn: "DAX UDFs require database
 /// compatibility level 1702 or higher").
@@ -27,32 +28,19 @@ const MAX_PARAMS: usize = 256;
 /// Longest function name, in characters.
 const MAX_NAME_CHARS: usize = 1024;
 
-fn functions(m: &bicraft_model::SemanticModel) -> &[Value] {
+/// The model's user-defined functions.
+pub(crate) fn functions(m: &bicraft_model::SemanticModel) -> &[Value] {
     m.extra
         .get("functions")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-fn name_of(f: &Value) -> &str {
-    f.get("name").and_then(Value::as_str).unwrap_or_default()
-}
-
 fn position(m: &bicraft_model::SemanticModel, name: &str) -> Result<usize, String> {
     functions(m)
         .iter()
         .position(|f| name_of(f).eq_ignore_ascii_case(name))
-        .ok_or_else(|| {
-            let names: Vec<&str> = functions(m).iter().map(name_of).take(20).collect();
-            if names.is_empty() {
-                format!("the model has no user-defined function `{name}` (it has none)")
-            } else {
-                format!(
-                    "the model has no user-defined function `{name}` (it has {})",
-                    names.join(", ")
-                )
-            }
-        })
+        .ok_or_else(|| crate::not_found::function(functions(m).iter().map(name_of), name))
 }
 
 /// Learn's naming rules: letters, digits and underscores, with periods for namespaces (not

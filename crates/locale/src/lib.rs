@@ -17,6 +17,7 @@
 //! - [`datefmt`]: .NET-style date/time patterns (`dddd d MMMM yyyy`), used by M and by
 //!   [`vb`] for the named formats;
 //! - [`vb`]: DAX `FORMAT` format strings (`#,0.00`, `Currency`, `Long Date`, `dd/mm/yyyy`, …);
+//! - [`cellformat`]: those format strings as a spreadsheet's number formats;
 //! - [`number`]: digit-level helpers (rounding, grouping, the general format);
 //! - [`parse`]: text → number the way DAX `VALUE` reads it, with the culture's separators and
 //!   currency symbol;
@@ -27,6 +28,7 @@
 //! `en-US` (see [`Locale::get`]).
 
 pub mod calendar;
+pub mod cellformat;
 pub mod collation;
 mod data;
 pub mod datefmt;
@@ -354,13 +356,10 @@ impl Locale {
         calendar::gregorian_year(year, self.year_offset())
     }
 
-    /// The Gregorian year of a year written with two digits: of this century, in the culture's
-    /// calendar (`67` is 2067, and 2567 of the Buddhist era in Thai, our 2024).
+    /// The Gregorian year of a year written with two digits, in the culture's calendar
+    /// ([`calendar::four_digit_year`]; `67` is 2567 of the Buddhist era in Thai, our 2024).
     pub fn two_digit_year(&self, year: i64) -> i64 {
-        match self.year_offset() {
-            0 => year.saturating_add(2000),
-            _ => self.gregorian_year(year.saturating_add(2500)),
-        }
+        calendar::two_digit_year(year, self.year_offset())
     }
 
     /// True for the invariant culture.

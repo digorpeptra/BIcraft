@@ -20,6 +20,32 @@ fn temp(name: &str) -> TempDir {
     TempDir::new(&format!("engine-{name}"))
 }
 
+/// Scripts, agents and the journals a crash leaves name commands and parameters as an earlier version
+/// did: `tests/vectors/older-versions/commands.json`, what 0.14.0 answered to the same question.
+#[test]
+fn commands_and_parameters_of_an_earlier_version_are_still_accepted() {
+    let then: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../vectors/older-versions/commands.json")).unwrap();
+    let mut gone = Vec::new();
+    for (id, params) in &then {
+        let e = Session::new()
+            .execute(id, &json!({"no such parameter": 0}))
+            .unwrap_err();
+        let list = e
+            .split_once("unknown parameter `no such parameter` (expected: ")
+            .and_then(|(_, rest)| rest.split_once(')'));
+        match list {
+            Some((list, _)) => {
+                let now: Vec<&str> = list.split(", ").collect();
+                let lost = params.iter().filter(|p| !now.contains(&p.as_str()));
+                gone.extend(lost.map(|p| format!("{id} {p}")));
+            }
+            None => gone.push(format!("{id}: {e}")),
+        }
+    }
+    assert!(gone.is_empty(), "{gone:#?}");
+}
+
 #[test]
 fn command_ids_are_unique_and_documented() {
     let mut ids: Vec<_> = COMMANDS.iter().map(|c| c.id).collect();
@@ -134,4 +160,16 @@ fn validate_dax_queries() {
     assert_eq!(v["diagnostics"][0]["code"], "unknown-column");
     assert_eq!(v["diagnostics"][0]["column"], 25);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unknown_command_names_the_closest_one() {
+    let mut s = Session::new();
+    let e = s.execute("measure.ad", &json!({})).unwrap_err();
+    assert!(
+        e.contains("`measure.ad`") && e.contains("did you mean `measure.add`"),
+        "{e}"
+    );
+    let e = s.execute("no.such.thing.at.all", &json!({})).unwrap_err();
+    assert!(!e.contains("did you mean"), "{e}");
 }

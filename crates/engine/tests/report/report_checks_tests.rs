@@ -209,7 +209,8 @@ fn hierarchies_levels_and_date_variations_are_resolved() {
             name: "bm".into(),
             document: json!({"explorationState": {"version": "1.3", "activeSection": r.pages[0].name,
                 "sections": {}, "filters": {"byExpr": [{"name": "f", "type": "Categorical",
-                    "expression": hl("Calendar", "Nope", "Year")}]}}}),
+                    "expression": hl("Calendar", "Nope", "Year")}]}}})
+            .into(),
         });
     }
     let all = issues(&mut s);
@@ -279,7 +280,8 @@ fn date_variation_columns_are_resolved() {
             name: "bm".into(),
             document: json!({"explorationState": {"version": "1.3", "activeSection": r.pages[0].name,
                 "sections": {}, "filters": {"byExpr": [{"name": "f", "type": "Categorical",
-                    "expression": vcol("Variation", "Day")}]}}}),
+                    "expression": vcol("Variation", "Day")}]}}})
+            .into(),
         });
     }
     let all = issues(&mut s);
@@ -316,7 +318,7 @@ fn bookmark_targets_are_checked_and_only_warned_about() {
             }
             NamedDocument {
                 name: name.into(),
-                document: d,
+                document: d.into(),
             }
         };
         r.bookmarks = vec![
@@ -397,11 +399,11 @@ fn hostile_shapes_do_not_crash() {
         r.bookmarks.push(NamedDocument {
             name: "bad".into(),
             document: json!({"options": {"targetVisualNames": [1, null]}, "explorationState": {"activeSection": 5,
-                "sections": {"x": 1, "y": {"visualContainers": [1]}}, "filters": {"byName": [], "byExpr": {}}}}),
+                "sections": {"x": 1, "y": {"visualContainers": [1]}}, "filters": {"byName": [], "byExpr": {}}}}).into(),
         });
         r.bookmarks.push(NamedDocument {
             name: "bad2".into(),
-            document: json!([1, 2]),
+            document: json!([1, 2]).into(),
         });
     }
     let all = issues(&mut s);

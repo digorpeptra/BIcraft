@@ -30,19 +30,21 @@
 //! are computed for each block's rows, by the thread that reads it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use bicraft_duckdb::{Column, ColumnValues, Groups};
 use bicraft_scan::pool;
 use bicraft_sqlite::{Blocks, ValueRef};
-use bicraft_vertipaq::CodedColumn;
+use bicraft_vertipaq::{CodedColumn, TextRows};
 
 use super::ast::Expr;
 use super::convert::CultureInfo;
 use super::decimal::Dec;
 use super::eval::{Interp, MAX_DAY, MIN_DAY};
 use super::fastcsv::{CountSink, Steps};
-use super::fastload::{Conv, Step, Types, chunk, fail, table, types_step};
+use super::fastload::{Conv, Step, Types, chosen_step, chunk, fail, table};
+use super::fastparquet::cents;
 use super::lib::parquet::UNIX_DAY;
 use super::lib::{duckdb, odbc};
 use super::local_sql::exec::m_value;
@@ -62,9 +64,7 @@ pub(super) fn try_load_into(
 ) -> Option<Result<(TableData, usize), Error>> {
     let (steps, body) = Steps::of(main, interp, opts);
     let top = steps.resolve(body);
-    let (chosen_last, top) = choices(&steps, interp, top)?;
-    let (types, table) = types_step(&steps, interp, top)?;
-    let (chosen_first, table) = choices(&steps, interp, table)?;
+    let (chosen, types, table) = chosen_step(&steps, interp, top)?;
     if !navigates(&steps, interp, table) {
         return None;
     }
@@ -72,14 +72,6 @@ pub(super) fn try_load_into(
         return None;
     };
     let types = types.as_ref();
-    let chosen = |columns: Vec<Source>| -> Option<Vec<Source>> {
-        let columns = choose(columns, &chosen_first)?;
-        // a type step naming a column the table does not have: the evaluator reports it
-        if types.is_some_and(|t| t.ops.iter().any(|(n, _)| !columns.iter().any(|c| c.name == *n))) {
-            return None;
-        }
-        choose(columns, &chosen_last)
-    };
     match lazy.stored()? {
         Stored::Duckdb { db, schema, name } => {
             let t = db.table(schema, name).ok()?;
@@ -89,7 +81,7 @@ pub(super) fn try_load_into(
                 ty: duckdb::m_type(&c.ty),
                 unread: c.unsupported.is_some(),
             });
-            let columns = chosen(columns.collect())?;
+            let columns = chosen.of(columns.collect(), Types::ops(types), |c: &Source| c.name.as_str())?;
             let wanted: Vec<usize> = columns.iter().filter(|c| !c.unread).map(|c| c.at).collect();
             // the rows are counted by a column that is read
             if wanted.is_empty() {
@@ -105,7 +97,7 @@ pub(super) fn try_load_into(
                 ty: odbc::m_type(c),
                 unread: false,
             });
-            let columns = chosen(columns.collect())?;
+            let columns = chosen.of(columns.collect(), Types::ops(types), |c: &Source| c.name.as_str())?;
             let computed = |c: &Source| {
                 let info = t.columns.get(c.at);
                 info.is_some_and(|c| c.generated == Some(bicraft_sqlite::Generated::Virtual))
@@ -134,55 +126,6 @@ struct Source {
     ty: MType,
     /// BIcraft does not read it: each of its cells is an error.
     unread: bool,
-}
-
-/// `Table.SelectColumns(…, names)`, or `Table.RemoveColumns` (`false`), as written.
-type Choice = (bool, Vec<String>);
-
-/// The steps that choose columns `top` starts with, the last one first, and what they choose from;
-/// `None` when one is not a plain list of names.
-fn choices<'e>(steps: &Steps<'e>, interp: &mut Interp, top: &'e Expr) -> Option<(Vec<Choice>, &'e Expr)> {
-    let mut found = Vec::new();
-    let mut top = top;
-    loop {
-        let (keep, args) = if let Some(a) = steps.call(interp, top, "Table.SelectColumns") {
-            (true, a)
-        } else if let Some(a) = steps.call(interp, top, "Table.RemoveColumns") {
-            (false, a)
-        } else {
-            return Some((found, top));
-        };
-        let [input, names] = args else { return None };
-        let names = match steps.value(interp, Some(names))? {
-            Value::Text(t) => vec![t.to_string()],
-            Value::List(l) => l
-                .iter()
-                .map(|v| match v {
-                    Value::Text(t) => Some(t.to_string()),
-                    _ => None,
-                })
-                .collect::<Option<_>>()?,
-            _ => return None,
-        };
-        found.push((keep, names));
-        top = steps.resolve(input);
-    }
-}
-
-/// `columns` as the steps leave them; `None` when one names a column twice or one that is not
-/// there, or leaves none (the evaluator reports it).
-fn choose(mut columns: Vec<Source>, steps: &[Choice]) -> Option<Vec<Source>> {
-    for (keep, names) in steps.iter().rev() {
-        let mut taken = Vec::with_capacity(names.len());
-        for n in names {
-            let at = columns.iter().position(|c| c.name == *n)?;
-            taken.push(columns.remove(at));
-        }
-        if *keep {
-            columns = taken;
-        }
-    }
-    (!columns.is_empty()).then_some(columns)
 }
 
 /// Whether `e` is `Odbc.DataSource(…)` navigated by items and their `Data` only: evaluating it
@@ -281,6 +224,8 @@ fn load<T: Table>(
             Some(t) => Some(Step::of(t)?),
         };
         let c = Conv::new(name, &ty, to)?;
+        // (a step to the type the column has changes nothing)
+        let step = step.filter(|_| c.to.is_some());
         cols.push(Col {
             at,
             unread,
@@ -315,6 +260,7 @@ fn load<T: Table>(
         }))
     };
     let mut kept: Vec<Vec<CellValue>> = cols.iter().map(|_| Vec::new()).collect();
+    let mut failed = Vec::new();
     let mut rows = 0usize;
     for from in (0..source.blocks()).step_by(round()) {
         for ready in in_parallel(from, source.blocks(), &read)? {
@@ -337,6 +283,7 @@ fn load<T: Table>(
                     }
                 }
                 (None, Body::Columns(columns)) => {
+                    crate::tally(&mut failed, &ready.errors);
                     for (k, mut c) in kept.iter_mut().zip(columns) {
                         k.append(&mut c);
                     }
@@ -346,7 +293,10 @@ fn load<T: Table>(
             }
         }
     }
-    Some(table(&convs, kept).map(|t| (t, rows)))
+    Some(table(&convs, kept).map(|mut t| {
+        t.set_errors(failed);
+        (t, rows)
+    }))
 }
 
 /// A block ready for the main thread.
@@ -435,7 +385,12 @@ struct Build<'c> {
     /// The rows once one did not.
     cells: Vec<CellValue>,
     errors: usize,
+    /// The dates and times of the texts met, a column of them having few that differ.
+    moments: HashMap<String, f64>,
 }
+
+/// The most texts [`Build::moments`] holds.
+const MOMENTS: usize = 1 << 14;
 
 impl<'c> Build<'c> {
     fn new(col: &'c Col, culture: &'c CultureInfo, nulls: bool) -> Self {
@@ -448,9 +403,15 @@ impl<'c> Build<'c> {
                 values: Vec::new(),
                 blank: Vec::new(),
             }),
-            Some(DataType::String) if col.step.is_none() => {
-                Some(Values::Coded(CodedColumn::with_capacity(0)))
-            }
+            Some(DataType::String) if col.step.is_none() => Some(Values::Texts(TextRows::default())),
+            Some(DataType::Decimal) if currency(col) => Some(Values::Decimal {
+                values: Vec::new(),
+                blank: Vec::new(),
+            }),
+            Some(DataType::DateTime) if !col.inferred => Some(Values::DateTime {
+                values: Vec::new(),
+                blank: Vec::new(),
+            }),
             _ => None,
         };
         Build {
@@ -461,11 +422,43 @@ impl<'c> Build<'c> {
             packed,
             cells: Vec::new(),
             errors: 0,
+            moments: HashMap::new(),
         }
+    }
+
+    /// The date or time of a text, converted once.
+    fn moment(&mut self, t: &str) -> Option<()> {
+        if let (Some(Values::DateTime { values, blank }), Some(x)) = (&mut self.packed, self.moments.get(t)) {
+            number(values, blank, Some(*x));
+            return Some(());
+        }
+        match (self.general(Value::text(t))?, &mut self.packed) {
+            (CellValue::DateTime(x), Some(Values::DateTime { values, blank })) => {
+                number(values, blank, Some(x));
+                if self.moments.len() < MOMENTS {
+                    self.moments.insert(t.to_string(), x);
+                }
+            }
+            (cell, _) => self.add(cell),
+        }
+        Some(())
     }
 
     /// Adds a value of a SQLite row; `None` when the evaluator must run the query.
     fn push(&mut self, v: &ValueRef<'_>) -> Option<()> {
+        // amounts the evaluator gives as they are; the others are the general path's
+        if let Some(Values::Decimal { values, blank }) = &mut self.packed {
+            let amount = match v {
+                ValueRef::Null => Some(None),
+                ValueRef::Integer(i) => i.checked_mul(10_000).map(Some),
+                ValueRef::Real(x) => cents(*x).map(Some),
+                _ => None,
+            };
+            if let Some(amount) = amount {
+                number(values, blank, amount);
+                return Some(());
+            }
+        }
         match (&mut self.packed, v) {
             // an inferred column with a whole number past 9e15 loads as doubles (`super::cell`), so
             // it is not packed as whole numbers
@@ -481,8 +474,11 @@ impl<'c> Build<'c> {
                 number(values, blank, Some(*i as f64));
             }
             (Some(Values::Real { values, blank }), ValueRef::Null) => number(values, blank, None),
-            (Some(Values::Coded(c)), ValueRef::Text(t)) => c.push_str(t).ok()?,
-            (Some(Values::Coded(c)), ValueRef::Null) => c.push(CellValue::Null).ok()?,
+            // (a block's texts are far from the 4 GiB rows can hold)
+            (Some(Values::Texts(rows)), ValueRef::Text(t)) => rows.push(t).then_some(())?,
+            (Some(Values::Texts(rows)), ValueRef::Null) => rows.push_blank(),
+            (Some(Values::DateTime { values, blank }), ValueRef::Null) => number(values, blank, None),
+            (Some(Values::DateTime { .. }), ValueRef::Text(t)) => self.moment(t)?,
             _ => {
                 let cell = self.general(match v {
                     ValueRef::Null => Value::Null,

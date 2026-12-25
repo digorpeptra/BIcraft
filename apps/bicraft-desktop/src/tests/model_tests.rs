@@ -171,8 +171,9 @@ fn model_tab_draws_the_viewers_diagram_and_shows_details() {
     h.get_by_label("Measure in");
     h.get_by_label("Mentioned in measures");
     h.get_by_label("Average");
-    // the panel's link goes back to the table (the first "Sales": "Measure in Sales")
-    h.get_all_by_label("Sales").next().unwrap().click();
+    // the panel's link goes back to the table ("Measure in Sales"; other panes name it too)
+    h.get_by_role_and_label(egui::accesskit::Role::Link, "Sales")
+        .click();
     h.step();
     h.step();
     assert_eq!(h.state().model_view.sel, Some(Sel::Table("Sales".into())));

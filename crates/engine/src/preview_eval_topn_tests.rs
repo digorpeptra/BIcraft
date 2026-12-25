@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::V;
 use super::storage_tests::{evaluate, same, star_with};
 use super::tables::sort_cmp;
-use super::topn::{TopKey, bound_with, top_rows};
+use super::topn::{TopKey, bound_with, finer_shares, top_by};
 use bicraft_locale::collation::TextOrder;
 
 fn splitmix(mut x: u64) -> u64 {
@@ -50,40 +50,15 @@ fn naive(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
 fn fast(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
     let len = rows.len();
     let take = take.min(len);
-    let full = |a: usize, b: usize| -> Ordering {
-        for (k, d) in desc.iter().enumerate() {
-            let o = sort_cmp(TextOrder::default(), &rows[a][k], &rows[b][k]);
-            let o = if *d { o.reverse() } else { o };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        Ordering::Equal
-    };
-    match take
+    let k0 = take
         .checked_sub(1)
-        .and_then(|_| TopKey::read(len, |i| &rows[i][0]))
-    {
-        Some(k0) => {
-            let cands = k0.candidates(take, desc[0]);
-            let cmp = |a: usize, b: usize| -> Ordering {
-                let o = k0.cmp_rows(a, b);
-                let o = if desc[0] { o.reverse() } else { o };
-                o.then_with(|| {
-                    for (k, d) in desc.iter().enumerate().skip(1) {
-                        let o = sort_cmp(TextOrder::default(), &rows[a][k], &rows[b][k]);
-                        let o = if *d { o.reverse() } else { o };
-                        if o != Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    Ordering::Equal
-                })
-            };
-            top_rows(cands, take, &cmp)
-        }
-        None => top_rows((0..len).collect(), take, &full),
-    }
+        .and_then(|_| TopKey::read(len, |i| &rows[i][0]));
+    let cands = match &k0 {
+        Some(k0) => k0.candidates(take, desc[0]),
+        None => (0..len).collect(),
+    };
+    let lang = TextOrder::default();
+    top_by(lang, cands, take, desc, k0.as_ref(), |r, k| &rows[r][k])
 }
 
 fn value(kind: u64, r: u64) -> V {
@@ -475,4 +450,51 @@ fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
     );
     // every query read its values from the scans (2 data sets, 2 runs each)
     assert_eq!(quick() - n0, 2 * 2 * queries.len());
+}
+
+/// `TOPN` over the rows of a model table keeps the same rows, ties and blanks included, whether its
+/// keys are columns (read by their codes) or expressions of the same order (a value per row), and
+/// counts the second under the query's memory cap, not the first.
+#[test]
+fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
+    let mut s = star_with(3_000, true, true);
+    let filtered = "FILTER(Ventes, Ventes[Quantite] > 3)";
+    for source in ["Ventes", filtered] {
+        for n in [1, 40, 5_000] {
+            for (a, b) in [("DESC", "ASC"), ("ASC", "DESC")] {
+                let query = |k1: &str, k2: &str| {
+                    format!(
+                        "EVALUATE TOPN({n}, {source}, {k1}, {a}, {k2}, {b}) \
+                         ORDER BY Ventes[Montant], Ventes[ClientKey], Ventes[Date], Ventes[ProduitKey]"
+                    )
+                };
+                let columns = query("Ventes[Quantite]", "Ventes[Montant]");
+                let same_order = query("Ventes[Quantite] * 2", "Ventes[Montant] * 2");
+                let want = evaluate(&mut s, &same_order, true).unwrap();
+                let got = evaluate(&mut s, &columns, true).unwrap();
+                assert!(same(&got["results"], &want["results"]), "{columns}");
+            }
+        }
+    }
+    // 3,000 rows of keys do not fit in a cap that holds the selection
+    let capped = |s: &mut crate::Session, k: &str| {
+        s.execute("dax.memory", &serde_json::json!({"query_budget": 150_000}))
+            .unwrap();
+        let q = format!("EVALUATE ROW(\"n\", COUNTROWS(TOPN(1, Ventes, {k})))");
+        evaluate(s, &q, true)
+    };
+    assert!(capped(&mut s, "Ventes[Montant]").is_ok());
+    let e = capped(&mut s, "Ventes[Montant] * 2").unwrap_err();
+    assert!(e.contains("TOPN keys of"), "{e}");
+}
+
+/// The groups of a small question are read by the thread that asks: sharing them would wake the others
+/// for less work than that takes.
+#[test]
+fn few_groups_are_not_shared_out() {
+    bicraft_scan::set_threads(Some(4));
+    let (few, many) = (finer_shares(1_000), finer_shares(1_000_000));
+    bicraft_scan::set_threads(None);
+    assert_eq!(few, 1);
+    assert!(many > 4, "{many}");
 }

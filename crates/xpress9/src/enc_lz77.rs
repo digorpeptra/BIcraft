@@ -158,7 +158,30 @@ pub struct Encoder {
     block_orig_size: u64,
     session_signature: u32,
     block_index: u32,
+
+    /// bicraft addition: [`Encoder::skip_where_matches_are_few`].
+    skips: Option<Skips>,
 }
+
+/// Where the match search stands in data it finds little in (not in upstream).
+#[derive(Debug, Clone, Copy, Default)]
+struct Skips {
+    /// Pieces left to write as literals.
+    left: u32,
+    /// How many the next piece searched in vain has written so.
+    next: u32,
+    /// Bits the matches of the piece saved over literals, about.
+    saved: usize,
+}
+
+/// Bytes searched, or not, at once.
+const SKIP_PIECE: usize = 32 << 10;
+/// Bytes looked at to see whether a piece repeats itself.
+const SAMPLE: usize = 1 << 10;
+/// The most pieces written as literals before one is searched again.
+const MOST_SKIPPED: u32 = 8;
+/// A piece's matches are too few when they save less than one bit out of so many.
+const SKIP_BELOW: usize = 50;
 
 impl Encoder {
     /// `Xpress9EncoderCreate` with no runtime flags. Memory use is about
@@ -201,7 +224,15 @@ impl Encoder {
             block_orig_size: 0,
             session_signature: 0,
             block_index: 0,
+            skips: None,
         })
+    }
+
+    /// bicraft addition (not in upstream): no matches are looked for in data where they are few, such as
+    /// packed ids and numbers, which is written as literals: a piece in which the search saved next to
+    /// nothing has the pieces after it left out, more of them each time.
+    pub(crate) fn skip_where_matches_are_few(&mut self) {
+        self.skips = Some(Skips::default());
     }
 
     /// `Xpress9EncoderVerifyParameters` + `Xpress9GetLz77Procs`.
@@ -288,6 +319,7 @@ impl Encoder {
         self.block_orig_size = 0;
         self.session_signature = xpress9_crc32(&session_seed.to_le_bytes(), 0);
         self.block_index = 0;
+        self.skips = self.skips.map(|_| Skips::default());
         self.session_active = true;
         Ok(())
     }
@@ -313,7 +345,7 @@ impl Encoder {
             .ok_or(Error::Internal("data buffer range"))?
             .copy_from_slice(tail);
         self.data_size = keep;
-        self.insert()?;
+        self.insert(keep)?;
         self.encode_position = keep;
         Ok(())
     }
@@ -380,8 +412,6 @@ impl Encoder {
                 self.data_size += bytes_to_copy;
                 processed += bytes_to_copy;
 
-                self.insert()?;
-
                 if self.ir.is_empty() {
                     // first write to the IR buffer: clear statistics
                     self.short_symbol_count.fill(0);
@@ -391,7 +421,12 @@ impl Encoder {
                 }
 
                 let before = self.encode_position;
-                self.pass1()?;
+                if self.skips.is_some() {
+                    self.pass1_skipping()?;
+                } else {
+                    self.insert(self.data_size)?;
+                    self.pass1()?;
+                }
                 self.block_orig_size += (self.encode_position - before) as u64;
             }
 
@@ -535,9 +570,9 @@ impl Encoder {
 
     /// `Xpress9Lz77EncInsert_SSE2`: scalar hashing (64-bit arithmetic) until the data is
     /// 16-byte aligned, then 16 positions at a time with 32-bit lanes, then scalar again.
-    fn insert_sse2(&mut self) -> Result<(), Error> {
+    fn insert_sse2(&mut self, last_position: usize) -> Result<(), Error> {
         let mut position = self.hash_insert_position;
-        let mut last_position = self.data_size;
+        let mut last_position = last_position;
         if last_position >= 4 {
             let hash_mask = self.hash_table_size_current - 1;
             let scalar = |v: u32| -> usize {
@@ -588,13 +623,12 @@ impl Encoder {
         Ok(())
     }
 
-    /// `Xpress9Lz77EncInsert`: add the new positions to the hash chains.
-    fn insert(&mut self) -> Result<(), Error> {
+    /// `Xpress9Lz77EncInsert`: add the new positions, those before `last_position`, to the hash chains.
+    fn insert(&mut self, last_position: usize) -> Result<(), Error> {
         if self.params.ptr_min_match_length == 4 && self.runtime_flags & FLAG_USE_SSE2 != 0 {
-            return self.insert_sse2();
+            return self.insert_sse2(last_position);
         }
         let mut position = self.hash_insert_position;
-        let last_position = self.data_size;
         if last_position >= 4 {
             let hash_mask = self.hash_table_size_current - 1;
             let stop = last_position - 4;
@@ -725,6 +759,7 @@ impl Encoder {
         let msb = get_msb(offset as u64)?;
         offset -= 1usize << msb;
         self.stored_bit_count += u64::from(msb);
+        self.note_saved(best_length, msb.saturating_add(8));
         let symbol =
             (msb as usize + (256 >> LZ77_MAX_SHORT_LENGTH_LOG) + self.params.mtf_entry_count as usize)
                 << LZ77_MAX_SHORT_LENGTH_LOG;
@@ -740,6 +775,7 @@ impl Encoder {
         min_match_length: usize,
         mtf_index: usize,
     ) -> Result<(), Error> {
+        self.note_saved(best_length, 8);
         let symbol = (mtf_index + (256 >> LZ77_MAX_SHORT_LENGTH_LOG)) << LZ77_MAX_SHORT_LENGTH_LOG;
         self.encode_length(symbol, best_length, min_match_length)
     }
@@ -853,6 +889,89 @@ impl Encoder {
         } else if mtf_count == 2 {
             *o1 = *o0;
             *o0 = offset;
+        }
+    }
+
+    /// bicraft addition: [`Encoder::insert`] and [`Encoder::pass1`] a piece at a time, or neither
+    /// ([`Encoder::skip_where_matches_are_few`]).
+    fn pass1_skipping(&mut self) -> Result<(), Error> {
+        // (the last bytes stay unhashed, as `insert` leaves them)
+        let last = self.data_size.saturating_sub(4);
+        while self.encode_position < last {
+            let from = self.encode_position;
+            let end = from.saturating_add(SKIP_PIECE).min(last);
+            let mut skips = self.skips.unwrap_or_default();
+            if skips.left > 0 && !self.repeats(from, end) {
+                skips.left -= 1;
+                self.skips = Some(skips);
+                self.literals(end)?;
+                continue;
+            }
+            self.skips = Some(Skips { saved: 0, ..skips });
+            self.insert(end.saturating_add(4))?;
+            self.pass1()?;
+            let searched = self.encode_position.saturating_sub(from);
+            let saved = self.skips.map_or(0, |s| s.saved);
+            if saved < searched.saturating_mul(8) / SKIP_BELOW {
+                skips.next = skips.next.saturating_mul(2).clamp(1, MOST_SKIPPED);
+                skips.left = skips.next;
+            } else {
+                skips.next = 0;
+            }
+            self.skips = Some(skips);
+        }
+        Ok(())
+    }
+
+    /// Whether the bytes from `from` to `end` repeat themselves enough to look for matches: seen in two
+    /// samples, by the four bytes that some of theirs have in common.
+    fn repeats(&self, from: usize, end: usize) -> bool {
+        let half = end.saturating_sub(from) / 2;
+        [from, from.saturating_add(half)].into_iter().any(|start| {
+            let sample = self
+                .data
+                .get(start..start.saturating_add(SAMPLE).min(end))
+                .unwrap_or_default();
+            let mut last = [0u32; 256];
+            let mut met = 0usize;
+            for w in sample.windows(4) {
+                let v = w.first_chunk::<4>().map_or(0, |w| u32::from_le_bytes(*w));
+                let slot = v.wrapping_mul(0x9E37_79B1) >> 24;
+                if let Some(l) = last.get_mut(slot as usize) {
+                    met += usize::from(*l == v);
+                    *l = v;
+                }
+            }
+            met > SAMPLE / 32
+        })
+    }
+
+    /// The bytes up to `end` as literals, left out of the hash chains.
+    fn literals(&mut self, end: usize) -> Result<(), Error> {
+        let bytes = self
+            .data
+            .get(self.encode_position..end)
+            .ok_or(Error::Internal("literal position"))?;
+        let mut counts = [0u32; 256];
+        for &b in bytes {
+            if let Some(c) = counts.get_mut(usize::from(b)) {
+                *c = c.wrapping_add(1);
+            }
+        }
+        for (all, c) in self.short_symbol_count.iter_mut().zip(counts) {
+            *all = all.wrapping_add(c);
+        }
+        self.ir.extend(bytes.iter().map(|&b| u16::from(b)));
+        self.encode_position = end;
+        self.hash_insert_position = end.max(self.hash_insert_position);
+        self.mtf.last_ptr = 0;
+        Ok(())
+    }
+
+    /// Notes the bits a match saves over as many literals, about.
+    fn note_saved(&mut self, length: usize, bits: u32) {
+        if let Some(s) = &mut self.skips {
+            s.saved = s.saved.saturating_add((length * 8).saturating_sub(bits as usize));
         }
     }
 

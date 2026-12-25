@@ -5,6 +5,7 @@
 
 export { Interactions } from "./interactions";
 export { contrastOf, contrastPrim, inked } from "./contrast";
+export { MAX_ROWS, cut, laidOver, roomOver, sayCuts, unread, unreadOf, withRows } from "./cuts";
 export { boundRoles, missingRoles, objectValue, ownFormat, rowFormat, tableOf } from "./data";
 export { DIRECTIONS, baseDirection, mirror, rtlLocale, turned } from "./direction";
 export { MAX_FILLS, fillsFromJson, fillsOf, fillsOfView, rowColorIn } from "./fills";
@@ -13,6 +14,7 @@ export { card, color, group, model, number, textArea, textInput, toggle } from "
 export { landingText } from "./landing";
 export { LegendScroll, legendFirst, legendRowOf, mirrorLegend } from "./legend";
 export { keyAction, moveFocus } from "./keys";
+export { PLACES, aside, placed, sideWidth } from "./side_legend";
 export { categoryIds, clickPlan, dimmed, multiIds, rowsOf } from "./selection";
 export { cultureOf, joinNames, langOf, word } from "./strings";
 export { cornerPath, decorate, freshData, motionAllowed } from "./paint";

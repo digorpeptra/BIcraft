@@ -3,7 +3,7 @@
 
 use super::steps::{self, insert_step};
 use super::transform::{FilterOp, Literal, Transform};
-use super::transform_more::{COLUMN_OPS, ColumnOp, More, OpArgs, Rule};
+use super::transform_more::{Argument, Arithmetic, COLUMN_OPS, ColumnOp, More, OpArgs, Rule};
 use super::*;
 use CellValue::{Int, Null, Real, Text};
 
@@ -722,4 +722,91 @@ fn choose_columns_value_lists_plain_new_columns_and_custom_columns_read_back() {
     ] {
         assert_eq!(read(m), None, "{m}");
     }
+}
+
+#[test]
+fn counting_listing_and_splitting_by_length() {
+    // a value, not a table: read back through a one-cell table
+    let value = |x: More| {
+        let m = add(T, x);
+        let m = format!("let V =\n{m}\nin #table({{\"V\"}}, {{{{if V is list then List.Count(V) else V}}}})");
+        col(&load_m(&m, &lim()).unwrap_or_else(|e| panic!("{e}\n{m}")), "V")
+    };
+    assert_eq!(value(More::CountRows), [Int(5)]);
+    assert_eq!(value(More::ToList("City".into())), [Int(5)]);
+    let q = "let Source = #table({\"Code\"}, {{\"FR75A\"}, {\"DE\"}, {null}}) in Source";
+    let split = More::SplitLength {
+        column: "Code".into(),
+        length: 2,
+        parts: 3,
+    };
+    let t = apply(q, split.clone());
+    assert_eq!(names(&t), ["Code.1", "Code.2", "Code.3"]);
+    assert_eq!(col(&t, "Code.1"), [s("FR"), s("DE"), Null]);
+    assert_eq!(col(&t, "Code.3"), [s("A"), Null, Null]);
+    // the gear reads the step back
+    let m = Transform::More(split).m("Source").unwrap();
+    let (prev, v) = super::transform_parse::settings(&m, &lim()).unwrap();
+    assert_eq!(prev, "Source");
+    assert_eq!(
+        v,
+        serde_json::json!({"kind": "split_length", "column": "Code", "length": 2, "parts": 3})
+    );
+}
+
+#[test]
+fn operations_between_columns_and_invoked_functions() {
+    let q = "let Source = #table(type table [A = number, B = number, C = number], {{7, 2, 1}, {9, 3, null}}) in Source";
+    let over = |op, columns: &[&str]| {
+        let x = More::ColumnArithmetic {
+            op,
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            name: Some("R".into()),
+            skip_blanks: true,
+        };
+        col(&apply(q, x), "R")
+            .iter()
+            .map(|v| match v {
+                Int(x) => *x as f64,
+                Real(x) => *x,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // a null counts as nothing in a sum and a product that leave blanks out
+    assert_eq!(over(Arithmetic::Add, &["A", "B", "C"]), [10.0, 12.0]);
+    assert_eq!(over(Arithmetic::Multiply, &["A", "B", "C"]), [14.0, 27.0]);
+    // the first column picked is the left one
+    assert_eq!(over(Arithmetic::Subtract, &["B", "A"]), [-5.0, -6.0]);
+    assert_eq!(over(Arithmetic::Divide, &["A", "B"]), [3.5, 3.0]);
+    assert_eq!(over(Arithmetic::IntegerDivide, &["A", "B"]), [3.0, 3.0]);
+    assert_eq!(over(Arithmetic::Modulo, &["A", "B"]), [1.0, 0.0]);
+    assert_eq!(over(Arithmetic::PercentOf, &["A", "B"]), [350.0, 300.0]);
+    for (op, columns) in [
+        (Arithmetic::Add, vec!["A"]),
+        (Arithmetic::Divide, vec!["A", "B", "C"]),
+        (Arithmetic::Subtract, vec!["A"]),
+    ] {
+        let x = More::ColumnArithmetic {
+            op,
+            columns: columns.into_iter().map(String::from).collect(),
+            name: None,
+            skip_blanks: true,
+        };
+        assert!(x.m("Source").is_err(), "{op:?}");
+    }
+    let q =
+        "let #\"Net price\" = (p, rate) => p * (1 - rate), Source = #table({\"P\"}, {{10}, {20}}) in Source";
+    let t = apply(
+        q,
+        More::InvokeFunction {
+            function: "Net price".into(),
+            name: Some("Net".into()),
+            arguments: vec![
+                Argument::Column("P".into()),
+                Argument::Value(Literal::Number(0.5)),
+            ],
+        },
+    );
+    assert_eq!(col(&t, "Net"), [Int(5), Int(10)]);
 }

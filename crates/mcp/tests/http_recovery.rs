@@ -2,21 +2,18 @@
 //! that expires with unsaved edits, a server restart, and the workspace's own session leave a
 //! journal; reopening the file offers it back, to the same identity only.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
-use bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
+use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, IdleClock};
 use bicraft_mcp::{HttpConfig, HttpServer};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 
@@ -164,10 +161,12 @@ fn eventually(what: &str, f: impl Fn() -> bool) {
 #[test]
 fn an_expired_view_keeps_its_edits_and_the_file_offers_them_back() {
     let (dir, root) = workspace("recovery-view-expiry");
+    let clock = IdleClock::default();
     let server = start(
         &root,
         HttpConfig {
-            view_idle: Duration::from_millis(200),
+            view_idle: Duration::from_secs(60),
+            idle_clock: Some(clock.clone()),
             ..config(&dir)
         },
     );
@@ -181,8 +180,8 @@ fn an_expired_view_keeps_its_edits_and_the_file_offers_them_back() {
     // nothing written next to the workspace's files
     assert!(std::fs::read_dir(root.join("a")).unwrap().count() == 2);
     // four times the idle time later, the view is gone
-    std::thread::sleep(Duration::from_millis(1200));
-    eventually("the dirty view expires", || state(a, "", &v).status == 404);
+    clock.advance(Duration::from_secs(240));
+    assert_eq!(state(a, "", &v).status, 404, "the dirty view never expired");
     // the user opens the file again: the edits are offered
     let again = view(a, "", "two.bim");
     let list = ok(on_view(a, "", &again, "recovery.list", json!({})));

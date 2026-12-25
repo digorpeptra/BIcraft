@@ -14,14 +14,14 @@ enforces it from the table in `xtask/src/layers.rs`, where every new crate is re
 
 | Layer | Crates (`bicraft-*`) | Responsibility |
 |---|---|---|
-| below L0 | `env`, `mem`, `collation` | `BICRAFT_*` environment variables and the temporary folders (`scratch.rs`); the process memory pool; the engine's text order and text identity, shared by the DAX evaluator and the VertiPaq writer. No workspace dependency |
+| below L0 | `env`, `mem`, `collation` | `BICRAFT_*` environment variables, the temporary folders (`scratch.rs`) and files written whole or together (`files.rs`, `changes.rs`), the authorities every TLS client trusts (`authority.rs`, a feature); the process memory pool; the engine's text order and text identity, shared by the DAX evaluator and the VertiPaq writer. No workspace dependency |
 | L0 | `opc`, `locale`, `xpress9`, `xpress8`, `sqlite`, `abf`, `vertipaq`, `scan`, `versions`, `mlang`, `tsbuild`, `http`, `auth` | Primitives: ZIP/OPC and UTF-16LE text, cultures and calendars, the XPress9 and Plain LZ77 codecs, SQLite, ABF backups, VertiPaq storage and scans, M language services, the custom visuals' TypeScript build, HTTP plumbing, authentication |
 | L1 | `model`, `report`, `visuals` | The in-memory semantic model and report shared by every format, and the catalog of visual types |
 | L2 | `dax`, `data` | DAX lexer → parser → binder → diagnostics; table data and Power Query |
 | L3 | `tmsl`, `tmdl`, `metadata`, `pbir`, `layout`, `diff`, `powerpivot`, `databricks`, `sqlserver`, `webdata` | Model and report serializations, the semantic diff, Power Pivot import, connectors |
 | L4 | `pbix`, `pbip`, `pbixwriter`, `bpa`, `render` | Containers (PBIX/PBIT packages and PBIP folders), best-practice rules, the page renderer |
 | L5 | `engine`, `view` | The session and every action as a command; the live viewer page and its loopback server |
-| L6 | `mcp`, `controller`, `ui` | The MCP server over the engine; the Kubernetes workspace controller; the egui UI shared by the desktop and browser shells (no engine outside its tests) |
+| L6 | `mcp`, `controller`, `ui`, `engine-tests` | The MCP server over the engine; the Kubernetes workspace controller; the egui UI shared by the desktop and browser shells (no engine outside its tests); the engine's integration tests, a package of their own ([ci.md](ci.md#the-engines-tests-a-package-of-their-own-2026-12-24)) |
 | apps | `bicraft-cli`, `bicraft-desktop`, `bicraft-web` | The binaries `bicraft-cli` (CLI and `bicraft-cli mcp`) and `bicraft` (the desktop app, the native shell of the UI); the browser shell of the UI |
 
 Nothing below L6 depends on the engine, and nothing below L5 uses an async runtime.

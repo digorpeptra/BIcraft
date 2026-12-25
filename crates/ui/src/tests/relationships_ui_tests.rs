@@ -426,3 +426,17 @@ fn a_relationships_menu_acts_on_its_row() {
     );
     assert_eq!(listed(&h).len(), 2);
 }
+
+/// Past the relationships the window lists, the count is still the model's.
+#[test]
+fn the_count_is_every_relationship_of_the_model() {
+    let mut h = app_with("en-US", session);
+    manage(&mut h, "Manage relationships");
+    let rows: Vec<Value> = (0..2_001)
+        .map(|i| json!({"name": format!("r{i}"), "from_table": "Sales", "from_column": format!("Key {i}"), "to_table": "Product", "to_column": "Key"}))
+        .collect();
+    let v = json!({"count": rows.len(), "relationships": rows});
+    crate::relationships_dialog::answer(h.state_mut(), crate::relationships_dialog::Step::List, Ok(v));
+    steps(&mut h, 3);
+    h.get_by_label("2000 of 2001 relationships");
+}

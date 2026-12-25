@@ -15,8 +15,11 @@
 use std::rc::Rc;
 
 use super::criteria::{Equation, RowEquation};
-use super::table::{col, count_or_while, index_of, make, nested_join, sorted_rows, sub_table};
-use super::{Builtin, arg, b, conv_err, count, func, items, names, opt_number, record, tbl, text};
+use super::table::{col, count_or_while, index_of, make, make_rows, nested_join, sorted_rows, sub_table};
+use super::{
+    Builtin, NOT_ENOUGH, TOO_MANY, arg, b, conv_err, count, func, items, names, opt_number, out_of_range,
+    record, tbl, text, unfold,
+};
 use crate::m::eval::{Interp, values_equal};
 use crate::m::value::{Column, Facet, Kind, MType, Record, Res, Table, Value, expr_err};
 
@@ -25,7 +28,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Table.AddRankColumn", 3, 4, add_rank_column),
     b("Table.AggregateTableColumn", 3, 3, aggregate_table_column),
     b("Table.AlternateRows", 4, 4, alternate_rows),
-    b("Table.ApproximateRowCount", 1, 1, approximate_row_count),
+    b("Table.ApproximateRowCount", 1, 1, super::table::row_count),
     b("Table.ClearDown", 2, 2, clear_down),
     b("Table.ColumnsOfType", 2, 2, columns_of_type),
     b("Table.CombineColumnsToRecord", 3, 4, combine_columns_to_record),
@@ -49,13 +52,6 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Table.TransformColumnNames", 2, 3, transform_column_names),
 ];
 
-const NOT_ENOUGH: &str = "There weren't enough elements in the enumeration to complete the operation.";
-const TOO_MANY: &str = "There were too many elements in the enumeration to complete the operation.";
-
-fn out_of_range<T>(name: &str) -> Res<T> {
-    expr_err(format!("The '{name}' argument is out of range."))
-}
-
 /// A non-negative whole argument named `name` in the out-of-range error; null gives `default`.
 fn range_arg(v: &Value, name: &str, default: usize) -> Res<usize> {
     match opt_number(v)? {
@@ -65,7 +61,7 @@ fn range_arg(v: &Value, name: &str, default: usize) -> Res<usize> {
         } else {
             n as usize
         }),
-        Some(_) => out_of_range(name),
+        Some(_) => out_of_range(name, v),
     }
 }
 
@@ -401,7 +397,7 @@ fn split(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let size = range_arg(arg(a, 1), "pageSize", 0)?;
     if size == 0 {
-        return out_of_range("pageSize");
+        return out_of_range("pageSize", arg(a, 1));
     }
     let all: Vec<usize> = (0..t.rows.len()).collect();
     interp.tick(all.len() as u64)?;
@@ -489,6 +485,10 @@ fn aggregate_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         } else {
             cols.push(c.clone());
         }
+    }
+    let plain: Vec<(Rc<str>, Value)> = specs.iter().map(|(c, f, _)| (Rc::clone(c), f.clone())).collect();
+    if let Some(rows) = unfold::aggregate_join(interp, &t, ci, &plain)? {
+        return make_rows(interp, cols, rows);
     }
     let mut rows = Vec::with_capacity(t.rows.len());
     for row in &t.rows {
@@ -730,7 +730,7 @@ fn type_name(ty: &MType) -> String {
     };
     match facet {
         Some(f) => format!("{f}.Type"),
-        None => format!("{}.Type", crate::m::eval::title(ty.name())),
+        None => format!("{}.Type", super::kind_title(ty.kind)),
     }
 }
 
@@ -771,10 +771,6 @@ pub(crate) fn schema(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         .map(|(i, n)| col(*n, fixed.get(i).map_or_else(MType::any, |k| MType::prim(*k))))
         .collect();
     make(interp, cols, rows)
-}
-
-fn approximate_row_count(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(Value::num(tbl(arg(a, 0))?.rows.len() as f64))
 }
 
 /// `Table.ToList(table, combiner)`: each row's values given to the combiner as a list; the

@@ -17,7 +17,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::misc::{base64_encode, binary, binary_from_text, quote_csv, text_to_binary};
-use super::{Builtin, arg, b, conv_err, items, names, native, opt_number, record, text};
+use super::types::type_arg;
+use super::{Builtin, arg, b, conv_err, items, names, native, opt_number, out_of_range, record, text};
 use crate::m::convert;
 use crate::m::eval::{
     Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, values_equal,
@@ -130,16 +131,12 @@ fn check_bytes(interp: &Interp, n: usize) -> Res<()> {
     Ok(())
 }
 
-fn out_of_range<T>(name: &str) -> Res<T> {
-    expr_err(format!("The '{name}' argument is out of range."))
-}
-
 /// A non-negative whole argument named `name` in the out-of-range error; values past the
 /// addressable range clamp to it.
 fn index_arg(v: &Value, name: &str) -> Res<Option<usize>> {
     match opt_number(v)? {
         None => Ok(None),
-        Some(n) if n.fract() != 0.0 || n < 0.0 || n.is_nan() => out_of_range(name),
+        Some(n) if n.fract() != 0.0 || n < 0.0 || n.is_nan() => out_of_range(name, v),
         Some(n) if n >= usize::MAX as f64 => Ok(Some(usize::MAX)),
         Some(n) => Ok(Some(n as usize)),
     }
@@ -152,7 +149,7 @@ fn binary_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Value::Null => Ok(Value::Null),
         Value::Binary(_) => Ok(arg(a, 0).clone()),
         Value::Text(_) => binary_from_text(interp, a),
-        _ => crate::m::value::err("DataFormat.Error", "We couldn't convert to Binary."),
+        other => conv_err(other, "Binary"),
     }
 }
 
@@ -170,6 +167,14 @@ fn binary_combine(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 /// `Binary.Range(binary, offset, count)`: the bytes from `offset` (clamped to the end), at most
 /// `count` of them.
 fn binary_range(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    // a part of a file not read yet is read there
+    if let Value::Binary(bin) = arg(a, 0)
+        && let Some(offset) = index_arg(arg(a, 1), "offset")?
+        && let count = index_arg(arg(a, 2), "count")?
+        && let Some(part) = bin.part(offset as u64, count.map(|c| c as u64))?
+    {
+        return Ok(Value::Binary(Rc::new(part)));
+    }
     let bytes = binary(arg(a, 0))?;
     let Some(offset) = index_arg(arg(a, 1), "offset")? else {
         return conv_err(&Value::Null, "Number");
@@ -184,7 +189,7 @@ fn binary_split(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let bytes = binary(arg(a, 0))?;
     let page = match index_arg(arg(a, 1), "pageSize")? {
         Some(p) if p > 0 => p,
-        _ => return out_of_range("pageSize"),
+        _ => return out_of_range("pageSize", arg(a, 1)),
     };
     interp.check_rows(bytes.len().div_ceil(page))?;
     Ok(Value::list(
@@ -416,14 +421,6 @@ fn nullable_equals(_: &mut Interp, a: &[Value]) -> Res<Value> {
         return Ok(Value::Null);
     }
     Ok(Value::Logical(values_equal(arg(a, 0), arg(a, 1))))
-}
-
-/// A required type argument.
-fn type_arg(v: &Value) -> Res<MType> {
-    match v {
-        Value::Type(t) => Ok((**t).clone()),
-        other => conv_err(other, "Type"),
-    }
 }
 
 fn type_is(_: &mut Interp, a: &[Value]) -> Res<Value> {

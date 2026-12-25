@@ -134,6 +134,14 @@ fn column_ref(t: &str, c: &str) -> String {
 
 /// The model's date columns: (reference, label).
 fn date_columns(app: &App) -> Vec<(String, String)> {
+    date_column_names(app)
+        .into_iter()
+        .map(|(t, c)| (column_ref(&t, &c), format!("{t}[{c}]")))
+        .collect()
+}
+
+/// The model's date columns: (table, column).
+fn date_column_names(app: &App) -> Vec<(String, String)> {
     let tables = app
         .loaded
         .as_ref()
@@ -149,8 +157,7 @@ fn date_columns(app: &App) -> Vec<(String, String)> {
         }
         for c in t.get("columns").and_then(Value::as_array).into_iter().flatten() {
             if c.get("data_type").and_then(Value::as_str) == Some("dateTime") {
-                let cn = name_of(c);
-                out.push((column_ref(&tn, &cn), format!("{tn}[{cn}]")));
+                out.push((tn.clone(), name_of(c)));
             }
         }
         if out.len() >= MAX_LISTED {
@@ -180,10 +187,52 @@ fn free_name(app: &App) -> String {
         .unwrap_or_else(|| "Date".into())
 }
 
+/// The date columns ticked when the dialog opens: the first one of each table that a
+/// relationship can start from, so that the new table filters the model as it is made. Left to
+/// the user: a table on the one side of a relationship (a second path to the tables it filters)
+/// and one whose dates a date table filters already.
+fn suggested(app: &App) -> Vec<String> {
+    let rels = app
+        .loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/model/relationships"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let s = |r: &Value, k: &str| {
+        r.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let own: Vec<&Value> = rels
+        .iter()
+        .filter(|r| !s(r, "to_table").starts_with("localdatetable_"))
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (table, column) in date_column_names(app) {
+        let t = table.to_lowercase();
+        if seen.contains(&t) {
+            continue;
+        }
+        seen.push(t.clone());
+        let filters = own.iter().any(|r| s(r, "to_table") == t);
+        let dated = own
+            .iter()
+            .any(|r| s(r, "from_table") == t && s(r, "from_column") == column.to_lowercase());
+        if !filters && !dated {
+            out.push(column_ref(&table, &column));
+        }
+    }
+    out
+}
+
 /// Opens the dialog.
 pub fn open(app: &mut App) {
     app.cmd.date_table = Some(Dialog {
         name: free_name(app),
+        relate: suggested(app),
         ..Dialog::default()
     });
 }
@@ -339,7 +388,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(520.0);
+            widgets::dialog_width(ui, 520.0);
             widgets::dialog_body(ui, "bicraft-date-table-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });

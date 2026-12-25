@@ -183,6 +183,40 @@ fn a_keys_blocks_give_every_row_once() {
     assert_eq!(one_without, None);
 }
 
+/// The keys of a large column take the memory of those no longer needed: only the sampled ones (half of
+/// the rows with the blocks of the tests) and a few blocks' are made new, not one a row and a pass, and
+/// what a key held before does not show in the order.
+#[test]
+fn a_sort_makes_its_keys_in_the_memory_of_those_before() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let n = 400 * super::sort::BLOCK;
+    let new = AtomicUsize::new(0);
+    let key = |i: usize, spare: super::sort::Spare<Vec<u8>>| {
+        let mut k = spare.unwrap_or_else(|| {
+            new.fetch_add(1, Relaxed);
+            Vec::new()
+        });
+        k.clear();
+        k.extend_from_slice(text(splitmix(i as u64)).as_bytes());
+        k
+    };
+    let mut want: Vec<u32> = (0..n as u32).collect();
+    want.sort_by_key(|i| key(*i as usize, None));
+    let tied: Vec<bool> = (0..n)
+        .map(|i| i > 0 && key(want[i] as usize, None) == key(want[i - 1] as usize, None))
+        .collect();
+    new.store(0, Relaxed);
+    let got = super::sort::ordered_reusing(n, key, Vec::cmp);
+    assert_eq!(got, want);
+    let sorting = new.swap(0, Relaxed);
+    assert_eq!(super::sort::ties(&got, key, Vec::cmp), tied);
+    let comparing = new.load(Relaxed);
+    assert!(
+        sorting < n && comparing < n / 2,
+        "{sorting} keys made new to sort {n} rows, {comparing} to compare them"
+    );
+}
+
 #[test]
 fn a_columns_distinct_values_come_in_a_stored_columns_order() {
     let values: Vec<CellValue> = (0..900u64)
@@ -222,4 +256,33 @@ fn a_columns_distinct_values_come_in_a_stored_columns_order() {
         .collect();
     let got = super::distinct_values(&s, "T", "C", 10_000).unwrap().unwrap();
     assert_eq!(got, want);
+}
+
+/// Rows in order already, ties included, are left as they are without a key made; one row out of place
+/// sorts them all.
+#[test]
+fn rows_in_order_are_not_given_keys() {
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    let sort = |rows: &mut Vec<(u32, usize)>| {
+        super::sort::sort_by_keys(
+            rows,
+            |r| {
+                made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(r.0)
+            },
+            Ord::cmp,
+            |a, b| a.0.cmp(&b.0),
+        );
+        made.swap(0, std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut rows: Vec<(u32, usize)> = (0..500).map(|i| (i as u32 / 3, i)).collect();
+    let before = rows.clone();
+    assert_eq!(sort(&mut rows), 0);
+    assert_eq!(rows, before);
+    rows.swap(0, 400);
+    assert!(sort(&mut rows) > 0);
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        before.iter().map(|r| r.0).collect::<Vec<_>>()
+    );
 }

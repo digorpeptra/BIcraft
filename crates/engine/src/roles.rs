@@ -86,6 +86,37 @@ pub(crate) fn canonical_role<'a>(visual_type: impl Into<Typed<'a>>, role: &str) 
         .map(|r| r.name.as_str())
 }
 
+/// The role of the type `role` names: its own name whatever the case, else one of the captions
+/// people write for it (Values, Axis, Legend, Field) where it can mean one role only. What stays
+/// unknown is answered with a hint: `Values` of a chart with several value roles (a combo or
+/// scatter chart), and the axes of a horizontal bar chart, whose captions are the other way round.
+pub(crate) fn named_role<'a>(visual_type: impl Into<Typed<'a>>, role: &str) -> Option<&'a str> {
+    let visual_type = visual_type.into();
+    if let Some(r) = canonical_role(visual_type, role) {
+        return Some(r);
+    }
+    let v = visual_type.known()?;
+    let has = |n: &str| v.data_roles.iter().any(|r| r.name == n);
+    let lower = role.to_ascii_lowercase();
+    let to: &[&str] = match lower.as_str() {
+        // a table lists its fields under Columns in the field well
+        "columns" if v.name == "tableEx" => &["Values"],
+        "field" | "fields" => &["Values"],
+        "legend" => &["Series"],
+        "value" | "values" if has("X") || v.name.ends_with("ComboChart") => &[],
+        "value" | "values" => &["Values", "Y"],
+        "axis" if has("X") => &[],
+        "axis" => &["Category"],
+        "xaxis" | "x-axis" | "yaxis" | "y-axis" if v.name.to_ascii_lowercase().ends_with("barchart") => &[],
+        "xaxis" | "x-axis" => &["X", "Category"],
+        "yaxis" | "y-axis" => &["Y"],
+        _ => &[],
+    };
+    to.iter()
+        .find(|t| has(t))
+        .and_then(|t| canonical_role(visual_type, t))
+}
+
 /// Desktop's field-well captions people use instead of role names, for "did you mean" hints.
 const ALIASES: &[(&str, &[&str])] = &[
     ("legend", &["Series"]),
@@ -1113,12 +1144,28 @@ mod command_tests {
     }
 
     #[test]
+    fn a_role_is_understood_by_its_caption() {
+        let mut s = session();
+        // a caption that can mean one role only is that role; one that can mean two is not guessed
+        let role = |s: &mut Session, t: &str, role: &str, field: &str| {
+            add(s, t, json!([{"role": role, "field": field}])).map(|v| v["fields"][0]["role"].clone())
+        };
+        assert_eq!(
+            role(&mut s, "lineChart", "Legend", "Sales[Region]").unwrap(),
+            "Series"
+        );
+        assert_eq!(role(&mut s, "scatterChart", "X-axis", "[Total]").unwrap(), "X");
+        assert!(role(&mut s, "scatterChart", "Values", "[Total]").is_err());
+        assert!(role(&mut s, "clusteredBarChart", "X-axis", "[Total]").is_err());
+    }
+
+    #[test]
     fn visual_add_checks_roles() {
         let mut s = session();
         let e = add(
             &mut s,
             "lineChart",
-            json!([{"role": "Legend", "field": "Sales[Region]"}]),
+            json!([{"role": "Details", "field": "Sales[Region]"}]),
         )
         .unwrap_err();
         assert!(e.contains("did you mean `Series`"), "{e}");
@@ -1195,8 +1242,8 @@ mod command_tests {
         );
         let e = bind(&mut s, "Series", "Sales[Amount]").unwrap_err();
         assert!(e.contains("takes at most 1 field; it has 2"), "{e}");
-        let e = bind(&mut s, "Values", "[Cost]").unwrap_err();
-        assert!(e.contains("no data role `Values`"), "{e}");
+        let e = bind(&mut s, "Size", "[Cost]").unwrap_err();
+        assert!(e.contains("no data role `Size`"), "{e}");
         // A drill role takes a hierarchy.
         bind(&mut s, "Category", "Sales[Amount]").unwrap();
         let out = bind(&mut s, "tooltips", "[Cost]").unwrap();

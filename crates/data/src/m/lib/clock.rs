@@ -12,7 +12,7 @@
 
 use super::datetime::{clock, local_ticks};
 use super::{Builtin, arg, b, conv_err, number};
-use crate::m::convert::{weekday, ymd};
+use crate::m::convert::{CultureInfo, utc_ticks, weekday, ymd};
 use crate::m::eval::{
     Interp, MAX_DAY, MIN_DAY, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, in_range,
 };
@@ -111,14 +111,12 @@ pub(crate) fn local_offset(interp: &Interp) -> Option<i32> {
 }
 
 /// A date, datetime or datetimezone as local ticks since 1899-12-30; `None` for null.
-fn local_value(v: &Value, offset: i32) -> Res<Option<i64>> {
+fn local_value(v: &Value, c: &CultureInfo) -> Res<Option<i64>> {
     Ok(Some(match v {
         Value::Null => return Ok(None),
         Value::Date(d) => d.saturating_mul(TICKS_PER_DAY),
         Value::DateTime(t) => *t,
-        Value::DateTimeZone(t, zone) => t
-            .saturating_sub(i64::from(*zone).saturating_mul(TICKS_PER_MINUTE))
-            .saturating_add(i64::from(offset).saturating_mul(TICKS_PER_MINUTE)),
+        Value::DateTimeZone(t, zone) => c.local_ticks(*t, *zone).unwrap_or(*t),
         other => return conv_err(other, "DateTime"),
     }))
 }
@@ -161,10 +159,10 @@ fn count(span: Span, v: &Value) -> Res<i64> {
 
 fn is_in(interp: &mut Interp, a: &[Value], unit: Unit, span: Span) -> Res<Value> {
     let n = count(span, arg(a, 1))?;
-    let (Some(now), Some(offset)) = (local_ticks(interp), local_offset(interp)) else {
+    let (Some(now), Some(_)) = (local_ticks(interp), local_offset(interp)) else {
         return clock(interp, a);
     };
-    let Some(v) = local_value(arg(a, 0), offset)? else {
+    let Some(v) = local_value(arg(a, 0), &interp.culture)? else {
         return Ok(Value::Null);
     };
     let fd = i64::from(interp.culture.first_day);
@@ -244,14 +242,15 @@ fn first_day_from(target: i64, of: impl Fn(i64) -> i64) -> Option<i64> {
 
 /// `DateTimeZone.ToLocal`: the same instant in the local zone.
 fn to_local(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let Some(offset) = local_offset(interp) else {
+    let Some(now) = local_offset(interp) else {
         return clock(interp, a);
     };
-    let shift = i64::from(offset).saturating_mul(TICKS_PER_MINUTE);
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
         Value::DateTimeZone(t, zone) => {
-            let utc = t.saturating_sub(i64::from(*zone).saturating_mul(TICKS_PER_MINUTE));
+            let utc = utc_ticks(*t, *zone);
+            let offset = interp.culture.offset_at(utc).unwrap_or(now);
+            let shift = i64::from(offset).saturating_mul(TICKS_PER_MINUTE);
             in_range(Value::DateTimeZone(utc.saturating_add(shift), offset))
         }
         other => conv_err(other, "DateTimeZone"),

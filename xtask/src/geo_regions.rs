@@ -168,6 +168,68 @@ const GROUPS: &[Group] = &[
     ("BEL", "region", "Walloon", "BE-WAL", ["Wallonie", "Wallonia", "", "Wallonien", "Valonia", "Valónia"]),
 ];
 
+/// The Japanese and Chinese names of the [`GROUPS`], by their code. A Japanese name ending in 地域圏
+/// (region of France) is known without it too.
+#[rustfmt::skip]
+const GROUPS_CJK: &[(&str, &str, &str)] = &[
+    ("FR-ARA", "オーヴェルニュ＝ローヌ＝アルプ地域圏", "奥弗涅-罗讷-阿尔卑斯"),
+    ("FR-BFC", "ブルゴーニュ＝フランシュ＝コンテ地域圏", "勃艮第-弗朗什-孔泰"),
+    ("FR-BRE", "ブルターニュ地域圏", "布列塔尼"),
+    ("FR-CVL", "サントル＝ヴァル・ド・ロワール地域圏", "中央-卢瓦尔河谷"),
+    ("FR-20R", "コルシカ", "科西嘉"),
+    ("FR-GES", "グラン・テスト地域圏", "大东部"),
+    ("FR-HDF", "オー＝ド＝フランス地域圏", "上法兰西"),
+    ("FR-IDF", "イル＝ド＝フランス地域圏", "法兰西岛"),
+    ("FR-NOR", "ノルマンディー地域圏", "诺曼底"),
+    ("FR-NAQ", "ヌーヴェル＝アキテーヌ地域圏", "新阿基坦"),
+    ("FR-OCC", "オクシタニー地域圏", "奥克西塔尼"),
+    ("FR-PDL", "ペイ・ド・ラ・ロワール地域圏", "卢瓦尔河地区"),
+    ("FR-PAC", "プロヴァンス＝アルプ＝コート・ダジュール地域圏", "普罗旺斯-阿尔卑斯-蓝色海岸"),
+    ("IT-65", "アブルッツォ州", "阿布鲁佐"),
+    ("IT-75", "プッリャ州", "普利亚"),
+    ("IT-77", "バジリカータ州", "巴西利卡塔"),
+    ("IT-78", "カラブリア州", "卡拉布里亚"),
+    ("IT-72", "カンパニア州", "坎帕尼亚"),
+    ("IT-45", "エミリア＝ロマーニャ州", "艾米利亚-罗马涅"),
+    ("IT-36", "フリウリ＝ヴェネツィア・ジュリア州", "弗留利-威尼斯朱利亚"),
+    ("IT-62", "ラツィオ州", "拉齐奥"),
+    ("IT-42", "リグーリア州", "利古里亚"),
+    ("IT-25", "ロンバルディア州", "伦巴第"),
+    ("IT-57", "マルケ州", "马尔凯"),
+    ("IT-67", "モリーゼ州", "莫利塞"),
+    ("IT-21", "ピエモンテ州", "皮埃蒙特"),
+    ("IT-88", "サルデーニャ州", "撒丁"),
+    ("IT-82", "シチリア州", "西西里"),
+    ("IT-52", "トスカーナ州", "托斯卡纳"),
+    ("IT-32", "トレンティーノ＝アルト・アディジェ州", "特伦蒂诺-上阿迪杰"),
+    ("IT-55", "ウンブリア州", "翁布里亚"),
+    ("IT-23", "ヴァッレ・ダオスタ州", "瓦莱达奥斯塔"),
+    ("IT-34", "ヴェネト州", "威尼托"),
+    ("ES-AN", "アンダルシア州", "安达卢西亚"),
+    ("ES-AR", "アラゴン州", "阿拉贡"),
+    ("ES-AS", "アストゥリアス州", "阿斯图里亚斯"),
+    ("ES-CN", "カナリア諸島", "加那利群岛"),
+    ("ES-CB", "カンタブリア州", "坎塔布里亚"),
+    ("ES-CL", "カスティーリャ・イ・レオン州", "卡斯蒂利亚-莱昂"),
+    ("ES-CM", "カスティーリャ＝ラ・マンチャ州", "卡斯蒂利亚-拉曼恰"),
+    ("ES-CT", "カタルーニャ州", "加泰罗尼亚"),
+    ("ES-EX", "エストレマドゥーラ州", "埃斯特雷马杜拉"),
+    ("ES-NC", "ナバラ州", "纳瓦拉"),
+    ("ES-GA", "ガリシア州", "加利西亚"),
+    ("ES-IB", "バレアレス諸島", "巴利阿里群岛"),
+    ("ES-RI", "ラ・リオハ州", "拉里奥哈"),
+    ("ES-MD", "マドリード州", "马德里自治区"),
+    ("ES-MC", "ムルシア州", "穆尔西亚"),
+    ("ES-PV", "バスク州", "巴斯克"),
+    ("ES-VC", "バレンシア州", "巴伦西亚自治区"),
+    ("GB-ENG", "イングランド", "英格兰"),
+    ("GB-SCT", "スコットランド", "苏格兰"),
+    ("GB-WLS", "ウェールズ", "威尔士"),
+    ("GB-NIR", "北アイルランド", "北爱尔兰"),
+    ("BE-VLG", "フランデレン地域", "弗拉芒"),
+    ("BE-WAL", "ワロン地域", "瓦隆"),
+];
+
 struct Region {
     iso: String,
     country: usize,
@@ -311,6 +373,7 @@ pub fn cmd(dir: &str) -> Result<(), String> {
          \x20          label (GPL-3.0-only) is for other files in it; its\n\
          \x20          share/cartopy/licenses/LICENSE_NACISCDN_NaturalEarth says that Natural Earth's are\n\
          \x20          in the public domain. Nothing else of the package was used.\n\
+         Same files: https://github.com/nvkelso/natural-earth-vector, tag v5.1.2, 10m_cultural/\n\
          Sources:\n{src_lines}\
          Licence:   public domain (https://www.naturalearthdata.com/about/terms-of-use/)\n\
          Kept:      codes, names (English, French, German, Spanish, Japanese, Portuguese, Chinese, local),\n\
@@ -666,6 +729,16 @@ fn regions(
         let or = |n: &'static str| if n.is_empty() { *name } else { n };
         let mut also = Vec::new();
         for n in more.iter().chain([value]) {
+            add(&mut also, n, &[name, en, fr]);
+        }
+        let (_, ja, zh) = GROUPS_CJK
+            .iter()
+            .find(|x| x.0 == *iso)
+            .ok_or_else(|| format!("no Japanese and Chinese names of {iso}"))?;
+        for n in [Some(*ja), ja.strip_suffix("地域圏"), Some(*zh)]
+            .into_iter()
+            .flatten()
+        {
             add(&mut also, n, &[name, en, fr]);
         }
         let outline = dissolve(members.iter().flat_map(|i| &rings[*i]), arcs)?;

@@ -624,9 +624,9 @@ pub(crate) const EXPRESSION_KEYS: &[&str] = &[
     "trendExpression",
 ];
 
-/// Every property name above, to restore canonical casing of keywords read case-insensitively.
-pub(crate) fn canonical_key(keyword: &str) -> String {
-    let known = KINDS
+/// Every property name above.
+fn known_keys() -> impl Iterator<Item = &'static &'static str> {
+    KINDS
         .iter()
         .flat_map(|k| {
             k.props
@@ -638,8 +638,18 @@ pub(crate) fn canonical_key(keyword: &str) -> String {
         .chain(NAME_KEYS.iter())
         .chain(DOTTED_KEYS.iter().map(|(k, _)| k))
         .chain(EXPRESSION_KEYS.iter())
-        .find(|k| k.eq_ignore_ascii_case(keyword));
+}
+
+/// Restores the canonical casing of a keyword read case-insensitively.
+pub(crate) fn canonical_key(keyword: &str) -> String {
+    let known = known_keys().find(|k| k.eq_ignore_ascii_case(keyword));
     known.map_or_else(|| keyword.to_string(), |k| (*k).to_string())
+}
+
+/// Whether TMDL has a property or an object `key`, or a collection of that TMSL name. Of the
+/// others nothing is known but what the file says, so their JSON values are kept as such.
+pub(crate) fn is_known_key(key: &str) -> bool {
+    known_keys().any(|k| *k == key) || KINDS.iter().any(|k| k.key == key)
 }
 
 /// TMSL collection name for an unknown child keyword: `foo` -> `foos`, `policy` -> `policies`.

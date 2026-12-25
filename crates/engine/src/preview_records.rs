@@ -38,6 +38,7 @@
 //! What still cannot be applied (a measure condition reading a column the records' table cannot
 //! reach) is named in `not_applied`, the condition written out after the reason.
 
+use bicraft_daxlang::{column_ref, quote_table, text_literal};
 use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report, Visual};
 
@@ -69,18 +70,6 @@ pub(crate) struct RecordFilters {
     pub checks: Vec<String>,
 }
 
-fn quote_table(t: &str) -> String {
-    format!("'{}'", t.replace('\'', "''"))
-}
-
-fn column_ref(t: &str, c: &str) -> String {
-    format!("{}[{}]", quote_table(t), c.replace(']', "]]"))
-}
-
-fn text_lit(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 /// A DAX literal; `None` for a blank.
 fn literal(v: &Val) -> Option<String> {
     Some(match v {
@@ -88,7 +77,7 @@ fn literal(v: &Val) -> Option<String> {
         Val::Num(x) if x.is_finite() => format!("{x}"),
         Val::Whole(n) => n.to_string(),
         Val::Num(_) => return None,
-        Val::Text(t) => text_lit(t),
+        Val::Text(t) => text_literal(t),
         Val::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),
         Val::Date(d) => {
             if !d.is_finite() || d.abs() > 3_000_000.0 {
@@ -205,9 +194,9 @@ fn expr_with(c: &Cond, depth: usize, left: OperandDax<'_>) -> Result<String, Str
             let l = left(l)?;
             let n = right.chars().count();
             match op {
-                TextOp::Contains => format!("CONTAINSSTRING({l}, {})", text_lit(right)),
-                TextOp::StartsWith => format!("LEFT({l}, {n}) = {}", text_lit(right)),
-                TextOp::EndsWith => format!("RIGHT({l}, {n}) = {}", text_lit(right)),
+                TextOp::Contains => format!("CONTAINSSTRING({l}, {})", text_literal(right)),
+                TextOp::StartsWith => format!("LEFT({l}, {n}) = {}", text_literal(right)),
+                TextOp::EndsWith => format!("RIGHT({l}, {n}) = {}", text_literal(right)),
             }
         }
         Cond::Not(x) => format!("NOT({})", expr_with(x, depth + 1, left)?),

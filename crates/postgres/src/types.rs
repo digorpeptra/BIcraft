@@ -108,6 +108,17 @@ pub fn column(name: &str, type_oid: u32) -> RemoteColumn {
     }
 }
 
+/// The text column `c`, whose own collation finds unlike texts equal, compared under `COLLATE "C"`
+/// where it folds ([`RemoteColumn::binary_collation`]).
+pub fn under_c(mut c: RemoteColumn) -> RemoteColumn {
+    if c.ty == RemoteType::Text && (c.comparable || c.padded_text) {
+        c.comparable = false;
+        c.padded_text = false;
+        c.binary_collation = Some("\"C\"");
+    }
+    c
+}
+
 /// Whether BIcraft asks for the values of `type_oid` in binary format (else text).
 pub fn binary(type_oid: u32) -> bool {
     use oid::*;

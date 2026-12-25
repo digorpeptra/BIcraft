@@ -16,9 +16,12 @@
 //! - **Safety.** Nothing is written unless every table loads. The package is written to a
 //!   temporary sibling, reopened with bicraft's reader (model, structure and row counts
 //!   checked), then renamed over the file; any error leaves the file untouched.
-//! - **Memory.** The rows of the tables being refreshed are reserved against the process'
-//!   memory limit (`BICRAFT_MEMORY_LIMIT`) as each table loads: over the limit the refresh is
-//!   refused before anything is written. The other tables are never decoded.
+//! - **Memory.** The stored part is read where it is, its backup never held. Each table is encoded
+//!   once its rows are there and lets go of them ([`Load::memory`]). What each step takes
+//!   (that reading, the rows of each table as it loads, the new files, the new part) is reserved
+//!   against the process' memory limit (`BICRAFT_MEMORY_LIMIT`) before it is taken
+//!   ([`WriteMemory`]): over the limit the refresh is refused before anything is written. The other
+//!   tables are never decoded.
 //!
 //! See `docs/mcp.md`, *Refreshing data with BIcraft*, and `docs/formats/datamodel-fresh.md`,
 //! *Refresh of an existing PBIX*.
@@ -29,12 +32,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use bicraft_data::connect::Connectors;
-use bicraft_dax::deps::{ObjectRef, dependencies};
 use bicraft_model::{SemanticModel, Table};
 use bicraft_pbix::structural::DataModelEditor;
 use serde_json::{Value, json};
 
 use crate::pbix_struct::{Cols, Load};
+use crate::write_memory::WriteMemory;
 use crate::{Session, Source};
 
 /// Days from 1601-01-01 (FILETIME) to 1899-12-30 (the refresh clock's epoch).
@@ -61,6 +64,8 @@ pub(crate) struct Request {
     /// `full`: every query runs again, none keeps its storage because its sources did not change
     /// (`refresh_cache.rs`).
     pub full: bool,
+    /// How the tables with a refresh policy are treated (`refresh_ranges.rs`).
+    pub policy: crate::refresh_ranges::Asked,
 }
 
 /// How a table takes part in the refresh.
@@ -90,7 +95,12 @@ fn kind_of(t: &Table) -> Result<Kind, String> {
     {
         return Err("a calculation group holds no imported rows".into());
     }
-    if let Some(p) = t.partitions.iter().find(|p| !is(&p.source_type, "m")) {
+    let ranges = t.extra.contains_key("refreshPolicy");
+    if let Some(p) = t
+        .partitions
+        .iter()
+        .find(|p| !is(&p.source_type, "m") && !(ranges && is(&p.source_type, "policyRange")))
+    {
         return Err(format!(
             "partition source `{}` is not refreshed by bicraft",
             p.source_type
@@ -156,101 +166,23 @@ fn plan(model: &SemanticModel, wanted: Option<&[String]>) -> Plan {
     if out.refresh.is_empty() {
         return out;
     }
-    // What reads the refreshed tables, transitively: calculated tables are evaluated again,
-    // calculated columns of other import tables recomputed over their stored rows.
-    let g = dependencies(model);
-    let mut changed: Vec<ObjectRef> = Vec::new();
-    let seed = |t: &Table, changed: &mut Vec<ObjectRef>| {
-        changed.push(ObjectRef::Table { name: t.name.clone() });
-        for c in t.columns.iter().filter(|c| !c.is_row_number()) {
-            changed.push(ObjectRef::Column {
-                table: t.name.clone(),
-                name: c.name.clone(),
-            });
-        }
-    };
-    for name in &out.refresh {
-        if let Some(t) = find(model, name) {
-            seed(t, &mut changed);
+    // What reads the refreshed tables, directly or not: calculated tables are evaluated again,
+    // calculated columns of other tables recomputed over their stored rows.
+    let stale = crate::recalc::readers(model, &out.refresh);
+    out.refresh.extend(stale.tables);
+    for (table, column) in &stale.columns {
+        let Some(t) = find(model, table) else { continue };
+        match kind_of(t) {
+            Ok(_) if listed(&out.stored, table) => {}
+            Ok(_) => out.stored.push(table.clone()),
+            Err(reason) => out.stale.push(json!({
+                "table": table,
+                "column": column,
+                "reason": format!("its table is not refreshed by bicraft ({reason})"),
+            })),
         }
     }
-    let mut seen: std::collections::HashSet<usize> = changed.iter().filter_map(|o| g.index_of(o)).collect();
-    let mut queue: Vec<ObjectRef> = changed;
-    let mut steps = 0usize;
-    while let Some(o) = queue.pop() {
-        steps = steps.saturating_add(1);
-        if steps > 1_000_000 {
-            break;
-        }
-        for d in g.dependents_of(&o) {
-            let Some(i) = g.index_of(d) else { continue };
-            if !seen.insert(i) {
-                continue;
-            }
-            queue.push(d.clone());
-            match d {
-                ObjectRef::Table { name } => {
-                    if let Some(t) = find(model, name)
-                        && kind_of(t) == Ok(Kind::Calculated)
-                        && !listed(&out.refresh, &t.name)
-                    {
-                        out.refresh.push(t.name.clone());
-                        let mut more = Vec::new();
-                        seed(t, &mut more);
-                        for m in more {
-                            if let Some(j) = g.index_of(&m)
-                                && seen.insert(j)
-                            {
-                                queue.push(m);
-                            }
-                        }
-                    }
-                }
-                ObjectRef::Column { table, name } => {
-                    let Some(t) = find(model, table) else { continue };
-                    let calculated = t
-                        .columns
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(name) && c.expression.is_some());
-                    if !calculated || listed(&out.refresh, &t.name) || listed(&out.stored, &t.name) {
-                        continue;
-                    }
-                    match kind_of(t) {
-                        Ok(Kind::Import) => {
-                            out.stored.push(t.name.clone());
-                            // what reads the table as a whole (FILTER(Sales, …)) sees the new column
-                            let whole = ObjectRef::Table { name: t.name.clone() };
-                            if let Some(j) = g.index_of(&whole)
-                                && seen.insert(j)
-                            {
-                                queue.push(whole);
-                            }
-                        }
-                        Ok(Kind::Calculated) => {}
-                        Err(reason) => out.stale.push(json!({
-                            "table": t.name,
-                            "column": name,
-                            "reason": format!("its table is not refreshed by bicraft ({reason})"),
-                        })),
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    // a table refreshed later in the walk is no longer only recomputed
-    let refresh = out.refresh.clone();
-    out.stored.retain(|t| !listed(&refresh, t));
     out
-}
-
-/// Bytes the rows of a loaded table take in memory, about: its coded columns (codes, distinct
-/// values and their text) and the encoder's data ids (4 bytes a cell).
-fn table_bytes(rows: usize, cols: &Cols) -> usize {
-    cols.iter().map(|(_, values)| values.heap_bytes()).fold(
-        rows.saturating_mul(cols.len()).saturating_mul(4),
-        usize::saturating_add,
-    )
 }
 
 /// The refresh time as Windows FILETIME ticks.
@@ -272,17 +204,25 @@ struct Expect<'a> {
 fn verify(tmp: &Path, expect: &Expect<'_>) -> Result<SemanticModel, String> {
     let pkg = bicraft_opc::Package::open_deferring(
         tmp,
-        &bicraft_opc::ReadLimits::default(),
+        &crate::sandbox::package_limits(),
         &[bicraft_pbix::DATA_MODEL],
     )
     .map_err(|e| format!("the written file does not open: {e}"))?;
     let part = pkg
         .get(bicraft_pbix::DATA_MODEL)
         .ok_or("the written file has no DataModel")?;
-    let bytes = part.bytes().map_err(|e| e.to_string())?;
-    let editor = DataModelEditor::open(&bytes, &bicraft_pbix::DataModelLimits::default())
-        .map_err(|e| format!("the written DataModel does not read back: {e}"))?;
-    drop(bytes);
+    let unread = |e: String| format!("the written DataModel does not read back: {e}");
+    // (its blocks were compared as they were compressed; the file is by its CRC-32)
+    let stored = crate::preview::store::StoredPart::of(part);
+    let limits = bicraft_pbix::DataModelLimits::default();
+    let ranged = stored.source().map(|s| DataModelEditor::open_stored(s, &limits));
+    let editor = match ranged {
+        Some(Ok(editor)) => editor,
+        _ => {
+            let bytes = part.bytes().map_err(|e| e.to_string())?;
+            DataModelEditor::open(&bytes, &limits).map_err(|e| unread(e.to_string()))?
+        }
+    };
     let back = editor.base().clone();
     let ch = bicraft_pbix::structural::diff(expect.base, &back);
     if !ch.is_empty() {
@@ -301,11 +241,16 @@ fn verify(tmp: &Path, expect: &Expect<'_>) -> Result<SemanticModel, String> {
         }
     }
     drop(editor);
+    stored.settled().map_err(unread)?;
     Ok(back)
 }
 
 /// `model.refresh` on the open PBIX; see the module docs.
 pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
+    crate::history::over_the_file(s, |s| refresh_file(s, req))
+}
+
+fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     let started = Instant::now();
     let Some(Source::Package { path, package }) = &s.source else {
         return Err("no PBIX is open".into());
@@ -338,20 +283,12 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let name = part.name.clone();
     let previous_bytes = std::fs::metadata(&path).map(|m| m.len()).ok();
 
-    // The part and its backup are held in memory while the refresh runs.
-    let pool = s.preview.memory_pool();
-    let mut held = pool
-        .reserve(
-            bicraft_mem::Class::Io,
-            usize::try_from(part.len()).unwrap_or(usize::MAX),
-        )
-        .map_err(|e| format!("nothing was refreshed: the DataModel needs memory {e}"))?;
-    let part_bytes = part.bytes().map_err(|e| e.to_string())?;
-    let editor = DataModelEditor::open(&part_bytes, &bicraft_pbix::DataModelLimits::default())
-        .map_err(|e| e.to_string())?;
-    held.try_grow(editor.backup_len())
-        .map_err(|e| format!("nothing was refreshed: the decompressed DataModel needs memory {e}"))?;
-    let mut base = editor.base().clone();
+    // What the refresh reads of the part is read where it is.
+    let unrefreshed = |e: String| format!("nothing was refreshed, the file is unchanged: {e}");
+    let stored = crate::preview::store::StoredPart::of(part);
+    let (memory, editor) = WriteMemory::open(s.preview.memory_pool(), part, &stored).map_err(unrefreshed)?;
+    let held = editor.base().clone();
+    let mut base = held.clone();
     // schema and data: the file's saved model takes the queries' columns first; the tables whose
     // columns changed are then written whole with their new rows
     let mut schema_out = Value::Null;
@@ -370,11 +307,11 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     if let Some(w) = &req.wanted {
         for n in w {
             if find(&base, n).is_none() {
-                return Err(format!("table '{n}' is not in the model"));
+                return Err(crate::not_found::table(&base, n));
             }
         }
     }
-    let plan = plan(&base, req.wanted.as_deref());
+    let mut plan = plan(&base, req.wanted.as_deref());
     if plan.refresh.is_empty() {
         let why: Vec<String> = plan
             .skipped
@@ -410,20 +347,12 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             _ => &base,
         })
     };
-    let held = Mutex::new(held);
     let admit = |table: &str, rows: usize, cols: &Cols| -> Result<(), String> {
-        let bytes = table_bytes(rows, cols);
-        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.try_grow(bytes).map_err(|e| {
-            format!(
-                "nothing was refreshed, the file is unchanged: table '{table}' ({rows} rows) needs about {} \
-                 of memory, {e}",
-                bicraft_mem::size_text(bytes)
-            )
-        })
+        memory.table(table, rows, cols).map_err(unrefreshed)
     };
     let traces = Mutex::new(Vec::new());
-    let ld = Load {
+    let halt = crate::refresh_parallel::Halt::of(s);
+    let mut ld = Load {
         root: req.root.as_deref(),
         connectors: req.connectors.clone(),
         privacy: req.privacy.clone(),
@@ -431,10 +360,23 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         offset_minutes: req.offset_minutes,
         stored: plan.stored.clone(),
         admit: Some(&admit),
+        pool: None,
+        memory: Some(&memory),
         traces: Some(&traces),
         parallel: width,
         emptied: None,
+        kept: None,
+        ranges: Vec::new(),
+        halt: Some(&halt),
+        ..Load::default()
     };
+    // the tables whose refresh policy is applied: the file's model takes the partitions of the day,
+    // each knowing which of its rows are stored and which are read (refresh_ranges.rs)
+    let day = ranges_of_the_day(s, &req.policy, &mut base, &editor, &mut plan, &ld)
+        .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
+    ld.ranges = day.ranges;
+    let mut warnings = day.warnings;
+    let by_ranges = |n: &str| ld.ranges.iter().any(|r| r.table.eq_ignore_ascii_case(n));
     // the import tables whose query, options and sources did not change since this session's
     // last refresh of the file keep their storage (refresh_cache.rs)
     let valid: Vec<crate::refresh_cache::Entry> = s
@@ -444,8 +386,8 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         .map(<[_]>::to_vec)
         .unwrap_or_default();
     let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
-    let mut reused: Vec<String> = Vec::new();
-    for name in plan.refresh.iter().filter(|_| !req.full) {
+    let mut reused: Vec<String> = day.whole;
+    for name in plan.refresh.iter().filter(|n| !req.full && !by_ranges(n)) {
         let Some(t) = find(&base, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
             continue;
         };
@@ -471,11 +413,13 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     entries.extend(
         valid
             .iter()
-            .filter(|e| !listed(&all, &e.table) && !listed(&reused, &e.table))
+            .filter(|e| !listed(&all, &e.table) && !listed(&reused, &e.table) && !by_ranges(&e.table))
             .cloned(),
     );
     if all.is_empty() {
         // every table kept its storage: the file is not written (unsaved options stay so)
+        drop(editor);
+        drop(stored);
         if options_only {
             crate::model_props::mark_options_only(s);
         }
@@ -500,7 +444,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             "verified": false,
             "phases_ms": {"load": 0, "encode": 0, "write_verify": 0},
             "elapsed_ms": crate::pbix_struct::millis_since(started),
-            "warnings": [],
+            "warnings": warnings,
         }));
     }
     // The import tables loaded for the first time: a PBIX lists no earlier loads, so those the
@@ -521,12 +465,29 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let source_rels = source_relationships(s, &req, &mut base, &new_tables, &all);
     let changes = editor.changes_refreshing(&base, &all);
     let t_load = Instant::now();
-    let gathered = crate::pbix_struct::gather(&changes, &base, &editor, &part_bytes, &ld).map_err(|e| {
+    let gathered = crate::pbix_struct::gather(
+        &changes,
+        &base,
+        &editor,
+        crate::pbix_struct::Stored::Part(part),
+        &ld,
+    );
+    let stopped = || {
+        format!(
+            "nothing was refreshed, the file is unchanged: {}",
+            crate::CANCELLED
+        )
+    };
+    if s.is_cancelled() {
+        return Err(stopped());
+    }
+    let gathered = gathered.map_err(|e| {
         let hint = if e.contains("external source, not evaluated") && req.connector_names.is_empty() {
             " (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)"
         } else {
             ""
         };
+        let e = e.strip_prefix(crate::pbix_struct::REFUSED).unwrap_or(&e);
         if e.starts_with("nothing was refreshed") {
             format!("{e}{hint}")
         } else {
@@ -534,13 +495,13 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         }
     })?;
     let load_ms = crate::pbix_struct::millis_since(t_load);
-    drop(part_bytes);
     // what each loaded import table read, for the next refresh
     for (name, trace) in traces.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         let Some(t) = find(&gathered.model, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
             continue;
         };
-        if !listed(&all, name) {
+        warnings.extend(crate::refresh_cache::unread_remark(&t.name, trace));
+        if !listed(&all, name) || by_ranges(name) {
             continue;
         }
         let definition = crate::refresh::table_fingerprint(&gathered.model, t);
@@ -556,26 +517,40 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
 
     // 2. Encode and write the new DataModel.
     let t_write = Instant::now();
+    let room = memory
+        .encoding(&gathered.data, &gathered.encoded, &gathered.model, &editor, &all)
+        .map_err(unrefreshed)?;
+    let count = |table: &str, column: &str, values: &bicraft_vertipaq::CodedColumn| {
+        memory.written_again(table, column, values)
+    };
     let bytes = editor
-        .write_refreshed(
+        .with_encoding_room(room)
+        .with_count(&count)
+        .with_encoded(gathered.encoded)
+        .into_refreshed(
             &gathered.model,
-            &gathered.data,
+            gathered.data,
             &gathered.partitions,
             &all,
             Some(filetime(req.clock)),
         )
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| stored.settled().map(|()| bytes))
         .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
-    drop(editor);
     let stats = gathered.stats;
+    let partition_rows = gathered.partitions;
+    let by_policy = std::mem::take(&mut ld.ranges);
     let full = gathered.model;
-    drop(gathered.data);
     let Some(Source::Package { package, .. }) = &s.source else {
         return Err("no PBIX is open".into());
     };
     let mut out_pkg = package.clone();
-    out_pkg.put(&name, bytes, true);
+    out_pkg.put_shared(&name, bytes);
     let encode_ms = crate::pbix_struct::millis_since(t_write);
 
+    if s.is_cancelled() {
+        return Err(stopped());
+    }
     // 3. Write a temporary sibling, reopen it, then replace the file.
     let expect = Expect {
         base: &full,
@@ -586,6 +561,16 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let check = |tmp: &Path| -> Result<(), String> {
         let m =
             verify(tmp, &expect).map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
+        if s.source
+            .as_ref()
+            .is_some_and(|src| crate::disk::changed(s.disk.as_ref(), src))
+        {
+            return Err(format!(
+                "{} changed on the disk since it was opened: another program saved or replaced it. \
+                 Nothing was refreshed; open it again to refresh the file as it is now",
+                path.display()
+            ));
+        }
         *read_back.borrow_mut() = Some(m);
         Ok(())
     };
@@ -594,7 +579,13 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     } else {
         None
     };
-    crate::save::replace_file_checked(&path, &mut out_pkg, bak.as_deref(), Some(&check))?;
+    crate::save::replace_file_checked(&path, &mut out_pkg, bak.as_deref(), Some(&check)).map_err(|e| {
+        if e.starts_with("nothing was refreshed") {
+            e
+        } else {
+            format!("nothing was refreshed, the file is unchanged: {e}")
+        }
+    })?;
     let write_ms = crate::pbix_struct::millis_since(t_verify);
     let read_back = read_back.into_inner();
 
@@ -604,7 +595,8 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         path: path.clone(),
         package: out_pkg,
     });
-    let mut warnings: Vec<String> = Vec::new();
+    crate::disk::wrote(s);
+    crate::history::refreshed(s, &held, read_back.as_ref());
     if s.dirty && !options_only {
         warnings.push(
             "the model has unsaved edits: the file's saved model was refreshed, the edits are still unsaved"
@@ -635,14 +627,29 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let tables: Vec<Value> = stats
         .iter()
         .map(|t| {
-            json!({
+            let mut v = json!({
                 "table": t.name,
                 "origin": t.origin,
                 "rows": t.rows,
                 "columns": t.columns,
                 "partitions": t.partitions,
                 "ms": t.millis,
-            })
+            });
+            if let Some(r) = by_policy.iter().find(|r| r.table.eq_ignore_ascii_case(&t.name)) {
+                let rows = match partition_rows
+                    .iter()
+                    .find(|p| p.table.eq_ignore_ascii_case(&t.name))
+                {
+                    Some(p) => p
+                        .rows
+                        .iter()
+                        .map(|n| usize::try_from(*n).unwrap_or(usize::MAX))
+                        .collect(),
+                    None => vec![t.rows],
+                };
+                v["policy"] = r.job.report(&r.job.state(&rows, &req.refreshed_at));
+            }
+            v
         })
         .collect();
     let kept = base.tables.iter().filter(|t| !listed(&all, &t.name)).count();
@@ -678,6 +685,126 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     Ok(out)
 }
 
+/// What [`ranges_of_the_day`] found.
+#[derive(Default)]
+struct Day {
+    ranges: Vec<crate::pbix_struct::RangeLoad>,
+    /// The tables whose partitions are the same with nothing to read: their storage is kept.
+    whole: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Gives the tables of `plan` whose refresh policy is applied (`refresh_ranges.rs`) the partitions
+/// of the day in `base`, with what each reads; one that cannot be refreshed leaves the plan.
+fn ranges_of_the_day(
+    s: &Session,
+    asked: &crate::refresh_ranges::Asked,
+    base: &mut SemanticModel,
+    editor: &DataModelEditor<'_>,
+    plan: &mut Plan,
+    ld: &Load<'_>,
+) -> Result<Day, String> {
+    use crate::refresh_ranges::{Decision, decide, declared, poll, ranged};
+    let mut out = Day::default();
+    let info = crate::refresh_info::load(s);
+    let mut left: Vec<String> = Vec::new();
+    let mut named = false;
+    for name in &plan.refresh {
+        let Some(at) = base.tables.iter().position(|t| t.name.eq_ignore_ascii_case(name)) else {
+            continue;
+        };
+        let Some(t) = base.tables.get(at).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
+            continue;
+        };
+        let times = info.as_ref().and_then(|i| i.table(&t.name));
+        let ticks = |p: &str| times.and_then(|x| x.partition(p)).and_then(|p| p.refreshed);
+        let iso = |p: &str| {
+            ticks(p)
+                .and_then(crate::refresh_info::filetime_iso)
+                .unwrap_or_default()
+        };
+        // the partitions in the order of the rows stored
+        let held = if ranged(t) {
+            let stored = editor.stored_partitions(&t.name).map_err(|e| e.to_string())?;
+            let rows = |p: &str| {
+                stored
+                    .iter()
+                    .find(|(n, _)| n == p)
+                    .and_then(|(_, n)| usize::try_from(*n).ok())
+                    .unwrap_or(0)
+            };
+            let place = |p: &str| stored.iter().position(|(n, _)| n == p);
+            let mut held = declared(t, rows, iso).map_err(|e| format!("table '{}': {e}", t.name))?;
+            held.sort_by_key(|h| place(&h.name));
+            (held.len() == stored.len() && held.iter().all(|h| place(&h.name).is_some())).then_some(held)
+        } else {
+            None
+        };
+        let polled = |source: &str, polling: &str, start: i64, end: i64| {
+            if ld.halt.is_some_and(crate::refresh_parallel::Halt::stops) {
+                return Err("not tried after another table's failure".to_string());
+            }
+            poll(base, t, (source, polling), (start, end), |e| {
+                ld.untraced(base, &t.name, e)
+            })
+            .map_err(|e| {
+                if let Some(h) = ld.halt {
+                    h.note(&e);
+                }
+                format!(
+                    "its polling expression: {}",
+                    crate::datasrc::describe(&e, ld.root)
+                )
+            })
+        };
+        let job =
+            match decide(t, held, false, asked, polled).map_err(|e| format!("table '{}': {e}", t.name))? {
+                Decision::Plain => continue,
+                Decision::NotApplied => {
+                    out.warnings.push(crate::refresh::not_applied(&t.name));
+                    continue;
+                }
+                Decision::Skip(reason) => {
+                    plan.skipped.push(json!({"table": t.name, "reason": reason}));
+                    left.push(t.name.clone());
+                    continue;
+                }
+                Decision::Ranges(job) => job,
+            };
+        named = true;
+        out.warnings.extend_from_slice(job.warnings());
+        if job.nothing_new() {
+            out.whole.push(t.name.clone());
+            continue;
+        }
+        let refreshed = job
+            .refreshed()
+            .map(|at| {
+                times?
+                    .partitions
+                    .iter()
+                    .filter_map(|p| p.refreshed)
+                    .find(|x| crate::refresh_info::filetime_iso(*x).as_deref() == at)
+            })
+            .collect();
+        let partitions = job.partitions(t);
+        let table = t.name.clone();
+        if let Some(t) = base.tables.get_mut(at) {
+            // the query stays in the policy once no partition holds it
+            crate::refresh_policy::keep_query(t, &job.source);
+            t.partitions = partitions;
+        }
+        out.ranges.push(crate::pbix_struct::RangeLoad {
+            table,
+            job,
+            refreshed,
+        });
+    }
+    asked.named(named)?;
+    plan.refresh.retain(|t| !listed(&left, t));
+    Ok(out)
+}
+
 /// The relationships from the data sources of a PBIX refresh (File › Options › Data load,
 /// `relationship_source.rs`), as a project's refresh applies them, applied to `base`, the model
 /// the refresh writes: with the import option on, the sources' keys with a table of `new_tables`
@@ -709,9 +836,7 @@ fn source_relationships(
             privacy: &req.privacy,
             root: req.root.as_deref(),
             clock: req.clock,
-            offset_minutes: req
-                .offset_minutes
-                .unwrap_or_else(|| crate::clock::offset_at_serial_ms(req.clock)),
+            offset_minutes: req.offset_minutes,
         },
     );
     let mut p = rs::plan(

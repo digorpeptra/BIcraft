@@ -8,13 +8,15 @@ use serde_json::{Value, json};
 
 use crate::i18n::Lang;
 use crate::icons::Icon;
-use crate::pq_editor::{CondRule, Editor, Field, FieldKind, Form};
+use crate::pq_editor::{CondRule, Editor, Field, FieldKind, Form, GroupAgg};
 use crate::widgets::{self, Why};
 
 /// What a tab's click asks for.
 pub enum TabAct {
     Run(Value),
     Form(Form),
+    /// Detect data type of these columns (none: every column).
+    Detect(Vec<String>),
 }
 
 /// A column operation of the Format, Extract, Standard, Rounding, Date and Time menus: (`op`,
@@ -277,6 +279,26 @@ fn op_items(ui: &mut Ui, e: &Editor, ops: &[Op], add: bool, l: Lang, acts: &mut 
     }
 }
 
+/// Add column › Standard with several columns picked: the operation between them, in click order.
+/// Only Add and Multiply take more than two; Percentage takes a value, not a column.
+fn arithmetic_items(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>) {
+    for (op, en, fr) in STANDARD_OPS.into_iter().filter(|op| op.0 != "percentage") {
+        let ok = e.columns.len() == 2 || matches!(op, "add" | "multiply");
+        let r = ui
+            .add_enabled(ok, egui::Button::new(l.t(en, fr)))
+            .why_disabled(l.t(
+                "Works on two columns: pick only two.",
+                "Agit sur deux colonnes : n'en choisissez que deux.",
+            ));
+        if r.clicked() {
+            acts.push(TabAct::Run(
+                json!({"kind": "column_arithmetic", "op": op, "columns": e.columns}),
+            ));
+            ui.close();
+        }
+    }
+}
+
 /// The Home tab's Keep rows and Remove rows menus.
 pub fn reduce_rows(ui: &mut Ui, e: &Editor, ready: bool, l: Lang, acts: &mut Vec<TabAct>) {
     let n = |v: &str| f("count", "Number of rows", "Nombre de lignes", FieldKind::Count, v);
@@ -451,6 +473,25 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
                     acts.push(TabAct::Run(json!({"kind": "demote_headers"})));
                 }
             });
+            widgets::rows(ui, |ui| {
+                if widgets::small_button(
+                    ui,
+                    Icon::Calculator,
+                    l.t("Count rows", "Compter les lignes"),
+                    ready,
+                    false,
+                )
+                .why(ready, not_ready)
+                .on_hover_text(l.t(
+                    "The query's result becomes the number of rows",
+                    "Le résultat de la requête devient le nombre de lignes",
+                ))
+                .clicked()
+                    && ready
+                {
+                    acts.push(TabAct::Run(json!({"kind": "count_rows"})));
+                }
+            });
         });
         // Any column
         widgets::group(ui, l, crate::registry::group_text("Any column", l), |ui| {
@@ -491,11 +532,7 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
                 .clicked()
                     && col_ok
                 {
-                    acts.push(params(
-                        l.t("Replace errors", "Remplacer les erreurs"),
-                        json!({"kind": "replace_errors", "columns": e.columns}),
-                        vec![f("value", "Value", "Valeur", FieldKind::Value, "")],
-                    ));
+                    acts.push(replace_errors(&e.columns, l));
                 }
                 menu(
                     ui,
@@ -513,9 +550,95 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
                     },
                 );
             });
+            widgets::rows(ui, |ui| {
+                if widgets::small_button(
+                    ui,
+                    Icon::Column,
+                    l.t("Detect data type", "Détecter le type de données"),
+                    ready,
+                    false,
+                )
+                .why(ready, not_ready)
+                .on_hover_text(l.t(
+                    "Reads the first 200 rows and gives the columns picked their types (none picked: every column)",
+                    "Lit les 200 premières lignes et donne leur type aux colonnes choisies (aucune choisie : toutes)",
+                ))
+                .clicked()
+                    && ready
+                {
+                    acts.push(TabAct::Detect(e.columns.clone()));
+                }
+                let one = col_ok && e.columns.len() == 1;
+                if widgets::small_button(
+                    ui,
+                    Icon::List,
+                    l.t("Convert to list", "Convertir en liste"),
+                    one,
+                    false,
+                )
+                .on_hover_text(if one {
+                    l.t(
+                        "The query's result becomes the list of the column's values",
+                        "Le résultat de la requête devient la liste des valeurs de la colonne",
+                    )
+                } else if col_ok {
+                    l.t(
+                        "Works on one column: pick only one.",
+                        "Agit sur une seule colonne : n'en choisissez qu'une.",
+                    )
+                } else {
+                    pick1
+                })
+                .clicked()
+                    && one
+                    && let Some(c) = e.columns.first()
+                {
+                    acts.push(TabAct::Run(json!({"kind": "to_list", "column": c})));
+                }
+            });
         });
         text_number_date(ui, e, false, l, acts, (col_ok, pick1, pick2));
     });
+}
+
+fn split_length_fields() -> Vec<Field> {
+    vec![
+        f(
+            "length",
+            "Number of characters",
+            "Nombre de caractères",
+            FieldKind::Count,
+            "2",
+        ),
+        f(
+            "parts",
+            "Number of columns",
+            "Nombre de colonnes",
+            FieldKind::Count,
+            "2",
+        ),
+    ]
+}
+
+/// Split column › By number of characters: the form that asks how many.
+pub fn split_length(column: &str, l: Lang) -> TabAct {
+    params(
+        l.t(
+            "Split by number of characters",
+            "Fractionner par nombre de caractères",
+        ),
+        json!({"kind": "split_length", "column": column}),
+        split_length_fields(),
+    )
+}
+
+/// Replace errors over `columns`: the form that asks the value.
+pub fn replace_errors(columns: &[String], l: Lang) -> TabAct {
+    params(
+        l.t("Replace errors", "Remplacer les erreurs"),
+        json!({"kind": "replace_errors", "columns": columns}),
+        vec![f("value", "Value", "Valeur", FieldKind::Value, "")],
+    )
 }
 
 /// Move: every preview column, the picked ones first (`first`) or last.
@@ -630,12 +753,18 @@ fn text_number_date(
                 ui,
                 (Icon::Calculator, l.t("Standard", "Standard")),
                 l.t(
-                    "Add, subtract, multiply, divide, integer-divide or take the remainder by a value; a percentage",
-                    "Ajoute, soustrait, multiplie, divise, divise en entier ou prend le reste par une valeur ; un pourcentage",
+                    "Add, subtract, multiply, divide, integer-divide or take the remainder by a value; a percentage. On Add column with several columns picked: between their values",
+                    "Ajoute, soustrait, multiplie, divise, divise en entier ou prend le reste par une valeur ; un pourcentage. Dans Ajouter une colonne avec plusieurs colonnes choisies : entre leurs valeurs",
                 ),
                 col_ok,
                 pick1,
-                |ui| op_items(ui, e, &STANDARD_OPS, add, l, acts),
+                |ui| {
+                    if add && two {
+                        arithmetic_items(ui, e, l, acts);
+                    } else {
+                        op_items(ui, e, &STANDARD_OPS, add, l, acts);
+                    }
+                },
             );
             menu(
                 ui,
@@ -777,6 +906,24 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
         widgets::group(ui, l, crate::registry::group_text("General", l), |ui| {
             if widgets::big_button(
                 ui,
+                Icon::Column,
+                l.t("Column from\nexamples", "Colonne à partir\nd'exemples"),
+                ready,
+            )
+            .why(ready, not_ready)
+            .on_hover_text(l.t(
+                "Type the values wanted for a row or two: BIcraft looks for the formula, in the columns picked or in all of them",
+                "Tapez les valeurs voulues pour une ou deux lignes : BIcraft cherche la formule, dans les colonnes choisies ou dans toutes",
+            ))
+            .clicked()
+                && ready
+            {
+                acts.push(TabAct::Form(Form::Examples(crate::pq_forms::Examples::new(
+                    e.columns.clone(),
+                ))));
+            }
+            if widgets::big_button(
+                ui,
                 Icon::Calculator,
                 l.t("Custom\ncolumn", "Colonne\npersonnalisée"),
                 ready,
@@ -790,6 +937,31 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
                     formula: String::new(),
                     ty: 0,
                 }));
+            }
+            let callable = ready && crate::pq_editor::has_function(e);
+            let why = if ready {
+                l.t(
+                    "No other query is a function: make one with Create function in a query's menu.",
+                    "Aucune autre requête n'est une fonction : créez-en une avec Créer une fonction dans le menu d'une requête.",
+                )
+            } else {
+                not_ready
+            };
+            if widgets::big_button(
+                ui,
+                Icon::Play,
+                l.t("Invoke custom\nfunction", "Appeler une\nfonction"),
+                callable,
+            )
+            .why(callable, why)
+            .on_hover_text(l.t(
+                "A new column with a function query called for each row",
+                "Une nouvelle colonne avec une requête de fonction appelée pour chaque ligne",
+            ))
+            .clicked()
+                && callable
+            {
+                acts.push(TabAct::Form(Form::Invoke(crate::pq_forms::Invoke::default())));
             }
             widgets::rows(ui, |ui| {
                 if widgets::small_button(
@@ -971,11 +1143,9 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             names(v, "columns"),
         )),
         "group_by" => {
-            let [a] = v.get("aggregations")?.as_array()?.as_slice() else {
-                return None;
-            };
-            Some((
-                Form::Group {
+            let mut aggs = Vec::new();
+            for a in v.get("aggregations")?.as_array()? {
+                aggs.push(GroupAgg {
                     name: a.get("name")?.as_str()?.to_string(),
                     op: index_of(&AGGS, a.get("op").and_then(Value::as_str))?,
                     column: a
@@ -983,9 +1153,12 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                },
-                names(v, "keys"),
-            ))
+                });
+            }
+            if aggs.is_empty() {
+                return None;
+            }
+            Some((Form::Group { aggs }, names(v, "keys")))
         }
         "merge" => {
             let (keys, other_keys) = (names(v, "keys"), names(v, "other_keys"));
@@ -1006,6 +1179,17 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             Form::Split {
                 delimiter: s("delimiter"),
                 parts: shown(v.get("parts"))?,
+            },
+            vec![s("column")],
+        )),
+        "split_length" => Some((
+            Form::Params {
+                title: title(
+                    "Split by number of characters",
+                    "Fractionner par nombre de caractères",
+                ),
+                step: v.clone(),
+                fields: filled(split_length_fields(), v)?,
             },
             vec![s("column")],
         )),
@@ -1130,6 +1314,7 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             },
             Vec::new(),
         )),
+        "invoke_function" => Some((Form::Invoke(crate::pq_forms::Invoke::of(v)?), Vec::new())),
         "column_op" => {
             let op = v.get("op")?.as_str()?;
             let mut fields = op_fields(op);

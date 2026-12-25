@@ -55,7 +55,7 @@ pub(crate) fn model_lineage(s: &Session, p: &Value) -> Result<Value, String> {
         p,
         &["field", "page", "visual", "table", "column", "measure", "depth"],
     )?;
-    let m = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let m = crate::commands::model(s)?;
     let depth = match p.get("depth") {
         None | Some(Value::Null) => DEFAULT_DEPTH,
         Some(v) => v
@@ -67,7 +67,7 @@ pub(crate) fn model_lineage(s: &Session, p: &Value) -> Result<Value, String> {
     let field = opt_str(p, "field")?;
     let mut b = Builder::new(m, depth);
     let tree = if let Some(visual) = opt_str(p, "visual")? {
-        let r = s.report.as_ref().ok_or("no report is open")?;
+        let r = crate::report::report_ref(s)?;
         let (page, v) = crate::interact::find_visual(r, p)?;
         let parsed = field.map(parse_field).transpose()?;
         let mut children = Vec::new();
@@ -131,7 +131,7 @@ fn target(m: &SemanticModel, p: &Value, field: Option<&str>) -> Result<ObjectRef
             Some(t) => m.table(t).and_then(|t| t.measure(name).map(|x| (t, x))),
             None => m.measure(name),
         };
-        let (t, x) = found.ok_or_else(|| format!("no measure named {}", dax_measure(name)))?;
+        let (t, x) = found.ok_or_else(|| crate::not_found::measure(m, name))?;
         return Ok(ObjectRef::Measure {
             table: t.name.clone(),
             name: x.name.clone(),
@@ -139,10 +139,8 @@ fn target(m: &SemanticModel, p: &Value, field: Option<&str>) -> Result<ObjectRef
     }
     if let Some(name) = opt_str(p, "column")? {
         let t = opt_str(p, "table")?.ok_or("`column` needs its `table`")?;
-        let t = m.table(t).ok_or_else(|| format!("no table named `{t}`"))?;
-        let c = t
-            .column(name)
-            .ok_or_else(|| format!("table `{}` has no column `{name}`", t.name))?;
+        let t = m.table(t).ok_or_else(|| crate::not_found::table(m, t))?;
+        let c = t.column(name).ok_or_else(|| crate::not_found::column(t, name))?;
         return Ok(ObjectRef::Column {
             table: t.name.clone(),
             name: c.name.clone(),

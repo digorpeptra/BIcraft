@@ -224,10 +224,11 @@ impl BitWriter {
         // Upstream adds (rather than ORs) the value into the shift register.
         self.acc = self.acc.wrapping_add(value << self.nbits);
         self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
+        // (fewer than 32 bits wait, so that 32 more fit)
+        if self.nbits >= 32 {
+            self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.nbits -= 32;
         }
     }
 
@@ -260,9 +261,8 @@ impl BitWriter {
 
     /// `BIOWR_FLUSH ()`, then hand out the bytes.
     pub(crate) fn finish(mut self) -> Vec<u8> {
-        if self.nbits != 0 {
-            self.out.push(self.acc as u8);
-        }
+        let left = self.acc.to_le_bytes();
+        self.out.extend(left.iter().take(self.nbits.div_ceil(8) as usize));
         self.out
     }
 

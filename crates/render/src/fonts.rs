@@ -541,6 +541,8 @@ pub(crate) struct VecGlyph {
     /// Pen position and vertical offset (pixels from the run start, y up).
     pub x: f32,
     pub y: f32,
+    /// What it stands for ([`stands_for`]).
+    pub chars: [char; 2],
 }
 
 /// Families tried after the requested ones, in order: Segoe UI and its metric-compatible Selawik,
@@ -567,6 +569,10 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "noto sans cjk sc",
     "noto sans cjk jp",
     "noto sans cjk kr",
+    "ipaexgothic",
+    "ipapgothic",
+    "ipagothic",
+    "vl gothic",
     "noto sans arabic",
     "noto sans hebrew",
     "noto sans devanagari",
@@ -626,6 +632,19 @@ struct ShapedGlyph {
     gid: u16,
     x: f32,
     y: f32,
+    chars: [char; 2],
+}
+
+/// The first two characters a glyph of a line with text written from right to left stands for (a
+/// joined letter, a ligature), `\0` where there is none; `clusters`: where each glyph's text starts,
+/// sorted. The glyph of a letter that joins its neighbours is not the one its face gives for the letter
+/// alone, so a PDF can only learn it here.
+pub(crate) fn stands_for(text: &str, clusters: &[usize], at: usize) -> [char; 2] {
+    let next = clusters.partition_point(|c| *c <= at);
+    let end = clusters.get(next).copied().unwrap_or(text.len());
+    let part = text.get(at..end).unwrap_or("");
+    let mut chars = part.chars();
+    [(); 2].map(|()| chars.next().unwrap_or('\0'))
 }
 
 /// A shaped line: its glyphs and total advance (ems).
@@ -1201,6 +1220,10 @@ impl FontBook {
         }
         let e = self.entries.get(i)?;
         let lf = match &e.source {
+            // (Selawik's „ stands where its file says it does, G553)
+            FaceSource::Bundled(b) if e.families.iter().any(|f| f == "selawik") => {
+                LoadedFace::new(Arc::new(crate::font_mend::glyph_at_its_bearing(b, '„')), 0)
+            }
             FaceSource::Bundled(b) => LoadedFace::new(Arc::new(b.to_vec()), 0),
             // not remembered as missing: it may come
             FaceSource::Part(name) => LoadedFace::new(Arc::new(bicraft_parts::get(name)?.to_vec()), 0),
@@ -1461,6 +1484,7 @@ impl FontBook {
                 gid: 0,
                 x: *x,
                 y: 0.0,
+                chars: ['\0'; 2],
             });
             *x += TOFU_ADVANCE;
             let mut m = self.missing.borrow_mut();
@@ -1472,6 +1496,12 @@ impl FontBook {
             let shaped = face.and_then(|i| self.load(i).and_then(|f| f.shape(&s, rtl)).map(|g| (i, g)));
             match shaped {
                 Some((i, glyphs)) => {
+                    let mut clusters: Vec<usize> = match rtl {
+                        Some(_) => glyphs.iter().map(|g| g.4).collect(),
+                        None => Vec::new(),
+                    };
+                    clusters.sort_unstable();
+                    clusters.dedup();
                     for (gid, adv, dx, dy, cluster) in glyphs {
                         if gid == 0 {
                             // the face's .notdef: a box like any missing character
@@ -1489,6 +1519,10 @@ impl FontBook {
                             gid,
                             x: x + dx,
                             y: dy,
+                            chars: match rtl {
+                                Some(_) => stands_for(&s, &clusters, cluster),
+                                None => ['\0'; 2],
+                            },
                         });
                         x += adv;
                     }
@@ -1611,6 +1645,7 @@ impl FontBook {
                 gid: g.gid,
                 x: g.x * size,
                 y: g.y * size,
+                chars: g.chars,
             })
             .collect();
         (glyphs, size)
@@ -1672,6 +1707,22 @@ impl FontBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A German title's „ starts inside its own place, not over the space before it (G553).
+    #[test]
+    fn a_german_quotation_mark_is_drawn_in_its_place() {
+        let b = FontBook::bundled_only();
+        let faces = b.entries.iter().enumerate();
+        let selawik = faces.filter(|(_, e)| e.families.iter().any(|f| f == "selawik"));
+        let lefts: Vec<f32> = selawik
+            .map(|(i, _)| {
+                let face = b.load(i).unwrap();
+                let (glyph, _) = face.glyph('„').unwrap();
+                face.outline(glyph).unwrap().bounds().left()
+            })
+            .collect();
+        assert!(lefts.len() == 4 && lefts.iter().all(|x| *x >= 0.0), "{lefts:?}");
+    }
 
     #[test]
     fn bundled_fonts_measure_and_fit() {

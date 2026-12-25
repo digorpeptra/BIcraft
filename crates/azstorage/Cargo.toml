@@ -15,7 +15,7 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
 serde_json.workspace = true
 # x-ms-date and the dates of the listings (RFC 1123), as crates/http reads certificate dates.

@@ -109,14 +109,12 @@ fn credential(drda: Drda, store: &Db2Credentials, server: &str) -> Result<Creden
         return Ok(c);
     }
     let (user_env, password_env) = drda.env();
-    let user = bicraft_env::var(user_env).ok().filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(password_env).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential {
+    match bicraft_env::sign_in(user_env, password_env) {
+        Some((user, password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no {label} credentials for `{server}`: enter them in Get data › IBM {label} database \
              (source.credentials), or set {user_env} and {password_env} in the shell that runs bicraft; \
              they are kept in memory only, never stored",

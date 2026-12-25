@@ -732,12 +732,18 @@ fn pbix_save_round_trip() {
     run(&mut s, "file.save", json!({"backup": false}));
     let back = reopen(&path);
     assert_metadata(model(&back));
-    // the attribute hierarchy of a stored column lives in the VertiPaq data: refused; the key flag is
-    // metadata
+    // the attribute hierarchy of a stored column lives in the VertiPaq data: the column is written
+    // again without it; the key flag is metadata
     let mut storage = reopen(&path);
     decorate_storage(&mut storage);
-    let e = fails(&mut storage, "file.save", json!({"backup": false}));
-    assert!(e.contains("isAvailableInMdx"), "{e}");
+    let other = dir.join("storage.pbix");
+    run(&mut storage, "file.save_as", json!({"path": other}));
+    let written = reopen(&other);
+    assert_eq!(model(&written), model(&storage));
+    let quarter = column(model(&written), "Month", "Quarter");
+    assert_eq!(quarter.extra["isAvailableInMdx"], false);
+    assert_eq!(column(model(&written), "Sales", "Amount").extra["isKey"], true);
+    // the key flag is metadata
     let mut key = reopen(&path);
     run(
         &mut key,
@@ -770,7 +776,12 @@ fn pbix_save_round_trip() {
         "model.set_annotation",
         json!({"name": "Owner", "value": null}),
     );
-    run(&mut back, "file.save", json!({"backup": false}));
+    // over the key column's save, made since `back` was opened
+    run(
+        &mut back,
+        "file.save",
+        json!({"backup": false, "overwrite": true}),
+    );
     let again = reopen(&path);
     assert_eq!(definition(model(&again), "Total"), None);
     assert!(model(&again).annotations.iter().all(|a| a.name != "Owner"));

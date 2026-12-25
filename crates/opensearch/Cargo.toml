@@ -15,7 +15,7 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
 bicraft-sigv4.workspace = true
 serde_json.workspace = true

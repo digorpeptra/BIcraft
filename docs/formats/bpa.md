@@ -105,9 +105,9 @@ The grammar is in `crates/bpa/src/linq.rs`.
   - `ReferencedBy` lists the objects whose DAX references the object, from `bicraft_dax::deps`. It also offers `.AllMeasures` / `.AllColumns` / `.AllTables` (transitive), and `.Measures` / `.Columns` / `.Tables`.
   - `DependsOn` enumerates entries with `Key` (the referenced table, column or measure) and `Value` (one item per reference, with `FullyQualified`: the reference names its table). They come from the DAX parser.
   - An unqualified `[X]` is a measure when one is named X, otherwise a column of the home table.
-  - `ReferencedBy` knows the model's DAX only. The caller gives the measures the open report uses
-    (`Options::report_measures`), and the rule `UNNECESSARY_MEASURES` finds none of them, whichever
-    rule file it comes from.
+  - `ReferencedBy` knows the model's DAX only. The caller gives the measures and columns the open report
+    uses (`Options::report_fields`), and the rules `UNNECESSARY_MEASURES` and `UNNECESSARY_COLUMNS` find
+    none of them, whichever rule file they come from.
 - **`Tokenize()`:** on measures, columns, tables, calculation items, KPIs and row filters (an
   error on other objects; an empty list without DAX). The tokens come from `bicraft_dax`'s
   lexer, comments dropped. Each token has `Type`, `Text` (as written, quotes and brackets
@@ -134,6 +134,24 @@ The grammar is in `crates/bpa/src/linq.rs`.
 
   `AND`, `OR`, `NOT`, `TRUE` and `FALSE` are also rule-language keywords, so a rule cannot name
   those types as bare constants; it can compare `Type.ToString()` with a string.
+
+## Findings left out
+
+The default rules are written for models of every kind, and compare names and format strings literally. What
+one of them says of a Power BI model wrongly, or for nothing, is left out (`crates/bpa/src/sense.rs`) and
+counted in the rule's `left_out`. The rules stay as published, and a rule of the caller's own is never
+second-guessed.
+
+| Rule | Left out |
+|---|---|
+| `PROVIDE_FORMAT_STRING_FOR_MEASURES` | a measure that gives a text or true/false |
+| `INTEGER_FORMATTING` | a measure that gives no whole number; a format with a thousands separator and no decimals beside a unit or a currency |
+| `PERCENTAGE_FORMATTING` | any percentage format that always shows a digit (`0%`, `0.0%`) |
+| `USE_THE_DIVIDE_FUNCTION_FOR_DIVISION` | divisions by a number written in the formula, not zero |
+| `HIDE_FOREIGN_KEYS` | a column that is on no many side: the rule asks for the name only, which the key it points at often has too |
+| `RELATIONSHIP_COLUMNS_SHOULD_BE_OF_INTEGER_DATA_TYPE` | date columns: a date table is related by its date |
+| `DATECOLUMN_FORMATSTRING`, `MONTHCOLUMN_FORMATSTRING` | columns with a date format already chosen: the rule asks for one country's |
+| `REMOVE_ROLES_WITH_NO_MEMBERS` | every role, when none of the model has members: they are given in the Power BI service |
 
 ## Bounds and failures
 

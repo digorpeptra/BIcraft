@@ -5,6 +5,7 @@
 //!
 //! Role: sort text
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_bidi::{BidiClass, Direction, Level, ParagraphBidiInfo, bidi_class};
@@ -61,6 +62,16 @@ pub fn line_of(paragraph: Option<bool>, line: String) -> String {
     format!("{mark}{line}")
 }
 
+/// `text` as a visual that reads from right to left draws it: one of several parts and no letters
+/// (`1,234.50 ₪`, `10 - 20`) says no direction itself and takes the visual's, by an invisible mark.
+pub(crate) fn in_turned(text: &str) -> Cow<'_, str> {
+    if text.contains(char::is_whitespace) && first_letter(text).is_none() {
+        Cow::Owned(format!("{RIGHT_TO_LEFT_MARK}{text}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// The runs of `line` from left to right, in a paragraph of direction `paragraph` (`None`: from
 /// the line's first letter).
 pub fn visual_runs(line: &str, paragraph: Option<bool>) -> Vec<Run> {
@@ -68,7 +79,8 @@ pub fn visual_runs(line: &str, paragraph: Option<bool>) -> Vec<Run> {
         return Vec::new();
     }
     let level = paragraph.map(|rtl| if rtl { Level::rtl() } else { Level::ltr() });
-    let info = ParagraphBidiInfo::new(line, level);
+    let mut info = ParagraphBidiInfo::new(line, level);
+    signs(line, &mut info.levels);
     let (levels, runs) = info.visual_runs(0..line.len());
     runs.into_iter()
         .map(|range| Run {
@@ -76,6 +88,27 @@ pub fn visual_runs(line: &str, paragraph: Option<bool>) -> Vec<Run> {
             range,
         })
         .collect()
+}
+
+/// Keeps the sign of a number at its left (`-1.50 ج.م.`): on its own the algorithm takes a sign that
+/// no digit comes before for punctuation, and in a text read from right to left puts it after the
+/// digits. CLDR's Arabic and Hebrew number patterns hold an invisible mark for the same reason.
+fn signs(line: &str, levels: &mut [Level]) {
+    let mut before = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let starts = !before.is_some_and(char::is_alphanumeric);
+        before = Some(c);
+        let (true, '-' | '+' | '\u{2212}', Some(&(at, next))) = (starts, c, chars.peek()) else {
+            continue;
+        };
+        let amount = next.is_ascii_digit() || (bidi_class(next) == BidiClass::ET && next != '%');
+        if let (true, Some(&level)) = (amount, levels.get(at))
+            && let Some(sign) = levels.get_mut(i..at)
+        {
+            sign.fill(level);
+        }
+    }
 }
 
 /// Whether `c` stays with the character it follows: a mark, a joiner or another invisible one.
@@ -225,6 +258,12 @@ mod tests {
             // digits of Arabic scripts are read from left to right
             ("مر ٢٦", "26 rm"),
             ("مر ۱۳", "13 rm"),
+            // a number's sign stays at its left, a dash is punctuation
+            ("-12.5 אב", "ba -12.5"),
+            ("مر -3", "-3 rm"),
+            ("אב (+7)", "(+7) ba"),
+            ("אב-12", "12-ba"),
+            ("אב 10-12", "10-12 ba"),
             // nothing to reorder
             ("Net (12) x", "Net (12) x"),
         ] {
@@ -233,6 +272,37 @@ mod tests {
         assert!(b.missing_glyphs().is_empty());
         // a vowel sign stays with its letter
         assert_eq!(drawn(&b, "אב\u{5b8}ג").replace('\'', ""), "cba");
+    }
+
+    /// An amount whose currency sign is no letter is read from the right in a visual that is; one
+    /// number, and a text with letters, are drawn as anywhere.
+    #[test]
+    fn an_amount_takes_the_direction_of_its_visual() {
+        let b = book();
+        for (text, alone, turned) in [
+            ("-1,234.50 $", "-1,234.50 $", "$ -1,234.50"),
+            ("10 - 20", "10 - 20", "20 - 10"),
+            ("-12.5%", "-12.5%", "-12.5%"),
+            ("12 K", "12 K", "12 K"),
+            ("12 אב", "ba 12", "ba 12"),
+        ] {
+            assert_eq!(drawn(&b, text), alone);
+            assert_eq!(drawn(&b, &in_turned(text)), turned);
+        }
+        assert!((b.measure(&font(), &in_turned("12 $")) - b.measure(&font(), "12 $")).abs() < 0.01);
+    }
+
+    /// Each glyph says which letters it stands for: a PDF needs it, a joined letter's glyph being none of
+    /// those its face gives for a letter alone.
+    #[test]
+    fn a_glyph_knows_its_letters() {
+        let (glyphs, _) = book().layout_vector(&font(), "אב 12");
+        let letters: String = glyphs.iter().map(|g| g.chars[0]).collect();
+        assert_eq!(letters, "12 בא");
+        // a ligature of two letters (two bytes each), between two others
+        let clusters = [0, 2, 6];
+        assert_eq!(crate::fonts::stands_for("سلام", &clusters, 2), ['ل', 'ا']);
+        assert_eq!(crate::fonts::stands_for("سلام", &clusters, 6), ['م', '\0']);
     }
 
     #[test]

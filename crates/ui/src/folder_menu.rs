@@ -314,7 +314,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(360.0);
+            widgets::dialog_width(ui, 360.0);
             let (problem, r) = widgets::dialog_body(ui, "bicraft-folder-body", |ui| {
                 let label = l.t("Folder name", "Nom du dossier");
                 let lr = ui.label(label);

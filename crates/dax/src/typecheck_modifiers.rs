@@ -449,6 +449,9 @@ fn nonvisual_arg(e: &Expr) -> Option<&Expr> {
     None
 }
 
+/// The operators that convert a table of one value to that value.
+const CONVERTS: &[&str] = &["+", "-", "*", "/", "^", "&", "=", "<>", "<", ">", "<=", ">="];
+
 /// The `VALUES`/`DISTINCT`/`ALL` calls of one column that `e` uses as its value: `e` itself, the
 /// operands of its arithmetic, concatenation and comparison operators, and the variables of its
 /// own `VAR` blocks it returns. Calls inside function arguments are not followed: a function may
@@ -473,15 +476,15 @@ fn collect_table_values<'e>(
                 out.push(e);
             }
         }
-        Expr::Binary { op, lhs, rhs, .. }
-            if ["+", "-", "*", "/", "^", "&", "=", "<>", "<", ">", "<=", ">="].contains(&op.as_str()) =>
-        {
+        Expr::Binary { op, lhs, rhs, .. } if CONVERTS.contains(&op.as_str()) => {
             collect_table_values(lhs, vars, out, next);
             collect_table_values(rhs, vars, out, next);
         }
-        Expr::Chain { operands, .. } => {
-            for x in operands {
-                collect_table_values(x, vars, out, next);
+        Expr::Chain { ops, operands, .. } => {
+            // the operands from the last operator that does not convert on
+            let from = ops.iter().rposition(|op| !CONVERTS.contains(op));
+            for o in operands.iter().skip(from.map_or(0, |i| i.saturating_add(2))) {
+                collect_table_values(o, vars, out, next);
             }
         }
         Expr::Unary { op, operand, .. } if op == "-" || op == "+" => {

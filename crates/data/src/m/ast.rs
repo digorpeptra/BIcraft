@@ -38,13 +38,13 @@ pub(crate) struct Param {
     pub ty: Option<super::value::MType>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum ListItem {
     One(Expr),
     Range(Expr, Expr),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Handler {
     None,
     Otherwise(Box<Expr>),
@@ -52,7 +52,7 @@ pub(crate) enum Handler {
 }
 
 /// A type written after `type` (or a field type inside one).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum TypeExpr {
     Prim(MType),
     Nullable(Box<TypeExpr>),
@@ -67,7 +67,7 @@ pub(crate) enum TypeExpr {
 
 pub(crate) type Bindings = Rc<Vec<(Rc<str>, Rc<Expr>)>>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Expr {
     Const(Value),
     /// A plain (exclusive) identifier reference: inside the initializer of a let variable or

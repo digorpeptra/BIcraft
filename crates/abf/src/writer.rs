@@ -9,14 +9,17 @@
 //! changes reproduces it byte for byte.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::abf::{Abf, METADATA_NAME};
 use crate::header::HEADER_XML_OFFSET;
 use crate::text::{TextEncoding, decode_xml, detect_encoding, encode, utf16_len_before_nul};
 use crate::xml::{self, Element};
-use crate::{Error, FileKind, PAGE_SIZE};
+use crate::{
+    Error, FileEntry, FileKind, PAGE_SIZE, StreamedIndex, streamed_header, streamed_index, streamed_log_range,
+};
 
 /// A number stored as the text of an element, with the byte range of that text.
 #[derive(Debug, Clone)]
@@ -153,14 +156,29 @@ struct LogGroup {
     max_write_time: Option<u64>,
 }
 
+/// The bytes of a file.
+#[derive(Debug, Clone)]
+enum Data<'a> {
+    /// Where the original backup has them (with any CRC end marker).
+    Original(Range<usize>),
+    New(Cow<'a, [u8]>),
+}
+
+impl Data<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Data::Original(r) => r.len(),
+            Data::New(b) => b.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WriterFile<'a> {
     path: String,
     storage_path: String,
     kind: FileKind,
-    /// The bytes stored in the files section (with any CRC end marker, when not replaced).
-    data: Cow<'a, [u8]>,
-    replaced: bool,
+    data: Data<'a>,
     removed: bool,
     dir: DirEntry,
     /// Every BackupLog record that names this file.
@@ -173,6 +191,17 @@ struct AddedFile<'a> {
     path: String,
     storage_path: String,
     data: Cow<'a, [u8]>,
+}
+
+/// The documents of a backup a writer needs: the files' bytes stay where they are.
+#[derive(Debug, Clone, Copy)]
+pub struct Documents<'a> {
+    /// The first [`PAGE_SIZE`] bytes.
+    pub page: &'a [u8],
+    /// The virtual directory ([`crate::Header::directory_offset`]).
+    pub directory: &'a [u8],
+    /// The BackupLog ([`crate::streamed_log_range`]).
+    pub log: &'a [u8],
 }
 
 /// Re-packs a parsed [`Abf`], with files replaced, removed or added.
@@ -193,6 +222,8 @@ struct AddedFile<'a> {
 /// the caller's job (`bicraft-metadata` produces them together with the file list).
 #[derive(Debug, Clone)]
 pub struct AbfWriter<'a> {
+    /// The backup it was made from; `None` when only its documents were read.
+    original: Option<&'a [u8]>,
     /// The original header page (BOM, signature, XML, padding), possibly short.
     header_page: &'a [u8],
     header: XmlDoc<'a>,
@@ -204,6 +235,62 @@ pub struct AbfWriter<'a> {
     files: Vec<WriterFile<'a>>,
     groups: Vec<LogGroup>,
     added: Vec<AddedFile<'a>>,
+    names: Names,
+}
+
+/// The files kept, by name in ASCII lower case, so that a file is found or added without reading
+/// the others' names (a data model has a dozen files a column).
+#[derive(Debug, Clone, Default)]
+struct Names {
+    /// By logical path: the original files, then the added ones, in order.
+    paths: HashMap<String, Vec<Target>>,
+    /// By virtual-directory name, likewise.
+    storage: HashMap<String, Vec<Target>>,
+    /// Every virtual-directory name an added file cannot take, the removed files' included.
+    used: HashSet<String>,
+}
+
+impl Names {
+    fn of(files: &[WriterFile<'_>], added: &[AddedFile<'_>]) -> Self {
+        let mut names = Names::default();
+        names.used.insert(LOG_STORAGE_NAME.to_ascii_lowercase());
+        for (i, f) in files.iter().enumerate() {
+            if f.removed {
+                names.used.insert(f.storage_path.to_ascii_lowercase());
+            } else {
+                names.add(&f.path, &f.storage_path, Target::Original(i));
+            }
+        }
+        for (i, a) in added.iter().enumerate() {
+            names.add(&a.path, &a.storage_path, Target::Added(i));
+        }
+        names
+    }
+
+    fn add(&mut self, path: &str, storage: &str, target: Target) {
+        let storage = storage.to_ascii_lowercase();
+        self.used.insert(storage.clone());
+        self.storage.entry(storage).or_default().push(target);
+        self.paths
+            .entry(path.to_ascii_lowercase())
+            .or_default()
+            .push(target);
+    }
+
+    /// The file is no longer kept; its virtual-directory name stays taken.
+    fn remove(&mut self, path: &str, storage: &str, target: Target) {
+        for (map, name) in [(&mut self.paths, path), (&mut self.storage, storage)] {
+            if let Some(list) = map.get_mut(&name.to_ascii_lowercase()) {
+                list.retain(|t| *t != target);
+            }
+        }
+    }
+
+    fn has_path(&self, path: &str) -> bool {
+        self.paths
+            .get(&path.to_ascii_lowercase())
+            .is_some_and(|t| !t.is_empty())
+    }
 }
 
 impl<'a> Abf<'a> {
@@ -218,7 +305,40 @@ impl<'a> AbfWriter<'a> {
     /// Same as [`Abf::to_writer`].
     pub fn new(abf: &Abf<'a>) -> Result<AbfWriter<'a>, Error> {
         let bytes = abf.bytes;
-        let header_page = bytes.get(..bytes.len().min(PAGE_SIZE)).unwrap_or_default();
+        let h = &abf.header;
+        let directory = usize::try_from(h.directory_offset)
+            .ok()
+            .zip(usize::try_from(h.directory_size).ok())
+            .and_then(|(o, n)| bytes.get(o..o.checked_add(n)?))
+            .ok_or_else(|| malformed("virtual directory", "out of bounds"))?;
+        let log = abf.files.iter().find(|f| f.kind == FileKind::BackupLog);
+        let documents = Documents {
+            page: bytes.get(..bytes.len().min(PAGE_SIZE)).unwrap_or_default(),
+            directory,
+            log: log.and_then(|f| abf.stored(f)).unwrap_or_default(),
+        };
+        let mut writer = AbfWriter::of_documents(&documents, &abf.files, h.crc_markers, bytes.len())?;
+        writer.original = Some(bytes);
+        Ok(writer)
+    }
+
+    /// The writer of a backup of `len` bytes whose files are not read: `index` is that of its
+    /// `documents` ([`crate::streamed_index`]). Its output is [`into_backup`](Self::into_backup).
+    pub fn of_index(
+        index: &StreamedIndex,
+        documents: &Documents<'a>,
+        len: usize,
+    ) -> Result<AbfWriter<'a>, Error> {
+        AbfWriter::of_documents(documents, &index.files, index.header.crc_markers, len)
+    }
+
+    fn of_documents(
+        documents: &Documents<'a>,
+        entries: &[FileEntry],
+        crc_markers: bool,
+        len: usize,
+    ) -> Result<AbfWriter<'a>, Error> {
+        let header_page = documents.page;
         let xml_area = header_page.get(HEADER_XML_OFFSET..).unwrap_or_default();
         let header_xml = xml_area.get(..utf16_len_before_nul(xml_area)).unwrap_or_default();
         let (header, root) = XmlDoc::new(header_xml, "header")?;
@@ -229,44 +349,36 @@ impl<'a> AbfWriter<'a> {
             data_offset: num_child(&root, "m_cbOffsetData", "header")?,
         };
 
-        let h = &abf.header;
-        let dir_bytes = usize::try_from(h.directory_offset)
-            .ok()
-            .zip(usize::try_from(h.directory_size).ok())
-            .and_then(|(o, n)| bytes.get(o..o.checked_add(n)?))
-            .ok_or_else(|| malformed("virtual directory", "out of bounds"))?;
-        let (directory, dir_root) = XmlDoc::new(dir_bytes, "virtual directory")?;
+        let (directory, dir_root) = XmlDoc::new(documents.directory, "virtual directory")?;
         let dir_entries: Vec<&Element> = dir_root.children_named("BackupFile").collect();
-        if dir_entries.len() != abf.files.len() {
+        if dir_entries.len() != entries.len() {
             return Err(malformed(
                 "virtual directory",
                 "entry count differs from the parse",
             ));
         }
 
-        let log_index = abf
-            .files
+        let log_index = entries
             .iter()
             .position(|f| f.kind == FileKind::BackupLog)
             .ok_or_else(|| malformed("virtual directory", "no BackupLog"))?;
 
-        let mut files = Vec::with_capacity(abf.files.len());
-        for (f, d) in abf.files.iter().zip(&dir_entries) {
+        let mut files = Vec::with_capacity(entries.len());
+        for (f, d) in entries.iter().zip(&dir_entries) {
             const PART: &str = "virtual directory";
             if d.child_text("Path") != Some(f.storage_path.as_str()) {
                 return Err(malformed(PART, "entry order differs from the parse"));
             }
-            let data = f
+            let end = f
                 .offset
                 .checked_add(f.stored_size)
-                .and_then(|end| bytes.get(f.offset..end))
+                .filter(|end| *end <= len)
                 .ok_or_else(|| malformed(PART, "file data out of bounds"))?;
             files.push(WriterFile {
                 path: f.path.clone(),
                 storage_path: f.storage_path.clone(),
                 kind: f.kind,
-                data: Cow::Borrowed(data),
-                replaced: false,
+                data: Data::Original(f.offset..end),
                 removed: false,
                 dir: DirEntry {
                     size: required_num(d, "Size", PART)?,
@@ -278,11 +390,7 @@ impl<'a> AbfWriter<'a> {
             });
         }
 
-        let log_bytes = match files.get(log_index).map(|f| &f.data) {
-            Some(Cow::Borrowed(b)) => *b,
-            _ => return Err(malformed("BackupLog", "missing")),
-        };
-        let (log, log_root) = XmlDoc::new(log_bytes, "BackupLog")?;
+        let (log, log_root) = XmlDoc::new(documents.log, "BackupLog")?;
         let by_storage: HashMap<String, usize> = files
             .iter()
             .enumerate()
@@ -324,13 +432,15 @@ impl<'a> AbfWriter<'a> {
         }
 
         Ok(AbfWriter {
+            original: None,
             header_page,
             header,
             header_fields,
             directory,
             log,
             log_index,
-            crc_markers: h.crc_markers,
+            crc_markers,
+            names: Names::of(&files, &[]),
             files,
             groups,
             added: Vec::new(),
@@ -401,10 +511,13 @@ impl<'a> AbfWriter<'a> {
                     ));
                 }
                 file.removed = true;
+                self.names
+                    .remove(&file.path, &file.storage_path, Target::Original(index));
             }
             Target::Added(index) => {
                 if index < self.added.len() {
                     self.added.remove(index);
+                    self.names = Names::of(&self.files, &self.added);
                 }
             }
         }
@@ -429,14 +542,7 @@ impl<'a> AbfWriter<'a> {
     pub fn add(&mut self, path: &str, data: impl Into<Cow<'a, [u8]>>) -> Result<(), Error> {
         self.check_editable("adding files")?;
         let path = normalize_new_path(path)?;
-        let taken = self
-            .files
-            .iter()
-            .filter(|f| !f.removed)
-            .map(|f| f.path.as_str())
-            .chain(self.added.iter().map(|a| a.path.as_str()))
-            .any(|p| p.eq_ignore_ascii_case(&path));
-        if taken {
+        if self.names.has_path(&path) {
             return Err(Error::PathExists);
         }
         if self.groups.is_empty() {
@@ -445,6 +551,8 @@ impl<'a> AbfWriter<'a> {
             ));
         }
         let storage_path = self.fresh_storage_name(&path);
+        self.names
+            .add(&path, &storage_path, Target::Added(self.added.len()));
         self.added.push(AddedFile {
             path,
             storage_path,
@@ -463,18 +571,10 @@ impl<'a> AbfWriter<'a> {
     }
 
     fn fresh_storage_name(&self, path: &str) -> String {
-        let used = |name: &str| {
-            self.files
-                .iter()
-                .map(|f| f.storage_path.as_str())
-                .chain(self.added.iter().map(|a| a.storage_path.as_str()))
-                .chain([LOG_STORAGE_NAME])
-                .any(|s| s.eq_ignore_ascii_case(name))
-        };
         let mut salt = 0u64;
         loop {
             let name = storage_name(path, salt);
-            if !used(&name) {
+            if !self.names.used.contains(&name.to_ascii_lowercase()) {
                 return name;
             }
             salt = salt.wrapping_add(1);
@@ -489,38 +589,36 @@ impl<'a> AbfWriter<'a> {
                 "replacing the BackupLog: the writer generates it".into(),
             ));
         }
-        file.data = data;
-        file.replaced = true;
+        file.data = Data::New(data);
         Ok(())
     }
 
     fn resolve(&self, path: &str) -> Result<Target, Error> {
         let wanted = path.replace('\\', "/");
-        let pick = |pred: &dyn Fn(&str, &str) -> bool| -> Option<Result<Target, Error>> {
-            let originals = self
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| !f.removed && pred(&f.path, &f.storage_path))
-                .map(|(i, _)| Target::Original(i));
-            let added = self
-                .added
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| pred(&a.path, &a.storage_path))
-                .map(|(i, _)| Target::Added(i));
-            let mut all = originals.chain(added);
-            let first = all.next()?;
-            let more = all.count();
-            Some(if more == 0 {
+        let path_of = |t: &Target| match *t {
+            Target::Original(i) => self.files.get(i).map(|f| f.path.as_str()),
+            Target::Added(i) => self.added.get(i).map(|a| a.path.as_str()),
+        };
+        let pick = |found: Vec<Target>| -> Option<Result<Target, Error>> {
+            let first = *found.first()?;
+            Some(if found.len() == 1 {
                 Ok(first)
             } else {
-                Err(Error::AmbiguousPath(more.saturating_add(1)))
+                Err(Error::AmbiguousPath(found.len()))
             })
         };
-        pick(&|p, _| p == wanted)
-            .or_else(|| pick(&|p, _| p.eq_ignore_ascii_case(&wanted)))
-            .or_else(|| pick(&|_, s| s.eq_ignore_ascii_case(path)))
+        let named = |map: &HashMap<String, Vec<Target>>, name: &str| {
+            map.get(&name.to_ascii_lowercase()).cloned().unwrap_or_default()
+        };
+        let paths = named(&self.names.paths, &wanted);
+        let exact = paths
+            .iter()
+            .copied()
+            .filter(|t| path_of(t) == Some(wanted.as_str()))
+            .collect();
+        pick(exact)
+            .or_else(|| pick(paths))
+            .or_else(|| pick(named(&self.names.storage, path)))
             .unwrap_or(Err(Error::FileNotFound))
     }
 
@@ -540,6 +638,42 @@ impl<'a> AbfWriter<'a> {
     /// padding to the next page, the virtual directory, zero padding to the next page. Every
     /// size, offset and count is updated; the output is parsed back before it is returned.
     pub fn finish(&self) -> Result<Vec<u8>, Error> {
+        let original = self
+            .original
+            .ok_or_else(|| Error::Write("the files of the backup were not read".into()))?;
+        // (the files' bytes are borrowed by the copy, not copied, unless the writer owns them)
+        let layout = self.clone().assemble()?;
+        let mut out = Vec::with_capacity(layout.total);
+        for p in layout.pieces {
+            match p {
+                Data::Original(r) => out.extend_from_slice(original.get(r).ok_or_else(lost)?),
+                Data::New(b) => out.extend_from_slice(&b),
+            }
+        }
+        layout.check.of(&out)?;
+        Ok(out)
+    }
+
+    /// The backup to write over the original one ([`Backup::over`]): it borrows nothing, and holds
+    /// only what the original does not.
+    pub fn into_backup(self) -> Result<Backup, Error> {
+        let layout = self.assemble()?;
+        let pieces = layout
+            .pieces
+            .into_iter()
+            .map(|p| match p {
+                Data::Original(r) => Kept::Original(r),
+                Data::New(b) => Kept::New(NewBytes::of(b.into_owned())),
+            })
+            .collect();
+        Ok(Backup {
+            pieces,
+            total: layout.total,
+            check: layout.check,
+        })
+    }
+
+    fn assemble(mut self) -> Result<Layout<'a>, Error> {
         let anchor = self.anchor();
         let anchor_file = self
             .files
@@ -552,7 +686,7 @@ impl<'a> AbfWriter<'a> {
             for rec in &f.log {
                 if f.removed {
                     log_patches.push((rec.span.clone(), String::new()));
-                } else if f.replaced
+                } else if matches!(f.data, Data::New(_))
                     && let Some(size) = &rec.size
                 {
                     set(&mut log_patches, size, f.data.len() as u64);
@@ -648,57 +782,54 @@ impl<'a> AbfWriter<'a> {
 
         // 5. Assemble.
         let total = usize::try_from(end).map_err(|_| too_large())?;
-        let mut out = Vec::with_capacity(total);
+        let mut head = Vec::with_capacity(PAGE_SIZE);
         if header_unchanged {
-            out.extend_from_slice(self.header_page);
+            head.extend_from_slice(self.header_page);
         } else {
-            out.extend_from_slice(self.header_page.get(..HEADER_XML_OFFSET).unwrap_or_default());
-            out.extend_from_slice(&header_xml);
+            head.extend_from_slice(self.header_page.get(..HEADER_XML_OFFSET).unwrap_or_default());
+            head.extend_from_slice(&header_xml);
         }
-        if out.len() > PAGE_SIZE {
+        if head.len() > PAGE_SIZE {
             return Err(Error::Write(
                 "the header XML does not fit in the header page".into(),
             ));
         }
-        out.resize(PAGE_SIZE, 0);
-        for item in &order {
-            match item {
-                Item::Original(i) if *i == self.log_index => out.extend_from_slice(&log),
-                Item::Original(i) => {
-                    if let Some(f) = self.files.get(*i) {
-                        out.extend_from_slice(&f.data);
-                    }
-                }
-                Item::Added(i) => {
-                    if let Some(a) = self.added.get(*i) {
-                        out.extend_from_slice(&a.data);
-                    }
-                }
-            }
-        }
-        let dir_start = usize::try_from(dir_offset).map_err(|_| too_large())?;
-        out.resize(dir_start, 0);
-        out.extend_from_slice(&directory);
-        out.resize(total, 0);
-
-        // 6. Self-check.
-        let back = Abf::parse(&out).map_err(|e| Error::Write(format!("the output does not parse: {e}")))?;
-        if back.files.len() != order.len() {
-            return Err(Error::Write("the output lost files".into()));
-        }
-        for a in &self.added {
-            let found = back
-                .files
+        head.resize(PAGE_SIZE, 0);
+        let check = Check {
+            files: order.len(),
+            added: self
+                .added
                 .iter()
-                .find(|f| f.storage_path == a.storage_path)
-                .is_some_and(|f| f.path == a.path && f.size == a.data.len());
-            if !found {
-                return Err(Error::Write(
-                    "an added file does not read back at its path".into(),
-                ));
-            }
+                .map(|a| (a.storage_path.clone(), a.path.clone(), a.data.len()))
+                .collect(),
+        };
+        let mut pieces = Vec::with_capacity(order.len().saturating_add(4));
+        pieces.push(Data::New(Cow::Owned(head)));
+        let mut log = Some(log);
+        for item in &order {
+            let data = match item {
+                Item::Original(i) if *i == self.log_index => log.take().map(Data::New),
+                Item::Original(i) => self
+                    .files
+                    .get_mut(*i)
+                    .map(|f| std::mem::replace(&mut f.data, Data::Original(0..0))),
+                Item::Added(i) => self
+                    .added
+                    .get_mut(*i)
+                    .map(|a| Data::New(std::mem::take(&mut a.data))),
+            };
+            pieces.extend(data);
         }
-        Ok(out)
+        // (under a page each)
+        let pad = |from: u64, to: u64| -> Result<Data<'a>, Error> {
+            let n = usize::try_from(to.saturating_sub(from)).map_err(|_| too_large())?;
+            Ok(Data::New(Cow::Owned(vec![0; n])))
+        };
+        let dir_end = dir_offset.saturating_add(directory.len() as u64);
+        pieces.push(pad(files_end, dir_offset)?);
+        pieces.push(Data::New(directory));
+        pieces.push(pad(dir_end, end)?);
+        Ok(Layout { pieces, total, check })
     }
 
     /// The file group and text position where BackupLog records of added files go: before the
@@ -731,6 +862,262 @@ impl<'a> AbfWriter<'a> {
             }
         }
         order
+    }
+}
+
+/// The output, in order.
+struct Layout<'a> {
+    pieces: Vec<Data<'a>>,
+    total: usize,
+    check: Check,
+}
+
+/// What the output must parse back as.
+struct Check {
+    files: usize,
+    /// Each added file's storage name, path and size.
+    added: Vec<(String, String, usize)>,
+}
+
+impl Check {
+    fn of(&self, out: &[u8]) -> Result<(), Error> {
+        self.files(&Abf::parse(out).map_err(unparsed)?.files)
+    }
+
+    fn files(&self, back: &[FileEntry]) -> Result<(), Error> {
+        if back.len() != self.files {
+            return Err(Error::Write("the output lost files".into()));
+        }
+        let mut written = HashMap::with_capacity(back.len());
+        for f in back {
+            written.entry(f.storage_path.as_str()).or_insert(f);
+        }
+        let reads_back = |(storage, path, size): &(String, String, usize)| {
+            let found = written.get(storage.as_str());
+            found.is_some_and(|f| f.path == *path && f.size == *size)
+        };
+        if !self.added.iter().all(reads_back) {
+            return Err(Error::Write(
+                "an added file does not read back at its path".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A backup to write over the one it was made from ([`AbfWriter::into_backup`]).
+pub struct Backup {
+    pieces: Vec<Kept>,
+    total: usize,
+    check: Check,
+}
+
+enum Kept {
+    /// Bytes of the original backup.
+    Original(Range<usize>),
+    New(NewBytes),
+}
+
+/// Bytes the original backup has not, until they are asked for no more ([`Backup::written_before`]).
+struct NewBytes {
+    len: usize,
+    held: RwLock<Vec<u8>>,
+}
+
+impl NewBytes {
+    fn of(bytes: Vec<u8>) -> Self {
+        NewBytes {
+            len: bytes.len(),
+            held: RwLock::new(bytes),
+        }
+    }
+
+    fn held(&self) -> RwLockReadGuard<'_, Vec<u8>> {
+        self.held.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.held.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Kept {
+    fn len(&self) -> usize {
+        match self {
+            Kept::Original(r) => r.len(),
+            Kept::New(b) => b.len,
+        }
+    }
+}
+
+/// The part of the output that may move for it to be written in place.
+const MOVED_SHARE: usize = 8;
+
+/// Reads a range of the backup a new one is made from.
+pub type ReadOriginal<'r> = &'r dyn Fn(Range<usize>) -> Result<Vec<u8>, Error>;
+
+/// Whether the original backup holds `bytes` at `at`: read a piece at a time, up to the first that
+/// differs, a short one first (most files of a table given new rows differ from their start).
+fn holds(original: ReadOriginal<'_>, at: usize, bytes: &[u8]) -> Result<bool, Error> {
+    const FIRST: usize = 64 << 10;
+    const PIECE: usize = 8 << 20;
+    let (head, rest) = bytes.split_at(bytes.len().min(FIRST));
+    let mut from = at;
+    for piece in std::iter::once(head).chain(rest.chunks(PIECE)) {
+        let to = from.saturating_add(piece.len());
+        if original(from..to)? != piece {
+            return Ok(false);
+        }
+        from = to;
+    }
+    Ok(true)
+}
+
+impl Backup {
+    /// Its size in bytes.
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    /// Each piece, with where it starts.
+    fn places(&self) -> impl Iterator<Item = (usize, &Kept)> {
+        self.pieces.iter().scan(0usize, |at, p| {
+            let from = *at;
+            *at = at.saturating_add(p.len());
+            Some((from, p))
+        })
+    }
+
+    /// The ranges, in order, that hold the bytes the original backup, of `len` bytes, has at the same
+    /// place: the files that stay there, and the documents that `original` shows did not change.
+    pub fn unchanged(&self, len: usize, original: ReadOriginal<'_>) -> Result<Vec<Range<usize>>, Error> {
+        let mut same: Vec<Range<usize>> = Vec::new();
+        for (at, p) in self.places() {
+            let here = at..at.saturating_add(p.len());
+            let kept = match p {
+                Kept::Original(r) => r.start == at,
+                Kept::New(b) => here.end <= len && holds(original, at, &b.held())?,
+            };
+            if !kept || here.is_empty() {
+                continue;
+            }
+            match same.last_mut() {
+                Some(last) if last.end == at => last.end = here.end,
+                _ => same.push(here),
+            }
+        }
+        Ok(same)
+    }
+
+    /// The bytes `range` of the new backup, those of the kept files read from `original`.
+    pub fn read(&self, range: Range<usize>, original: ReadOriginal<'_>) -> Result<Vec<u8>, Error> {
+        if range.end > self.total {
+            return Err(Error::Write("a range outside the new backup".into()));
+        }
+        let mut out = Vec::with_capacity(range.len());
+        for (at, p) in self.places() {
+            let from = range.start.max(at).saturating_sub(at);
+            let to = range.end.min(at.saturating_add(p.len())).saturating_sub(at);
+            if from >= to {
+                continue;
+            }
+            match p {
+                Kept::Original(r) => {
+                    let start = r.start.saturating_add(from);
+                    out.extend_from_slice(&original(start..start.saturating_add(to - from))?);
+                }
+                Kept::New(b) => out.extend_from_slice(b.held().get(from..to).ok_or_else(lost)?),
+            }
+        }
+        if out.len() != range.len() {
+            return Err(lost());
+        }
+        Ok(out)
+    }
+
+    /// The bytes before `at` are written and will not be read again ([`Backup::read`]): the new files
+    /// that end there are let go of.
+    pub fn written_before(&self, at: usize) {
+        for (from, p) in self.places() {
+            if from.saturating_add(p.len()) > at {
+                break;
+            }
+            if let Kept::New(b) = p {
+                let mut held = b.held.write().unwrap_or_else(PoisonError::into_inner);
+                drop(std::mem::take(&mut *held));
+            }
+        }
+    }
+
+    /// Reads the documents of the new backup back, as [`Backup::over`] does with the whole.
+    pub fn check(&self, original: ReadOriginal<'_>) -> Result<(), Error> {
+        let get = |offset: u64, size: u64| {
+            let from = usize::try_from(offset).map_err(|_| too_large())?;
+            let size = usize::try_from(size).map_err(|_| too_large())?;
+            self.read(from..from.saturating_add(size), original)
+        };
+        let header = streamed_header(&get(0, PAGE_SIZE as u64)?).map_err(unparsed)?;
+        let directory = get(header.directory_offset, header.directory_size)?;
+        let (at, size) = streamed_log_range(&header, &directory).map_err(unparsed)?;
+        let index = streamed_index(header, &directory, &get(at, size)?).map_err(unparsed)?;
+        self.check.files(&index.files)
+    }
+
+    /// The new backup, made from `original`, the bytes the writer was made from: in place when
+    /// nearly all of them stay where they are (a change of the metadata, files added at the end),
+    /// so that the two are not held at once. The bytes are [`AbfWriter::finish`]'s.
+    pub fn over(self, mut original: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let mut at = 0usize;
+        let mut places = Vec::with_capacity(self.pieces.len());
+        let mut moved = 0usize;
+        for p in self.pieces {
+            if matches!(&p, Kept::Original(r) if r.start != at) {
+                moved = moved.saturating_add(p.len());
+            }
+            let len = p.len();
+            places.push((at, p));
+            at = at.saturating_add(len);
+        }
+        if at != self.total {
+            return Err(Error::Write("the output has another size than its layout".into()));
+        }
+        let out = if moved > self.total / MOVED_SHARE {
+            let mut out = Vec::with_capacity(self.total);
+            for (_, p) in places {
+                match p {
+                    Kept::Original(r) => out.extend_from_slice(original.get(r).ok_or_else(lost)?),
+                    Kept::New(b) => out.extend_from_slice(&b.into_bytes()),
+                }
+            }
+            out
+        } else {
+            // the few that move are taken out before anything is written over them
+            for (at, p) in &mut places {
+                if let Kept::Original(r) = p
+                    && r.start != *at
+                {
+                    *p = Kept::New(NewBytes::of(original.get(r.clone()).ok_or_else(lost)?.to_vec()));
+                }
+            }
+            original.reserve_exact(self.total.saturating_sub(original.len()));
+            original.resize(self.total, 0);
+            for (at, p) in places {
+                let to = original
+                    .get_mut(at..at.saturating_add(p.len()))
+                    .ok_or_else(lost)?;
+                match p {
+                    Kept::Original(_) => {}
+                    Kept::New(b) => to.copy_from_slice(&b.into_bytes()),
+                }
+            }
+            original
+        };
+        self.check.of(&out)?;
+        Ok(out)
     }
 }
 
@@ -858,6 +1245,14 @@ fn malformed(part: &'static str, reason: &str) -> Error {
         part,
         reason: reason.to_string(),
     }
+}
+
+fn lost() -> Error {
+    Error::Write("a file is outside the original backup".into())
+}
+
+fn unparsed(e: Error) -> Error {
+    Error::Write(format!("the output does not parse: {e}"))
 }
 
 fn too_large() -> Error {

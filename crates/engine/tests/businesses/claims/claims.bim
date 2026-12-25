@@ -1,0 +1,365 @@
+{
+ "name": "claims",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2020, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Policy",
+    "columns": [
+     {
+      "name": "Policy",
+      "dataType": "string",
+      "sourceColumn": "Policy"
+     },
+     {
+      "name": "Branch",
+      "dataType": "string",
+      "sourceColumn": "Branch"
+     },
+     {
+      "name": "Region",
+      "dataType": "string",
+      "sourceColumn": "Region"
+     },
+     {
+      "name": "Start",
+      "dataType": "dateTime",
+      "sourceColumn": "Start"
+     },
+     {
+      "name": "End",
+      "dataType": "dateTime",
+      "sourceColumn": "End"
+     },
+     {
+      "name": "Yearly Premium",
+      "dataType": "double",
+      "sourceColumn": "Yearly Premium"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Policy",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"policies.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Policy\", Text.Trim, type text}, {\"Branch\", Text.Trim, type text}, {\"Region\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Policy\", \"Branch\", \"Region\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Policy\", type text}, {\"Branch\", type text}, {\"Region\", type text}, {\"Start\", type date}, {\"End\", type date}, {\"Yearly Premium\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Claim",
+    "columns": [
+     {
+      "name": "Claim",
+      "dataType": "string",
+      "sourceColumn": "Claim"
+     },
+     {
+      "name": "Policy",
+      "dataType": "string",
+      "sourceColumn": "Policy"
+     },
+     {
+      "name": "Accident",
+      "dataType": "dateTime",
+      "sourceColumn": "Accident"
+     },
+     {
+      "name": "Reported",
+      "dataType": "dateTime",
+      "sourceColumn": "Reported"
+     },
+     {
+      "name": "State",
+      "dataType": "string",
+      "sourceColumn": "State"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Claim",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"claims.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Claim\", Text.Trim, type text}, {\"Policy\", Text.Trim, type text}, {\"State\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Claim\", \"Policy\", \"State\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Claim\", type text}, {\"Policy\", type text}, {\"Accident\", type date}, {\"Reported\", type date}, {\"State\", type text}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Claims",
+      "expression": "COUNTROWS(Claim)"
+     },
+     {
+      "name": "Paid",
+      "expression": "SUM(Payment[Amount])"
+     },
+     {
+      "name": "Paid Triangle",
+      "expression": "VAR K = MAX(Development[Years]) RETURN SUMX(FILTER(VALUES('Date'[Year]), 'Date'[Year] + K <= 2025), CALCULATE([Paid], Payment[Development] <= K))"
+     },
+     {
+      "name": "Link Ratio",
+      "expression": "VAR K = MAX(Development[Years]) VAR Y = FILTER(VALUES('Date'[Year]), 'Date'[Year] + K + 1 <= 2025) RETURN DIVIDE(SUMX(Y, CALCULATE([Paid], Payment[Development] <= K + 1)), SUMX(Y, CALCULATE([Paid], Payment[Development] <= K)))"
+     },
+     {
+      "name": "Reserve Left",
+      "expression": "SUMX(FILTER(Claim, Claim[State] = \"Open\"), VAR L = CALCULATE(MAX(Reserve[Day])) RETURN CALCULATE(SUM(Reserve[Reserve]), Reserve[Day] = L))"
+     },
+     {
+      "name": "Incurred",
+      "expression": "[Paid] + [Reserve Left]"
+     },
+     {
+      "name": "Earned Premium",
+      "expression": "VAR First = MIN('Date'[Date]) VAR Last = MAX('Date'[Date]) RETURN SUMX(FILTER(Policy, Policy[Start] <= Last && Policy[End] >= First && NOT ISBLANK(Policy[Policy])), (DATEDIFF(MAX(Policy[Start], First), MIN(Policy[End], Last), DAY) + 1) * Policy[Yearly Premium] / 365)"
+     },
+     {
+      "name": "Loss Ratio",
+      "expression": "DIVIDE([Incurred], [Earned Premium])"
+     },
+     {
+      "name": "Frequency",
+      "expression": "VAR Days = SUMX(Policy, DATEDIFF(Policy[Start], Policy[End], DAY) + 1) RETURN DIVIDE([Claims] * 100, Days / 365)"
+     },
+     {
+      "name": "Average Cost",
+      "expression": "DIVIDE([Incurred], [Claims])"
+     },
+     {
+      "name": "Share of Large Claims",
+      "expression": "DIVIDE(SUMX(FILTER(VALUES(Claim[Claim]), [Paid] > 10000), [Paid]), [Paid])"
+     },
+     {
+      "name": "Days to Report",
+      "expression": "AVERAGEX(FILTER(Claim, Claim[Reported] >= Claim[Accident]), DATEDIFF(Claim[Accident], Claim[Reported], DAY))"
+     },
+     {
+      "name": "Reported Late",
+      "expression": "DIVIDE(COUNTROWS(FILTER(Claim, YEAR(Claim[Reported]) > YEAR(Claim[Accident]))), [Claims])"
+     },
+     {
+      "name": "Paid in the Year",
+      "expression": "CALCULATE([Paid], USERELATIONSHIP(Payment[Day], 'Date'[Date]), CROSSFILTER(Claim[Accident], 'Date'[Date], NONE))"
+     },
+     {
+      "name": "Claims without a Payment",
+      "expression": "COUNTROWS(FILTER(Claim, ISEMPTY(RELATEDTABLE(Payment))))"
+     }
+    ]
+   },
+   {
+    "name": "Payment",
+    "columns": [
+     {
+      "name": "Payment",
+      "dataType": "int64",
+      "sourceColumn": "Payment"
+     },
+     {
+      "name": "Claim",
+      "dataType": "string",
+      "sourceColumn": "Claim"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Amount",
+      "dataType": "double",
+      "sourceColumn": "Amount"
+     },
+     {
+      "name": "Kind",
+      "dataType": "string",
+      "sourceColumn": "Kind"
+     },
+     {
+      "type": "calculated",
+      "name": "Development",
+      "dataType": "int64",
+      "expression": "YEAR(Payment[Day]) - YEAR(RELATED(Claim[Accident]))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Payment",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"payments.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Claim\", Text.Trim, type text}, {\"Kind\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Claim\", \"Kind\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Payment\", Int64.Type}, {\"Claim\", type text}, {\"Day\", type date}, {\"Amount\", type number}, {\"Kind\", type text}}, \"en-US\"),\n    #\"No Payment Twice\" = Table.Distinct(#\"Changed Type\", {\"Payment\"})\nin\n    #\"No Payment Twice\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Reserve",
+    "columns": [
+     {
+      "name": "Claim",
+      "dataType": "string",
+      "sourceColumn": "Claim"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Reserve",
+      "dataType": "double",
+      "sourceColumn": "Reserve"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Reserve",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"reserves.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Claim\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Claim\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Claim\", type text}, {\"Day\", type date}, {\"Reserve\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Development",
+    "columns": [
+     {
+      "name": "Years",
+      "dataType": "int64",
+      "sourceColumn": "[Years]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Development",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "SELECTCOLUMNS(GENERATESERIES(0, 5), \"Years\", [Value])"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Claim_Accident",
+    "fromTable": "Claim",
+    "fromColumn": "Accident",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Claim_Policy",
+    "fromTable": "Claim",
+    "fromColumn": "Policy",
+    "toTable": "Policy",
+    "toColumn": "Policy"
+   },
+   {
+    "name": "Payment_Claim",
+    "fromTable": "Payment",
+    "fromColumn": "Claim",
+    "toTable": "Claim",
+    "toColumn": "Claim"
+   },
+   {
+    "name": "Payment_Day",
+    "fromTable": "Payment",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   },
+   {
+    "name": "Reserve_Claim",
+    "fromTable": "Reserve",
+    "fromColumn": "Claim",
+    "toTable": "Claim",
+    "toColumn": "Claim"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

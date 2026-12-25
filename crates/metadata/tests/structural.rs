@@ -48,8 +48,8 @@ fn system_table(kind: i64, distinct: i64, columns: &[&str], tag: &str) -> System
             .iter()
             .map(|n| SystemColumnData {
                 name: (*n).to_string(),
-                idf: format!("{tag}-{n}-idf").into_bytes(),
-                idfmeta: format!("{tag}-{n}-meta").into_bytes(),
+                idf: format!("{tag}-{n}-idf").into_bytes().into(),
+                idfmeta: format!("{tag}-{n}-meta").into_bytes().into(),
                 segment_count: if kind == 2 { 2 } else { 1 },
                 settings: None,
             })
@@ -60,11 +60,11 @@ fn system_table(kind: i64, distinct: i64, columns: &[&str], tag: &str) -> System
 /// A hash-encoded column: `.dictionary`, `H$` with `POS_TO_ID` and `ID_TO_POS`.
 fn hash_column(tag: &str, rows: i64, distinct: i64) -> ColumnStorageData {
     ColumnStorageData {
-        idf: format!("{tag}-idf").into_bytes(),
-        idfmeta: format!("{tag}-idfmeta").into_bytes(),
+        idf: format!("{tag}-idf").into_bytes().into(),
+        idfmeta: format!("{tag}-idfmeta").into_bytes().into(),
         segment_count: 1,
         dictionary: DictionaryData {
-            file: Some(format!("{tag}-dictionary").into_bytes()),
+            file: Some(format!("{tag}-dictionary").into_bytes().into()),
             kind: 1,
             data_type: 2,
             base_id: 2,
@@ -92,8 +92,8 @@ fn hash_column(tag: &str, rows: i64, distinct: i64) -> ColumnStorageData {
 /// A value-encoded integer column: no dictionary file, `.hidx`, `H$` with `POS_TO_ID` only.
 fn value_column(tag: &str, rows: i64, distinct: i64) -> ColumnStorageData {
     ColumnStorageData {
-        idf: format!("{tag}-idf").into_bytes(),
-        idfmeta: format!("{tag}-idfmeta").into_bytes(),
+        idf: format!("{tag}-idf").into_bytes().into(),
+        idfmeta: format!("{tag}-idfmeta").into_bytes().into(),
         segment_count: 1,
         dictionary: DictionaryData {
             file: None,
@@ -115,7 +115,7 @@ fn value_column(tag: &str, rows: i64, distinct: i64) -> ColumnStorageData {
             min_value: Some("1".into()),
             max_value: Some("9".into()),
             string_value_max_length: 0,
-            hidx: Some(format!("{tag}-hidx").into_bytes()),
+            hidx: Some(format!("{tag}-hidx").into_bytes().into()),
             system_table: Some(system_table(2, distinct, &["POS_TO_ID"], tag)),
         }),
     }
@@ -242,6 +242,7 @@ fn grown(base_model: &SemanticModel) -> (SemanticModel, EncodedData) {
         ..Default::default()
     });
     let data = EncodedData {
+        replaced_columns: Vec::new(),
         tables: vec![
             EncodedTable {
                 name: "Sales".into(),
@@ -253,6 +254,7 @@ fn grown(base_model: &SemanticModel) -> (SemanticModel, EncodedData) {
                     ("Amount".into(), value_column("sales-amount", 4, 3)),
                 ],
                 partitions: Vec::new(),
+                refreshed: None,
             },
             EncodedTable {
                 name: "region_list".into(),
@@ -260,6 +262,7 @@ fn grown(base_model: &SemanticModel) -> (SemanticModel, EncodedData) {
                 row_number: row_number("region-rn", 2),
                 columns: vec![("REGION".into(), hash_column("region-region", 2, 2))],
                 partitions: Vec::new(),
+                refreshed: None,
             },
         ],
         columns: Vec::new(),
@@ -344,6 +347,19 @@ fn legacy_available_in_mdx_spelling_is_accepted() {
 }
 
 // --- additions -----------------------------------------------------------------------------------
+
+#[test]
+fn a_new_table_keeps_its_direct_lake_indexing() {
+    let b = base();
+    let (mut m, data) = grown(&build_model(&b).unwrap());
+    let sales = m.table_mut("Sales").unwrap();
+    sales
+        .extra
+        .insert("directLakeIndexingBehavior".into(), json!("full"));
+    let edit = apply_structural_at(&b, &m, &data, NOW).unwrap();
+    let sales = edit.model.table("Sales").unwrap();
+    assert_eq!(sales.extra["directLakeIndexingBehavior"], "full");
+}
 
 #[test]
 fn new_tables_get_every_storage_row_and_file() {
@@ -651,14 +667,14 @@ fn a_new_column_joins_every_partition_of_a_table() {
     let segments = |a: i64, b: i64| {
         vec![
             PartitionSegments {
-                idf: b"p0-idf".to_vec(),
-                idfmeta: b"p0-idfmeta".to_vec(),
+                idf: b"p0-idf".to_vec().into(),
+                idfmeta: b"p0-idfmeta".to_vec().into(),
                 segment_count: 1,
                 rows: a,
             },
             PartitionSegments {
-                idf: b"p1-idf".to_vec(),
-                idfmeta: b"p1-idfmeta".to_vec(),
+                idf: b"p1-idf".to_vec().into(),
+                idfmeta: b"p1-idfmeta".to_vec().into(),
                 segment_count: 1,
                 rows: b,
             },

@@ -67,7 +67,7 @@ pub fn empty_data_model_at(model: &SemanticModel, now: i64) -> Result<Vec<u8>, E
         backup_id: &backup_id,
         encrypted_passwords: true,
     })?;
-    Ok(bicraft_xpress9::compress_datamodel(&abf, None)?)
+    Ok(compressed(&abf, None)?)
 }
 
 /// The `DataModel` of `model` built from scratch: [`empty_data_model_at`], then every table,
@@ -141,7 +141,15 @@ pub fn set_partition_queries(part: &[u8], queries: &[(String, String)]) -> Resul
     let mut writer = abf.to_writer()?;
     writer.replace_metadata_sqlitedb(new_sqlitedb)?;
     let new_abf = writer.finish()?;
-    Ok(bicraft_xpress9::compress_datamodel(&new_abf, Some(&info))?)
+    Ok(compressed(&new_abf, Some(&info))?)
+}
+
+/// The `DataModel` part of a backup, within the time a server gives the command.
+pub(crate) fn compressed(
+    abf: &[u8],
+    like: Option<&bicraft_xpress9::DataModelInfo>,
+) -> Result<Vec<u8>, bicraft_xpress9::Error> {
+    bicraft_xpress9::compress_datamodel_until(abf, like, bicraft_env::deadline::until())
 }
 
 struct DatabaseXml<'a> {

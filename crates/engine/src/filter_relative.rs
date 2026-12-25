@@ -182,6 +182,23 @@ impl Relative {
     }
 }
 
+/// Whether a condition anywhere in `v` holds from an instant or by the minute or hour (`Now` outside a
+/// span of days or longer), so that what it keeps changes within the day.
+pub(crate) fn within_the_day(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, x)| match k.as_str() {
+            "Now" => true,
+            "DateSpan" => x
+                .get("TimeUnit")
+                .and_then(Value::as_u64)
+                .is_some_and(|u| u >= Unit::Minutes.code()),
+            _ => within_the_day(x),
+        }),
+        Value::Array(a) => a.iter().any(within_the_day),
+        _ => false,
+    }
+}
+
 /// Parses the `relative` parameter: `{range: last|next|this, count?: 1..10000 (default 1), unit:
 /// days|weeks|months|years|calendar_weeks|calendar_months|calendar_years|minutes|hours,
 /// include_today?: bool (default true)}`.

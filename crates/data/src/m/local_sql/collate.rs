@@ -61,7 +61,7 @@ pub(crate) fn explicit(e: &Expr) -> Option<Coll> {
 }
 
 /// The expressions right under one, from the left, without those of its subqueries.
-fn children(e: &Expr) -> Vec<&Expr> {
+pub(super) fn children(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) | Expr::Collate(x, _) => vec![x],
         Expr::IsNull { expr, .. } | Expr::InQuery { expr, .. } => vec![expr],

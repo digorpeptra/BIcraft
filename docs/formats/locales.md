@@ -18,7 +18,7 @@ observations are black-box results of our own probes.
 
 | Item | Purpose |
 |---|---|
-| `Locale::get(name)` / `find(name)` | The culture's data: exact name, else the culture of the same language and script (`sr-Cyrl-ME` → `sr-Cyrl-RS`), else the first one of the language (`fr-LU` → `fr-LU`, `fr-MC` → `fr-FR`, `sr` → `sr-Latn-RS`), else `en-US` (`find`: `None`). `""`, `iv`, `invariant`: the invariant culture. 64 cultures: 59 recorded against Desktop, 5 [from CLDR alone](#five-cultures-from-cldr-alone-2026-12-22). |
+| `Locale::get(name)` / `find(name)` | The culture's data: exact name, else the culture of the same language and script (`sr-Cyrl-ME` → `sr-Cyrl-RS`), else the first one of the language (`fr-LU` → `fr-LU`, `fr-MC` → `fr-FR`, `sr` → `sr-Latn-RS`), else `en-US` (`find`: `None`). `""`, `iv`, `invariant`: the invariant culture. 70 cultures: 59 recorded against Desktop, 11 from CLDR alone ([five](#five-cultures-from-cldr-alone-2026-12-22), [Arabic and Hebrew](#arabic-and-hebrew-2026-12-24)). |
 | `vb::format(value, fmt, locale)` | DAX `FORMAT`: named formats and custom number/date strings. |
 | `parse::value(text, locale)` | DAX `VALUE`. `parse::strip_symbol` removes a currency symbol for other parsers. |
 | `datefmt::format_pattern` / `format` | .NET date/time patterns (Power Query `Date.ToText`, standard formats `d D t T f F g G M Y s u`). |
@@ -98,6 +98,38 @@ known: what Desktop's visuals, `FORMAT` and Power Query write in a Thai model. B
 - Left: an abbreviated month with a dot inside (`29 ก.พ. 2567`) is not read; BIcraft's own Calendar
   visual and its generated date tables write Gregorian years.
 
+### Arabic and Hebrew (2026-12-24)
+
+ar-SA, ar-EG, ar-AE, ar-MA, ar-JO and he-IL are CLDR 48's too, in the same shapes as the five above, and
+**not compared with Desktop**. Another Arabic country takes ar-SA's data. Before, an Arabic or Hebrew model
+used en-US: `03/01/2025` was read as a text or in March, months were in English.
+
+| Culture | Numbers | Currency | Short date | Long date | Units (thousand to trillion) |
+|---|---|---|---|---|---|
+| ar-SA, ar-EG, ar-AE | `1,234.5` | `12.50 ر.س.`, `ج.م.`, `د.إ.` | `29/2/2024` | `الخميس، 29 فبراير 2024` | ألف، مليون، مليار، ترليون |
+| ar-MA | `1.234,5` | `12,50 د.م.` | `29/2/2024` | the same | the same |
+| ar-JO | `1,234.5` | `12.500 د.أ.` | `29/2/2024` | `الخميس، 29 شباط 2024` | the same |
+| he-IL | `1,234.5` | `12.50 ₪` | `29.2.2024` | `יום חמישי, 29 בפברואר 2024` | K M B T |
+
+LCIDs (published in [MS-LCID]): ar-SA 1025, ar-EG 3073, ar-AE 14337, ar-MA 6145, ar-JO 11265, he-IL 1037.
+
+BIcraft's choices, which only Desktop can confirm:
+
+- **The digits written are 0 to 9**, as .NET writes numbers in every culture (its documentation of
+  `NumberFormatInfo.DigitSubstitution`), where CLDR's custom for Egypt and others is ٠ to ٩. The
+  separators and the percent sign are those CLDR gives with these digits, `%` for ar-SA too.
+- **Years are Gregorian** on pages, in `FORMAT` and in a CSV file read. .NET documents a Hijri calendar as the
+  default of ar-SA, which Power Query's date functions follow when they are given a `Format`
+  ([data-sources.md](data-sources.md)); whether Desktop writes a Saudi model's dates in it is not known.
+- CLDR's invisible direction marks are left out, or a text written would not be read back: the renderer orders
+  signs and amounts itself ([render.md](../render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
+  before `₪`, which no letter tells to read from the right.
+
+**Reading `٢٦`, `١٬٦٣٤٫٣٢` and `٠٣/٠١/٢٠٢٥`.** `table.import` with a CSV file takes the digits of Arabic, Persian and
+Urdu, `٫`, `٬` and the direction marks spreadsheets put in dates, for numbers and dates; a text column keeps its
+texts (`crates/data/src/csv.rs`, `western`). Power Query's own conversions do not: .NET's parsers take the digits
+0 to 9 only, so an M query that types such a column gives errors in Desktop, and in BIcraft.
+
 ## DAX `FORMAT`
 
 Rules observed (all cultures unless noted):
@@ -174,7 +206,9 @@ long date and time patterns than the engine), `Date.FromText("5.3.2024")` in id-
 `Culture::from_name` (CSV reading, `table.import`) comes from `bicraft-locale`. Numbers written
 with the culture's currency symbol (`$2.675` in en-US, `2,675 €` in fr-FR) make a fixed decimal
 (currency) column. Desktop's own detection step (the Power Query editor's "Detect data type")
-was not driven, so this rule follows `Number.FromText` and is not verified against it.
+was not driven, so this rule follows `Number.FromText` and is not verified against it. Separators between
+thousands, percentages, brackets, years of two digits, and the remarks on values that read otherwise in another
+culture: [data-sources.md](data-sources.md#text-files-of-other-countries-g530-2026-12-24).
 
 ### Power Query step names
 

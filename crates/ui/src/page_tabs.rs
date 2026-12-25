@@ -219,6 +219,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .accessible_name(l.t("Page name", "Nom de la page"));
                             if rename_fresh {
                                 r.request_focus();
+                                // typing replaces the name
+                                crate::dax_query_tools::select(ui.ctx(), r.id, 0..buf.chars().count());
                             }
                             rects.push(r.rect);
                             let (enter, esc) =

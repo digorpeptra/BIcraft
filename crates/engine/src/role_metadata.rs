@@ -11,7 +11,7 @@
 //! is silent on them, and each would show data or text computed from the hidden object). Under
 //! the roles a derived measure or calculated column is computed from the hidden one and fails as
 //! it does; a calculated table keeps its rows as stored, so the secured state hides the derived
-//! ones as well ([`derived_tables`], `preview_rls.rs`).
+//! ones as well ([`derived_data`], `preview_rls.rs`).
 //!
 //! The model is copied without those objects: the hidden and derived tables (with their
 //! columns, measures and partitions), columns, measures, calculation items and functions; the
@@ -125,11 +125,9 @@ impl Hidden {
 
     /// Whether report JSON (a visual's query and formatting, a filter) names a hidden object
     /// in a field reference: a `SourceRef` entity, a column, measure or hierarchy of one (a
-    /// `Source` alias resolves through the `From` lists found in `v`).
+    /// `Source` alias resolves through the `From` list of the filter it is in).
     pub(crate) fn mentioned_in(&self, v: &Value) -> bool {
-        let mut aliases = Map::new();
-        collect_aliases(v, &mut aliases, 0);
-        self.mentions(v, &aliases, 0)
+        self.mentions(v, &Map::new(), 0)
     }
 
     fn mentions(&self, v: &Value, aliases: &Map<String, Value>, depth: usize) -> bool {
@@ -142,6 +140,8 @@ impl Hidden {
                 .iter()
                 .any(|x| self.mentions(x, aliases, depth.saturating_add(1))),
             Value::Object(o) => {
+                let own = aliases_of(o, aliases);
+                let aliases = own.as_ref().unwrap_or(aliases);
                 let entity = |x: Option<&Value>| -> Option<String> {
                     let r = x?.get("SourceRef")?;
                     let e = match r.get("Entity").and_then(Value::as_str) {
@@ -171,26 +171,18 @@ impl Hidden {
     }
 }
 
-/// The `From` aliases of report JSON (`{"Name": "s", "Entity": "Sales"}`): alias → entity.
-fn collect_aliases(v: &Value, out: &mut Map<String, Value>, depth: usize) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    match v {
-        Value::Array(list) => list
-            .iter()
-            .for_each(|x| collect_aliases(x, out, depth.saturating_add(1))),
-        Value::Object(o) => {
-            for f in o.get("From").and_then(Value::as_array).into_iter().flatten() {
-                if let (Some(n), Some(e)) = (f.get("Name").and_then(Value::as_str), f.get("Entity")) {
-                    out.insert(n.to_string(), e.clone());
-                }
-            }
-            o.values()
-                .for_each(|x| collect_aliases(x, out, depth.saturating_add(1)));
+/// The aliases inside `o`, report JSON under the aliases `outer`, when `o` is a query or a filter
+/// with a `From` list (`{"Name": "s", "Entity": "Sales"}`): alias → entity. Two filters of one
+/// visual may give one alias to two tables.
+pub(crate) fn aliases_of(o: &Map<String, Value>, outer: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let from = o.get("From")?.as_array()?;
+    let mut out = outer.clone();
+    for f in from {
+        if let (Some(n), Some(e)) = (f.get("Name").and_then(Value::as_str), f.get("Entity")) {
+            out.insert(n.to_string(), e.clone());
         }
-        _ => {}
     }
+    Some(out)
 }
 
 /// What the roles of `security` hide in `m` (`Err`: they cannot be applied).
@@ -205,7 +197,27 @@ fn hidden_for(m: &SemanticModel, security: &Result<ViewAs, String>) -> Result<Hi
             .ok_or_else(|| format!("the model has no role `{name}`"))?;
         roles.push(role);
     }
-    hidden_of(m, &roles)
+    let mut h = hidden_of(m, &roles)?;
+    if crate::call_scope::served_now().is_some() {
+        let before = h.tables.len();
+        h.tables.extend(aggregation_tables(m));
+        if h.tables.len() > before {
+            derive(m, &mut h);
+        }
+    }
+    Ok(h)
+}
+
+/// The user-defined aggregation tables of `m`, lower-cased. A server's model roles hide them:
+/// they hold sums over every row of their detail table, which a role's filter on that table does
+/// not reach. Microsoft Learn ("User-defined aggregations", Security) has them closed to users
+/// with read-only access for that reason.
+pub(crate) fn aggregation_tables(m: &SemanticModel) -> HashSet<String> {
+    m.tables
+        .iter()
+        .filter(|t| t.columns.iter().any(|c| c.extra.contains_key("alternateOf")))
+        .map(|t| lower(&t.name))
+        .collect()
 }
 
 /// What the members of `roles` may not see in `m`: their object-level security and what is
@@ -223,18 +235,22 @@ fn hidden_of(m: &SemanticModel, roles: &[&Role]) -> Result<Hidden, String> {
     Ok(h)
 }
 
-/// The hidden `tables` with the calculated tables of `m` computed from them or from the hidden
-/// `columns`, directly or not (lower-cased).
-pub(crate) fn derived_tables(m: &SemanticModel, tables: HashSet<String>, columns: &Pairs) -> HashSet<String> {
+/// The hidden `tables` and `columns` with the calculated tables and columns of `m` computed from
+/// them, directly or not (lower-cased).
+pub(crate) fn derived_data(
+    m: &SemanticModel,
+    tables: HashSet<String>,
+    columns: Pairs,
+) -> (HashSet<String>, Pairs) {
     let mut h = Hidden {
         tables,
-        columns: columns.clone(),
+        columns,
         ..Hidden::default()
     };
     if !h.is_empty() {
         derive(m, &mut h);
     }
-    h.tables
+    (h.tables, h.columns)
 }
 
 /// Adds to `h` the objects computed from a hidden one, directly or not, and the expressions of
@@ -650,6 +666,12 @@ impl Session {
         Some(hidden_for(m, &self.security_now()?))
     }
 
+    /// Whether the current call's caller, under a server's model roles, sees `v` only as an
+    /// error ([`concealed`]).
+    pub(crate) fn conceals(&self, v: &Visual) -> bool {
+        self.served_hidden().is_some_and(|h| concealed(v, &h))
+    }
+
     /// Under a server's model roles (and `view`'s View as), takes out of `state`, a viewer's
     /// interaction state ([`Interactions::state_json`]), what names an object the roles hide or
     /// belongs to a [`concealed`] visual: slicer, selection, drill, drillthrough, tooltip, sort
@@ -661,6 +683,16 @@ impl Session {
         let _view_as = crate::call_scope::view_as(view.view_as().cloned());
         if let Some(hidden) = self.served_hidden() {
             conceal_state_json(state, self.report.as_ref(), &hidden);
+        }
+    }
+
+    /// The model whose names the current call may use, when a server's model roles hide objects:
+    /// what they hide is then not found, as if the model did not have it. `None`: the session's
+    /// (also when the roles cannot be applied: every read says so).
+    pub(crate) fn named_model(&self) -> Option<SemanticModel> {
+        match self.served_hidden()? {
+            Ok(h) if !h.is_empty() => Some(visible(self.model.as_ref()?, &Ok(h))),
+            _ => None,
         }
     }
 
@@ -751,15 +783,24 @@ pub(crate) fn visible(m: &SemanticModel, hidden: &Result<Hidden, String>) -> Sem
             });
         }
         if let Some(Value::Object(g)) = t.extra.get_mut("calculationGroup") {
-            for (kind, key) in [
+            for (kind, format, key) in [
                 (
                     "multiple or empty selection expression",
+                    "multiple or empty selection format string",
                     "multipleOrEmptySelectionExpression",
                 ),
-                ("no selection expression", "noSelectionExpression"),
+                (
+                    "no selection expression",
+                    "no selection format string",
+                    "noSelectionExpression",
+                ),
             ] {
                 if expr(kind, &name, "") {
                     g.remove(key);
+                } else if expr(format, &name, "")
+                    && let Some(o) = g.get_mut(key).and_then(Value::as_object_mut)
+                {
+                    o.remove("formatStringDefinition");
                 }
             }
             if let Some(Value::Array(items)) = g.get_mut("calculationItems") {
@@ -865,6 +906,7 @@ fn prune_perspective(p: &mut Value, h: &Hidden) {
 #[cfg(test)]
 mod tests {
     use bicraft_model::{Column, NamedExpression, Partition, Table};
+    use serde_json::json;
 
     use super::*;
 
@@ -934,6 +976,48 @@ mod tests {
         // the model as stored keeps them all
         assert_eq!(m.annotations.len(), 2);
         assert_eq!(m.expressions.len(), 2);
+    }
+
+    /// Two filters of one visual may give one alias to two tables: each names its own table's
+    /// column, so the hidden column of the first is seen whatever the second's alias stands for.
+    #[test]
+    fn an_alias_stands_for_the_table_of_its_own_filter() {
+        let filter = |entity: &str, column: &str| {
+            json!({"From": [{"Name": "t", "Entity": entity, "Type": 0}],
+                   "Where": [{"Condition": {"In": {"Expressions": [{"Column": {
+                       "Expression": {"SourceRef": {"Source": "t"}}, "Property": column}}]}}}]})
+        };
+        let h = Hidden {
+            columns: HashSet::from([("sales".to_string(), "email".to_string())]),
+            ..Hidden::default()
+        };
+        assert!(h.mentioned_in(&json!([filter("Sales", "Email"), filter("Mail", "Sent")])));
+        assert!(!h.mentioned_in(&json!([filter("Mail", "Email"), filter("Sales", "Region")])));
+    }
+
+    /// A calculation group's selection expressions leave with the hidden object they read, or
+    /// their format strings alone when those alone read it.
+    #[test]
+    fn selection_expressions_of_a_group_do_not_name_a_hidden_column() {
+        let doc = json!({"name": "M", "compatibilityLevel": 1702, "model": {"tables": [
+            {"name": "T", "columns": [{"name": "Code", "dataType": "string", "sourceColumn": "Code"},
+                                      {"name": "A", "dataType": "int64", "sourceColumn": "A"}]},
+            {"name": "G", "calculationGroup": {"calculationItems": [],
+                "noSelectionExpression": {"expression": "SELECTEDMEASURE() + 1",
+                    "formatStringDefinition": {"expression": "MAX(T[Code])"}},
+                "multipleOrEmptySelectionExpression": {"expression": "COUNTROWS(VALUES(T[Code]))"}}}],
+            "roles": [{"name": "R", "modelPermission": "read", "tablePermissions": [{"name": "T",
+                "columnPermissions": [{"name": "Code", "metadataPermission": "none"}]}]}]}});
+        let m = bicraft_tmsl::read(&doc.to_string()).unwrap_or_default();
+        let roles: Vec<&Role> = m.roles.iter().collect();
+        let out = visible(&m, &hidden_of(&m, &roles));
+        let group = out.table("G").and_then(|t| t.extra.get("calculationGroup"));
+        assert_eq!(
+            group,
+            Some(
+                &json!({"calculationItems": [], "noSelectionExpression": {"expression": "SELECTEDMEASURE() + 1"}})
+            )
+        );
     }
 
     fn m_table(name: &str, m: &str) -> Table {

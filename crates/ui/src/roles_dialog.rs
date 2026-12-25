@@ -41,6 +41,8 @@ const BODY_HEIGHT: f32 = 460.0;
 const ROLES_W: f32 = 190.0;
 const TABLES_W: f32 = 170.0;
 const EDITOR_W: f32 = 560.0;
+/// A separator between two columns, with the room at its sides.
+const SEPARATOR_W: f32 = 22.0;
 
 /// The filter's editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -284,7 +286,7 @@ fn column_type(types: &[(String, String)], c: &str) -> Ty {
         .map_or(Ty::Text, |(_, t)| Ty::of(t))
 }
 
-fn diag_of(d: &Value) -> Diag {
+fn diag_of(d: &Value, l: Lang) -> Diag {
     let n = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0);
     let at = |k: &str| {
         d.get("span")
@@ -294,7 +296,7 @@ fn diag_of(d: &Value) -> Diag {
             .unwrap_or(0)
     };
     Diag {
-        message: s(d, "message"),
+        message: crate::engine_words::said(l, &s(d, "message")).into_owned(),
         span: at("start")..at("end"),
         line: n("line"),
         column: n("column"),
@@ -304,6 +306,7 @@ fn diag_of(d: &Value) -> Diag {
 
 /// The answers of Check and Save.
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
+    let l = app.lang;
     let Some(e) = app.cmd.roles.as_mut().and_then(|d| d.editor.as_mut()) else {
         return;
     };
@@ -322,7 +325,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .into_iter()
                         .flatten()
                         .take(MAX_DIAGS)
-                        .map(diag_of)
+                        .map(|d| diag_of(d, l))
                         .collect(),
                     error: None,
                 },
@@ -422,6 +425,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 calls: &mut calls,
                 complete: complete.as_ref(),
             };
+            // all the window has, when it is narrower than the three columns
+            widgets::dialog_width(ui, ROLES_W + TABLES_W + EDITOR_W + 2.0 * SEPARATOR_W);
             widgets::dialog_body(ui, "bicraft-manage-roles-body", |ui| body(ui, &mut cx));
             let footer = widgets::dialog_footer(ui, None, l.t("Close", "Fermer"), |_| {});
             close |= footer.cancel.clicked();

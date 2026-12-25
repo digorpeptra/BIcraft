@@ -4,8 +4,8 @@ Goal: BIcraft opens and queries models whose data does not fit in memory, never 
 different from Desktop's, and never crashes. Today the 100 M-row bench model peaks at 5.4 GB
 (6.9 GB with report-derived aggregations) on a 31 GB machine whose free memory varies between
 2.6 and 15 GB. This note lists where the memory goes,
-what can be dropped, the options, the staged plan, and what lots 1 to 5, the groupings by ranges and the re-read work do
-(`docs/storage-engine.md` describes the engine itself).
+what can be dropped, the options, the staged plan, and what lots 1 to 5, the groupings by ranges, the
+re-read work and the values read on demand do (`docs/storage-engine.md` describes the engine itself).
 
 ## Where memory goes today
 
@@ -14,11 +14,11 @@ Per session, for data read from a VertiPaq backup (PBIX `DataModel`, PBIP `cache
 | # | What | Size | Lifetime |
 |---|---|---|---|
 | 1 | The package: every PBIX part in memory, the compressed `DataModel` included (parts over 4 GiB stay in the file, read by range; under a budget the `DataModel` stays in the file, lot 2) | the file (10 M: 91 MB) | the open file (saves write it back) |
-| 2 | The backup (`VertipaqStore`). Since 2026-12-23, without a budget: the compressed `DataModel` again and at most the last 32 MiB decompressed ([storage-engine.md](storage-engine.md#only-the-blocks-a-query-reads-2026-12-23)). Before, and still for a part under 2 MiB or a PBIP's `cache.abf`: the decompressed backup, held whole | compressed, 10 M: 91 MB; whole, 10 M: 109 MB, 100 M: about 1.1 GB | from `file.open` (whole: the first query) to the next data change |
-| 3 | Decoded columns (`State.columns`): the segments' words copied out of the backup (`Packed`, about the compressed size), the data id → code table (4 bytes per id), the dictionary (`Vec<CellValue>`: 32 bytes per distinct value plus text) | 10 M: 6 fact columns about 100 MB; `ClientKey` (1 M distinct) alone about 60 MB | until the next data change |
+| 2 | The backup (`VertipaqStore`). Since 2026-12-23, without a budget: the compressed `DataModel` again and, while a query reads its columns, at most the last 32 MiB decompressed, and those of the column being read ([storage-engine.md](storage-engine.md#only-the-blocks-a-query-reads-2026-12-23)). Before, and still for a part under 2 MiB or a PBIP's `cache.abf`: the decompressed backup, held whole | compressed, 10 M: 91 MB; whole, 10 M: 109 MB, 100 M: about 1.1 GB | from `file.open` (whole: the first query) to the next data change |
+| 3 | Decoded columns (`State.columns`): the segments' words copied out of the backup (`Packed`, about the compressed size), the data id → code table (4 bytes per id), the dictionary (`Vec<CellValue>`: 32 bytes per distinct value plus text). Since 2026-12-23 a column of 262,144 values or more keeps its values as the file does, read when a query needs one ([below](#values-read-when-a-query-needs-them)) | 10 M: 6 fact columns about 100 MB; `ClientKey` (1 M distinct) alone about 60 MB | until the next data change |
 | 3a | `Codes::plain`: one code per row, unpacked once when an evaluator path needs it | 4 bytes per row (10 M: 40 MB per column) | with the column |
-| 3b | Per-column derived tables: dictionary tables (value index, numbers, ranks, Currency and whole-number values) and row tables (rows per code, first rows) | 40–90 bytes per distinct value | with the column; `dax.clear_cache` drops the row tables |
-| 4 | Relationship indexes (`RelIndexes`): a code map per relationship end; each entry holds its two columns | 4 bytes per code of the many side's key | kept by warm queries and `dax.clear_cache` |
+| 3b | Per-column derived tables: dictionary tables (value index, numbers, ranks, Currency and whole-number values) and row tables (rows per code, first rows) | 40–90 bytes per distinct value; since 2026-12-24 the value index takes 6 to 12 of them, over 200 for a text before | with the column; `dax.clear_cache` drops the row tables |
+| 4 | Relationship indexes (`RelIndexes`): a code map per relationship end; since 2026-12-23 counted, and no longer holding its columns | 4 bytes per code of the many side's key | kept by warm queries and `dax.clear_cache` |
 | 5 | Storage-engine caches (`Store`): grouped scans, lookup tables, `ALL` tables, kept `SUMMARIZECOLUMNS` tables, iterator results, `RANKX` values | at most 2 GiB of grouped scans (emptied beyond), 40 M kept cells | between queries, until `dax.clear_cache` or a change |
 | 6 | Report-derived aggregations: pre-grouped copies of a fact; each holds its grain and value columns | at most 1 GiB per fact (100 M: 1.31 GB in all) | kept by `dax.clear_cache` |
 | 7 | Viewer results (JSON per visual) | at most 20,000 results | between snapshots |
@@ -113,11 +113,17 @@ the dictionaries of the 10 M customers, and (8) the formula engine's tables of Q
   An unreadable value is ignored (no budget) rather than refusing to start.
 - `dax.memory {budget?}`: sets the budget for the session (a number of bytes, a string with a
   suffix, or `null` for the process default) and reports what the session holds (below).
-- The secured states of View as and of a server's model roles (one per set of roles and user,
-  up to 8, `crates/engine/src/preview_rls.rs`) keep their filtered copies of the secured columns
+- The secured states of View as and of a server's model roles (one per set of rows the roles keep,
+  up to 32, `crates/engine/src/preview_rls.rs`) keep their filtered copies of the secured columns
   apart from the counted columns; together they hold at most a quarter of the budget, the least
   recently used dropped first. `dax.memory` reports them under `secured {states, bytes, builds,
   evictions}`.
+- The answers of the visuals, shared by a session's callers (`crates/engine/src/preview_answers.rs`), hold at
+  most a quarter of the budget, 256 MiB without one or when that is less; the least recently used go
+  first. Under a memory limit they are reserved in the process' pool and give way like the rest.
+  `dax.memory` reports them under `answers {kept, bytes, window_bytes}` (the last: the whole results kept for
+  the windows a reader scrolls through, 256 MiB at most for a session, or a larger one alone, up to 1 GiB; the first to go
+  under a memory limit).
 - `BICRAFT_SPILL_DIR`: where the backup's temporary file goes (default: the system's temporary
   folder). On Linux, a `/tmp` mounted as `tmpfs` lives in memory: point this at a disk folder.
 
@@ -128,17 +134,20 @@ table, dictionary, `Codes::plain`, derived tables) and the storage engine's cach
 scans and kept tables). After each column read and at the end of each evaluation, while counted
 memory exceeds the budget, in this order:
 
-1. the storage engine's caches are dropped (recomputed by the next query, as after
-   `dax.clear_cache`) when they hold more than an eighth of the budget; a smaller cache is dropped
-   last (see "Re-reads below the working set");
+1. the storage engine's caches are held to an eighth of the budget, their largest results going
+   first (recomputed by the next query); what stays is dropped last (see "Re-reads below the
+   working set");
 2. columns not used by a running evaluation drop their `Codes::plain` copy;
-3. columns not in use are evicted (least recently used first until lot 5; see "Re-reads below the
+3. then the values read from their dictionaries and the numbers made of them
+   ([below](#values-read-when-a-query-needs-them));
+4. columns not in use are evicted (least recently used first until lot 5; see "Re-reads below the
    working set" for the order now), with the relationship-index entries that recognize them by
    address (rebuilt on next use).
 
 Not counted: the package (1), the running query's own tables (8), aggregations' own tables
-(capped instead at a quarter of the budget per fact, at most 1 GiB), and the relationship
-indexes and viewer results (small, and purged or count-limited).
+(capped instead at a quarter of the budget per fact, at most 1 GiB), and the viewer results
+(small, and count-limited). The relationships' code maps are counted since 2026-12-23, and keep at most
+an eighth of the budget.
 
 **A column that cannot fit** is refused with a clear error naming it, its size and the budget,
 before any of it is read (its size estimated from its files in the backup: segments plus
@@ -489,7 +498,7 @@ One evaluation's formula-engine memory (`crates/engine/src/preview_eval_mem.rs`)
     combination: a grouping by customer held 10 M small vectors at 100 M rows);
   - the value vectors of a `SUMMARIZECOLUMNS` and its rows, by blocks of 4,096 before they are
     built;
-  - each grouped scan's states: the workers' sinks, `sum_by_id`'s per-worker accumulators, the
+  - each grouped scan's states: the workers' sinks, a `SumScan`'s words and sorted rows, the
     ordered float sums' per-morsel states, and the radix path's routed rows and partitions;
   - row masks, the visible rows of a table, the rows of a table materialized as values;
   - `ORDER BY` keys and order, and the answer's rows (kept until the query ends);
@@ -577,9 +586,19 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
 
 ### Setting and semantics
 
-- `BICRAFT_MEMORY_LIMIT` (bytes, same suffixes; unset, `0` or `unlimited`: no limit, the default,
-  nothing counted, nothing changes). One limit for the process (`bicraft_mem::global`); a host
-  embedding BIcraft may set it with `bicraft_mem::set_limit`.
+- `BICRAFT_MEMORY_LIMIT` (bytes, same suffixes; `0` or `unlimited`: no limit, nothing counted).
+  One limit for the process (`bicraft_mem::global`); a host embedding BIcraft may set it with
+  `bicraft_mem::set_limit`; without one, a library user has no limit.
+- **Unset, the limit follows the machine (2026-12-24, G506).** `bicraft-cli` and the desktop app take
+  three quarters of the memory the process may use (`bicraft_mem::follow_system`): the least of the
+  machine's memory and of the limits of its own cgroup and of those above it (v1 and v2, so a systemd
+  slice or a container counts). Linux only: Windows and macOS do not say it without `unsafe` code, and
+  have no limit unless one is set. Under this limit a session has its budget and every reservation
+  below, but the backup stays compressed where it is (`Memory::spills`): a file opens as fast as
+  without a limit and holds as little. A model whose decompressed backup is at most a sixty-fourth of
+  the limit is not counted (`Memory::weigh`): its queries stay far under it, and the shortest warm ones
+  keep the few tenths of a millisecond that counting takes. Only a project's `cache.abf` over an eighth of the budget, which
+  would be decompressed whole, goes to a temporary file.
 - **Under a limit there is always a budget**: the session's (or `BICRAFT_MEMORY_BUDGET`), never
   more than the limit, and half of it by default. Everything lots 1 to 4 do under a budget
   follows (backup in a temporary file, LRU columns, segments on demand, the query cap).
@@ -591,6 +610,7 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
   | kept | decoded columns (reserved from their file size before they are read, then their decoded size, or the column is refused), the segment cache, the storage caches, the aggregations' tables | while the session keeps them |
   | query | everything lot 4 counts: groupings, value vectors, scan states and routed rows, masks, materialized tables, sort keys, answer rows, a scan's result until the query ends | while the query runs |
   | background | an aggregation job's columns and scans | while it builds |
+  | io | since 2026-12-24, what a save or a refresh holds: what reading the stored part takes (never its backup, but for a part the block reader does not take), a table's rows as they load (refused from the first sixteenth of a CSV file when the whole cannot fit), what encoding each table takes, then its files in the place of its rows, and the new part, for which only the files over 32 MiB make room as they are written, the allocator keeping the others (`crates/engine/src/write_memory.rs`) | until the file is written |
   | io | the streamed decompression's buffers (pieces, jobs, window: fewer threads and smaller pieces when they would not fit, then the lean reference decoder) | while the stored data is decompressed |
 
 - **Admission.** A reservation that does not fit asks the caller's own session to free what it
@@ -603,6 +623,8 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
   leaves after the kept data, the background builds and the buffers, divided by the queries
   running at that moment; alone, all of it. A query over its share is refused (`over this query's
   share of the memory limit (... with 2 queries running)`), after the evictions.
+- **A refused visual is asked again** after ten seconds, when a page is read again: others may have let go of
+  what they held (`crates/engine/src/preview_answers.rs`, 2026-12-24).
 - **Background work yields.** Aggregation jobs wait while any query of the pool runs, their
   reservations are admitted only under three quarters of the limit, and never get memory by
   eviction: a refused build is dropped (its queries use the fact).
@@ -612,7 +634,7 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
 - **Not counted: the fixed base.** The program and its thread stacks, the model's metadata and
   the session's own structures, the package's parts other than the `DataModel` (left in the
   file under a budget), BIcraft's own data snapshot and literal tables, the viewer's results,
-  relationship indexes, tables under 256 KiB, a scan worker's transient segment read from the
+  tables under 256 KiB, a scan worker's transient segment read from the
   file (one per worker), the allocator's overhead and fragmentation, and the MCP transport's copy
   of an answer (itself bounded by the reserved answer rows).
 - **Recommended pod limit** = `BICRAFT_MEMORY_LIMIT` + the base margin measured below.
@@ -921,7 +943,7 @@ This order fixes three cases:
 `dax.memory` adds `column_reads` (stored columns read under the budget, re-reads included).
 
 **Storage caches.** A storage cache under an eighth of the budget is now dropped last, after the
-columns not in use; a larger one is still dropped first.
+columns not in use; a larger one is still dropped first (since 2026-12-23, only its largest results).
 
 **Segments and columns** (`State::enforce_core`, `memory::segment_floor`). The segment cache is
 set apart up to an eighth of the budget. Above that, up to half the budget, it keeps what the
@@ -1037,3 +1059,243 @@ lot 3 measured them before the query cap):
   re-read cheaper, at the cost of counting that kept memory.
 - A query whose working set is over the budget still reads one column again on each run.
 - Cold runs under budgets below a column (1 M at 8 MiB) pay the first pass segment by segment.
+
+## Values read when a query needs them
+
+2026-12-23, on Linux, with a model of 30 M rows whose sales belong to 3 M customers and 10 M orders
+(`cargo xtask engine-bench gen --variant skew`). Lots 1 to 5 had been measured on dictionaries of 1 M
+numbers at most. Here a column's *values* are the largest thing in memory, and three defects showed:
+
+- **Dictionaries kept whole.** A column brought its whole dictionary, each value a `CellValue` and each
+  text an allocation of its own: 640 MB for the 10 M order numbers whose file takes 130 MB, to count
+  them. Decoded, then found over the budget, the column was dropped and read again segment by segment,
+  its dictionary with it.
+- **What was not counted.** The row-by-row evaluator, which answers what the storage engine refuses,
+  counted its groups only: not a group number per row, an index of the dimension's keys, every value
+  written out, or the codes met by a distinct count. A save or a refresh decompressed the `DataModel` before
+  asking whether it fits. Under a limit of 1 GiB in a container of 1,200 MiB, the system killed the process on the
+  first page, and again on a refresh or a save.
+- **Columns read again for one bit.** Whether a dimension has a blank row, whether a relationship
+  matches, or a total already computed was forgotten with the columns: each visual read the fact's keys
+  again (115 MB) to tell.
+
+### What changes
+
+**Values as the file stores them** (`Values`, `crates/engine/src/preview_store_values.rs`;
+`StoredDictionary` and `IdDecoder`, `crates/vertipaq/src/stored.rs`).
+
+- A column of the backup with at least 262,144 values keeps the data id of each code (nothing when they
+  follow one another) and, when a query first needs a value, the `.dictionary` file as it is stored:
+  13 bytes per order number instead of 64. A value is decoded from it where it is read.
+- Counting, grouping, joining, summing a value-encoded column and telling blanks apart read no value:
+  the dictionary is not even opened. A value-encoded column computes its values from the ids.
+- The dictionary's bytes are reserved before it is read. One that does not fit is refused, naming
+  the limit; one that cannot be read is an error. Either way what the evaluation made is dropped (it may
+  come from blanks in place of values), the column goes, and the next query reads it again.
+- A dictionary whose texts do not follow one another in the order of their handles is decoded whole, as
+  before.
+- What reads every number of a large column (a row expression, a sum of doubles) reads them on every thread
+  (`Values::each`): on one, decoding them took as long as the scan (2026-12-24).
+- Texts decoded over and over, twice as many as the column has, are written out and kept
+  (`Values::keep_read_again`, 2026-12-24) where they take at most a quarter of the budget, if there is one: a
+  search among a million names took half as much again at each query. A budget takes them back first, like
+  the other values read, and they then stay in the file until they were read as many times again. Their size is added up
+  once: the budget asks for it at every request, and 10 M texts took 95 ms to add up, on every answer.
+
+**Sort keys in the memory of those before** (`Spare`, `crates/engine/src/preview_sort.rs`; `Values::with`). The
+order of 3 M names is made again at each click when the budget cannot keep it: three passes, each decoding the
+name and making its key, an allocation each. musl's allocator has one lock for every thread, and four threads
+spent most of the click waiting for it. A pass now writes a name and its key over the last ones it
+no longer needs.
+
+**What goes, and in which order.** Before whole columns, a budget takes back the values read from the
+dictionaries and the numbers per code made of them (`values_dropped` in `dax.memory`). This step
+and the unpacked codes' one never ran once a read-only evaluation could start from the session's
+columns (`preview_fork.rs`), whose weak references `Arc::get_mut` refuses: they run now. The storage
+cache loses its largest results instead of all of them.
+
+**What outlives a column.** A relationship's code map, and whether some row of the many side has no match,
+are known by what the backup says of the two columns, not by where the columns are in memory: they serve
+after both were evicted, without reading either. The maps are counted, at most an eighth of the budget.
+
+**Row by row, but counted.** `Eval` reserves what it takes per row and per value before it takes it
+(class `query`), matches keys through the session's code maps instead of an index of its own, and
+reads numbers only for what it sums. Over the limit the visual is refused with the size, the table and the
+limit. Two visuals no longer reach it:
+
+- one of more than 20,000 combinations whose values do not depend on the order of the rows (counts,
+  distinct counts, `MIN`, `MAX`, sums of Currency or whole numbers) is computed by one grouped scan per value
+  (`exact_values`), the row-by-row evaluator coming second;
+- a distinct count under several filters whose scan would sort a pair per row (16 bytes each) applies
+  filters first when the pairs would take more than half of what the query may use (`pairs_fit`).
+
+**Saves and refreshes** (`WriteMemory`, `crates/engine/src/write_memory.rs`) reserve each step before it: the
+part, its backup (its size read from the framing, nothing decompressed), the rows of each table, the columns
+being encoded, the new backup. Over the limit nothing is written and the message says what did not fit.
+The rows are let go once encoded, and the new backup is written over the old one.
+
+### Why the answers are the same
+
+- A value read from its file is what the decoded dictionary gave: `values_read_one_at_a_time_are_those_decoded_whole`
+  compares them bit for bit over random dictionaries of every kind, and damaged ones give the same value
+  or an error.
+- Codes do not change: they are numbered in the order the rows meet them, before any value is read.
+- The order of evaluators changes only for values that no order of rows can change.
+- The answers of the page below were compared with the version before, at each step: the same.
+
+### Tests
+
+`crates/engine/src/memory_values_tests.rs`, on 6,000 orders of 5,400 numbers (a column keeps its values in
+its file from 16 on in tests); each was seen failing with its change turned off:
+
+- `counting_and_grouping_read_no_value_and_others_read_them_where_they_are`: no dictionary read by the
+  first, none written out by a filter, a search, `MIN`, `MAX` and `TOPN`, answers worked out by hand;
+- `a_budget_smaller_than_the_values_counts_and_groups_them`: a quarter of what the values take;
+- `a_damaged_dictionary_fails_the_queries_that_need_it_until_it_is_read_again`, and
+  `a_dictionary_over_the_memory_limit_is_refused_and_the_session_goes_on`: nothing of the refused query stays;
+- `a_dictionary_out_of_order_is_read_whole`: the first text of the second page moved before the others;
+- `relationship_maps_outlive_their_columns` and `a_dimension_is_listed_without_the_facts_key_read_again`;
+- `a_distinct_count_whose_pairs_do_not_fit_filters_first`;
+- `the_row_by_row_evaluator_keeps_to_the_memory_limit`: refused with the limit named, then the storage
+  engine's answer, no value read to count;
+- `a_large_grouping_leaves_the_small_results_kept`;
+- `a_text_read_over_the_last_one_is_the_columns`: also when reading one value reads another.
+
+`a_query_repeated_over_more_columns_than_fit_reads_again_only_one` (above) guards the order in which things go:
+without the values' step it reads two columns at each run. The first test of lots 1 and 5 has a tighter
+budget than before, since values and unpacked codes now make room where whole columns had to go.
+
+`crates/engine/src/preview_sort_tests.rs` has `a_sort_makes_its_keys_in_the_memory_of_those_before`: the order of
+the stable sort, and fewer new keys than rows, where each pass made one a row.
+`crates/vertipaq/src/stored.rs` has the three on dictionaries, and `crates/engine/src/refresh_pbix_tests.rs`:
+
+- `a_refresh_and_a_save_are_whole_or_refused_under_any_limit`: fourteen limits, each half as large again as
+  the one before;
+- `a_backup_over_the_limit_is_refused_before_it_is_decompressed`: a part that could not be decompressed
+  is refused by its size.
+
+### Measured
+
+2026-12-23, Linux, 4 cores, 16 GB, release build without link-time optimization, nothing else running. A model of
+30 M sales, 3 M customers, 10 M order numbers, 100,000 products (`engine-bench gen --variant skew`, built by
+`bicraft-cli run`): a PBIX of 448 MiB, a backup of 766 MiB, 1.4 GB once its columns are decoded. A page of ten
+visuals (a table of the 3 M customers by name among them, two distinct counts) and four slicers, opened in
+the HTML viewer (`bicraft-cli mcp --view`), then nine clicks, one slicer after the other, then cleared one
+after the other. Aggregations off. Medians of three sessions; the peak is the largest of the three (`VmHWM`):
+
+| Limit | | Open, first page | A click, median | Worst click | All | Peak | Visuals refused |
+|---|---|---:|---:|---:|---:|---:|---:|
+| none | before | 21.0 s | 6.6 s | 11.5 s | 81 s | 3,386 MiB | 0 |
+| none | now | 3.5 s | 2.1 s | 5.8 s | 24 s | 2,549 MiB | 0 |
+| 1 GiB | before | 5.1 s | 12.1 s | 18.7 s | 115 s | 2,438 MiB | 0 |
+| 1 GiB | now | 2.8 s | 2.0 s | 2.3 s | 19 s | 1,004 MiB | 0 |
+| 512 MiB | before | 23.5 s | 19.3 s | 23.5 s | 177 s | 2,186 MiB | 13 |
+| 512 MiB | now | 3.2 s | 6.8 s | 7.4 s | 57 s | 804 MiB | 0 |
+
+The same page with the static musl build, the container image's, in a container of 1,200 MiB under 1 GiB and of
+700 MiB under 512 MiB (medians of three sessions too; nothing refused, nothing killed):
+
+| Limit | Sort keys | Open, first page | A click, median | All | Peak |
+|---|---|---:|---:|---:|---:|
+| 1 GiB | allocated one by one | 3.3 s | 13.8 s | 116 s | 740 MiB |
+| 1 GiB | in the memory of those before | 3.0 s | 4.1 s | 37 s | 736 MiB |
+| 512 MiB | allocated one by one | 3.9 s | 17.9 s | 141 s | 643 MiB |
+| 512 MiB | in the memory of those before | 3.5 s | 9.2 s | 80 s | 643 MiB |
+
+- **In a container of 1,200 MiB** with `BICRAFT_MEMORY_LIMIT=1G`, the version before was killed by the system on
+  the first page. Now the page, the clicks, then a refresh and a save (both refused, below) go through, the process at
+  995 MiB at most on the page.
+- **The answers.** Of the 100 answers of a session (ten visuals, ten states), all are the ones the version before
+  gives without a limit, but at 512 MiB four that hold the same first 1,000 rows of the table of customers
+  and say "more than 1,000 rows" where the others count them: its first rows are found without a row per customer.
+- **The 14 queries of the skewed bench** in one session (each once, then three times): 14.1 → 12.5 s and
+  2,643 → 1,999 MiB without a limit, 60.6 → 28.8 s and 2,393 → 1,397 MiB under 1 GiB (one run each). S10, a `TOPN`
+  of the 3 M customers with a distinct count of orders each, is refused under 1 GiB as before: its 458 MiB of
+  pairs are over the query's cap. The other answers are the same.
+- **What it costs.** A filter, a search or an order over a column of millions of texts decodes them at each
+  evaluation, without a limit too: over the 3 M names, `=` 190 → 300 ms, `CONTAINSSTRING` 1.3 → 1.6 s, the first five in
+  order 0.5 → 0.7 s (medians of five).
+- **The allocator.** glibc keeps freed memory; with `MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=1048576` and
+  `MALLOC_MMAP_THRESHOLD_=1048576` in the environment the page peaks at 549 MiB under 512 MiB and at 789 MiB
+  under 1 GiB, in the same time. The 14 queries above, in one session under 1 GiB in a container of
+  1,200 MiB: the system still kills the process, four sessions out of five, at S04 or at S07 (the 501
+  largest of 10 M order numbers). The static musl build answers them there in five sessions of five, at
+  1,068 MiB at most ([G439](gaps-open.md#g439-memory-a-limit-does-not-count-2026-12-23)).
+- **A refresh and a save.** 3 M rows (a part of 53 MiB): a refresh peaks at 970 MiB instead of 1,094, a save after
+  adding a measure at 309 MiB instead of 398. Under a limit of 600 MiB the refresh is refused before it writes
+  anything (it reached 1,155 MiB before). At 30 M rows under 1 GiB both are refused in half a second, where the
+  process was killed: the backup alone does not fit beside the part.
+- **100 M rows** (the standard bench): its 22 queries, twice each, stay within a container of 2,300 MiB under
+  `BICRAFT_MEMORY_LIMIT=2G` (peak 1,830 MiB, nothing refused). Under 1 GiB in 1,200 MiB, Q17 takes the glibc
+  build past the container (G439); the musl build answers the 22, twice each, at 1,042 MiB at most, the
+  same answers.
+
+### Left
+
+- A refresh and an import hold the rows of one table at a time since 2026-12-24, but the encoded files of all until the part
+  is written ([G438](gaps-open.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23)).
+- What the allocator keeps, on Linux since 2026-12-24 with another allocator
+  ([below](#what-the-allocator-keeps)).
+- The ranks of a text column (sorting 3 M customers by name) read its whole dictionary and take 8 bytes per
+  value; a column refused at that point is refused, not sorted in pieces.
+- At 512 MiB each visual of the page still reads the fact's keys again (115 MB, half of the budget): columns
+  shared by the visuals of a page could be read once for all of them, in an order chosen for that.
+
+## Memory while questions are answered
+
+2026-12-24, [G750](gaps-open.md#g750-memory-held-while-questions-are-answered-2026-12-24). Each block allocated while
+the 26 questions of a model of `engine-bench unseen` are answered was counted under the code that asked for it, on five
+models of 10 M rows. What held most, and what holds it now:
+
+| What | On | Before | Now |
+|---|---|---|---|
+| The index of a text column's values, made to look up one or two of them (`CodeIndex`, `preview_store_index.rs`) | 10 M names | a map with a copy of each key, 2.2 GB, 14 s to make | a table of codes with some bits of each key's hash, 64 MB; the value a code gives is compared |
+| The codes a relationship matches (`rel_map_of`) | keys of 10 M members | the same map while it was made, 1.8 GB | the same table, on every thread |
+| A long range of a compressed backup (`dec_ranges.rs`) | a dictionary of 220 MB | decoded whole beside it, its matches too: 560 MB more | 16 MiB at a time, 8 MiB kept from one piece to the next |
+| Blocks kept for the next read of the backup | every model | 32 MiB and their matches, as long as the file is open | let go of when the query ends |
+| Totals by group that a word does not hold (`sums.rs`) | 7 M groups | 24 bytes a group | 12 when 64 bits hold any group's sum |
+| Sums of doubles by many groups (`ordered.rs`) | 5 M groups | 44 bytes a group for all of them at once, then the totals; the rows in lists that double as they grow | the rows routed all at once when they take less, in one list a block of rows as long as it needs, and the states of a few ranges at a time |
+| Numbering the combinations rows hold (`combined.rs`) | 10 M rows | lists that double as they grow, 611 a block of rows, and each row's place | two lists a block of rows, as long as they need |
+| Texts decoded again and again, then written out (`Texts`, `preview_store_values.rs`) | 10 M descriptions | each in a cell and an allocation of its own, beside their dictionary: 1.2 GB | one after the other, 4 bytes each to say where they end, in place of the dictionary |
+| A list of combinations and the one kept (`ListCodes`) | 8 M combinations | two copies | the same codes |
+| A column of a dimension on its way to the facts (`build_lut`) | 10 M members | unpacked, and kept so | read where it is |
+| Numbering a column's ids far apart (`first_seen_ids`) | 1 M ids among 390 M | a set of bits for each thread, 49 MB each | the ids hashed, 8 MB each |
+| The code of an id far apart (`idtable.rs`) | the same | 98 MB | some 20 MB |
+| One more entry (the blank row) at the end of a list of rows | 10 M rows | the list doubled | room made for it |
+
+### What the allocator keeps
+
+glibc's allocator keeps what is freed: once the questions were answered the process held 1.3 to 2.6 times what was allocated. On
+Linux `bicraft-cli` and the desktop app now allocate with mimalloc (MIT, `licenses/mimalloc`), which gives
+freed memory back about a second later when it is asked for more, and at once from 32 MiB on; an evaluation of a quarter of a
+second or more ends by giving back all of it (`bicraft_mem::give_back`), which a shorter one would pay for in time. Giving
+everything back at once whatever its size (`MIMALLOC_PURGE_DELAY=0`) took a further fifth off the highest
+peaks and made queries that ask for much memory 15 to 40 % longer: the system clears each page again. It is not done.
+Windows and macOS keep their own allocators, whose large blocks go back at once; not measured.
+
+### What the limit counts
+
+`cargo run --release -p bicraft-engine --example memory_count -- FILE QUERIES.json`, with `BICRAFT_MEMORY_LIMIT` set, writes
+for each query what is really allocated beside what is reserved, at its highest and once it has answered.
+
+- **Kept once a query has answered**: on the 78 questions of the three models of seed 884482, what is reserved and what is allocated agree within a tenth, or 16 MB, on all 78 (the farthest 4.1 % apart).
+- **While a query runs**: what the queries before it had added to the columns (an index, numbers, texts) left the
+  count as soon as the next one began, up to 270 MB on `members`; it stays now (`Memory::column_bytes`). The keys of a
+  relationship, the rows of a relationship on the way to the facts and the combinations of a row expression are
+  reserved, which were not. At the highest moment of each question they agree within a tenth, or 16 MB, on 68 of the 78.
+  Six reserve less than they take and four more ([G750](gaps-open.md#g750-memory-held-while-questions-are-answered-2026-12-24)).
+
+### Tests
+
+- `preview_store_index.rs`, `a_value_is_found_at_the_first_code_of_its_key`: keys met twice, texts in another case, numbers.
+- `preview_store.rs`, `distinct_ids_are_those_the_rows_meet`: also with the ids hashed, and in bits, whatever they are.
+- `memory_values_tests.rs`: `what_queries_added_to_the_columns_stays_counted_during_the_next_one`,
+  `texts_written_out_take_the_place_of_their_dictionary`.
+- `preview_eval_held.rs`, `a_list_and_the_one_kept_share_their_codes`.
+- `dec_ranges.rs`, `a_long_range_is_not_held_beside_its_bytes`; random ranges are also read by pieces of 70,001 and 300,000 bytes.
+- `bicraft-scan`: `totals_near_64_bits_are_exact`, `ids_that_share_their_entries_have_their_codes`,
+  `rows_and_the_blank_one_after_them_take_no_more_than_that`, and the ordered sums by windows of one and two morsels.
+
+### Left
+
+[G750](gaps-open.md#g750-memory-held-while-questions-are-answered-2026-12-24).

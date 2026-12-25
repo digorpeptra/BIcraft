@@ -272,6 +272,7 @@ fn a_text_file_is_one_item_with_its_delimiter_headers_and_types() {
     let nav = NavOptions {
         delimiter: Some('\t'),
         no_types: true,
+        ..NavOptions::default()
     };
     let it = &navigate(NavKind::Csv, &p, &o, &nav).unwrap()[0];
     assert!(it.m.contains("Delimiter=\"#(tab)\""), "{}", it.m);
@@ -279,7 +280,7 @@ fn a_text_file_is_one_item_with_its_delimiter_headers_and_types() {
 }
 
 #[test]
-fn a_json_list_of_records_is_a_table_and_nested_values_say_why_they_do_not_load() {
+fn a_json_list_of_records_is_a_table_without_its_lists() {
     let root = data_root();
     let o = opts(&root, "en-US");
     let items = navigate(
@@ -291,9 +292,11 @@ fn a_json_list_of_records_is_a_table_and_nested_values_say_why_they_do_not_load(
     .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].kind, "List");
-    assert!(items[0].m.contains("Table.FromRecords(Source)"), "{}", items[0].m);
+    assert!(items[0].m.contains("Table.FromRecords(Source"), "{}", items[0].m);
     // its `tags` cells are lists
-    assert!(items[0].error.is_some(), "{:?}", items[0]);
+    assert!(items[0].error.is_none(), "{:?}", items[0]);
+    let columns = types(&items[0].m, &o);
+    assert!(columns.iter().any(|(n, _)| n == "name") && columns.iter().all(|(n, _)| n != "tags"));
     // a record of lists: one item per list
     std::fs::write(
         root.join("shop.json"),

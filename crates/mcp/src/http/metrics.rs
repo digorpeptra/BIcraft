@@ -235,6 +235,8 @@ pub(super) struct Metrics {
     /// Tool calls waiting at their workspace's session gate (counted by `rwgate.rs` while they
     /// wait there), and running.
     pub(super) waiting: AtomicUsize,
+    /// The viewer's reads, and readers' calls, waiting for their session.
+    pub(super) readers_waiting: AtomicUsize,
     pub(super) running: AtomicUsize,
     /// Read-only calls (and viewer reads) running side by side on a shared session.
     pub(super) reads: AtomicUsize,
@@ -292,6 +294,7 @@ impl Metrics {
             unknown,
             queue_wait: Histogram::default(),
             waiting: AtomicUsize::new(0),
+            readers_waiting: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             write_wait: Histogram::default(),
@@ -422,7 +425,13 @@ fn recovery_journals(dir: Option<&std::path::Path>) -> Vec<(String, usize, u64)>
         if !f.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Some(id) = f.file_name().to_str().map(str::to_string) else {
+        // a workspace id never starts with a dot: `.viewer-logins` is no workspace
+        let Some(id) = f
+            .file_name()
+            .to_str()
+            .filter(|n| !n.starts_with('.'))
+            .map(str::to_string)
+        else {
             continue;
         };
         let Ok(files) = std::fs::read_dir(f.path()) else {
@@ -624,6 +633,12 @@ pub(super) fn render(state: &State) -> String {
         "bicraft_concurrent_reads",
         "Read-only tool calls and viewer reads running now on shared sessions.",
         m.reads.load(Ordering::Relaxed),
+    );
+    gauge(
+        &mut out,
+        "bicraft_viewer_reads_waiting",
+        "Viewer reads and readers' calls waiting for their report's session (--max-waiting-reads).",
+        m.readers_waiting.load(Ordering::Relaxed),
     );
     header(
         &mut out,
@@ -856,6 +871,19 @@ pub(super) fn render(state: &State) -> String {
         }
         header(
             &mut out,
+            "bicraft_workspace_storage_bytes",
+            "gauge",
+            "What each workspace holds on the disk, when it has a quota (opt-in label).",
+        );
+        for (id, used) in state.storage().iter().take(MAX_WORKSPACE_SERIES) {
+            let _ = writeln!(
+                out,
+                "bicraft_workspace_storage_bytes{{workspace=\"{}\"}} {used}",
+                escape(id)
+            );
+        }
+        header(
+            &mut out,
             "bicraft_workspace_recovery_journals",
             "gauge",
             "Recovery journals kept by workspace (opt-in label).",
@@ -1082,6 +1110,17 @@ pub(super) fn serve_connection(mut stream: Conn, _peer: IpAddr, state: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The controller keeps the viewer's logins beside the journals (`pod.viewerLogins`).
+    #[test]
+    fn the_viewers_logins_are_no_workspaces_journals() {
+        let dir = crate::tempdir::TempDir::new("mcp-journals");
+        for (folder, file) in [("sales", "a.jsonl"), (".viewer-logins", "viewer-logins.json")] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join(file), "{}").unwrap();
+        }
+        assert_eq!(recovery_journals(Some(dir.path())), [("sales".to_string(), 1, 2)]);
+    }
 
     #[test]
     fn histograms_render_cumulative_buckets() {

@@ -42,7 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bicraft_report::{Page, Position};
+use bicraft_report::{Page, Position, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -67,6 +67,10 @@ const MAX_OVERLAPS: usize = 1_000;
 const MAX_PAIR_CHECKS: usize = 20_000_000;
 /// Deepest group nesting followed.
 const MAX_GROUP_DEPTH: usize = 64;
+/// The height of a line of text, in pixels: a text box may cover this much along another visual's edge.
+const CAPTION_HEIGHT: f64 = 24.0;
+/// The height a visual's title takes from its top, in pixels.
+const TITLE_HEIGHT: f64 = 20.0;
 /// Visual types that usually sit behind other visuals as decoration.
 const DECORATIVE: &[&str] = &["shape", "basicShape", "image"];
 
@@ -734,10 +738,36 @@ fn contains(outer: &Position, inner: &Position) -> bool {
         && inner.y + inner.height <= outer.y + outer.height + TOLERANCE
 }
 
+/// Whether `text` is a text box in front of `under` that hides nothing of it over one line of text: it
+/// has no fill, and does not start over the title `under` shows. Reports write their own titles,
+/// units and legends so.
+fn is_caption(text: &Visual, under: &Visual) -> bool {
+    let shows = |v: &Visual, object: &str| {
+        v.visual_extra
+            .get("visualContainerObjects")
+            .and_then(|o| o.get(object)?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.pointer("/properties/show/expr/Literal/Value")?.as_str())
+            .next_back()
+            .map(|s| s == "true")
+    };
+    let (t, u) = (&text.position, &under.position);
+    let over_title = under.visual_type.as_deref() != Some("textbox")
+        && shows(under, "title") != Some(false)
+        && t.y < u.y + TITLE_HEIGHT
+        && t.x < u.x + u.width / 4.0;
+    text.visual_type.as_deref() == Some("textbox")
+        && t.z > u.z
+        && shows(text, "background") != Some(true)
+        && !over_title
+}
+
 /// Reports every pair of visible visuals on `page` that overlap by more than [`TOLERANCE`] in
 /// both directions, as warnings `(location, message)` passed to `warn`. Skipped: hidden visuals,
-/// visuals without a size, a visual and a group it belongs to (at any depth), and a decorative
-/// shape or image that wholly contains the other visual (a background).
+/// visuals without a size, a visual and a group it belongs to (at any depth), a decorative
+/// shape or image that wholly contains the other visual (a background), and a text box that hides
+/// nothing ([`is_caption`]).
 pub(crate) fn overlap_warnings(page: &Page, mut warn: impl FnMut(Value, String)) {
     let chains = ancestors(page);
     let mut boxes: Vec<(usize, &Position)> = page
@@ -781,7 +811,10 @@ pub(crate) fn overlap_warnings(page: &Page, mut warn: impl FnMut(Value, String))
                 v.visual_type.as_deref().is_some_and(|t| DECORATIVE.contains(&t))
             };
             let background = (decorative(va) && contains(a, b)) || (decorative(vb) && contains(b, a));
-            if related || background {
+            if related
+                || background
+                || w.min(h) <= CAPTION_HEIGHT && (is_caption(va, vb) || is_caption(vb, va))
+            {
                 continue;
             }
             found = found.saturating_add(1);

@@ -32,7 +32,7 @@ spec:
       annotations:
         {{- if or .Values.auth.apiTokens.tokensJson .Values.auth.config.json }}
         # The tokens file is read at start: a changed Secret restarts the pod.
-        checksum/auth: {{ printf "%s%s" .Values.auth.apiTokens.tokensJson .Values.auth.config.json | sha256sum }}
+        checksum/auth: {{ printf "%s%s%s" .Values.auth.apiTokens.tokensJson .Values.auth.config.json .Values.auth.config.ca | sha256sum }}
         {{- end }}
         {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations }}
         # Annotation-based scrapers (the Prometheus Operator uses the ServiceMonitor instead).
@@ -118,6 +118,18 @@ spec:
             - --max-batch
             - {{ int .Values.server.maxBatch | quote }}
             {{- end }}
+            {{- if gt (int .Values.server.maxCommandSeconds) 0 }}
+            - --max-command-time
+            - {{ int .Values.server.maxCommandSeconds | quote }}
+            {{- end }}
+            {{- if gt (int .Values.server.maxRefreshSeconds) 0 }}
+            - --max-refresh-time
+            - {{ int .Values.server.maxRefreshSeconds | quote }}
+            {{- end }}
+            {{- with .Values.server.workspaceQuota }}
+            - --workspace-quota
+            - {{ . | toString | quote }}
+            {{- end }}
             {{- with .Values.server.rateLimit }}
             - --rate-limit
             - {{ . | toString | quote }}
@@ -131,6 +143,9 @@ spec:
             - --local-offset
             - {{ . | toString | quote }}
             {{- end }}
+            {{- if .Values.network.proxy.resolves }}
+            - --proxy-resolves
+            {{- end }}
             {{- if .Values.server.readOnly }}
             # every caller a reader, nothing written under the root (docs/server-mode.md)
             - --read-only
@@ -139,6 +154,11 @@ spec:
             # journals of unsaved edits, one subfolder per workspace (docs/recovery.md)
             - --recovery-dir
             - {{ .Values.recovery.mountPath | quote }}
+            {{- end }}
+            {{- if include "bicraft.logins" . }}
+            # browser logins, embed token lists and readers' states kept across restarts
+            - --viewer-logins-dir
+            - {{ .Values.viewer.logins.mountPath | quote }}
             {{- end }}
             {{- if .Values.recovery.allowAutosave }}
             - --allow-autosave
@@ -331,6 +351,13 @@ spec:
                   name: {{ .Values.databricks.existingSecret }}
                   key: {{ .Values.databricks.key }}
             {{- end }}
+            {{- with (include "bicraft.proxyEnv" . | fromJson).env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if include "bicraft.networkCa" . }}
+            - name: BICRAFT_CA_FILE
+              value: /etc/bicraft/network-ca/ca.pem
+            {{- end }}
             {{- with .Values.server.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -403,6 +430,11 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
+            {{- if include "bicraft.networkCa" . }}
+            - name: network-ca
+              mountPath: /etc/bicraft/network-ca
+              readOnly: true
+            {{- end }}
             - name: workspace
               mountPath: {{ printf "%s/%s" (trimSuffix "/" .Values.workspace.root) .Values.workspace.id | quote }}
               {{- if .Values.server.readOnly }}
@@ -413,6 +445,10 @@ spec:
             {{- if include "bicraft.recovery" . }}
             - name: recovery
               mountPath: {{ .Values.recovery.mountPath | quote }}
+            {{- end }}
+            {{- if include "bicraft.logins" . }}
+            - name: logins
+              mountPath: {{ .Values.viewer.logins.mountPath | quote }}
             {{- end }}
             {{- if or .Values.auth.apiTokens.existingSecret .Values.auth.apiTokens.tokensJson }}
             - name: tokens
@@ -445,6 +481,19 @@ spec:
             {{- end }}
             {{- end }}
       volumes:
+        {{- if include "bicraft.networkCa" . }}
+        - name: network-ca
+          {{- if .Values.network.ca.secretName }}
+          secret:
+            secretName: {{ .Values.network.ca.secretName }}
+          {{- else }}
+          configMap:
+            name: {{ .Values.network.ca.configMapName }}
+          {{- end }}
+            items:
+              - key: {{ .Values.network.ca.key }}
+                path: ca.pem
+        {{- end }}
         - name: workspace
           persistentVolumeClaim:
             claimName: {{ include "bicraft.claimName" . }}
@@ -456,6 +505,11 @@ spec:
         - name: recovery
           persistentVolumeClaim:
             claimName: {{ include "bicraft.recoveryClaimName" . }}
+        {{- end }}
+        {{- if include "bicraft.logins" . }}
+        - name: logins
+          persistentVolumeClaim:
+            claimName: {{ include "bicraft.loginsClaimName" . }}
         {{- end }}
         {{- if or .Values.auth.apiTokens.existingSecret .Values.auth.apiTokens.tokensJson }}
         - name: tokens
@@ -472,6 +526,10 @@ spec:
             items:
               - key: {{ ternary .Values.auth.config.key "auth.json" (ne .Values.auth.config.existingSecret "") }}
                 path: auth.json
+              {{- with (ternary .Values.auth.config.caKey (ternary "ca.pem" "" (ne .Values.auth.config.ca "")) (ne .Values.auth.config.existingSecret "")) }}
+              - key: {{ . }}
+                path: ca.pem
+              {{- end }}
         {{- end }}
         {{- if and .Values.viewer.enabled .Values.viewer.embed.existingSecret }}
         - name: embed-secret

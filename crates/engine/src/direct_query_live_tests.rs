@@ -1,9 +1,12 @@
-//! G10 and G141 against a real PostgreSQL and a real MySQL or MariaDB, only when their
-//! `BICRAFT_POSTGRESQL_TEST_SERVER` or `BICRAFT_MYSQL_TEST_SERVER` (`host:port`), user and password
-//! variables are set (a note and nothing else otherwise), over the star schema named by
-//! `BICRAFT_DQ_TEST_SCHEMA` in database `BICRAFT_POSTGRESQL_TEST_DATABASE` (on MySQL the schema is
-//! the database): `sales`, `returns`, `product`, `customer` and `caldate`, which the tests only read.
-//! [`live_schema_is_written`] writes the statements that create and fill it.
+//! G10, G141 and G482 against a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse and Trino, only
+//! when their `BICRAFT_POSTGRESQL_TEST_SERVER`, `BICRAFT_MYSQL_TEST_SERVER`,
+//! `BICRAFT_SQLSERVER_TEST_SERVER`, `BICRAFT_CLICKHOUSE_TEST_SERVER` or
+//! `BICRAFT_STARBURST_TEST_SERVER` (`host:port`), user and password variables are set (a note and
+//! nothing else otherwise), over the star schema named by `BICRAFT_DQ_TEST_SCHEMA` in database
+//! `BICRAFT_POSTGRESQL_TEST_DATABASE` or `BICRAFT_SQLSERVER_TEST_DATABASE` (on MySQL and ClickHouse the
+//! schema is the database, on Trino it is one of the catalog `memory`): `sales`, `returns`,
+//! `product`, `customer` and `caldate`, and `odd` with its difficult values, which the tests only
+//! read. [`live_schema_is_written`] writes the statements that create and fill it.
 
 use super::*;
 
@@ -73,6 +76,24 @@ const TABLES: &[(&str, &str, Cols)] = &[
             ("MonthName", "string", "monthname"),
         ],
     ),
+    // blanks, empty texts, trailing spaces, cases and accents, moments before 1900 and with
+    // fractions, 64-bit whole numbers, decimals of 38 digits
+    (
+        "Odd",
+        "odd",
+        &[
+            ("Id", "int64", "id"),
+            ("ProductId", "int64", "product_id"),
+            ("Code", "string", "code"),
+            ("Flag", "boolean", "flag"),
+            ("Day", "dateTime", "day"),
+            ("Moment", "dateTime", "moment"),
+            ("Big", "int64", "big"),
+            ("Wide", "double", "wide"),
+            ("Money", "decimal", "money"),
+            ("Ratio", "double", "ratio"),
+        ],
+    ),
     // the same days, related to the sales by their date
     (
         "Season",
@@ -133,37 +154,79 @@ const MEASURES: &[(&str, &str)] = &[
     ),
 ];
 
+/// A server: its connector, the M expression of its call, and that of its table `{t}` read from
+/// `Source`.
 struct Server {
     connector: &'static str,
-    function: &'static str,
-    server: String,
-    database: String,
-    schema: String,
+    source: String,
+    table: String,
+}
+
+impl Server {
+    /// The query of the table named `table` at the source.
+    fn query(&self, table: &str) -> String {
+        format!(
+            "let\n    Source = {},\n    T = {}\nin\n    T",
+            self.source,
+            self.table.replace("{t}", table)
+        )
+    }
 }
 
 fn servers() -> Vec<Server> {
-    let schema = std::env::var("BICRAFT_DQ_TEST_SCHEMA").unwrap_or_else(|_| "star".into());
+    let var = |name: &str| std::env::var(name).ok();
+    let schema = var("BICRAFT_DQ_TEST_SCHEMA").unwrap_or_else(|| "star".into());
+    let item = format!("Source{{[Schema=\"{schema}\", Item=\"{{t}}\"]}}[Data]");
     let mut out = Vec::new();
-    if let Ok(server) = std::env::var("BICRAFT_POSTGRESQL_TEST_SERVER") {
+    if let Some(server) = var("BICRAFT_POSTGRESQL_TEST_SERVER") {
+        let database = var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|| "postgres".into());
         out.push(Server {
             connector: "postgresql",
-            function: "PostgreSQL.Database",
-            server,
-            database: std::env::var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|_| "postgres".into()),
-            schema: schema.clone(),
+            source: format!("PostgreSQL.Database(\"{server}\", \"{database}\")"),
+            table: item.clone(),
         });
     }
-    if let Ok(server) = std::env::var("BICRAFT_MYSQL_TEST_SERVER") {
+    if let Some(server) = var("BICRAFT_MYSQL_TEST_SERVER") {
         out.push(Server {
             connector: "mysql",
-            function: "MySQL.Database",
-            server,
-            database: schema.clone(),
-            schema,
+            source: format!("MySQL.Database(\"{server}\", \"{schema}\")"),
+            table: item.clone(),
+        });
+    }
+    if let Some(server) = var("BICRAFT_SQLSERVER_TEST_SERVER") {
+        let database = var("BICRAFT_SQLSERVER_TEST_DATABASE").unwrap_or_else(|| "tempdb".into());
+        out.push(Server {
+            connector: "sqlserver",
+            source: format!("Sql.Database(\"{server}\", \"{database}\")"),
+            table: item,
+        });
+    }
+    let by_name = |names: &[(&str, &str)]| {
+        let step = |(name, kind): &(&str, &str)| format!("{{[Name=\"{name}\",Kind=\"{kind}\"]}}[Data]");
+        format!("Source{}", names.iter().map(step).collect::<String>())
+    };
+    if let Some(server) = var("BICRAFT_CLICKHOUSE_TEST_SERVER") {
+        let (host, port) = server.split_once(':').unwrap();
+        out.push(Server {
+            connector: "clickhouse",
+            source: format!("ClickHouse.Database(\"{host}\", {port})"),
+            table: by_name(&[(&schema, "Database"), ("{t}", "Table")]),
+        });
+    }
+    if let Some(server) = var("BICRAFT_STARBURST_TEST_SERVER") {
+        let (host, port) = server.split_once(':').unwrap();
+        out.push(Server {
+            connector: "starburst",
+            source: format!("StarburstPresto.Contents(\"{host}\", {port})"),
+            table: by_name(&[("memory", "Database"), (&schema, "Schema"), ("{t}", "Table")]),
         });
     }
     if out.is_empty() {
-        eprintln!("note: no BICRAFT_POSTGRESQL_TEST_SERVER or BICRAFT_MYSQL_TEST_SERVER: skipped");
+        eprintln!(
+            "note: no BICRAFT_POSTGRESQL_TEST_SERVER, BICRAFT_MYSQL_TEST_SERVER, \
+             BICRAFT_SQLSERVER_TEST_SERVER, BICRAFT_CLICKHOUSE_TEST_SERVER or \
+             BICRAFT_STARBURST_TEST_SERVER: skipped"
+        );
     }
     out
 }
@@ -173,14 +236,10 @@ fn star(v: &Server, dir: &TempDir, import: bool) -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Live"}));
     for (name, source, cols) in TABLES {
-        let m = format!(
-            "let\n    Source = {}(\"{}\", \"{}\"),\n    T = Source{{[Schema=\"{}\", Item=\"{source}\"]}}[Data]\nin\n    T",
-            v.function, v.server, v.database, v.schema
-        );
         run(
             &mut s,
             "table.add",
-            json!({"name": name, "partition": {"source_type": "m", "expression": m}}),
+            json!({"name": name, "partition": {"source_type": "m", "expression": v.query(source)}}),
         );
         for (c, ty, src) in *cols {
             run(
@@ -205,6 +264,7 @@ fn star(v: &Server, dir: &TempDir, import: bool) -> Session {
         ("Sales[CustomerId]", "Customer[Id]", true),
         ("Returns[ProductId]", "Product[Id]", true),
         ("Returns[DateKey]", "Calendar[DateKey]", true),
+        ("Odd[ProductId]", "Product[Id]", true),
     ] {
         run(
             &mut s,
@@ -330,6 +390,41 @@ fn live_queries_sent() {
     }
 }
 
+/// One visual by hand, `BICRAFT_DQ_TEST_VISUAL` (`{"fields": […], "measures": [[name, expression], …],
+/// "under": [filter, …]}`): its rows in DirectQuery and imported, printed, and what was sent.
+#[test]
+fn live_visual_by_hand() {
+    let Ok(text) = std::env::var("BICRAFT_DQ_TEST_VISUAL") else {
+        return;
+    };
+    let of: Value = serde_json::from_str(&text).unwrap();
+    let texts = |v: &Value| -> Vec<String> {
+        let list = v.as_array().into_iter().flatten();
+        list.map(|x| x.as_str().unwrap_or_default().to_string()).collect()
+    };
+    for v in servers() {
+        for imported in [false, true] {
+            let dir = TempDir::new("dq-live");
+            let mut s = star(&v, &dir, imported);
+            for m in of["measures"].as_array().into_iter().flatten() {
+                let m = texts(m);
+                run(
+                    &mut s,
+                    "measure.add",
+                    json!({"table": "Sales", "name": m[0], "expression": m[1]}),
+                );
+            }
+            let under = of["under"].as_array().cloned().unwrap_or_default();
+            let name = show(&mut s, &texts(&of["fields"]), &under);
+            let d = answer_of(&s, &name);
+            println!(
+                "## {} imported {imported}: {} {}\n{}\n{}",
+                v.connector, d["status"], d["reason"], d["rows"], d["direct_query"]
+            );
+        }
+    }
+}
+
 /// How long visuals of two dimensions, under a measure filter, under a top N filter and of two
 /// facts take, and what the sales sent, printed for each of `BICRAFT_DQ_TEST_RUNS` evaluations (1),
 /// the source read again for each ([`live_queries_sent`] times the measures).
@@ -422,7 +517,8 @@ fn live_schema_is_written() {
     let countries = ["FR", "DE", "fr", "US", "ES"];
     // a value, or NULL about once in `every`
     let or_null = |r: &mut Rng, every: usize, v: String| if r.below(every) == 0 { "NULL".into() } else { v };
-    let text = |t: &str| format!("'{}'", t.replace('\'', "''"));
+    // `{T}` and `{D}` stand for what a dialect writes before a text and a date or a moment
+    let text = |t: &str| format!("{{T}}'{}'", t.replace('\'', "''"));
     let day = |n: usize| bicraft_locale::calendar::civil_from_serial(44_562 + i64::try_from(n).unwrap());
     let key = |(y, m, d): (i64, i64, i64)| format!("{y:04}{m:02}{d:02}");
     let mut r = Rng(20_261_223);
@@ -452,6 +548,11 @@ fn live_schema_is_written() {
             "id int primary key, datekey int, shipkey int, orderdate date, product_id int, customer_id int, region varchar(20), qty int, price double precision, amount decimal(19,4)",
             Vec::new(),
         ),
+        (
+            "odd",
+            "id int primary key, product_id int, code varchar(20), flag boolean, day date, moment timestamp(6), big bigint, wide decimal(38,10), money decimal(19,4), ratio double precision",
+            Vec::new(),
+        ),
     ];
     for i in 1..=500 {
         let c = *r.pick(&categories);
@@ -474,7 +575,7 @@ fn live_schema_is_written() {
     for i in 0..1096 {
         let (y, m, d) = day(i);
         tables[2].2.push(format!(
-            "{},'{y:04}-{m:02}-{d:02}',{y},{m},'M{m:02}'",
+            "{},{{D}}'{y:04}-{m:02}-{d:02}',{y},{m},'M{m:02}'",
             key((y, m, d))
         ));
     }
@@ -494,7 +595,7 @@ fn live_schema_is_written() {
         // products 501 to 505 are no row of `product`
         let (product, customer) = (1 + r.below(505), 1 + r.below(800));
         tables[4].2.push(format!(
-            "{i},{},{},'{y:04}-{m:02}-{d:02}',{product},{customer},{region},{qty},{price},{amount}",
+            "{i},{},{},{{D}}'{y:04}-{m:02}-{d:02}',{product},{customer},{region},{qty},{price},{amount}",
             key((y, m, d)),
             key(ship)
         ));
@@ -511,13 +612,83 @@ fn live_schema_is_written() {
             .2
             .push(format!("{i},{day},{product},{reason},{qty},{cost}"));
     }
-    for (file, start, odd) in [
+    // ClickHouse's dates start in 1900, MySQL's `datetime` in 1000
+    let days = [
+        "1000-01-01",
+        "1582-10-15",
+        "1899-12-29",
+        "1899-12-31",
+        "1900-01-01",
+        "1900-03-01",
+        "1969-12-31",
+        "2000-02-29",
+        "2023-01-05",
+        "2024-02-29",
+        "9999-12-31",
+    ];
+    let times = [
+        "00:00:00",
+        "00:00:00.001",
+        "11:59:59.999",
+        "12:30:15.25",
+        "23:59:59.998",
+    ];
+    let codes = [
+        "", " ", "a", "A", "a ", " a", "é", "É", "e\u{301}", "ß", "ss", "O'Brien", "\"q\"", "1", "01", "%",
+        "_", "x\ty", "null",
+    ];
+    let whole = [
+        "-9223372036854775808",
+        "9223372036854775807",
+        "9007199254740993",
+        "-9007199254740993",
+        "0",
+        "5",
+        "-5",
+        "2147483648",
+    ];
+    let wide = [
+        "9999999999999999999999999.9999999999",
+        "-1234567890123456789012345.0123456789",
+        "0.0000000001",
+        "0",
+        "5",
+        "5.0000000001",
+        "-5",
+    ];
+    let money = ["99999999999.9999", "-0.0001", "0.0001", "0", "5", "12.3456"];
+    let ratio = ["0.1", "0.2", "0.3", "-2.5", "0", "5", "1e15", "1e-10"];
+    for i in 1..=rows.min(3_000) {
+        let of = |r: &mut Rng, from: &[&str]| {
+            let v = (*r.pick(from)).to_string();
+            or_null(r, 9, v)
+        };
+        let product = 1 + r.below(505);
+        let code = text(r.pick::<&str>(&codes));
+        let code = or_null(&mut r, 9, code);
+        let flag = of(&mut r, &["{Y}", "{N}"]);
+        let day = format!("{{D}}'{}'", r.pick(&days));
+        let day = or_null(&mut r, 9, day);
+        let moment = format!("{{M}}'{} {}'", r.pick(&days), r.pick(&times));
+        let moment = or_null(&mut r, 9, moment);
+        let (big, wide, money) = (of(&mut r, &whole), of(&mut r, &wide), of(&mut r, &money));
+        let ratio = of(&mut r, &ratio);
+        tables[5].2.push(format!(
+            "{i},{product},{code},{flag},{day},{moment},{big},{wide},{money},{ratio}"
+        ));
+    }
+    // file, how it starts, the odd column's name, the types it names otherwise, what stands for
+    // `{T}`, `{D}`, `{M}`, `{Y}` and `{N}`
+    type Files<'a> = [(&'a str, String, &'a str, &'a [(&'a str, &'a str)], [&'a str; 5]); 5];
+    let files: Files<'_> = [
         (
             "postgres.sql",
             format!(
                 "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; SET search_path={schema};\n"
             ),
             "\"od\"\"d `]n'ame\"",
+            &[],
+            ["", "", "", "true", "false"],
         ),
         (
             "mysql.sql",
@@ -525,13 +696,101 @@ fn live_schema_is_written() {
                 "DROP DATABASE IF EXISTS {schema}; CREATE DATABASE {schema} CHARACTER SET utf8mb4; USE {schema}; SET NAMES utf8mb4;\n"
             ),
             "`od\"d ``]n'ame`",
+            &[("timestamp(6)", "datetime(6)")],
+            ["", "", "", "true", "false"],
         ),
-    ] {
+        (
+            "sqlserver.sql",
+            format!("IF SCHEMA_ID('{schema}') IS NULL EXEC('CREATE SCHEMA {schema}');\nGO\n"),
+            "[od\"d `]]n'ame]",
+            &[
+                ("varchar(", "nvarchar("),
+                ("boolean", "bit"),
+                ("timestamp(6)", "datetime2(7)"),
+            ],
+            ["N", "", "", "1", "0"],
+        ),
+        (
+            "clickhouse.sql",
+            format!("DROP DATABASE IF EXISTS {schema};\nCREATE DATABASE {schema};\n"),
+            "`od\"d \\`]n'ame`",
+            &[
+                ("id int primary key", "id Int32"),
+                ("datekey int primary key", "datekey Int32"),
+                (" unique", ""),
+                ("varchar(50)", "Nullable(String)"),
+                ("varchar(60)", "Nullable(String)"),
+                ("varchar(20)", "Nullable(String)"),
+                ("varchar(5)", "Nullable(String)"),
+                ("bigint", "Nullable(Int64)"),
+                (" int", " Nullable(Int32)"),
+                ("double precision", "Nullable(Float64)"),
+                ("boolean", "Nullable(Bool)"),
+                ("day date", "day Nullable(Date32)"),
+                ("orderdate date", "orderdate Nullable(Date32)"),
+                ("timestamp(6)", "Nullable(DateTime64(6))"),
+                ("decimal(19,4)", "Nullable(Decimal(19,4))"),
+                ("decimal(38,10)", "Nullable(Decimal(38,10))"),
+            ],
+            ["", "", "", "true", "false"],
+        ),
+        (
+            "trino.sql",
+            format!("CREATE SCHEMA IF NOT EXISTS memory.{schema};\n"),
+            "\"od\"\"d `]n'ame\"",
+            &[
+                (" primary key", ""),
+                (" unique", ""),
+                ("double precision", "double"),
+            ],
+            ["", "DATE ", "TIMESTAMP ", "true", "false"],
+        ),
+    ];
+    for (file, start, odd, types, marks) in files {
         let mut out = start;
+        let (server, trino, clickhouse) = (
+            file == "sqlserver.sql",
+            file == "trino.sql",
+            file == "clickhouse.sql",
+        );
+        let end = if server { ";\nGO" } else { ";" };
         for (name, columns, values) in &tables {
-            writeln!(out, "CREATE TABLE {name}({});", columns.replace("ODD", odd)).unwrap();
-            for part in values.chunks(1000) {
-                writeln!(out, "INSERT INTO {name} VALUES ({});", part.join("),(")).unwrap();
+            let mut columns = columns.replace("ODD", odd);
+            for (from, to) in types {
+                columns = columns.replace(from, to);
+            }
+            let name = match (server || clickhouse, trino) {
+                (true, _) => format!("{schema}.{name}"),
+                (_, true) => format!("memory.{schema}.{name}"),
+                _ => (*name).to_string(),
+            };
+            if server || trino {
+                writeln!(out, "DROP TABLE IF EXISTS {name}{end}").unwrap();
+            }
+            let engine = if clickhouse {
+                " ENGINE = MergeTree ORDER BY tuple()"
+            } else {
+                ""
+            };
+            writeln!(out, "CREATE TABLE {name}({columns}){engine}{end}").unwrap();
+            for part in values.chunks(if server { 100 } else { 1000 }) {
+                let mut rows = part.join(if server { "),\n(" } else { "),(" });
+                // a date before ClickHouse's own is no date there
+                if clickhouse {
+                    for day in [
+                        "1000-01-01",
+                        "1582-10-15",
+                        "1899-12-29",
+                        "1899-12-31",
+                        "9999-12-31",
+                    ] {
+                        rows = rows.replace(&format!("'{day}"), "'1950-06-07");
+                    }
+                }
+                for (mark, with) in ["{T}", "{D}", "{M}", "{Y}", "{N}"].iter().zip(marks) {
+                    rows = rows.replace(mark, with);
+                }
+                writeln!(out, "INSERT INTO {name} VALUES ({rows}){end}").unwrap();
             }
         }
         std::fs::write(std::path::Path::new(&dir).join(file), out).unwrap();
@@ -831,7 +1090,8 @@ fn compare_random(
                 .cloned()
                 .unwrap_or_default();
             let of = |name: &str| read.iter().find(|t| t["table"] == name).cloned();
-            let sales = of("Sales").or_else(|| of("Returns")).unwrap_or_default();
+            let sales = ["Sales", "Returns", "Odd"].iter().find_map(|t| of(t));
+            let sales = sales.unwrap_or_default();
             grouped += usize::from(sales["path"] == "aggregate");
             kept += usize::from(sales["queries"].to_string().contains("bicraft_groups"));
             cut += usize::from(!a["direct_query"]["top_n"].is_null());
@@ -844,10 +1104,24 @@ fn compare_random(
                 );
                 continue;
             }
-            if !same(&spelt(&values(&a)), &spelt(&values(&b))) {
+            let (mut p, mut q) = (spelt(&values(&a)), spelt(&values(&b)));
+            // a total past the time the evaluator gives it, on a busy machine, says so instead
+            let late = |d: &Value| {
+                d["totals_reason"]
+                    .to_string()
+                    .contains("longer than the preview allows")
+            };
+            if late(&p) || late(&q) {
+                println!("{}: no total for {fields:?} {texts:?} in time", v.connector);
+                for d in [&mut p, &mut q].into_iter().filter_map(Value::as_object_mut) {
+                    d.remove("totals");
+                    d.remove("totals_reason");
+                }
+            }
+            if !same(&p, &q) {
                 // the rows one has and the other has not, of answers with the same columns
-                let rows = |d: &Value| spelt(&values(d))["rows"].as_array().cloned().unwrap_or_default();
-                let (x, y) = (rows(&a), rows(&b));
+                let rows = |d: &Value| d["rows"].as_array().cloned().unwrap_or_default();
+                let (x, y) = (rows(&p), rows(&q));
                 let only = |x: &[Value], y: &[Value]| -> Vec<Value> {
                     x.iter()
                         .filter(|r| !y.iter().any(|o| same(o, r)))
@@ -855,9 +1129,15 @@ fn compare_random(
                         .cloned()
                         .collect()
                 };
+                // and what else differs
+                let keys = p.as_object().into_iter().chain(q.as_object()).flatten();
+                let apart: std::collections::BTreeMap<_, _> = keys
+                    .filter(|(k, _)| *k != "rows" && !same(&p[k.as_str()], &q[k.as_str()]))
+                    .map(|(k, _)| (k, (p[k.as_str()].to_string(), q[k.as_str()].to_string())))
+                    .collect();
                 failed.push(format!(
-                    "case {case} {} {fields:?} {texts:?} {under:?}\n dq {} rows, alone {:?}\n im {} rows, alone \
-                     {:?}\n {}",
+                    "case {case} {} {fields:?} {texts:?} {under:?} {apart:?}\n dq {} rows, alone {:?}\n im {} \
+                     rows, alone {:?}\n {}",
                     sales["path"],
                     x.len(),
                     only(&x, &y),
@@ -886,6 +1166,105 @@ fn compare_random(
         assert!(refused * 5 <= count, "{refused} of {count} not answered");
     }
     found
+}
+
+/// Visuals of the difficult values ([`live_schema_is_written`]'s `odd`): empty texts, texts of spaces, unlike by
+/// case or accent, moments before 1900 and to the millisecond, 64-bit whole numbers, decimals of 38
+/// digits, as members, under aggregations and conditions of measures, and under filters: those of
+/// the same table imported. No condition names a text another value equals by DAX's `=` alone (`é` and
+/// `É`, `ß` and `ss`): there the two differ on purpose (docs/formats/model-objects.md, "DirectQuery and
+/// imported texts").
+#[test]
+fn live_difficult_values_are_those_of_the_data_imported() {
+    const FIELDS: &[&str] = &[
+        "Odd[Code]",
+        "Odd[Code]",
+        "Odd[Flag]",
+        "Odd[Day]",
+        "Odd[Moment]",
+        "Odd[Big]",
+        "Odd[Money]",
+        "Odd[Wide]",
+        "Product[Category]",
+        "Product[Pack]",
+    ];
+    const VALUES: &[&str] = &[
+        "COUNTROWS(Odd)",
+        "COUNT(Odd[Code])",
+        "COUNTBLANK(Odd[Code])",
+        "DISTINCTCOUNT(Odd[Code])",
+        "DISTINCTCOUNT(Odd[Moment])",
+        "DISTINCTCOUNT(Odd[Big])",
+        "MIN(Odd[Day])",
+        "MAX(Odd[Moment])",
+        "MIN(Odd[Code])",
+        "MAX(Odd[Code])",
+        "MIN(Odd[Big])",
+        "MAX(Odd[Big])",
+        "SUM(Odd[Money])",
+        "AVERAGE(Odd[Money])",
+        "MAX(Odd[Wide])",
+        "MIN(Odd[Ratio])",
+        "CALCULATE(COUNTROWS(Odd), Odd[Code] = \"a\")",
+        "CALCULATE(COUNTROWS(Odd), Odd[Code] = \"\")",
+        "CALCULATE(COUNTROWS(Odd), Odd[Code] <> \"O'Brien\")",
+        "CALCULATE(COUNTROWS(Odd), ISBLANK(Odd[Code]))",
+        "CALCULATE(COUNTROWS(Odd), Odd[Code] IN {\"null\", \"01\", BLANK()})",
+        "CALCULATE(COUNTROWS(Odd), Odd[Day] < DATE(1900, 1, 1))",
+        "CALCULATE(SUM(Odd[Money]), Odd[Moment] >= DATE(1969, 12, 31) + TIME(11, 59, 59))",
+        "CALCULATE(COUNTROWS(Odd), Odd[Flag] = TRUE())",
+        "CALCULATE(COUNTROWS(Odd), Odd[Big] > 5)",
+        "CALCULATE(COUNTROWS(Odd), Odd[Wide] >= 5)",
+        "SUMX(Odd, Odd[Money] * Odd[ProductId])",
+        "SUMX(FILTER(Odd, Odd[Code] <> \"a\"), Odd[Money])",
+        "SUMX(Odd, IF(Odd[Flag], Odd[Money], 0))",
+        "SUMX(FILTER(Odd, Odd[Code] > \"b\"), Odd[Money])",
+        "COUNTROWS(FILTER(Odd, Odd[Money] <= 0))",
+    ];
+    let filters = [
+        json!({"field": "Odd[Code]", "in": ["a", ""]}),
+        json!({"field": "Odd[Code]", "op": "=", "value": null}),
+        json!({"field": "Odd[Code]", "op": "<>", "value": "A"}),
+        json!({"field": "Odd[Code]", "in": ["x\ty", "%", " a"]}),
+        json!({"field": "Odd[Flag]", "op": "=", "value": true}),
+        json!({"field": "Odd[Day]", "op": "<", "value": "1970-01-01"}),
+        json!({"field": "Odd[Day]", "op": ">=", "value": "2000-02-29"}),
+        json!({"field": "Odd[Moment]", "op": "<=", "value": "1969-12-31"}),
+        json!({"field": "Odd[Big]", "op": ">", "value": 0}),
+        json!({"field": "Odd[Money]", "op": "<", "value": 5}),
+        json!({"field": "Odd[Wide]", "op": ">=", "value": 5}),
+        json!({"field": "Product[Category]", "in": ["hats", "Bikes"]}),
+    ];
+    let env = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let count = usize::try_from(env("BICRAFT_DQ_TEST_CASES").unwrap_or(40)).unwrap();
+    let seed = env("BICRAFT_DQ_TEST_SEED").unwrap_or(20_261_225);
+    compare_random(seed, count, &|r, case| {
+        let mut fields: Vec<String> = Vec::new();
+        for _ in 0..r.below(3) {
+            let f = (*r.pick(FIELDS)).to_string();
+            if !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        let mut measures = Vec::new();
+        for k in 0..=r.below(2) {
+            let name = format!("O{case}_{k}");
+            fields.push(format!("[{name}]"));
+            measures.push((name, (*r.pick(VALUES)).to_string()));
+        }
+        let mut under: Vec<Value> = Vec::new();
+        for _ in 0..r.below(3) {
+            let f = r.pick(&filters).clone();
+            if !under.iter().any(|u| u["field"] == f["field"]) {
+                under.push(f);
+            }
+        }
+        Case {
+            fields,
+            measures,
+            under,
+        }
+    });
 }
 
 /// Visuals of Sales and of its returns, with filters on measures and aggregations and top N

@@ -1,0 +1,331 @@
+{
+ "name": "marks",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Subject",
+    "columns": [
+     {
+      "name": "Subject Code",
+      "dataType": "string",
+      "sourceColumn": "Subject Code"
+     },
+     {
+      "name": "Subject",
+      "dataType": "string",
+      "sourceColumn": "Subject"
+     },
+     {
+      "name": "Coefficient",
+      "dataType": "int64",
+      "sourceColumn": "Coefficient"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Subject",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"subjects.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Subject Code\", Text.Trim, type text}, {\"Subject\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Subject Code\", \"Subject\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Subject Code\", type text}, {\"Subject\", type text}, {\"Coefficient\", Int64.Type}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Pupil",
+    "columns": [
+     {
+      "name": "Pupil Code",
+      "dataType": "string",
+      "sourceColumn": "Pupil Code"
+     },
+     {
+      "name": "Pupil",
+      "dataType": "string",
+      "sourceColumn": "Pupil"
+     },
+     {
+      "name": "Class",
+      "dataType": "string",
+      "sourceColumn": "Class"
+     },
+     {
+      "name": "Sex",
+      "dataType": "string",
+      "sourceColumn": "Sex"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Pupil",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"pupils.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Pupil Code\", Text.Trim, type text}, {\"Pupil\", Text.Trim, type text}, {\"Class\", Text.Trim, type text}, {\"Sex\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Pupil Code\", \"Pupil\", \"Class\", \"Sex\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Pupil Code\", type text}, {\"Pupil\", type text}, {\"Class\", type text}, {\"Sex\", type text}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Mark",
+    "columns": [
+     {
+      "name": "Test Line",
+      "dataType": "int64",
+      "sourceColumn": "Test Line"
+     },
+     {
+      "name": "Pupil Code",
+      "dataType": "string",
+      "sourceColumn": "Pupil Code"
+     },
+     {
+      "name": "Subject Code",
+      "dataType": "string",
+      "sourceColumn": "Subject Code"
+     },
+     {
+      "name": "Term",
+      "dataType": "string",
+      "sourceColumn": "Term"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Mark",
+      "dataType": "double",
+      "sourceColumn": "Mark"
+     },
+     {
+      "name": "Out Of",
+      "dataType": "int64",
+      "sourceColumn": "Out Of"
+     },
+     {
+      "name": "Weight",
+      "dataType": "double",
+      "sourceColumn": "Weight"
+     },
+     {
+      "type": "calculated",
+      "name": "Mark of 20",
+      "dataType": "double",
+      "expression": "IF(NOT ISBLANK(Mark[Mark]), Mark[Mark] * 20 / Mark[Out Of])"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Mark",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"marks.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Pupil Code\", Text.Trim, type text}, {\"Subject Code\", Text.Trim, type text}, {\"Term\", Text.Trim, type text}, {\"Mark\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Pupil Code\", \"Subject Code\", \"Term\", \"Mark\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Test Line\", Int64.Type}, {\"Pupil Code\", type text}, {\"Subject Code\", type text}, {\"Term\", type text}, {\"Day\", type date}, {\"Mark\", type text}, {\"Out Of\", Int64.Type}, {\"Weight\", type number}}, \"en-US\"),\n    #\"Decimal Points\" = Table.ReplaceValue(#\"Changed Type\", \",\", \".\", Replacer.ReplaceText, {\"Mark\"}),\n    #\"Marks as Numbers\" = Table.TransformColumnTypes(#\"Decimal Points\", {{\"Mark\", type number}}, \"en-US\"),\n    #\"Away\" = Table.ReplaceErrorValues(#\"Marks as Numbers\", {{\"Mark\", null}}),\n    #\"No Line Twice\" = Table.Distinct(#\"Away\", {\"Test Line\"})\nin\n    #\"No Line Twice\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Average Mark",
+      "expression": "DIVIDE(SUMX(Mark, Mark[Mark of 20] * Mark[Weight]), SUMX(FILTER(Mark, NOT ISBLANK(Mark[Mark of 20])), Mark[Weight]))"
+     },
+     {
+      "name": "General Average",
+      "expression": "VAR S = FILTER(ADDCOLUMNS(VALUES(Subject), \"@Average\", [Average Mark]), NOT ISBLANK([@Average])) RETURN DIVIDE(SUMX(S, [@Average] * Subject[Coefficient]), SUMX(S, Subject[Coefficient]))"
+     },
+     {
+      "name": "Pupils Passing",
+      "expression": "DIVIDE(COUNTROWS(FILTER(FILTER(SUMMARIZE(Mark, Pupil[Pupil Code]), NOT ISBLANK(Pupil[Pupil Code])), [General Average] >= 10)), COUNTROWS(FILTER(FILTER(SUMMARIZE(Mark, Pupil[Pupil Code]), NOT ISBLANK(Pupil[Pupil Code])), NOT ISBLANK([General Average]))))"
+     },
+     {
+      "name": "Pupils by Band",
+      "expression": "COUNTROWS(FILTER(CALCULATETABLE(VALUES(Pupil[Pupil Code]), Mark), VAR G = ROUND([General Average], 2) RETURN NOT ISBLANK(Pupil[Pupil Code]) && NOT ISBLANK([General Average]) && NOT ISEMPTY(FILTER(Band, Band[From] <= G && G < Band[To]))))"
+     },
+     {
+      "name": "Rank in Class",
+      "expression": "IF(HASONEVALUE(Pupil[Pupil]) && NOT ISBLANK([General Average]), RANKX(ALLSELECTED(Pupil[Pupil]), ROUND([General Average], 1)))"
+     },
+     {
+      "name": "Median Mark",
+      "expression": "MEDIAN(Mark[Mark of 20])"
+     },
+     {
+      "name": "Spread of Marks",
+      "expression": "STDEV.P(Mark[Mark of 20])"
+     },
+     {
+      "name": "Tests without a Mark",
+      "expression": "DIVIDE(COUNTBLANK(Mark[Mark]), COUNTROWS(Mark))"
+     },
+     {
+      "name": "Best Mark",
+      "expression": "MAX(Mark[Mark of 20])"
+     },
+     {
+      "name": "Girls Less Boys",
+      "expression": "CALCULATE([Average Mark], Pupil[Sex] = \"F\") - CALCULATE([Average Mark], Pupil[Sex] = \"M\")"
+     },
+     {
+      "name": "Progress",
+      "expression": "VAR T = MAX(Mark[Term]) VAR Prior = CALCULATE([General Average], Mark[Term] = \"T\" & (VALUE(RIGHT(T, 1)) - 1)) RETURN IF(HASONEVALUE(Mark[Term]) && NOT ISBLANK(Prior), [General Average] - Prior)"
+     },
+     {
+      "name": "Above the Class",
+      "expression": "DIVIDE(SUMX(SUMMARIZE(Mark, Pupil[Class], Subject[Subject]), VAR A = CALCULATE(AVERAGE(Mark[Mark of 20])) RETURN CALCULATE(COUNTROWS(Mark), Mark[Mark of 20] > A)), COUNT(Mark[Mark of 20]))"
+     },
+     {
+      "name": "Weakest Subject",
+      "expression": "MINX(TOPN(1, FILTER(VALUES(Subject[Subject]), NOT ISBLANK([Average Mark])), [Average Mark], ASC), Subject[Subject])"
+     },
+     {
+      "name": "First of the Class",
+      "expression": "VAR P = SUMMARIZE(Mark, Pupil[Pupil]) RETURN CONCATENATEX(TOPN(1, FILTER(P, NOT ISBLANK(Pupil[Pupil])), ROUND([General Average], 2)), Pupil[Pupil], \", \", Pupil[Pupil])"
+     },
+     {
+      "name": "Marks Given",
+      "expression": "COUNT(Mark[Mark])"
+     }
+    ]
+   },
+   {
+    "name": "Band",
+    "columns": [
+     {
+      "name": "Band",
+      "dataType": "string",
+      "sourceColumn": "[Band]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "From",
+      "dataType": "int64",
+      "sourceColumn": "[From]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "To",
+      "dataType": "int64",
+      "sourceColumn": "[To]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Band",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Band\", STRING, \"From\", INTEGER, \"To\", INTEGER, {{\"0 to 8\", 0, 8}, {\"8 to 10\", 8, 10}, {\"10 to 14\", 10, 14}, {\"14 and more\", 14, 21}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Mark_Day",
+    "fromTable": "Mark",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Mark_Pupil Code",
+    "fromTable": "Mark",
+    "fromColumn": "Pupil Code",
+    "toTable": "Pupil",
+    "toColumn": "Pupil Code"
+   },
+   {
+    "name": "Mark_Subject Code",
+    "fromTable": "Mark",
+    "fromColumn": "Subject Code",
+    "toTable": "Subject",
+    "toColumn": "Subject Code"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

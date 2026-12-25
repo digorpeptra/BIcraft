@@ -16,8 +16,9 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::builtin_visuals::Built;
 use crate::params::{allow, str_param};
+use crate::refs::is_value_field;
 use crate::report::{page_at_mut, page_index, parts, visual_index};
-use crate::visual_project::{API_VERSION, Project};
+use crate::visual_project::{BuiltinProject, Project};
 
 #[path = "bvis_box.rs"]
 mod box_plot;
@@ -56,6 +57,8 @@ pub enum PropKind {
     Color,
     /// One of the texts (an `enumeration` property: a drop-down list).
     Enum(&'static [&'static str]),
+    /// A text, at most 200 characters.
+    Text,
 }
 
 /// The Style card's options every visual has (BIcraft's look, docs/formats/visual-look.md),
@@ -197,7 +200,12 @@ pub(crate) const DIRECTION_ITEMS: &[(&str, &str)] = &[
 
 /// The gridline styles and the legend's places with their display names.
 const LINE_ITEMS: &[(&str, &str)] = &[("solid", "Solid"), ("dashed", "Dashed"), ("dotted", "Dotted")];
-const PLACE_ITEMS: &[(&str, &str)] = &[("Top", "Top"), ("Bottom", "Bottom")];
+pub(crate) const PLACE_ITEMS: &[(&str, &str)] = &[
+    ("Top", "Top"),
+    ("Bottom", "Bottom"),
+    ("Left", "Left"),
+    ("Right", "Right"),
+];
 
 /// The display name of a value of a drop-down list.
 fn enum_display(v: &str) -> &'static str {
@@ -341,6 +349,7 @@ pub(crate) fn objects_of<'a>(list: impl Iterator<Item = &'a Prop>) -> Map<String
             PropKind::Num { int: true, .. } => json!({"integer": true}),
             PropKind::Num { .. } => json!({"numeric": true}),
             PropKind::Bool => json!({"bool": true}),
+            PropKind::Text => json!({"text": true}),
             PropKind::Color => json!({"fill": {"solid": {"color": true}}}),
             PropKind::Enum(list) => json!({"enumeration": list
                 .iter()
@@ -392,39 +401,17 @@ fn sources(d: &Def) -> BTreeMap<String, String> {
 
 /// The visual as a project in memory.
 fn project(d: &Def) -> Result<Project, String> {
-    let pbiviz = json!({
-        "visual": {
-            "name": d.name,
-            "displayName": d.display_name,
-            "guid": d.guid,
-            "visualClassName": "Visual",
-            "version": d.version,
-            "description": d.description,
-            "supportUrl": "",
-            "gitHubUrl": "",
-        },
-        "apiVersion": API_VERSION,
-        "author": {"name": "BIcraft", "email": ""},
-    });
-    let mut caps = capabilities(d);
-    let string_resources = crate::visual_runtime::localize(&mut caps)?;
-    Ok(Project {
-        folder: std::path::PathBuf::new(),
-        pbiviz,
-        guid: d.guid.into(),
-        display_name: d.display_name.into(),
-        version: d.version.into(),
-        class_name: "Visual".into(),
-        api_version: API_VERSION.into(),
-        capabilities: caps,
+    BuiltinProject {
+        name: d.name,
+        guid: d.guid,
+        display_name: d.display_name,
+        version: d.version,
+        description: d.description,
+        capabilities: capabilities(d),
         css: format!("{CSS}{}", crate::visual_runtime::CSS),
-        icon: Some(crate::builtin_visuals::icon_png(d.guid)?),
         sources: sources(d),
-        entry: "src/visual.ts".into(),
-        string_resources,
-        externals: Vec::new(),
-        warnings: Vec::new(),
-    })
+    }
+    .project()
 }
 
 /// A visual's package, built once per process.
@@ -493,7 +480,7 @@ pub fn layout_script(kind: &str) -> Result<String, String> {
     files.insert(
         "src/golden.ts".to_string(),
         format!(
-            "export {{ layout }} from \"./{kind}\";\nexport {{ dataFromJson, turn }} from \"./common\";\nexport {{ inkOf }} from \"./runtime/contrast\";\n"
+            "export {{ layout }} from \"./{kind}\";\nexport {{ dataFromJson, layoutSaid, turn }} from \"./common\";\nexport {{ inkOf }} from \"./runtime/contrast\";\n"
         ),
     );
     crate::visual_runtime::add_sources(&mut files);
@@ -544,9 +531,36 @@ pub const ROW_COLORS: &[(&str, &str, &str)] = &[
     ("waterfall", "colors", "decrease"),
     ("scatter", "markers", "color"),
     ("mekko", "colors", "default"),
+    ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
 ];
+
+/// The colour properties a measure may set for the whole visual, evaluated once without its
+/// grouping (the format pane's `fx` on a mark that is no data row: a total, the one gauge), by
+/// visual kind: (kind, object, property). The rule sits in the entry without a selector.
+const WHOLE_COLORS: &[(&str, &str, &str)] = &[
+    ("waterfall", "colors", "total"),
+    ("waterfall", "colors", "subtotal"),
+    ("gauge", "colors", "value"),
+    ("gauge", "colors", "good"),
+    ("gauge", "colors", "bad"),
+];
+
+/// Whether a measure may set colour `object.property` of a visual of kind `kind` as a whole.
+pub(crate) fn is_whole_color(kind: &str, object: &str, property: &str) -> bool {
+    WHOLE_COLORS.contains(&(kind, object, property))
+}
+
+/// The colours of `v`, of kind `kind`, that a measure sets for the whole visual: (object,
+/// property, measure).
+pub(crate) fn whole_color_measures(kind: &str, v: &Visual) -> Vec<(&'static str, &'static str, FieldRef)> {
+    WHOLE_COLORS
+        .iter()
+        .filter(|(k, ..)| *k == kind)
+        .filter_map(|(_, o, p)| Some((*o, *p, color_measure(v, o, p, &|sel| sel.is_none())?)))
+        .collect()
+}
 
 /// The colour properties a measure may set row by row on a visual of type `visual_type` (one of
 /// these visuals or of BIcraft's chart pack): (object, property).
@@ -578,16 +592,31 @@ pub fn row_colors(d: &Def) -> impl Iterator<Item = (&'static str, &'static str)>
 
 /// The measure that sets colour `object.property` row by row: in the entry with the wildcard
 /// selector (as Desktop writes a rule the format pane declares so) or without a selector.
+/// A colour a measure may also set for the whole visual ([`WHOLE_COLORS`]) is set row by row
+/// only in the first.
 pub(crate) fn row_color_measure(v: &Visual, object: &str, property: &str) -> Option<FieldRef> {
+    let kind = v.visual_type.as_deref().and_then(crate::chart_pack::def_of_type);
+    let whole = kind.is_some_and(|d| is_whole_color(d.kind, object, property));
+    color_measure(v, object, property, &|sel| match sel {
+        None => !whole,
+        Some(s) => s.get("data").is_some_and(wildcard),
+    })
+}
+
+/// The measure of colour `object.property` in the first entry whose selector (`None`: it has
+/// none) `at` accepts.
+fn color_measure(
+    v: &Visual,
+    object: &str,
+    property: &str,
+    at: &dyn Fn(Option<&Value>) -> bool,
+) -> Option<FieldRef> {
     v.visual_extra
         .get("objects")?
         .get(object)?
         .as_array()?
         .iter()
-        .filter(|e| {
-            let sel = e.get("selector");
-            sel.is_none_or(Value::is_null) || sel.and_then(|s| s.get("data")).is_some_and(wildcard)
-        })
+        .filter(|e| at(e.get("selector").filter(|s| !s.is_null())))
         .find_map(|e| {
             let expr = e
                 .get("properties")?
@@ -679,10 +708,6 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
     }
 }
 
-fn is_value_field(f: &FieldRef) -> bool {
-    matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
-}
-
 pub(crate) fn field_label(f: &FieldRef) -> String {
     match f {
         FieldRef::Column { table, column } => format!("{table}[{column}]"),
@@ -764,6 +789,11 @@ fn option_value(d: &Def, object: &str, property: &str, v: &Value) -> Result<Valu
             .as_bool()
             .map(crate::rich::bool_lit)
             .ok_or_else(|| format!("{at}: true or false")),
+        PropKind::Text => v
+            .as_str()
+            .filter(|s| s.chars().count() <= 200 && !s.chars().any(char::is_control))
+            .map(crate::rich::text_lit)
+            .ok_or_else(|| format!("{at}: a text of at most 200 characters")),
         PropKind::Color => {
             let c = v
                 .as_str()

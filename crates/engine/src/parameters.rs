@@ -15,6 +15,7 @@
 //! nothing changes when any part fails.
 
 use bicraft_dax::ast::Expr;
+use bicraft_daxlang::{column_ref, number_literal, quote_table, text_literal};
 use bicraft_model::{Column, DataType, Measure, Partition, SemanticModel, Table};
 use bicraft_report::{FieldRef, Page};
 use serde_json::{Value, json};
@@ -39,30 +40,6 @@ const WHAT_IF_SLICER: (f64, f64) = (240.0, 100.0);
 const FIELDS_SLICER: (f64, f64) = (200.0, 180.0);
 /// The data types of a what-if parameter (Desktop's Whole number, Decimal number, Fixed decimal).
 pub(crate) const WHAT_IF_TYPES: &[&str] = &["whole", "decimal", "fixed"];
-
-/// A table name as DAX, always quoted (`'Sales'`).
-fn quoted(table: &str) -> String {
-    format!("'{}'", table.replace('\'', "''"))
-}
-
-/// A column or measure reference as DAX: `'Sales'[Amount]`.
-fn qualified(table: &str, name: &str) -> String {
-    format!("{}[{}]", quoted(table), name.replace(']', "]]"))
-}
-
-/// A DAX string literal.
-fn dax_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-/// A number as DAX writes it (no exponent).
-fn dax_number(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 {
-        format!("{x:.0}")
-    } else {
-        format!("{x}")
-    }
-}
 
 /// A `json` extended property `{type, name, value}`.
 fn extended_property(value: Value) -> Value {
@@ -281,20 +258,20 @@ pub(crate) fn what_if(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let series = format!(
         "GENERATESERIES({}, {}, {})",
-        dax_number(min),
-        dax_number(max),
-        dax_number(increment)
+        number_literal(min),
+        number_literal(max),
+        number_literal(increment)
     );
-    let column_ref = qualified(&name, &name);
+    let column_ref = column_ref(&name, &name);
     let value = match default {
-        Some(d) => format!("SELECTEDVALUE({column_ref}, {})", dax_number(d)),
+        Some(d) => format!("SELECTEDVALUE({column_ref}, {})", number_literal(d)),
         None => format!("SELECTEDVALUE({column_ref})"),
     };
     atomic(s, |s| {
         let mut out = apply(s, &json!({}), |m| {
             check_free(m, &name, Some(&measure))?;
             let mut edit = Edit::new(json!({}));
-            edit.check(format!("calculated table {}", quoted(&name)), &series, None);
+            edit.check(format!("calculated table {}", quote_table(&name)), &series, None);
             edit.check(format!("measure [{measure}]"), &value, Some(&name));
             let mut column = Column {
                 name: name.clone(),
@@ -432,7 +409,7 @@ pub(crate) fn fields(s: &mut Session, p: &Value) -> Result<Value, String> {
                 FieldRef::Measure { table, measure } => (table, measure),
                 _ => (&name, &name),
             };
-            format!("({}, NAMEOF({}), {i})", dax_string(label), qualified(t, n))
+            format!("({}, NAMEOF({}), {i})", text_literal(label), column_ref(t, n))
         })
         .collect();
     let expression = format!("{{\n    {}\n}}", tuples.join(",\n    "));
@@ -442,7 +419,11 @@ pub(crate) fn fields(s: &mut Session, p: &Value) -> Result<Value, String> {
         let out = apply(s, &json!({}), |m| {
             check_free(m, &name, None)?;
             let mut edit = Edit::new(json!({}));
-            edit.check(format!("calculated table {}", quoted(&name)), &expression, None);
+            edit.check(
+                format!("calculated table {}", quote_table(&name)),
+                &expression,
+                None,
+            );
             let col = |n: &str, source: &str, dt: DataType, hidden: bool| {
                 let mut c = Column {
                     name: n.to_string(),
@@ -493,7 +474,7 @@ pub(crate) fn fields(s: &mut Session, p: &Value) -> Result<Value, String> {
             "fields": rows.iter().map(|(label, f)| json!({"label": label, "field": field_text(f)})).collect::<Vec<_>>(),
         });
         if let Some(pi) = page {
-            result["slicer"] = add_slicer(s, pi, &qualified(&name, &name), FIELDS_SLICER, None)?;
+            result["slicer"] = add_slicer(s, pi, &column_ref(&name, &name), FIELDS_SLICER, None)?;
         }
         if let (Some(o), Some(r)) = (result.as_object_mut(), out.as_object()) {
             for k in ["warnings", "diagnostics"] {
@@ -624,7 +605,17 @@ fn grouped_by<'t>(t: &'t Table, fields: &str) -> Option<&'t Column> {
 /// The field parameter that table `table` is, when it is one whose expression is the tuple
 /// table Desktop writes (`{("Label", NAMEOF(field), order), …}`); `None` otherwise.
 pub(crate) fn field_param(m: &SemanticModel, table: &str) -> Option<FieldParam> {
-    let t = m.table(table)?;
+    field_param_of(m, m.table(table)?)
+}
+
+/// The model's field parameters. Asked after every command: a table that is none costs a look at
+/// its columns, not a search of the model by name.
+pub(crate) fn field_params(m: &SemanticModel) -> impl Iterator<Item = FieldParam> + '_ {
+    m.tables.iter().filter_map(|t| field_param_of(m, t))
+}
+
+/// [`field_param`] of `t`, a table of `m`.
+fn field_param_of(m: &SemanticModel, t: &Table) -> Option<FieldParam> {
     let fields = t.columns.iter().find(|c| is_fields_column(c))?;
     let display = grouped_by(t, &fields.name)?;
     let expression = t
@@ -704,14 +695,14 @@ fn nameof_field(m: &SemanticModel, e: &Expr) -> Option<(FieldRef, String)> {
                 table: t.name.clone(),
                 column: c.name.clone(),
             };
-            return Some((field, qualified(&t.name, &c.name)));
+            return Some((field, column_ref(&t.name, &c.name)));
         }
         if let Some(x) = t.measure(name) {
             let field = FieldRef::Measure {
                 table: t.name.clone(),
                 measure: x.name.clone(),
             };
-            return Some((field, qualified(&t.name, &x.name)));
+            return Some((field, column_ref(&t.name, &x.name)));
         }
         return None;
     }
@@ -724,6 +715,6 @@ fn nameof_field(m: &SemanticModel, e: &Expr) -> Option<(FieldRef, String)> {
             table: t.name.clone(),
             measure: x.name.clone(),
         },
-        qualified(&t.name, &x.name),
+        column_ref(&t.name, &x.name),
     ))
 }

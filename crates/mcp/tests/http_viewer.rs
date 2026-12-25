@@ -6,28 +6,37 @@
 //! logs without model data, the server's caps on DAX timeouts and batches, pages drawn in high
 //! contrast for a view, and the viewer turned off.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 #[path = "http_viewer/access.rs"]
 mod access;
+#[path = "http_viewer/editors.rs"]
+mod editors;
 #[path = "http_viewer/embed.rs"]
 mod embed;
 #[path = "http_viewer/kept.rs"]
 mod kept;
+#[path = "http_viewer/rights.rs"]
+mod rights;
+#[path = "http_viewer/signed_out.rs"]
+mod signed_out;
+#[path = "http_viewer/table.rs"]
+mod table;
+#[path = "http_viewer/told.rs"]
+mod told;
+#[path = "http_viewer/unseen.rs"]
+mod unseen;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
 use bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
 use bicraft_mcp::{HttpConfig, HttpServer};
 use bicraft_mcp::{LogFormat, LogSink};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 
@@ -353,6 +362,9 @@ fn a_views_page_is_drawn_in_high_contrast() {
     );
     assert_eq!(png.status, 200, "{}", png.text());
     assert_eq!(png.header("content-type").as_deref(), Some("image/png"));
+    // the browser keeps it, a cache between them does not
+    let kept = png.header("cache-control").unwrap_or_default();
+    assert!(kept.contains("private") && !kept.contains("public"), "{kept}");
     // another identity gets neither the drawing nor the view
     let other = request(
         a,
@@ -953,7 +965,14 @@ fn events_logs_and_metrics_carry_no_model_data() {
         "{metrics}"
     );
     assert!(metrics.contains("bicraft_viewer_pages_total 1"), "{metrics}");
-    std::thread::sleep(Duration::from_millis(200));
+    // (a request is logged once it is answered)
+    for _ in 0..1000 {
+        let logged = |view: &str| lines.lock().unwrap().iter().any(|l| l.contains(view));
+        if logged(r#""view":"interact""#) && logged(r#""view":"state""#) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let lines = lines.lock().unwrap().clone();
     let views: Vec<&String> = lines.iter().filter(|l| l.contains(r#""route":"view""#)).collect();
     assert!(
@@ -1184,6 +1203,106 @@ fn fetch_export(addr: SocketAddr, auth: &str, p: &Page, url: &str) -> Response {
         &headers,
         b"",
     )
+}
+
+/// The page a reader sees comes without waiting for the others, which the next state brings with the
+/// checks, as the page's event stream asks for it.
+#[test]
+fn the_page_shown_comes_before_the_others() {
+    let t = tokens();
+    let dir = workspace("viewer-first");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let ed = bearer(&t.editor);
+    let (_, card_name) = shop(a, &t.editor);
+    run(a, &t.editor, "page.add", json!({"display_name": "Second"}));
+    let added = run(
+        a,
+        &t.editor,
+        "visual.add",
+        json!({"page": "Second", "visual_type": "card", "x": 10, "y": 10, "width": 200, "height": 100,
+               "fields": [{"role": "Values", "field": "Min(Sales[Amount])"}]}),
+    );
+    let other = added["visual"].as_str().unwrap().to_string();
+    let p = page(a, &ed);
+    let turn = |to: &str| {
+        let r = interact(a, &ed, &p, &json!({"action": "page", "page": to}));
+        assert_eq!(r.status, 200, "{}", r.text());
+    };
+    turn("Main");
+    let first = state(a, &ed, &p);
+    assert_eq!(card_value(&first, &card_name), json!(155));
+    assert!(card_value(&first, &other).is_null(), "{other} was waited for");
+    let next = state(a, &ed, &p);
+    assert_eq!(card_value(&next, &card_name), json!(155));
+    assert!(!card_value(&next, &other).is_null());
+    assert!(
+        next["validation"].get("pending").is_none(),
+        "{}",
+        next["validation"]
+    );
+    // turned to, that page is the one shown
+    turn("Second");
+    assert_eq!(card_value(&state(a, &ed, &p), &other), card_value(&next, &other));
+}
+
+/// Readers behind one proxy: their pages' event streams, open as long as the pages are, leave its
+/// address the connections their requests need.
+#[test]
+fn open_pages_leave_their_address_its_connections() {
+    let t = tokens();
+    let dir = workspace("viewer-streams");
+    let server = start(
+        &dir,
+        HttpConfig {
+            max_connections_per_ip: Some(3),
+            ..config(&t)
+        },
+    );
+    let a = server.addr();
+    let rd = bearer(&t.reader);
+    let (_, card_name) = shop(a, &t.editor);
+    let pages: Vec<Page> = (0..6).map(|_| page(a, &rd)).collect();
+    let streams: Vec<TcpStream> = pages
+        .iter()
+        .map(|p| {
+            let mut s = TcpStream::connect(a).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let path = format!("/w/a/view/api/events?v={}", p.vid);
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{rd}\r\n").as_bytes())
+                .unwrap();
+            let mut head = [0u8; 12];
+            s.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200");
+            s
+        })
+        .collect();
+    assert_eq!(card(a, &rd, &pages[0], &card_name), json!(155));
+    drop(streams);
+}
+
+/// A reader's export stays offered whatever the others export meanwhile.
+#[test]
+fn an_export_waits_for_its_reader_while_others_export() {
+    let t = tokens();
+    let dir = workspace("viewer-exports");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let (rd, rd2) = (bearer(&t.reader), bearer(&t.reader2));
+    let (_, card_name) = shop(a, &t.editor);
+    let export = json!({"action": "export_data", "page": "Main", "visual": card_name, "format": "csv"});
+    let ask = |auth: &str, p: &Page| {
+        let r = interact(a, auth, p, &export);
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["result"]["download"].as_str().unwrap().to_string()
+    };
+    let (p, other) = (page(a, &rd), page(a, &rd2));
+    let mine = ask(&rd, &p);
+    let theirs: Vec<String> = (0..12).map(|_| ask(&rd2, &other)).collect();
+    assert_eq!(fetch_export(a, &rd, &p, &mine).status, 200);
+    // the other view keeps its last ones
+    assert_eq!(fetch_export(a, &rd2, &other, &theirs[11]).status, 200);
+    assert_eq!(fetch_export(a, &rd2, &other, &theirs[0]).status, 404);
 }
 
 /// The files of workspace `a`, by relative path, with their sizes.
@@ -1998,6 +2117,96 @@ fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
     });
 }
 
+/// Readers behind a query that holds the only place: one waits, the next is refused at once and told to
+/// come back, and one who leaves gives its place in line up; nothing is evaluated for it.
+#[test]
+fn a_full_line_refuses_and_a_reader_who_leaves_makes_room() {
+    // minutes of evaluation: it ends when its client leaves
+    const LONG: &str = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), \
+                        SUMX(GENERATESERIES(1, 100000), [Value])))";
+    let dir = workspace("viewer-line");
+    let logged: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&logged);
+    let server = start(
+        &dir,
+        HttpConfig {
+            max_concurrent_reads: 1,
+            max_waiting_reads: 1,
+            log_format: LogFormat::Json,
+            log_sink: Some(LogSink(Arc::new(move |l: &str| {
+                sink.lock().unwrap().push(l.to_string());
+            }))),
+            ..HttpConfig::default()
+        },
+    );
+    let a = server.addr();
+    ok(a, "", "open_file", json!({"path": "model.bim"}));
+    let (p, q) = (page(a, ""), page(a, ""));
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // sends a request and leaves its connection open
+    let ask = |head: String| {
+        let mut s = TcpStream::connect(a).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        s
+    };
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "evaluate_dax_query", "arguments": {"query": LONG, "timeout_ms": 600_000},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": HTTP_PROTOCOL_VERSION,
+                  "io.modelcontextprotocol/clientCapabilities": {}}}})
+    .to_string();
+    let long = ask(format!(
+        "POST /w/a/mcp HTTP/1.1\r\nHost: {a}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: {HTTP_PROTOCOL_VERSION}\r\n\
+         Mcp-Method: tools/call\r\nMcp-Name: evaluate_dax_query\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    let shows = |what: &str| server.metrics_text().contains(&format!("\n{what}"));
+    until("the long query never ran", &|| {
+        shows("bicraft_concurrent_reads 1")
+    });
+    let get = |p: &Page| {
+        format!(
+            "GET /w/a/view/api/state?v={} HTTP/1.1\r\nHost: {a}\r\n\r\n",
+            p.vid
+        )
+    };
+    let state_of = |p: &Page| request(a, "GET", &format!("/w/a/view/api/state?v={}", p.vid), "", b"");
+    let first = ask(get(&p));
+    until("the first never waited", &|| {
+        shows("bicraft_viewer_reads_waiting 1")
+    });
+    // the line holds one: whoever comes next is refused
+    let r = state_of(&q);
+    assert_eq!(r.status, 503);
+    assert!(r.header("retry-after").is_some());
+    assert!(r.text().contains("too many readers"), "{}", r.text());
+    // the first leaves: its place is free, nothing was evaluated for it, and the next one waits
+    drop(first);
+    until("the reader who left kept its place", &|| {
+        shows("bicraft_viewer_reads_waiting 0")
+    });
+    until("its request ended otherwise", &|| {
+        let log = logged.lock().unwrap();
+        log.iter()
+            .any(|l| l.contains("cancelled") && l.contains("\"state\""))
+    });
+    std::thread::scope(|sc| {
+        let next = sc.spawn(|| state_of(&q));
+        until("the next never waited", &|| {
+            shows("bicraft_viewer_reads_waiting 1")
+        });
+        // the long query ends when its client leaves
+        drop(long);
+        assert_eq!(next.join().unwrap().status, 200);
+    });
+}
+
 /// `bicraft_viewer_snapshots_total`: (built, kept).
 fn snapshots(server: &HttpServer) -> (u64, u64) {
     let text = server.metrics_text();
@@ -2205,7 +2414,17 @@ fn model_roles_hold_for_readers_and_view_as_only_narrows() {
     let t = tokens();
     let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
     let dir = workspace("viewer-model-roles");
-    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let server = start(
+        &dir,
+        HttpConfig {
+            log_sink: Some(bicraft_mcp::LogSink(Arc::new(move |l: &str| {
+                sink.lock().unwrap().push(l.to_string())
+            }))),
+            ..roles_config(&t, &rme, &rg)
+        },
+    );
     let a = server.addr();
     let card_name = roles_shop(a, &t.editor);
     let (ed, re, rw) = (bearer(&t.editor), bearer(&t.reader), bearer(&t.reader2));
@@ -2263,9 +2482,27 @@ fn model_roles_hold_for_readers_and_view_as_only_narrows() {
 
     // a role the model does not have: nothing shown, with the reason
     let pg = page(a, &bearer(&rg));
-    let data = visual_data(a, &bearer(&rg), &pg, &card_name);
-    assert!(data["rows"].is_null(), "{data}");
-    assert!(data.to_string().contains("Ghost"), "{data}");
+    let snap = state(a, &bearer(&rg), &pg);
+    let why = &snap["view"]["roles_refused"];
+    assert!(why.as_str().is_some_and(|w| w.contains("Ghost")), "{why}");
+    // said once, over a report without its pages: no visual, so none says it
+    assert_eq!(snap["report"]["pages"], json!([]), "{snap}");
+    assert_eq!(
+        snap.to_string().matches("Ghost").count(),
+        2,
+        "the roles and why: {snap}"
+    );
+    assert!(state(a, &re, &pe)["view"].get("roles_refused").is_none());
+    let told = |role: &str| {
+        let lines = lines.lock().unwrap();
+        let held = format!("held to model role `{role}` are shown nothing");
+        lines.iter().any(|l| l.contains(&held))
+    };
+    assert!(told("Ghost") && !told("East"), "{:?}", lines.lock().unwrap());
+    // and as soon as the file is opened, before any reader comes
+    lines.lock().unwrap().clear();
+    run(a, &t.editor, "file.open", json!({"path": "roles.pbip"}));
+    assert!(told("Ghost") && !told("East"), "{:?}", lines.lock().unwrap());
     let r = call(
         a,
         &rg,
@@ -2325,8 +2562,9 @@ fn model_roles_named_on_the_command_line_hold_for_their_readers() {
         assert_eq!(request(a, "GET", "/w/a/files/", &auth, b"").status, 403);
     }
     let auth = bearer(&ghost);
-    let data = visual_data(a, &auth, &page(a, &auth), &card_name);
-    assert!(data["rows"].is_null(), "{data}");
+    let snap = state(a, &auth, &page(a, &auth));
+    assert!(snap["view"]["roles_refused"].is_string(), "{snap}");
+    assert_eq!(snap["report"]["pages"], json!([]), "{snap}");
     let r = call(
         a,
         &ghost,
@@ -2858,6 +3096,8 @@ fn model_roles_hide_hidden_names_in_bookmarks_queries_and_calculated_tables() {
             "page.filter",
             json!({"page": "Main", "field": "Sales[Email]", "not_in": ["zz"]}),
         ),
+        // (a bookmark holds the page shown)
+        ("page.set_active", json!({"page": "Main"})),
         ("bookmark.capture", json!({"display_name": "Mailing"})),
         ("page.clear_filters", json!({"page": "Main"})),
         // a chart drilling from the region to the hidden column

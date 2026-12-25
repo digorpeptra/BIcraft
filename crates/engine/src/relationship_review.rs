@@ -349,6 +349,14 @@ pub(crate) fn review(s: &Session, r: Review<'_>) -> (Relationship, Verdict) {
             if unread && let Ok(Some(res)) = unique(s, &table, &column) {
                 if from_side {
                     v.from_unique = Some(res.is_ok());
+                    if res.is_ok()
+                        && let Some(f) = v.errors.iter_mut().find(|f| f.code == "not_unique")
+                    {
+                        f.message.push_str(&format!(
+                            "; {} has unique values: swap `from` and `to`",
+                            dax_column(&table, &column)
+                        ));
+                    }
                 } else {
                     v.to_unique = Some(res.is_ok());
                 }
@@ -452,10 +460,10 @@ pub(crate) fn resolve_column(m: &SemanticModel, text: &str) -> Result<(String, S
     let (table, column) = parse_column_ref(text)?;
     let t = m
         .table(&table)
-        .ok_or_else(|| format!("no table named `{table}`"))?;
+        .ok_or_else(|| crate::not_found::table(m, &table))?;
     let c = t
         .column(&column)
-        .ok_or_else(|| format!("table `{}` has no column `{column}`", t.name))?;
+        .ok_or_else(|| crate::not_found::column(t, &column))?;
     Ok((t.name.clone(), c.name.clone()))
 }
 

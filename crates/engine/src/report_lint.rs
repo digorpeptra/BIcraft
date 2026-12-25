@@ -17,6 +17,10 @@
 //! visual interactions naming a visual that is not on the page, and field parameters whose
 //! `NAMEOF` names an object the model lacks.
 
+use bicraft_daxlang::{column_ref, quote_table};
+use std::collections::HashSet;
+
+use bicraft_dax::ModelIndex;
 use bicraft_dax::ast::Expr;
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Report, Visual};
@@ -121,6 +125,7 @@ fn rule_of_kind(kind: &str) -> &'static str {
 /// Model names, for resolving and suggesting.
 struct Names<'a> {
     m: &'a SemanticModel,
+    ix: ModelIndex<'a>,
 }
 
 /// What a reference misses: its table, or its member on an existing table.
@@ -138,17 +143,26 @@ enum Missing {
 }
 
 impl<'a> Names<'a> {
+    fn new(m: &'a SemanticModel) -> Self {
+        Names {
+            m,
+            ix: ModelIndex::new(m),
+        }
+    }
+
     /// `None` when `r` resolves (as `model.usage` resolves it), else what is missing.
     fn missing(&self, r: &ReportRef) -> Option<Missing> {
         match r {
             ReportRef::Column { table, name } | ReportRef::Measure { table, name } => {
                 let measure_anywhere =
-                    matches!(r, ReportRef::Measure { .. }) && self.m.measure(name).is_some();
-                match self.m.table(table) {
+                    matches!(r, ReportRef::Measure { .. }) && self.ix.measure(name).is_some();
+                match self.ix.table(table) {
                     None if measure_anywhere => None,
                     None => Some(Missing::Table(table.clone())),
                     Some(t) => {
-                        let found = t.column(name).is_some() || t.measure(name).is_some() || measure_anywhere;
+                        let found = measure_anywhere
+                            || self.ix.column(table, name).is_some()
+                            || self.ix.table_measure(table, name).is_some();
                         (!found).then(|| Missing::Member {
                             table: t.name.clone(),
                             name: name.clone(),
@@ -161,7 +175,7 @@ impl<'a> Names<'a> {
                 hierarchy,
                 level,
             } => {
-                let Some(t) = self.m.table(table) else {
+                let Some(t) = self.ix.table(table) else {
                     return Some(Missing::Table(table.clone()));
                 };
                 let named = (table.clone(), hierarchy.clone(), level.clone());
@@ -189,12 +203,12 @@ impl<'a> Names<'a> {
                     .map(|c| c.name.as_str())
                     .chain(t.measures.iter().map(|x| x.name.as_str()));
                 if let Some(n) = near(name, members) {
-                    return Some(qualified(&t.name, n));
+                    return Some(column_ref(&t.name, n));
                 }
                 self.m.tables.iter().find_map(|o| {
                     o.column(name)
-                        .map(|c| qualified(&o.name, &c.name))
-                        .or_else(|| o.measure(name).map(|x| qualified(&o.name, &x.name)))
+                        .map(|c| column_ref(&o.name, &c.name))
+                        .or_else(|| o.measure(name).map(|x| column_ref(&o.name, &x.name)))
                 })
             }
             Missing::Level {
@@ -274,7 +288,7 @@ impl<'a> Names<'a> {
             }
         };
         let text = match missing {
-            Missing::Table(_) => qualified(
+            Missing::Table(_) => column_ref(
                 &self
                     .m
                     .tables
@@ -335,17 +349,9 @@ pub(crate) fn near<'b>(word: &str, candidates: impl Iterator<Item = &'b str> + C
     hits.next().is_none().then_some(first)
 }
 
-fn quote_table(t: &str) -> String {
-    format!("'{}'", t.replace('\'', "''"))
-}
-
-fn qualified(t: &str, n: &str) -> String {
-    format!("{}[{}]", quote_table(t), n.replace(']', "]]"))
-}
-
 fn ref_text(r: &ReportRef) -> String {
     match r {
-        ReportRef::Column { table, name } | ReportRef::Measure { table, name } => qualified(table, name),
+        ReportRef::Column { table, name } | ReportRef::Measure { table, name } => column_ref(table, name),
         ReportRef::Level {
             table,
             hierarchy,
@@ -503,7 +509,7 @@ fn fix_for(r: &Report, rr: &ReportRef, kind: &str, loc: &Map<String, Value>) -> 
         "bookmark" => {
             let f = report_fix::FieldName::parse(&field()?).ok()?;
             let name = s("bookmark")?;
-            let mut doc = r.bookmarks.iter().find(|b| b.name == name)?.document.clone();
+            let mut doc = Value::clone(&r.bookmarks.iter().find(|b| b.name == name)?.document);
             report_fix::strip_bookmark(&mut doc, &f)
                 .clean()
                 .then(|| remove("bookmark", json!({"bookmark": name})))?
@@ -580,8 +586,8 @@ fn fix_for(r: &Report, rr: &ReportRef, kind: &str, loc: &Map<String, Value>) -> 
 
 /// Missing model objects anywhere in the report.
 fn missing_refs(m: &SemanticModel, r: &Report, out: &mut Vec<Value>) {
-    let names = Names { m };
-    let mut seen: Vec<(String, Value, String)> = Vec::new();
+    let names = Names::new(m);
+    let mut seen: HashSet<(&str, String, String)> = HashSet::new();
     report_refs("open", r, &mut |rr, usage| {
         let Some(missing) = names.missing(&rr) else {
             return;
@@ -602,11 +608,9 @@ fn missing_refs(m: &SemanticModel, r: &Report, out: &mut Vec<Value>) {
         }
         let rule_id = rule_of_kind(&kind);
         let object = ref_text(&rr);
-        let key = (rule_id.to_string(), Value::Object(loc.clone()), object.clone());
-        if seen.contains(&key) {
+        if !seen.insert((rule_id, Value::Object(loc.clone()).to_string(), object.clone())) {
             return;
         }
-        seen.push(key);
         let what = match &missing {
             Missing::Table(t) => format!("the model has no table {}", quote_table(t)),
             Missing::Member { table, name } => {
@@ -843,6 +847,7 @@ fn nameof_refs<'e>(e: &'e Expr, depth: usize, out: &mut Vec<(&'e Option<String>,
 
 /// Field parameters listing a field the model lacks.
 fn field_parameters(m: &SemanticModel, out: &mut Vec<Value>) {
+    let mut names: Option<Names<'_>> = None;
     for t in &m.tables {
         if !t.columns.iter().any(crate::parameters::is_fields_column) {
             continue;
@@ -864,7 +869,7 @@ fn field_parameters(m: &SemanticModel, out: &mut Vec<Value>) {
             Expr::TableCtor { rows, .. } => rows.len(),
             _ => 0,
         };
-        let names = Names { m };
+        let names = names.get_or_insert_with(|| Names::new(m));
         for (table, name) in refs {
             let rr = match table {
                 Some(tb) => ReportRef::Column {
@@ -887,7 +892,7 @@ fn field_parameters(m: &SemanticModel, out: &mut Vec<Value>) {
                 continue;
             };
             let object = match table {
-                Some(tb) => qualified(tb, name),
+                Some(tb) => column_ref(tb, name),
                 None => format!("[{name}]"),
             };
             let suggestion = match (&missing, table) {

@@ -1,0 +1,10 @@
+Our own synthetic data and questions, no one else's content.
+
+A folder for each of twelve businesses: its raw files (.csv, dirty on purpose), its model (.bim, loaded by
+Power Query from those files; @FOLDER@ stands for their place) and its questions (.json): their words, the
+measure in DAX, the question written a second time in SQL over the raw files, and the values DuckDB (MIT
+licence, a development tool here: neither linked nor shipped) gives for every cell, blanks and totals included.
+
+Made from fixed seeds by `python oracles/businesses/make.py` with the Python package duckdb 2.0.1.
+A row is [number of grouping columns the cell has, its members..., value]. Do not edit by hand.
+Read by crates/engine/tests/model/businesses_tests.rs.

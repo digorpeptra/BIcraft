@@ -214,190 +214,188 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut view: Option<String> = None;
 
     // The buttons sit at the pane's foot, in a bottom panel so a short window never clips them.
-    egui::Panel::bottom("bicraft-bookmarks-actions")
-        .frame(egui::Frame::NONE)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if reading {
-                    let one = primary_row.filter(|r| !r.group);
-                    let label = l.t("View bookmark", "Afficher le signet");
-                    let can = crate::panes::need(Ok(()), one.is_some(), pick);
-                    if widgets::small_button(ui, Icon::Play, label, can.is_ok(), false)
-                        .why_state(l, &can)
-                        .clicked()
-                        && let Some(row) = one
-                    {
-                        view = Some(row.name.clone());
-                    }
-                    return;
-                }
-                if widgets::small_button(
-                    ui,
-                    Icon::Pin,
-                    l.t("Add bookmark", "Ajouter un signet"),
-                    can_capture,
-                    false,
-                )
-                .why_state(l, &capture)
-                .clicked()
-                {
-                    let name = default_name(app, l.t("Bookmark", "Signet"));
-                    act = Some(("bookmark.capture", json!({"display_name": name})));
-                }
-                let one = primary_row.filter(|r| !r.group);
-                let need = crate::panes::need;
-                let can = need(ribbon::state(app, "bookmark.apply"), one.is_some(), pick);
-                if widgets::small_button(
-                    ui,
-                    Icon::Play,
-                    l.t("View bookmark", "Afficher le signet"),
-                    can.is_ok(),
-                    false,
-                )
-                .why_state(l, &can)
-                .clicked()
-                    && let Some(row) = one
-                {
-                    act = Some(("bookmark.apply", json!({"bookmark": row.name})));
-                }
-                let can = need(ribbon::state(app, "bookmark.update"), one.is_some(), pick);
-                if widgets::small_button(
-                    ui,
-                    Icon::Reload,
-                    l.t("Update bookmark", "Mettre à jour le signet"),
-                    can.is_ok(),
-                    false,
-                )
-                .why_state(l, &can)
-                .clicked()
-                    && let Some(row) = one
-                {
-                    act = Some(("bookmark.update", json!({"bookmark": row.name})));
-                }
-                let can = if is_group {
-                    ribbon::state(app, "bookmark.rename_group")
-                } else {
-                    need(edit.clone(), is_entry, pick)
-                };
-                if widgets::small_button(ui, Icon::Edit, l.t("Rename", "Renommer"), can.is_ok(), false)
-                    .why_state(l, &can)
-                    .clicked()
-                    && let Some(row) = primary_row
-                {
-                    app.bookmarks.renaming = Some((row.name.clone(), row.label.clone()));
-                    app.bookmarks.focus = true;
-                }
-                let can = need(edit.clone(), primary_row.is_some(), pick);
-                if widgets::small_button(ui, Icon::Delete, l.t("Delete", "Supprimer"), can.is_ok(), false)
-                    .why_state(l, &can)
-                    .clicked()
-                    && let Some(row) = primary_row
-                {
-                    act = Some(("bookmark.remove", json!({"bookmark": row.name})));
-                }
-            });
+    widgets::pane_foot(ui, "bicraft-bookmarks-actions", |ui| {
+        ui.horizontal_wrapped(|ui| {
             if reading {
+                let one = primary_row.filter(|r| !r.group);
+                let label = l.t("View bookmark", "Afficher le signet");
+                let can = crate::panes::need(Ok(()), one.is_some(), pick);
+                if widgets::small_button(ui, Icon::Play, label, can.is_ok(), false)
+                    .why_state(l, &can)
+                    .clicked()
+                    && let Some(row) = one
+                {
+                    view = Some(row.name.clone());
+                }
                 return;
             }
-            ui.horizontal_wrapped(|ui| {
-                let listed: Vec<String> = selection
-                    .iter()
-                    .filter(|n| !rows.iter().any(|r| &r.name == *n && r.group))
-                    .cloned()
-                    .collect();
-                let can = crate::panes::need(capture.clone(), !listed.is_empty(), pick);
-                if widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), can.is_ok(), false)
-                    .why_state(l, &can)
-                    .clicked()
-                {
-                    let name = default_name(app, l.t("Bookmark group", "Groupe de signets"));
-                    act = Some((
-                        "bookmark.group",
-                        json!({"bookmarks": listed, "display_name": name}),
-                    ));
-                }
-                let can = crate::panes::need(edit.clone(), is_group, pick_group);
-                if widgets::small_button(ui, Icon::Ungroup, l.t("Ungroup", "Dissocier"), can.is_ok(), false)
-                    .why_state(l, &can)
-                    .clicked()
-                    && let Some(row) = primary_row
-                {
-                    act = Some(("bookmark.ungroup", json!({"group": row.name})));
-                }
-                // Move the primary row one place among its siblings (its group's bookmarks, or
-                // the report's list).
-                let siblings: Vec<&Row> = primary_row
-                    .map(|row| rows.iter().filter(|r| r.parent == row.parent).collect::<Vec<_>>())
-                    .unwrap_or_default();
-                let at = primary_row.and_then(|row| siblings.iter().position(|r| r.name == row.name));
-                let mut step = |dir: i64, ui: &mut Ui| {
-                    let (Some(row), Some(at)) = (primary_row, at) else {
-                        return;
-                    };
-                    let target = at as i64 + dir;
-                    if target < 0 || target as usize >= siblings.len() {
-                        return;
-                    }
-                    if widgets::icon_toggle(
-                        ui,
-                        if dir < 0 {
-                            Icon::ChevronUp
-                        } else {
-                            Icon::ChevronDown
-                        },
-                        if dir < 0 {
-                            l.t("Move up", "Monter")
-                        } else {
-                            l.t("Move down", "Descendre")
-                        },
-                        can_edit,
-                        false,
-                    )
-                    .why_state(l, &edit)
-                    .clicked()
-                    {
-                        act = Some(("bookmark.set", json!({"bookmark": row.name, "index": target})));
-                    }
-                };
-                step(-1, ui);
-                step(1, ui);
-            });
-            // Desktop's three checkboxes, for the bookmark selected.
-            if let Some(row) = primary_row.filter(|r| !r.group && can_edit) {
-                ui.horizontal_wrapped(|ui| {
-                    let mut data = row.data;
-                    if ui
-                        .checkbox(&mut data, l.t("Data", "Données"))
-                        .on_hover_text(l.t("Apply the bookmark's filters", "Appliquer les filtres du signet"))
-                        .changed()
-                    {
-                        act = Some(("bookmark.set", json!({"bookmark": row.name, "data": data})));
-                    }
-                    let mut display = row.display;
-                    if ui
-                        .checkbox(&mut display, l.t("Display", "Affichage"))
-                        .on_hover_text(l.t(
-                            "Apply the bookmark's hidden visuals",
-                            "Appliquer les visuels masqués du signet",
-                        ))
-                        .changed()
-                    {
-                        act = Some(("bookmark.set", json!({"bookmark": row.name, "display": display})));
-                    }
-                    let mut current_page = row.current_page;
-                    if ui
-                        .checkbox(&mut current_page, l.t("Current page", "Page active"))
-                        .on_hover_text(l.t("Go to the bookmark's page", "Aller à la page du signet"))
-                        .changed()
-                    {
-                        act = Some((
-                            "bookmark.set",
-                            json!({"bookmark": row.name, "current_page": current_page}),
-                        ));
-                    }
-                });
+            if widgets::small_button(
+                ui,
+                Icon::Pin,
+                l.t("Add bookmark", "Ajouter un signet"),
+                can_capture,
+                false,
+            )
+            .why_state(l, &capture)
+            .clicked()
+            {
+                let name = default_name(app, l.t("Bookmark", "Signet"));
+                act = Some(("bookmark.capture", json!({"display_name": name})));
+            }
+            let one = primary_row.filter(|r| !r.group);
+            let need = crate::panes::need;
+            let can = need(ribbon::state(app, "bookmark.apply"), one.is_some(), pick);
+            if widgets::small_button(
+                ui,
+                Icon::Play,
+                l.t("View bookmark", "Afficher le signet"),
+                can.is_ok(),
+                false,
+            )
+            .why_state(l, &can)
+            .clicked()
+                && let Some(row) = one
+            {
+                act = Some(("bookmark.apply", json!({"bookmark": row.name})));
+            }
+            let can = need(ribbon::state(app, "bookmark.update"), one.is_some(), pick);
+            if widgets::small_button(
+                ui,
+                Icon::Reload,
+                l.t("Update bookmark", "Mettre à jour le signet"),
+                can.is_ok(),
+                false,
+            )
+            .why_state(l, &can)
+            .clicked()
+                && let Some(row) = one
+            {
+                act = Some(("bookmark.update", json!({"bookmark": row.name})));
+            }
+            let can = if is_group {
+                ribbon::state(app, "bookmark.rename_group")
+            } else {
+                need(edit.clone(), is_entry, pick)
+            };
+            if widgets::small_button(ui, Icon::Edit, l.t("Rename", "Renommer"), can.is_ok(), false)
+                .why_state(l, &can)
+                .clicked()
+                && let Some(row) = primary_row
+            {
+                app.bookmarks.renaming = Some((row.name.clone(), row.label.clone()));
+                app.bookmarks.focus = true;
+            }
+            let can = need(edit.clone(), primary_row.is_some(), pick);
+            if widgets::small_button(ui, Icon::Delete, l.t("Delete", "Supprimer"), can.is_ok(), false)
+                .why_state(l, &can)
+                .clicked()
+                && let Some(row) = primary_row
+            {
+                act = Some(("bookmark.remove", json!({"bookmark": row.name})));
             }
         });
+        if reading {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let listed: Vec<String> = selection
+                .iter()
+                .filter(|n| !rows.iter().any(|r| &r.name == *n && r.group))
+                .cloned()
+                .collect();
+            let can = crate::panes::need(capture.clone(), !listed.is_empty(), pick);
+            if widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), can.is_ok(), false)
+                .why_state(l, &can)
+                .clicked()
+            {
+                let name = default_name(app, l.t("Bookmark group", "Groupe de signets"));
+                act = Some((
+                    "bookmark.group",
+                    json!({"bookmarks": listed, "display_name": name}),
+                ));
+            }
+            let can = crate::panes::need(edit.clone(), is_group, pick_group);
+            if widgets::small_button(ui, Icon::Ungroup, l.t("Ungroup", "Dissocier"), can.is_ok(), false)
+                .why_state(l, &can)
+                .clicked()
+                && let Some(row) = primary_row
+            {
+                act = Some(("bookmark.ungroup", json!({"group": row.name})));
+            }
+            // Move the primary row one place among its siblings (its group's bookmarks, or
+            // the report's list).
+            let siblings: Vec<&Row> = primary_row
+                .map(|row| rows.iter().filter(|r| r.parent == row.parent).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let at = primary_row.and_then(|row| siblings.iter().position(|r| r.name == row.name));
+            let mut step = |dir: i64, ui: &mut Ui| {
+                let (Some(row), Some(at)) = (primary_row, at) else {
+                    return;
+                };
+                let target = at as i64 + dir;
+                if target < 0 || target as usize >= siblings.len() {
+                    return;
+                }
+                if widgets::icon_toggle(
+                    ui,
+                    if dir < 0 {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    if dir < 0 {
+                        l.t("Move up", "Monter")
+                    } else {
+                        l.t("Move down", "Descendre")
+                    },
+                    can_edit,
+                    false,
+                )
+                .why_state(l, &edit)
+                .clicked()
+                {
+                    act = Some(("bookmark.set", json!({"bookmark": row.name, "index": target})));
+                }
+            };
+            step(-1, ui);
+            step(1, ui);
+        });
+        // Desktop's three checkboxes, for the bookmark selected.
+        if let Some(row) = primary_row.filter(|r| !r.group && can_edit) {
+            ui.horizontal_wrapped(|ui| {
+                let mut data = row.data;
+                if ui
+                    .checkbox(&mut data, l.t("Data", "Données"))
+                    .on_hover_text(l.t("Apply the bookmark's filters", "Appliquer les filtres du signet"))
+                    .changed()
+                {
+                    act = Some(("bookmark.set", json!({"bookmark": row.name, "data": data})));
+                }
+                let mut display = row.display;
+                if ui
+                    .checkbox(&mut display, l.t("Display", "Affichage"))
+                    .on_hover_text(l.t(
+                        "Apply the bookmark's hidden visuals",
+                        "Appliquer les visuels masqués du signet",
+                    ))
+                    .changed()
+                {
+                    act = Some(("bookmark.set", json!({"bookmark": row.name, "display": display})));
+                }
+                let mut current_page = row.current_page;
+                if ui
+                    .checkbox(&mut current_page, l.t("Current page", "Page active"))
+                    .on_hover_text(l.t("Go to the bookmark's page", "Aller à la page du signet"))
+                    .changed()
+                {
+                    act = Some((
+                        "bookmark.set",
+                        json!({"bookmark": row.name, "current_page": current_page}),
+                    ));
+                }
+            });
+        }
+    });
 
     // a row's right-click menu (not in the reading views, whose pane only views)
     let menu = (!reading).then(|| MenuCtx {

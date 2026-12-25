@@ -10,7 +10,9 @@
 //!
 //! Role: decode column
 
-use crate::column::{Conv, Leaf, Target, decimal_bytes, int96, page_phys, time, to_millis, uuid};
+use std::sync::Arc;
+
+use crate::column::{Conv, Leaf, Target, decimal_bytes, half, int96, page_phys, time, to_millis, uuid};
 use crate::encoding::{self as enc, Cur, Phys, PhysType};
 use crate::{Budget, Error, Result, Value};
 
@@ -82,11 +84,77 @@ impl Validity {
     }
 
     /// Adds a page's rows: `n` that hold a value, or those `levels` describes.
-    fn push_page(&mut self, levels: Option<&[u32]>, n: usize) {
+    fn push_page(&mut self, levels: Option<&Self>, n: usize) {
         match levels {
             None => self.push_valid(n),
-            Some(levels) => levels.iter().for_each(|l| self.push(*l == 1)),
+            Some(levels) => {
+                let mut left = levels.rows;
+                for word in &levels.bits {
+                    self.push_bits(*word, left.min(64));
+                    left = left.saturating_sub(64);
+                }
+            }
         }
+    }
+
+    /// Adds `n` rows (at most 64), those of the bits set of `word` holding a value; `word` has none past
+    /// them.
+    pub(crate) fn push_bits(&mut self, word: u64, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let shift = self.rows % 64;
+        if shift == 0 {
+            self.bits.push(word);
+        } else {
+            if let Some(last) = self.bits.last_mut() {
+                *last |= word << shift;
+            }
+            if shift + n > 64 {
+                self.bits.push(word >> (64 - shift));
+            }
+        }
+        self.rows = self.rows.saturating_add(n);
+        self.nulls = self
+            .nulls
+            .saturating_add(n.saturating_sub(word.count_ones() as usize));
+    }
+
+    /// Whether each row holds a value.
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = bool> + ExactSizeIterator {
+        (0..self.rows).map(|row| self.bits.get(row / 64).is_some_and(|w| w >> (row % 64) & 1 == 1))
+    }
+
+    /// Whether each of the rows of a word holds a value, 64 rows a word, the lowest bit first; the last one
+    /// may have fewer rows.
+    pub fn words(&self) -> &[u64] {
+        &self.bits
+    }
+
+    /// Forgets the first `rows` rows: how many of them held a value.
+    fn skip(&mut self, rows: usize) -> usize {
+        let left = self.rows.saturating_sub(rows);
+        let held = self.rows.saturating_sub(self.nulls);
+        if self.nulls == 0 {
+            *self = Self::all(left);
+        } else {
+            let (first, shift) = (rows / 64, rows % 64);
+            let word = |at: usize| self.bits.get(at).copied().unwrap_or(0);
+            let mut kept = Self::default();
+            for k in 0..left.div_ceil(64) {
+                let n = left.saturating_sub(k * 64).min(64);
+                let mut bits = word(first + k) >> shift;
+                if shift > 0 {
+                    bits |= word(first + k + 1) << (64 - shift);
+                }
+                if n < 64 {
+                    bits &= (1 << n) - 1;
+                }
+                kept.push_bits(bits, n);
+            }
+            *self = kept;
+        }
+        held.saturating_sub(self.rows.saturating_sub(self.nulls))
     }
 
     /// Keeps the first `rows` rows.
@@ -111,12 +179,85 @@ impl Validity {
     }
 }
 
+/// Texts one after the other in a buffer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Texts {
+    text: String,
+    /// Where each ends in `text`, after a 0 once there is one.
+    ends: Vec<usize>,
+}
+
+impl Texts {
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.ends.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The text at `place`.
+    pub fn get(&self, place: usize) -> Option<&str> {
+        let to = *self.ends.get(place.checked_add(1)?)?;
+        self.text.get(*self.ends.get(place)?..to)
+    }
+
+    /// The length of the text at `place`, 0 when there is none.
+    fn len_at(&self, place: usize) -> usize {
+        self.size(place).unwrap_or(0)
+    }
+
+    /// The length of the text at `place`.
+    #[inline(always)]
+    fn size(&self, place: usize) -> Option<usize> {
+        let to = *self.ends.get(place.checked_add(1)?)?;
+        Some(to.saturating_sub(*self.ends.get(place)?))
+    }
+
+    /// Adds the text of `bytes`, what is not UTF-8 in it replaced ([`String::from_utf8_lossy`]).
+    fn push(&mut self, bytes: &[u8]) {
+        match std::str::from_utf8(bytes) {
+            Ok(t) => self.text.push_str(t),
+            Err(_) => self.text.push_str(&String::from_utf8_lossy(bytes)),
+        }
+        if self.ends.is_empty() {
+            self.ends.push(0);
+        }
+        self.ends.push(self.text.len());
+    }
+
+    /// Adds the texts of a buffer, each between two of the `offsets` that follow one another.
+    fn push_all(&mut self, offsets: &[u32], bytes: Vec<u8>) -> Result<()> {
+        let whole = String::from_utf8(bytes);
+        if let Ok(text) = &whole
+            && offsets.iter().all(|at| text.is_char_boundary(*at as usize))
+        {
+            let base = self.text.len();
+            self.text.push_str(text);
+            if self.ends.is_empty() {
+                self.ends.push(0);
+            }
+            let ends = offsets.iter().skip(1);
+            self.ends
+                .extend(ends.map(|end| base.saturating_add(*end as usize)));
+            return Ok(());
+        }
+        let bytes = whole.map_or_else(std::string::FromUtf8Error::into_bytes, String::into_bytes);
+        for place in 0..offsets.len().saturating_sub(1) {
+            let value = plain_at(offsets, &bytes, place);
+            self.push(value.ok_or_else(|| bad("a text value out of its buffer"))?);
+        }
+        Ok(())
+    }
+}
+
 /// A text column's rows: a dictionary and one code per row, or the rows' bytes in one buffer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextValues {
     /// A dictionary decoded once and one code per row into it; a blank row's code is 0.
     Dictionary {
-        entries: Vec<String>,
+        entries: Arc<Texts>,
         codes: Vec<u32>,
         valid: Validity,
     },
@@ -129,9 +270,64 @@ pub enum TextValues {
         bytes: Vec<u8>,
         valid: Validity,
     },
+    /// The texts of the rows that hold one, as the file's pages have them: each after [`GAP`] bytes that
+    /// are no part of it, `ends` saying where each ends in `bytes`. A text of up to 127 bytes comes after
+    /// ASCII bytes, and so does a longer one: a buffer whose texts are UTF-8 is UTF-8 whole, each text
+    /// starting and ending where a character does. `tags`: what the function given makes of each one's bytes.
+    /// Only a reader given such a function has this form ([`crate::Reader::tag_texts`]);
+    /// [`TextValues::without_gaps`] puts it in the one above.
+    Pages {
+        ends: Vec<u32>,
+        tags: Vec<u32>,
+        bytes: Vec<u8>,
+        valid: Validity,
+    },
+}
+
+/// What a reader makes of the bytes of each text ([`crate::Reader::tag_texts`]), such as a hash.
+pub type Tag = fn(&[u8]) -> u32;
+
+/// The bytes before each text of [`TextValues::Pages`]: where a page has its length.
+pub const GAP: usize = 4;
+
+/// The texts of [`TextValues::Pages`], one after the other: a buffer of them and an offset a row, the end
+/// of a blank row's empty text being that of the one before it.
+fn close_up(ends: &[u32], bytes: &[u8], valid: &Validity) -> Result<(Vec<u32>, Vec<u8>)> {
+    let outside = || bad("a text value out of its buffer");
+    let mut offsets = Vec::with_capacity(valid.rows().saturating_add(1));
+    offsets.push(0);
+    let mut out = Vec::with_capacity(bytes.len().saturating_sub(ends.len().saturating_mul(GAP)));
+    let (mut from, mut ends) = (0usize, ends.iter());
+    for held in valid.iter() {
+        if held {
+            let to = *ends.next().ok_or_else(outside)? as usize;
+            let text = bytes.get(from.saturating_add(GAP)..to);
+            out.extend_from_slice(text.ok_or_else(outside)?);
+            from = to;
+        }
+        // (no longer than `bytes`, which are counted in 32 bits)
+        offsets.push(u32::try_from(out.len()).map_err(|_| outside())?);
+    }
+    Ok((offsets, out))
 }
 
 impl TextValues {
+    /// The same texts with none held as the pages have them ([`TextValues::Pages`]).
+    pub fn without_gaps(self) -> Result<Self> {
+        let TextValues::Pages {
+            ends, bytes, valid, ..
+        } = self
+        else {
+            return Ok(self);
+        };
+        let (offsets, bytes) = close_up(&ends, &bytes, &valid)?;
+        Ok(TextValues::Plain {
+            offsets,
+            bytes,
+            valid,
+        })
+    }
+
     /// The rows described.
     pub fn rows(&self) -> usize {
         self.validity().rows()
@@ -140,7 +336,9 @@ impl TextValues {
     /// Which rows hold a value.
     pub fn validity(&self) -> &Validity {
         match self {
-            TextValues::Dictionary { valid, .. } | TextValues::Plain { valid, .. } => valid,
+            TextValues::Dictionary { valid, .. }
+            | TextValues::Plain { valid, .. }
+            | TextValues::Pages { valid, .. } => valid,
         }
     }
 }
@@ -195,7 +393,7 @@ pub enum ColumnValues {
         valid: Validity,
     },
     /// Rows given by their codes ([`crate::Reader::read_group_coded`] only): 0 for a blank row, else
-    /// one more than the place of its value in `entries`, integers, doubles, decimals or dates
+    /// one more than the place of its value in `entries`, integers, doubles, decimals, dates or times
     /// without a blank, in the order the rows first use them (then any no row uses).
     Coded {
         entries: Box<ColumnValues>,
@@ -228,6 +426,14 @@ impl ColumnValues {
             },
             ColumnValues::Date { days, .. } => ColumnValues::Date {
                 days: decoded(&days, &codes),
+                valid,
+            },
+            ColumnValues::Time { millis, .. } => ColumnValues::Time {
+                millis: decoded(&millis, &codes),
+                valid,
+            },
+            ColumnValues::Timestamp { millis, .. } => ColumnValues::Timestamp {
+                millis: decoded(&millis, &codes),
                 valid,
             },
             ColumnValues::Decimal { unscaled, scale, .. } => ColumnValues::Decimal {
@@ -333,7 +539,7 @@ impl ColumnValues {
                     } else {
                         None
                     };
-                    out.push(text.map_or(Value::Null, |s| Value::Text(s.clone())));
+                    out.push(text.map_or(Value::Null, |s| Value::Text(s.to_string())));
                 }
             }
             ColumnValues::Text(TextValues::Plain {
@@ -351,6 +557,13 @@ impl ColumnValues {
                         None => Value::Null,
                     });
                 }
+            }
+            ColumnValues::Text(pages @ TextValues::Pages { .. }) => {
+                return match pages.clone().without_gaps() {
+                    Ok(texts) => ColumnValues::Text(texts).to_values(),
+                    // (the decode makes none whose texts are out of their buffer)
+                    Err(_) => vec![Value::Null; rows],
+                };
             }
             ColumnValues::Bytes { values, valid } => {
                 for_each(values, valid, rows, |v| Value::Bytes(v.clone()), &mut out);
@@ -382,16 +595,16 @@ fn for_each<T>(
 }
 
 /// Row `row` of a plain text buffer: the bytes the file holds for it.
-fn plain_at<'a>(offsets: &[u32], bytes: &'a [u8], row: usize) -> Option<&'a [u8]> {
+pub fn plain_at<'a>(offsets: &[u32], bytes: &'a [u8], row: usize) -> Option<&'a [u8]> {
     let start = usize::try_from(*offsets.get(row)?).ok()?;
     let end = usize::try_from(*offsets.get(row.checked_add(1)?)?).ok()?;
     bytes.get(start..end)
 }
 
-/// A column chunk's dictionary: text entries (held by the builder), the column's own values where
+/// A column chunk's dictionary: text entries, the column's own values where
 /// each entry has one, or the physical values.
 pub(crate) enum Dict {
-    Text,
+    Text(Arc<Texts>),
     Ints(Vec<i64>),
     Doubles(Vec<f64>),
     Days(Vec<i32>),
@@ -408,13 +621,22 @@ const ROWS_PER_ENTRY: usize = 32;
 
 /// A text column's buffers while a chunk is decoded.
 struct TextBuffers {
-    /// The dictionary's entries, once its page has been read.
-    entries: Option<Vec<String>>,
-    /// One code per row (when a dictionary page was read).
+    /// The dictionary's entries, from the first page of indices on, then the plain values of the pages
+    /// after it.
+    entries: Option<Arc<Texts>>,
+    /// One code per row (once there are entries).
     codes: Vec<u32>,
     /// The end of each plain value; the first entry is 0.
     offsets: Vec<u32>,
     bytes: Vec<u8>,
+    /// The bytes plain pages may still bring, about.
+    expected: usize,
+    /// Every page so far was plain, and its texts are kept as they are in it ([`TextValues::Pages`]):
+    /// `offsets` then has the end of each text, after a 0, and none for a blank row.
+    gaps: bool,
+    /// What is made of each text kept so, and with what.
+    tags: Vec<u32>,
+    tag: Option<Tag>,
 }
 
 impl TextBuffers {
@@ -424,27 +646,86 @@ impl TextBuffers {
             codes: Vec::new(),
             offsets: vec![0],
             bytes: Vec::new(),
+            expected: 0,
+            gaps: false,
+            tags: Vec::new(),
+            tag: None,
         }
     }
 
-    /// Turns the plain values read before the dictionary page into entries from `base` on (the
-    /// specification puts the dictionary page first; a file that does not is still read).
-    fn plain_to_entries(&mut self, base: usize) -> Result<Vec<String>> {
-        let rows = self.offsets.len().saturating_sub(1);
-        let mut entries = Vec::with_capacity(rows);
-        for row in 0..rows {
+    /// Puts the texts kept as the pages have them one after the other, an offset for each row.
+    fn close_up(&mut self, valid: &Validity) -> Result<()> {
+        if std::mem::take(&mut self.gaps) {
+            let ends = self.offsets.get(1..).unwrap_or_default();
+            (self.offsets, self.bytes) = close_up(ends, &self.bytes, valid)?;
+            self.tags = Vec::new();
+        }
+        Ok(())
+    }
+
+    /// Keeps the `n` texts of a plain page as they are in it; `false`, with nothing done, when they are
+    /// too many bytes to be kept so.
+    fn keep_page(&mut self, cur: &mut Cur, n: usize, budget: &mut Budget) -> Result<bool> {
+        let base = self.bytes.len();
+        let Some(tag) = self.tag else { return Ok(false) };
+        if u32::try_from(base.saturating_add(cur.left())).is_err() {
+            return Ok(false);
+        }
+        let page = cur.buf.get(cur.pos..).unwrap_or_default();
+        let truncated = || bad("a page's values are truncated");
+        let (mut at, mut longest) = (0usize, 0usize);
+        // (a page that says more texts than it has lengths for is refused below)
+        self.offsets.reserve(n.min(page.len() / GAP));
+        self.tags.reserve(n.min(page.len() / GAP));
+        for _ in 0..n {
+            let (len, rest) = page
+                .get(at..)
+                .and_then(<[u8]>::split_first_chunk::<GAP>)
+                .ok_or_else(truncated)?;
+            let len = u32::from_le_bytes(*len) as usize;
+            // (while the page is near the processor)
+            self.tags.push(tag(rest.get(..len).ok_or_else(truncated)?));
+            at = at.saturating_add(GAP).saturating_add(len);
+            longest = longest.max(len);
+            // (it fits: the end of the page does)
+            self.offsets.push((base + at) as u32);
+        }
+        budget.check_value(longest)?;
+        budget.charge(at.saturating_sub(n.saturating_mul(GAP)))?;
+        self.bytes.extend_from_slice(cur.take(at)?);
+        if longest > 127 {
+            // a length whose bytes are not all ASCII
+            let ends = self.offsets.iter().rev().skip(1).take(n);
+            for from in ends {
+                let gap = self.bytes.get_mut(*from as usize..);
+                if let Some(gap) = gap.and_then(<[u8]>::first_chunk_mut::<GAP>) {
+                    *gap = [0; GAP];
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Goes on with codes into `dictionary`: the plain values read before it, if any, are entries after
+    /// its own.
+    fn start_entries(&mut self, dictionary: &Arc<Texts>, valid: &Validity) -> Result<()> {
+        self.close_up(valid)?;
+        let mut entries = Arc::clone(dictionary);
+        for row in 0..self.offsets.len().saturating_sub(1) {
+            if !valid.is_valid(row) {
+                self.codes.push(0);
+                continue;
+            }
             let b = plain_at(&self.offsets, &self.bytes, row)
                 .ok_or_else(|| bad("a text value out of its buffer"))?;
-            entries.push(String::from_utf8_lossy(b).into_owned());
-            let code = base
-                .checked_add(row)
-                .and_then(|c| u32::try_from(c).ok())
-                .ok_or_else(|| bad("too many text values"))?;
+            let code = u32::try_from(entries.len()).map_err(|_| bad("too many text values"))?;
+            Arc::make_mut(&mut entries).push(b);
             self.codes.push(code);
         }
         self.offsets = vec![0];
         self.bytes = Vec::new();
-        Ok(entries)
+        self.entries = Some(entries);
+        Ok(())
     }
 }
 
@@ -474,6 +755,27 @@ struct Codes {
 }
 
 impl Codes {
+    /// Keeps of the entries `used` those the rows have, in the order they first have them.
+    fn renumber<T: Copy>(&mut self, used: &mut Vec<T>) {
+        let mut places = vec![0u32; used.len()];
+        let mut kept: Vec<T> = Vec::new();
+        for code in self.rows.iter_mut().filter(|code| **code != 0) {
+            let at = (*code as usize).saturating_sub(1);
+            if let (Some(place), Some(v)) = (places.get_mut(at), used.get(at)) {
+                if *place == 0 {
+                    kept.push(*v);
+                    *place = kept.len() as u32;
+                }
+                *code = *place;
+            }
+        }
+        for place in self.places.iter_mut().filter(|place| **place != 0) {
+            let at = (*place as usize).saturating_sub(1);
+            *place = places.get(at).copied().unwrap_or(0);
+        }
+        *used = kept;
+    }
+
     /// A page's `nn` indices of `w` bits into `dict`; an entry met for the first time goes to
     /// `used`.
     fn page<T: Copy>(
@@ -483,7 +785,7 @@ impl Codes {
         nn: usize,
         dict: &[T],
         used: &mut Vec<T>,
-        levels: Option<&[u32]>,
+        levels: Option<&Validity>,
     ) -> Result<()> {
         let first = self.rows.len();
         let places = &mut self.places;
@@ -498,22 +800,20 @@ impl Codes {
         let Some(levels) = levels else {
             return Ok(());
         };
-        // the codes to their rows, the last first
-        self.rows.resize(first.saturating_add(levels.len()), 0);
+        if nn < levels.rows().saturating_sub(levels.nulls()) {
+            return Err(bad("fewer values than definition levels"));
+        }
+        // the codes to their rows, the last first; which rows are blank follows no pattern a processor can
+        // predict, so the code that may be a row's is read whether it is or not
+        self.rows.resize(first.saturating_add(levels.rows()), 0);
         let rows = self.rows.get_mut(first..).unwrap_or_default();
-        let mut left = nn;
+        let mut left = levels.rows().saturating_sub(levels.nulls());
         for (row, level) in levels.iter().enumerate().rev() {
-            let code = if *level == 1 {
-                left = left
-                    .checked_sub(1)
-                    .ok_or_else(|| bad("fewer values than definition levels"))?;
-                rows.get(left).copied().unwrap_or(0)
-            } else {
-                0
-            };
+            let code = rows.get(left.wrapping_sub(1)).copied().unwrap_or(0);
             if let Some(slot) = rows.get_mut(row) {
-                *slot = code;
+                *slot = code & u32::from(level).wrapping_neg();
             }
+            left = left.wrapping_sub(usize::from(level));
         }
         Ok(())
     }
@@ -539,14 +839,14 @@ impl AsTyped {
             Conv::Null => Buffers::Null,
             Conv::Bool => Buffers::Bool(Vec::new()),
             Conv::Int | Conv::UInt32 => Buffers::Int(Vec::with_capacity(rows)),
-            Conv::Float => Buffers::Double(Vec::with_capacity(rows)),
+            Conv::Float | Conv::Half => Buffers::Double(Vec::with_capacity(rows)),
             Conv::Decimal(_) | Conv::UInt64 => Buffers::Decimal {
-                unscaled: Vec::new(),
+                unscaled: Vec::with_capacity(rows),
                 wide: Vec::new(),
             },
             Conv::Date => Buffers::Date(Vec::with_capacity(rows)),
             Conv::Time(_) => Buffers::Time(Vec::new()),
-            Conv::Timestamp(_) | Conv::Int96 => Buffers::Timestamp(Vec::new()),
+            Conv::Timestamp(_) | Conv::Int96 => Buffers::Timestamp(Vec::with_capacity(rows)),
             Conv::Text | Conv::Uuid => Buffers::Text(TextBuffers::new()),
             Conv::Bytes => Buffers::Bytes(Vec::new()),
         };
@@ -562,9 +862,9 @@ impl AsTyped {
 
     /// Starts to keep codes, when the column may be given by them, its dictionary comes before
     /// its rows and is small beside them (each entry a load keeps is looked up once).
-    fn start_codes(&mut self, dict: &Dict) {
+    pub(crate) fn start_codes(&mut self, dict: &Dict) {
         let len = match dict {
-            Dict::Ints(d) if matches!(self.buffers, Buffers::Int(_)) => d.len(),
+            Dict::Ints(d) => d.len(),
             Dict::Doubles(d) => d.len(),
             Dict::Days(d) => d.len(),
             Dict::Decimals(d) => d.len(),
@@ -587,7 +887,7 @@ impl AsTyped {
             return;
         };
         match &mut self.buffers {
-            Buffers::Int(v) => *v = decoded(v, &rows),
+            Buffers::Int(v) | Buffers::Time(v) | Buffers::Timestamp(v) => *v = decoded(v, &rows),
             Buffers::Double(v) => *v = decoded(v, &rows),
             Buffers::Date(v) => *v = decoded(v, &rows),
             Buffers::Decimal { unscaled, .. } => *unscaled = decoded(unscaled, &rows),
@@ -598,6 +898,50 @@ impl AsTyped {
 
 impl Target for AsTyped {
     type Dict = Dict;
+    const PLAIN: bool = true;
+
+    fn plain_dictionary(
+        &mut self,
+        bytes: &[u8],
+        n: usize,
+        leaf: &Leaf,
+        budget: &mut Budget,
+    ) -> Result<Option<Dict>> {
+        let mut cur = Cur::new(bytes);
+        if self.conv == Conv::Text && self.phys == PhysType::ByteArray {
+            let (mut offsets, mut texts) = (vec![0], Vec::with_capacity(bytes.len()));
+            enc::plain_flat(self.phys, &mut cur, n, &mut offsets, &mut texts, budget)?;
+            let mut entries = Texts::default();
+            entries.push_all(&offsets, texts)?;
+            return self.text_dictionary(entries).map(Some);
+        }
+        let numbers = match self.conv {
+            Conv::Int | Conv::UInt32 | Conv::Date => true,
+            Conv::Float => matches!(self.phys, PhysType::Double | PhysType::Float),
+            Conv::Timestamp(_) => self.phys == PhysType::Int64,
+            Conv::Decimal(_) => matches!(
+                self.phys,
+                PhysType::Int32 | PhysType::Int64 | PhysType::Fixed(1..=16)
+            ),
+            _ => false,
+        };
+        if !numbers || n == 0 {
+            return Ok(None);
+        }
+        // the values of a page of them
+        let mut values = AsTyped::new(leaf, n.min(bytes.len()), false);
+        values.page(&mut cur, enc::PLAIN, None, n, None, budget)?;
+        let dict = match values.buffers {
+            Buffers::Int(v) | Buffers::Timestamp(v) => Dict::Ints(v),
+            Buffers::Double(v) => Dict::Doubles(v),
+            Buffers::Date(v) => Dict::Days(v),
+            Buffers::Decimal { unscaled, wide } if wide.is_empty() => Dict::Decimals(unscaled),
+            _ => return Ok(None),
+        };
+        self.start_codes(&dict);
+        Ok(Some(dict))
+    }
+
     fn len(&self) -> usize {
         self.valid.rows()
     }
@@ -609,21 +953,15 @@ impl Target for AsTyped {
                 let Phys::Bytes(v) = &phys else {
                     return Err(bad("values of another physical type"));
                 };
-                let mut entries = Vec::with_capacity(v.len());
+                let mut entries = Texts::default();
                 for b in v {
                     budget.value(b.len())?;
-                    entries.push(match self.conv {
-                        Conv::Uuid => uuid(b),
-                        _ => String::from_utf8_lossy(b).into_owned(),
-                    });
+                    match self.conv {
+                        Conv::Uuid => entries.push(uuid(b).as_bytes()),
+                        _ => entries.push(b),
+                    }
                 }
-                let Buffers::Text(t) = &mut self.buffers else {
-                    return Err(bad("a dictionary of another type"));
-                };
-                let prior = t.plain_to_entries(entries.len())?;
-                entries.extend(prior);
-                t.entries = Some(entries);
-                Ok(Dict::Text)
+                self.text_dictionary(entries)
             }
             Conv::Bytes => {
                 if let Phys::Bytes(v) = &phys {
@@ -639,12 +977,26 @@ impl Target for AsTyped {
                     Conv::Int | Conv::UInt32 => {
                         Dict::Ints(values.map(|i| int_at(&phys, i, conv)).collect::<Result<_>>()?)
                     }
-                    Conv::Timestamp(_) => Dict::Ints(
+                    Conv::Timestamp(_) | Conv::Int96 => Dict::Ints(
                         values
                             .map(|i| timestamp_at(&phys, i, conv))
                             .collect::<Result<_>>()?,
                     ),
-                    Conv::Float => Dict::Doubles(values.map(|i| float_at(&phys, i)).collect::<Result<_>>()?),
+                    Conv::Time(_) => {
+                        // a time out of its day is an error of the rows that use it
+                        match values.map(|i| time_at(&phys, i, conv)).collect::<Result<_>>() {
+                            Ok(values) => Dict::Ints(values),
+                            Err(_) => Dict::Phys(phys),
+                        }
+                    }
+                    Conv::UInt64 => Dict::Decimals(
+                        values
+                            .map(|i| Ok(i128::from(int_at(&phys, i, conv)? as u64)))
+                            .collect::<Result<_>>()?,
+                    ),
+                    Conv::Float | Conv::Half => {
+                        Dict::Doubles(values.map(|i| float_at(&phys, i)).collect::<Result<_>>()?)
+                    }
                     Conv::Date => Dict::Days(values.map(|i| day_at(&phys, i, conv)).collect::<Result<_>>()?),
                     Conv::Decimal(scale) => {
                         let exact = |i| match decimal_at(&phys, i, scale) {
@@ -670,12 +1022,12 @@ impl Target for AsTyped {
         &mut self,
         cur: &mut Cur,
         encoding: i32,
-        levels: Option<&[u32]>,
+        levels: Option<&Validity>,
         nn: usize,
         dict: Option<&Dict>,
         budget: &mut Budget,
     ) -> Result<()> {
-        let rows = levels.map_or(nn, <[u32]>::len);
+        let rows = levels.map_or(nn, Validity::rows);
         if nn == 0 {
             // no values: the `Value` decode reads nothing from such a page (not even a
             // dictionary page's bit width)
@@ -696,7 +1048,9 @@ impl Target for AsTyped {
             let w = u32::from(*cur.take(1)?.first().ok_or_else(|| bad("truncated"))?);
             if let Some(codes) = &mut self.codes {
                 match (&mut self.buffers, dict) {
-                    (Buffers::Int(used), Dict::Ints(d)) => codes.page(cur, w, nn, d, used, levels)?,
+                    (Buffers::Int(used) | Buffers::Time(used) | Buffers::Timestamp(used), Dict::Ints(d)) => {
+                        codes.page(cur, w, nn, d, used, levels)?;
+                    }
                     (Buffers::Double(used), Dict::Doubles(d)) => codes.page(cur, w, nn, d, used, levels)?,
                     (Buffers::Date(used), Dict::Days(d)) => codes.page(cur, w, nn, d, used, levels)?,
                     (Buffers::Decimal { unscaled, .. }, Dict::Decimals(d)) => {
@@ -709,7 +1063,9 @@ impl Target for AsTyped {
             }
             // the entries straight into the column where they are its values
             match (&mut self.buffers, dict) {
-                (Buffers::Int(out) | Buffers::Timestamp(out), Dict::Ints(d)) => entries(cur, w, nn, d, out)?,
+                (Buffers::Int(out) | Buffers::Time(out) | Buffers::Timestamp(out), Dict::Ints(d)) => {
+                    entries(cur, w, nn, d, out)?;
+                }
                 (Buffers::Double(out), Dict::Doubles(d)) => entries(cur, w, nn, d, out)?,
                 (Buffers::Date(out), Dict::Days(d)) => entries(cur, w, nn, d, out)?,
                 (Buffers::Decimal { unscaled, .. }, Dict::Decimals(d)) => entries(cur, w, nn, d, unscaled)?,
@@ -735,8 +1091,27 @@ impl Target for AsTyped {
                 (Buffers::Double(out), PhysType::Double, _) => {
                     enc::fixed_into(cur, nn, out, f64::from_le_bytes).map(|()| true)
                 }
+                (Buffers::Double(out), PhysType::Float, _) => {
+                    enc::fixed_into(cur, nn, out, |b| f64::from(f32::from_le_bytes(b))).map(|()| true)
+                }
                 (Buffers::Date(out), PhysType::Int32, _) => {
                     enc::fixed_into(cur, nn, out, i32::from_le_bytes).map(|()| true)
+                }
+                (Buffers::Timestamp(out), PhysType::Int64, Conv::Timestamp(unit)) => {
+                    let millis = |b| to_millis(i64::from_le_bytes(b), unit);
+                    enc::fixed_into(cur, nn, out, millis).map(|()| true)
+                }
+                (Buffers::Decimal { unscaled, .. }, PhysType::Int32, _) => {
+                    enc::fixed_into(cur, nn, unscaled, |b| i128::from(i32::from_le_bytes(b))).map(|()| true)
+                }
+                (Buffers::Decimal { unscaled, .. }, PhysType::Int64, Conv::UInt64) => {
+                    enc::fixed_into(cur, nn, unscaled, |b| i128::from(u64::from_le_bytes(b))).map(|()| true)
+                }
+                (Buffers::Decimal { unscaled, .. }, PhysType::Int64, _) => {
+                    enc::fixed_into(cur, nn, unscaled, |b| i128::from(i64::from_le_bytes(b))).map(|()| true)
+                }
+                (Buffers::Decimal { unscaled, .. }, PhysType::Fixed(len @ 0..=16), _) => {
+                    enc::big_endian_into(cur, len, nn, unscaled).map(|()| true)
                 }
                 _ => Ok(false),
             }?;
@@ -744,6 +1119,11 @@ impl Target for AsTyped {
                 self.valid.push_page(levels, nn);
                 return Ok(());
             }
+        }
+        if let Some(read) = self.packed_page(cur, encoding, nn) {
+            read?;
+            self.valid.push_page(levels, nn);
+            return Ok(());
         }
         match self.buffers {
             Buffers::Null => {
@@ -799,12 +1179,7 @@ impl Target for AsTyped {
             Buffers::Time(ref mut values) => {
                 let p = page_phys(cur, encoding, self.phys, nn, budget)?;
                 let conv = self.conv;
-                push_compact(values, &mut self.valid, levels, nn, |k, _| {
-                    let Value::Time(ms) = time(int_at(&p, k, conv)?, time_unit(conv)?)? else {
-                        return Err(bad("a time of another type"));
-                    };
-                    Ok(ms)
-                })
+                push_compact(values, &mut self.valid, levels, nn, |k, _| time_at(&p, k, conv))
             }
             Buffers::Timestamp(ref mut values) => {
                 let p = page_phys(cur, encoding, self.phys, nn, budget)?;
@@ -852,12 +1227,11 @@ impl Target for AsTyped {
             self.valid.truncate(rows);
             return;
         }
-        let mut defined = 0usize;
-        for row in rows..have {
-            if self.valid.is_valid(row) {
-                defined = defined.saturating_add(1);
-            }
-        }
+        let defined = if self.valid.nulls() == 0 {
+            have.saturating_sub(rows)
+        } else {
+            (rows..have).filter(|row| self.valid.is_valid(*row)).count()
+        };
         match &mut self.buffers {
             Buffers::Null => {}
             Buffers::Bool(v) => v.truncate(v.len().saturating_sub(defined)),
@@ -873,6 +1247,10 @@ impl Target for AsTyped {
             Buffers::Text(t) => {
                 if t.entries.is_some() {
                     t.codes.truncate(rows);
+                } else if t.gaps {
+                    t.offsets.truncate(t.offsets.len().saturating_sub(defined));
+                    t.tags.truncate(t.tags.len().saturating_sub(defined));
+                    t.bytes.truncate(t.offsets.last().map_or(0, |end| *end as usize));
                 } else if let Some(end) = t.offsets.get(rows).copied() {
                     t.bytes.truncate(end as usize);
                     t.offsets.truncate(rows + 1);
@@ -885,25 +1263,147 @@ impl Target for AsTyped {
 }
 
 impl AsTyped {
+    /// A dictionary of texts, which the rows read after it are given by.
+    fn text_dictionary(&mut self, entries: Texts) -> Result<Dict> {
+        let Buffers::Text(t) = &mut self.buffers else {
+            return Err(bad("a dictionary of another type"));
+        };
+        let entries = Arc::new(entries);
+        t.start_entries(&entries, &self.valid)?;
+        Ok(Dict::Text(entries))
+    }
+
+    /// The texts of plain pages are to be kept as they are, with what `tag` makes of each.
+    pub(crate) fn tag_texts(&mut self, tag: Tag) {
+        if let Buffers::Text(t) = &mut self.buffers {
+            (t.gaps, t.tag) = (true, Some(tag));
+        }
+    }
+
+    /// Makes room for the pages of a column of texts, of `bytes` bytes in all.
+    pub(crate) fn expect_bytes(&mut self, bytes: usize) {
+        if let Buffers::Text(t) = &mut self.buffers {
+            t.expected = bytes;
+        }
+    }
+
+    /// Forgets the first `rows` rows read; what their texts were charged goes back to `budget`.
+    pub(crate) fn skip(&mut self, rows: usize, budget: &mut Budget) {
+        let rows = rows.min(self.valid.rows());
+        let mut valid = std::mem::take(&mut self.valid);
+        let gone_valid = valid.clone();
+        let defined = valid.skip(rows);
+        if let Some(codes) = &mut self.codes {
+            codes.rows.drain(..rows);
+            // the entries in the order the rows left first use them
+            match &mut self.buffers {
+                Buffers::Int(v) | Buffers::Time(v) | Buffers::Timestamp(v) => codes.renumber(v),
+                Buffers::Double(v) => codes.renumber(v),
+                Buffers::Date(v) => codes.renumber(v),
+                Buffers::Decimal { unscaled, .. } => codes.renumber(unscaled),
+                _ => {}
+            }
+        } else {
+            match &mut self.buffers {
+                Buffers::Null => {}
+                Buffers::Bool(v) => drop(v.drain(..defined.min(v.len()))),
+                Buffers::Int(v) | Buffers::Time(v) | Buffers::Timestamp(v) => {
+                    drop(v.drain(..defined.min(v.len())));
+                }
+                Buffers::Double(v) => drop(v.drain(..defined.min(v.len()))),
+                Buffers::Date(v) => drop(v.drain(..defined.min(v.len()))),
+                Buffers::Decimal { unscaled, wide } => {
+                    unscaled.drain(..defined.min(unscaled.len()));
+                    let left = wide.iter().filter_map(|(row, x)| {
+                        let row = (*row as usize).checked_sub(rows)?;
+                        Some((u32::try_from(row).ok()?, *x))
+                    });
+                    *wide = left.collect();
+                }
+                Buffers::Text(t) => {
+                    let charged = match &t.entries {
+                        Some(entries) => {
+                            let gone = t.codes.drain(..rows.min(t.codes.len())).enumerate();
+                            gone.filter(|(row, _)| gone_valid.is_valid(*row))
+                                .map(|(_, code)| entries.len_at(code as usize))
+                                .fold(0, usize::saturating_add)
+                        }
+                        None => {
+                            // (one offset more than there are texts, or rows)
+                            let gone = if t.gaps { defined } else { rows };
+                            let first = t.offsets.get(gone).copied().unwrap_or(0);
+                            t.offsets.drain(..gone.min(t.offsets.len()));
+                            for end in &mut t.offsets {
+                                *end = end.saturating_sub(first);
+                            }
+                            t.bytes.drain(..t.bytes.len().min(first as usize));
+                            t.tags.drain(..gone.min(t.tags.len()));
+                            let gaps = if t.gaps { defined.saturating_mul(GAP) } else { 0 };
+                            (first as usize).saturating_sub(gaps)
+                        }
+                    };
+                    budget.refund(charged);
+                }
+                Buffers::Bytes(v) => {
+                    let gone = v.drain(..defined.min(v.len()));
+                    budget.refund(gone.map(|b| b.len()).fold(0, usize::saturating_add));
+                }
+            }
+        }
+        self.valid = valid;
+    }
+
+    /// The `nn` values of a page of whole numbers given by their differences, or of numbers whose
+    /// bytes are apart, straight into the column; `None` for another page.
+    fn packed_page(&mut self, cur: &mut Cur, encoding: i32, nn: usize) -> Option<Result<()>> {
+        let whole = |read: Result<usize>| match read {
+            Ok(n) if n == nn => Ok(()),
+            Ok(_) => Err(bad("a page holds another number of values than it says")),
+            Err(e) => Err(e),
+        };
+        let conv = self.conv;
+        Some(match (encoding, &mut self.buffers, self.phys) {
+            (enc::DELTA_BINARY_PACKED, Buffers::Int(out), PhysType::Int64) => {
+                whole(enc::delta_into(cur, nn, out, |v| v))
+            }
+            (enc::DELTA_BINARY_PACKED, Buffers::Int(out), PhysType::Int32) if conv == Conv::UInt32 => {
+                whole(enc::delta_into(cur, nn, out, |v| i64::from(v as u32)))
+            }
+            (enc::DELTA_BINARY_PACKED, Buffers::Int(out), PhysType::Int32) => {
+                whole(enc::delta_into(cur, nn, out, |v| i64::from(v as i32)))
+            }
+            (enc::DELTA_BINARY_PACKED, Buffers::Date(out), PhysType::Int32) => {
+                whole(enc::delta_into(cur, nn, out, |v| v as i32))
+            }
+            (enc::DELTA_BINARY_PACKED, Buffers::Timestamp(out), PhysType::Int64) => {
+                let Conv::Timestamp(unit) = conv else {
+                    return None;
+                };
+                whole(enc::delta_into(cur, nn, out, |v| to_millis(v, unit)))
+            }
+            (enc::BYTE_STREAM_SPLIT, Buffers::Double(out), PhysType::Double) => {
+                enc::split_into(cur, nn, out, f64::from_le_bytes)
+            }
+            (enc::BYTE_STREAM_SPLIT, Buffers::Double(out), PhysType::Float) => {
+                enc::split_into(cur, nn, out, |b| f64::from(f32::from_le_bytes(b)))
+            }
+            (enc::BYTE_STREAM_SPLIT, Buffers::Int(out), PhysType::Int64) => {
+                enc::split_into(cur, nn, out, i64::from_le_bytes)
+            }
+            _ => return None,
+        })
+    }
+
     /// A dictionary-encoded page: `codes` index the dictionary; text is charged per row, as the
     /// load then holds one text per row.
     fn push_codes(
         &mut self,
         codes: &[u32],
         dict: &Dict,
-        levels: Option<&[u32]>,
+        levels: Option<&Validity>,
         rows: usize,
         budget: &mut Budget,
     ) -> Result<()> {
-        let defined = |row: usize| -> Result<bool> {
-            match levels {
-                None => Ok(true),
-                Some(l) => l
-                    .get(row)
-                    .map(|x| *x == 1)
-                    .ok_or_else(|| bad("fewer levels than values")),
-            }
-        };
         let code = |k: usize| -> Result<u32> {
             codes
                 .get(k)
@@ -914,38 +1414,45 @@ impl AsTyped {
             let Buffers::Text(t) = &mut self.buffers else {
                 return Err(bad("a dictionary of another type"));
             };
-            let Dict::Text = dict else {
+            let Dict::Text(dictionary) = dict else {
                 return Err(bad("a dictionary of another type"));
             };
-            let Some(entries) = &t.entries else {
-                return Err(bad("a dictionary-encoded page without a dictionary page"));
-            };
-            // the whole page's text is checked value by value and charged in one go
-            let mut total = 0usize;
-            let mut k = 0usize;
-            for row in 0..rows {
-                if !defined(row)? {
-                    continue;
+            if t.entries.is_none() {
+                t.start_entries(dictionary, &self.valid)?;
+            }
+            let entries = dictionary;
+            // the page's text is charged in one go; with a code out of the dictionary or a text too long, one
+            // by one, to stop at the first
+            let (mut total, mut longest, mut inside) = (0usize, 0usize, true);
+            for at in codes {
+                let len = entries.size(*at as usize);
+                inside &= len.is_some();
+                total = total.saturating_add(len.unwrap_or(0));
+                longest = longest.max(len.unwrap_or(0));
+            }
+            let fine = inside && longest <= budget.max_value();
+            total = if fine { total } else { 0 };
+            for at in codes.iter().filter(|_| !fine) {
+                let at = *at as usize;
+                if at >= entries.len() {
+                    return Err(bad("a dictionary index out of range"));
                 }
-                let s = entries
-                    .get(code(k)? as usize)
-                    .ok_or_else(|| bad("a dictionary index out of range"))?;
-                budget.check_value(s.len())?;
-                total = total.checked_add(s.len()).ok_or_else(|| bad("too much text"))?;
-                k += 1;
+                let len = entries.len_at(at);
+                budget.check_value(len)?;
+                total = total.checked_add(len).ok_or_else(|| bad("too much text"))?;
             }
             budget.charge(total)?;
-            let mut k = 0usize;
-            for row in 0..rows {
-                if defined(row)? {
-                    t.codes.push(code(k)?);
-                    self.valid.push(true);
-                    k += 1;
-                } else {
-                    t.codes.push(0);
-                    self.valid.push(false);
+            match levels {
+                None => t.codes.extend_from_slice(codes),
+                Some(levels) => {
+                    let mut codes = codes.iter().copied();
+                    let rows = levels
+                        .iter()
+                        .map(|l| if l { codes.next().unwrap_or(0) } else { 0 });
+                    t.codes.extend(rows);
                 }
             }
+            self.valid.push_page(levels, codes.len());
             return Ok(());
         }
         let Dict::Phys(p) = dict else {
@@ -999,10 +1506,7 @@ impl AsTyped {
             }
             Buffers::Time(ref mut values) => {
                 push_compact(values, &mut self.valid, levels, codes.len(), |k, _| {
-                    let Value::Time(ms) = time(int_at(p, index(k)?, conv)?, time_unit(conv)?)? else {
-                        return Err(bad("a time of another type"));
-                    };
-                    Ok(ms)
+                    time_at(p, index(k)?, conv)
                 })
             }
             Buffers::Timestamp(ref mut values) => {
@@ -1036,7 +1540,7 @@ impl AsTyped {
     pub(crate) fn finish(mut self) -> ColumnValues {
         if let Some(Codes { rows: codes, .. }) = self.codes.take() {
             self.valid = Validity::all(match &self.buffers {
-                Buffers::Int(v) => v.len(),
+                Buffers::Int(v) | Buffers::Time(v) | Buffers::Timestamp(v) => v.len(),
                 Buffers::Double(v) => v.len(),
                 Buffers::Date(v) => v.len(),
                 Buffers::Decimal { unscaled, .. } => unscaled.len(),
@@ -1071,6 +1575,16 @@ impl AsTyped {
                     codes: t.codes,
                     valid,
                 },
+                None if t.gaps => {
+                    let mut ends = t.offsets;
+                    ends.drain(..1.min(ends.len()));
+                    TextValues::Pages {
+                        ends,
+                        tags: t.tags,
+                        bytes: t.bytes,
+                        valid,
+                    }
+                }
                 None => TextValues::Plain {
                     offsets: t.offsets,
                     bytes: t.bytes,
@@ -1091,34 +1605,53 @@ fn plain_text(
     phys: PhysType,
     cur: &mut Cur,
     encoding: i32,
-    levels: Option<&[u32]>,
+    levels: Option<&Validity>,
     rows: usize,
     nn: usize,
     budget: &mut Budget,
 ) -> Result<()> {
     let uuids = conv == Conv::Uuid;
-    let flat = t.entries.is_none()
+    if t.entries.is_none() {
+        t.bytes.reserve(std::mem::take(&mut t.expected));
+    }
+    if t.gaps {
+        let whole = encoding == enc::PLAIN && phys == PhysType::ByteArray && !uuids;
+        if whole && t.keep_page(cur, nn, budget)? {
+            valid.push_page(levels, nn);
+            return Ok(());
+        }
+        t.close_up(valid)?;
+    }
+    let first = t.offsets.len();
+    let from = t.bytes.len();
+    let apart = matches!(encoding, enc::DELTA_LENGTH_BYTE_ARRAY | enc::DELTA_BYTE_ARRAY);
+    if t.entries.is_none() && !uuids && apart && phys == PhysType::ByteArray {
+        if encoding == enc::DELTA_BYTE_ARRAY {
+            // charged as they are built, then for the bytes kept, as the `Value` decode charges them
+            enc::delta_byte_array_flat(cur, nn, &mut t.offsets, &mut t.bytes, budget)?;
+            budget.charge(t.bytes.len().saturating_sub(from))?;
+        } else {
+            enc::delta_length_flat(cur, nn, &mut t.offsets, &mut t.bytes, budget)?;
+        }
+        return place_texts(t, valid, first, levels, rows, nn);
+    }
+    if t.entries.is_none()
         && !uuids
         && encoding == enc::PLAIN
-        && matches!(phys, PhysType::ByteArray | PhysType::Fixed(_));
-    if flat && levels.is_none() {
-        if nn != rows {
-            return Err(bad("a page's null count differs from its levels"));
-        }
+        && matches!(phys, PhysType::ByteArray | PhysType::Fixed(_))
+    {
         // the pages' common case: the values are appended where they are
         enc::plain_flat(phys, cur, nn, &mut t.offsets, &mut t.bytes, budget)?;
-        for _ in 0..nn {
-            valid.push(true);
-        }
-        return Ok(());
+        return place_texts(t, valid, first, levels, rows, nn);
     }
-    // a page with blanks, another encoding, or a dictionary-encoded chunk: decode it, then place
-    // its values
+    // another encoding, or a dictionary-encoded chunk: decode the page, then place its values
     let mut offsets = vec![0];
     let mut bytes = Vec::new();
     let mut charged = 0usize;
-    if flat {
-        enc::plain_flat(phys, cur, nn, &mut offsets, &mut bytes, budget)?;
+    if !uuids && encoding == enc::PLAIN && matches!(phys, PhysType::ByteArray | PhysType::Fixed(_)) {
+        // (the values are charged below, one by one)
+        let mut checked = Budget::new(budget.max_value(), usize::MAX);
+        enc::plain_flat(phys, cur, nn, &mut offsets, &mut bytes, &mut checked)?;
     } else {
         // `DELTA_BYTE_ARRAY` charges each value as it builds it, so a page of long repeated
         // prefixes cannot build more than the budget; the bytes kept are charged below, as
@@ -1138,46 +1671,77 @@ fn plain_text(
             offsets.push(u32::try_from(end).map_err(|_| bad("a column's text is over 4 GiB"))?);
         }
     }
-    if t.entries.is_none() {
+    let Some(entries) = t.entries.as_mut().map(Arc::make_mut) else {
         // the page's bytes are kept as they are
         budget.charge(charged)?;
-    }
-    let mut k = 0usize;
-    for row in 0..rows {
-        let defined = match levels {
-            None => true,
-            Some(l) => *l.get(row).ok_or_else(|| bad("fewer levels than values"))? == 1,
-        };
-        if !defined {
-            valid.push(false);
-            match &mut t.entries {
-                Some(_) => t.codes.push(0),
-                None => {
-                    let end = t.offsets.last().copied().unwrap_or(0);
-                    t.offsets.push(end);
-                }
-            }
-            continue;
-        }
-        let value = plain_at(&offsets, &bytes, k).ok_or_else(|| bad("a text value out of its buffer"))?;
-        k += 1;
-        if let Some(entries) = &mut t.entries {
-            // a plain value in a dictionary-encoded chunk: its own entry
-            budget.value(value.len())?;
-            entries.push(String::from_utf8_lossy(value).into_owned());
-            let code = entries
-                .len()
-                .checked_sub(1)
-                .and_then(|c| u32::try_from(c).ok())
-                .ok_or_else(|| bad("too many text values"))?;
-            t.codes.push(code);
-        } else {
-            let end = t.bytes.len().saturating_add(value.len());
-            t.bytes.extend_from_slice(value);
+        let last = t.offsets.last().copied().unwrap_or(0);
+        for end in offsets.iter().skip(1) {
+            let end = last.checked_add(*end);
             t.offsets
-                .push(u32::try_from(end).map_err(|_| bad("a column's text is over 4 GiB"))?);
+                .push(end.ok_or_else(|| bad("a column's text is over 4 GiB"))?);
         }
-        valid.push(true);
+        t.bytes.extend_from_slice(&bytes);
+        return place_texts(t, valid, first, levels, rows, nn);
+    };
+    // plain values in a dictionary-encoded chunk: each is an entry of its own
+    let code = u32::try_from(entries.len()).ok();
+    let codes = code.and_then(|first| Some(first..first.checked_add(u32::try_from(nn).ok()?)?));
+    let mut codes = codes.ok_or_else(|| bad("too many text values"))?;
+    let mut total = 0usize;
+    for k in 0..nn {
+        let value = plain_at(&offsets, &bytes, k).ok_or_else(|| bad("a text value out of its buffer"))?;
+        budget.check_value(value.len())?;
+        total = total.saturating_add(value.len());
+    }
+    budget.charge(total)?;
+    entries.push_all(&offsets, bytes)?;
+    match levels {
+        None => t.codes.extend(codes),
+        Some(levels) => {
+            let rows = levels
+                .iter()
+                .map(|l| if l { codes.next().unwrap_or(0) } else { 0 });
+            t.codes.extend(rows);
+        }
+    }
+    valid.push_page(levels, nn);
+    Ok(())
+}
+
+/// Gives the page's `rows` rows the `nn` values whose ends were appended to `t.offsets` from `first`
+/// on: a blank row's text is empty, and ends where the one before it does.
+fn place_texts(
+    t: &mut TextBuffers,
+    valid: &mut Validity,
+    first: usize,
+    levels: Option<&Validity>,
+    rows: usize,
+    nn: usize,
+) -> Result<()> {
+    valid.push_page(levels, nn);
+    let Some(levels) = levels else {
+        return if nn == rows {
+            Ok(())
+        } else {
+            Err(bad("a page's null count differs from its levels"))
+        };
+    };
+    // the ends to their rows, the last first
+    let mut left = first.saturating_add(nn);
+    if t.offsets.len() != left {
+        return Err(bad("fewer values than definition levels"));
+    }
+    t.offsets.resize(first.saturating_add(levels.rows()), 0);
+    let offsets = t.offsets.as_mut_slice();
+    for (row, level) in levels.iter().enumerate().rev() {
+        // the end of the last value of the rows up to this one
+        let end = left.checked_sub(1).and_then(|at| offsets.get(at)).copied();
+        if let Some(slot) = offsets.get_mut(first.saturating_add(row)) {
+            *slot = end.unwrap_or(0);
+        }
+        if level {
+            left = left.saturating_sub(1);
+        }
     }
     Ok(())
 }
@@ -1189,7 +1753,7 @@ fn push_blanks(buffers: &mut Buffers, valid: &mut Validity, rows: usize) {
         if let Buffers::Text(t) = buffers {
             if t.entries.is_some() {
                 t.codes.push(0);
-            } else {
+            } else if !t.gaps {
                 let end = t.offsets.last().copied().unwrap_or(0);
                 t.offsets.push(end);
             }
@@ -1198,7 +1762,7 @@ fn push_blanks(buffers: &mut Buffers, valid: &mut Validity, rows: usize) {
 }
 
 /// The `n` dictionary entries a page's indices of `w` bits name, appended to `out`.
-fn entries<T: Copy>(cur: &mut Cur, w: u32, n: usize, dict: &[T], out: &mut Vec<T>) -> Result<()> {
+fn entries<T: Copy + Default>(cur: &mut Cur, w: u32, n: usize, dict: &[T], out: &mut Vec<T>) -> Result<()> {
     enc::hybrid_into(cur, w, n, out, |code| dict.get(code as usize).copied())
 }
 
@@ -1206,7 +1770,7 @@ fn entries<T: Copy>(cur: &mut Cur, w: u32, n: usize, dict: &[T], out: &mut Vec<T
 fn push_compact<T>(
     buf: &mut Vec<T>,
     valid: &mut Validity,
-    levels: Option<&[u32]>,
+    levels: Option<&Validity>,
     nn: usize,
     mut val: impl FnMut(usize, usize) -> Result<T>,
 ) -> Result<()> {
@@ -1220,7 +1784,7 @@ fn push_compact<T>(
         Some(levels) => {
             let mut k = 0usize;
             for (row, level) in levels.iter().enumerate() {
-                if *level == 1 {
+                if level {
                     valid.push(true);
                     buf.push(val(k, row)?);
                     k += 1;
@@ -1269,6 +1833,12 @@ fn float_at(p: &Phys, i: usize) -> Result<f64> {
         Phys::F64(v) => *v
             .get(i)
             .ok_or_else(|| bad("fewer values than definition levels"))?,
+        Phys::Bytes(v) => {
+            let b = v
+                .get(i)
+                .ok_or_else(|| bad("fewer values than definition levels"))?;
+            half(b).ok_or_else(|| bad("a half-precision number of another length"))?
+        }
         _ => return Err(bad("values of another physical type")),
     })
 }
@@ -1306,9 +1876,13 @@ fn wide_value(v: DecAt, row: usize, wide: &mut Vec<(u32, f64)>) -> Result<i128> 
     }
 }
 
-fn time_unit(conv: Conv) -> Result<crate::meta::Unit> {
-    match conv {
-        Conv::Time(unit) => Ok(unit),
+/// A time of day of a page's or a dictionary's values.
+fn time_at(p: &Phys, i: usize, conv: Conv) -> Result<i64> {
+    let Conv::Time(unit) = conv else {
+        return Err(bad("a time of another type"));
+    };
+    match time(int_at(p, i, conv)?, unit)? {
+        Value::Time(ms) => Ok(ms),
         _ => Err(bad("a time of another type")),
     }
 }

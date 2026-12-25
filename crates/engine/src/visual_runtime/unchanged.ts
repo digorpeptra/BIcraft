@@ -82,7 +82,7 @@ export class Unchanged {
     public update(options: any, host: any, draw: () => void, shown: () => void): void {
         const view = options && options.viewport ? options.viewport : {};
         const data = options && options.dataViews ? options.dataViews[0] : null;
-        if (this.same([view.width, view.height, data, hostTheme(host), contrastOf(host), Math.floor(Date.now() / 86400000)])) {
+        if (this.same([view.width, view.height, data, hostTheme(host), contrastOf(host), new Date().toDateString()])) {
             shown();
             return;
         }

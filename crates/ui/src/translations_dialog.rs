@@ -255,7 +255,7 @@ fn show_export(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(460.0);
+            widgets::dialog_width(ui, 460.0);
             widgets::dialog_body(ui, "bicraft-translations-export-body", |ui| {
                 export_body(app, ui, &mut d, l)
             });
@@ -441,7 +441,7 @@ fn show_import(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(760.0);
+            widgets::dialog_width(ui, 760.0);
             widgets::dialog_body(ui, "bicraft-translations-import-body", |ui| {
                 import_body(ui, &mut d, l, upload, &mut calls, &mut choose)
             });

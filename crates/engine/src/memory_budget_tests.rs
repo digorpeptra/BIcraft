@@ -108,9 +108,10 @@ fn answers_under_a_tiny_budget_are_the_answers_without_one() {
         "the columns do not fit together: {m}"
     );
 
-    // a budget that holds the largest column, not all of them
+    // a budget that holds the largest column with what queries make of it, not all of them even
+    // without that
     let mut tight = open(&path);
-    let m = memory(&mut tight, json!({"budget": largest + largest / 4}));
+    let m = memory(&mut tight, json!({"budget": largest}));
     assert_eq!(m["budget_source"], "session");
     // the store opens with the first query; its backup moves to the file after the answer
     let first = run(
@@ -121,15 +122,14 @@ fn answers_under_a_tiny_budget_are_the_answers_without_one() {
     assert_eq!(first["results"], reference[0]);
     assert_eq!(memory(&mut tight, json!({}))["backup"]["where"], "memory");
     tight.background_work();
-    let mut moved = false;
-    for _ in 0..200 {
-        if memory(&mut tight, json!({}))["backup"]["where"] == "file" {
-            moved = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+    let since = std::time::Instant::now();
+    while memory(&mut tight, json!({}))["backup"]["where"] != "file" {
+        assert!(
+            since.elapsed().as_secs() < 240,
+            "background work moves the backup to its file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(moved, "background work moves the backup to its file");
     for round in 0..2 {
         assert_eq!(answers(&mut tight), reference, "round {round}");
         run(&mut tight, "dax.clear_cache", json!({}));

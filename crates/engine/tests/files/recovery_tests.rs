@@ -746,8 +746,12 @@ fn every_command_declares_how_it_is_journaled() {
         // sign-ins: tokens in memory and the user's credential store, never journaled
         "source.sign_in",
         "source.sign_out",
+        // the network's, with its password: the credential store keeps it
+        "source.proxy",
         // privacy levels are the user's, kept by the session, never in the file
         "source.privacy",
+        // the rows a refresh keeps, read again from the sources: no edit of the open file
+        "model.forget_data",
         // which connectors DirectQuery tables may query: a session setting, never saved
         "view.set_direct_query",
     ];
@@ -790,7 +794,7 @@ fn every_command_declares_how_it_is_journaled() {
     }
 }
 
-/// The journal's cost per command (`cargo test -p bicraft-engine --release journal_overhead --
+/// The journal's cost per command (`cargo test -p bicraft-engine-tests --release journal_overhead --
 /// --ignored --nocapture`): measure.set alternating two descriptions, with and without the
 /// journal.
 #[test]

@@ -215,7 +215,8 @@ fn a_measure_picked_in_the_data_pane_shows_its_dax() {
         "the full expression is read"
     );
     // its home table and format next to it
-    assert!(h.query_by_label_contains("Sales · Format #,0").is_some());
+    let format = h.get_by(|n| n.role() == Role::ComboBox && n.label().as_deref() == Some("Measure format"));
+    assert_eq!(format.value().as_deref(), Some("Thousands (#,0)"));
     // the live check ran on the loaded text: valid, nothing under the bar
     until(&mut h, "the check", |a| {
         a.sent.iter().any(|c| c.id == "dax.validate")
@@ -259,6 +260,53 @@ fn enter_commits_esc_reverts_and_undo_restores() {
     until(&mut h, "the old text", |a| {
         a.formula.text == "Total = SUM(Sales[Amount])"
     });
+}
+
+/// A formula somebody else changed while it was edited here is not replaced unseen: the bar says so,
+/// a click elsewhere sends nothing, Enter replaces it, Esc shows it.
+#[test]
+fn a_formula_changed_meanwhile_is_not_replaced_unseen() {
+    let mut h = open(false);
+    for replace in [false, true] {
+        pick_total(&mut h);
+        focus_end(&mut h);
+        type_text(&mut h, " * 2");
+        let theirs = json!({"name": "Total", "expression": "MAX(Sales[Amount])"});
+        let call = crate::actions::Call {
+            id: "measure.set",
+            params: theirs,
+        };
+        h.state_mut().run(call, crate::app::Then::Nothing);
+        steps(&mut h, 4);
+        press(&mut h, Key::Enter, Modifiers::NONE);
+        until(&mut h, "the bar says so", |a| a.formula.clash);
+        assert_eq!(expression(&h, "Total").as_deref(), Some("MAX(Sales[Amount])"));
+        assert!(
+            h.query_by_label_contains("Someone else changed this formula")
+                .is_some()
+        );
+        h.get_by_label("Category").click();
+        steps(&mut h, 4);
+        assert_eq!(expression(&h, "Total").as_deref(), Some("MAX(Sales[Amount])"));
+        focus_end(&mut h);
+        if replace {
+            press(&mut h, Key::Enter, Modifiers::NONE);
+            steps(&mut h, 4);
+            assert_eq!(expression(&h, "Total").as_deref(), Some("SUM(Sales[Amount]) * 2"));
+        } else {
+            press(&mut h, Key::Escape, Modifiers::NONE);
+            until(&mut h, "theirs", |a| {
+                a.formula.text == "Total = MAX(Sales[Amount])"
+            });
+            // theirs, and the field the click elsewhere put on the visual
+            let undo = crate::actions::Call {
+                id: "edit.undo",
+                params: json!({"steps": 2}),
+            };
+            h.state_mut().run(undo, crate::app::Then::Nothing);
+            steps(&mut h, 4);
+        }
+    }
 }
 
 #[test]
@@ -633,7 +681,8 @@ fn a_calculated_column_and_a_calculated_table() {
         .expect("column.set");
     assert_eq!(
         set.params,
-        json!({"table": "Sales", "name": "Double", "expression": "Sales[Amount] * 3", "force": true})
+        json!({"table": "Sales", "name": "Double", "expression": "Sales[Amount] * 3", "force": true,
+               "expected_expression": "Sales[Amount] * 2"})
     );
     assert!(h.state().formula.error.is_none(), "{:?}", h.state().formula.error);
     until(&mut h, "the reloaded column", |a| {

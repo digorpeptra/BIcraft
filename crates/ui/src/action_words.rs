@@ -38,6 +38,9 @@ pub const SILENT: &[&str] = &[
     "perf.stop",
     "perf.clear",
     "perf.render",
+    "query.start_diagnostics",
+    "query.stop_diagnostics",
+    "query.diagnostics",
 ];
 
 /// (command id, English, French).
@@ -49,6 +52,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("file.redact", "Redacted copy written", "Copie anonymisée écrite"),
     ("file.convert", "File converted", "Fichier converti"),
     ("file.set_cache_abf", "Data cache file set", "Fichier de cache défini"),
+    ("file.take_changes", "The other program's changes brought in", "Modifications de l'autre programme intégrées"),
     ("file.open_in_desktop", "Opened in Desktop", "Ouvert dans Desktop"),
     ("objects.import", "Objects imported", "Objets importés"),
     ("project.new", "Project created", "Projet créé"),
@@ -95,6 +99,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("model.replace_dax", "DAX replaced", "DAX remplacé"),
     ("model.refresh", "Data refreshed", "Données actualisées"),
     ("model.refresh_schema", "Schema refreshed", "Schéma actualisé"),
+    ("model.forget_data", "Kept data removed", "Données gardées supprimées"),
     ("query.apply", "Queries applied", "Requêtes appliquées"),
     ("query.export_template", "Power Query template written", "Modèle Power Query écrit"),
     ("source.export_pbids", "Data source file written", "Fichier de source de données écrit"),
@@ -123,10 +128,11 @@ const DONE: &[(&str, &str, &str)] = &[
     ("sources.rebase", "Sources changed", "Sources modifiées"),
     ("env.apply", "Environment applied", "Environnement appliqué"),
     ("source.load", "Data loaded", "Données chargées"),
-    ("source.credentials", "Credentials saved", "Identifiants enregistrés"),
+    ("source.credentials", "Credentials saved", "Informations d'identification enregistrées"),
     ("source.firewall", "Privacy level changed", "Niveau de confidentialité modifié"),
     ("source.sign_in", "Signed in", "Connecté"),
     ("source.sign_out", "Signed out", "Déconnecté"),
+    ("source.proxy", "Proxy set", "Proxy défini"),
     ("parameter.what_if", "Parameter added", "Paramètre ajouté"),
     ("parameter.fields", "Parameter added", "Paramètre ajouté"),
     ("parameter.fix_field", "Parameter changed", "Paramètre modifié"),
@@ -191,7 +197,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("page.set_direction", "Reading direction changed", "Sens de lecture modifié"),
     ("page.format", "Page changed", "Page modifiée"),
     ("page.format_filter_pane", "Page changed", "Page modifiée"),
-    ("page.arrange", "Visuals arranged", "Visuels disposés"),
+    ("page.arrange", "Visuals arranged", "Visuels organisés"),
     ("page.set_type", "Page changed", "Page modifiée"),
     ("page.interactions", "Interactions changed", "Interactions modifiées"),
     ("visual.add", "Visual added", "Visuel ajouté"),
@@ -306,7 +312,18 @@ pub struct Said {
     /// When the command told about ran (`at_ms`) and why it failed.
     ran: (u64, String),
     until: f64,
+    /// How many times something was told: a command that follows at once with the same words is
+    /// not told again (one gesture may run several).
+    told: u64,
+    /// The last command told about ran at this time (seconds).
+    told_at: f64,
 }
+
+/// Commands of the same words closer than this, in seconds, are one gesture's.
+const ONE_GESTURE: f64 = 0.5;
+
+/// A command this much older than the last one told is not late: the computer's clock went back.
+const CLOCK_SET_BACK_MS: u64 = 60_000;
 
 /// When command `last` (a snapshot's `last_command`) ran, in milliseconds since 1970 (0:
 /// unknown), and why it failed (empty: it did not).
@@ -337,9 +354,17 @@ impl Said {
         {
             let at_ms = last.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
             let ok = last.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            if at_ms > self.at_ms {
+            // a preview or a check did nothing: there is nothing to say
+            let dry = last.get("dry").and_then(Value::as_bool).unwrap_or(false);
+            // (a clock set back: the times start again from there)
+            if at_ms > self.at_ms || self.at_ms - at_ms > CLOCK_SET_BACK_MS {
                 self.at_ms = at_ms;
-                if text(id, ok, l).is_some() {
+                if let Some(words) = text(id, ok, l).filter(|_| !dry) {
+                    let same = ok && self.ok && text(&self.id, self.ok, l) == Some(words);
+                    if !same || now - self.told_at > ONE_GESTURE {
+                        self.told = self.told.wrapping_add(1);
+                    }
+                    self.told_at = now;
                     self.id = id.to_string();
                     self.ok = ok;
                     self.ran = when_and_why(Some(last));
@@ -351,6 +376,11 @@ impl Said {
         (left > 0.0)
             .then(|| text(&self.id, self.ok, l).map(|words| (words, self.ok, left)))
             .flatten()
+    }
+
+    /// Changes each time there is something new to tell, the same words said again included.
+    pub fn told(&self) -> u64 {
+        self.told
     }
 
     /// [`when_and_why`] of the command [`Said::words`] tells about.
@@ -428,5 +458,38 @@ mod tests {
             Some("Failed: New measure")
         );
         assert_eq!(words(ran("page.add", true, 4), 30.0), None);
+    }
+
+    /// The computer's clock is set back an hour: the next command is still told.
+    #[test]
+    fn a_clock_set_back_does_not_silence_the_commands() {
+        let mut said = Said::default();
+        let doc = Origin::Local {
+            path: "a.pbip".into(),
+            lang: "en-US".into(),
+        };
+        let at = |ms: u64| json!({"id": "page.add", "ok": true, "at_ms": ms});
+        said.words(&doc, Some(&at(9_000_000)), 1.0, Lang::En);
+        assert!(said.words(&doc, Some(&at(5_400_000)), 2.0, Lang::En).is_some());
+        assert_eq!(
+            said.words(&doc, Some(&at(5_400_000)), 60.0, Lang::En),
+            None,
+            "told once"
+        );
+        assert!(said.words(&doc, Some(&at(5_401_000)), 61.0, Lang::En).is_some());
+    }
+
+    /// A preview or a check changed nothing: nothing is said to be done.
+    #[test]
+    fn a_dry_run_is_not_told_as_done() {
+        let mut said = Said::default();
+        let doc = Origin::Local {
+            path: "a.pbip".into(),
+            lang: "en-US".into(),
+        };
+        let at = |ms: u64, dry: bool| json!({"id": "page.arrange", "ok": true, "at_ms": ms, "dry": dry});
+        said.words(&doc, Some(&at(1, false)), 1.0, Lang::En);
+        assert_eq!(said.words(&doc, Some(&at(2, true)), 2.0, Lang::En), None);
+        assert!(said.words(&doc, Some(&at(3, false)), 3.0, Lang::En).is_some());
     }
 }

@@ -170,6 +170,11 @@ shasum -a 256 -c --ignore-missing SHA256SUMS                               # mac
 Get-FileHash .\bicraft-0.2.0-windows-x64.zip -Algorithm SHA256            # Windows
 ```
 
+## Samples for the next versions
+
+Once a version is out, its own binary makes the files the next ones are tested on: a folder in
+`crates/engine/tests/vectors/older-versions`, as its `SOURCE.txt` says.
+
 ## Smoke test
 
 Unless `--no-smoke`, each archive is extracted into `<out>/.smoke-<os>-<arch>/` and checked from
@@ -281,16 +286,18 @@ fresh Windows may lack.
 **Linux.** The archive is built for `x86_64-unknown-linux-gnu`: both binaries link glibc
 dynamically, as DeckCraft's do. `dist` reads the highest `GLIBC_x.y` symbol version the binaries
 name and writes it into the archive's README as the oldest glibc they run on; musl-based
-distributions (Alpine) are not supported. The release workflow builds on Ubuntu 22.04 (glibc
-2.35); a local `dist` on a newer Ubuntu needs that Ubuntu's glibc or close to it (single
+distributions (Alpine) are not supported. The release promises glibc 2.35 or later, that of
+Ubuntu 22.04, which the release workflow builds on: `dist` refuses programs, and AppImage
+libraries, that need a newer one (`GLIBC` in `xtask/src/dist/mod.rs`). `--any-glibc` accepts them, for an archive of your
+own; the build in WSL passes it. A local `dist` on a newer Ubuntu needs that Ubuntu's glibc or close to it (single
 precision math such as `atan2f` and `acosf` got new symbol versions in glibc 2.43, and the linker
 binds the newest one). Until 2026-11-27 the Linux archive held only a static musl CLI; the
 container image still builds its own static musl `bicraft-cli` ([kubernetes.md](kubernetes.md)).
 
 The desktop app needs a graphical session at run time: Wayland or X11 with libxkbcommon, and a
 Vulkan or OpenGL (EGL) driver, which it loads when it starts; any desktop distribution has them.
-It has been built and its offscreen render checked on Ubuntu (the smoke test above), but not
-yet run in a full Linux desktop session.
+What Debian, Ubuntu, Fedora, Arch and Alpine need, and what was run on them:
+[desktop.md](desktop.md#what-each-distribution-needs).
 
 ## Not done
 

@@ -408,6 +408,8 @@ pub(crate) struct Bands {
     half: f32,
     /// On a time axis, each category's first bar offset (empty: evenly spaced).
     at: Vec<f32>,
+    /// The categories before the first laid out, and the whole result's (`ChartData::among`).
+    among: (usize, usize),
 }
 
 impl Bands {
@@ -446,6 +448,7 @@ impl Bands {
             n,
             from: 0,
             total,
+            among: (0, total),
             step,
             bar,
             first: OUTER_PAD * step,
@@ -473,6 +476,7 @@ impl Bands {
             n: room,
             from: 0,
             total,
+            among: (0, total),
             step,
             bar,
             first: OUTER_PAD * step,
@@ -497,6 +501,7 @@ impl Bands {
             n,
             from: 0,
             total,
+            among: (0, total),
             step,
             bar: step * (1.0 - inner) * BAR_SLOT,
             first: 0.0,
@@ -515,6 +520,7 @@ impl Bands {
             n: total,
             from: 0,
             total,
+            among: (0, total),
             step: ((ta.gap * s) as f32).max(0.1),
             bar,
             first: 0.5,
@@ -537,16 +543,28 @@ impl Bands {
     pub(crate) fn scrolls(&self) -> bool {
         self.n < self.total
     }
-    /// The same bands from category `want` (the reader's scroll position,
+    /// The bands of categories that are a window of a larger result's (`ChartData::among`).
+    pub(crate) fn among(mut self, among: Option<(usize, usize)>) -> Bands {
+        self.among = among.unwrap_or(self.among);
+        self
+    }
+    /// The same bands from category `want` of the whole result (the reader's scroll position,
     /// `RenderOptions::scroll`), the last categories ending the axis at most; from the first
     /// when they do not scroll.
     pub(crate) fn scroll_to(mut self, want: usize) -> Bands {
         self.from = if self.scrolls() && self.at.is_empty() {
-            crate::hits::ScrollView::first_of(want, self.total, self.n)
+            let (before, all) = self.among;
+            let first = crate::hits::ScrollView::first_of(want, all, self.n);
+            crate::hits::ScrollView::first_of(first.saturating_sub(before), self.total, self.n)
         } else {
             0
         };
         self
+    }
+    /// The first category drawn, in the whole result, and how many it has.
+    fn place(&self) -> (usize, usize) {
+        let (before, all) = self.among;
+        (before.saturating_add(self.from), all)
     }
     /// The categories drawn.
     pub(crate) fn shown(&self) -> std::ops::Range<usize> {
@@ -618,8 +636,9 @@ pub(crate) fn stepped_scroll_bar(
 /// A category scroll bar's thumb along a `len` long track: its start from the track's and its
 /// length, the share of the categories shown.
 fn thumb_of(b: &Bands, len: f32) -> (f32, f32) {
-    let tl = len * b.n as f32 / b.total.max(1) as f32;
-    let start = crate::hits::ScrollView::thumb_at(len, tl, b.from, b.total, b.n);
+    let (first, all) = b.place();
+    let tl = len * b.n as f32 / all.max(1) as f32;
+    let start = crate::hits::ScrollView::thumb_at(len, tl, first, all, b.n);
     (start, tl)
 }
 
@@ -633,14 +652,15 @@ fn scroll_region(
     thumb: (f32, f32),
     area: (f32, f32, f32, f32),
 ) {
+    let (first, all) = b.place();
     let v = crate::hits::ScrollView {
         unit: "categories",
         across,
         second: false,
-        first: b.from,
+        first,
         shown: b.n,
-        count: b.total,
-        all: b.total,
+        count: all,
+        all,
         step: b.step,
         per: 1,
         bar: strip,
@@ -670,6 +690,23 @@ pub(crate) struct CatLabels {
     /// Longest label (turned labels).
     pub len: f32,
     pub px: f32,
+}
+
+impl CatLabels {
+    /// Where the level label `i`, `text`, is centred to be whole in a visual `w` px wide, `x`
+    /// being its tick: a date at an end of the axis may be wider than the room beside it.
+    pub(crate) fn within(&self, ctx: &Ctx<'_>, i: usize, text: &str, x: f32, w: f32) -> f32 {
+        let wide = match &self.mode {
+            CatMode::Flat => tw(ctx, text, self.px),
+            CatMode::Wrap(all) => {
+                let lines = all.get(i).map(Vec::as_slice).unwrap_or_default();
+                lines.iter().map(|l| tw(ctx, l, self.px)).fold(0.0, f32::max)
+            }
+            CatMode::Turn(_) => return x,
+        };
+        let half = (wide / 2.0).min(w / 2.0);
+        x.min(w - half).max(half)
+    }
 }
 
 /// `s` in lines of whole words at most `w` wide; `None` when a word is wider.
@@ -1093,6 +1130,19 @@ impl Label {
 /// light fills (docs/formats/chart-labels.md).
 pub(crate) fn inside_color(st: &LabelStyle, bg: Rgb) -> Rgb {
     st.color.unwrap_or(bg)
+}
+
+/// The colour of an outside label that BIcraft moves inside the end of its negative bar, filled
+/// with `fill` (R50, a place Desktop never gives it): the colour set for it when it reads there,
+/// else the more readable of the theme's background colour `bg` and that colour. A colour chosen
+/// for the page is often close to the bar's.
+pub(crate) fn moved_color(st: &LabelStyle, bg: Rgb, fill: Rgb) -> Rgb {
+    let own = inside_color(st, bg);
+    if own.contrast(fill) >= 4.5 || own.contrast(fill) >= bg.contrast(fill) {
+        own
+    } else {
+        bg
+    }
 }
 
 /// A plot lower or narrower than this gives up what surrounds it ([`lighter`]).

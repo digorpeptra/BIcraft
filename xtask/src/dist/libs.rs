@@ -205,6 +205,7 @@ pub fn entries(cache: &Path) -> Result<Vec<Entry>, String> {
         if !data.starts_with(b"\x7fELF") {
             return Err(format!("appimage: {}: {} is not a library", l.deb(), l.file));
         }
+        super::glibc_within(super::glibc_floor(&data)).map_err(|e| format!("{e} ({})", l.deb()))?;
         out.push(Entry {
             path: format!("{DIR}/{}", l.soname),
             data,

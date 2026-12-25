@@ -784,6 +784,8 @@ fn a_drillthrough_button_drills_through_the_selected_point() {
 fn a_bookmark_captures_and_restores_the_drill() {
     let mut s = shop();
     let (main, v) = chart(&mut s);
+    // a bookmark holds the page shown: the reader is on the chart's
+    act(&mut s, json!({"action": "page", "page": main}));
     let top = rows(&s, &v);
     let plain = run(&mut s, "bookmark.capture", json!({"display_name": "Top"}))["bookmark"]
         .as_str()
@@ -842,6 +844,7 @@ fn a_bookmark_captures_and_restores_the_drill() {
 fn a_bookmark_leaves_the_drill_mode_as_it_was() {
     let mut s = shop();
     let (main, v) = chart(&mut s);
+    act(&mut s, json!({"action": "page", "page": main}));
     let mode = |s: &Session| visual_json(&s.snapshot(), &v)["drill"]["mode"].clone();
     let off = run(&mut s, "bookmark.capture", json!({"display_name": "Off"}))["bookmark"]
         .as_str()
@@ -859,6 +862,7 @@ fn a_bookmark_leaves_the_drill_mode_as_it_was() {
     let report = s.report.as_ref().unwrap();
     let doc = &report.bookmarks.last().unwrap().document;
     let c = &doc["explorationState"]["sections"][&main]["visualContainers"][&v];
+    assert!(c.is_object(), "the bookmark holds the chart");
     assert!(c.pointer("/singleVisual/objects").is_none(), "{c}");
     let issues: Vec<_> = bicraft_pbir::validate_documents(&bicraft_pbir::write_documents(report))
         .into_iter()
@@ -891,6 +895,8 @@ fn a_bookmark_leaves_the_drill_mode_as_it_was() {
 fn a_drill_reads_and_writes_desktops_saved_shape() {
     let mut s = shop();
     let (main, v) = chart(&mut s);
+    // a bookmark holds the page shown: the reader is on the chart's
+    act(&mut s, json!({"action": "page", "page": main}));
     act(
         &mut s,
         json!({"action": "drill_down", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}]}),
@@ -1133,6 +1139,48 @@ fn cross_report_drillthrough_opens_the_other_reports_page_filtered() {
         std::fs::canonicalize(b["cross_back"]["report"].as_str().unwrap_or_default()).ok(),
         std::fs::canonicalize(&source_path).ok()
     );
+}
+
+/// The same from the reports' own folder, the file named without it (G513): the test runs itself
+/// again there.
+#[test]
+fn a_report_opened_by_its_bare_name_finds_the_reports_beside_it() {
+    const INSIDE: &str = "BICRAFT_TEST_BARE_NAME";
+    if std::env::var_os(INSIDE).is_some() {
+        let mut s = opened(std::path::Path::new("Source.pbip"));
+        let main = page_name(&s, "Main");
+        let v = visual_of(&s, "Main", "clusteredColumnChart");
+        let snap = s.snapshot();
+        let dt = visual_json(&snap, &v)["interaction"]["drillthrough"].clone();
+        let entry = dt
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["report"].is_string())
+            .cloned()
+            .unwrap_or_else(|| panic!("no cross-report target in {dt}"));
+        assert_eq!(entry["report_label"], "Target.pbip");
+        let r = act(
+            &mut s,
+            json!({"action": "drillthrough", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}],
+                   "target": entry["page"], "report": entry["report"]}),
+        );
+        assert_eq!(r["cross_report"]["page"], entry["page"], "{r}");
+        return;
+    }
+    let dir = crate::tempdir::TempDir::new("cross-drillthrough-bare");
+    shop_project(&dir, "Source", Some(true));
+    shop_project(&dir, "Target", None);
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::a_report_opened_by_its_bare_name_finds_the_reports_beside_it");
+    let o = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .current_dir(&*dir)
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && said.contains("1 passed"), "{said}");
 }
 
 #[test]

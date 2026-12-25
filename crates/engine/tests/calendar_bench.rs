@@ -1,6 +1,6 @@
 //! Timings of the calendar hot paths (ROADMAP M11.9): DAX date functions over a few million
 //! rows, M date functions, and reading dates from CSV text. Ignored by default; run with
-//! `cargo test -p bicraft-engine --test calendar_bench -- --ignored --nocapture` (the test profile
+//! `cargo test -p bicraft-engine-tests --test model calendar_bench -- --ignored --nocapture` (the test profile
 //! is optimized) and compare the medians before and after a change to the calendar code.
 
 use std::time::Instant;

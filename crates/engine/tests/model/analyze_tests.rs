@@ -79,7 +79,7 @@ fn extra_rule_files_inline_rules_and_filters() {
     let v = s
         .execute(
             "model.analyze",
-            &json!({"severity_min": "error", "max_findings": 0}),
+            &json!({"severity_min": "error", "max_findings": 0, "all_rules": true}),
         )
         .unwrap();
     assert!(

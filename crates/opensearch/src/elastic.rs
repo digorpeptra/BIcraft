@@ -73,7 +73,7 @@ fn prefix(path: &str) -> Result<String, String> {
         });
     if !ok {
         return Err(format!(
-            "BIcraft reads an Elasticsearch URL's path as a prefix of segments made of letters, digits,              -, ., _ and ~ (no . or .. segment, no percent-encoding, at most {MAX_PREFIX} bytes):              https://host:9200 or https://host/prefix"
+            "BIcraft reads an Elasticsearch URL's path as a prefix of segments made of letters, digits, -, ., _ and ~ (no . or .. segment, no percent-encoding, at most {MAX_PREFIX} bytes): https://host:9200 or https://host/prefix"
         ));
     }
     Ok(trimmed.to_string())

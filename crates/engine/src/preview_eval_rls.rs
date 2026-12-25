@@ -27,25 +27,53 @@
 //!   enough), and the one-to-one partners' rows without a partner follow that; the facts whose
 //!   key matches nothing still group under blank (a hidden blank row, [`Secured`]); a `none` role
 //!   chosen with others reads like a role with its filters.
+//!
+//! On a table of tens of millions of rows ([`kept_rows`], [`cross`]): each condition a filter joins
+//! by `&&` is evaluated once per value of the columns it reads, or by blocks of rows, and row by row
+//! only when neither can; the rows of a value, and those a relationship reaches, are one parallel
+//! scan of the column's codes each.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bicraft_dax::ast::Expr;
 use bicraft_model::Role;
+use bicraft_scan as scan;
+use bicraft_scan::RowSet;
 
-use super::super::store::Miss;
+use super::super::store::ColData;
 use super::super::{Ctx, Fail};
-use super::{Engine, Env, FCtx, NONE, RowB, Scope, TCol, V, truth};
+use super::factrows::{conjuncts, first_rows_of_combos};
+use super::storage::blocks::rows_of_combos;
+use super::storage::pure_function;
+use super::{ColId, Engine, Env, FCtx, NONE, RowB, Scope, TCol, Tab, TabId, V, truth};
 
 /// Longest time spent on the row filters of one View as.
 pub(in crate::preview) const MAX_TOTAL: Duration = Duration::from_secs(120);
 /// Rounds of propagation through relationships before giving up (each round narrows a table).
 const MAX_ROUNDS: usize = 256;
+/// Combinations of values a condition is evaluated for before it is tried by blocks of rows.
+#[cfg(not(test))]
+const FEW_VALUES: usize = 1 << 16;
+#[cfg(test)]
+const FEW_VALUES: usize = 16;
+/// Most combinations of the values of several columns a condition is evaluated for.
+#[cfg(not(test))]
+const MAX_COMBOS: usize = 1 << 22;
+#[cfg(test)]
+const MAX_COMBOS: usize = 1 << 12;
+/// Rows filtered at a time by the general evaluator.
+#[cfg(not(test))]
+const ROWS_AT_ONCE: usize = 1 << 20;
+#[cfg(test)]
+const ROWS_AT_ONCE: usize = 100;
 
+/// [`Fail::told`] without the words before a missing value: the refusal it goes in says them.
 fn fail_text(f: Fail) -> String {
     match f {
         Fail::Unsupported(r) => format!("not supported by bicraft's DAX evaluator: {r}"),
-        Fail::Miss(Miss::Unavailable(r) | Miss::Error(r)) => r,
+        f => f.reason(),
     }
 }
 
@@ -68,7 +96,7 @@ struct SecRel {
 /// the kept rows of other tables whose key matches none of its rows (several roles, Desktop
 /// 2.160: such rows group under blank in `SUMMARIZECOLUMNS` with a measure and in `CALCULATE`
 /// filters, while `VALUES`, `ALL` and the table list no blank row).
-pub(in crate::preview) type Secured = (HashMap<String, Vec<u32>>, HashMap<String, bool>, HashSet<String>);
+pub(in crate::preview) type Secured = (HashMap<String, RowSet>, HashMap<String, bool>, HashSet<String>);
 
 /// The rows the roles keep and the blank rows the tables show ([`Secured`]). A table no role
 /// restricts shows its blank row as the stored data has it (keys of hidden rows count, Desktop
@@ -78,6 +106,10 @@ pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Re
     let model = ctx.model;
     let mut eng = Engine::new(ctx);
     let start = Instant::now();
+    // (one budget for the filters together, `MAX_TOTAL`)
+    eng.start = start;
+    eng.max_time = MAX_TOTAL;
+    eng.max_work = u64::MAX;
     let tables = eng.tabs.len();
     let mut rels = Vec::new();
     for r in model.relationships.iter().filter(|r| r.is_active) {
@@ -220,13 +252,7 @@ pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Re
         let (Some(m), Some(info)) = (m, eng.tabs.get(t)) else {
             continue;
         };
-        let rows: Vec<u32> = m
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| **k)
-            .filter_map(|(i, _)| u32::try_from(i).ok())
-            .collect();
-        out.insert(info.lower.clone(), rows);
+        out.insert(info.lower.clone(), RowSet::of_mask(&m));
     }
     Ok((out, blank_rows, hidden_blank))
 }
@@ -261,38 +287,9 @@ fn row_filter(
         return Err(format!("the filter does not parse: {}", d.message));
     }
     let expr = expr.ok_or("the filter does not parse")?;
-    let n = eng.rows(t).map_err(fail_text)?;
+    let out = kept_rows(eng, t, &expr, start)?;
     let fc = FCtx::default();
     let env = Env::new();
-    let mut out = Vec::with_capacity(n);
-    for row in 0..n {
-        if start.elapsed() > MAX_TOTAL {
-            return Err(format!(
-                "the row filters take more than {} s",
-                MAX_TOTAL.as_secs()
-            ));
-        }
-        // the evaluator's per-expression budget applies to each row
-        eng.work = 0;
-        eng.start = Instant::now();
-        let rc = [RowB::Row {
-            table: t,
-            row: u32::try_from(row).map_err(|_| "too many rows".to_string())?,
-        }];
-        let scope = Scope {
-            fc: &fc,
-            rc: &rc,
-            env: &env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let v = eng
-            .scalar(&expr, &scope)
-            .map_err(|f| format!("row {}: {}", row.saturating_add(1), fail_text(f)))?;
-        out.push(truth(&v).map_err(|f| format!("row {}: {}", row.saturating_add(1), fail_text(f)))?);
-    }
-    eng.work = 0;
-    eng.start = Instant::now();
     let cols: Vec<TCol> = eng.value_cols(t).into_iter().map(TCol::of).collect();
     let rc = [RowB::Tuple {
         vals: vec![V::Blank; cols.len()],
@@ -311,6 +308,360 @@ fn row_filter(
         .and_then(|v| truth(&v).ok())
         .unwrap_or(false);
     Ok((out, blank))
+}
+
+/// Why a filter stopped, when it did for want of time or because its caller left.
+fn stopped(eng: &Engine<'_, '_>, start: Instant) -> Result<(), String> {
+    if start.elapsed() > MAX_TOTAL {
+        return Err(format!(
+            "the row filters take more than {} s",
+            MAX_TOTAL.as_secs()
+        ));
+    }
+    // its caller left: these rows are for nobody
+    if eng.ctx.s.is_cancelled() {
+        return Err(crate::CANCELLED.to_string());
+    }
+    Ok(())
+}
+
+/// The rows of table `t` the filter `expr` keeps: those every condition `&&` joins in it keeps,
+/// the first first, each evaluated for the rows the ones before it keep.
+fn kept_rows(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr, start: Instant) -> Result<Vec<bool>, String> {
+    #[cfg(test)]
+    if tests::row_by_row() {
+        return tests::kept_rows(eng, t, expr);
+    }
+    let n = eng.rows(t).map_err(fail_text)?;
+    let mut kept = vec![true; n];
+    let mut conds = Vec::new();
+    conjuncts(expr, &mut conds);
+    for cond in conds.into_iter().rev() {
+        // (it may fail for a row this filter never reaches: the general path tells)
+        let done = condition(eng, t, cond, &kept).unwrap_or_default();
+        stopped(eng, start)?;
+        match done {
+            Some(m) => {
+                for (k, m) in kept.iter_mut().zip(m) {
+                    *k &= m;
+                }
+            }
+            None => row_by_row(eng, t, cond, &mut kept, start)?,
+        }
+    }
+    Ok(kept)
+}
+
+/// The rows of table `t` for which `cond` holds, evaluated once per combination of the values it
+/// reads, by blocks of rows, or as a filter over a fact table (`kept`: the rows wanted); `None`: only the general path can.
+fn condition(
+    eng: &mut Engine<'_, '_>,
+    t: TabId,
+    cond: &Expr,
+    kept: &[bool],
+) -> Result<Option<Vec<bool>>, Fail> {
+    let (fc, env) = (FCtx::default(), Env::new());
+    let s = Scope {
+        fc: &fc,
+        rc: &[],
+        env: &env,
+        depth: 0,
+        mdepth: 0,
+    };
+    let mut reads = Vec::new();
+    let by_value = row_reads(eng, t, cond, &mut reads, 0)?;
+    let datas = reads.iter().map(|c| eng.col(*c)).collect::<Result<Vec<_>, _>>()?;
+    let combos = datas.iter().fold(1usize, |n, d| n.saturating_mul(d.values.len()));
+    if by_value && combos <= FEW_VALUES {
+        return of_values(eng, t, cond, &s, &datas, kept.len());
+    }
+    if let Some(p) = eng.block_program(cond, t, &s)?
+        && let Some(m) = eng.rows_by_blocks(t, &p, Some(kept))?
+    {
+        return Ok(Some(m));
+    }
+    if by_value && (datas.len() < 2 || combos <= MAX_COMBOS) {
+        return of_values(eng, t, cond, &s, &datas, kept.len());
+    }
+    eng.fact_rows_where(t, cond, &s)
+}
+
+/// The rows, of the `n` of table `t`, whose values in the columns `datas` make `cond` hold: it is
+/// evaluated in a row of each combination of them.
+fn of_values(
+    eng: &mut Engine<'_, '_>,
+    t: TabId,
+    cond: &Expr,
+    s: &Scope<'_>,
+    datas: &[Arc<ColData>],
+    n: usize,
+) -> Result<Option<Vec<bool>>, Fail> {
+    if n == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    // the rows of `rows` it holds for
+    let mut holds = |rows: Vec<u32>| match eng.filter_tab(&Tab::rows_of(t, rows), cond, s) {
+        Ok(Tab::Rows { rows, .. }) => Ok(Some(rows)),
+        Ok(Tab::Tuples { .. }) => Ok(None),
+        Err(e) => Err(e),
+    };
+    match datas {
+        [] => Ok(holds(vec![0])?.map(|k| vec![!k.is_empty(); n])),
+        [d] => {
+            let Some(first) = d.rows_of_codes() else {
+                return Ok(None);
+            };
+            let Some(rows) = holds(first.iter().copied().filter(|r| *r != NONE).collect())? else {
+                return Ok(None);
+            };
+            let mut allowed = vec![false; d.values.len()];
+            for r in rows.iter() {
+                if let Some(a) = d.codes.get(*r as usize).and_then(|c| allowed.get_mut(c as usize)) {
+                    *a = true;
+                }
+            }
+            Ok(Some(rows_of_codes(d, &allowed)))
+        }
+        _ => {
+            let Some(combos) = first_rows_of_combos(n, datas) else {
+                return Ok(None);
+            };
+            let Some(rows) = holds(combos.iter().map(|(r, _)| *r).collect())? else {
+                return Ok(None);
+            };
+            let rows: HashSet<u32> = rows.iter().copied().collect();
+            let combos: Vec<Vec<u32>> = combos
+                .into_iter()
+                .filter(|(r, _)| rows.contains(r))
+                .map(|(_, codes)| codes)
+                .collect();
+            Ok(rows_of_combos(n, datas, &combos).map(|mut m| {
+                // (one more slot, the blank row's)
+                m.truncate(n);
+                m
+            }))
+        }
+    }
+}
+
+/// The rows whose code in `d` is `allowed`, by one parallel scan.
+fn rows_of_codes(d: &ColData, allowed: &[bool]) -> Vec<bool> {
+    let rows = d.codes.len();
+    let sel = scan::Selection {
+        rows,
+        preds: vec![scan::Pred {
+            codes: d.codes.col(),
+            allowed,
+        }],
+        masks: Vec::new(),
+        none: !allowed.contains(&true),
+        ..scan::Selection::default()
+    };
+    scan::mask(&sel, scan::threads_for(rows, 0))
+}
+
+/// The codes of `d` held by a row of `kept` (`None`: by any row).
+fn codes_held(d: &ColData, kept: Option<&[bool]>) -> Result<Vec<bool>, String> {
+    let (rows, card) = (d.codes.len(), d.values.len().max(1));
+    let sel = scan::Selection {
+        rows,
+        preds: Vec::new(),
+        masks: kept.into_iter().collect(),
+        none: false,
+        ..scan::Selection::default()
+    };
+    let part = scan::KeyPart {
+        codes: d.codes.col(),
+        lut: None,
+        card,
+    };
+    let counts = scan::Key::new(vec![part]).and_then(|key| {
+        let threads = scan::threads_for(rows, card.saturating_mul(8));
+        scan::scan(&sel, &key, None, threads, || scan::Counts::new(card))
+    });
+    let counts = counts.ok_or("a scan of the row filters failed")?;
+    Ok(counts.0.into_iter().map(|n| n > 0).collect())
+}
+
+/// Whether `e`, in a row of table `t`, depends on that row by the values of some of its columns only,
+/// then added to `out` (more than it reads, never fewer): it reads no measure, moves no row into the
+/// filter context and draws no random number.
+fn row_reads(
+    eng: &mut Engine<'_, '_>,
+    t: TabId,
+    e: &Expr,
+    out: &mut Vec<ColId>,
+    depth: usize,
+) -> Result<bool, Fail> {
+    if depth > 64 {
+        return Ok(false);
+    }
+    let d = depth.saturating_add(1);
+    let mut parts: Vec<&Expr> = Vec::new();
+    match e {
+        Expr::Number { .. }
+        | Expr::Str { .. }
+        | Expr::Date { .. }
+        | Expr::Bool { .. }
+        | Expr::Name { .. } => {}
+        Expr::Column {
+            table,
+            name,
+            variation: None,
+            ..
+        } => {
+            if eng.measure_def(table.as_deref(), name).is_some() {
+                return Ok(false);
+            }
+            let own = eng.tabs.get(t).map_or("", |i| i.name.as_str()).to_string();
+            // (a name alone may also be a column of a table the filter makes)
+            if let Some(c) = eng.col_id(table.as_deref().unwrap_or(&own), name)
+                && eng.col_table(c)? == t
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+        Expr::Column { .. } => return Ok(false),
+        Expr::Unary { operand, .. } => parts.push(operand),
+        Expr::Binary { lhs, rhs, .. } => parts.extend([&**lhs, &**rhs]),
+        Expr::Chain { operands, .. } => parts.extend(operands),
+        Expr::Var { bindings, body, .. } => {
+            parts.extend(bindings.iter().map(|b| &b.value));
+            parts.push(body);
+        }
+        Expr::TableCtor { rows, .. } => parts.extend(rows),
+        Expr::Tuple { items, .. } => parts.extend(items),
+        Expr::Call { name, args, .. } => {
+            let up = name.to_ascii_uppercase();
+            if up == "RELATED" {
+                let fc = FCtx::default();
+                if eng.row_deps(&fc, e, t, &Env::new(), out, d)? {
+                    return Ok(true);
+                }
+                // a row of another table's: this one's does not reach the column
+                let Some(Some(Expr::Column {
+                    table: Some(table), ..
+                })) = args.first()
+                else {
+                    return Ok(false);
+                };
+                let to = eng.table_id(table);
+                return Ok(!eng.expanded_in(&fc, t).iter().any(|(x, _)| Some(*x) == to));
+            }
+            if !pure_function(&up, args.len()) && !READS_BY_VALUE.contains(&up.as_str()) {
+                return Ok(false);
+            }
+            parts.extend(args.iter().flatten());
+        }
+    }
+    for p in parts {
+        if !row_reads(eng, t, p, out, d)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Besides the pure functions, those whose value depends on the row they are evaluated in by the
+/// columns their arguments name only: none turns it into filters.
+const READS_BY_VALUE: [&str; 32] = [
+    "ALL",
+    "AVERAGE",
+    "CONTAINS",
+    "CONTAINSROW",
+    "COUNT",
+    "COUNTA",
+    "COUNTROWS",
+    "COUNTX",
+    "CUSTOMDATA",
+    "DISTINCT",
+    "DISTINCTCOUNT",
+    "EARLIER",
+    "EXCEPT",
+    "FILTER",
+    "HASONEVALUE",
+    "INTERSECT",
+    "ISEMPTY",
+    "LOOKUPVALUE",
+    "MAX",
+    "MAXX",
+    "MIN",
+    "MINX",
+    "NOW",
+    "SELECTCOLUMNS",
+    "SELECTEDVALUE",
+    "SUM",
+    "SUMX",
+    "TODAY",
+    "UNION",
+    "USERNAME",
+    "USERPRINCIPALNAME",
+    "VALUES",
+];
+
+/// `kept` narrowed to the rows for which `cond` holds, by the general evaluator, some rows at a
+/// time.
+fn row_by_row(
+    eng: &mut Engine<'_, '_>,
+    t: TabId,
+    cond: &Expr,
+    kept: &mut [bool],
+    start: Instant,
+) -> Result<(), String> {
+    let (fc, env) = (FCtx::default(), Env::new());
+    for (k, part) in kept.chunks_mut(ROWS_AT_ONCE).enumerate() {
+        stopped(eng, start)?;
+        let first = k.saturating_mul(ROWS_AT_ONCE);
+        let rows = |part: &[bool]| -> Result<Vec<u32>, String> {
+            part.iter()
+                .enumerate()
+                .filter(|(_, k)| **k)
+                .map(|(i, _)| u32::try_from(first.saturating_add(i)).map_err(|_| "too many rows".to_string()))
+                .collect()
+        };
+        let asked = rows(part)?;
+        if asked.is_empty() {
+            continue;
+        }
+        let s = Scope {
+            fc: &fc,
+            rc: &[],
+            env: &env,
+            depth: 0,
+            mdepth: 0,
+        };
+        let held = match eng.filter_tab(&Tab::rows_of(t, asked), cond, &s) {
+            Ok(Tab::Rows { rows, .. }) => rows,
+            other => {
+                stopped(eng, start)?;
+                // one row after the other: which one fails
+                for (i, k) in part.iter_mut().enumerate().filter(|(_, k)| **k) {
+                    if i % 1024 == 0 {
+                        stopped(eng, start)?;
+                    }
+                    let row = first.saturating_add(i);
+                    let rc = [RowB::Row {
+                        table: t,
+                        row: u32::try_from(row).map_err(|_| "too many rows".to_string())?,
+                    }];
+                    *k = eng
+                        .scalar(cond, &Scope { rc: &rc, ..s })
+                        .and_then(|v| truth(&v))
+                        .map_err(|f| format!("row {}: {}", row.saturating_add(1), fail_text(f)))?;
+                }
+                drop(other);
+                continue;
+            }
+        };
+        part.fill(false);
+        for r in held.iter() {
+            if let Some(k) = (*r as usize).checked_sub(first).and_then(|i| part.get_mut(i)) {
+                *k = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per table, whether a role keeps its virtual blank row: `shown` (listed by `VALUES`, `ALL`, the
@@ -356,28 +707,40 @@ fn propagate(
     origin: usize,
     start: Instant,
 ) -> Result<(), String> {
+    // per table, how often what it keeps changed; per relationship and way, that of the table it
+    // was last crossed from (crossed again from the same rows it narrows nothing)
+    let mut versions = vec![1usize; masks.len()];
+    let mut crossed = vec![(0usize, 0usize); rels.len()];
     for _ in 0..MAX_ROUNDS {
-        if start.elapsed() > MAX_TOTAL {
-            return Err(format!(
-                "the row filters take more than {} s",
-                MAX_TOTAL.as_secs()
-            ));
-        }
+        stopped(eng, start)?;
         let mut changed = false;
         let restricted = |masks: &[Option<Vec<bool>>], blanks: &Blanks, t: usize| {
             masks.get(t).is_some_and(Option::is_some) || !blanks.shown(t) || !blanks.reach(t)
         };
-        for r in rels {
-            // the one side filters the many side
-            if restricted(masks, blanks, r.to_t) && r.from_t != origin {
-                let (m, shown, reach) = cross(eng, masks, blanks, r, true)?;
-                changed |= narrow(masks, r.from_t, m);
-                changed |= blanks.narrow(r.from_t, shown, reach);
-            }
-            if (r.both || r.one_to_one) && restricted(masks, blanks, r.from_t) && r.to_t != origin {
-                let (m, shown, reach) = cross(eng, masks, blanks, r, false)?;
-                changed |= narrow(masks, r.to_t, m);
-                changed |= blanks.narrow(r.to_t, shown, reach);
+        for (r, last) in rels.iter().zip(&mut crossed) {
+            // the one side filters the many side, then back
+            for down in [true, false] {
+                if !(down || r.both || r.one_to_one) {
+                    continue;
+                }
+                let (src, dst) = if down {
+                    (r.to_t, r.from_t)
+                } else {
+                    (r.from_t, r.to_t)
+                };
+                let now = versions.get(src).copied().unwrap_or(0);
+                let last = if down { &mut last.0 } else { &mut last.1 };
+                if dst == origin || *last == now || !restricted(masks, blanks, src) {
+                    continue;
+                }
+                *last = now;
+                let (m, shown, reach) = cross(eng, masks, blanks, r, down)?;
+                if narrow(masks, dst, m) | blanks.narrow(dst, shown, reach) {
+                    changed = true;
+                    if let Some(v) = versions.get_mut(dst) {
+                        *v = v.saturating_add(1);
+                    }
+                }
             }
         }
         if !changed {
@@ -435,34 +798,27 @@ fn cross(
     r: &SecRel,
     down: bool,
 ) -> Result<(Vec<bool>, bool, bool), String> {
+    #[cfg(test)]
+    if tests::row_by_row() {
+        return tests::cross(eng, masks, blanks, r, down);
+    }
     let from = eng.col(r.from).map_err(fail_text)?;
     let to = eng.col(r.to).map_err(fail_text)?;
     // from code → to code
-    let map = eng.rel_map_of(&from, &to).map;
-    let code = |c: &super::super::store::ColData, i: usize| c.codes.get(i).unwrap_or(0) as usize;
-    let partner = |i: usize| map.get(code(&from, i)).copied().filter(|t| *t != NONE);
-    let rows = |t: usize, n: usize| -> Vec<bool> {
-        match masks.get(t) {
-            Some(Some(k)) => k.clone(),
-            _ => vec![true; n],
-        }
-    };
+    let map = eng.rel_map_of(&from, &to).map_err(fail_text)?.map;
+    let partner = |code: usize| map.get(code).copied().filter(|t| *t != NONE);
+    let kept = |t: usize| masks.get(t).and_then(Option::as_deref);
     if down {
-        let kept = rows(r.to_t, to.codes.len());
         let (shown, reach) = (blanks.shown(r.to_t), blanks.reach(r.to_t));
         let blank = if r.one_to_one { shown } else { reach };
-        let mut ok = vec![false; to.values.len()];
-        for (i, k) in kept.iter().enumerate() {
-            if *k && let Some(slot) = ok.get_mut(code(&to, i)) {
-                *slot = true;
-            }
-        }
-        let m = (0..from.codes.len())
-            .map(|i| match partner(i) {
+        let ok = codes_held(&to, kept(r.to_t))?;
+        let allowed: Vec<bool> = (0..from.values.len())
+            .map(|c| match partner(c) {
                 Some(t) => ok.get(t as usize).copied().unwrap_or(false),
                 None => blank,
             })
             .collect();
+        let m = rows_of_codes(&from, &allowed);
         // a one-to-one's blank row follows the other side's; a many side has none
         if r.one_to_one {
             Ok((m, shown, reach))
@@ -470,47 +826,38 @@ fn cross(
             Ok((m, true, true))
         }
     } else {
-        let kept = rows(r.from_t, from.codes.len());
-        let mut ok = vec![false; to.values.len()];
-        let mut matched = vec![false; to.values.len()];
-        let (mut unmatched, mut blank_key) = (false, false);
-        for (i, k) in kept.iter().enumerate() {
-            match partner(i) {
-                Some(t) => {
-                    if let Some(slot) = matched.get_mut(t as usize) {
-                        *slot = true;
-                    }
-                    if *k && let Some(slot) = ok.get_mut(t as usize) {
-                        *slot = true;
-                    }
-                }
-                None => {
-                    unmatched |= *k;
-                    blank_key |= *k && code(&from, i) == 0;
+        // the to codes a from code of `held` goes with
+        let reached = |held: &[bool]| {
+            let mut out = vec![false; to.values.len()];
+            for (c, _) in held.iter().enumerate().filter(|(_, h)| **h) {
+                if let Some(slot) = partner(c).and_then(|t| out.get_mut(t as usize)) {
+                    *slot = true;
                 }
             }
-        }
-        let n = to.codes.len();
+            out
+        };
+        let held = codes_held(&from, kept(r.from_t))?;
+        let ok = reached(&held);
         if r.one_to_one {
             // the to rows without a partner go with the from side's blank row
             let (blank, reach) = (blanks.shown(r.from_t), blanks.reach(r.from_t));
-            let m = (0..n)
-                .map(|i| {
-                    let c = code(&to, i);
-                    if matched.get(c).copied().unwrap_or(false) {
-                        ok.get(c).copied().unwrap_or(false)
-                    } else {
-                        blank
-                    }
-                })
+            let matched = reached(&codes_held(&from, None)?);
+            let allowed: Vec<bool> = ok
+                .iter()
+                .zip(&matched)
+                .map(|(ok, matched)| if *matched { *ok } else { blank })
                 .collect();
-            Ok((m, blank, reach))
+            Ok((rows_of_codes(&to, &allowed), blank, reach))
         } else {
-            let m = (0..n)
-                .map(|i| ok.get(code(&to, i)).copied().unwrap_or(false))
-                .collect();
+            let mut lone = held.iter().enumerate().filter(|(_, h)| **h).map(|(c, _)| c);
+            let unmatched = lone.clone().any(|c| partner(c).is_none());
+            let blank_key = lone.next() == Some(0) && partner(0).is_none();
             let shown = if blanks.by_value { blank_key } else { unmatched };
-            Ok((m, shown, unmatched))
+            Ok((rows_of_codes(&to, &ok), shown, unmatched))
         }
     }
 }
+
+#[cfg(test)]
+#[path = "preview_eval_rls_tests.rs"]
+mod tests;

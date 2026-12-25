@@ -5,6 +5,12 @@
 # The AppImage runtime sets APPDIR (the mounted or extracted image) and ARGV0 (the name it was
 # called by); without them, the folder of this script and its own name.
 here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+# the programs are linked against glibc: without its loader the shell would only say "not found"
+if [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
+    echo "BIcraft needs glibc, which this system does not have (musl-based distributions, such as" >&2
+    echo "Alpine Linux, are not supported)." >&2
+    exit 1
+fi
 case ${ARGV0:-$0} in
 */bicraft-cli | bicraft-cli) exec "$here/usr/bin/bicraft-cli" "$@" ;;
 esac

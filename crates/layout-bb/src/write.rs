@@ -345,7 +345,7 @@ fn bookmarks_to_legacy(report: &Report) -> Option<Value> {
     }
     let doc = |name: &str| -> Option<Value> {
         let b = report.bookmarks.iter().find(|b| b.name == name)?;
-        let mut d = b.document.clone();
+        let mut d = Value::clone(&b.document);
         if let Value::Object(m) = &mut d {
             m.shift_remove("$schema");
             m.entry("name".to_string()).or_insert_with(|| json!(name));

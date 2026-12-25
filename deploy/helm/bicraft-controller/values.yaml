@@ -24,6 +24,9 @@ crd:
   keep: true
 
 controller:
+  # 2: one controller leads, the other stands by and takes over within seconds (docs/kubernetes.md,
+  # "Two controllers"). Needs workspaces.gatewayTrustedCidrs. The one standing by is never Ready.
+  replicas: 1
   port: 7878
   # Seconds between reconciliation passes (API calls trigger one at once).
   intervalSeconds: 5
@@ -80,6 +83,36 @@ auth:
     existingSecret: ""
     key: auth.json
     json: ""
+    # The certificates (PEM) of a private authority that signs an issuer's own: put next to the
+    # configuration, whose issuer names it `"ca_file": "ca.pem"` (docs/auth.md "OIDC"). Its text, with
+    # `json`; or its key in `existingSecret`.
+    ca: ""
+    caKey: ""
+
+# How the controller and the workspace pods reach the network (docs/proxy.md). The Kubernetes API is always
+# reached directly.
+network:
+  # The proxy every web request goes through: connectors over HTTP, sign-ins, OIDC issuers. Databases'
+  # own protocols are not carried by one. The NetworkPolicy has to let the pod out to it.
+  proxy:
+    # http://host:port, without a user or a password. Empty: no proxy.
+    url: ""
+    # Hosts reached without it, with everything below them; an address, or a range (10.0.0.0/8).
+    noProxy:
+      - .svc
+      - .cluster.local
+    # A Secret holding the user name and the password on the proxy.
+    existingSecret: ""
+    userKey: username
+    passwordKey: password
+  # The certificates (PEM) of the organization's own authorities, trusted besides the public ones
+  # (BICRAFT_CA_FILE, docs/auth.md "An organization's own authority"): a proxy that opens TLS signs with
+  # one. A ConfigMap or a Secret of the release's namespace.
+  # For the controller's own requests (OIDC issuers), not the workspace pods.
+  ca:
+    configMapName: ""
+    secretName: ""
+    key: ca.crt
 
 # What workspaces may be: the admin's parameters (docs/web-deployment.md, decision 5).
 workspaces:
@@ -116,7 +149,12 @@ workspaces:
   egressProfiles: {}
   # Addresses workspace pods accept identity headers from. Empty: the controller pod's own address
   # (tightest; a controller restart on a new address rolls the awake workspace pods).
+  # With controller.replicas above 1: the controller pods' addresses, e.g. the cluster's pod range (the
+  # workspace pods' NetworkPolicy still admits the controller's pods only).
   gatewayTrustedCidrs: []
+  # The most read replicas one workspace may ask for (spec.readReplicas): each is a pod of the
+  # workspace's size class, for its readers (docs/kubernetes.md, "Read replicas of a workspace").
+  maxReadReplicas: 4
   wakeTimeoutSeconds: 180
   networkPolicy: true
   pod:
@@ -135,8 +173,16 @@ workspaces:
     maxViewsPerUser: 0
     maxViews: 0
     viewIdleSeconds: 0
+    # --workspace-quota: the disk each workspace may take, its recovery journals included, e.g. 8Gi.
+    # A workspace asks for less with spec.volume.quota, never for more. Empty: what its volume holds,
+    # or its own spec.volume.quota.
+    workspaceQuota: ""
     # --allow-autosave: the app may save PBIP projects automatically (File > Info).
     allowAutosave: false
+    # --viewer-logins-dir on the recovery claim: the viewer's logins, the embed tokens issued and
+    # revoked, and what readers left in their reports outlive an idle stop and a restart. Needs
+    # recovery.enabled.
+    viewerLogins: false
     # --local-offset: Power Query's local clock (DateTime.LocalNow): "+02:00", minutes, "UTC" or
     # "machine". Empty: UTC, as in the Power BI service (docs/formats/data-sources.md, "Clock").
     localOffset: ""

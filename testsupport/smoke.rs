@@ -1,6 +1,6 @@
 //! The deterministic mutation engine of the fuzz smoke tests (docs/fuzzing.md), for the crates
-//! whose `tests/fuzz_smoke.rs` includes this file with a `#[path]` attribute instead of holding
-//! a copy of it (as `tempdir.rs`: not a crate, so no dependency edge). The code is the copies'.
+//! whose `tests/fuzz_smoke.rs` includes this file with a `#[path]` attribute (as `tempdir.rs`: not
+//! a crate, so no dependency edge).
 #![allow(dead_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -9,7 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Slowest acceptable single input in a debug build: catches pathological slowness.
+#[path = "pace.rs"]
+mod pace;
+
+/// Slowest acceptable single input in a debug build on a quiet machine: catches pathological
+/// slowness ([`pace::within`]).
 const SLOW_INPUT: Duration = Duration::from_secs(3);
 /// No progress for this long is a hang: the watchdog saves the input and aborts the process.
 const HANG: Duration = Duration::from_secs(60);
@@ -186,8 +190,8 @@ fn watchdog(target: &str, watch: &Watch) {
     }
 }
 
-/// Runs every seed, then `iters` mutated inputs, through `exercise`. Fails on a panic or on
-/// an input slower than [`SLOW_INPUT`]; the offending input is saved under the temp dir.
+/// Runs every seed, then `iters` mutated inputs, through `exercise`. Fails on a panic or when the
+/// slowest input is slower than [`SLOW_INPUT`]; the offending input is saved under the temp dir.
 /// `BICRAFT_FUZZ_SMOKE_ITERS` overrides `iters`.
 pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exercise: impl Fn(&[u8])) {
     assert!(!seeds.is_empty(), "{target}: no seeds");
@@ -251,13 +255,12 @@ pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exerci
         start.elapsed(),
         slowest.0
     );
-    if slowest.0 > SLOW_INPUT {
+    // (only the slowest is looked at: on a busy machine any input can be the one that waited)
+    if slowest.0 > SLOW_INPUT
+        && let Err(e) = pace::within(SLOW_INPUT, || exercise(&slowest.1))
+    {
         let path = save(target, "slow", &slowest.1);
-        panic!(
-            "{target}: one input took {:.2?} (budget {SLOW_INPUT:?}); saved to {}",
-            slowest.0,
-            path.display()
-        );
+        panic!("{target}: one input {e}; saved to {}", path.display());
     }
 }
 
@@ -265,15 +268,15 @@ pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exerci
 /// that grows with the square of an input's size does not show on small mutated ones.
 pub fn long(target: &str, inputs: &[(&str, Vec<u8>)], exercise: impl Fn(&[u8])) {
     for (name, input) in inputs {
-        let t = Instant::now();
-        exercise(input);
-        let took = t.elapsed();
-        assert!(
-            took <= SLOW_INPUT,
-            "{target}: `{name}` ({} bytes) took {took:.2?} (budget {SLOW_INPUT:?})",
-            input.len()
-        );
+        in_time(&format!("{target}: `{name}` ({} bytes)", input.len()), || {
+            exercise(input)
+        });
     }
+}
+
+/// Fails when `f` takes longer than one input may ([`SLOW_INPUT`]).
+pub fn in_time<T>(what: &str, f: impl FnMut() -> T) -> T {
+    pace::within(SLOW_INPUT, f).unwrap_or_else(|e| panic!("{what} {e}"))
 }
 
 /// Splits `data` into `n` frames; all but the last carry a u32 LE length prefix (clamped to

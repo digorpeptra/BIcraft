@@ -5,8 +5,10 @@
 //!
 //! Role: load table (streaming)
 
+use std::collections::HashSet;
+
 use bicraft_model::Column;
-use bicraft_vertipaq::{CodedColumn, Numbers};
+use bicraft_vertipaq::{CodedColumn, GrowingColumn, Numbers, Rows, Runner, TextRows};
 
 use crate::value::{self, Coercion};
 use crate::{CellValue, ColumnData, DataType, DateKind, Error, TableData};
@@ -18,6 +20,8 @@ pub enum Values {
     Cells(Vec<CellValue>),
     /// The distinct values and one code per row.
     Coded(CodedColumn),
+    /// Texts and blanks, coded by the thread that read them.
+    Texts(TextRows),
     /// A `CellValue::Int` per row. `blank` is empty when no row is blank, else one flag per row
     /// (a blank row's number is ignored); so for the other number variants.
     Int { values: Vec<i64>, blank: Vec<bool> },
@@ -57,6 +61,7 @@ impl Values {
         match self {
             Values::Cells(v) => v.len(),
             Values::Coded(c) => c.len(),
+            Values::Texts(t) => t.len(),
             Values::Int { values, .. } | Values::Decimal { values, .. } => values.len(),
             Values::Real { values, .. } | Values::DateTime { values, .. } => values.len(),
         }
@@ -71,6 +76,7 @@ impl Values {
         match self {
             Values::Cells(v) => v.get(row).cloned(),
             Values::Coded(c) => c.get(row).cloned(),
+            Values::Texts(t) => t.get(row),
             Values::Int { values, blank } => number(values, blank, row, CellValue::Int),
             Values::Decimal { values, blank } => number(values, blank, row, CellValue::Decimal),
             Values::Real { values, blank } => number(values, blank, row, CellValue::Real),
@@ -83,6 +89,7 @@ impl Values {
         match self {
             Values::Cells(v) => v,
             Values::Coded(c) => c.to_vec(),
+            Values::Texts(t) => t.to_vec(),
             Values::Int { values, blank } => numbers(values, &blank, CellValue::Int),
             Values::Decimal { values, blank } => numbers(values, &blank, CellValue::Decimal),
             Values::Real { values, blank } => numbers(values, &blank, CellValue::Real),
@@ -95,17 +102,32 @@ impl Values {
     pub fn append_to(self, column: &mut CodedColumn) -> Result<(), Error> {
         let pushed = match self {
             Values::Cells(v) => column.extend(v),
-            Values::Coded(c) if column.is_empty() => {
-                *column = c;
-                Ok(())
-            }
-            Values::Coded(c) => column.append(&c),
+            Values::Coded(c) => column.append_owned(c),
+            Values::Texts(t) => column.append_texts(&t),
             Values::Int { values, blank } => column.extend_numbers(Numbers::Int(&values), &blank),
             Values::Decimal { values, blank } => column.extend_numbers(Numbers::Decimal(&values), &blank),
             Values::Real { values, blank } => column.extend_numbers(Numbers::Real(&values), &blank),
             Values::DateTime { values, blank } => column.extend_numbers(Numbers::DateTime(&values), &blank),
         };
         pushed.map_err(|e| Error::LimitExceeded(e.to_string()))
+    }
+
+    /// Appends the rows to a column being read, where they may wait to be numbered with those that follow
+    /// ([`GrowingColumn`]), on the threads of `run`.
+    pub fn grow(self, column: &mut GrowingColumn, run: Runner<'_>) -> Result<(), Error> {
+        let refused = |e: bicraft_vertipaq::Error| Error::LimitExceeded(e.to_string());
+        let rows = match self {
+            Values::Texts(t) => Rows::Texts(t),
+            Values::Int { values, blank } => Rows::Int(values, blank),
+            Values::Decimal { values, blank } => Rows::Decimal(values, blank),
+            Values::Real { values, blank } => Rows::Real(values, blank),
+            Values::DateTime { values, blank } => Rows::DateTime(values, blank),
+            other @ (Values::Cells(_) | Values::Coded(_)) => {
+                let appended = column.append_with(run, |column| other.append_to(column));
+                return appended.map_err(refused)?;
+            }
+        };
+        column.append(rows, run).map_err(refused)
     }
 
     /// Keeps the first `rows` rows.
@@ -117,6 +139,7 @@ impl Values {
                     *c = c.range(0, rows).unwrap_or_default();
                 }
             }
+            Values::Texts(t) => t.truncate(rows),
             Values::Int { values, blank } | Values::Decimal { values, blank } => {
                 values.truncate(rows);
                 blank.truncate(rows);
@@ -134,6 +157,7 @@ impl Values {
             (_, DataType::Unknown | DataType::Variant) => true,
             (Values::Cells(v), t) => v.iter().all(|v| value::fits(v, t)),
             (Values::Coded(c), t) => c.distinct().iter().all(|v| value::fits(v, t)),
+            (Values::Texts(rows), t) => t == DataType::String || rows.texts().len() == 0,
             (Values::Int { .. }, DataType::Int64)
             | (Values::Decimal { .. }, DataType::Decimal)
             | (Values::Real { .. }, DataType::Double)
@@ -167,6 +191,8 @@ pub struct Chunk {
     date_kinds: Vec<Option<DateKind>>,
     /// [`TableData::left_out`].
     left_out: Vec<String>,
+    /// [`Chunk::read`].
+    read: Option<(u64, u64)>,
 }
 
 impl From<TableData> for Chunk {
@@ -188,6 +214,7 @@ impl From<TableData> for Chunk {
             rows,
             date_kinds,
             left_out,
+            read: None,
         }
     }
 }
@@ -196,16 +223,14 @@ impl Chunk {
     /// Validates and builds a chunk ([`TableData::new`]'s checks).
     pub fn new(columns: Vec<ChunkColumn>) -> Result<Self, Error> {
         let rows = columns.first().map_or(0, |c| c.values.len());
-        let mut seen: Vec<String> = Vec::with_capacity(columns.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(columns.len());
         for c in &columns {
             if c.name.is_empty() {
                 return Err(Error::InvalidTable("a column has an empty name".into()));
             }
-            let lower = c.name.to_lowercase();
-            if seen.contains(&lower) {
+            if !seen.insert(c.name.to_lowercase()) {
                 return Err(Error::InvalidTable(format!("duplicate column name `{}`", c.name)));
             }
-            seen.push(lower);
             if c.values.len() != rows {
                 return Err(Error::InvalidTable(format!(
                     "column `{}` has {} values, expected {rows}",
@@ -225,7 +250,7 @@ impl Chunk {
                 return Err(Error::Value {
                     row: row.saturating_add(1),
                     column: c.name.clone(),
-                    message: format!("{v:?} does not fit column type {:?}", c.data_type),
+                    message: value::misfit(&v, c.data_type),
                 });
             }
         }
@@ -234,11 +259,22 @@ impl Chunk {
             rows,
             date_kinds: Vec::new(),
             left_out: Vec::new(),
+            read: None,
         })
     }
 
     pub(crate) fn set_left_out(&mut self, names: Vec<String>) {
         self.left_out = names;
+    }
+
+    /// How much of the source was read up to this chunk's last row, and how much there is, in the
+    /// source's own unit; `None` when the source does not say.
+    pub fn read(&self) -> Option<(u64, u64)> {
+        self.read
+    }
+
+    pub(crate) fn set_read(&mut self, done: u64, total: u64) {
+        self.read = Some((done, total));
     }
 
     pub(crate) fn set_date_kinds(&mut self, kinds: Vec<Option<DateKind>>) {
@@ -288,6 +324,7 @@ impl Chunk {
             rows: self.rows,
             date_kinds: self.date_kinds,
             left_out: self.left_out,
+            errors: Vec::new(),
         })
     }
 }
@@ -297,10 +334,10 @@ impl Chunk {
 /// distinct values (an error names the first row that holds the value).
 pub fn conform_chunk(data: Chunk, columns: &[Column]) -> Result<Chunk, Error> {
     let mut source = data.columns;
+    let mut sources = crate::Sources::new(columns, source.iter().map(|c| c.name.as_str()));
     let mut out = Vec::new();
-    for col in columns.iter().filter(|c| c.expression.is_none()) {
-        let names: Vec<&str> = source.iter().map(|c| c.name.as_str()).collect();
-        let Some((idx, shared)) = crate::source_of(col, columns, &names) else {
+    for col in columns.iter().filter(|c| crate::loaded(c)) {
+        let Some((idx, shared)) = sources.of(col) else {
             if crate::blank_binary(col, &data.left_out) {
                 out.push(ChunkColumn {
                     name: col.name.clone(),
@@ -360,6 +397,12 @@ fn conform_values(values: Values, target: DataType, column: &str) -> Result<Valu
         message,
     };
     match values {
+        Values::Texts(t) => {
+            let mut coded = CodedColumn::default();
+            let done = coded.append_texts(&t);
+            done.map_err(|e| Error::LimitExceeded(e.to_string()))?;
+            conform_values(Values::Coded(coded), target, column)
+        }
         Values::Coded(c) => {
             // by distinct value: a failing one is reported at the first row holding a failing one
             let mut failed: Vec<Option<String>> = Vec::new();
@@ -384,7 +427,7 @@ fn conform_values(values: Values, target: DataType, column: &str) -> Result<Valu
             }
             let first = c.codes().iter().enumerate().find_map(|(row, code)| {
                 failed
-                    .get_mut(*code as usize)
+                    .get_mut(code as usize)
                     .and_then(Option::take)
                     .map(|message| (row, message))
             });

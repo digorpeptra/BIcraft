@@ -140,6 +140,8 @@ export class Visual extends PackVisual implements IVisual {
                 fontSize: numberOrNull(dv, "labels", "fontSize"),
                 showLegend: objectValue(dv, "legend", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Top"),
+                legendTitleShow: objectValue(dv, "legend", "showTitle", false),
+                legendTitle: objectValue(dv, "legend", "titleText", ""),
                 xStart: objectValue(dv, "categoryAxis", "start", NaN),
                 xEnd: objectValue(dv, "categoryAxis", "end", NaN),
                 yStart: objectValue(dv, "valueAxis", "start", NaN),
@@ -152,6 +154,10 @@ export class Visual extends PackVisual implements IVisual {
                 quadrantColor: objectValue(dv, "quadrants", "lineColor", ""),
             }),
         };
+    }
+
+    protected maxRows(): number {
+        return MAX_POINTS;
     }
 
     protected layout(input: any, w: number, h: number): Out {
@@ -247,7 +253,7 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows()]),
         ]);
         const valueAxis = card("valueAxis", L("Y axis"), [
             group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),

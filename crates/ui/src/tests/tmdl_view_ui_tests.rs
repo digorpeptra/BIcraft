@@ -228,7 +228,15 @@ fn script_tabs_are_added_renamed_duplicated_and_closed() {
     let id = h.state().cmd.tmdl.tabs[1].id;
     assert!(h.state_mut().cmd.tmdl.rename(id, "Measures"));
     steps(&mut h, 2);
-    h.get_by_label("Measures");
+    let r = h.get_by_label("Measures").rect();
+    // Close to the right leaves the tab clicked and those before it
+    click(&mut h, "New script");
+    super::backstage_tests::right_click(&mut h, r.center());
+    click_lowest(&mut h, "Close to the right");
+    let names: Vec<String> = texts(&h).into_iter().map(|t| t.0).collect();
+    assert_eq!(names, ["Script 1", "Measures"]);
+    let v = &h.state().cmd.tmdl;
+    assert_eq!(v.active, 1, "the last tab left is shown");
 }
 
 #[test]

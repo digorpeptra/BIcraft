@@ -9,9 +9,10 @@
 //! malformed record (syntax, field count, row length, too many rows) makes [`read`] return
 //! `None` and the caller reports it with the sequential tokenizer.
 
-use super::{CsvOptions, Inference};
+use super::CsvOptions;
 use crate::csvscan::{self, Budget, Dialect, Quoting, Rec, Scan, Stop};
-use crate::value::{self, Culture};
+use crate::textforms::{self, Inference};
+use crate::value::Culture;
 use crate::{CellValue, ColumnData, DataType, Error, TableData};
 
 /// How a column is filled.
@@ -45,7 +46,7 @@ fn cell(s: &str, quoted: bool, t: DataType, culture: Culture) -> Result<CellValu
     if stringish(t) {
         return Ok(CellValue::Text(s.to_string()));
     }
-    value::parse_text_as_fast(s, t, culture)
+    textforms::read(s, t, culture)
 }
 
 /// Reads `text` (decoded, delimiter chosen); `None` when a record is malformed.
@@ -271,7 +272,7 @@ fn infer_and_convert(
             let nv = if s.is_empty() {
                 Ok(CellValue::Null)
             } else {
-                value::parse_text_as_fast(s, t, culture)
+                textforms::read(s, t, culture)
             };
             *v = match nv {
                 Ok(nv) => nv,

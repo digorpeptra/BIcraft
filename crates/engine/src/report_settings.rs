@@ -413,7 +413,7 @@ pub(crate) fn report_settings(s: &mut Session, p: &Value) -> Result<Value, Strin
         r.extra = extra;
         s.report_dirty = true;
     }
-    let r = s.report.as_ref().ok_or("the session has no report")?;
+    let r = crate::report::report_ref(s)?;
     let mut out = settings_json(r);
     out.insert("changed".into(), json!(changed));
     out.insert(

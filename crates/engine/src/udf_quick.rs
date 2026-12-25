@@ -9,6 +9,7 @@
 //! Role: create dax-expression query
 
 use bicraft_dax::udf::{self, UdfParam, UdfSignature};
+use bicraft_daxlang::quote_table;
 use bicraft_model::{DataType, SemanticModel, Table};
 use serde_json::Value;
 
@@ -55,7 +56,7 @@ fn functions(m: &SemanticModel) -> Vec<Function> {
 fn find<'f>(all: &'f [Function], name: &str) -> Result<&'f Function, String> {
     all.iter()
         .find(|f| f.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| format!("the model has no user-defined function `{name}`"))
+        .ok_or_else(|| crate::not_found::function(all.iter().map(|f| f.name.as_str()), name))
 }
 
 /// The functions `f` calls, transitively, each after the ones it calls, `f` last (a cycle is
@@ -95,10 +96,6 @@ fn definition(f: &Function) -> String {
         f.expression.trim()
     ));
     out
-}
-
-fn quote_table(t: &str) -> String {
-    format!("'{}'", t.replace('\'', "''"))
 }
 
 /// A visible table with a visible column, else any table (row numbers do not count).

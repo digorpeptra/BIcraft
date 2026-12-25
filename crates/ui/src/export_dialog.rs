@@ -96,7 +96,7 @@ pub(crate) fn reason(l: Lang, e: &str) -> String {
     } else {
         None
     };
-    known.map_or_else(|| clip(e, 400), str::to_string)
+    known.map_or_else(|| clip(&crate::engine_words::said(l, e), 400), str::to_string)
 }
 
 /// A file-name-safe stem from a visual's title or name.
@@ -116,7 +116,7 @@ pub(crate) fn stem(s: &str) -> String {
     if t.is_empty() {
         "data".into()
     } else {
-        t.to_string()
+        bicraft_env::files::no_device(t.to_string())
     }
 }
 
@@ -150,7 +150,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            widgets::dialog_width(ui, 420.0);
             widgets::dialog_body(ui, "bicraft-export-data-body", |ui| body(app, ui, &mut st, l));
             footer(app, ui, &mut st, l, &mut close);
         });
@@ -383,5 +383,6 @@ mod tests {
         assert_eq!(stem("Sales / Region"), "Sales _ Region");
         assert_eq!(stem("///"), "___");
         assert_eq!(stem("   "), "data");
+        assert_eq!(stem("Con"), "_Con");
     }
 }

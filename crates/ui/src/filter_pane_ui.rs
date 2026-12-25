@@ -66,7 +66,12 @@ const PANE_ROWS: &[Row] = &[
     ),
     ("transparency", Ctl::Percent, "Transparency", "Transparence"),
     ("border", Ctl::Switch, "Border", "Bordure"),
-    ("border_color", Ctl::Color, "Border colour", "Couleur de bordure"),
+    (
+        "border_color",
+        Ctl::Color,
+        "Border colour",
+        "Couleur de la bordure",
+    ),
     ("font_family", Ctl::Font, "Font", "Police"),
     (
         "foreground_color",
@@ -115,7 +120,12 @@ const CARD_ROWS: &[Row] = &[
     ),
     ("transparency", Ctl::Percent, "Transparency", "Transparence"),
     ("border", Ctl::Switch, "Border", "Bordure"),
-    ("border_color", Ctl::Color, "Border colour", "Couleur de bordure"),
+    (
+        "border_color",
+        Ctl::Color,
+        "Border colour",
+        "Couleur de la bordure",
+    ),
     ("font_family", Ctl::Font, "Font", "Police"),
     (
         "foreground_color",
@@ -449,7 +459,7 @@ pub fn page_cards(app: &mut App, ui: &mut Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (key, en, fr) in [
-                ("pane", "Filter pane", "Volet Filtre"),
+                ("pane", "Filter pane", "Volet Filtres"),
                 ("cards", "Filter cards", "Cartes de filtre"),
             ] {
                 let title = l.t(en, fr);

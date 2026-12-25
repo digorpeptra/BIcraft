@@ -1,0 +1,1936 @@
+// Library functions at their edges, one case a line: an M expression, ` ==> `, its answer as
+// `m/tests_edges.rs` writes one. `!Reason: Message` is an error (its message or its reason may be left
+// out), a table is its type and its rows. Written from each function's public page
+// (learn.microsoft.com/powerquery-m) and the M language specification; see SOURCE.txt.
+// Text
+Text.At("abc", 2) ==> "c"
+Text.At(null, 0) ==> null
+Text.At("abc", 3) ==> !Expression.Error: The 'index' argument is out of range.
+Text.At("abc", -1) ==> !Expression.Error: The 'index' argument is out of range.
+Text.Start("abc", 0) ==> ""
+Text.Start("abc", 10) ==> "abc"
+Text.Start(null, 1) ==> null
+Text.Start("abc", -1) ==> !Expression.Error: The 'count' argument is out of range.
+Text.Start(5, 1) ==> !Expression.Error: We cannot convert the value 5 to type Text.
+Text.Start({"a"}, 1) ==> !Expression.Error: We cannot convert a value of type List to type Text.
+Text.End("abc", 2) ==> "bc"
+Text.End("abc", 10) ==> "abc"
+Text.End(null, 1) ==> null
+Text.End("abc", -1) ==> !Expression.Error: The 'count' argument is out of range.
+Text.Length("") ==> 0
+Text.Length(null) ==> null
+Text.Middle("abc", 1) ==> "bc"
+Text.Middle("abc", 1, null) ==> "bc"
+Text.Middle("abc", 1, 1) ==> "b"
+Text.Middle("abc", 3) ==> ""
+Text.Middle("abc", 1, 50) ==> "bc"
+Text.Middle(null, 1, 1) ==> null
+Text.Middle("abc", -1) ==> !Expression.Error
+Text.Middle("abc", 0, -1) ==> !Expression.Error: The 'count' argument is out of range.
+Text.Range("abc", 1) ==> "bc"
+Text.Range("abc", 1, 2) ==> "bc"
+Text.Range(null, 1) ==> null
+Text.Range("abc", 1, 3) ==> !Expression.Error
+Text.Range("abc", 4) ==> !Expression.Error
+Text.PadStart("abc", 5) ==> "  abc"
+Text.PadStart("abc", 5, "0") ==> "00abc"
+Text.PadStart("abc", 2) ==> "abc"
+Text.PadStart(null, 5) ==> null
+Text.PadStart("abc", 5, "xy") ==> !Expression.Error
+Text.PadStart("abc", -1) ==> !Expression.Error
+Text.PadEnd("abc", 5, "-") ==> "abc--"
+Text.PadEnd("abc", 5, null) ==> "abc  "
+Text.PadEnd(null, 5, "-") ==> null
+Text.Repeat("ab", 0) ==> ""
+Text.Repeat("ab", 3) ==> "ababab"
+Text.Repeat(null, 3) ==> null
+Text.Repeat("ab", -1) ==> !Expression.Error
+Text.Split("", ",") ==> {""}
+Text.Split("a,b,", ",") ==> {"a", "b", ""}
+Text.Split("a--b", "--") ==> {"a", "b"}
+Text.Split(null, ",") ==> !Expression.Error: We cannot convert the value null to type Text.
+Text.SplitAny("a,b;;c", ",;") ==> {"a", "b", "", "c"}
+Text.Combine({}) ==> ""
+Text.Combine({}, ",") ==> ""
+Text.Combine({null}, ",") ==> ""
+Text.Combine({null, "a", null, "b", ""}, ",") ==> "a,b,"
+Text.Combine({"a", "b"}, null) ==> "ab"
+Text.Combine({"a", 1}) ==> !Expression.Error: We cannot convert the value 1 to type Text.
+Text.Combine(null) ==> !Expression.Error: We cannot convert the value null to type List.
+Text.Contains("abc", "") ==> true
+Text.Contains(null, "a") ==> null
+Text.Contains("abc", "B") ==> false
+Text.Contains("abc", "B", null) ==> false
+Text.Contains("abc", "B", Comparer.OrdinalIgnoreCase) ==> true
+Text.Contains("abc", "B", Comparer.FromCulture("en-US", true)) ==> true
+Text.Contains("abc", null) ==> !Expression.Error: We cannot convert the value null to type Text.
+Text.StartsWith("abc", "A") ==> false
+Text.StartsWith("abc", "A", Comparer.OrdinalIgnoreCase) ==> true
+Text.StartsWith(null, "A") ==> null
+Text.StartsWith("a", "abc") ==> false
+Text.EndsWith("abc", "BC") ==> false
+Text.EndsWith("abc", "BC", Comparer.OrdinalIgnoreCase) ==> true
+Text.EndsWith(null, "c") ==> null
+Text.PositionOf("abcabc", "c") ==> 2
+Text.PositionOf("abcabc", "c", Occurrence.Last) ==> 5
+Text.PositionOf("abcabc", "c", Occurrence.All) ==> {2, 5}
+Text.PositionOf("abcabc", "z") ==> -1
+Text.PositionOf("abcabc", "z", Occurrence.All) ==> {}
+Text.PositionOf("abcabc", "C", null, Comparer.OrdinalIgnoreCase) ==> 2
+Text.PositionOf("abcabc", "C", Occurrence.All, Comparer.OrdinalIgnoreCase) ==> {2, 5}
+Text.PositionOf(null, "c") ==> !Expression.Error: We cannot convert the value null to type Text.
+Text.PositionOfAny("abcabc", {"c", "b"}) ==> 1
+Text.PositionOfAny("abcabc", {"c", "b"}, Occurrence.Last) ==> 5
+Text.PositionOfAny("abcabc", {"c", "b"}, Occurrence.All) ==> {1, 2, 4, 5}
+Text.PositionOfAny("abcabc", {}) ==> -1
+Text.PositionOfAny("abcabc", {"z"}, Occurrence.All) ==> {}
+Text.Insert("abc", 0, "x") ==> "xabc"
+Text.Insert("abc", 3, "x") ==> "abcx"
+Text.Insert(null, 0, "x") ==> null
+Text.Insert("abc", 4, "x") ==> !Expression.Error
+Text.Insert("abc", -1, "x") ==> !Expression.Error
+Text.Remove("a1b2", {"0".."9"}) ==> "ab"
+Text.Remove("a1b2", "a") ==> "1b2"
+Text.Remove("a1b2", {}) ==> "a1b2"
+Text.Remove(null, "a") ==> null
+Text.Select("a1b2", {"0".."9"}) ==> "12"
+Text.Select("a1b2", {}) ==> ""
+Text.Select(null, "a") ==> null
+Text.RemoveRange("abcd", 1) ==> "acd"
+Text.RemoveRange("abcd", 1, null) ==> "acd"
+Text.RemoveRange("abcd", 1, 2) ==> "ad"
+Text.RemoveRange("abcd", 1, 0) ==> "abcd"
+Text.RemoveRange(null, 1) ==> null
+Text.RemoveRange("abcd", 1, 9) ==> !Expression.Error
+Text.Replace("aXa", "a", "") ==> "X"
+Text.Replace("aXa", "x", "y") ==> "aXa"
+Text.Replace(null, "a", "b") ==> null
+Text.Replace("a", null, "b") ==> !Expression.Error: We cannot convert the value null to type Text.
+Text.ReplaceRange("abcd", 1, 2, "XYZ") ==> "aXYZd"
+Text.ReplaceRange("abcd", 4, 0, "X") ==> "abcdX"
+Text.ReplaceRange(null, 1, 2, "X") ==> null
+Text.ReplaceRange("abcd", 3, 2, "X") ==> !Expression.Error
+Text.Reverse("abc") ==> "cba"
+Text.Reverse("") ==> ""
+Text.Reverse(null) ==> null
+Text.Trim("  a b#(tab)#(lf)") ==> "a b"
+Text.Trim("#(00A0)a#(00A0)") ==> "a"
+Text.Trim("xxaxx", "x") ==> "a"
+Text.Trim("xyabyx", {"x", "y"}) ==> "ab"
+Text.Trim("  a  ", null) ==> "a"
+Text.Trim("   ") ==> ""
+Text.Trim(null) ==> null
+Text.Trim("xyaxy", "xy") ==> !Expression.Error
+Text.TrimStart("xxaxx", "x") ==> "axx"
+Text.TrimStart(null) ==> null
+Text.TrimEnd("xxaxx", {"x"}) ==> "xxa"
+Text.TrimEnd(" a ") ==> " a"
+Text.Clean("a#(lf)b#(0001)c") ==> "abc"
+Text.Clean(null) ==> null
+Text.Upper("i", "tr-TR") ==> "İ"
+Text.Upper(null) ==> null
+Text.Lower("I", "tr-TR") ==> "ı"
+Text.Lower("ÉA") ==> "éa"
+Text.Lower(null) ==> null
+Text.Proper("hELLO  wORLD") ==> "Hello  World"
+Text.Proper(null) ==> null
+Text.Proper("") ==> ""
+Text.From(null) ==> null
+Text.From(true) ==> "true"
+Text.From(1.5, "fr-FR") ==> "1,5"
+Text.From(#date(2024, 2, 29), "fr-FR") ==> "29/02/2024"
+Text.From(#duration(1, 2, 3, 4)) ==> "1.02:03:04"
+Text.From(#binary({1, 2})) ==> "AQI="
+Text.From({1}) ==> !Expression.Error: We cannot convert a value of type List to type Text.
+Text.From([a = 1]) ==> !Expression.Error: We cannot convert a value of type Record to type Text.
+Text.From(type number) ==> !Expression.Error: We cannot convert a value of type Type to type Text.
+Text.Format("#{1} #{0}", {1, "a"}) ==> "a 1"
+Text.Format("#[a]!", [a = 1.5], "fr-FR") ==> "1,5!"
+Text.Format("none", {}) ==> "none"
+Text.Format("[#{0}]", {null}) ==> "[]"
+Text.Format("#{2}", {1}) ==> !Expression.Error
+Text.Format("#[z]", [a = 1]) ==> !Expression.Error: The field 'z' of the record wasn't found.
+Text.FromBinary(null) ==> null
+Text.FromBinary(#binary({0xEF, 0xBB, 0xBF, 0x41})) ==> "A"
+Text.FromBinary(#binary({0xFF, 0xFE, 0x41, 0})) ==> "A"
+Text.FromBinary(#binary({0xE9}), TextEncoding.Windows) ==> "é"
+Text.FromBinary(#binary({})) ==> ""
+Text.ToBinary("é") ==> 0xC3A9
+Text.ToBinary("é", TextEncoding.Unicode) ==> 0xE900
+Text.ToBinary("é", TextEncoding.BigEndianUnicode, true) ==> 0xFEFF00E9
+Text.ToBinary("a", null, true) ==> 0xEFBBBF61
+Text.ToBinary(null) ==> null
+Text.ToList("ab") ==> {"a", "b"}
+Text.ToList("") ==> {}
+Text.ToList(null) ==> !Expression.Error: We cannot convert the value null to type Text.
+Text.BeforeDelimiter("a-b-c", "-") ==> "a"
+Text.BeforeDelimiter("a-b-c", "-", 1) ==> "a-b"
+Text.BeforeDelimiter("a-b-c", "-", {0, RelativePosition.FromEnd}) ==> "a-b"
+Text.BeforeDelimiter("a-b-c", "-", {1, RelativePosition.FromStart}) ==> "a-b"
+Text.BeforeDelimiter("abc", "-") ==> "abc"
+Text.BeforeDelimiter("a-b", "-", 5) ==> "a-b"
+Text.BeforeDelimiter("a-b", "-", -1) ==> !Expression.Error
+Text.AfterDelimiter("a-b-c", "-") ==> "b-c"
+Text.AfterDelimiter("a-b-c", "-", 1) ==> "c"
+Text.AfterDelimiter("a-b-c", "-", {1, RelativePosition.FromEnd}) ==> "b-c"
+Text.AfterDelimiter("abc", "-") ==> ""
+Text.AfterDelimiter("a-b", "-", 5) ==> ""
+Text.BetweenDelimiters("a(b)(c)", "(", ")") ==> "b"
+Text.BetweenDelimiters("a(b)(c)", "(", ")", 1) ==> "c"
+Text.BetweenDelimiters("a(b)(c)", "(", ")", 1, 0) ==> "c"
+Text.BetweenDelimiters("a(b)(c)", "(", ")", 0, 1) ==> "b)(c"
+Text.BetweenDelimiters("a(b)(c)", "(", ")", {0, RelativePosition.FromEnd}) ==> "c"
+Text.BetweenDelimiters("abc", "(", ")") ==> ""
+Text.InferNumberType("a") ==> !
+Character.FromNumber(9) ==> "#(tab)"
+Character.FromNumber(128512) ==> "😀"
+Character.FromNumber(null) ==> null
+Character.FromNumber(-1) ==> !Expression.Error
+Character.FromNumber(1114112) ==> !Expression.Error
+Character.ToNumber("😀") ==> 128512
+Character.ToNumber(null) ==> null
+Guid.From(null) ==> null
+Guid.From("x") ==> !
+// Splitters, combiners, replacers, comparers, lines
+Splitter.SplitByNothing()("a,b") ==> {"a,b"}
+Splitter.SplitByNothing()(5) ==> {5}
+Splitter.SplitTextByDelimiter(",")("a,b,,") ==> {"a", "b", "", ""}
+Splitter.SplitTextByDelimiter(",")("") ==> {""}
+Splitter.SplitTextByDelimiter(",", QuoteStyle.None)("""a,b"",c") ==> {"""a", "b""", "c"}
+Splitter.SplitTextByDelimiter(",", QuoteStyle.Csv)("""a,b"",c") ==> {"a,b", "c"}
+Splitter.SplitTextByDelimiter(",")(5) ==> !Expression.Error: We cannot convert the value 5 to type Text.
+Splitter.SplitTextByAnyDelimiter({",", ";"})("a;b,c") ==> {"a", "b", "c"}
+Splitter.SplitTextByEachDelimiter({",", ";", ","})("a,b;c,d") ==> {"a", "b", "c", "d"}
+Splitter.SplitTextByEachDelimiter({","}, null, true)("a,b,c") ==> {"a,b", "c"}
+Splitter.SplitTextByLengths({2, 3})("AB12345") ==> {"AB", "123"}
+Splitter.SplitTextByLengths({5, 2}, true)("RedmondWA98052") ==> {"WA", "98052"}
+Splitter.SplitTextByLengths({-1})("abc") ==> !Expression.Error
+Splitter.SplitTextByPositions({0, 3, 4})("ABC|12345") ==> {"ABC", "|", "12345"}
+Splitter.SplitTextByPositions({0, 5}, true)("RedmondWA98052") ==> {"RedmondWA", "98052"}
+Splitter.SplitTextByRanges({{0, 4}, {2, 10}})("codelimiter") ==> {"code", "delimiter"}
+Splitter.SplitTextByRanges({{0, 2}, {2, null}})("abcde") ==> {"ab", "cde"}
+Splitter.SplitTextByRepeatedLengths(3)("12345678") ==> {"123", "456", "78"}
+Splitter.SplitTextByRepeatedLengths(3, true)("12345678") ==> {"12", "345", "678"}
+Splitter.SplitTextByRepeatedLengths(0)("abc") ==> !Expression.Error
+Splitter.SplitTextByWhitespace()("a#(tab)b c") ==> {"a", "b", "c"}
+Splitter.SplitTextByCharacterTransition({"A".."Z"}, {"a".."z"})("Abc123") ==> {"A", "bc123"}
+Splitter.SplitTextByCharacterTransition((c) => Text.Contains("abc", c), {"0".."9"})("Abc123") ==> {"Abc", "123"}
+Combiner.CombineTextByDelimiter(";")({"a", "b", "c"}) ==> "a;b;c"
+Combiner.CombineTextByDelimiter(";")({}) ==> ""
+Combiner.CombineTextByDelimiter(";", QuoteStyle.Csv)({"a;b", "c"}) ==> """a;b"";c"
+Combiner.CombineTextByEachDelimiter({"=", "+"})({"a", "b", "c"}) ==> "a=b+c"
+Combiner.CombineTextByLengths({1, 2, 3})({"aaa", "bbb", "ccc"}) ==> "abbccc"
+Combiner.CombineTextByLengths({1, 2, 3}, "*********")({"aaa", "bbb", "ccc"}) ==> "abbccc***"
+Combiner.CombineTextByPositions({0, 5, 10})({"abc", "def", "ghi"}) ==> "abc  def  ghi"
+Combiner.CombineTextByRanges({{0, 1}, {3, 2}, {6, null}})({"abc", "def", "ghijkl"}) ==> "a  de ghijkl"
+Replacer.ReplaceText(null, "a", "b") ==> null
+Replacer.ReplaceText("aba", "a", "") ==> "b"
+Replacer.ReplaceText(1, "a", "b") ==> !Expression.Error: We cannot convert the value 1 to type Text.
+Replacer.ReplaceValue(1, 1, 2) ==> 2
+Replacer.ReplaceValue("1", 1, 2) ==> "1"
+Replacer.ReplaceValue(null, null, 0) ==> 0
+Replacer.ReplaceValue("abc", "b", "x") ==> "abc"
+Comparer.Equals(Comparer.OrdinalIgnoreCase, "a", "A") ==> true
+Comparer.Equals(Comparer.Ordinal, "a", "A") ==> false
+Comparer.Equals((x, y) => 0, "a", "z") ==> true
+Comparer.Ordinal("a", "b") ==> -1
+Comparer.Ordinal("b", "a") ==> 1
+Comparer.OrdinalIgnoreCase("B", "b") ==> 0
+Comparer.FromCulture("en-US")("a", "A") = 0 ==> false
+Comparer.FromCulture("en-US", true)("a", "A") ==> 0
+Comparer.FromCulture(null) ==> !Expression.Error: We cannot convert the value null to type Text.
+Lines.FromText("a#(cr,lf)b#(lf)c") ==> {"a", "b", "c"}
+Lines.FromText("a#(lf)""b#(lf)c""", QuoteStyle.Csv) ==> {"a", """b#(lf)c"""}
+Lines.FromText("a#(cr,lf)b", null, true) ==> {"a#(cr)#(lf)", "b"}
+Lines.FromText("a#(lf)b", [IncludeLineSeparators = true]) ==> {"a#(lf)", "b"}
+Lines.FromBinary(#binary({0xE9, 10, 0x61}), null, null, TextEncoding.Windows) ==> {"é", "a"}
+Lines.ToText({"a", "b"}) ==> "a#(cr)#(lf)b#(cr)#(lf)"
+Lines.ToText({"a", "b"}, "|") ==> "a|b|"
+Lines.ToText({}) ==> ""
+Lines.ToText({"a", 1}) ==> !Expression.Error: We cannot convert the value 1 to type Text.
+Lines.ToBinary({"a"}, "#(lf)", TextEncoding.Utf16, true) ==> 0xFFFE61000A00
+// Logical
+Logical.From(null) ==> null
+Logical.From(0) ==> false
+Logical.From(-2.5) ==> true
+Logical.From("TRUE") ==> true
+Logical.From("yes") ==> !
+Logical.From({}) ==> !Expression.Error: We cannot convert a value of type List to type Logical.
+Logical.From(#date(2024, 1, 1)) ==> !Expression.Error
+Logical.FromText("False") ==> false
+Logical.FromText(null) ==> null
+Logical.FromText(1) ==> !Expression.Error: We cannot convert the value 1 to type Text.
+Logical.ToText(null) ==> null
+Logical.ToText(true) ==> "true"
+Logical.ToText("a") ==> !Expression.Error: We cannot convert the value "a" to type Logical.
+// Numbers
+Number.Abs(null) ==> null
+Number.Abs(-5) ==> 5
+Number.Abs("a") ==> !Expression.Error: We cannot convert the value "a" to type Number.
+Number.Abs(true) ==> !Expression.Error: We cannot convert the value true to type Number.
+Number.Round(null, 2) ==> null
+Number.Round(2.5) ==> 2
+Number.Round(3.5) ==> 4
+Number.Round(-2.5) ==> -2
+Number.Round(1.25, 1) ==> 1.2
+Number.Round(1.35, 1) ==> 1.4
+Number.Round(1250, -2) ==> 1200
+Number.Round(2.5, null, RoundingMode.Up) ==> 3
+Number.Round(-2.5, 0, RoundingMode.Up) ==> -2
+Number.Round(2.5, 0, RoundingMode.Down) ==> 2
+Number.Round(-2.5, 0, RoundingMode.Down) ==> -3
+Number.Round(-2.5, 0, RoundingMode.AwayFromZero) ==> -3
+Number.Round(-2.5, 0, RoundingMode.TowardZero) ==> -2
+Number.Round(2.6, 0, RoundingMode.TowardZero) ==> 3
+Number.RoundUp(-1.2) ==> -1
+Number.RoundUp(1.234, 2) ==> 1.24
+Number.RoundUp(null) ==> null
+Number.RoundUp(1201, -2) ==> 1300
+Number.RoundDown(-1.2) ==> -2
+Number.RoundDown(1.999, 2) ==> 1.99
+Number.RoundDown(null, 2) ==> null
+Number.RoundTowardZero(-1.7) ==> -1
+Number.RoundTowardZero(1.79, 1) ==> 1.7
+Number.RoundTowardZero(null) ==> null
+Number.RoundAwayFromZero(-1.2) ==> -2
+Number.RoundAwayFromZero(1.21, 1) ==> 1.3
+Number.RoundAwayFromZero(null) ==> null
+Number.Mod(5, 3) ==> 2
+Number.Mod(-5, 3) ==> -2
+Number.Mod(5, -3) ==> 2
+Number.Mod(5.5, 2) ==> 1.5
+Number.Mod(null, 2) ==> null
+Number.Mod(2, null) ==> null
+Number.Mod(5, 3, Precision.Decimal) ==> 2
+Number.IntegerDivide(6, 4) ==> 1
+Number.IntegerDivide(8.3, 3) ==> 2
+Number.IntegerDivide(-7, 2) ==> -3
+Number.IntegerDivide(null, 2) ==> null
+Number.IntegerDivide(2, null) ==> null
+Number.Power(0, 0) ==> 1
+Number.Power(-1, 0.5) ==> #nan
+Number.Power(0, -1) ==> #infinity
+Number.Power(null, 2) ==> null
+Number.Power(2, null) ==> null
+Number.Sqrt(-1) ==> #nan
+Number.Sqrt(null) ==> null
+Number.Ln(0) ==> -#infinity
+Number.Ln(-1) ==> #nan
+Number.Ln(null) ==> null
+Number.Log(1) ==> 0
+Number.Log(8, 2) ==> 3
+Number.Log(8, null) - Number.Ln(8) ==> 0
+Number.Log(null, 2) ==> null
+Number.Log10(1000) ==> 3
+Number.Log10(null) ==> null
+Number.Exp(0) ==> 1
+Number.Exp(null) ==> null
+Number.Sign(-3) ==> -1
+Number.Sign(0) ==> 0
+Number.Sign(null) ==> null
+Number.Factorial(0) ==> 1
+Number.Factorial(10) ==> 3628800
+Number.Factorial(null) ==> null
+Number.Factorial(-1) ==> !Expression.Error
+Number.Combinations(5, 3) ==> 10
+Number.Combinations(5, 0) ==> 1
+Number.Combinations(null, 3) ==> null
+Number.Permutations(5, 3) ==> 60
+Number.Permutations(5, null) ==> null
+Number.IsEven(0) ==> true
+Number.IsEven(-3) ==> false
+Number.IsOdd(-3) ==> true
+Number.IsOdd(0) ==> false
+Number.IsEven(null) ==> !Expression.Error: We cannot convert the value null to type Number.
+Number.IsNaN(0/0) ==> true
+Number.IsNaN(1/0) ==> false
+Number.IsNaN(null) ==> !Expression.Error: We cannot convert the value null to type Number.
+Number.BitwiseAnd(6, 3) ==> 2
+Number.BitwiseOr(6, 3) ==> 7
+Number.BitwiseXor(6, 3) ==> 5
+Number.BitwiseNot(5) ==> -6
+Number.BitwiseShiftLeft(1, 3) ==> 8
+Number.BitwiseShiftRight(8, 2) ==> 2
+Number.BitwiseAnd(null, 1) ==> null
+Number.BitwiseNot(null) ==> null
+Number.Sin(0) ==> 0
+Number.Cos(0) ==> 1
+Number.Tan(0) ==> 0
+Number.Asin(2) ==> #nan
+Number.Acos(1) ==> 0
+Number.Atan(null) ==> null
+Number.Atan2(0, 1) ==> 0
+Number.Atan2(null, 1) ==> null
+Number.Sinh(0) ==> 0
+Number.Cosh(0) ==> 1
+Number.Tanh(null) ==> null
+Number.FromText(null) ==> null
+Number.FromText(" 12 ") ==> 12
+Number.FromText("3,423.10") ==> 3423.1
+Number.FromText("5.0E-2") ==> 0.05
+Number.FromText("1.234,5", "de-DE") ==> 1234.5
+Number.FromText("abc") ==> !DataFormat.Error: We couldn't convert to Number.
+Number.FromText(5) ==> !Expression.Error: We cannot convert the value 5 to type Text.
+Number.From(null) ==> null
+Number.From(true) ==> 1
+Number.From(false) ==> 0
+Number.From("a") ==> !DataFormat.Error: We couldn't convert to Number.
+Number.From(#date(1900, 1, 1)) ==> 2
+Number.From(#time(6, 0, 0)) ==> 0.25
+Number.From(#duration(1, 12, 0, 0)) ==> 1.5
+Number.From(#duration(-1, -12, 0, 0)) ==> -1.5
+Number.From(#date(1899, 12, 29)) ==> -1
+Number.From(#datetime(1899, 12, 29, 6, 0, 0)) ==> -1.25
+Number.From(#datetime(1899, 12, 28, 18, 0, 0)) ==> -2.75
+Number.From(#datetimezone(1899, 12, 29, 6, 0, 0, 2, 0)) ==> -1.25
+Number.From({}) ==> !Expression.Error: We cannot convert a value of type List to type Number.
+Number.From(#table({}, {})) ==> !Expression.Error: We cannot convert a value of type Table to type Number.
+Number.From(each _) ==> !Expression.Error: We cannot convert a value of type Function to type Number.
+Number.ToText(null) ==> null
+Number.ToText(5, "D3") ==> "005"
+Number.ToText(1234.5, "N1", "de-DE") ==> "1.234,5"
+Number.ToText(255, "X") ==> "FF"
+Number.ToText(1.5, null, "fr-FR") ==> "1,5"
+Number.ToText(5.5, "D") ==> !Expression.Error
+Number.ToText("a") ==> !Expression.Error: We cannot convert the value "a" to type Number.
+Byte.From(null) ==> null
+Byte.From(4.5) ==> 4
+Byte.From("5.5") ==> 6
+Byte.From(4.5, null, RoundingMode.AwayFromZero) ==> 5
+Byte.From(256) ==> !Expression.Error
+Byte.From(-1) ==> !Expression.Error
+Byte.From("a") ==> !DataFormat.Error: We couldn't convert to Number.
+Int8.From(-128) ==> -128
+Int8.From(128) ==> !Expression.Error
+Int16.From(32767.4) ==> 32767
+Int16.From(32768) ==> !Expression.Error
+Int32.From(2147483648) ==> !Expression.Error
+Int32.From("1 000", "sv-SE") ==> 1000
+Int64.From(-2.5) ==> -2
+Int64.From(-2.5, null, RoundingMode.Down) ==> -3
+Int64.From(true) ==> 1
+Int64.From(null) ==> null
+Int64.From(1e19) ==> !Expression.Error
+Int64.From({}) ==> !Expression.Error
+Currency.From(1.23455) ==> 1.2346
+Currency.From(1.23465) ==> 1.2346
+Currency.From(1.23465, null, RoundingMode.Up) ==> 1.2347
+Currency.From(1e15) ==> !Expression.Error
+Currency.From(null) ==> null
+Decimal.From("4.5") ==> 4.5
+Decimal.From(1e30) ==> !Expression.Error
+Decimal.From(null) ==> null
+Double.From("4,5", "fr-FR") ==> 4.5
+Double.From(null) ==> null
+Single.From(0.5) ==> 0.5
+Single.From(1e39) ==> !Expression.Error
+Single.From(null) ==> null
+Percentage.From("12.3%") ==> 0.123
+Percentage.From(0.5) ==> 0.5
+Percentage.From(null) ==> null
+Percentage.From("a%") ==> !DataFormat.Error
+// Lists
+{1, 2}{1} ==> 2
+{1, 2}{5} ==> !Expression.Error: There weren't enough elements in the enumeration to complete the operation.
+{1, 2}{5}? ==> null
+{1, 2}{-1} ==> !Expression.Error
+{1, error "x"}{0} ==> 1
+{1, error "x"} ==> {1, !Expression.Error}
+List.Count({1, error "x"}) ==> 2
+List.Count({}) ==> 0
+List.Count(null) ==> !Expression.Error: We cannot convert the value null to type List.
+List.NonNullCount({1, null, "a"}) ==> 2
+List.IsEmpty({null}) ==> false
+List.IsEmpty({}) ==> true
+List.First({}) ==> null
+List.First({}, 9) ==> 9
+List.First({null}, 9) ==> null
+List.First({1, error "x"}) ==> 1
+List.First({error "x"}) ==> !Expression.Error: x
+List.Last({}) ==> null
+List.Last({}, 9) ==> 9
+List.Last({1, 2}) ==> 2
+List.FirstN({1, 2, 3}, 2) ==> {1, 2}
+List.FirstN({1, 2, 3}, 9) ==> {1, 2, 3}
+List.FirstN({1, 2, 3}, 0) ==> {}
+List.FirstN({1, 2, 3, 1}, each _ < 3) ==> {1, 2}
+List.FirstN({}, 2) ==> {}
+List.FirstN({1, 2, 3}, -1) ==> !Expression.Error: The 'count' argument is out of range.
+List.LastN({1, 2, 3}, 2) ==> {2, 3}
+List.LastN({5, 1, 3, 4}, each _ > 2) ==> {3, 4}
+List.LastN({}, 2) ==> {}
+List.LastN({1, 2}, null) ==> !Expression.Error
+List.LastN({1, 2, 3}, -1) ==> !Expression.Error: The 'count' argument is out of range.
+List.Skip({1, 2, 3}) ==> {2, 3}
+List.Skip({1, 2, 3}, null) ==> {2, 3}
+List.Skip({1, 2, 3}, 9) ==> {}
+List.Skip({1, 2, 3, 1}, each _ < 3) ==> {3, 1}
+List.Skip({}) ==> {}
+List.RemoveFirstN({1, 2, 3}) ==> {2, 3}
+List.RemoveFirstN({1, 2, 3}, 2) ==> {3}
+List.RemoveFirstN({}, 3) ==> {}
+List.RemoveLastN({1, 2, 3}) ==> {1, 2}
+List.RemoveLastN({1, 2, 3}, null) ==> {1, 2}
+List.RemoveLastN({1, 2, 3}, 9) ==> {}
+List.RemoveLastN({5, 1, 4, 6}, each _ > 3) ==> {5, 1}
+List.Range({1, 2, 3}, 1) ==> {2, 3}
+List.Range({1, 2, 3}, 1, 1) ==> {2}
+List.Range({1, 2, 3}, 1, 9) ==> {2, 3}
+List.Range({1, 2, 3}, 3) ==> {}
+List.Range({1, 2, 3}, 0, 0) ==> {}
+List.Range({1, 2, 3}, -1) ==> !Expression.Error
+List.Range({1, 2, 3}, 0, -1) ==> !Expression.Error: The 'count' argument is out of range.
+List.Sum({}) ==> null
+List.Sum({null}) ==> null
+List.Sum({1, null, 2}) ==> 3
+List.Sum({#duration(0, 1, 0, 0), #duration(0, 2, 0, 0)}) ==> #duration(0, 3, 0, 0)
+List.Sum({1, "a"}) ==> !Expression.Error: We cannot apply operator + to types Number and Text.
+List.Sum({1, error "x"}) ==> !Expression.Error: x
+List.Sum({0.1, 0.2}, Precision.Decimal) ==> 0.3
+List.Average({}) ==> null
+List.Average({null, 3, 5}) ==> 4
+List.Average({#date(2024, 1, 1), #date(2024, 1, 3)}) ==> #date(2024, 1, 2)
+List.Average({#duration(0, 1, 0, 0), #duration(0, 2, 0, 0)}) ==> #duration(0, 1, 30, 0)
+List.Average({"a"}) ==> !Expression.Error
+List.Product({2, null, 3}) ==> 6
+List.Product({}) ==> null
+List.Product({null}) ==> null
+List.Max({}) ==> null
+List.Max({}, 9) ==> 9
+List.Max({1, null, 3}) ==> 3
+List.Max({1, 2, 3}, null, each -_) ==> 1
+List.Max({"a", "B"}, null, Comparer.OrdinalIgnoreCase) ==> "B"
+List.Max({"a", "B"}) ==> "a"
+List.Min({}) ==> null
+List.Min({}, 9) ==> 9
+List.Min({3, 1, 2}) ==> 1
+List.Min({"b", "A"}, null, Comparer.OrdinalIgnoreCase) ==> "A"
+List.MaxN({3, 1, 2}, 2) ==> {3, 2}
+List.MaxN({3, 1, 2}, 9) ==> {3, 2, 1}
+List.MaxN({3, 1, 2}, 0) ==> {}
+List.MaxN({3, 1, 2}, each _ > 1) ==> {3, 2}
+List.MaxN({}, 2) ==> {}
+List.MinN({3, 1, 2}, 2) ==> {1, 2}
+List.MinN({3, 1, 2}, null) ==> {1}
+List.MinN({3, 1, 2}, each _ < 3) ==> {1, 2}
+List.MinN({3, 1, 2}, 2, each -_) ==> {3, 2}
+List.Median({}) ==> null
+List.Median({null}) ==> null
+List.Median({4, 1, 3, 2}) ==> 2.5
+List.Median({null, 1, 3}) ==> 2
+List.Median({"a", "b", "c", "d"}) ==> "b"
+List.Median({#duration(1, 0, 0, 0), #duration(2, 0, 0, 0)}) ==> #duration(1, 12, 0, 0)
+List.Median({#time(1, 0, 0), #time(2, 0, 0)}) ==> #time(1, 30, 0)
+List.Median({#date(2024, 1, 1), #date(2024, 1, 3)}) ==> #date(2024, 1, 1)
+List.Median({#datetime(2024, 1, 1, 0, 0, 0), #datetime(2024, 1, 3, 0, 0, 0)}) ==> #datetime(2024, 1, 2, 0, 0, 0)
+List.Mode({}) ==> !Expression.Error
+List.Mode({1, 1, 2, 2}) ==> 2
+List.Mode({"a", "A", "b"}, Comparer.OrdinalIgnoreCase) = "b" ==> false
+List.Modes({}) ==> !Expression.Error
+List.Modes({1, 1, 2, 2, 3}) ==> {1, 2}
+List.StandardDeviation({1, 3}) ==> 1.4142135623730951
+List.StandardDeviation({}) ==> !Expression.Error
+List.StandardDeviation({"a"}) ==> !Expression.Error
+List.Covariance({1, 3}, {1, 3}) ==> 1
+List.Covariance({1, 2, 3}, {1, 2}) ==> !Expression.Error
+List.Percentile({5, 3, 1, 7, 9}, 0.25) ==> 3
+List.Percentile({5, 3, 1, 7, 9}, {0, 0.5, 1}) ==> {1, 5, 9}
+List.Percentile({5, 3, 1, 7, 9}, 1.5) ==> !Expression.Error
+List.Percentile({1, 2}, 0.5, [PercentileMode = PercentileMode.SqlDisc]) ==> 1
+List.Percentile({1, 2}, 0.5, [PercentileMode = PercentileMode.SqlCont]) ==> 1.5
+List.Distinct({1, "1", 1, null, null}) ==> {1, "1", null}
+List.Distinct({}) ==> {}
+List.Distinct({"a", "A", "b"}, Comparer.OrdinalIgnoreCase) ==> {"a", "b"}
+List.Distinct({1, 2, 3, 4}, each Number.Mod(_, 2)) ==> {1, 2}
+List.Distinct({"a1", "A2", "b1"}, {each Text.Start(_, 1), Comparer.OrdinalIgnoreCase}) ==> {"a1", "b1"}
+List.Distinct({{1}, {1}, [a = 1], [a = 1]}) ==> {{1}, [a = 1]}
+List.IsDistinct({}) ==> true
+List.IsDistinct({null, null}) ==> false
+List.IsDistinct({"a", "A"}, Comparer.OrdinalIgnoreCase) ==> false
+List.IsDistinct({1, 3}, each Number.Mod(_, 2)) ==> false
+List.Contains({1, 2}, null) ==> false
+List.Contains({1, null}, null) ==> true
+List.Contains({}, 1) ==> false
+List.Contains({"a"}, "A") ==> false
+List.Contains({"a"}, "A", Comparer.OrdinalIgnoreCase) ==> true
+List.Contains({1, 2}, 4, each Number.Mod(_, 2)) ==> true
+List.Contains({{1, 2}}, {1, 2}) ==> true
+List.ContainsAll({1, 2}, {}) ==> true
+List.ContainsAll({1, 2}, {1, 3}) ==> false
+List.ContainsAll({"a"}, {"A"}, Comparer.OrdinalIgnoreCase) ==> true
+List.ContainsAny({1, 2}, {}) ==> false
+List.ContainsAny({1, 2}, {3, 2}) ==> true
+List.ContainsAny({"a"}, {"A"}, Comparer.OrdinalIgnoreCase) ==> true
+List.PositionOf({1, 2, 1}, 1) ==> 0
+List.PositionOf({1, 2, 1}, 1, Occurrence.Last) ==> 2
+List.PositionOf({1, 2, 1}, 1, Occurrence.All) ==> {0, 2}
+List.PositionOf({1, 2, 1}, 9) ==> -1
+List.PositionOf({1, 2, 1}, 9, Occurrence.All) ==> {}
+List.PositionOf({}, 1) ==> -1
+List.PositionOf({"a", "b"}, "B", null, Comparer.OrdinalIgnoreCase) ==> 1
+List.PositionOf({null}, null) ==> 0
+List.PositionOfAny({1, 2, 3}, {3, 2}) ==> 1
+List.PositionOfAny({1, 2, 3}, {3, 2}, Occurrence.All) ==> {1, 2}
+List.PositionOfAny({1, 2, 3}, {3, 2}, Occurrence.Last) ==> 2
+List.PositionOfAny({1, 2, 3}, {}) ==> -1
+List.Positions({"a", "b"}) ==> {0, 1}
+List.Positions({}) ==> {}
+List.Difference({1, 2, 3, 3}, {3}) ==> {1, 2, 3}
+List.Difference({}, {1}) ==> {}
+List.Difference({1, null}, {null}) ==> {1}
+List.Difference({"a", "b"}, {"A"}, Comparer.OrdinalIgnoreCase) ==> {"b"}
+List.RemoveItems({1, 2, 3, 3}, {3, 9}) ==> {1, 2}
+List.RemoveItems({}, {1}) ==> {}
+List.RemoveMatchingItems({"a", "b", "A"}, {"A"}, Comparer.OrdinalIgnoreCase) ==> {"b"}
+List.RemoveMatchingItems({1, 2}, {}) ==> {1, 2}
+List.Intersect({{1, 1, 2}, {1, 1, 3}}) ==> {1, 1}
+List.Intersect({{1, 2}, {}}) ==> {}
+List.Intersect({{"a", "b"}, {"B"}}, Comparer.OrdinalIgnoreCase) ==> {"b"}
+List.Union({{1, 2}, {2, 3}, {3, 4}}) ==> {1, 2, 3, 4}
+List.Union({{1, 1}, {1}}) ==> {1, 1}
+List.Union({}) ==> {}
+List.Union({{"a"}, {"A", "b"}}, Comparer.OrdinalIgnoreCase) ==> {"a", "b"}
+List.AllTrue({}) ==> true
+List.AllTrue({true, false}) ==> false
+List.AnyTrue({}) ==> false
+List.AnyTrue({false, true}) ==> true
+List.AnyTrue({false, 2 = 2, null}) ==> true
+List.MatchesAll({}, each false) ==> true
+List.MatchesAll({1, 2}, each _ > 1) ==> false
+List.MatchesAny({}, each true) ==> false
+List.MatchesAny({1, 2}, each _ > 1) ==> true
+List.Accumulate({}, 5, (s, c) => s + c) ==> 5
+List.Accumulate({1, null}, 5, (s, c) => s + c) ==> null
+List.Accumulate({1, 2}, null, (s, c) => c) ==> 2
+List.Alternate({1..10}, 1) ==> {2, 3, 4, 5, 6, 7, 8, 9, 10}
+List.Alternate({1..10}, 1, 1) ==> {2, 4, 6, 8, 10}
+List.Alternate({1..10}, 1, 1, 1) ==> {1, 3, 5, 7, 9}
+List.Alternate({1..10}, 1, 2, 1) ==> {1, 3, 4, 6, 7, 9, 10}
+List.Alternate({}, 1) ==> {}
+List.Buffer({}) ==> {}
+List.Combine({}) ==> {}
+List.Combine({{1}, {}, {2, {3}}}) ==> {1, 2, {3}}
+List.Combine({{1}, 2}) ==> !Expression.Error: We cannot convert the value 2 to type List.
+List.Dates(#date(2024, 2, 28), 3, #duration(1, 0, 0, 0)) ==> {#date(2024, 2, 28), #date(2024, 2, 29), #date(2024, 3, 1)}
+List.Dates(#date(2024, 2, 28), 0, #duration(1, 0, 0, 0)) ==> {}
+List.Dates(#date(2024, 2, 28), 2, #duration(-1, 0, 0, 0)) ==> {#date(2024, 2, 28), #date(2024, 2, 27)}
+List.Dates(#date(2024, 2, 28), -1, #duration(1, 0, 0, 0)) ==> !Expression.Error
+List.Dates(null, 1, #duration(1, 0, 0, 0)) ==> !Expression.Error: We cannot convert the value null to type Date.
+List.DateTimes(#datetime(2024, 1, 1, 23, 0, 0), 2, #duration(0, 1, 0, 0)) ==> {#datetime(2024, 1, 1, 23, 0, 0), #datetime(2024, 1, 2, 0, 0, 0)}
+List.DateTimeZones(#datetimezone(2024, 1, 1, 23, 0, 0, 1, 0), 2, #duration(0, 1, 0, 0)) ==> {#datetimezone(2024, 1, 1, 23, 0, 0, 1, 0), #datetimezone(2024, 1, 2, 0, 0, 0, 1, 0)}
+List.Durations(#duration(0, 1, 0, 0), 2, #duration(0, 1, 0, 0)) ==> {#duration(0, 1, 0, 0), #duration(0, 2, 0, 0)}
+List.Times(#time(12, 0, 0), 2, #duration(0, 1, 0, 0)) ==> {#time(12, 0, 0), #time(13, 0, 0)}
+List.Numbers(1, 3) ==> {1, 2, 3}
+List.Numbers(1, 3, -1) ==> {1, 0, -1}
+List.Numbers(1, 3, 0) ==> {1, 1, 1}
+List.Numbers(1, 0) ==> {}
+List.Numbers(1, -1) ==> !Expression.Error
+List.Random(0) ==> {}
+List.Generate(() => 1, each _ < 4, each _ + 1) ==> {1, 2, 3}
+List.Generate(() => 1, each _ < 4, each _ + 1, each _ * 2) ==> {2, 4, 6}
+List.Generate(() => 1, each false, each error "x") ==> {}
+List.InsertRange({1, 2}, 2, {3}) ==> {1, 2, 3}
+List.InsertRange({1, 2}, 0, {}) ==> {1, 2}
+List.InsertRange({1, 2}, 5, {3}) ==> !Expression.Error
+List.InsertRange({1, 2}, -1, {3}) ==> !Expression.Error
+List.ReplaceRange({1, 2, 7, 8, 9, 5}, 2, 3, {3, 4}) ==> {1, 2, 3, 4, 5}
+List.ReplaceRange({1, 2}, 0, 0, {9}) ==> {9, 1, 2}
+List.RemoveRange({1, 2, 3, 4}, 1, 2) ==> {1, 4}
+List.RemoveRange({1, 2, 3}, 0) ==> {2, 3}
+List.RemoveRange({1, 2, 3}, 1, null) ==> {1, 3}
+List.RemoveNulls({1, null, "", null}) ==> {1, ""}
+List.RemoveNulls({null}) ==> {}
+List.Single({1}) ==> 1
+List.Single({}) ==> !Expression.Error: There weren't enough elements in the enumeration to complete the operation.
+List.Single({1, 2}) ==> !Expression.Error: There were too many elements in the enumeration to complete the operation.
+List.SingleOrDefault({}) ==> null
+List.SingleOrDefault({}, 9) ==> 9
+List.SingleOrDefault({1}, 9) ==> 1
+List.SingleOrDefault({1, 2}, 9) ==> !Expression.Error: There were too many elements in the enumeration to complete the operation.
+List.Sort({3, null, 1}) ==> {null, 1, 3}
+List.Sort({3, null, 1}, Order.Descending) ==> {3, 1, null}
+List.Sort({}) ==> {}
+List.Sort({1, 2, 3}, each -_) ==> {3, 2, 1}
+List.Sort({1, 2, 3}, {each -_, Order.Descending}) ==> {1, 2, 3}
+List.Sort({1, 2, 3}, (x, y) => Value.Compare(y, x)) ==> {3, 2, 1}
+List.Sort({"b", "B", "a"}) ==> {"B", "a", "b"}
+List.Sort({"b", "C", "a"}, Comparer.OrdinalIgnoreCase) ==> {"a", "b", "C"}
+List.Split({1..5}, 2) ==> {{1, 2}, {3, 4}, {5}}
+List.Split({}, 2) ==> {}
+List.Split({1, 2}, 0) ==> !Expression.Error
+List.Repeat({1, 2}, 2) ==> {1, 2, 1, 2}
+List.Repeat({1, 2}, 0) ==> {}
+List.Repeat({1, 2}, -1) ==> !Expression.Error
+List.Reverse({1, 2}) ==> {2, 1}
+List.Reverse({}) ==> {}
+List.Transform({1, "a", null}, each _ + 1) ==> {2, !Expression.Error, null}
+List.Transform({}, each _ + 1) ==> {}
+List.Transform({1}, null) ==> !Expression.Error: We cannot convert the value null to type Function.
+List.Transform({1, 2}, each error "x"){1} ==> !Expression.Error: x
+List.TransformMany({1, 2}, each {_, _ * 10}, (x, y) => x + y) ==> {2, 11, 4, 22}
+List.TransformMany({1, 2}, each {}, (x, y) => x + y) ==> {}
+List.Select({1, 2, 3}, each _ > 1) ==> {2, 3}
+List.Select({1, 2}, each 1) ==> !Expression.Error: We cannot convert the value 1 to type Logical.
+List.Zip({}) ==> {}
+List.Zip({{1, 2}, {3}}) ==> {{1, 3}, {2, null}}
+List.FindText({"a", "ba", "c"}, "a") ==> {"a", "ba"}
+List.FindText({}, "a") ==> {}
+List.ReplaceMatchingItems({1, 2, 3}, {{1, 9}, {3, null}}) ==> {9, 2, null}
+List.ReplaceMatchingItems({"a"}, {{"A", "z"}}, Comparer.OrdinalIgnoreCase) ==> {"z"}
+List.ReplaceValue({"ab", "b"}, "a", "A", Replacer.ReplaceText) ==> {"Ab", "b"}
+List.ReplaceValue({"ab", "a", null}, "a", "A", Replacer.ReplaceValue) ==> {"ab", "A", null}
+List.ReplaceValue({1, 2}, 1, 9, (v, o, n) => if v = o then n else 0) ==> {9, 0}
+// Records
+[a = 1][b] ==> !Expression.Error: The field 'b' of the record wasn't found.
+[a = 1][b]? ==> null
+[a = error "x", b = 1][b] ==> 1
+Record.Field([a = 1], "a") ==> 1
+Record.Field([a = 1], "b") ==> !Expression.Error: The field 'b' of the record wasn't found.
+Record.Field([a = 1], "A") ==> !Expression.Error: The field 'A' of the record wasn't found.
+Record.FieldOrDefault([a = 1], "b") ==> null
+Record.FieldOrDefault([a = 1], "b", 9) ==> 9
+Record.FieldOrDefault([a = null], "a", 9) ==> null
+Record.FieldCount([]) ==> 0
+Record.FieldNames([a = error "x"]) ==> {"a"}
+Record.FieldNames([]) ==> {}
+Record.FieldValues([a = 1, b = error "x"]) ==> {1, !Expression.Error}
+Record.ToList([a = 1, b = null]) ==> {1, null}
+Record.AddField([a = 1], "b", null) ==> [a = 1, b = null]
+Record.AddField([a = 1], "b", () => 2, true) ==> [a = 1, b = 2]
+Record.AddField([a = 1], "b", () => 2, false) ==> [a = 1, b = function]
+Record.AddField([a = 1], "a", 2) ==> !Expression.Error: The field 'a' already exists in the record.
+Record.Combine({}) ==> []
+Record.Combine({[a = 1, c = 0], [b = 3, a = 2]}) ==> [a = 2, c = 0, b = 3]
+Record.Combine({[a = 1], 2}) ==> !Expression.Error
+Record.FromList({1, 2}, {"a", "b"}) ==> [a = 1, b = 2]
+Record.FromList({1, "x"}, type [a = number, b = text]) ==> [a = 1, b = "x"]
+Record.FromList({1, 2}, {"a"}) ==> !Expression.Error
+Record.FromList({1, 2}, {"a", "a"}) ==> !Expression.Error: The field 'a' already exists in the record.
+Record.FromList({}, {}) ==> []
+Record.FromTable(#table({"Name", "Value"}, {{"a", 1}, {"b", null}})) ==> [a = 1, b = null]
+Record.FromTable(#table({"Name", "Value"}, {{"a", 1}, {"a", 2}})) ==> !Expression.Error
+Record.FromTable(#table({"Name", "Value"}, {})) ==> []
+Record.HasFields([a = 1], "a") ==> true
+Record.HasFields([a = 1], {"a", "b"}) ==> false
+Record.HasFields([a = 1], {}) ==> true
+Record.RemoveFields([a = 1, b = 2], "a") ==> [b = 2]
+Record.RemoveFields([a = 1, b = 2], {"a", "b"}) ==> []
+Record.RemoveFields([a = 1], {}) ==> [a = 1]
+Record.RemoveFields([a = 1], "z") ==> !Expression.Error: The field 'z' of the record wasn't found.
+Record.RemoveFields([a = 1], "z", MissingField.Ignore) ==> [a = 1]
+Record.RenameFields([a = 1, b = 2], {"a", "c"}) ==> [c = 1, b = 2]
+Record.RenameFields([a = 1, b = 2], {{"a", "b"}, {"b", "a"}}) ==> [b = 1, a = 2]
+Record.RenameFields([a = 1, b = 2], {}) ==> [a = 1, b = 2]
+Record.RenameFields([a = 1], {"z", "y"}) ==> !Expression.Error: The field 'z' of the record wasn't found.
+Record.RenameFields([a = 1], {"z", "y"}, MissingField.Ignore) ==> [a = 1]
+Record.RenameFields([a = 1, b = 2], {"a", "b"}) ==> !Expression.Error: The field 'b' already exists in the record.
+Record.ReorderFields([a = 1, b = 2, c = 3], {"c", "a"}) ==> [c = 3, b = 2, a = 1]
+Record.ReorderFields([a = 1], {"z", "a"}) ==> !Expression.Error: The field 'z' of the record wasn't found.
+Record.ReorderFields([a = 1, b = 2], {"b", "z", "a"}, MissingField.Ignore) ==> [b = 2, a = 1]
+Record.SelectFields([a = 1, b = 2, c = 3], {"c", "a"}) ==> [c = 3, a = 1]
+Record.SelectFields([a = 1], "a") ==> [a = 1]
+Record.SelectFields([a = 1], {}) ==> []
+Record.SelectFields([a = 1], {"a", "z"}) ==> !Expression.Error: The field 'z' of the record wasn't found.
+Record.SelectFields([a = 1], {"a", "z"}, MissingField.Ignore) ==> [a = 1]
+Record.SelectFields([a = 1], {"a", "z"}, MissingField.UseNull) ==> [a = 1, z = null]
+Table.ToRows(Record.ToTable([a = 1, b = null])) ==> {{"a", 1}, {"b", null}}
+Table.ColumnNames(Record.ToTable([])) ==> {"Name", "Value"}
+Record.TransformFields([a = "1", b = 2], {"a", Number.FromText}) ==> [a = 1, b = 2]
+Record.TransformFields([a = "1", b = 2], {{"b", each _ + 1}, {"a", Number.FromText}}) ==> [a = 1, b = 3]
+Record.TransformFields([a = 1], {}) ==> [a = 1]
+Record.TransformFields([a = 1], {"z", Text.From}) ==> !Expression.Error: The field 'z' of the record wasn't found.
+Record.TransformFields([a = 1], {"z", Text.From}, MissingField.Ignore) ==> [a = 1]
+Record.TransformFields([a = 1], {"z", Text.From}, MissingField.UseNull) ==> [a = 1, z = null]
+Record.TransformFields([a = "x", b = 2], {"a", Number.FromText}) ==> [a = !DataFormat.Error, b = 2]
+// Dates, times and durations
+#date(2024, 2, 29) ==> #date(2024, 2, 29)
+#date(2023, 2, 29) ==> !Expression.Error
+#date(2024, 13, 1) ==> !Expression.Error
+#date(0, 1, 1) ==> !Expression.Error
+#date(null, 1, 1) ==> !Expression.Error: We cannot convert the value null to type Number.
+#datetime(2024, 1, 1, 24, 0, 0) ==> !Expression.Error
+#datetime(2024, 1, 1, 0, 0, 60) ==> !Expression.Error
+#time(24, 0, 0) = null ==> false
+#time(24, 0, 1) ==> !Expression.Error
+#time(-1, 0, 0) ==> !Expression.Error
+#datetimezone(2024, 1, 1, 0, 0, 0, 14, 0) ==> #datetimezone(2024, 1, 1, 0, 0, 0, 14, 0)
+#datetimezone(2024, 1, 1, 0, 0, 0, 14, 1) ==> !Expression.Error
+#duration(0, 25, 61, 0) ==> #duration(1, 2, 1, 0)
+#duration(0, 0, 0, -1.5) ==> -#duration(0, 0, 0, 1.5)
+Date.AddDays(#date(2024, 2, 28), 2) ==> #date(2024, 3, 1)
+Date.AddDays(#datetime(2024, 2, 28, 6, 0, 0), -28) ==> #datetime(2024, 1, 31, 6, 0, 0)
+Date.AddDays(#datetimezone(2024, 2, 28, 6, 0, 0, 1, 0), 1) ==> #datetimezone(2024, 2, 29, 6, 0, 0, 1, 0)
+Date.AddDays(null, 1) ==> null
+Date.AddDays(#date(9999, 12, 31), 1) ==> !Expression.Error
+Date.AddDays("a", 1) ==> !Expression.Error
+Date.AddDays(#date(2024, 1, 1), null) ==> !Expression.Error: We cannot convert the value null to type Number.
+Date.AddWeeks(#date(2024, 3, 7), -1) ==> #date(2024, 2, 29)
+Date.AddWeeks(null, 1) ==> null
+Date.AddMonths(#date(2024, 1, 31), 1) ==> #date(2024, 2, 29)
+Date.AddMonths(#date(2024, 3, 31), -13) ==> #date(2023, 2, 28)
+Date.AddMonths(null, 1) ==> null
+Date.AddQuarters(#date(2023, 11, 30), 1) ==> #date(2024, 2, 29)
+Date.AddQuarters(null, 1) ==> null
+Date.AddYears(#date(2024, 2, 29), 1) ==> #date(2025, 2, 28)
+Date.AddYears(#date(2024, 2, 29), -4) ==> #date(2020, 2, 29)
+Date.AddYears(null, 1) ==> null
+Date.Day(#datetime(2024, 2, 29, 5, 0, 0)) ==> 29
+Date.Day(null) ==> null
+Date.Day("2024-02-29") ==> !Expression.Error
+Date.Month(#date(2024, 2, 29)) ==> 2
+Date.Month(null) ==> null
+Date.Year(#datetimezone(2024, 1, 1, 0, 0, 0, 5, 0)) ==> 2024
+Date.Year(null) ==> null
+Date.Year(#time(1, 0, 0)) ==> !Expression.Error
+Date.DayOfWeek(#date(2024, 2, 29)) ==> 4
+Date.DayOfWeek(#date(2024, 2, 29), Day.Monday) ==> 3
+Date.DayOfWeek(#date(2024, 2, 29), Day.Friday) ==> 6
+Date.DayOfWeek(null) ==> null
+Date.DayOfWeek(#date(2024, 2, 29), 9) ==> !Expression.Error
+Date.DayOfWeekName(#date(2024, 2, 29)) ==> "Thursday"
+Date.DayOfWeekName(#date(2024, 2, 29), "fr-FR") ==> "jeudi"
+Date.DayOfWeekName(null) ==> null
+Date.MonthName(#date(2024, 2, 29), "de-DE") ==> "Februar"
+Date.MonthName(null) ==> null
+Date.DayOfYear(#date(2024, 12, 31)) ==> 366
+Date.DayOfYear(null) ==> null
+Date.DaysInMonth(#date(2100, 2, 1)) ==> 28
+Date.DaysInMonth(null) ==> null
+Date.IsLeapYear(#date(1900, 1, 1)) ==> false
+Date.IsLeapYear(#date(2000, 1, 1)) ==> true
+Date.IsLeapYear(null) ==> null
+Date.QuarterOfYear(#date(2024, 12, 31)) ==> 4
+Date.QuarterOfYear(null) ==> null
+Date.WeekOfMonth(#date(2024, 3, 2)) ==> 1
+Date.WeekOfMonth(#date(2024, 3, 3)) ==> 2
+Date.WeekOfMonth(#date(2024, 3, 3), Day.Monday) ==> 1
+Date.WeekOfMonth(null) ==> null
+Date.WeekOfYear(#date(2024, 1, 7)) ==> 2
+Date.WeekOfYear(#date(2024, 1, 7), Day.Monday) ==> 1
+Date.WeekOfYear(#date(2024, 12, 31)) ==> 53
+Date.WeekOfYear(null) ==> null
+Date.StartOfDay(#datetime(2024, 2, 29, 5, 0, 0)) ==> #datetime(2024, 2, 29, 0, 0, 0)
+Date.StartOfDay(#date(2024, 2, 29)) ==> #date(2024, 2, 29)
+Date.StartOfDay(null) ==> null
+Date.StartOfWeek(#date(2024, 2, 29)) ==> #date(2024, 2, 25)
+Date.StartOfWeek(#date(2024, 2, 29), Day.Friday) ==> #date(2024, 2, 23)
+Date.StartOfWeek(null) ==> null
+Date.StartOfMonth(#datetimezone(2024, 2, 29, 5, 0, 0, 1, 0)) ==> #datetimezone(2024, 2, 1, 0, 0, 0, 1, 0)
+Date.StartOfMonth(null) ==> null
+Date.StartOfQuarter(#date(2024, 2, 29)) ==> #date(2024, 1, 1)
+Date.StartOfQuarter(null) ==> null
+Date.StartOfYear(#date(2024, 2, 29)) ==> #date(2024, 1, 1)
+Date.StartOfYear(null) ==> null
+Date.EndOfDay(#date(2024, 2, 29)) ==> #date(2024, 2, 29)
+Date.EndOfDay(null) ==> null
+Date.EndOfWeek(#date(2024, 2, 29)) ==> #date(2024, 3, 2)
+Date.EndOfWeek(#date(2024, 2, 29), Day.Monday) ==> #date(2024, 3, 3)
+Date.EndOfWeek(#datetimezone(2024, 2, 29, 5, 0, 0, 1, 0)) ==> #datetimezone(2024, 3, 2, 23, 59, 59.9999999, 1, 0)
+Date.EndOfWeek(null) ==> null
+Date.EndOfMonth(#date(2024, 2, 1)) ==> #date(2024, 2, 29)
+Date.EndOfMonth(#datetime(2024, 2, 1, 0, 0, 0)) ==> #datetime(2024, 2, 29, 23, 59, 59.9999999)
+Date.EndOfMonth(null) ==> null
+Date.EndOfQuarter(#date(2024, 2, 1)) ==> #date(2024, 3, 31)
+Date.EndOfQuarter(null) ==> null
+Date.EndOfYear(#date(2024, 2, 1)) ==> #date(2024, 12, 31)
+Date.EndOfYear(null) ==> null
+Date.ToRecord(#date(2024, 2, 29)) ==> [Year = 2024, Month = 2, Day = 29]
+Date.ToRecord(null) ==> !Expression.Error: We cannot convert the value null to type Date.
+Date.ToText(null) ==> null
+Date.ToText(#date(2024, 2, 29), "yyyyMMdd") ==> "20240229"
+Date.ToText(#date(2024, 2, 29), [Format = "d MMMM", Culture = "fr-FR"]) ==> "29 février"
+Date.ToText(#date(2024, 2, 29), [Culture = "fr-FR"]) ==> "29/02/2024"
+Date.ToText(#date(2024, 2, 29), "MMM", "de-DE") ==> "Feb"
+Date.From(null) ==> null
+Date.From("2024-02-29") ==> #date(2024, 2, 29)
+Date.From("29/02/2024", "fr-FR") ==> #date(2024, 2, 29)
+Date.From("2024-02-30") ==> !DataFormat.Error: We couldn't parse the input provided as a Date value.
+Date.From(#datetime(2024, 2, 29, 23, 0, 0)) ==> #date(2024, 2, 29)
+Date.From(1.9) ==> #date(1899, 12, 31)
+Date.From(-1) ==> #date(1899, 12, 29)
+Date.From(-1.25) ==> #date(1899, 12, 29)
+Date.From(true) ==> !Expression.Error: We cannot convert the value true to type Date.
+Date.From({}) ==> !Expression.Error: We cannot convert a value of type List to type Date.
+Date.From(1e9) ==> !
+Date.FromText("29.02.2024", [Format = "dd.MM.yyyy"]) ==> #date(2024, 2, 29)
+Date.FromText("x") ==> !DataFormat.Error: We couldn't parse the input provided as a Date value.
+Date.FromText(5) ==> !Expression.Error: We cannot convert the value 5 to type Text.
+DateTime.From(null) ==> null
+DateTime.From(#date(2024, 2, 29)) ==> #datetime(2024, 2, 29, 0, 0, 0)
+DateTime.From(#time(6, 45, 12)) ==> #datetime(1899, 12, 30, 6, 45, 12)
+DateTime.From(1.25) ==> #datetime(1899, 12, 31, 6, 0, 0)
+DateTime.From(-1.25) ==> #datetime(1899, 12, 29, 6, 0, 0)
+DateTime.From(-0.25) ==> #datetime(1899, 12, 30, 6, 0, 0)
+DateTime.From(#datetimezone(2024, 1, 1, 0, 0, 0, 0, 0)) ==> #datetime(2024, 1, 1, 2, 0, 0)
+DateTime.From("x") ==> !DataFormat.Error: We couldn't parse the input provided as a DateTime value.
+DateTime.From(true) ==> !Expression.Error: We cannot convert the value true to type DateTime.
+DateTime.FromText("2024-02-29T14:33:20") ==> #datetime(2024, 2, 29, 14, 33, 20)
+DateTime.FromText(null) ==> null
+DateTime.ToText(null) ==> null
+DateTime.ToText(#datetime(2024, 2, 29, 14, 33, 20), [Format = "HH:mm"]) ==> "14:33"
+DateTime.Date(null) ==> null
+DateTime.Date(#date(2024, 2, 29)) ==> #date(2024, 2, 29)
+DateTime.Time(null) ==> null
+DateTime.Time(#datetime(2024, 2, 29, 14, 33, 20)) ==> #time(14, 33, 20)
+DateTime.AddZone(null, 1) ==> null
+DateTime.AddZone(#datetime(2024, 1, 1, 0, 0, 0), 7, 30) ==> #datetimezone(2024, 1, 1, 0, 0, 0, 7, 30)
+DateTime.AddZone(#datetime(2024, 1, 1, 0, 0, 0), 7) ==> #datetimezone(2024, 1, 1, 0, 0, 0, 7, 0)
+DateTime.AddZone(#datetime(2024, 1, 1, 0, 0, 0), 15) ==> !Expression.Error
+DateTime.AddZone(#date(2024, 1, 1), 1) ==> !Expression.Error
+DateTime.ToRecord(#datetime(2024, 2, 29, 14, 33, 20)) ==> [Year = 2024, Month = 2, Day = 29, Hour = 14, Minute = 33, Second = 20]
+DateTime.FromFileTime(null) ==> null
+DateTime.FromFileTime(0) ==> #datetime(1601, 1, 1, 2, 0, 0)
+DateTime.FixedLocalNow() ==> #datetime(2024, 2, 29, 14, 34, 56.789)
+DateTimeZone.FixedUtcNow() ==> #datetimezone(2024, 2, 29, 12, 34, 56.789, 0, 0)
+DateTimeZone.FixedLocalNow() ==> #datetimezone(2024, 2, 29, 14, 34, 56.789, 2, 0)
+DateTimeZone.From(null) ==> null
+DateTimeZone.From(#date(2024, 1, 1)) ==> #datetimezone(2024, 1, 1, 0, 0, 0, 2, 0)
+DateTimeZone.From(#datetime(2024, 1, 1, 5, 0, 0)) ==> #datetimezone(2024, 1, 1, 5, 0, 0, 2, 0)
+DateTimeZone.From(#time(5, 0, 0)) ==> #datetimezone(1899, 12, 30, 5, 0, 0, 2, 0)
+DateTimeZone.From(1.25) ==> #datetimezone(1899, 12, 31, 6, 0, 0, 2, 0)
+DateTimeZone.From(-1.25) ==> #datetimezone(1899, 12, 29, 6, 0, 0, 2, 0)
+DateTimeZone.From("x") ==> !DataFormat.Error: We couldn't parse the input provided as a DateTimeZone value.
+DateTimeZone.From("2024-01-01T05:00:00-08:00") ==> #datetimezone(2024, 1, 1, 5, 0, 0, -8, 0)
+DateTimeZone.From(true) ==> !Expression.Error: We cannot convert the value true to type DateTimeZone.
+DateTimeZone.FromText(null) ==> null
+DateTimeZone.ToText(null) ==> null
+DateTimeZone.RemoveZone(null) ==> null
+DateTimeZone.RemoveZone(#datetimezone(2024, 1, 1, 5, 0, 0, 1, 0)) ==> #datetime(2024, 1, 1, 5, 0, 0)
+DateTimeZone.SwitchZone(null, 1) ==> null
+DateTimeZone.SwitchZone(#datetimezone(2024, 1, 1, 0, 0, 0, 0, 0), -5, -30) ==> #datetimezone(2023, 12, 31, 18, 30, 0, -5, -30)
+DateTimeZone.SwitchZone(#datetime(2024, 1, 1, 0, 0, 0), 1) ==> !Expression.Error
+DateTimeZone.ToUtc(#datetimezone(2024, 1, 1, 0, 0, 0, 1, 0)) ==> #datetimezone(2023, 12, 31, 23, 0, 0, 0, 0)
+DateTimeZone.ToUtc(null) ==> null
+DateTimeZone.ToLocal(#datetimezone(2024, 1, 1, 0, 0, 0, 0, 0)) ==> #datetimezone(2024, 1, 1, 2, 0, 0, 2, 0)
+DateTimeZone.ToLocal(null) ==> null
+DateTimeZone.ZoneHours(#datetimezone(2024, 1, 1, 0, 0, 0, -5, -30)) ==> -5
+DateTimeZone.ZoneMinutes(#datetimezone(2024, 1, 1, 0, 0, 0, -5, -30)) ==> -30
+DateTimeZone.ZoneHours(null) ==> null
+DateTimeZone.ZoneMinutes(null) ==> null
+DateTimeZone.ToRecord(#datetimezone(2024, 2, 29, 1, 2, 3, -5, -30)) ==> [Year = 2024, Month = 2, Day = 29, Hour = 1, Minute = 2, Second = 3, ZoneHours = -5, ZoneMinutes = -30]
+Time.From(null) ==> null
+Time.From(0.5) ==> #time(12, 0, 0)
+Time.From(0) ==> #time(0, 0, 0)
+Time.From(1) ==> !
+Time.From(-0.5) ==> !
+Time.From("x") ==> !DataFormat.Error: We couldn't parse the input provided as a Time value.
+Time.From(#datetime(2024, 1, 1, 5, 6, 7)) ==> #time(5, 6, 7)
+Time.From(true) ==> !Expression.Error: We cannot convert the value true to type Time.
+Time.FromText("10:12:31am") ==> #time(10, 12, 31)
+Time.FromText("25:00") ==> !DataFormat.Error: We couldn't parse the input provided as a Time value.
+Time.FromText("0934", [Format = "HHmm"]) ==> #time(9, 34, 0)
+Time.Hour(null) ==> null
+Time.Hour(#datetime(2024, 1, 1, 5, 6, 7)) ==> 5
+Time.Hour("5:00") ==> !Expression.Error
+Time.Minute(null) ==> null
+Time.Minute(#time(5, 6, 7)) ==> 6
+Time.Second(#time(5, 6, 7.5)) ==> 7.5
+Time.Second(null) ==> null
+Time.StartOfHour(#time(5, 6, 7)) ==> #time(5, 0, 0)
+Time.StartOfHour(null) ==> null
+Time.EndOfHour(#time(5, 6, 7)) ==> #time(5, 59, 59.9999999)
+Time.EndOfHour(null) ==> null
+Time.ToRecord(#time(5, 6, 7)) ==> [Hour = 5, Minute = 6, Second = 7]
+Time.ToText(null) ==> null
+Time.ToText(#time(5, 6, 7), "HH-mm-ss") ==> "05-06-07"
+Duration.From(null) ==> null
+Duration.From(1.5) ==> #duration(1, 12, 0, 0)
+Duration.From(-1.5) ==> -#duration(1, 12, 0, 0)
+Duration.From("2") ==> #duration(2, 0, 0, 0)
+Duration.From("-1.12:00") ==> -#duration(1, 12, 0, 0)
+Duration.From("23:59:58") ==> #duration(0, 23, 59, 58)
+Duration.From("x") ==> !
+Duration.From(true) ==> !Expression.Error: We cannot convert the value true to type Duration.
+Duration.FromText(null) ==> null
+Duration.Days(#duration(-1, -12, 0, 0)) ==> -1
+Duration.Hours(#duration(-1, -12, 0, 0)) ==> -12
+Duration.Days(null) ==> null
+Duration.Hours(null) ==> null
+Duration.Minutes(null) ==> null
+Duration.Seconds(null) ==> null
+Duration.TotalDays(#duration(1, 12, 0, 0)) ==> 1.5
+Duration.TotalDays(null) ==> null
+Duration.TotalHours(#duration(-1, 0, 0, 0)) ==> -24
+Duration.TotalMinutes(#duration(0, 1, 0, 30)) ==> 60.5
+Duration.TotalSeconds(null) ==> null
+Duration.ToRecord(#duration(1, 2, 3, 4)) ==> [Days = 1, Hours = 2, Minutes = 3, Seconds = 4]
+Duration.ToRecord(null) ==> !Expression.Error: We cannot convert the value null to type Duration.
+Duration.ToText(#duration(-1, -12, 0, 0)) ==> "-1.12:00:00"
+Duration.ToText(#duration(0, 1, 2, 3)) ==> "01:02:03"
+Duration.ToText(null) ==> null
+Duration.ToText(#duration(1, 0, 0, 0), "d") ==> !Expression.Error
+// The clock is Thursday 29 February 2024, 14:34:56 at +2
+Date.IsInCurrentDay(#date(2024, 2, 29)) ==> true
+Date.IsInCurrentDay(#datetimezone(2024, 2, 29, 23, 0, 0, 0, 0)) ==> false
+Date.IsInCurrentDay(null) ==> null
+Date.IsInCurrentDay("a") ==> !Expression.Error
+Date.IsInCurrentWeek(#date(2024, 3, 2)) ==> true
+Date.IsInCurrentWeek(#date(2024, 3, 3)) ==> false
+Date.IsInCurrentMonth(#date(2024, 2, 1)) ==> true
+Date.IsInCurrentQuarter(#date(2024, 3, 31)) ==> true
+Date.IsInCurrentYear(#date(2023, 12, 31)) ==> false
+Date.IsInNextDay(#date(2024, 3, 1)) ==> true
+Date.IsInNextWeek(#date(2024, 3, 3)) ==> true
+Date.IsInNextMonth(#date(2024, 3, 31)) ==> true
+Date.IsInNextQuarter(#date(2024, 4, 1)) ==> true
+Date.IsInNextYear(#date(2025, 12, 31)) ==> true
+Date.IsInNextNDays(#date(2024, 2, 29), 3) ==> false
+Date.IsInNextNDays(#date(2024, 3, 3), 3) ==> true
+Date.IsInNextNDays(#date(2024, 3, 4), 3) ==> false
+Date.IsInNextNDays(null, 3) ==> null
+Date.IsInNextNWeeks(#date(2024, 3, 16), 2) ==> true
+Date.IsInNextNMonths(#date(2024, 5, 1), 2) ==> false
+Date.IsInNextNQuarters(#date(2024, 9, 30), 2) ==> true
+Date.IsInNextNYears(#date(2026, 1, 1), 2) ==> true
+Date.IsInPreviousDay(#datetime(2024, 2, 28, 23, 59, 59)) ==> true
+Date.IsInPreviousWeek(#date(2024, 2, 24)) ==> true
+Date.IsInPreviousMonth(#date(2024, 1, 1)) ==> true
+Date.IsInPreviousQuarter(#date(2023, 10, 1)) ==> true
+Date.IsInPreviousYear(#date(2023, 1, 1)) ==> true
+Date.IsInPreviousNDays(#date(2024, 2, 27), 2) ==> true
+Date.IsInPreviousNDays(#date(2024, 2, 26), 2) ==> false
+Date.IsInPreviousNDays(#date(2024, 2, 29), 2) ==> false
+Date.IsInPreviousNMonths(#date(2023, 12, 1), 2) ==> true
+Date.IsInYearToDate(#date(2024, 2, 29)) ==> true
+Date.IsInYearToDate(#date(2024, 3, 1)) ==> false
+Date.IsInYearToDate(null) ==> null
+DateTime.IsInCurrentHour(#datetime(2024, 2, 29, 14, 0, 0)) ==> true
+DateTime.IsInCurrentMinute(#datetime(2024, 2, 29, 14, 34, 0)) ==> true
+DateTime.IsInCurrentSecond(#datetime(2024, 2, 29, 14, 34, 56)) ==> true
+DateTime.IsInNextHour(#datetime(2024, 2, 29, 15, 59, 0)) ==> true
+DateTime.IsInNextNHours(#datetime(2024, 2, 29, 14, 59, 0), 2) ==> false
+DateTime.IsInNextNMinutes(#datetime(2024, 2, 29, 14, 36, 0), 2) ==> true
+DateTime.IsInPreviousMinute(#datetime(2024, 2, 29, 14, 33, 59)) ==> true
+DateTime.IsInPreviousNSeconds(#datetime(2024, 2, 29, 14, 34, 54), 2) ==> true
+DateTime.IsInPreviousSecond(null) ==> null
+// Values and types
+1 + null ==> null
+"a" & null ==> null
+{1} & null ==> null
+"a" + 1 ==> !Expression.Error: We cannot apply operator + to types Text and Number.
+"a" & 1 ==> !Expression.Error: We cannot apply operator & to types Text and Number.
+1 < "a" ==> !Expression.Error: We cannot apply operator < to types Number and Text.
+{1} + {2} ==> !Expression.Error: We cannot apply operator + to types List and List.
+1 = "1" ==> false
+null = null ==> true
+null < 1 ==> null
+null and false ==> false
+null or true ==> true
+null and true ==> null
+not null ==> null
+if null then 1 else 2 ==> !Expression.Error: We cannot convert the value null to type Logical.
+if "a" then 1 else 2 ==> !Expression.Error: We cannot convert the value "a" to type Logical.
+null ?? 1 ==> 1
+1 / 0 ==> #infinity
+0 / 0 ==> #nan
+[a = 1] & [a = 2, b = 3] ==> [a = 2, b = 3]
+#date(2024, 1, 1) & #time(5, 0, 0) ==> #datetime(2024, 1, 1, 5, 0, 0)
+#date(2024, 1, 2) - #date(2024, 1, 1) ==> #duration(1, 0, 0, 0)
+"a" as number ==> !Expression.Error: We cannot convert the value "a" to type Number.
+{} as text ==> !Expression.Error: We cannot convert a value of type List to type Text.
+((x) => x)(1, 2) ==> !Expression.Error: 2 arguments were passed to a function which expects 1.
+((x) => x)() ==> !Expression.Error: 0 arguments were passed to a function which expects 1.
+((x, optional y) => y)(1) ==> null
+5(1) ==> !Expression.Error: We cannot convert the value 5 to type Function.
+null[a] ==> !Expression.Error
+Value.Add(1, null) ==> null
+Value.Add(0.1, 0.2, Precision.Decimal) ==> 0.3
+Value.Add("a", "b") ==> !Expression.Error: We cannot apply operator + to types Text and Text.
+Value.Subtract(#date(2024, 1, 2), #date(2024, 1, 1)) ==> #duration(1, 0, 0, 0)
+Value.Subtract(null, 1) ==> null
+Value.Multiply(#duration(1, 0, 0, 0), 2) ==> #duration(2, 0, 0, 0)
+Value.Multiply(2, null) ==> null
+Value.Divide(1, 0) ==> #infinity
+Value.Divide(null, 0) ==> null
+Value.Equals(null, null) ==> true
+Value.Equals(1, "1") ==> false
+Value.Equals({1, [a = 1]}, {1, [a = 1]}) ==> true
+Value.Equals([a = 1, b = 2], [b = 2, a = 1]) ==> true
+Value.NullableEquals(null, 1) ==> null
+Value.NullableEquals(1, 1) ==> true
+Value.NullableEquals(null, null) ==> null
+Value.Compare(1, 2) ==> -1
+Value.Compare("b", "a") ==> 1
+Value.Compare(null, null) ==> 0
+Value.Is(null, type number) ==> false
+Value.Is(null, type nullable number) ==> true
+Value.Is(1, type any) ==> true
+Value.Is(null, type any) ==> true
+Value.Is("a", Text.Type) ==> true
+Value.As(1, type number) ==> 1
+Value.As("a", Number.Type) ==> !Expression.Error: We cannot convert the value "a" to type Number.
+Value.As(null, type nullable text) ==> null
+Value.FromText(null) ==> null
+Value.FromText("") ==> null
+Value.FromText("true") ==> true
+Value.FromText("1.5") ==> 1.5
+Value.FromText("1,5", "fr-FR") ==> 1.5
+Value.FromText("abc") ==> "abc"
+Value.Type(1) ==> type number
+Value.Type(null) ==> type null
+Value.Type("a") ==> type text
+Value.Type(#date(2024, 1, 1)) ==> type date
+Value.Type(#table(type table [a = number], {})) ==> type table [a = number]
+Value.Metadata(1) ==> []
+Value.Metadata(1 meta [a = 2]) ==> [a = 2]
+Value.RemoveMetadata(1 meta [a = 2]) ==> 1
+Value.Optimize(null) ==> null
+Type.Is(type number, type any) ==> true
+Type.Is(type number, type nullable number) ==> true
+Type.Is(type nullable number, type number) ==> false
+Type.Is(type null, type nullable number) ==> true
+Type.Is(type text, type number) ==> false
+Type.IsNullable(type any) ==> true
+Type.IsNullable(type null) ==> true
+Type.IsNullable(type text) ==> false
+Type.IsNullable(type nullable text) ==> true
+Type.IsNullable(null) ==> !Expression.Error: We cannot convert the value null to type Type.
+Type.NonNullable(type nullable text) ==> type text
+Type.NonNullable(type text) ==> type text
+Type.ListItem(type {number}) ==> type number
+Type.ListItem(type number) ==> !Expression.Error
+Type.RecordFields(type [a = number, optional b = text]) ==> [a = [Type = type number, Optional = false], b = [Type = type text, Optional = true]]
+Type.RecordFields(type []) ==> []
+Type.RecordFields(type text) ==> !Expression.Error
+Type.ForRecord([a = [Type = type number, Optional = true]], true) ==> type [optional a = number, ...]
+Type.IsOpenRecord(type [a = number]) ==> false
+Type.OpenRecord(type [a = number]) ==> type [a = number, ...]
+Type.ClosedRecord(type [a = number, ...]) ==> type [a = number]
+Type.TableRow(type table [a = number]) ==> type [a = number]
+Type.TableColumn(type table [a = number], "a") ==> type number
+Type.TableColumn(type table [a = number], "z") ==> !Expression.Error
+Type.TableKeys(type table [a = number]) ==> {}
+Type.TableKeys(Type.AddTableKey(type table [a = number], {"a"}, true)) ==> {[Columns = {"a"}, Primary = true]}
+Type.ReplaceTableKeys(type table [a = number], {[Columns = {"z"}, Primary = true]}) ==> !Expression.Error
+Type.FunctionRequiredParameters(type function (a as number, optional b as text) as any) ==> 1
+Type.FunctionReturn(type function (a as number) as text) ==> type text
+Type.Union({type text, type nullable text}) ==> type nullable text
+Function.Invoke((x) => x, {1}) ==> 1
+Function.Invoke(() => 7, {}) ==> 7
+Function.Invoke((x) => x, {1, 2}) ==> !Expression.Error: 2 arguments were passed to a function which expects 1.
+Function.From(type function (a as number, b as number) as number, List.Sum)(2, 1) ==> 3
+Error.Record("R") ==> [Reason = "R", Message = "", Detail = null, Message.Format = null, Message.Parameters = null, ErrorCode = null]
+error "x" ==> !Expression.Error: x
+error [Reason = "R", Message = "m"] ==> !R: m
+error Error.Record("R", "m", 5) ==> !R: m
+(try error Error.Record("R", "m", 5))[Error][Detail] ==> 5
+(try 1)[HasError] ==> false
+(try 1)[Value] ==> 1
+try error "x" otherwise 9 ==> 9
+try error "x" catch (e) => e[Message] ==> "x"
+try error "x" catch () => 3 ==> 3
+Expression.Constant("a""b") ==> """a""""b"""
+Expression.Constant(null) ==> "null"
+Expression.Identifier("a") ==> "a"
+Expression.Identifier("a b") ==> "#""a b"""
+Expression.Evaluate("1 + a", [a = 2]) ==> 3
+// Binary, JSON, URIs
+#binary({}) ==> 0x
+#binary("AQI=") ==> 0x0102
+#binary({256}) ==> !Expression.Error
+Binary.Length(null) ==> null
+Binary.Length(#binary({})) ==> 0
+Binary.Buffer(null) ==> null
+Binary.Combine({}) ==> 0x
+Binary.Combine({#binary({1}), #binary({2, 3})}) ==> 0x010203
+Binary.Combine({1}) ==> !Expression.Error: We cannot convert the value 1 to type Binary.
+Binary.From(null) ==> null
+Binary.From("AQI=") ==> 0x0102
+Binary.From("0102", BinaryEncoding.Hex) ==> 0x0102
+Binary.From(1) ==> !Expression.Error: We cannot convert the value 1 to type Binary.
+Binary.FromList({}) ==> 0x
+Binary.FromList({1, 255}) ==> 0x01FF
+Binary.FromList({-1}) ==> !Expression.Error
+Binary.FromText(null) ==> null
+Binary.FromText("0G", BinaryEncoding.Hex) ==> !
+Binary.FromText("*") ==> !
+Binary.ToText(null) ==> null
+Binary.ToText(#binary({1, 255})) ==> "Af8="
+Binary.ToText(#binary({1, 255}), BinaryEncoding.Hex) ==> "01ff"
+Binary.ToList(#binary({1, 255})) ==> {1, 255}
+Binary.Range(#binary({1, 2, 3}), 1) ==> 0x0203
+Binary.Range(#binary({1, 2, 3}), 1, 1) ==> 0x02
+Binary.Range(#binary({1, 2, 3}), 1, 9) ==> 0x0203
+Binary.Split(#binary({1, 2, 3}), 2) ==> {0x0102, 0x03}
+Binary.Split(#binary({}), 2) ==> {}
+Binary.Compress(null, Compression.Deflate) ==> null
+Binary.Decompress(null, Compression.GZip) ==> null
+Binary.Decompress(Binary.Compress(#binary({7, 7, 7}), Compression.GZip), Compression.GZip) ==> 0x070707
+Json.Document("null") ==> null
+Json.Document("[1, null, {""a"": true}]") ==> {1, null, [a = true]}
+Json.Document("{}") ==> []
+Json.Document("") ==> !DataFormat.Error
+Json.Document("[1,") ==> !DataFormat.Error
+Json.Document(#binary({0x22, 0xE9, 0x22}), TextEncoding.Windows) ==> "é"
+Text.FromBinary(Json.FromValue([a = #nan, b = {1, null}, c = #date(2024, 1, 1)])) ==> "{""a"":null,""b"":[1,null],""c"":""2024-01-01""}"
+Text.FromBinary(Json.FromValue(#table({"a"}, {}))) ==> "[]"
+Json.FromValue(each _) ==> !Expression.Error
+Uri.BuildQueryString([]) ==> ""
+Uri.BuildQueryString([a = "1 2", b = "x&y"]) ==> "a=1%202&b=x%26y"
+Uri.Combine("https://a.b/c/d", "e") ==> "https://a.b/c/e"
+Uri.EscapeDataString("") ==> ""
+Uri.EscapeDataString("é/ ") ==> "%C3%A9%2F%20"
+Uri.EscapeDataString(null) ==> !Expression.Error: We cannot convert the value null to type Text.
+Table.TransformColumnTypes(#table({"a"}, {{#time(5, 0, 0)}}), {"a", type datetime})[a] ==> {#datetime(1899, 12, 30, 5, 0, 0)}
+Table.TransformColumnTypes(#table({"a"}, {{-1.25}}), {"a", type datetime})[a] ==> {#datetime(1899, 12, 29, 6, 0, 0)}
+Table.TransformColumnTypes(#table({"a"}, {{#datetime(1899, 12, 29, 6, 0, 0)}}), {"a", type number})[a] ==> {-1.25}
+#date(2024, 1, 2) as number ==> !Expression.Error: We cannot convert the value #date(2024, 1, 2) to type Number.
+(try Number.FromText("abc"))[Error][Detail] ==> "abc"
+(try Text.Start("abc", -1))[Error][Detail] ==> -1
+// Tables
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}){5} ==> !Expression.Error: There weren't enough elements in the enumeration to complete the operation.
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}){5}? ==> null
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}){1} ==> [a = 2, b = null]
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}){[a = 9]} ==> !Expression.Error: The key didn't match any rows in the table.
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}){[a = 9]}? ==> null
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})[z] ==> !Expression.Error: The column 'z' of the table wasn't found.
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})[a] ==> {1, 2, 3}
+#table({"a"}, {{1, 2}}) ==> !Expression.Error
+#table(2, {{1, 2}}) ==> table [Column1, Column2] {{1, 2}}
+#table({"a", "a"}, {}) ==> !Expression.Error
+#table({"a"}, {{error "x"}, {2}}) ==> table [a] {{!Expression.Error}, {2}}
+Table.RowCount(#table(type table [a = number, b = text], {})) ==> 0
+Table.RowCount(null) ==> !Expression.Error: We cannot convert the value null to type Table.
+Table.RowCount({1}) ==> !Expression.Error: We cannot convert a value of type List to type Table.
+Table.ColumnCount(#table({}, {})) ==> 0
+Table.ColumnNames(#table({}, {})) ==> {}
+Table.ColumnNames(#table(type table [a = number, b = text], {})) ==> {"a", "b"}
+Table.IsEmpty(#table(type table [a = number, b = text], {})) ==> true
+Table.IsEmpty(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> false
+Table.Column(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "b") ==> {"x", null, "z"}
+Table.Column(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "c", each [a] * 2) ==> table [a = number, b = text, c] {{1, "x", 2}, {2, null, 4}, {3, "z", 6}}
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "c", each [a] * 2, Int64.Type) ==> table [a = number, b = text, c = Int64.Type] {{1, "x", 2}, {2, null, 4}, {3, "z", 6}}
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "c", each [b] & 1) ==> table [a = number, b = text, c] {{1, "x", !Expression.Error}, {2, null, null}, {3, "z", !Expression.Error}}
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "c", each [z]) ==> table [a = number, b = text, c] {{1, "x", !Expression.Error}, {2, null, !Expression.Error}, {3, "z", !Expression.Error}}
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "c", each [z]){0}[c] ==> !Expression.Error: The field 'z' of the record wasn't found.
+Table.AddColumn(#table(type table [a = number, b = text], {}), "c", each error "x", type text) ==> table [a = number, b = text, c = text] {}
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", each 1) ==> !Expression.Error: The field 'a' already exists in the record.
+Table.AddIndexColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "i", 5, -5, Int64.Type) ==> table [a = number, b = text, i = Int64.Type] {{1, "x", 5}, {2, null, 0}, {3, "z", -5}}
+Table.AddIndexColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "i")[i] ==> {0, 1, 2}
+Table.AddIndexColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "i", null, 2)[i] ==> {0, 2, 4}
+Table.AddIndexColumn(#table(type table [a = number, b = text], {}), "i")[i] ==> {}
+Table.AddRankColumn(#table({"a"}, {{2}, {1}, {2}}), "r", {"a", Order.Descending}, [RankKind = RankKind.Dense])[r] ==> {1, 1, 2}
+Table.AddRankColumn(#table({"a"}, {{2}, {1}, {2}}), "r", {"a", Order.Descending})[r] ==> {1, 1, 3}
+Table.AlternateRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 1, 1) ==> table [a = number, b = text] {{1, "x"}, {3, "z"}}
+Table.Buffer(#table(type table [a = number, b = text], {})) ==> table [a = number, b = text] {}
+Table.ColumnsOfType(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {type number}) ==> {"a"}
+Table.ColumnsOfType(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> {}
+Table.Combine({}) ==> table [] {}
+Table.Combine({#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.Combine({#table({"a"}, {{1}}), #table({"b"}, {{2}})}) ==> table [a, b] {{1, null}, {null, 2}}
+Table.Combine({#table({"a"}, {{1}}), #table({"b"}, {{2}})}, {"b"}) ==> table [b] {{null}, {2}}
+Table.Combine({#table({"a"}, {{1}}), #table(type table [a = number, b = text], {})})[a] ==> {1}
+Table.Combine({#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1}) ==> !Expression.Error: We cannot convert the value 1 to type Table.
+Table.CombineColumns(#table({"a", "b", "c"}, {{"1", "2", 3}}), {"a", "b"}, Combiner.CombineTextByDelimiter("-"), "k")[k] ==> {"1-2"}
+Table.CombineColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z"}, Combiner.CombineTextByDelimiter("-"), "k") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.CombineColumnsToRecord(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "r", {"a", "b"})[r]{1} ==> [a = 2, b = null]
+Table.Contains(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), [a = 2]) ==> true
+Table.Contains(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), [a = 1, b = "z"]) ==> false
+Table.Contains(#table(type table [a = number, b = text], {}), [a = 1]) ==> false
+Table.Contains(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), [a = 9, b = "x"], "b") ==> true
+Table.ContainsAll(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> true
+Table.ContainsAll(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {[a = 1], [a = 9]}) ==> false
+Table.ContainsAny(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> false
+Table.ContainsAny(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {[a = 1], [a = 9]}) ==> true
+Table.DemoteHeaders(#table({"a"}, {{1}, {null}})) ==> table [Column1] {{"a"}, {1}, {null}}
+Table.DemoteHeaders(#table({"a", "b"}, {})) ==> table [Column1, Column2] {{"a", "b"}}
+Table.Distinct(#table({"a"}, {{1}, {null}, {1}, {null}, {"1"}})) ==> table [a] {{1}, {null}, {"1"}}
+Table.Distinct(#table(type table [a = number, b = text], {})) ==> table [a = number, b = text] {}
+Table.Distinct(#table({"a", "b"}, {{"x", 1}, {"X", 2}}), {"a", Comparer.OrdinalIgnoreCase}) ==> table [a, b] {{"x", 1}}
+Table.Distinct(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.DuplicateColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", "c")[c] ==> {1, 2, 3}
+Table.DuplicateColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", "c") ==> table [a = number, b = text, c = number] {{1, "x", 1}, {2, null, 2}, {3, "z", 3}}
+Table.DuplicateColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", "b") ==> !Expression.Error: The field 'b' already exists in the record.
+Table.DuplicateColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z", "c") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.ExpandListColumn(#table({"k", "l"}, {{1, {2, 3}}, {4, {}}, {5, null}}), "l") ==> table [k, l] {{1, 2}, {1, 3}, {4, null}, {5, null}}
+Table.ExpandListColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.ExpandRecordColumn(#table({"k", "r"}, {{1, [x = 1, y = 2]}, {2, null}, {3, [y = 3]}}), "r", {"y", "x"}) ==> table [k, y, x] {{1, 2, 1}, {2, null, null}, {3, 3, null}}
+Table.ExpandRecordColumn(#table({"k", "r"}, {{1, [x = 1]}}), "r", {"x"}, {"n"}) ==> table [k, n] {{1, 1}}
+Table.ExpandRecordColumn(#table({"k", "r"}, {{1, [k = 1]}}), "r", {"k"}) ==> !Expression.Error: The field 'k' already exists in the record.
+Table.ExpandRecordColumn(#table({"k", "r"}, {{1, [x = 1]}}), "r", {}) ==> table [k] {{1}}
+Table.ExpandTableColumn(#table({"k", "t"}, {{1, #table({"x"}, {{1}, {2}})}, {2, #table({"x"}, {})}, {3, null}}), "t", {"x"}) ==> table [k, x] {{1, 1}, {1, 2}, {2, null}, {3, null}}
+Table.FillDown(#table({"a"}, {{null}, {1}, {null}, {""}, {null}}), {"a"}) ==> table [a] {{null}, {1}, {1}, {""}, {""}}
+Table.FillUp(#table({"a"}, {{null}, {1}, {null}}), {"a"}) ==> table [a] {{1}, {1}, {null}}
+Table.FillDown(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z"}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.FillDown(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.FindText(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "x") ==> table [a = number, b = text] {{1, "x"}}
+Table.FindText(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "q") ==> table [a = number, b = text] {}
+Table.First(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> [a = 1, b = "x"]
+Table.First(#table(type table [a = number, b = text], {})) ==> null
+Table.First(#table(type table [a = number, b = text], {}), 9) ==> 9
+Table.Last(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> [a = 3, b = "z"]
+Table.Last(#table(type table [a = number, b = text], {}), 9) ==> 9
+Table.FirstValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> 1
+Table.FirstValue(#table(type table [a = number, b = text], {})) ==> null
+Table.FirstValue(#table(type table [a = number, b = text], {}), 9) ==> 9
+Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1) ==> table [a = number, b = text] {{1, "x"}}
+Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0) ==> table [a = number, b = text] {}
+Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9)[a] ==> {1, 2, 3}
+Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a] < 3)[a] ==> {1, 2}
+Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), -1) ==> !Expression.Error: The 'count' argument is out of range.
+Table.LastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 2)[a] ==> {2, 3}
+Table.LastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a] > 1)[a] ==> {2, 3}
+Table.LastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9)[a] ==> {1, 2, 3}
+Table.Skip(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[a] ==> {2, 3}
+Table.Skip(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), null)[a] ==> {2, 3}
+Table.Skip(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9)[a] ==> {}
+Table.Skip(#table(type table [a = number, b = text], {})) ==> table [a = number, b = text] {}
+Table.Skip(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a] < 3)[a] ==> {3}
+Table.Skip(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), -1) ==> !Expression.Error: The 'count' argument is out of range.
+Table.RemoveFirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 2)[a] ==> {3}
+Table.RemoveFirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[a] ==> {2, 3}
+Table.RemoveLastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[a] ==> {1, 2}
+Table.RemoveLastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9)[a] ==> {}
+Table.RemoveLastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a] > 1)[a] ==> {1}
+Table.RemoveRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0)[a] ==> {2, 3}
+Table.RemoveRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 2)[a] ==> {1}
+Table.Range(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1)[a] ==> {2, 3}
+Table.Range(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 1)[a] ==> {2}
+Table.Range(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9)[a] ==> {}
+Table.Range(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), -1) ==> !Expression.Error
+Table.FromColumns({{1, 2}, {3}}) ==> table [Column1, Column2] {{1, 3}, {2, null}}
+Table.FromColumns({{1}, {2}}, {"a", "b"}) ==> table [a, b] {{1, 2}}
+Table.FromColumns({{1}}, type table [a = number]) ==> table [a = number] {{1}}
+Table.FromColumns({{}, {}}, {"a", "b"}) ==> table [a, b] {}
+Table.FromList({"a,b", "c"}) ==> table [Column1, Column2] {{"a", "b"}, {"c", null}}
+Table.FromList({1, null}, Splitter.SplitByNothing(), {"n"}) ==> table [n] {{1}, {null}}
+Table.FromList({"a"}, null, {"x", "y"}) ==> table [x, y] {{"a", null}}
+Table.FromList({"a"}, null, {"x", "y"}, "d") ==> table [x, y] {{"a", "d"}}
+Table.FromList({"a,b,c"}, null, {"x", "y"}, null, ExtraValues.Ignore) ==> table [x, y] {{"a", "b"}}
+Table.FromList({"a,b,c"}, null, {"x", "y"}, null, ExtraValues.List) ==> table [x, y] {{"a", {"b", "c"}}}
+Table.FromList({"a,b,c"}, null, {"x", "y"}, null, ExtraValues.Error) ==> !Expression.Error
+Table.FromList({}, null, {"x"}) ==> table [x] {}
+Table.FromList({1}, null, {"x"}) ==> !Expression.Error
+Table.FromPartitions("y", {{1, #table({"a"}, {{5}})}, {2, #table({"a"}, {})}}) ==> table [a, y] {{5, 1}}
+Table.FromRecords({[a = 1, b = 2], [b = 4, a = 3]}) ==> table [a, b] {{1, 2}, {3, 4}}
+Table.FromRecords({[a = 1], [b = 2]})[a]{1} ==> !Expression.Error: The field 'a' of the record wasn't found.
+Table.FromRecords({[a = 1], [b = 2]}, {"a", "b"}, MissingField.UseNull) ==> table [a, b] {{1, null}, {null, 2}}
+Table.FromRecords({[a = 1]}, {"a"}, MissingField.Ignore) ==> !Expression.Error
+Table.FromRecords({[a = 1, b = "x"]}, type table [a = number]) ==> table [a = number] {{1}}
+Table.FromRecords({}, {"a"}) ==> table [a] {}
+Table.FromRows({{1, 2}, {3, 4}}) ==> table [Column1, Column2] {{1, 2}, {3, 4}}
+Table.FromRows({}, {"a"}) ==> table [a] {}
+Table.FromRows({{1}}, 1) ==> table [Column1] {{1}}
+Table.FromRows({{1, "x"}}, type table [a = number, b = text]) ==> table [a = number, b = text] {{1, "x"}}
+Table.FromValue(1) ==> table [Value] {{1}}
+Table.FromValue({1, 2}) ==> table [Value] {{1}, {2}}
+Table.FromValue({}) ==> table [Value] {}
+Table.FromValue(1, [DefaultColumnName = "n"]) ==> table [n] {{1}}
+Table.Group(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}, {{"n", Table.RowCount, Int64.Type}}) ==> table [n = Int64.Type] {{3}}
+Table.Group(#table(type table [a = number, b = text], {}), "a", {{"n", Table.RowCount, Int64.Type}}) ==> table [a = number, n = Int64.Type] {}
+Table.Group(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", {}) ==> table [a = number] {{1}, {2}, {3}}
+Table.Group(#table({"k", "v"}, {{null, 1}, {1, 2}, {null, 3}}), "k", {{"s", each List.Sum([v])}}) ==> table [k, s] {{null, 4}, {1, 2}}
+Table.Group(#table({"k", "v"}, {{1, 1}, {2, 2}, {1, 3}}), "k", {{"s", each List.Sum([v])}}, GroupKind.Local) ==> table [k, s] {{1, 1}, {2, 2}, {1, 3}}
+Table.Group(#table({"k", "v"}, {{"a", 1}, {"A", 2}}), "k", {{"s", each List.Sum([v])}}, null, Comparer.OrdinalIgnoreCase) ==> table [k, s] {{"a", 3}}
+Table.Group(#table({"k", "v"}, {{1, 1}, {1, "x"}, {2, 2}}), "k", {{"s", each List.Sum([v])}}) ==> table [k, s] {{1, !Expression.Error}, {2, 2}}
+Table.Group(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z", {}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.HasColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a") ==> true
+Table.HasColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "z"}) ==> false
+Table.HasColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> true
+Table.InsertRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, {[a = 9, b = "q"]})[a] ==> {1, 9, 2, 3}
+Table.InsertRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 3, {[a = 9, b = "q"]})[a] ==> {1, 2, 3, 9}
+Table.InsertRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0, {})[a] ==> {1, 2, 3}
+Table.InsertRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, {[a = 9]}) ==> !Expression.Error
+Table.IsDistinct(#table(type table [a = number, b = text], {})) ==> true
+Table.IsDistinct(#table({"a", "b"}, {{1, 2}, {1, 3}}), "a") ==> false
+Table.IsDistinct(#table({"a", "b"}, {{1, 2}, {1, 3}})) ==> true
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}, {9}}), "k") ==> table [a = number, b = text, k] {{1, "x", 1}}
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}, {9}}), "k", JoinKind.LeftOuter)[k] ==> {1, null, null}
+Table.Join(#table(type table [a = number, b = text], {}), "a", #table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", JoinKind.LeftAnti)[a] ==> {}
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "b"}, #table({"k"}, {{1}}), {"k"}) ==> !Expression.Error
+Table.NestedJoin(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}}), "k", "n")[n]{1} ==> table [k] {}
+Table.NestedJoin(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}}), "k", "a") ==> !Expression.Error
+Table.AddJoinColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}}), "k", "n")[n]{0} ==> table [k] {{1}}
+Table.MatchesAllRows(#table(type table [a = number, b = text], {}), each false) ==> true
+Table.MatchesAllRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a] > 1) ==> false
+Table.MatchesAnyRows(#table(type table [a = number, b = text], {}), each true) ==> false
+Table.MatchesAnyRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a] > 1) ==> true
+Table.Max(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a") ==> [a = 3, b = "z"]
+Table.Max(#table(type table [a = number, b = text], {}), "a") ==> null
+Table.Max(#table(type table [a = number, b = text], {}), "a", 9) ==> 9
+Table.Min(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a") ==> [a = 1, b = "x"]
+Table.Min(#table(type table [a = number, b = text], {}), "a", 9) ==> 9
+Table.Min(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", Order.Descending})[a] ==> 3
+Table.MaxN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", 2)[a] ==> {3, 2}
+Table.MaxN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", 0)[a] ==> {}
+Table.MinN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", 2)[a] ==> {1, 2}
+Table.MinN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", each [a] < 3)[a] ==> {1, 2}
+Table.Partition(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", 2, each _) ==> {table [a = number, b = text] {{2, null}}, table [a = number, b = text] {{1, "x"}, {3, "z"}}}
+Table.Pivot(#table({"k", "p", "v"}, {{1, "x", 1}, {1, "y", 2}, {2, "x", 3}}), {"x", "y"}, "p", "v") ==> table [k, x, y] {{1, 1, 2}, {2, 3, null}}
+Table.Pivot(#table({"k", "p", "v"}, {{1, "x", 1}, {1, "x", 2}}), {"x"}, "p", "v", List.Sum) ==> table [k, x] {{1, 3}}
+Table.Pivot(#table({"k", "p", "v"}, {{1, "x", 1}, {1, "x", 2}}), {"x"}, "p", "v"){0}[x] ==> !Expression.Error: There were too many elements in the enumeration to complete the operation.
+Table.PositionOf(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), [a = 9]) ==> -1
+Table.PositionOf(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), [a = 2, b = null]) ==> 1
+Table.PositionOf(#table({"a"}, {{1}, {2}, {1}}), [a = 1], Occurrence.All) ==> {0, 2}
+Table.PositionOf(#table({"a"}, {{1}, {2}, {1}}), [a = 1], Occurrence.Last) ==> 2
+Table.PositionOf(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), [a = 9], Occurrence.All) ==> {}
+Table.PositionOfAny(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {[a = 9], [a = 3, b = "z"]}) ==> 2
+Table.PositionOfAny(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> -1
+Table.PrefixColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "p") ==> table [p.a = number, p.b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.PromoteHeaders(#table({"c", "d"}, {{"a", null}, {1, 2}})) ==> table [a, d] {{1, 2}}
+Table.PromoteHeaders(#table({"c", "d"}, {{1.5, #date(2024, 1, 2)}, {1, 2}}), [PromoteAllScalars = true, Culture = "fr-FR"]) ==> table [1,5, 02/01/2024] {{1, 2}}
+Table.RemoveColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "b") ==> table [a = number] {{1}, {2}, {3}}
+Table.RemoveColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.RemoveColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.RemoveColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b", "z"}, MissingField.Ignore) ==> table [a = number] {{1}, {2}, {3}}
+Table.RemoveColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b", "z"}, MissingField.UseNull) ==> table [a = number] {{1}, {2}, {3}}
+Table.RemoveMatchingRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {[a = 1, b = "x"]})[a] ==> {2, 3}
+Table.RemoveMatchingRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {[a = 1, b = "q"]}, "a")[a] ==> {2, 3}
+Table.RemoveMatchingRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {})[a] ==> {1, 2, 3}
+Table.RemoveRowsWithErrors(#table({"a", "b"}, {{error "x", 1}, {2, error "x"}, {3, 3}})) ==> table [a, b] {{3, 3}}
+Table.RemoveRowsWithErrors(#table({"a", "b"}, {{error "x", 1}, {2, error "x"}, {3, 3}}), {"a"}) ==> table [a, b] {{2, !Expression.Error}, {3, 3}}
+Table.SelectRowsWithErrors(#table({"a", "b"}, {{error "x", 1}, {2, error "x"}, {3, 3}}), {"a"}) ==> table [a, b] {{!Expression.Error, 1}}
+Table.SelectRowsWithErrors(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> table [a = number, b = text] {}
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "k"}) ==> table [k = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"a", "b"}, {"b", "a"}}) ==> table [b = number, a = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z", "k"}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z", "k"}, MissingField.Ignore) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "b"}) ==> !Expression.Error: The field 'b' already exists in the record.
+Table.ReorderColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b", "a"}) ==> table [b = text, a = number] {{"x", 1}, {null, 2}, {"z", 3}}
+Table.ReorderColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b"}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.ReorderColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z"}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.ReorderColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b", "z", "a"}, MissingField.Ignore) ==> table [b = text, a = number] {{"x", 1}, {null, 2}, {"z", 3}}
+Table.Repeat(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 2)[a] ==> {1, 2, 3, 1, 2, 3}
+Table.Repeat(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0) ==> table [a = number, b = text] {}
+Table.Repeat(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), -1) ==> !Expression.Error
+Table.ReplaceErrorValues(#table({"a", "b"}, {{error "x", error "x"}, {2, 1}}), {{"a", null}}) ==> table [a, b] {{null, !Expression.Error}, {2, 1}}
+Table.ReplaceErrorValues(#table({"a"}, {{1}}), {{"a", 1}, {"a", 2}}) ==> !Expression.Error
+Table.ReplaceMatchingRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{[a = 1, b = "x"], [a = 9, b = "q"]}}) ==> table [a = number, b = text] {{9, "q"}, {2, null}, {3, "z"}}
+Table.ReplaceRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 2, {[a = 9, b = "q"]}) ==> table [a = number, b = text] {{1, "x"}, {9, "q"}}
+Table.ReplaceValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), null, "n", Replacer.ReplaceValue, {"b"})[b] ==> {"x", "n", "z"}
+Table.ReplaceValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "x", "y", Replacer.ReplaceText, {"b"})[b] ==> {"y", null, "z"}
+Table.ReplaceValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 9, Replacer.ReplaceValue, {})[a] ==> {1, 2, 3}
+Table.ReplaceValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a], each [a] * 10, Replacer.ReplaceValue, {"a"})[a] ==> {10, 20, 30}
+Table.ReplaceValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 9, Replacer.ReplaceValue, {"z"}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.ReverseRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[a] ==> {3, 2, 1}
+Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "b") ==> table [b = text] {{"x"}, {null}, {"z"}}
+Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b", "a"}) ==> table [b = text, a = number] {{"x", 1}, {null, 2}, {"z", 3}}
+Table.RowCount(Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {})) ==> 3
+Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "z"}, MissingField.Ignore) ==> table [a = number] {{1}, {2}, {3}}
+Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "z"}, MissingField.UseNull) ==> table [a = number, z] {{1, null}, {2, null}, {3, null}}
+Table.SelectRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [b] = "x") ==> table [a = number, b = text] {{1, "x"}}
+Table.SelectRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [b] = null)[a] ==> {2}
+Table.SelectRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [z] = 1) ==> !Expression.Error: The field 'z' of the record wasn't found.
+Table.SelectRows(#table(type table [a = number, b = text], {}), each [z] = 1) ==> table [a = number, b = text] {}
+Table.SingleRow(Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1)) ==> [a = 1, b = "x"]
+Table.SingleRow(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> !Expression.Error: There were too many elements in the enumeration to complete the operation.
+Table.SingleRow(#table(type table [a = number, b = text], {})) ==> !Expression.Error: There weren't enough elements in the enumeration to complete the operation.
+Table.Sort(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", Order.Descending})[a] ==> {3, 2, 1}
+Table.Sort(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "b")[a] ==> {2, 1, 3}
+Table.Sort(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"b", Order.Descending}})[a] ==> {3, 1, 2}
+Table.Sort(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each -[a])[a] ==> {3, 2, 1}
+Table.Sort(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.Split(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 2) ==> {table [a = number, b = text] {{1, "x"}, {2, null}}, table [a = number, b = text] {{3, "z"}}}
+Table.Split(#table(type table [a = number, b = text], {}), 2) ==> {}
+Table.SplitAt(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1) ==> {table [a = number, b = text] {{1, "x"}}, table [a = number, b = text] {{2, null}, {3, "z"}}}
+Table.SplitAt(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9){1} ==> table [a = number, b = text] {}
+Table.SplitColumn(#table({"a", "n"}, {{"1-2-3", 0}, {"4", 1}, {null, 2}}), "a", Splitter.SplitTextByDelimiter("-"), {"x", "y"}) ==> table [x, y, n] {{"1", "2", 0}, {"4", null, 1}, {null, null, 2}}
+Table.SplitColumn(#table({"a"}, {{"1-2"}}), "a", Splitter.SplitTextByDelimiter("-")) ==> table [a.1, a.2] {{"1", "2"}}
+Table.SplitColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z", Splitter.SplitTextByDelimiter("-")) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.ToColumns(#table(type table [a = number, b = text], {})) ==> {{}, {}}
+Table.ToColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> {{1, 2, 3}, {"x", null, "z"}}
+Table.ToRows(#table(type table [a = number, b = text], {})) ==> {}
+Table.ToRecords(#table(type table [a = number, b = text], {})) ==> {}
+Table.ToRecords(Table.FirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1)) ==> {[a = 1, b = "x"]}
+Table.ToList(#table(type table [a = number, b = text], {})) ==> {}
+Table.ToList(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each _{0}) ==> {1, 2, 3}
+Table.ToList(#table({"a", "b"}, {{"1", "2"}})) ==> {"1,2"}
+Table.TransformColumnNames(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), Text.Upper) ==> table [A = number, B = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.TransformColumnNames(#table({"aaa", "aab"}, {{1, 2}}), each _, [MaxLength = 2]) = null ==> false
+Table.TransformColumnTypes(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", type text})[a] ==> {"1", "2", "3"}
+Table.TransformColumnTypes(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"b", type number}})[b] ==> {!DataFormat.Error, null, !DataFormat.Error}
+Table.TransformColumnTypes(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"b", type number}})[b]{0} ==> !DataFormat.Error: We couldn't convert to Number.
+Table.TransformColumnTypes(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"z", type text}}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.TransformColumnTypes(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"z", type text}}, [MissingField = MissingField.Ignore])[a] ==> {1, 2, 3}
+Table.TransformColumnTypes(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {})[a] ==> {1, 2, 3}
+Table.TransformColumnTypes(#table({"a"}, {{"1,5"}}), {{"a", type number}}, "fr-FR")[a] ==> {1.5}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", each _ + 1}) ==> table [a, b = text] {{2, "x"}, {3, null}, {4, "z"}}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", each _ + 1, type number}) ==> table [a = number, b = text] {{2, "x"}, {3, null}, {4, "z"}}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b", Number.FromText})[b] ==> {!DataFormat.Error, null, !DataFormat.Error}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", each _ + 1}, Text.Upper)[b] ==> {"X", null, "Z"}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z", each _}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z", each _}, null, MissingField.Ignore) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z", each _}, null, MissingField.UseNull)[z] ==> {null, null, null}
+Table.TransformRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [a]) ==> {1, 2, 3}
+Table.TransformRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each [b] & "!") ==> {"x!", null, "z!"}
+Table.TransformRows(#table(type table [a = number, b = text], {}), each error "x") ==> {}
+Table.Transpose(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> table [Column1, Column2, Column3] {{1, 2, 3}, {"x", null, "z"}}
+Table.Transpose(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"p", "q", "r"}) ==> table [p, q, r] {{1, 2, 3}, {"x", null, "z"}}
+Table.Transpose(#table(type table [a = number, b = text], {})) = null ==> false
+Table.ToRows(Table.Unpivot(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b"}, "k", "v")) ==> {{1, "b", "x"}, {3, "b", "z"}}
+Table.ToRows(Table.UnpivotOtherColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a"}, "k", "v")) ==> {{1, "b", "x"}, {3, "b", "z"}}
+Table.Unpivot(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z"}, "k", "v") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.Keys(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> {}
+Table.Keys(Table.AddKey(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a"}, true)) ==> {[Columns = {"a"}, Primary = true]}
+Table.AddKey(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"z"}, true) ==> !Expression.Error
+Table.PartitionKey(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> null
+Table.Profile(#table(type table [a = number, b = text], {}))[Count] ==> {0, 0}
+Table.Profile(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[NullCount] ==> {0, 1}
+Table.Schema(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[Name] ==> {"a", "b"}
+Table.Schema(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[Kind] ==> {"number", "text"}
+Table.Schema(#table(type table [a = number, b = text], {}))[Position] ==> {0, 1}
+Table.ApproximateRowCount(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})) ==> 3
+Table.StopFolding(#table(type table [a = number, b = text], {})) ==> table [a = number, b = text] {}
+Table.AggregateTableColumn(#table({"k", "t"}, {{1, #table({"x"}, {{1}, {2}})}, {2, #table({"x"}, {})}}), "t", {{"x", List.Sum, "s"}}) ==> table [k, s] {{1, 3}, {2, null}}
+Table.ClearDown(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"b"})[b] ==> {"x", null, "z"}
+// Binary formats
+BinaryFormat.Byte(#binary({7, 8})) ==> 7
+BinaryFormat.Byte(#binary({})) ==> !DataFormat.Error
+BinaryFormat.SignedInteger16(#binary({0xFF, 0xFE})) ==> -2
+BinaryFormat.UnsignedInteger16(#binary({0xFF, 0xFE})) ==> 65534
+BinaryFormat.ByteOrder(BinaryFormat.UnsignedInteger16, ByteOrder.LittleEndian)(#binary({1, 0})) ==> 1
+BinaryFormat.SignedInteger32(#binary({0, 0, 1, 0})) ==> 256
+BinaryFormat.UnsignedInteger32(#binary({0xFF, 0xFF, 0xFF, 0xFF})) ==> 4294967295
+BinaryFormat.SignedInteger64(#binary({0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})) ==> -1
+BinaryFormat.Single(#binary({0x3F, 0x80, 0, 0})) ==> 1
+BinaryFormat.Double(#binary({0x3F, 0xF0, 0, 0, 0, 0, 0, 0})) ==> 1
+BinaryFormat.Null(#binary({1})) ==> null
+BinaryFormat.Binary(2)(#binary({1, 2, 3})) ==> 0x0102
+BinaryFormat.Binary()(#binary({1, 2, 3})) ==> 0x010203
+BinaryFormat.Text(2)(Text.ToBinary("ABC")) ==> "AB"
+BinaryFormat.Text(2, TextEncoding.Unicode)(#binary({0x41, 0})) ==> "A"
+BinaryFormat.List(BinaryFormat.Byte)(#binary({1, 2})) ==> {1, 2}
+BinaryFormat.List(BinaryFormat.Byte)(#binary({})) ==> {}
+BinaryFormat.List(BinaryFormat.Byte, 1)(#binary({1, 2})) ==> {1}
+BinaryFormat.List(BinaryFormat.Byte, 3)(#binary({1, 2})) ==> !DataFormat.Error
+BinaryFormat.List(BinaryFormat.Byte, BinaryFormat.Byte)(#binary({2, 7, 8, 9})) ==> {7, 8}
+BinaryFormat.Record([])(#binary({})) ==> []
+BinaryFormat.Record([a = BinaryFormat.Byte, b = BinaryFormat.UnsignedInteger16])(#binary({1, 0, 2})) ==> [a = 1, b = 2]
+BinaryFormat.Transform(BinaryFormat.Byte, each _ * 2)(#binary({4})) ==> 8
+BinaryFormat.Choice(BinaryFormat.Byte, (n) => BinaryFormat.Text(n))(#binary({1, 0x41, 0x42})) ==> "A"
+BinaryFormat.Length(BinaryFormat.List(BinaryFormat.Byte), 2)(#binary({1, 2, 3})) ==> {1, 2}
+BinaryFormat.7BitEncodedUnsignedInteger(#binary({0xAC, 0x02})) ==> 300
+// Cultures
+Number.FromText("1#(202F)234,5", "fr-FR") ==> 1234.5
+Number.FromText("12,5", "de-DE") ==> 12.5
+Number.ToText(1234.5, "#,0.00", "en-US") ==> "1,234.50"
+Number.ToText(-1234.5, "N0", "en-US") ==> "-1,235"
+Number.ToText(0.256, "P1", "de-DE") = null ==> false
+Number.ToText(1234.5, "E2", "en-US") ==> "1.23E+003"
+Number.ToText(1, "C", "en-US") ==> "$1.00"
+Number.ToText(1, "zz") ==> "zz"
+Date.FromText("März 2024", [Format = "MMMM yyyy", Culture = "de-DE"]) ==> #date(2024, 3, 1)
+Date.FromText("2/3/2024", "en-GB") ==> #date(2024, 3, 2)
+Date.FromText("2/3/2024", "en-US") ==> #date(2024, 2, 3)
+Date.FromText("2/3/2024", [Culture = "en-GB"]) ==> #date(2024, 3, 2)
+Date.FromText("31 Dec 2010", [Format = "dd MMM yyyy", Culture = "en-US"]) ==> #date(2010, 12, 31)
+Date.FromText("2010", [Format = "yyyy"]) ==> #date(2010, 1, 1)
+Date.ToText(#date(2024, 2, 3), [Culture = "de-DE"]) ==> "03.02.2024"
+Date.ToText(#date(2024, 2, 3), null, "en-GB") ==> "03/02/2024"
+Date.StartOfWeek(#date(2024, 2, 29), null) ==> #date(2024, 2, 25)
+Time.FromText("9:15 PM", "en-US") ==> #time(21, 15, 0)
+Text.Upper("straße é") ==> "STRASSE É"
+List.Sort({"é", "z", "a"}, Comparer.FromCulture("fr-FR")) ==> {"a", "é", "z"}
+List.Sort({"é", "z", "a"}) ==> {"a", "z", "é"}
+Comparer.Equals(Comparer.FromCulture("en-US", true), "É", "é") ==> true
+// Custom comparers and functions where a criterion is taken
+List.Contains({1.4}, 1, (x, y) => Number.RoundDown(x) = Number.RoundDown(y)) = null ==> false
+List.Sort({3, 1, 2}, (x, y) => 0) ==> {3, 1, 2}
+List.Distinct({1.2, 1.4, 2.1}, each Number.RoundDown(_)) ==> {1.2, 2.1}
+List.Max({"bb", "a", "ccc"}, null, Text.Length) ==> "ccc"
+List.Min({"bb", "a", "ccc"}, null, Text.Length) ==> "a"
+List.Max({}, 7, Text.Length) ==> 7
+List.MaxN({"bb", "a", "ccc"}, 1, Text.Length) ==> {"ccc"}
+List.PositionOf({1, 2, 3}, 4, null, each Number.Mod(_, 2)) ==> 1
+List.Mode({1, 2, 3, 4, 5}, each Number.Mod(_, 2)) = null ==> false
+List.Intersect({{1, 2}, {4}}, each Number.Mod(_, 2)) ==> {2}
+Table.Distinct(#table({"a"}, {{"x"}, {"X"}, {null}}), Comparer.OrdinalIgnoreCase) = null ==> false
+Table.Sort(#table({"a"}, {{"b"}, {"C"}, {"a"}}), {each Text.Lower([a]), Order.Ascending})[a] ==> {"a", "b", "C"}
+Table.Max(#table({"a", "b"}, {{1, 5}, {2, 3}}), each [b])[a] ==> 1
+Table.ReplaceValue(#table({"a"}, {{1}, {2}}), 1, 0, (v, o, n) => if v = o then n else null, {"a"})[a] ==> {0, null}
+Table.TransformColumns(#table({"a"}, {{1}, {"x"}}), {"a", (v) => v * 2})[a] ==> {2, !Expression.Error}
+// Errors are lazy: only what reads one raises it
+List.Reverse({1, error "x"}) ==> {!Expression.Error, 1}
+List.FirstN({1, error "x"}, 1) ==> {1}
+List.Skip({error "x", 1}) ==> {1}
+List.Range({error "x", 1}, 1, 1) ==> {1}
+List.LastN({error "x", 1}, 1) ==> {1}
+List.Combine({{1}, {error "x"}}) ==> {1, !Expression.Error}
+List.Zip({{1}, {error "x"}}) ==> {{1, !Expression.Error}}
+List.Repeat({error "x"}, 2) ==> {!Expression.Error, !Expression.Error}
+List.Split({1, error "x"}, 1) ==> {{1}, {!Expression.Error}}
+List.InsertRange({error "x"}, 0, {1}) ==> {1, !Expression.Error}
+List.RemoveRange({error "x", 1}, 0, 1) ==> {1}
+List.RemoveLastN({1, error "x"}, 1) ==> {1}
+List.Last({error "x", 1}) ==> 1
+List.IsEmpty({error "x"}) ==> false
+List.Transform({error "x", 1}, each 5) ==> {!Expression.Error, 5}
+List.TransformMany({1, 2}, each {_}, (x, y) => if x = 1 then error "x" else y) ==> {!Expression.Error, 2}
+List.Transform({error "x", 1}, each _ + 1) ==> {!Expression.Error, 2}
+List.Contains({error "x", 1}, 1) ==> !Expression.Error: x
+List.Single({error "x"}) ==> !Expression.Error: x
+List.Positions({error "x"}) ==> {0}
+List.Alternate({1, error "x", 3}, 1, 1, 1) ==> {1, 3}
+Record.FieldValues([a = error "x"]) ==> {!Expression.Error}
+Record.RemoveFields([a = error "x", b = 1], "a") ==> [b = 1]
+Record.SelectFields([a = error "x", b = 1], "b") ==> [b = 1]
+Record.RenameFields([a = error "x"], {"a", "b"}) ==> [b = !Expression.Error]
+Record.ReorderFields([a = error "x", b = 1], {"b", "a"}) ==> [b = 1, a = !Expression.Error]
+Record.Combine({[a = error "x"], [b = 1]}) ==> [a = !Expression.Error, b = 1]
+Record.AddField([a = 1], "b", error "x") ==> !Expression.Error: x
+Record.AddField([a = 1], "b", () => error "x", true) ==> [a = 1, b = !Expression.Error]
+Record.TransformFields([a = error "x", b = 1], {"b", each _ + 1}) ==> [a = !Expression.Error, b = 2]
+Record.TransformFields([a = error "x", b = 1], {"a", each 5}) ==> [a = !Expression.Error, b = 1]
+Record.HasFields([a = error "x"], "a") ==> true
+Table.RowCount(#table({"a"}, {{error "x"}})) ==> 1
+Table.AddColumn(#table({"a"}, {{error "x"}}), "b", each 1) ==> table [a, b] {{!Expression.Error, 1}}
+Table.AddColumn(#table({"a"}, {{error "x"}}), "b", each [a]) ==> table [a, b] {{!Expression.Error, !Expression.Error}}
+Table.AddColumn(#table({"a"}, {{error "x"}}), "b", each try [a] otherwise 0)[b] ==> {0}
+Table.TransformColumns(#table({"a"}, {{error "x"}, {1}}), {"a", each _ + 1})[a] ==> {!Expression.Error, 2}
+Table.TransformColumns(#table({"a"}, {{error "x"}, {1}}), {"a", each 5})[a] ==> {!Expression.Error, 5}
+Table.SelectRows(#table({"a", "b"}, {{error "x", 1}, {2, 2}}), each [b] = 1) ==> table [a, b] {{!Expression.Error, 1}}
+Table.SelectRows(#table({"a"}, {{1}, {error "x"}}), each [a] = 1) ==> !Expression.Error: x
+Table.RemoveColumns(#table({"a", "b"}, {{error "x", 1}}), "a") ==> table [b] {{1}}
+Table.Sort(#table({"a", "b"}, {{error "x", 2}, {3, 1}}), "b")[a] ==> {3, !Expression.Error}
+Table.Group(#table({"k", "v"}, {{1, error "x"}, {2, 2}}), "k", {{"n", Table.RowCount}, {"s", each List.Sum([v])}}) ==> table [k, n, s] {{1, 1, !Expression.Error}, {2, 1, 2}}
+Table.FillDown(#table({"a"}, {{1}, {null}, {error "x"}}), {"a"})[a] ==> {1, 1, !Expression.Error}
+Table.Transpose(#table({"a"}, {{error "x"}})) ==> table [Column1] {{!Expression.Error}}
+Table.ToRecords(#table({"a"}, {{error "x"}})) ==> {[a = !Expression.Error]}
+Table.ReplaceErrorValues(#table({"a"}, {{error "x"}}), {"a", 0})[a] ==> {0}
+Table.FirstN(#table({"a"}, {{1}, {error "x"}}), 1)[a] ==> {1}
+Table.TransformColumnTypes(#table({"a"}, {{error "x"}, {"1"}}), {"a", type number})[a] ==> {!Expression.Error, 1}
+Table.ExpandRecordColumn(#table({"r"}, {{[a = error "x", b = 1]}}), "r", {"a", "b"}) ==> table [a, b] {{!Expression.Error, 1}}
+Table.RenameColumns(#table({"a"}, {{error "x"}}), {"a", "b"}) ==> table [b] {{!Expression.Error}}
+let a = error "x", b = 1 in b ==> 1
+((x) => 1)(error "x") ==> !Expression.Error: x
+// Types of the columns made
+Table.ColumnNames(Table.Schema(#table({}, {}))){0} ==> "Name"
+Table.AddColumn(#table({"a"}, {{1}}), "b", each 1, type nullable number) ==> table [a, b = nullable number] {{1, 1}}
+Table.SelectColumns(#table(type table [a = number, b = text], {}), {"b"}) ==> table [b = text] {}
+Table.Combine({#table(type table [a = number], {}), #table(type table [a = number], {})}) ==> table [a = number] {}
+Table.Combine({#table(type table [a = number], {}), #table(type table [a = text], {})}) ==> table [a] {}
+Table.Combine({#table(type table [a = number], {{1}})}, type table [a = Int64.Type]) ==> table [a = Int64.Type] {{1}}
+Table.PromoteHeaders(#table(type table [c = text], {{"a"}, {"b"}}))[a] ==> {"b"}
+Table.ReverseRows(#table(type table [a = number], {})) ==> table [a = number] {}
+Table.Sort(#table(type table [a = number], {}), "a") ==> table [a = number] {}
+Table.Group(#table(type table [a = number, b = text], {}), {"b", "a"}, {}) ==> table [b = text, a = number] {}
+Table.Group(#table(type table [a = number], {{1}}), "a", {{"all", each _, type table [a = number]}}) ==> table [a = number, all = table [a = number]] {{1, table [a = number] {{1}}}}
+Table.NestedJoin(#table(type table [a = number], {{1}}), "a", #table(type table [k = text], {}), "k", "n")[n] ==> {table [k = text] {}}
+Table.UnpivotOtherColumns(#table(type table [a = number, b = text], {}), {"a"}, "k", "v")[k] ==> {}
+Table.FromRecords({}, type table [a = number]) ==> table [a = number] {}
+Table.FromList({}, null, type table [a = text]) ==> table [a = text] {}
+Table.FromRows({}, type table [a = text]) ==> table [a = text] {}
+Table.FromColumns({}, type table [a = text]) ==> table [a = text] {}
+Table.DuplicateColumn(#table(type table [a = number], {}), "a", "b", type text) ==> table [a = number, b = text] {}
+Table.ExpandListColumn(#table(type table [a = {number}], {{{1, 2}}}), "a")[a] ==> {1, 2}
+Table.InsertRows(#table(type table [a = number], {}), 0, {[a = 1]}) ==> table [a = number] {{1}}
+Table.Repeat(#table(type table [a = number], {{1}}), 2) ==> table [a = number] {{1}, {1}}
+Value.ReplaceType(#table({"x"}, {{1}}), type table [a = number]) ==> table [a = number] {{1}}
+Table.RemoveMatchingRows(#table(type table [a = number], {{1}}), {[a = 1]}) ==> table [a = number] {}
+// More arguments left out, null or of another kind
+List.Range({1, 2, 3}, 1, null) ==> {2, 3}
+List.FirstN(null, 1) ==> !Expression.Error: We cannot convert the value null to type List.
+List.FirstN({1, 2}, "a") ==> !Expression.Error
+List.Repeat({}, 5) ==> {}
+List.Numbers(1, 2.5) ==> !Expression.Error
+List.InsertRange({1}, null, {2}) ==> !Expression.Error: We cannot convert the value null to type Number.
+List.Combine({null}) ==> !Expression.Error: We cannot convert the value null to type List.
+List.Zip({{}, {}}) ==> {}
+List.Union({{}, {1}}) ==> {1}
+List.Intersect({{1, 2, 2}}) ==> {1, 2, 2}
+List.Sum({true}) ==> !Expression.Error
+List.Sum({1, #duration(1, 0, 0, 0)}) ==> !Expression.Error: We cannot apply operator + to types Number and Duration.
+List.Product({"a"}) ==> !Expression.Error
+List.Dates(#date(2024, 1, 31), 2, #duration(31, 0, 0, 0)) ==> {#date(2024, 1, 31), #date(2024, 3, 2)}
+List.ReplaceMatchingItems({1}, {{1}}) ==> !Expression.Error
+List.Percentile({1, null, 3}, 0.5) ==> 2
+List.Percentile({1, 2}, "a") ==> !Expression.Error
+List.Covariance({}, {}) ==> null
+List.StandardDeviation({1, null, 3}) ==> 1.4142135623730951
+List.Accumulate(null, 0, (s, c) => s) ==> !Expression.Error: We cannot convert the value null to type List.
+List.Generate(() => null, each false, each _) ==> {}
+List.MinN({}, 1) ==> {}
+List.Modes({null, null, 1}) = null ==> false
+List.PositionOf({1, 2}, 1, Occurrence.Last, null) ==> 0
+Record.HasFields([a = 1], null) ==> !Expression.Error
+Record.Field(null, "a") ==> !Expression.Error: We cannot convert the value null to type Record.
+Record.FieldNames({}) ==> !Expression.Error: We cannot convert a value of type List to type Record.
+Record.FromList({1}, null) ==> !Expression.Error
+Record.RemoveFields([a = 1, b = 2], {"a", "a"}) ==> [b = 2]
+Record.RenameFields([a = 1], {{"z", "y"}, {"a", "b"}}, MissingField.Ignore) ==> [b = 1]
+Record.TransformFields([a = null], {"a", Text.Upper}) ==> [a = null]
+Record.TransformFields([a = 1], {"a", null}) ==> !Expression.Error
+Record.AddField([], "a", 1) ==> [a = 1]
+Record.Combine({[], []}) ==> []
+Text.Split("abc", "") = null ==> false
+Text.SplitAny("abc", "") ==> {"abc"}
+Text.Combine({"a", ""}, "-") ==> "a-"
+Text.PadStart("", 2, "x") ==> "xx"
+Text.PadEnd("ab", 0) ==> "ab"
+Text.Replace("abab", "ab", "b") ==> "bb"
+Text.Middle("abc", 0, 0) ==> ""
+Text.Range("abc", 3) ==> ""
+Text.Range("abc", 0, null) ==> "abc"
+Text.Insert("", 0, "x") ==> "x"
+Text.RemoveRange("a", 0) ==> ""
+Text.At("", 0) ==> !Expression.Error: The 'index' argument is out of range.
+Text.Trim("abc", {}) ==> "abc"
+Text.Trim("xabx", {"x", "ab"}) ==> !Expression.Error: The value isn't a single-character string.
+Text.PositionOf("abc", "") ==> 0
+Text.StartsWith("", "") ==> true
+Text.Contains("", "a") ==> false
+Text.Proper("o'NEIL-smith 2nd") ==> "O'Neil-Smith 2Nd"
+Text.From(#time(5, 6, 7)) ==> "5:06 AM"
+Text.From(1e20) ==> "100000000000000000000"
+Text.Format("#{0}", {#date(2024, 1, 2)}, "fr-FR") ==> "02/01/2024"
+Text.Format("#[a]", null) ==> !Expression.Error
+Text.Start("abc", 1.5) ==> !Expression.Error
+Text.Repeat("a", null) ==> !Expression.Error: We cannot convert the value null to type Number.
+Splitter.SplitTextByPositions({0, 2})("abcd") ==> {"ab", "cd"}
+Splitter.SplitTextByAnyDelimiter({})("ab") = null ==> false
+Combiner.CombineTextByDelimiter(",")({"a"}) ==> "a"
+Combiner.CombineTextByDelimiter(",")({1}) ==> !Expression.Error
+Number.Round(1234.5678, null) ==> 1235
+Number.Round(0.5) ==> 0
+Number.Round("a") ==> !Expression.Error: We cannot convert the value "a" to type Number.
+Number.RoundUp(-1.25, 1) ==> -1.2
+Number.RoundDown(-1.25, 1) ==> -1.3
+Number.Log(100, 10) ==> 2
+Number.Log(0, 10) ==> -#infinity
+Number.Mod(-7, -3) ==> -1
+Number.Mod(0, 5) ==> 0
+Number.Combinations(3, 5) ==> 0
+Number.FromText("") ==> null
+Number.FromText("1e400") = null ==> false
+Number.FromText("--1") ==> !DataFormat.Error: We couldn't convert to Number.
+Number.From("TRUE") ==> !DataFormat.Error: We couldn't convert to Number.
+Number.ToText(1/0) = null ==> false
+Int64.From("a", "fr-FR") ==> !DataFormat.Error: We couldn't convert to Number.
+Int64.From(#date(1900, 1, 1)) ==> 2
+Int64.From(3.5) ==> 4
+Currency.From("1.23456") ==> 1.2346
+Date.AddMonths(#datetime(2024, 1, 31, 5, 0, 0), 1) ==> #datetime(2024, 2, 29, 5, 0, 0)
+Date.AddYears(#date(9999, 1, 1), 1) ==> !Expression.Error
+Date.AddDays(#time(1, 0, 0), 1) ==> !Expression.Error
+Date.EndOfMonth(#datetimezone(2024, 2, 1, 5, 0, 0, 1, 0)) ==> #datetimezone(2024, 2, 29, 23, 59, 59.9999999, 1, 0)
+Date.EndOfYear(#datetime(2024, 2, 1, 5, 0, 0)) ==> #datetime(2024, 12, 31, 23, 59, 59.9999999)
+Date.EndOfQuarter(#datetime(2024, 2, 1, 5, 0, 0)) ==> #datetime(2024, 3, 31, 23, 59, 59.9999999)
+Date.StartOfYear(#datetime(2024, 2, 1, 5, 0, 0)) ==> #datetime(2024, 1, 1, 0, 0, 0)
+Date.StartOfQuarter(#datetime(2024, 5, 1, 5, 0, 0)) ==> #datetime(2024, 4, 1, 0, 0, 0)
+Date.StartOfWeek(#datetime(2024, 2, 29, 5, 0, 0)) ==> #datetime(2024, 2, 25, 0, 0, 0)
+Date.From(#time(1, 0, 0)) ==> !Expression.Error
+Date.From(#duration(1, 0, 0, 0)) ==> !Expression.Error
+Time.From(#date(2024, 1, 1)) ==> !Expression.Error
+Time.From(#duration(0, 1, 0, 0)) ==> !Expression.Error
+Duration.From(#time(1, 0, 0)) ==> !Expression.Error
+Duration.From({}) ==> !Expression.Error: We cannot convert a value of type List to type Duration.
+DateTime.From(#duration(1, 0, 0, 0)) ==> !Expression.Error
+Number.From(#binary({1})) ==> !Expression.Error: We cannot convert a value of type Binary to type Number.
+Logical.From(#duration(1, 0, 0, 0)) ==> !Expression.Error
+#date(2024, 1, 1) + #duration(0, 12, 0, 0) ==> #date(2024, 1, 1)
+#datetime(2024, 1, 1, 0, 0, 0) + 1 ==> !Expression.Error: We cannot apply operator + to types DateTime and Number.
+#time(23, 0, 0) - #time(1, 0, 0) ==> #duration(0, 22, 0, 0)
+#duration(1, 0, 0, 0) / #duration(0, 12, 0, 0) ==> 2
+#duration(1, 0, 0, 0) * 1.5 ==> #duration(1, 12, 0, 0)
+-#duration(1, 0, 0, 0) ==> -#duration(1, 0, 0, 0)
+-"a" ==> !Expression.Error
+not 1 ==> !Expression.Error
+1 and true ==> !Expression.Error
+true and (error "x") ==> !Expression.Error: x
+false and (error "x") ==> false
+true or (error "x") ==> true
+{1..0} ==> {}
+{1..3, 5} ==> {1, 2, 3, 5}
+{"a".."c"} ==> {"a", "b", "c"}
+[a = 1, b = 2][[a], [c]]? ==> [a = 1, c = null]
+[a = 1, b = 2][[b]] ==> [b = 2]
+[a = 1][[c]] ==> !Expression.Error: The field 'c' of the record wasn't found.
+[a = 1] = [a = 1] ==> true
+{1, 2} = {2, 1} ==> false
+#nan = #nan ==> false
+0 = -0 ==> true
+"a" = "A" ==> false
+"a" < "B" ==> false
+true > false ==> true
+Value.Compare(null, 1) ==> -1
+Value.Equals(#date(2024, 1, 1), #datetime(2024, 1, 1, 0, 0, 0)) = null ==> false
+Value.Is({}, List.Type) ==> true
+Value.Is(1, type text) ==> false
+Value.Type([a = 1]) = null ==> false
+Type.Is(Int64.Type, type number) ==> true
+Type.TableRow(type number) ==> !Expression.Error
+Type.ForRecord([], false) ==> type []
+Type.ForFunction([ReturnType = type number, Parameters = [x = type text, y = type number]], 1) ==> type function (x as text, optional y as number) as number
+Type.ForFunction([ReturnType = type number, Parameters = []], 1) ==> !Expression.Error
+Type.AddTableKey(type table [a = number], {"z"}, false) ==> !Expression.Error
+Type.Union({}) = null ==> false
+Function.Invoke(Text.Upper, {}) ==> !Expression.Error
+Function.Invoke(Text.Upper, {"a"}) ==> "A"
+Function.Invoke(null, {}) ==> !Expression.Error: We cannot convert the value null to type Function.
+Error.Record("R", "m", [a = 1])[Detail] ==> [a = 1]
+Error.Record(null) ==> !Expression.Error: We cannot convert the value null to type Text.
+Expression.Constant(#date(2024, 1, 2)) ==> "#date(2024, 1, 2)"
+Expression.Constant({1}) ==> !Expression.Error
+Expression.Evaluate("[") ==> !Expression.Error
+Expression.Identifier("let") ==> "#""let"""
+Binary.ToText(#binary({})) ==> ""
+Binary.Range(#binary({1, 2}), -1) ==> !Expression.Error: The 'offset' argument is out of range.
+Binary.Range(#binary({1, 2}), 0, 0) ==> 0x
+Binary.Split(#binary({1, 2}), 0) ==> !Expression.Error
+Binary.FromText("") ==> 0x
+Binary.FromText("010G", BinaryEncoding.Hex) ==> !
+Json.Document("1.50") ==> 1.5
+Json.Document("{""a"": 1, ""b"": [ ]}") ==> [a = 1, b = {}]
+Json.Document("tru") ==> !DataFormat.Error
+Json.Document(5) ==> !Expression.Error
+Text.FromBinary(Json.FromValue(null)) ==> "null"
+Text.FromBinary(Json.FromValue(#datetime(2024, 1, 2, 3, 4, 5))) ==> """2024-01-02T03:04:05"""
+Text.FromBinary(Json.FromValue(#binary({1, 2}))) ==> """AQI="""
+Text.FromBinary(Json.FromValue(1/0)) ==> "null"
+Uri.Parts("https://u:p@a.b:8/c?x=1#f") ==> [Scheme = "https", Host = "a.b", Port = 8, Path = "/c", Query = [x = "1"], Fragment = "f", UserName = "u", Password = "p"]
+Uri.Combine("https://a.b/c/", "") ==> "https://a.b/c/"
+Uri.BuildQueryString([a = null]) ==> !Expression.Error
+Lines.FromText("a") ==> {"a"}
+Table.RowCount(Table.FromRows({})) ==> 0
+Table.FromRows({{1, 2}}, {"a"}) ==> !Expression.Error
+Table.FromRows({{1}}, {"a", "b"}) ==> !Expression.Error
+Table.FromRows({1}) ==> !Expression.Error: We cannot convert the value 1 to type List.
+Table.FromRecords({1}) ==> !Expression.Error: We cannot convert the value 1 to type Record.
+Table.FromColumns({1}) ==> !Expression.Error: We cannot convert the value 1 to type List.
+Table.FromColumns({}) = null ==> false
+Table.FromValue(null)[Value] ==> {null}
+Table.FromValue([a = 1])[Value] ==> {1}
+Table.First(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9) ==> [a = 1, b = "x"]
+Table.FirstN(#table(type table [a = number, b = text], {}), 5) ==> table [a = number, b = text] {}
+Table.LastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0)[a] ==> {}
+Table.RemoveFirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), null)[a] ==> {2, 3}
+Table.RemoveLastN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), null)[a] ==> {1, 2}
+Table.RemoveLastN(#table(type table [a = number, b = text], {})) ==> table [a = number, b = text] {}
+Table.RemoveFirstN(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), -1) ==> !Expression.Error: The 'count' argument is out of range.
+Table.Range(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 1, 0)[a] ==> {}
+Table.Range(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0, -1) ==> !Expression.Error: The 'count' argument is out of range.
+Table.RemoveRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0, 0)[a] ==> {1, 2, 3}
+Table.RemoveRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0, null)[a] ==> {2, 3}
+Table.AlternateRows(#table(type table [a = number, b = text], {}), 0, 1, 1) ==> table [a = number, b = text] {}
+Table.Split(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0) ==> !Expression.Error
+Table.SplitAt(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0){0} ==> table [a = number, b = text] {}
+Table.SplitAt(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), -1) ==> !Expression.Error: The 'count' argument is out of range.
+Table.InsertRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 9, {[a = 9, b = "q"]}) ==> !Expression.Error: The 'offset' argument is out of range.
+Table.ReplaceRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), 0, 1, {})[a] ==> {2, 3}
+Table.SelectRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each 1) ==> !Expression.Error: We cannot convert the value 1 to type Logical.
+Table.SelectRows(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), null) ==> !Expression.Error: We cannot convert the value null to type Function.
+Table.AddColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), null, each 1) ==> !Expression.Error: We cannot convert the value null to type Text.
+Table.AddIndexColumn(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a") ==> !Expression.Error: The field 'a' already exists in the record.
+Table.AddColumn(#table(type table [a = number, b = text], {}), "a", each 1) ==> !Expression.Error: The field 'a' already exists in the record.
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"a", "x"}, {"b", "x"}}) ==> !Expression.Error: The field 'x' already exists in the record.
+Table.RenameColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"a", "x"}, {"z", "y"}}, MissingField.Ignore) ==> table [x = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.SelectColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "a"}) ==> !Expression.Error: The field 'a' already exists in the record.
+Table.ReorderColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}) ==> table [a = number, b = text] {{1, "x"}, {2, null}, {3, "z"}}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {{"a", each _ + 1}, {"b", Text.Length}})[b] ==> {1, null, 1}
+Table.TransformColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}, each 0)[a] ==> {0, 0, 0}
+Table.TransformColumns(#table(type table [a = number, b = text], {}), {"a", each _ + 1, type number}) ==> table [a = number, b = text] {}
+Table.TransformColumnNames(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), each "x") = null ==> false
+Table.Group(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "z"}, {}) ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.Group(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {}, {{"m", each List.Max([a]), type number}}) ==> table [m = number] {{3}}
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z", #table({"k"}, {}), "k") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{3}, {3}}), "k")[a] ==> {3, 3}
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}}), "k", JoinKind.LeftAnti)[a] ==> {2, 3}
+Table.Join(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}}), "k", JoinKind.LeftSemi)[a] ==> {1}
+Table.Join(#table(type table [a = number, b = text], {}), "a", #table({"k"}, {{1}}), "k", JoinKind.FullOuter)[k] ==> {1}
+Table.NestedJoin(#table(type table [a = number, b = text], {}), "a", #table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", "n") ==> table [a = number, b = text, n = table [a = number, b = text]] {}
+Table.NestedJoin(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "a", #table({"k"}, {{1}}), "k", "n", JoinKind.Inner)[a] ==> {1}
+Table.Pivot(#table({"k", "p", "v"}, {}), {"x"}, "p", "v") ==> table [k, x] {}
+Table.Pivot(#table({"k", "p", "v"}, {{1, "x", 1}}), {}, "p", "v") = null ==> false
+Table.Pivot(#table({"k", "p", "v"}, {{1, "x", 1}}), {"x", "y"}, "p", "v", List.Sum) ==> table [k, x, y] {{1, 1, null}}
+Table.Pivot(#table({"k", "p", "v"}, {{1, "x", 1}}), {"x"}, "z", "v") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.Max(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z") ==> !Expression.Error: The column 'z' of the table wasn't found.
+Table.MinN(#table(type table [a = number, b = text], {}), "a", 2) ==> table [a = number, b = text] {}
+Table.Distinct(#table({"a", "b"}, {{1, 1}, {1, 2}}), {"a"}) ==> table [a, b] {{1, 1}}
+Table.HasColumns(#table(type table [a = number, b = text], {}), "z") ==> false
+Table.ColumnsOfType(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {type text, type number}) ==> {"a", "b"}
+Table.DemoteHeaders(#table(type table [a = number, b = text], {})) = null ==> false
+Table.SplitColumn(#table({"a"}, {{"1-2"}}), "a", Splitter.SplitTextByDelimiter("-"), 3) ==> table [a.1, a.2, a.3] {{"1", "2", null}}
+Table.SplitColumn(#table({"a"}, {{"1"}}), "a", Splitter.SplitTextByDelimiter("-"), {"x", "y"}, "d") ==> table [x, y] {{"1", "d"}}
+Table.SplitColumn(#table(type table [a = text], {}), "a", Splitter.SplitTextByDelimiter("-"), {"x"})[x] ==> {}
+Table.ExpandRecordColumn(#table({"r"}, {{1}}), "r", {"x"}) = null ==> !Expression.Error
+Table.ExpandTableColumn(#table({"k", "t"}, {{1, {[x = 1], [x = 2]}}}), "t", {"x"}) ==> table [k, x] {{1, 1}, {1, 2}}
+Table.ExpandTableColumn(#table({"t"}, {{#table({"x"}, {{1}})}}), "t", {"x"}, {"y"}) ==> table [y] {{1}}
+Table.CombineColumns(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), {"a", "b"}, (l) => List.Count(l), "n")[n] ==> {2, 2, 2}
+Table.ReplaceValue(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}), "z", "q", Replacer.ReplaceValue, {"b"})[b] ==> {"x", null, "q"}
+Table.ToRecords(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}})){1} ==> [a = 2, b = null]
+Table.Partition(#table(type table [a = number, b = text], {}), "a", 2, each _) ==> {table [a = number, b = text] {}, table [a = number, b = text] {}}
+Table.Column(#table(type table [a = number, b = text], {}), "a") ==> {}
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}) = #table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}) ==> true
+#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}) & #table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}) = null ==> false
+(#table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}) & #table(type table [a = number, b = text], {{1, "x"}, {2, null}, {3, "z"}}))[a] ==> {1, 2, 3, 1, 2, 3}
+#datetimezone(2024, 1, 1, 0, 0, 0, 0, 0) as text ==> !Expression.Error: We cannot convert the value #datetimezone(2024, 1, 1, 0, 0, 0, 0, 0) to type Text.
+5 as datetimezone ==> !Expression.Error: We cannot convert the value 5 to type DateTimeZone.
+Table.Schema(#table(type table [a = datetime, b = datetimezone, c = nullable text, d = Int64.Type, e = any], {}))[TypeName] ==> {"DateTime.Type", "DateTimeZone.Type", "Text.Type", "Int64.Type", "Any.Type"}
+Table.Schema(#table(type table [a = datetime, c = nullable text], {}))[IsNullable] ==> {false, true}
+// The rest of the clock, of the types and of the formats
+Date.IsInPreviousNQuarters(#date(2023, 7, 1), 2) ==> true
+Date.IsInPreviousNQuarters(#date(2023, 6, 30), 2) ==> false
+Date.IsInPreviousNWeeks(#date(2024, 2, 11), 2) ==> true
+Date.IsInPreviousNWeeks(#date(2024, 2, 10), 2) ==> false
+Date.IsInPreviousNYears(#date(2022, 1, 1), 2) ==> true
+Date.IsInPreviousNYears(null, 2) ==> null
+DateTime.IsInNextMinute(#datetime(2024, 2, 29, 14, 35, 59)) ==> true
+DateTime.IsInNextNSeconds(#datetime(2024, 2, 29, 14, 34, 58), 2) ==> true
+DateTime.IsInNextSecond(#datetime(2024, 2, 29, 14, 34, 57)) ==> true
+DateTime.IsInPreviousHour(#datetime(2024, 2, 29, 13, 0, 0)) ==> true
+DateTime.IsInPreviousNHours(#datetime(2024, 2, 29, 12, 0, 0), 2) ==> true
+DateTime.IsInPreviousNHours(#datetime(2024, 2, 29, 11, 59, 0), 2) ==> false
+DateTime.IsInPreviousNMinutes(#datetime(2024, 2, 29, 14, 32, 0), 2) ==> true
+DateTime.IsInPreviousNMinutes(null, 2) ==> null
+DateTime.LocalNow() ==> #datetime(2024, 2, 29, 14, 34, 56.789)
+DateTimeZone.LocalNow() ==> #datetimezone(2024, 2, 29, 14, 34, 56.789, 2, 0)
+DateTimeZone.UtcNow() ==> #datetimezone(2024, 2, 29, 12, 34, 56.789, 0, 0)
+DateTimeZone.FromFileTime(null) ==> null
+DateTimeZone.FromFileTime(0) ==> #datetimezone(1601, 1, 1, 2, 0, 0, 2, 0)
+Number.RandomBetween(1, 5) >= 1 ==> true
+Number.Random() < 1 ==> true
+Text.Length(Text.NewGuid()) ==> 36
+BinaryFormat.UnsignedInteger64(#binary({0, 0, 0, 0, 0, 0, 1, 0})) ==> 256
+BinaryFormat.7BitEncodedSignedInteger(#binary({5})) ==> 5
+Binary.ApproximateLength(#binary({1, 2})) ==> 2
+Binary.InferContentType(Text.ToBinary("{}"))[Content.Type] ==> "application/json"
+Binary.View(#binary({1}), []) ==> 0x01
+Binary.View(null, [GetStream = () => #binary({2})]) ==> 0x02
+Csv.Document("") = null ==> false
+Table.ToRows(Csv.Document("a,b#(lf)1")) ==> {{"a", "b"}, {"1", ""}}
+Csv.Document("a,b", {"x"})[x] ==> {"a"}
+Table.ToRows(Csv.Document("a;b", [Delimiter = ";"])) ==> {{"a", "b"}}
+Csv.Document("""a,b"",c")[Column1] ==> {"a,b"}
+Csv.Document("a,b", null, ",", ExtraValues.Ignore, null)[Column2] ==> {"b"}
+Csv.Document(null) ==> !Expression.Error
+Function.InvokeAfter(() => 5, #duration(0, 0, 0, 0)) ==> 5
+Function.InvokeAfter(null, #duration(0, 0, 0, 0)) ==> !Expression.Error: We cannot convert the value null to type Function.
+Function.IsDataSource(Text.Upper) ==> false
+Table.PartitionKey(Table.ReplacePartitionKey(#table({"a"}, {}), {"a"})) ==> {"a"}
+Table.PartitionKey(Table.ReplacePartitionKey(#table({"a"}, {}), null)) ==> null
+Table.ReplacePartitionKey(#table({"a"}, {}), {"z"}) ==> !Expression.Error
+Table.PartitionValues(Table.ReplacePartitionKey(#table({"a"}, {{1}, {1}, {2}}), {"a"}))[a] ==> {1, 2}
+Table.Keys(Table.ReplaceKeys(#table({"a"}, {}), {[Columns = {"a"}, Primary = false]})) ==> {[Columns = {"a"}, Primary = false]}
+Table.Keys(Table.ReplaceKeys(#table({"a"}, {}), {})) ==> {}
+Table.View(#table({"a"}, {{1}}), []) ==> table [a] {{1}}
+Table.View(null, []) ==> !Expression.Error
+Table.View(null, [GetType = () => type table [a = number], GetRows = () => #table({"a"}, {{1}})]) ==> table [a = number] {{1}}
+Table.View(#table({"a"}, {{1}}), [GetRows = () => error "x"]) ==> table [a] {{1}}
+Table.ViewFunction((x) => x)(1) ==> 1
+Type.Facets(type text)[MaxLength] ==> null
+Type.Facets(Type.ReplaceFacets(type text, [MaxLength = 5]))[MaxLength] ==> 5
+Type.ReplaceFacets(type text, [Nothing = 5]) ==> !Expression.Error
+Type.FunctionParameters(type function () as any) ==> []
+Type.FunctionParameters(type text) ==> !Expression.Error
+Type.TablePartitionKey(type table [a = number]) ==> null
+Type.TablePartitionKey(Type.ReplaceTablePartitionKey(type table [a = number], {"a"})) ==> {"a"}
+Type.ReplaceTablePartitionKey(type table [a = number], {"z"}) ==> !Expression.Error
+Type.TableSchema(type table [a = number])[Name] ==> {"a"}
+Value.VersionIdentity(1) ==> null
+Value.Expression(1)[Kind] ==> "Constant"
+Value.ReplaceMetadata(1, [a = 2]) ==> 1
+Value.Metadata(Value.ReplaceMetadata(1 meta [b = 1], [a = 2])) ==> [a = 2]
+Variable.ValueOrDefault("x", 5) ==> 5
+Variable.Value("x") ==> !Expression.Error
+Json.Document("[1e2, -0.5, ""\u00e9\n""]") ==> {100, -0.5, "é#(lf)"}
+Geography.FromWellKnownText(null) ==> null
+Geometry.ToWellKnownText(null) ==> null
+Xml.Document("<a/>")[Name] ==> {"a"}
+Xml.Document("<a") ==> !DataFormat.Error
+Xml.Tables("<a><b>1</b></a>")[b] ==> {"1"}
+Html.Table("<p>x</p>", {{"c", "p"}}) [c] ==> {"x"}
+Html.Table("", {{"c", "p"}}) = null ==> false

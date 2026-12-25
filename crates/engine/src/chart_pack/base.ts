@@ -9,8 +9,9 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
-import { Hit, Out, Prim, paneText, textOpts, turn, turnedInput } from "./kit";
+import { Hit, Out, Prim, paneText, said, textOpts, turn, turnedInput } from "./kit";
 import { contrastOf, contrastPrim } from "./runtime/contrast";
+import { MAX_ROWS, unreadOf } from "./runtime/cuts";
 import { boundRoles, objectValue, rowFormat } from "./runtime/data";
 import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
@@ -18,7 +19,8 @@ import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
-import { Card, Slice, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
+import { Card, Slice, card, color, dropdown, group, model, number, textInput, toggle, withLook } from "./runtime/formatting";
+import { PLACES } from "./runtime/side_legend";
 import { langOf, word } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
@@ -26,8 +28,6 @@ import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
 const SVG = "http://www.w3.org/2000/svg";
-/** Most rows read from the data view (each layout keeps fewer). */
-const MAX_ROWS = 30000;
 /** Most primitives drawn. */
 const MAX_PRIMS = 20000;
 
@@ -275,6 +275,10 @@ export abstract class PackVisual {
     /** The layout's input (`rows`, `options`) from the data view. */
     protected abstract input(dataView: any): any;
     protected abstract layout(input: any, w: number, h: number): Out;
+    /** Most rows the layout reads. */
+    protected maxRows(): number {
+        return MAX_ROWS;
+    }
     /** A finished layout in its input's reading direction. */
     protected turn(input: any, out: Out): Out {
         return turn(input, out, this.w);
@@ -336,15 +340,22 @@ export abstract class PackVisual {
         return s;
     }
 
-    /** The legend's position row (`legend.position`: Top or Bottom), `place` when it is not set. */
-    protected legendPositionRow(place: "Top" | "Bottom" = "Top"): Slice {
+    /** The legend's rows: its position (`legend.position`, one of PLACES), `place` when it is not set, its title's switch and text. */
+    protected legendRows(place: string = "Top"): Slice[] {
         const L = (text: string) => word(this.locale, text);
-        const v = objectValue(this.dataView, "legend", "position", place);
+        const dv = this.dataView;
+        const v = String(objectValue(dv, "legend", "position", place));
         const items = [
             { value: "Top", displayName: L("Top") },
             { value: "Bottom", displayName: L("Bottom") },
+            { value: "Left", displayName: L("Left") },
+            { value: "Right", displayName: L("Right") },
         ];
-        return dropdown("legend", "position", L("Position"), v === "Bottom" ? "Bottom" : "Top", items);
+        return [
+            dropdown("legend", "position", L("Position"), PLACES.indexOf(v) >= 0 ? v : place, items),
+            toggle("legend", "showTitle", L("Title"), objectValue(dv, "legend", "showTitle", false)),
+            textInput("legend", "titleText", L("Title text"), objectValue(dv, "legend", "titleText", "")),
+        ];
     }
 
     /** An axis's range rows (`start`, `end` of `object`: empty for automatic, 0 shown). */
@@ -444,7 +455,9 @@ export abstract class PackVisual {
         if (hl) {
             input.highlights = hl.slice(0, MAX_ROWS).map(cellOf);
         }
-        const out = this.turn(input, this.layout(input, this.w, this.h));
+        // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
+        input.unread = unreadOf(this.dataView);
+        const out = this.turn(input, said(input, this.h, this.maxRows(), (h) => this.layout(input, this.w, h)));
         const svg = document.createElementNS(SVG, "svg");
         svg.setAttribute("width", String(this.w));
         svg.setAttribute("height", String(this.h));

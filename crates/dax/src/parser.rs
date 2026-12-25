@@ -7,7 +7,7 @@ use crate::ast::{
     ShapeGroup, ShapeOrder, TypeHint, Variation, VisualShape,
 };
 use crate::functions::is_keyword_argument;
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{Token, TokenKind, date_serial};
 use crate::reserved::{is_reserved, is_reserved_bare, is_reserved_name};
 use crate::{Raw, Span};
 
@@ -15,12 +15,12 @@ use crate::{Raw, Span};
 pub const MAX_DEPTH: usize = 128;
 
 /// Limit on the height of the tree. Nesting alone does not bound it: `((1+1+…)+1+…)+1+…` nests a
-/// chain in the first operand of the next one, so a tree is as high as all its chains together,
-/// and whatever walks it (or drops it) recurses that far.
+/// chain in the first operand of the next one, so a tree is as high as all its short chains
+/// together, and whatever walks it (or drops it) recurses that far.
 const MAX_HEIGHT: usize = 2 * MAX_DEPTH;
 
-/// Longest chain of operators kept as a left-leaning tree; a longer one of one associative
-/// operator is built balanced ([`balanced`]), one of `+`, `-`, `*` or `/` is one [`Expr::Chain`].
+/// Longest chain of operators of one precedence kept as a left-leaning tree; a longer one is built
+/// balanced ([`balanced`]) or as an [`Expr::Chain`].
 const MAX_LEANING: usize = MAX_DEPTH;
 
 pub(crate) fn parse(tokens: &[Token], diags: &mut Vec<Raw>) -> Option<Expr> {
@@ -216,76 +216,49 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// One left-associative precedence level: `1+1+…+1` builds a tree as high as it is long,
-    /// within [`MAX_HEIGHT`]. A longer chain of an operator that gives the same value however it
-    /// is grouped (`&`, `&&`, `||`: long texts are often built of hundreds of pieces) is built
-    /// balanced. Regrouping a sum or a product would change its rounding: a longer chain of `+`
-    /// and `-`, or of `*` and `/`, is one flat [`Expr::Chain`]. The others stop at the limit.
+    /// One left-associative precedence level: a short chain is a left-leaning tree of
+    /// [`Expr::Binary`], as high as it is long. One longer than [`MAX_LEANING`] is built balanced
+    /// when its operator gives the same value however it is grouped (`&`, `&&`, `||`: long texts
+    /// are often built of hundreds of pieces), else as one [`Expr::Chain`], since regrouping sums
+    /// would change their rounding.
     fn left_assoc(
         &mut self,
         next: fn(&mut Self) -> Option<Expr>,
         op_of: fn(&TokenKind) -> Option<&'static str>,
     ) -> Option<Expr> {
-        let mut lhs = next(self)?;
-        let Some(op) = op_of(self.peek()) else {
-            return Some(lhs);
+        let first = next(self)?;
+        let Some(first_op) = op_of(self.peek()) else {
+            return Some(first);
         };
-        let regroups = matches!(op, "&" | "&&" | "||");
-        let mut height = self.height;
-        // the operands of a chain that may be regrouped, each with its height
-        let mut chain: Vec<(Expr, usize)> = Vec::new();
-        if regroups {
-            chain.push((lhs, height));
-            while op_of(self.peek()).is_some() {
-                self.bump();
-                let rhs = next(self)?;
-                chain.push((rhs, self.height));
-            }
-            if chain.len() > MAX_LEANING {
-                (lhs, height) = balanced(chain, op)?;
-                self.height = height;
-                if height > MAX_HEIGHT {
-                    return self.too_deep(MAX_HEIGHT);
-                }
-                return Some(lhs);
-            }
-            let mut operands = chain.into_iter();
-            (lhs, height) = operands.next()?;
-            for (rhs, h) in operands {
-                self.stands_on(height.max(h))?;
-                height = self.height;
-                lhs = Self::binary(lhs, op, rhs);
-            }
-            return Some(lhs);
-        }
-        let flat = matches!(op, "+" | "-" | "*" | "/");
-        let mut rest: Vec<(&'static str, Expr, usize)> = Vec::new();
+        // the operands, each with its height
+        let mut chain: Vec<(Expr, usize)> = vec![(first, self.height)];
+        let mut ops: Vec<&'static str> = Vec::new();
         while let Some(op) = op_of(self.peek()) {
             self.bump();
             let rhs = next(self)?;
-            rest.push((op, rhs, self.height));
-            // the operators without a flat form: no need to read a chain refused anyway
-            if !flat && rest.len() > MAX_HEIGHT {
-                return self.too_deep(MAX_HEIGHT);
-            }
+            ops.push(op);
+            chain.push((rhs, self.height));
         }
-        if flat && rest.len() >= MAX_LEANING {
-            let below = rest.iter().fold(height, |h, (_, _, x)| h.max(*x));
-            self.stands_on(below)?;
+        if chain.len() > MAX_LEANING {
+            if matches!(first_op, "&" | "&&" | "||") {
+                let (e, height) = balanced(chain, first_op)?;
+                self.stands_on(height.saturating_sub(1))?;
+                return Some(e);
+            }
+            self.stands_on(chain.iter().map(|(_, h)| *h).max().unwrap_or(0))?;
             let span = Span {
-                start: lhs.span().start,
-                end: rest.last().map_or(lhs.span().end, |(_, x, _)| x.span().end),
+                start: chain.first().map_or(0, |(e, _)| e.span().start),
+                end: chain.last().map_or(0, |(e, _)| e.span().end),
             };
-            let mut operands = Vec::with_capacity(rest.len().saturating_add(1));
-            let mut ops = Vec::with_capacity(rest.len());
-            operands.push(lhs);
-            for (op, x, _) in rest {
-                ops.push(op);
-                operands.push(x);
-            }
-            return Some(Expr::Chain { operands, ops, span });
+            return Some(Expr::Chain {
+                operands: chain.into_iter().map(|(e, _)| e).collect(),
+                ops,
+                span,
+            });
         }
-        for (op, rhs, h) in rest {
+        let mut operands = chain.into_iter();
+        let (mut lhs, mut height) = operands.next()?;
+        for ((rhs, h), op) in operands.zip(ops) {
             self.stands_on(height.max(h))?;
             height = self.height;
             lhs = Self::binary(lhs, op, rhs);
@@ -397,6 +370,12 @@ impl Parser<'_, '_> {
             TokenKind::Str(value) => {
                 self.bump();
                 Some(Expr::Str { value, span })
+            }
+            TokenKind::Date(text) => {
+                self.bump();
+                // (one that is no date is the lexer's error: nothing is made of it)
+                let serial = date_serial(&text)?;
+                Some(Expr::Date { text, serial, span })
             }
             TokenKind::Bracket(name) => {
                 self.bump();
@@ -654,6 +633,7 @@ fn describe(kind: &TokenKind) -> String {
         TokenKind::QuotedTable(s) => format!("'{s}'"),
         TokenKind::Bracket(s) => format!("[{s}]"),
         TokenKind::Str(_) => "a string".into(),
+        TokenKind::Date(_) => "a date".into(),
         TokenKind::Number(n) => format!("`{n}`"),
         TokenKind::Param(p) => format!("`@{p}`"),
         TokenKind::Op(o) => format!("`{o}`"),

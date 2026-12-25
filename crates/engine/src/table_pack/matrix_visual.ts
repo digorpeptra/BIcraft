@@ -12,7 +12,8 @@ import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, cellOf } from "./base";
 import { TableVisual } from "./host";
 import { Hit } from "./kit";
-import { MAX_COLS, MAX_LEVELS, MAX_ROWS, MAX_VALUES, TOTAL, layoutMatrix } from "./matrix";
+import { MAX_ROWS } from "./runtime/cuts";
+import { MAX_COLS, MAX_LEVELS, MAX_VALUES, TOTAL, layoutMatrix } from "./matrix";
 import { Drawn, lineOf, valueText } from "./parts";
 import { Contrast } from "./runtime/contrast";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
@@ -40,9 +41,14 @@ function sourcesOf(levels: any, level: number): any[] {
     return l && Array.isArray(l.sources) ? l.sources : [];
 }
 
+const ALIGN = [["auto", "Automatic"], ["start", "Start"], ["center", "Center"], ["end", "End"]];
+
 export class Visual extends TableVisual implements IVisual {
     private rows: Line[] = [];
     private cols: Line[] = [];
+    /** The columns past MAX_COLS, and whether rows are left past MAX_ROWS. */
+    private colsLeft = 0;
+    private more = false;
     private values: any[] = [];
     private rowSources: any[] = [];
     private columnSources: any[] = [];
@@ -106,12 +112,13 @@ export class Visual extends TableVisual implements IVisual {
         const stack: { node: any; nodes: any[]; texts: string[]; ids: number[] }[] = [];
         const push = (node: any, nodes: any[], texts: string[], ids: number[]) => {
             const l = childrenOf(node);
-            for (let i = Math.min(l.length, MAX_COLS) - 1; i >= 0; i--) {
+            for (let i = l.length - 1; i >= 0; i--) {
                 stack.push({ node: l[i] || {}, nodes, texts, ids });
             }
         };
         push(root, [], [], []);
-        while (stack.length > 0 && out.length < MAX_COLS) {
+        this.colsLeft = 0;
+        while (stack.length > 0) {
             const { node, nodes, texts, ids } = stack.pop() as any;
             const depth = nodes.length;
             const measure = depth >= deep || depth >= MAX_LEVELS;
@@ -122,6 +129,10 @@ export class Visual extends TableVisual implements IVisual {
             const d = measure || totalled ? ids : ids.concat([node.isSubtotal ? TOTAL : count++]);
             if (childrenOf(node).length > 0 && depth < MAX_LEVELS) {
                 push(node, here, t, d);
+                continue;
+            }
+            if (out.length >= MAX_COLS) {
+                this.colsLeft += 1;
                 continue;
             }
             const v = this.values.length > 1 && typeof node.levelSourceIndex === "number" ? node.levelSourceIndex : 0;
@@ -145,7 +156,7 @@ export class Visual extends TableVisual implements IVisual {
         const stack: { node: any; nodes: any[]; texts: string[] }[] = [];
         const push = (node: any, nodes: any[], texts: string[]) => {
             const l = childrenOf(node).filter((c) => c && !c.isSubtotal);
-            for (let i = Math.min(l.length, MAX_ROWS) - 1; i >= 0; i--) {
+            for (let i = l.length - 1; i >= 0; i--) {
                 stack.push({ node: l[i], nodes, texts });
             }
         };
@@ -164,6 +175,7 @@ export class Visual extends TableVisual implements IVisual {
                 push(node, line.nodes, line.texts);
             }
         }
+        this.more = stack.length > 0;
         const all = childrenOf(root).filter((c) => c && c.isSubtotal)[0];
         // without row fields the values stand on the root itself
         const alone = out.length === 0 && root ? (root.values ? root : childrenOf(root)[0]) : null;
@@ -179,6 +191,8 @@ export class Visual extends TableVisual implements IVisual {
         return {
             body: this.rows.map((r) => r.drawn),
             cols: this.cols.map((c) => c.drawn),
+            colsLeft: this.colsLeft,
+            unread: this.more ? { all: null } : undefined,
             names: this.values.map((s) => s.displayName),
             formats: this.values.map((s) => (typeof s.format === "string" ? s.format : "")),
             rowName: this.rowSources.length > 0 ? this.rowSources[0].displayName : "",
@@ -187,24 +201,26 @@ export class Visual extends TableVisual implements IVisual {
                 columnWidth: this.widths.column || this.value("widths", "column", 0),
                 rowPadding: this.value("grid", "rowPadding", NaN),
                 bands: this.value("grid", "bands", false),
+                bandColor: this.value("grid", "bandColor", ""),
+                verticalShow: this.value("grid", "verticalShow", false),
+                valueFill: this.value("labels", "background", ""),
+                valueAlign: this.value("labels", "align", "auto"),
+                colHeadAlign: this.value("columnHeaders", "align", "auto"),
+                rowHeadFill: this.value("rowHeaders", "background", ""),
+                rowIndent: this.value("rowHeaders", "indent", NaN),
+                totalColor: this.value("subTotals", "color", ""),
                 gridShow: this.value("grid", "gridlineShow", true),
                 gridColor: this.value("grid", "gridlineColor", ""),
                 gridWidth: this.value("grid", "gridlineThickness", NaN),
                 gridStyle: this.value("grid", "gridlineStyle", "solid"),
                 axisColor: this.value("grid", "axisColor", ""),
-                colHeadFamily: this.value("columnHeaders", "fontFamily", ""),
-                colHeadSize: this.value("columnHeaders", "fontSize", NaN),
-                colHeadColor: this.value("columnHeaders", "color", ""),
+                ...this.font("colHead", "columnHeaders"),
                 colHeadFill: this.value("columnHeaders", "background", ""),
-                rowHeadFamily: this.value("rowHeaders", "fontFamily", ""),
-                rowHeadSize: this.value("rowHeaders", "fontSize", NaN),
-                rowHeadColor: this.value("rowHeaders", "color", ""),
+                ...this.font("rowHead", "rowHeaders"),
                 totalFill: this.value("subTotals", "background", ""),
                 headingShow: this.value("heading", "show", true),
                 headingText: this.value("heading", "text", ""),
-                headingFamily: this.value("heading", "fontFamily", ""),
-                headingSize: this.value("heading", "fontSize", NaN),
-                headingColor: this.value("heading", "color", ""),
+                ...this.font("heading", "heading"),
             },
         };
     }
@@ -432,17 +448,26 @@ export class Visual extends TableVisual implements IVisual {
         const soft = mix(k.surface, k.label, 0.06);
         const g = (p: string) => this.value("grid", p, true);
         return [
-            this.textCard("heading", this.say("Title"), true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
-            this.textCard("columnHeaders", this.say("Column headers"), null, k.name, k.label, [color("columnHeaders", "background", this.say("Background color"), this.value("columnHeaders", "background", soft))]),
-            this.textCard("rowHeaders", this.say("Row headers"), null, k.name, k.label, []),
+            this.textCard("heading", this.say("Title"), true, true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
+            this.textCard("columnHeaders", this.say("Column headers"), null, true, k.name, k.label, [color("columnHeaders", "background", this.say("Background color"), this.value("columnHeaders", "background", soft)), dropdown("columnHeaders", "align", this.say("Alignment"), this.value("columnHeaders", "align", "auto"), this.items(ALIGN))]),
+            this.textCard("rowHeaders", this.say("Row headers"), null, false, k.name, k.label, [
+                color("rowHeaders", "background", this.say("Background color"), this.value("rowHeaders", "background", k.surface)),
+                number("rowHeaders", "indent", this.say("Indent of each level"), this.value("rowHeaders", "indent", 14), 0, 60),
+            ]),
             // the text cards' Values joins this one
-            card("labels", this.say("Values"), []),
+            card("labels", this.say("Values"), [
+                group("labels_cells", this.say("Values"), [
+                    color("labels", "background", this.say("Background color"), this.value("labels", "background", k.surface)),
+                    dropdown("labels", "align", this.say("Alignment"), this.value("labels", "align", "auto"), this.items(ALIGN)),
+                ]),
+            ]),
             card("subTotals", this.say("Subtotals and totals"), [
                 group("subTotals_group", this.say("Subtotals and totals"), [
                     toggle("subTotals", "rowSubtotals", this.say("Row totals"), this.value("subTotals", "rowSubtotals", true)),
                     toggle("subTotals", "columnSubtotals", this.say("Column totals"), this.value("subTotals", "columnSubtotals", true)),
                     textInput("subTotals", "label", this.say("Name of the totals"), this.value("subTotals", "label", ""), this.say("Total")),
                     color("subTotals", "background", this.say("Background color"), this.value("subTotals", "background", soft)),
+                    color("subTotals", "color", this.say("Text color"), this.value("subTotals", "color", k.label)),
                 ]),
             ]),
             card("widths", this.say("Column widths"), [
@@ -459,6 +484,8 @@ export class Visual extends TableVisual implements IVisual {
                     dropdown("grid", "gridlineStyle", this.say("Gridline style"), this.value("grid", "gridlineStyle", "solid"), this.items([["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"]])),
                     color("grid", "axisColor", this.say("Line under the headers"), this.value("grid", "axisColor", k.axis)),
                     toggle("grid", "bands", this.say("Shade every other row"), this.value("grid", "bands", false)),
+                    color("grid", "bandColor", this.say("Color of the shaded rows"), this.value("grid", "bandColor", soft)),
+                    toggle("grid", "verticalShow", this.say("Vertical gridlines"), this.value("grid", "verticalShow", false)),
                     number("grid", "rowPadding", this.say("Row padding"), this.value("grid", "rowPadding", 10), 0, 40),
                 ]),
             ]),

@@ -52,12 +52,13 @@ pub(crate) fn scroll_param(p: &Value) -> Result<HashMap<String, usize>, String> 
 pub(crate) struct Drawn {
     pub read_further: HashSet<String>,
     pub windows: HashMap<String, Arc<Value>>,
+    pub unread: HashMap<String, String>,
 }
 
 /// The windows pages `pages` of snapshot `snap` are drawn with under reader state `view`, the
-/// visuals scrolled to `scroll`. A visual whose window is refused keeps the snapshot's rows, as
-/// in the app; a visual name found on two of the pages keeps the snapshot's rows too (the
-/// renderer takes windows by visual name).
+/// visuals scrolled to `scroll`. A visual whose window is refused keeps the snapshot's rows and
+/// says so (`unread`), as in the app; a visual name found on two of the pages keeps the snapshot's
+/// rows too (the renderer takes windows by visual name).
 pub(crate) fn windows(
     s: &Session,
     view: &crate::Interactions,
@@ -88,18 +89,24 @@ pub(crate) fn windows(
         }
     }
     let mut out = Drawn::default();
-    let read = |page: &str, visual: &str, offset: usize| -> Option<Value> {
+    let read = |page: &str, visual: &str, offset: usize| -> Result<Value, String> {
         let p = json!({"page": page, "visual": visual, "offset": offset, "limit": further::WINDOW});
-        let r = crate::visual_rows::rows_in(s, view, &p).ok()?;
-        let d = r.get("data")?;
-        (d.get("status").and_then(Value::as_str) == Some("ok")).then(|| d.clone())
+        let mut r = crate::visual_rows::rows_in(s, view, &p)?;
+        let d = r.get_mut("data").map(Value::take).unwrap_or_default();
+        if d.get("status").and_then(Value::as_str) == Some("ok") {
+            return Ok(d);
+        }
+        let why = d.get("reason").and_then(Value::as_str);
+        Err(why.unwrap_or("the rows could not be read").to_string())
     };
     for (page, name, reads) in wanted {
         if seen.get(&name).copied().unwrap_or(0) > 1 {
+            let why = "two visuals of the pages drawn have this name";
+            out.unread.insert(name, why.into());
             continue;
         }
-        let first = scroll.get(&name).copied().unwrap_or(0);
-        let Some(offset) = reads.window_from(first) else {
+        let mut first = scroll.get(&name).copied().unwrap_or(0);
+        let Some(mut offset) = reads.window_from(first) else {
             // the snapshot's rows hold those in view; the scroll range spans the whole result
             out.read_further.insert(name);
             continue;
@@ -107,15 +114,29 @@ pub(crate) fn windows(
         let (_, in_view) = reads.reach();
         // from a little above the first in view, as the app reads it; from the first itself
         // when that window cannot hold the items in view
-        let got = match read(&page, &name, offset) {
-            Some(d) if offset != first && !further::covers(&d, offset, first, in_view) => {
-                read(&page, &name, first).or(Some(d))
+        let mut got = read(&page, &name, offset);
+        // scrolled past the last row read: the window that ends on it
+        if let Ok(d) = &got
+            && further::within(d, first) < first
+        {
+            first = further::within(d, first);
+            offset = reads.window_from(first).unwrap_or(0);
+            got = read(&page, &name, offset);
+        }
+        let got = match got {
+            Ok(d) if offset != first && !further::covers(&d, offset, first, in_view) => {
+                read(&page, &name, first).or(Ok(d))
             }
             got => got,
         };
-        if let Some(d) = got {
-            out.read_further.insert(name.clone());
-            out.windows.insert(name, Arc::new(d));
+        match got {
+            Ok(d) => {
+                out.read_further.insert(name.clone());
+                out.windows.insert(name, Arc::new(d));
+            }
+            Err(why) => {
+                out.unread.insert(name, why);
+            }
         }
     }
     out

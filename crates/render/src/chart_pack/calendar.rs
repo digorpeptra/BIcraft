@@ -3,23 +3,24 @@
 //! Sunday first) as rows, coloured from the low to the high colour by the day's value; months and
 //! weekdays labelled in English or French. The Rust twin of `crates/engine/src/chart_pack/calendar.ts`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
 use super::{
-    MS_PER_DAY, Out, PAD, cell_num, est, highlighted, hl_num, lang_of, lerp_color, look_of, opt_bool,
-    opt_color, opt_enum, opt_num, options_of, rows_of, text,
+    MS_PER_DAY, Out, PAD, cell_num, est, fit, highlighted, hl_num, lang_of, legend_place, legend_title,
+    lerp_color, look_of, opt_bool, opt_color, opt_num, options_of, rows_of, text, title_before,
 };
 use crate::inks::Ink;
 use crate::look::{Look, mix, text_w};
+use crate::side_legend;
 use crate::spec::{
     Prim, TextOpts, civil_from_days, days_from_civil, dressed, fmt_auto, local_num, parse_iso, r2, text_opts,
     unit_text,
 };
 use crate::visual_words;
 
-pub const MAX_ROWS: usize = 4000;
+pub use crate::cuts::MAX_ROWS;
 /// Most years drawn (the latest ones).
 pub const MAX_YEARS: i64 = 4;
 
@@ -101,8 +102,9 @@ struct Grid<'a> {
     /// The first month of the year (1: calendar years).
     fiscal: i64,
     show_legend: bool,
-    /// The legend is above the days.
-    legend_top: bool,
+    /// The legend's place: above the days (`Top`), under them, or at a side, and its title.
+    place: &'static str,
+    title: &'a str,
     vmin: f64,
     vmax: f64,
     low: &'a str,
@@ -224,7 +226,18 @@ fn modern(
     }
     let hdr = tick + 10.0;
     let year_gap = 12.0;
-    let legend_h = if g.show_legend { 30.0 } else { 0.0 };
+    // the scale at the left or right takes its column from the days
+    let full = w;
+    let scale = Scale::new(g.title, g.vmin, g.vmax, g.low, g.high, g.lang);
+    let side = if g.show_legend {
+        scale.width(g.place, &tg, 15.0, (w, h))
+    } else {
+        0.0
+    };
+    let w = w - side;
+    let rowed = g.show_legend && side == 0.0;
+    let legend_top = g.place != "Bottom";
+    let legend_h = if rowed { 30.0 } else { 0.0 };
     let aw = w - 2.0 * PAD - gutter;
     let ah = h - 2.0 * PAD - legend_h - (years - 1.0) * year_gap;
     let mut cw = (aw / g.weeks as f64).min(48.0);
@@ -249,8 +262,11 @@ fn modern(
     let x0 = PAD + gutter + ((aw - gw) / 2.0).max(0.0);
     // the legend's row is under the days, or above them
     let head = PAD + ((h - 2.0 * PAD - legend_h - total) / 2.0).max(0.0);
-    let y0 = head + if g.legend_top { legend_h } else { 0.0 };
-    lk.push_card(&mut out.prims, w, h);
+    let y0 = head + if legend_top { legend_h } else { 0.0 };
+    lk.push_card(&mut out.prims, full, h);
+    if side > 0.0 {
+        scale.aside(out, lk, g.place, side, &tg, (12.0, 3.0), full);
+    }
     for y in g.first_year..=g.last_year {
         let top = y0 + (y - g.first_year) as f64 * (block_h + year_gap);
         let ty = top + hdr;
@@ -343,21 +359,23 @@ fn modern(
             }
         }
     }
-    if g.show_legend {
+    if rowed {
         // the lowest value, five steps and the highest, right-aligned under the grid
-        let lang = g.lang;
-        let min_text = local_num(&fmt_auto(g.vmin), lang);
-        let max_text = local_num(&fmt_auto(g.vmax), lang);
+        let (min_text, max_text) = (scale.lo, scale.hi);
         let s = 12.0;
-        let ly = if g.legend_top { head } else { y0 + total } + (legend_h - s) / 2.0;
+        let ly = if legend_top { head } else { y0 + total } + (legend_h - s) / 2.0;
         let right = (x0 + gw - gap).min(w - PAD);
         let xs = right - est(&max_text, tg.set.size) - 6.0 - 5.0 * (s + 3.0) + 3.0;
-        if xs - 6.0 - est(&min_text, tg.set.size) >= PAD {
-            out.prims.push(dressed(
-                text(xs - 6.0, ly + s / 2.0, min_text, tg.set.size, lk.text, "end"),
-                &tg,
-            ));
-            for k in 0..5 {
+        let from = xs - 6.0 - est(&min_text, tg.set.size);
+        if from >= PAD {
+            title_before(&mut out.prims, lk, g.title, PAD, ly + s / 2.0, from - 14.0, &tg);
+            if !scale.flat {
+                out.prims.push(dressed(
+                    text(xs - 6.0, ly + s / 2.0, min_text, tg.set.size, lk.text, "end"),
+                    &tg,
+                ));
+            }
+            for k in if scale.flat { 4 } else { 0 }..5 {
                 let kf = f64::from(k);
                 let c = lerp_color(g.low, g.high, kf / 4.0);
                 out.prims.push(
@@ -377,6 +395,78 @@ fn modern(
                 &tg,
             ));
         }
+    }
+}
+
+/// The legend's scale: its title, its lowest and highest values as text and in colour.
+struct Scale<'a> {
+    /// Every day has the same value: one step of the scale, and its value.
+    flat: bool,
+    title: &'a str,
+    lo: String,
+    hi: String,
+    low: &'a str,
+    high: &'a str,
+}
+
+impl<'a> Scale<'a> {
+    fn new(title: &'a str, vmin: f64, vmax: f64, low: &'a str, high: &'a str, lang: &str) -> Self {
+        Self {
+            flat: vmax <= vmin,
+            title,
+            lo: local_num(&fmt_auto(vmin), lang),
+            hi: local_num(&fmt_auto(vmax), lang),
+            low,
+            high,
+        }
+    }
+
+    /// The width it takes at a side of a visual `w` by `h`, its steps `pitch` pixels apart (0:
+    /// hidden, or in a row, above the days when the side has no room for it).
+    fn width(&self, place: &str, t: &TextOpts, pitch: f64, (w, h): (f64, f64)) -> f64 {
+        let size = t.set.size;
+        let below = 2.0 * (size + 4.0) + 5.0 * pitch;
+        if side_legend::aside(place) && side_legend::holds(self.title, size, below, h) {
+            side_legend::width(self.title, [self.lo.as_str(), self.hi.as_str()], size, w)
+        } else {
+            0.0
+        }
+    }
+
+    /// The scale in its column at the side, from the highest value down: its title, the highest
+    /// value, five steps of `s` pixels parted by `gap`, the lowest value; the days drawn after it
+    /// stand beside it.
+    #[allow(clippy::too_many_arguments)]
+    fn aside(
+        &self,
+        out: &mut Out,
+        lk: &Look,
+        place: &str,
+        wide: f64,
+        t: &TextOpts,
+        (s, gap): (f64, f64),
+        w: f64,
+    ) {
+        let size = t.set.size;
+        let x = side_legend::left(place, wide, w);
+        let mut y = side_legend::title(&mut out.prims, lk, self.title, x, wide, t);
+        let value = |v: &str, y: f64| {
+            let v = fit(v, size, wide - PAD);
+            dressed(text(x, y + size / 2.0, v, size, lk.text, "start"), t)
+        };
+        out.prims.push(value(&self.hi, y));
+        y += size + 4.0;
+        for k in (if self.flat { 4 } else { 0 }..5).rev() {
+            let kf = f64::from(k) / 4.0;
+            let c = lerp_color(self.low, self.high, kf);
+            out.prims
+                .push(lk.tile(x, y, s, s, &c, 3.0, false).inked(Ink::Size(kf)));
+            y += s + gap;
+        }
+        if !self.flat {
+            out.prims.push(value(&self.lo, y));
+        }
+        out.beside(place, wide);
     }
 }
 
@@ -401,7 +491,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let tx9 = text_opts(text9, "x", 9.0, lk.text);
     let tg9 = text_opts(text9, "legend", 9.0, lk.text);
     let show_x9 = tx9.shown(true);
-    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Bottom") == "Top";
+    let place = legend_place(input, "Bottom");
+    let title = legend_title(input, 1);
+    let legend_top = place != "Bottom";
     let months_only = opt_bool(o, "monthsOnly", false);
     let sunday_first = opt_bool(o, "sundayFirst", false);
     let weeks_only = opt_bool(o, "weeksOnly", false);
@@ -438,14 +530,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let parts = highlighted(input).then_some(&part_of);
     if days.is_empty() {
+        out.cuts.nothing(false);
         return out;
     }
     let last_year = year_of(max_day, fiscal);
-    let mut first_year = last_year;
-    for z in days.keys() {
-        first_year = first_year.min(year_of(*z, fiscal));
-    }
-    first_year = first_year.max(last_year - (MAX_YEARS - 1));
+    let mut years: BTreeSet<i64> = days.keys().map(|z| year_of(*z, fiscal)).collect();
+    let mut first_year = years.first().copied().unwrap_or(last_year);
+    // the last years, as many as the height gives a day three pixels in
+    let tall = if lk.minimal() { 36.0 } else { 50.0 };
+    let fit = ((h - 2.0 * PAD - if show_legend { 30.0 } else { 0.0 }) / tall).floor();
+    first_year = first_year.max(last_year - (MAX_YEARS.min(fit.clamp(1.0, 100.0) as i64) - 1));
+    years.retain(|y| *y < first_year);
+    out.cuts.add("Years not drawn: {0}", years.len());
     let from = year_start(first_year, fiscal);
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
@@ -491,7 +587,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         )
     };
     let years = (last_year - first_year + 1) as f64;
-    let legend_h = if show_legend { 18.0 } else { 0.0 };
     // a fiscal year's longer heading widens the gutter when it needs to
     let gutter = if fiscal > 1 {
         30f64.max(est(&year_label(last_year, fiscal, lang), 11.0) + 4.0)
@@ -514,7 +609,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             sunday_first,
             fiscal,
             show_legend,
-            legend_top,
+            place,
+            title: &title,
             vmin,
             vmax,
             low: &low,
@@ -529,9 +625,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         modern(&mut out, &lk, &g, &days, &row, &span, w, h);
         return out;
     }
+    // the scale at the left or right takes its column from the days
+    let scale = Scale::new(&title, vmin, vmax, &low, &high, lang);
+    let side = if show_legend {
+        scale.width(place, &tg9, 12.0, (w, h))
+    } else {
+        0.0
+    };
+    let rowed = show_legend && side == 0.0;
+    let legend_h = if rowed { 18.0 } else { 0.0 };
     let block = (h - 2.0 * PAD - legend_h) / years;
     let c = 24f64
-        .min((w - 2.0 * PAD - gutter) / weeks as f64)
+        .min((w - side - 2.0 * PAD - gutter) / weeks as f64)
         .min((block - 22.0) / 7.0);
     if c.partial_cmp(&2.0).is_none_or(|o| o == std::cmp::Ordering::Less) {
         return out;
@@ -547,6 +652,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let corner = (cs * 0.25).min(3.0);
     let x0 = PAD + gutter;
     let lead = if legend_top { legend_h } else { 0.0 };
+    if side > 0.0 {
+        scale.aside(&mut out, &lk, place, side, &tg9, (10.0, 2.0), w);
+    }
     let (months, wds) = names_in(lang);
     for y in first_year..=last_year {
         let top = PAD + lead + (y - first_year) as f64 * (14.0 + 7.0 * c + 8.0);
@@ -614,17 +722,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
-    if show_legend {
+    if rowed {
         let ly = if legend_top { PAD } else { h - PAD - 12.0 };
-        let min_text = local_num(&fmt_auto(vmin), lang);
-        let max_text = local_num(&fmt_auto(vmax), lang);
+        let (min_text, max_text) = (scale.lo, scale.hi);
         let xs = w - PAD - est(&max_text, tg9.set.size) - 4.0 - 5.0 * 12.0;
-        if xs - 4.0 - est(&min_text, tg9.set.size) >= PAD {
-            out.prims.push(dressed(
-                text(xs - 4.0, ly + 5.0, min_text, tg9.set.size, lk.text, "end"),
-                &tg9,
-            ));
-            for k in 0..5 {
+        let from = xs - 4.0 - est(&min_text, tg9.set.size);
+        if from >= PAD {
+            title_before(&mut out.prims, &lk, &title, PAD, ly + 5.0, from - 14.0, &tg9);
+            if !scale.flat {
+                out.prims.push(dressed(
+                    text(xs - 4.0, ly + 5.0, min_text, tg9.set.size, lk.text, "end"),
+                    &tg9,
+                ));
+            }
+            for k in if scale.flat { 4 } else { 0 }..5 {
                 let kf = f64::from(k);
                 out.prims.push(
                     lk.tile(

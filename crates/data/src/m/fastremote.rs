@@ -17,16 +17,17 @@
 //! The result is the evaluator's: same names, types and values, error values loaded as blanks
 //! (or, with `strict_errors`, the error the evaluator reports: each column's first one, the
 //! leftmost column's wins), the same caps. A column of no type (`any`) has its type inferred
-//! from every value, so such a table is converted whole at the end, as one chunk. Any other
-//! value is the evaluated table, for the caller to load.
+//! from every value, so the chunks of such a table are kept, packed, and handed over at the end.
+//! Any other value is the evaluated table, for the caller to load.
 
 use std::rc::Rc;
 
 use super::ast::Expr;
 use super::eval::Interp;
 use super::fastcsv::CountSink;
+use super::packed::Filled;
 use super::remote::{self, Remote};
-use super::value::{Flow, Kind, Table, Value};
+use super::value::{Flow, Kind, MType, Table, Value};
 use super::wire::{Built, ColumnChunk, Pending};
 use crate::connect::{Handed, RemoteColumn, RemoteType, RemoteValue};
 use crate::value::{self as cv, Coercion};
@@ -134,6 +135,7 @@ fn stream(
     b.left_out = left_out;
     // asked before the read: the source is busy while it hands the rows over
     b.durations = remote::durations(&r).map_err(|e| Error::Connector(e.message))?;
+    b.given = remote::given(&r);
     let read = remote::stream(interp, &r, &mut |interp, got| {
         b.chunk(interp, &r, got, &mut sink).map_err(Flow::Fatal)
     });
@@ -153,6 +155,21 @@ fn stream(
 /// The first error of a column: before or during the coercion, its row (1-based), the message.
 type Failure = (bool, usize, String);
 
+/// A packed column of a chunk.
+enum Packed {
+    /// Of the column's type.
+    Typed(Values),
+    /// Of a column of no type.
+    Untyped(Filled),
+}
+
+/// A chunk kept until the types of its columns are known: its rows, columns and their error values.
+struct Held {
+    rows: usize,
+    columns: Vec<Packed>,
+    errors: Vec<usize>,
+}
+
 /// The loaded columns being built.
 struct Builder {
     errors_as_null: bool,
@@ -160,11 +177,12 @@ struct Builder {
     /// Each column's declared type (`None`: inferred from every value).
     declared: Vec<Option<DataType>>,
     kinds: Vec<Option<DateKind>>,
-    /// Converted values not coerced yet: the current chunk's, or every row's when a column's
-    /// type is inferred.
+    /// The current chunk's converted values not coerced yet.
     cells: Vec<Vec<CellValue>>,
-    /// The current chunk's columns a connector handed over packed (every column typed).
-    packed: Vec<Option<Values>>,
+    /// The current chunk's packed columns.
+    packed: Vec<Option<Packed>>,
+    /// The chunks read so far when a column's type is inferred.
+    held: Vec<Held>,
     /// Error values loaded as blanks in `cells`, by column.
     errors: Vec<usize>,
     /// Coerced values kept (no sink).
@@ -181,6 +199,8 @@ struct Builder {
     /// The source's duration columns ([`crate::connect::Source::durations`]), until the
     /// columns are known.
     durations: Vec<String>,
+    /// The types a grouping gives its columns ([`remote::given`]).
+    given: Vec<Option<MType>>,
     /// The columns the load leaves out: those the source was not asked for, then the answer's
     /// binary ones (a grouping's, a join's, a native query's).
     left_out: Vec<String>,
@@ -195,6 +215,7 @@ impl Builder {
             kinds: Vec::new(),
             cells: Vec::new(),
             packed: Vec::new(),
+            held: Vec::new(),
             errors: Vec::new(),
             kept: Vec::new(),
             failed: Vec::new(),
@@ -203,27 +224,23 @@ impl Builder {
             started: false,
             types: None,
             durations: Vec::new(),
+            given: Vec::new(),
             left_out: Vec::new(),
         }
     }
 
     /// The columns' types, `durations` (columns of no type of their own) typed `duration`.
     fn start(&mut self, columns: &[RemoteColumn], durations: &[String]) -> Result<(), Error> {
-        for rc in columns {
+        for (i, rc) in columns.iter().enumerate() {
             let mut c = remote::column_of(rc);
-            if rc.ty == RemoteType::Any && durations.contains(&rc.name) {
-                c.ty = super::value::MType::prim(Kind::Duration).nullable();
+            if let Some(Some(t)) = self.given.get(i) {
+                c.ty = t.clone();
+            } else if rc.ty == RemoteType::Any && durations.contains(&rc.name) {
+                c.ty = MType::prim(Kind::Duration).nullable();
             }
             self.declared
                 .push(super::column_type(&c.ty).map_err(Error::UnsupportedSource)?);
-            self.kinds.push(match c.ty.kind {
-                Kind::Date => Some(DateKind::Date),
-                Kind::Time => Some(DateKind::Time),
-                Kind::DateTime => Some(DateKind::DateTime),
-                Kind::DateTimeZone => Some(DateKind::DateTimeZone),
-                Kind::Duration => Some(DateKind::Duration),
-                _ => None,
-            });
+            self.kinds.push(c.ty.date_kind());
             self.names.push(c.name.to_string());
         }
         let n = columns.len();
@@ -273,18 +290,12 @@ impl Builder {
             let durations = std::mem::take(&mut self.durations);
             self.start(columns, &durations)?;
         }
-        match got {
-            Handed::Rows(rows) if self.typed() => {
-                let c = ColumnChunk::of_rows(rows, &self.declared, interp.limits.max_cell_bytes);
-                self.columns_of(interp, r, c)?;
-            }
-            Handed::Rows(rows) => self.rows_of(interp, r, rows.rows)?,
-            Handed::Columns(c) => self.columns_of(interp, r, c)?,
-        }
-        if self.typed() {
-            self.flush(sink)?;
-        }
-        Ok(())
+        let columns = match got {
+            Handed::Rows(rows) => ColumnChunk::of_rows(rows, &self.declared, interp.limits.max_cell_bytes),
+            Handed::Columns(c) => c,
+        };
+        self.columns_of(interp, r, columns)?;
+        self.flush(sink)
     }
 
     /// `got` without its binary columns, which the load leaves out; an error when it has no other.
@@ -324,44 +335,22 @@ impl Builder {
         })
     }
 
-    /// Converts rows, value by value (a column's type is inferred from every one).
-    fn rows_of(&mut self, interp: &mut Interp, r: &Remote, rows: Vec<Vec<RemoteValue>>) -> Result<(), Error> {
-        for c in &mut self.cells {
-            c.reserve(rows.len());
-        }
-        for row in rows {
-            self.rows = self.rows.saturating_add(1);
-            let at = self.rows;
-            for (ci, v) in row.into_iter().enumerate() {
-                let declared = self.declared.get(ci).copied().flatten();
-                match direct(v, declared, interp.limits.max_cell_bytes) {
-                    Ok(c) => self.push(ci, c),
-                    Err(v) => self.general(interp, r, ci, at, v)?,
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Takes a chunk by column: a packed column as it is, the others' values converted in row
     /// order.
     fn columns_of(&mut self, interp: &mut Interp, r: &Remote, c: ColumnChunk) -> Result<(), Error> {
         let first = self.rows;
-        let typed = self.typed();
         let mut mixed = Vec::new();
         for (ci, built) in c.values.into_iter().enumerate() {
-            match built {
-                Built::Packed(values) if typed => {
-                    if let Some(slot) = self.packed.get_mut(ci) {
-                        *slot = Some(values);
-                    }
+            let packed = match built {
+                Built::Packed(values) => Some(Packed::Typed(values)),
+                Built::Untyped(values) => Some(Packed::Untyped(*values)),
+                Built::Mixed(values) => {
+                    mixed.push((ci, values.into_iter()));
+                    None
                 }
-                Built::Packed(values) => {
-                    if let Some(col) = self.cells.get_mut(ci) {
-                        col.extend(values.into_cells());
-                    }
-                }
-                Built::Mixed(values) => mixed.push((ci, values.into_iter())),
+            };
+            if let Some(slot) = self.packed.get_mut(ci) {
+                *slot = packed;
             }
         }
         for (ci, _) in &mixed {
@@ -419,70 +408,149 @@ impl Builder {
         Ok(())
     }
 
-    /// Coerces the pending values; a column of no type is given the type of its values.
-    fn coerce(&mut self) -> Vec<(DataType, Vec<CellValue>)> {
+    /// The pending rows by column, each value of a typed column coerced to its type.
+    fn columns(&mut self) -> Vec<Packed> {
         let cells = std::mem::take(&mut self.cells);
         let mut out = Vec::with_capacity(cells.len());
         for (ci, values) in cells.into_iter().enumerate() {
-            let (data_type, mode) = match self.declared.get(ci).copied().flatten() {
-                Some(t) => (
-                    t,
-                    Coercion {
-                        parse_text: false,
-                        format_text: false,
-                    },
-                ),
-                None => (
-                    cv::infer_from_values(&values),
-                    Coercion {
-                        parse_text: false,
-                        format_text: true,
-                    },
-                ),
+            if let Some(packed) = self.packed.get_mut(ci).and_then(Option::take) {
+                out.push(packed);
+                continue;
+            }
+            let Some(data_type) = self.declared.get(ci).copied().flatten() else {
+                let mut col = Filled::new(None, true);
+                values.into_iter().for_each(|v| col.push(v));
+                out.push(Packed::Untyped(col));
+                continue;
+            };
+            let mode = Coercion {
+                parse_text: false,
+                format_text: false,
             };
             let mut col = Vec::with_capacity(values.len());
             for (i, v) in values.into_iter().enumerate() {
                 match cv::coerce(v, data_type, mode) {
                     Ok(v) => col.push(v),
                     Err(message) => {
-                        let row = self.first.saturating_add(i).saturating_add(1);
-                        self.fail(ci, true, row, message);
+                        self.fail(ci, true, self.row(i), message);
                         col.clear();
                         break;
                     }
                 }
             }
-            out.push((data_type, col));
+            out.push(Packed::Typed(Values::Cells(col)));
         }
         self.cells = vec![Vec::new(); out.len()];
         out
     }
 
-    /// The chunk handed to the sink: the coerced cells, a packed column as it came.
-    fn chunk_of(
-        &self,
-        columns: Vec<(DataType, Vec<CellValue>)>,
-        mut packed: Vec<Option<Values>>,
-    ) -> Result<Chunk, Error> {
-        if packed.iter().all(Option::is_none) {
-            let mut c = Chunk::from(self.table(columns)?);
-            c.set_left_out(self.left_out.clone());
-            return Ok(c);
-        }
-        let columns = columns
-            .into_iter()
-            .zip(&self.names)
-            .enumerate()
-            .map(|(ci, ((data_type, values), name))| ChunkColumn {
-                name: name.clone(),
-                data_type,
-                values: packed
-                    .get_mut(ci)
-                    .and_then(Option::take)
-                    .unwrap_or(Values::Cells(values)),
+    /// The table's row (1-based) of the pending row `i`.
+    fn row(&self, i: usize) -> usize {
+        self.first.saturating_add(i).saturating_add(1)
+    }
+
+    /// The columns' types: declared, or those of all the values kept.
+    fn types(&self) -> Vec<DataType> {
+        let of = |ci: usize| {
+            let chunks = self.held.iter();
+            chunks.filter_map(move |h| match h.columns.get(ci)? {
+                Packed::Untyped(col) => col.kind(),
+                Packed::Typed(_) => None,
             })
-            .collect();
-        let mut c = Chunk::new(columns)?;
+        };
+        let declared = self.declared.iter().enumerate();
+        declared
+            .map(|(ci, d)| d.unwrap_or_else(|| of(ci).fold(None, cv::with_kind).unwrap_or(DataType::String)))
+            .collect()
+    }
+
+    /// The pending rows coerced, then handed to the sink or kept; a chunk with a column of no
+    /// type waits for [`Self::release`].
+    fn flush(&mut self, sink: &mut Option<CountSink<'_>>) -> Result<(), Error> {
+        if self.rows == self.first {
+            return Ok(());
+        }
+        let columns = self.columns();
+        let rows = self.rows.saturating_sub(self.first);
+        self.first = self.rows;
+        if self.failing() {
+            self.held.clear();
+            return Ok(());
+        }
+        let errors = std::mem::replace(&mut self.errors, vec![0; columns.len()]);
+        self.held.push(Held {
+            rows,
+            columns,
+            errors,
+        });
+        if self.typed() {
+            self.release(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Gives the chunks kept to the sink, or their values to the table, in the columns' types.
+    fn release(&mut self, sink: &mut Option<CountSink<'_>>) -> Result<(), Error> {
+        let types = self.types();
+        let mut first = 0usize;
+        let mut chunks = Vec::with_capacity(self.held.len());
+        for held in std::mem::take(&mut self.held) {
+            let Held {
+                rows,
+                columns,
+                errors,
+            } = held;
+            let mut values = Vec::with_capacity(columns.len());
+            for ((ci, column), data_type) in columns.into_iter().enumerate().zip(&types) {
+                let column = match column {
+                    Packed::Typed(v) => v,
+                    Packed::Untyped(col) => match col.into_values(*data_type) {
+                        Ok(v) => v,
+                        Err((row, message)) => {
+                            self.fail(ci, true, first.saturating_add(row).saturating_add(1), message);
+                            continue;
+                        }
+                    },
+                };
+                values.push(column);
+            }
+            first = first.saturating_add(rows);
+            chunks.push((values, errors));
+        }
+        if self.failing() {
+            return Ok(());
+        }
+        for (values, errors) in chunks {
+            match sink.as_mut() {
+                Some(sink) => (*sink)(self.chunk_of(&types, values)?, &errors)?,
+                None => {
+                    for (kept, values) in self.kept.iter_mut().zip(values) {
+                        let mut cells = values.into_cells();
+                        if kept.is_empty() {
+                            *kept = cells;
+                        } else {
+                            kept.append(&mut cells);
+                        }
+                    }
+                }
+            }
+        }
+        self.types = Some(types);
+        Ok(())
+    }
+
+    /// The chunk handed to the sink.
+    fn chunk_of(&self, types: &[DataType], values: Vec<Values>) -> Result<Chunk, Error> {
+        let columns = types.iter().zip(values).zip(&self.names);
+        let mut c = Chunk::new(
+            columns
+                .map(|((data_type, values), name)| ChunkColumn {
+                    name: name.clone(),
+                    data_type: *data_type,
+                    values,
+                })
+                .collect(),
+        )?;
         c.set_date_kinds(self.kinds.clone());
         c.set_left_out(self.left_out.clone());
         Ok(c)
@@ -503,44 +571,9 @@ impl Builder {
         Ok(t)
     }
 
-    /// The pending rows coerced, then handed to the sink or kept.
-    fn flush(&mut self, sink: &mut Option<CountSink<'_>>) -> Result<(), Error> {
-        let pending = self.rows.saturating_sub(self.first);
-        if pending == 0 {
-            return Ok(());
-        }
-        let mut packed: Vec<Option<Values>> = self.packed.iter_mut().map(Option::take).collect();
-        let coerced = self.coerce();
-        self.first = self.rows;
-        self.types = Some(coerced.iter().map(|(t, _)| *t).collect());
-        if self.failing() {
-            return Ok(());
-        }
-        match sink.as_mut() {
-            Some(sink) => {
-                let errors = std::mem::replace(&mut self.errors, vec![0; coerced.len()]);
-                let t = self.chunk_of(coerced, packed)?;
-                (*sink)(t, &errors)
-            }
-            None => {
-                for (ci, (kept, (_, mut values))) in self.kept.iter_mut().zip(coerced).enumerate() {
-                    if let Some(p) = packed.get_mut(ci).and_then(Option::take) {
-                        values = p.into_cells();
-                    }
-                    if kept.is_empty() {
-                        *kept = values;
-                    } else {
-                        kept.append(&mut values);
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
     fn finish(mut self, sink: &mut Option<CountSink<'_>>) -> Result<Outcome, Error> {
         let with_sink = sink.is_some();
-        self.flush(sink)?;
+        self.release(sink)?;
         // the evaluator converts column by column: the leftmost column's first error is its
         // error
         if let Some((ci, (_, row, message))) = self

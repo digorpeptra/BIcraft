@@ -83,10 +83,11 @@ pub(crate) fn load(s: &Session, path: &Path, label: &str) -> Result<Side, String
         // the DataModel stays in the file; everything else is small metadata
         let package = Package::open_deferring(
             path,
-            &bicraft_opc::ReadLimits::default(),
+            &crate::sandbox::package_limits(),
             &[bicraft_pbix::DATA_MODEL],
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::sandbox::check_package(&package)?;
         let inv = bicraft_pbix::inventory(&package);
         side.kind = match inv.kind {
             bicraft_pbix::Kind::Pbit => "pbit",
@@ -115,6 +116,7 @@ pub(crate) fn load(s: &Session, path: &Path, label: &str) -> Result<Side, String
     }
     if ext.as_deref() == Some("bim") {
         side.kind = "bim";
+        crate::sandbox::check_bim(path)?;
         side.model = Some(bicraft_pbip::read_bim(path).map_err(|e| e.to_string())?);
         return Ok(side);
     }

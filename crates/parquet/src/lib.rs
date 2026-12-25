@@ -7,8 +7,8 @@
 //! pages v1 and v2, dictionary pages, the `PLAIN`, dictionary, `RLE`, `DELTA_*` and
 //! `BYTE_STREAM_SPLIT` encodings, uncompressed, Snappy, GZIP, ZSTD, LZ4 and LZ4_RAW pages, and
 //! flat schemas of required and optional columns. A nested group or a repeated field is refused
-//! with an error naming the column; [`nested`] reads such columns as trees, for a Delta table's
-//! checkpoints.
+//! with an error naming the column, or left aside ([`Reader::open_some`]); [`nested`] reads such columns
+//! as trees.
 //!
 //! Input files are hostile: every size read from the file is checked against the buffer and the
 //! caps of [`Caps`] before anything is allocated.
@@ -37,13 +37,16 @@
 mod codec;
 mod column;
 mod encoding;
+mod inflate;
 mod meta;
 pub mod metadata;
 pub mod nested;
 mod thrift;
 mod typed;
+mod wild;
 pub mod write;
 pub mod write_nested;
+mod zstd;
 
 #[cfg(test)]
 #[path = "../../../testsupport/tempdir.rs"]
@@ -59,7 +62,7 @@ use std::sync::{Arc, Mutex};
 
 pub use encoding::{Phys, PhysType};
 use meta::FileMeta;
-pub use typed::{ColumnValues, TextValues, Validity};
+pub use typed::{ColumnValues, GAP, Tag, TextValues, Texts, Validity, plain_at};
 
 /// Why a file was not read.
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +136,22 @@ impl Budget {
         }
     }
 
+    /// A budget of `total` bytes that others charge too ([`Budget::share`]).
+    pub fn shared(max_value: usize, total: usize) -> Self {
+        Self::pooled(max_value, Arc::new(AtomicUsize::new(total)))
+    }
+
+    /// Another budget that charges the same bytes when this one is [`Budget::shared`], else one with
+    /// none to give.
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            max_value: self.max_value,
+            left: 0,
+            shared: self.shared.clone(),
+        }
+    }
+
     /// A budget that charges `pool`, which other threads' budgets charge too.
     fn pooled(max_value: usize, pool: Arc<AtomicUsize>) -> Self {
         Self {
@@ -140,6 +159,21 @@ impl Budget {
             left: 0,
             shared: Some(pool),
         }
+    }
+
+    /// Gives back `n` bytes charged for values that are not kept.
+    pub(crate) fn refund(&mut self, n: usize) {
+        match &self.shared {
+            Some(pool) => {
+                pool.fetch_add(n, Ordering::Relaxed);
+            }
+            None => self.left = self.left.saturating_add(n),
+        }
+    }
+
+    /// The longest value it takes.
+    pub(crate) fn max_value(&self) -> usize {
+        self.max_value
     }
 
     /// Charges one value of `n` bytes.
@@ -388,14 +422,70 @@ struct Chunk<'a> {
 pub struct Reader<S> {
     src: S,
     meta: FileMeta,
+    /// The columns read, and the place of each among the row groups' column chunks.
     leaves: Vec<column::Leaf>,
+    places: Vec<usize>,
+    /// The names of the others ([`Reader::open_some`]), with the place of their first leaf.
+    left: Vec<(usize, String)>,
     caps: Caps,
     rows: usize,
     groups: Vec<usize>,
     /// The memory of the last row group's column chunks and pages, for the next one's: touching
     /// fresh memory costs as much as reading a file the system has cached.
-    chunks: Vec<Vec<u8>>,
+    chunks: Pages,
     pages: Pages,
+    tag: Option<Tag>,
+}
+
+/// A column of a row group, read and ready to be decoded ([`Reader::open_column`]).
+pub struct ColumnChunk {
+    column: usize,
+    pieces: column::Pieces,
+}
+
+/// Where to cut a row group of `rows` rows into about `parts` ranges that threads decode apart from one
+/// another: the first row of each range, and `rows`. A page cut in two is decompressed twice, so the
+/// cuts are made where the pages of the largest column start, and are fewer when the pages of the
+/// others would cost too much.
+pub fn cuts(columns: &[&ColumnChunk], rows: usize, parts: usize) -> Vec<usize> {
+    let sized: Vec<(&column::Pieces, usize)> = columns.iter().map(|c| (&c.pieces, c.pieces.size())).collect();
+    let largest = sized.iter().max_by_key(|(_, size)| *size);
+    let starts: Vec<usize> = largest.map(|(c, _)| c.starts().collect()).unwrap_or_default();
+    let all = sized
+        .iter()
+        .fold(0usize, |sum, (_, size)| sum.saturating_add(*size));
+    let mut parts = parts;
+    while parts > 1 {
+        let mut cuts = vec![0usize];
+        for k in 1..parts {
+            let ideal = (rows as u128 * k as u128 / parts as u128) as usize;
+            // the page start nearest to it
+            let after = starts.partition_point(|s| *s < ideal);
+            let near = [after.checked_sub(1), Some(after)];
+            let near = near.into_iter().flatten().filter_map(|at| starts.get(at));
+            if let Some(&cut) = near.min_by_key(|s| s.abs_diff(ideal))
+                && cuts.last().is_some_and(|last| *last < cut)
+                && cut < rows
+            {
+                cuts.push(cut);
+            }
+        }
+        let twice = |(c, size): &(&column::Pieces, usize)| {
+            let starts: Vec<usize> = c.starts().collect();
+            let inside = cuts
+                .iter()
+                .filter(|cut| starts.binary_search(cut).is_err())
+                .count();
+            size / starts.len().max(1) * inside
+        };
+        let twice = sized.iter().map(twice).fold(0usize, usize::saturating_add);
+        if twice <= all / 8 {
+            cuts.push(rows);
+            return cuts;
+        }
+        parts /= 2;
+    }
+    vec![0, rows]
 }
 
 /// Buffers of decompressed pages no longer used, for the next pages (of any thread).
@@ -417,10 +507,35 @@ impl Pages {
 
 impl<S: Source> Reader<S> {
     /// Reads and checks the footer: the columns' count against [`Caps::max_columns`], the row
-    /// groups' counts. The rows are not capped here but by what is read ([`Reader::read_rows`]).
-    pub fn open(mut src: S, caps: &Caps) -> Result<Self> {
+    /// groups' counts. The rows are not capped here but by what is read ([`Reader::read_rows`]). A
+    /// file with a nested or repeated column is refused.
+    pub fn open(src: S, caps: &Caps) -> Result<Self> {
+        Self::open_with(src, caps, None)
+    }
+
+    /// [`Reader::open`] for the flat columns `keep` says yes to, given their types: the others, and the
+    /// nested and repeated ones, are not read ([`Reader::left`]).
+    pub fn open_some(src: S, caps: &Caps, keep: &dyn Fn(ColumnType) -> bool) -> Result<Self> {
+        Self::open_with(src, caps, Some(keep))
+    }
+
+    fn open_with(mut src: S, caps: &Caps, keep: Option<&dyn Fn(ColumnType) -> bool>) -> Result<Self> {
         let meta = footer(&mut src, caps)?;
-        let leaves = column::leaves(&meta)?;
+        let column::Columns { flat, nested, chunks } = column::columns(&meta)?;
+        let (read, left) = match (keep, nested.first()) {
+            (None, Some(first)) => return Err(first.refused()),
+            (None, None) => (flat, Vec::new()),
+            (Some(keep), _) => {
+                let (read, left): (Vec<_>, Vec<_>) = flat.into_iter().partition(|(_, l)| keep(l.ty));
+                let left = left.into_iter().map(|(chunk, l)| (chunk, l.name));
+                let mut left: Vec<_> = left
+                    .chain(nested.into_iter().map(|n| (n.chunk, n.name)))
+                    .collect();
+                left.sort_by_key(|(chunk, _)| *chunk);
+                (read, left)
+            }
+        };
+        let (places, leaves): (Vec<usize>, Vec<_>) = read.into_iter().unzip();
         if leaves.len() > caps.max_columns {
             return Err(Error::Limit(format!(
                 "{} columns (max {})",
@@ -436,7 +551,7 @@ impl<S: Source> Reader<S> {
             sum = sum
                 .checked_add(n)
                 .ok_or_else(|| malformed("row counts overflow"))?;
-            if g.columns.len() != leaves.len() {
+            if g.columns.len() != chunks {
                 return Err(malformed(
                     "a row group has another number of columns than the schema",
                 ));
@@ -452,11 +567,14 @@ impl<S: Source> Reader<S> {
             src,
             meta,
             leaves,
+            places,
+            left,
             caps: caps.clone(),
             rows,
             groups,
-            chunks: Vec::new(),
+            chunks: Pages::default(),
             pages: Pages::default(),
+            tag: None,
         })
     }
 
@@ -468,6 +586,43 @@ impl<S: Source> Reader<S> {
     /// The columns' names and types, in schema order.
     pub fn columns(&self) -> Vec<(String, ColumnType)> {
         self.leaves.iter().map(|l| (l.name.clone(), l.ty)).collect()
+    }
+
+    /// Reads the columns at `places` of [`Reader::columns`] only, in that order.
+    pub fn select(&mut self, places: &[usize]) {
+        let leaves = places
+            .iter()
+            .filter_map(|at| self.leaves.get(*at))
+            .cloned()
+            .collect();
+        self.places = places
+            .iter()
+            .filter_map(|at| self.places.get(*at))
+            .copied()
+            .collect();
+        self.leaves = leaves;
+        self.left.clear();
+    }
+
+    /// [`Reader::read_piece`] may give the texts of plain pages as they are in them
+    /// ([`TextValues::Pages`]), with what `tag` makes of the bytes of each.
+    pub fn tag_texts(&mut self, tag: Tag) {
+        self.tag = Some(tag);
+    }
+
+    /// The names of the columns [`Reader::open_some`] leaves unread, in schema order.
+    pub fn left(&self) -> Vec<String> {
+        self.left.iter().map(|(_, name)| name.clone()).collect()
+    }
+
+    /// Every column in schema order: the place in [`Reader::columns`] of one that is read, the name of
+    /// one that is not.
+    pub fn order(&self) -> Vec<std::result::Result<usize, String>> {
+        let read = self.places.iter().enumerate().map(|(i, chunk)| (*chunk, Ok(i)));
+        let left = self.left.iter().map(|(chunk, name)| (*chunk, Err(name.clone())));
+        let mut all: Vec<_> = read.chain(left).collect();
+        all.sort_by_key(|(chunk, _)| *chunk);
+        all.into_iter().map(|(_, c)| c).collect()
     }
 
     /// The rows of each row group.
@@ -495,17 +650,6 @@ impl<S: Source> Reader<S> {
         self.read_group_as::<AsTyped>(i, take, budget)
     }
 
-    /// [`Reader::read_group_typed`], a column of numbers or dates that its pages give by a small
-    /// dictionary being left as its entries and codes ([`ColumnValues::Coded`]).
-    pub fn read_group_coded(
-        &mut self,
-        i: usize,
-        take: usize,
-        budget: &mut Budget,
-    ) -> Result<Vec<ColumnValues>> {
-        self.read_group_as::<AsCoded>(i, take, budget)
-    }
-
     fn read_group_as<D: Decode>(
         &mut self,
         i: usize,
@@ -529,10 +673,9 @@ impl<S: Source> Reader<S> {
         // time); a column's error waits its turn in the order the values come back.
         let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(self.leaves.len());
         let mut bytes = 0usize;
-        let mut spares = std::mem::take(&mut self.chunks).into_iter();
-        for (c, leaf) in self.leaves.iter().enumerate() {
+        for (leaf, place) in self.leaves.iter().zip(&self.places) {
             let named = |e: Error| column::name_error(e, &leaf.name);
-            let Some(chunk) = g.columns.get(c) else {
+            let Some(chunk) = g.columns.get(*place) else {
                 chunks.push(Chunk {
                     leaf,
                     data: None,
@@ -557,7 +700,7 @@ impl<S: Source> Reader<S> {
                     self.caps.max_chunk_bytes
                 )));
             }
-            match self.src.read_into(start, len, spares.next().unwrap_or_default()) {
+            match self.src.read_into(start, len, self.chunks.take()) {
                 Ok(data) => {
                     bytes = bytes.saturating_add(len);
                     chunks.push(Chunk {
@@ -640,9 +783,102 @@ impl<S: Source> Reader<S> {
                 return Err(malformed("missing column chunk"));
             };
             values.push(decoded?);
-            self.chunks.extend(c.data.map(|(_, data)| data));
+            if let Some((_, data)) = c.data {
+                self.chunks.give(data);
+            }
         }
         Ok(values)
+    }
+
+    /// Refuses row group `i` when its rows, or its cells, are over the [`Caps`].
+    pub fn check_group(&self, i: usize) -> Result<()> {
+        let rows = self.groups.get(i).copied().unwrap_or(0);
+        if rows > self.caps.max_rows {
+            return Err(Error::Limit(format!("more than {} rows", self.caps.max_rows)));
+        }
+        if (rows as u64).saturating_mul(self.leaves.len() as u64) > self.caps.max_cells {
+            return Err(Error::Limit(format!("more than {} cells", self.caps.max_cells)));
+        }
+        Ok(())
+    }
+
+    /// How many columns are read.
+    pub fn width(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// The bytes of column `c` of row group `i`, as the file says: once decompressed, or as they are when
+    /// that is more.
+    pub fn column_size(&self, i: usize, c: usize) -> u64 {
+        let group = self.meta.row_groups.get(i);
+        let chunk = group
+            .zip(self.places.get(c))
+            .and_then(|(g, place)| g.columns.get(*place));
+        let size = chunk.map_or(0, |c| c.total_uncompressed.max(c.total_compressed));
+        u64::try_from(size).unwrap_or(0)
+    }
+
+    /// [`Reader::column_size`] of all the columns read.
+    pub fn group_size(&self, i: usize) -> u64 {
+        let sizes = (0..self.width()).map(|c| self.column_size(i, c));
+        sizes.fold(0, u64::saturating_add)
+    }
+
+    /// Reads column `c` of row group `i` from `src`, a source of the same bytes: its pages are found and
+    /// its dictionary decoded, for [`Reader::read_piece`] to decode its rows on any thread.
+    pub fn open_column(
+        &self,
+        src: &mut impl Source,
+        i: usize,
+        c: usize,
+        budget: &mut Budget,
+    ) -> Result<ColumnChunk> {
+        let of = self.leaves.get(c).zip(self.places.get(c));
+        let (leaf, place) = of.ok_or_else(|| malformed("no such column"))?;
+        let group = self.meta.row_groups.get(i);
+        let mut open = || {
+            let chunk = group.and_then(|g| g.columns.get(*place));
+            let chunk = chunk.ok_or_else(|| malformed("missing column chunk"))?;
+            let (start, len) = column::chunk_range(chunk)?;
+            if len > self.caps.max_chunk_bytes {
+                return Err(Error::Limit(format!(
+                    "a Parquet column chunk is larger than {} bytes",
+                    self.caps.max_chunk_bytes
+                )));
+            }
+            let place = column::Place { start, len };
+            let rows = self.groups.get(i).copied().unwrap_or(0);
+            let with = (&self.caps, (&self.chunks, &self.pages));
+            column::Pieces::new(src, place, (chunk, leaf), rows, with, budget)
+        };
+        let pieces = open().map_err(|e| column::name_error(e, &leaf.name))?;
+        Ok(ColumnChunk { column: c, pieces })
+    }
+
+    /// The values of the rows `rows` of a column, from the source it was opened from; `coded`: a column of numbers or dates that its pages
+    /// give by a small dictionary is left as its entries and codes ([`ColumnValues::Coded`]).
+    pub fn read_piece(
+        &self,
+        src: &mut impl Source,
+        chunk: &ColumnChunk,
+        rows: std::ops::Range<usize>,
+        coded: bool,
+        budget: &mut Budget,
+    ) -> Result<ColumnValues> {
+        let leaf = self.leaves.get(chunk.column);
+        let leaf = leaf.ok_or_else(|| malformed("no such column"))?;
+        let with = (&self.caps, (&self.chunks, &self.pages));
+        let values = chunk
+            .pieces
+            .read(src, leaf, rows, with, budget, (coded, self.tag));
+        values.map_err(|e| column::name_error(e, &leaf.name))
+    }
+
+    /// Takes back the memory of a column no longer read, for the next ones'.
+    pub fn close_column(&self, chunk: ColumnChunk) {
+        if let Some(data) = chunk.pieces.into_data() {
+            self.chunks.give(data);
+        }
     }
 
     /// The first `max` rows (all of them with `None`), read row group by row group up to the
@@ -735,24 +971,7 @@ impl Decode for AsTyped {
         with: (&Caps, &Pages),
         budget: &mut Budget,
     ) -> Result<ColumnValues> {
-        column::read_chunk_typed(data, chunk, leaf, (n, take), with, budget, false)
-    }
-}
-
-struct AsCoded;
-
-impl Decode for AsCoded {
-    type Col = ColumnValues;
-
-    fn decode(
-        data: &[u8],
-        chunk: &meta::ChunkMeta,
-        leaf: &column::Leaf,
-        (n, take): (usize, usize),
-        with: (&Caps, &Pages),
-        budget: &mut Budget,
-    ) -> Result<ColumnValues> {
-        column::read_chunk_typed(data, chunk, leaf, (n, take), with, budget, true)
+        column::read_chunk_typed(data, chunk, leaf, (n, take), with, budget)
     }
 }
 

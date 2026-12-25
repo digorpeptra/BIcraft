@@ -6,11 +6,12 @@
 //! hexadecimal literal of its UTF-8 bytes with the `_utf8mb4` introducer. MySQL sorts nulls
 //! first ascending and last descending, M's order, so sorts need no null clause.
 
-use bicraft_data::connect::{
-    AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
-};
 #[cfg(test)]
-use bicraft_data::connect::{CmpOp, Pred};
+use bicraft_data::connect::Pred;
+use bicraft_data::connect::{
+    AggFn, Arg, Change, CmpOp, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind,
+    RowSql,
+};
 use bicraft_data::sql_text::{self, Dialect, find_column};
 
 use crate::proto::Param;
@@ -64,10 +65,81 @@ fn literal(v: &Literal) -> Result<String, String> {
     })
 }
 
-/// The dialect of [`sql_text`].
-struct MySql;
+/// The dialect of [`sql_text`]. A server without the mode `NO_ZERO_DATE`, or with tables from before
+/// it, may hold the zero date (`0000-00-00`), which M reads as null and MySQL counts, groups and
+/// compares as a value before every other (observed on MySQL 8.0 and 8.4, 2026-12-24): what reads a
+/// column of dates says so.
+#[derive(Default)]
+struct MySql {
+    /// The columns in scope that are dates or moments.
+    days: Vec<String>,
+    /// The query is M's, whose groups are its rows; DirectQuery brings two blank groups together.
+    m: bool,
+}
+
+impl MySql {
+    fn of(q: &RemoteQuery) -> MySql {
+        MySql {
+            m: q.wide_sums,
+            ..MySql::default()
+        }
+    }
+
+    fn is_day(&self, column: &str) -> bool {
+        self.days.iter().any(|c| c == column)
+    }
+
+    /// The column `column`, null for a zero date.
+    fn day(&self, column: &str) -> String {
+        let c = ident(column);
+        if self.is_day(column) {
+            format!("CASE WHEN {c} >= {FIRST_DAY} THEN {c} END")
+        } else {
+            c
+        }
+    }
+}
+
+/// The first day M reads.
+const FIRST_DAY: &str = "DATE '0001-01-01'";
 
 impl Dialect for MySql {
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let day = |c: &&RemoteColumn| matches!(c.ty, RemoteType::Date | RemoteType::DateTime);
+        self.days = columns.iter().filter(day).map(|c| c.name.clone()).collect();
+    }
+
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if self.is_day(column) && matches!(op, CmpOp::Lt | CmpOp::Le) {
+            format!("({comparison} AND {} >= {FIRST_DAY})", ident(column))
+        } else {
+            comparison
+        }
+    }
+
+    fn is_null(&self, column: &str, null: bool) -> String {
+        let c = ident(column);
+        match (self.is_day(column), null) {
+            (true, true) => format!("({c} IS NULL OR {c} < {FIRST_DAY})"),
+            (true, false) => format!("{c} >= {FIRST_DAY}"),
+            (false, true) => format!("{c} IS NULL"),
+            (false, false) => format!("{c} IS NOT NULL"),
+        }
+    }
+
+    fn grouped_as(&self, column: &str) -> Option<String> {
+        (self.m && self.is_day(column)).then(|| self.day(column))
+    }
+
+    fn read(&self, column: &str) -> String {
+        self.day(column)
+    }
+
+    /// The null-safe equality, which MySQL and MariaDB look up in an index as they do `=`.
+    fn same(&self, a: &str, b: &str, _: RemoteType) -> String {
+        format!("{a} <=> {b}")
+    }
+
     fn ident(&self, name: &str) -> String {
         ident(name)
     }
@@ -90,7 +162,17 @@ impl Dialect for MySql {
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
 /// …) AS bicraft_union`, `names` holding each branch's quoted table name.
 pub fn union(q: &RemoteQuery, names: &[String]) -> Result<String, String> {
-    sql_text::union_all(&mut MySql, &q.union, names, true)
+    sql_text::union_all(&mut MySql::of(q), &q.union, names, true)
+}
+
+/// The rows of the statement `sql`, whose columns are `columns`, as a table, after `change`
+/// ([`RemoteQuery::rows`]); and its columns.
+pub fn rows(
+    sql: &str,
+    columns: &[RemoteColumn],
+    change: Option<&Change>,
+) -> Result<(String, Vec<RemoteColumn>), String> {
+    sql_text::rows(&mut MySql::default(), sql, columns, change)
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -103,13 +185,13 @@ pub fn select(
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
     sql_text::select_limit(
-        &mut MySql,
+        &mut MySql::of(q),
         q,
         table,
         columns,
         joined,
         ("ASC", "DESC"),
-        |_, g, from, all| grouped(q, g, from, all),
+        |d, g, from, all| grouped(d, q, g, from, all),
     )
 }
 
@@ -119,32 +201,44 @@ pub fn select(
 /// the double `1e0`, so every step is a double; whole numbers are cast to `SIGNED` (an
 /// `UNSIGNED` factor would make the product unsigned, failing on a negative) and decimals stay
 /// exact ([`bicraft_data::connect::RowExpr::sql`]).
-fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
+fn grouped(
+    d: &mut MySql,
+    q: &RemoteQuery,
+    g: &Grouping,
+    table: &str,
+    columns: &[RemoteColumn],
+) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
-        items.push(sql_text::key_item(&MySql, find_column(columns, k)?));
+        items.push(sql_text::key_item(d, find_column(columns, k)?));
     }
     for a in &g.aggregates {
         let e = match &a.function {
             AggFn::Sum(c) => {
                 let c = find_column(columns, c)?;
-                if matches!(
-                    c.ty,
-                    RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
-                ) {
+                // `SUM` of whole numbers is a `DECIMAL`, which the cast would cut to 64 bits
+                // without an error
+                let narrow = !q.wide_sums && c.ty == RemoteType::Int64;
+                if narrow || matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) {
                     format!("CAST(SUM({}) AS SIGNED)", ident(&c.name))
                 } else {
                     format!("SUM({})", ident(&c.name))
                 }
             }
-            AggFn::Min(c) => format!("MIN({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Min(c) => format!("MIN({})", d.day(&find_column(columns, c)?.name)),
             AggFn::Max(c) => format!("MAX({})", ident(&find_column(columns, c)?.name)),
-            AggFn::Count(c) => format!("COUNT({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Count(c) => format!("COUNT({})", d.day(&find_column(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
             AggFn::Row(f, e) => {
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which overflow nothing
+                let kind = if q.wide_sums && kind == RowKind::Whole {
+                    RowKind::Double
+                } else {
+                    kind
+                };
                 // whole numbers as `SIGNED` (an `UNSIGNED` one would make a product or a
                 // negation unsigned, failing on a negative); a product of doubles starts from `1e0`
                 let value = |c: &str, ty: RemoteType, _: RowKind| match ty {
@@ -166,7 +260,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     ten_thousandth: "0.0001",
                     function: &|f| f,
                     text: &text,
-                    text_column: &|c: &RemoteColumn| sql_text::key(&MySql, c),
+                    text_column: &|c: &RemoteColumn| sql_text::key(&*d, c),
                 };
                 let e = format!("{}({})", f.sql(), e.sql(kind, columns, &w)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -178,7 +272,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    sql_text::grouped(&mut MySql, q, &g.keys, columns, table, items, "COUNT(*)")
+    sql_text::grouped(d, q, &g.keys, columns, table, items, "COUNT(*)")
 }
 
 /// A native query as a derived table, so the steps that fold after it read from it: on lines of
@@ -200,6 +294,25 @@ pub fn collations(schema: &str, item: &str) -> String {
          WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND COLLATION_NAME IS NOT NULL",
         text_literal(schema),
         text_literal(item)
+    )
+}
+
+/// The columns of a table that hold no null (a null and the name), then those of each unique index
+/// over whole columns (the index's name and the column's), from `information_schema`; nothing for a
+/// view.
+pub fn table_keys(schema: &str, item: &str) -> String {
+    let of = format!(
+        "TABLE_SCHEMA = {} AND TABLE_NAME = {}",
+        text_literal(schema),
+        text_literal(item)
+    );
+    format!(
+        "SELECT NULL AS k, COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE {of} AND IS_NULLABLE = 'NO' \
+         AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE {of} AND TABLE_TYPE = 'BASE TABLE') \
+         UNION ALL SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS AS s WHERE {of} \
+         AND NON_UNIQUE = 0 AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS AS p \
+         WHERE p.TABLE_SCHEMA = s.TABLE_SCHEMA AND p.TABLE_NAME = s.TABLE_NAME AND p.INDEX_NAME = s.INDEX_NAME \
+         AND (p.SUB_PART IS NOT NULL OR p.COLUMN_NAME IS NULL)) ORDER BY 1, 2"
     )
 }
 
@@ -231,7 +344,7 @@ pub const FOREIGN_KEYS_ONE: &str = "SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{Aggregate, Join, JoinKey, SortKey};
+    use bicraft_data::connect::{Aggregate, Join, JoinKey, JoinKind, JoinRule, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -295,7 +408,7 @@ mod tests {
         };
         assert_eq!(
             select(&q, "`shop`.`t`", &cols(), &[]).unwrap(),
-            "SELECT `day`, `id` FROM `shop`.`t` WHERE (`id` <> -3 OR `id` IS NULL) AND `day` IS NOT NULL \
+            "SELECT `day`, `id` FROM `shop`.`t` WHERE (`id` <> -3 OR `id` IS NULL) AND `day` >= DATE '0001-01-01' \
              AND `day` >= DATE '2026-01-02' AND `na``me` IN (_utf8mb4 X'4F27425CC3A9', TRUE) \
              ORDER BY `day` DESC, `id` ASC LIMIT 10"
         );
@@ -318,6 +431,138 @@ mod tests {
         };
         assert!(select(&missing, "t", &cols(), &[]).is_err());
         assert_eq!(path(&["a`", "b"]), "`a```.`b`");
+    }
+
+    /// A zero date is null for M: it counts for nothing, is no minimum and passes no condition a null
+    /// does not.
+    #[test]
+    fn a_zero_date_is_no_date() {
+        let agg = |name: &str, function: AggFn| Aggregate {
+            name: name.into(),
+            function,
+        };
+        let mut q = RemoteQuery {
+            filter: vec![Pred::Or(vec![
+                Pred::IsNull("day".into()),
+                Pred::Compare {
+                    column: "day".into(),
+                    op: CmpOp::Lt,
+                    value: Literal::Date {
+                        year: 2026,
+                        month: 1,
+                        day: 2,
+                    },
+                },
+            ])],
+            group: Some(Grouping {
+                keys: vec!["day".into()],
+                aggregates: vec![agg("n", AggFn::Count("day".into()))],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        let kept = "COUNT(CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END) AS `n` FROM t WHERE \
+             ((`day` IS NULL OR `day` < DATE '0001-01-01') OR (`day` < DATE '2026-01-02' AND `day` >= DATE \
+             '0001-01-01')) GROUP BY";
+        assert_eq!(
+            select(&q, "t", &cols(), &[]).unwrap(),
+            format!(
+                "SELECT CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END AS `day`, {kept} CASE WHEN `day` >= \
+                 DATE '0001-01-01' THEN `day` END"
+            )
+        );
+        // (a visual adds its blank groups up)
+        q.wide_sums = false;
+        assert_eq!(
+            select(&q, "t", &cols(), &[]).unwrap(),
+            format!("SELECT `day`, {kept} `day`")
+        );
+    }
+
+    /// M adds whole numbers as doubles: a sum past 64 bits is not cut to them, as the cast does
+    /// without an error, and a product does not overflow.
+    #[test]
+    fn wide_sums_are_not_cut_to_64_bits() {
+        use bicraft_data::connect::RowExpr;
+        let agg = |name: &str, function: AggFn| Aggregate {
+            name: name.into(),
+            function,
+        };
+        let square = RowExpr::Mul(
+            Box::new(RowExpr::Column("big".into())),
+            Box::new(RowExpr::Column("big".into())),
+        );
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![
+                    agg("s", AggFn::Sum("big".into())),
+                    agg("i", AggFn::Sum("id".into())),
+                    agg("p", AggFn::Row(ListFn::Sum, square)),
+                ],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &cols(), &[]).unwrap(),
+            "SELECT SUM(`big`) AS `s`, CAST(SUM(`id`) AS SIGNED) AS `i`, SUM(1e0 * CAST(`big` AS SIGNED) * \
+             CAST(`big` AS SIGNED)) AS `p` FROM t HAVING COUNT(*) > 0"
+        );
+    }
+
+    /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.
+    #[test]
+    fn rows_of_a_query_and_the_kinds_of_a_join() {
+        let key = JoinKey {
+            left: "id".into(),
+            right: "cid".into(),
+            alias: "k".into(),
+            collation: None,
+            upper: None,
+        };
+        let joined = |kind: JoinKind, columns: Vec<(String, String)>| RemoteQuery {
+            columns: Some(vec!["id".into()]),
+            joins: vec![Join {
+                table: vec!["c".into()],
+                filter: vec![],
+                keys: vec![key.clone()],
+                columns,
+            }],
+            join_rules: vec![(0, JoinRule { kind, nulls: vec![0] })],
+            ..Default::default()
+        };
+        let of = |name: &str, ty: RemoteType| RemoteColumn {
+            name: name.into(),
+            ty,
+            ..cols()[0].clone()
+        };
+        let c = [(
+            "c".to_string(),
+            vec![of("cid", RemoteType::Int32), of("name", RemoteType::Text)],
+        )];
+        let sql = |q: &RemoteQuery| select(q, "t", &cols(), &c).unwrap();
+        assert_eq!(
+            sql(&joined(JoinKind::Right, vec![("name".into(), "cname".into())])),
+            "SELECT `id`, `cname` FROM t RIGHT JOIN (SELECT `cid` AS `k`, `name` AS `cname` FROM c) AS `bicraft_join0` ON `id` <=> `k`"
+        );
+        assert_eq!(
+            sql(&joined(JoinKind::Anti, vec![])),
+            "SELECT `id` FROM t WHERE NOT EXISTS (SELECT 1 FROM (SELECT `cid` AS `k` FROM c) AS `bicraft_join0` WHERE `id` <=> `k`)"
+        );
+        let change = Change::Unpivot {
+            columns: vec!["id".into(), "big".into()],
+            attribute: "a".into(),
+            value: "v".into(),
+        };
+        let (text, columns) = rows("SELECT 1", &cols(), Some(&change)).unwrap();
+        assert!(
+            text.contains(
+                "CASE `bicraft_names`.`bicraft_at` WHEN 0 THEN `id` WHEN 1 THEN `big` END IS NOT NULL"
+            ),
+            "{text}"
+        );
+        assert!(columns.iter().any(|c| c.name == "v") && !columns.iter().any(|c| c.name == "big"));
     }
 
     #[test]
@@ -354,7 +599,7 @@ mod tests {
         let c = vec![col("cid", RemoteType::Int32), col("name", RemoteType::Text)];
         assert_eq!(
             select(&q, "`shop`.`t`", &cols(), &[("`shop`.`c`".into(), c)]).unwrap(),
-            "SELECT `cname`, CAST(SUM(`big`) AS SIGNED) AS `s`, MIN(`day`) AS `lo`, COUNT(`id`) AS `n`, \
+            "SELECT `cname`, CAST(SUM(`big`) AS SIGNED) AS `s`, MIN(CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END) AS `lo`, COUNT(`id`) AS `n`, \
              COUNT(*) AS `r` FROM `shop`.`t` LEFT JOIN (SELECT `cid` AS `bicraft_join0_key0`, `name` AS \
              `cname` FROM `shop`.`c` WHERE `cid` IS NOT NULL) AS `bicraft_join0` ON `id` = \
              `bicraft_join0_key0` WHERE `id` IS NOT NULL GROUP BY `cname`"

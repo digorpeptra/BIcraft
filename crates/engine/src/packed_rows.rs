@@ -115,15 +115,6 @@ impl Packed {
         self.row(i)?.value()
     }
 
-    /// The first cell of row `i`.
-    pub(crate) fn first(&self, i: usize) -> Option<Value> {
-        let mut r = self.row(i)?;
-        if r.byte()? != ROW || r.length()? == 0 {
-            return None;
-        }
-        r.value()
-    }
-
     /// The rows `at`, in that order (null for a row not held).
     pub(crate) fn pick(&self, at: &[usize]) -> Value {
         Value::Array(at.iter().map(|i| self.get(*i).unwrap_or(Value::Null)).collect())
@@ -215,9 +206,6 @@ mod tests {
         assert_eq!(p.pick(&all).to_string(), Value::Array(rows.clone()).to_string());
         assert_eq!(p.pick(&all), Value::Array(rows.clone()));
         assert_eq!(p.pick(&[5, 0, 99]), json!([rows[5], rows[0], null]));
-        for (i, r) in rows.iter().enumerate() {
-            assert_eq!(p.first(i).as_ref(), r.get(0), "{r}");
-        }
-        assert!(p.first(99).is_none() && p.get(99).is_none());
+        assert!(p.get(99).is_none());
     }
 }

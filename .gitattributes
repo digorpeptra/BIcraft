@@ -2,6 +2,8 @@
 *.pbix binary
 *.pbit binary
 *.xlsx binary
+*.xls binary
+*.ods binary
 *.abf binary
 *.accdb binary
 *.mdb binary
@@ -13,7 +15,10 @@ crates/bpa/rules/BPARules.json -text
 fuzz/corpus/** -text
 # the render test report is compared byte for byte with what its generator writes (TMDL has CRLF)
 testsupport/rendertest/** -text
+# the files of the everyday Power Query queries keep their own encodings and line ends
+crates/webdata/tests/everyday/files/** -text
 *.der binary
+*.zst binary
 *.rda binary
 *.rds binary
 # the maintainers' development scripts and agent skills stay out of the public tree, which is made with

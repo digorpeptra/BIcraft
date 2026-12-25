@@ -146,6 +146,13 @@ pub struct PanesUi {
     over: Option<Pane>,
 }
 
+impl PanesUi {
+    /// Lets go of the snapshot the Data pane's trees were built from (a document closed).
+    pub(crate) fn forget_trees(&mut self) {
+        self.trees = DataTrees::default();
+    }
+}
+
 /// The narrowest window whose reading views have a pane beside the page; in a narrower one (a
 /// phone, a small frame) the page keeps the whole width and a pane goes over it.
 const BESIDE_FROM_WIDTH: f32 = 860.0;
@@ -598,7 +605,7 @@ pub fn caption(visual_type: &str, role: &str, l: Lang) -> String {
         "TrendLine" => l.t("Trend line", "Courbe de tendance"),
         "Goal" => l.t("Goal", "Objectif"),
         "Play" => l.t("Play axis", "Axe de lecture"),
-        "Breakdown" => l.t("Breakdown", "Ventilation"),
+        "Breakdown" => l.t("Breakdown", "Décomposition"),
         "Analyze" => l.t("Analyze", "Analyser"),
         "ExplainBy" => l.t("Explain by", "Expliquer par"),
         "Value" => l.t("Value", "Valeur"),
@@ -710,21 +717,48 @@ pub(crate) fn exec(app: &mut App, id: &'static str, params: Value) -> bool {
 }
 
 /// The selected visual's snapshot entry.
-fn selected(app: &App) -> Option<(VisualSel, Value)> {
+fn selected(app: &App) -> Option<(VisualSel, Held)> {
     let sel = app.cmd.visual.clone()?;
-    let v = visual_value(app, &sel)?;
+    let v = held(app, &sel)?;
     Some((sel, v))
 }
 
-fn visual_value(app: &App, sel: &VisualSel) -> Option<Value> {
+/// A visual's entry of the snapshot, held while the app changes: the snapshot is shared, not the
+/// entry (up to 1,000 rows of data) copied at every frame.
+struct Held {
+    snap: std::sync::Arc<Value>,
+    page: usize,
+    visual: usize,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        arr(self.snap.pointer("/report/pages"))
+            .get(self.page)
+            .and_then(|p| arr(p.get("visuals")).get(self.visual))
+            .unwrap_or(&Value::Null)
+    }
+}
+
+fn held(app: &App, sel: &VisualSel) -> Option<Held> {
     let snap = &app.loaded.as_ref()?.snap;
-    let page = arr(snap.pointer("/report/pages"))
-        .iter()
-        .find(|p| p.get("name").and_then(Value::as_str) == Some(sel.page.as_str()))?;
-    arr(page.get("visuals"))
-        .iter()
-        .find(|v| v.get("name").and_then(Value::as_str) == Some(sel.visual.as_str()))
-        .cloned()
+    let named = |list: &[Value], name: &str| {
+        list.iter()
+            .position(|v| v.get("name").and_then(Value::as_str) == Some(name))
+    };
+    let pages = arr(snap.pointer("/report/pages"));
+    let page = named(pages, &sel.page)?;
+    let visual = named(arr(pages.get(page)?.get("visuals")), &sel.visual)?;
+    Some(Held {
+        snap: std::sync::Arc::clone(snap),
+        page,
+        visual,
+    })
+}
+
+fn visual_value(app: &App, sel: &VisualSel) -> Option<Value> {
+    held(app, sel).map(|v| Value::clone(&v))
 }
 
 /// Whether model field `f` is bound to visual `v` (any role).
@@ -837,12 +871,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         continue;
                     }
                     let tip = rail_tip(l, pane);
-                    if widgets::icon_toggle(ui, icon, tip, true, false).clicked() {
+                    // by its pane, not its place: the next icon takes the place of the one used
+                    let icon = ui
+                        .push_id(tip, |ui| widgets::icon_toggle(ui, icon, tip, true, false))
+                        .inner;
+                    if let Some(region) = region(pane) {
+                        keyboard::rail_icon(app, region, &icon);
+                    }
+                    if icon.clicked() {
                         open_pane(app, pane);
                     }
                 }
             });
-        keyboard::section(app, ui, keyboard::Section::Pane, r.response.rect);
+        keyboard::pane(app, ui, keyboard::Region::Rail, r.response.rect);
     }
     // Selection (rightmost of the panes, as in Desktop)
     if shown(app, Pane::Selection) {
@@ -924,8 +965,12 @@ fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
         return;
     };
     let ctx = ui.ctx().clone();
-    if !ctx.egui_wants_keyboard_input()
+    // Escape closes what is over the pane first: a dialog, a list, the text being typed
+    let area = egui::Id::unique("bicraft-pane-over");
+    if !app.keyboard.covered(area)
+        && !keyboard::text_had_focus(app, &ctx)
         && app.popup.is_none()
+        && keyboard::escape(&ctx)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         close_pane(app, pane);
@@ -938,7 +983,7 @@ fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
     if !rect.is_positive() {
         return;
     }
-    egui::Area::new(egui::Id::unique("bicraft-pane-over"))
+    egui::Area::new(area)
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .constrain(false)
@@ -1225,7 +1270,9 @@ pub(crate) fn toggles(app: &mut App, ui: &mut Ui) {
             for (pane, icon, label) in column {
                 let on = report && shown(app, *pane);
                 let can = offered(app, *pane);
-                let r = widgets::small_button(ui, *icon, label, can, on)
+                let r = widgets::small_button(ui, *icon, label, can, on);
+                widgets::switches(&r, on);
+                let r = r
                     .on_hover_text(l.t("Show or hide the pane", "Afficher ou masquer le volet"))
                     .why(
                         can,
@@ -1246,6 +1293,21 @@ pub(crate) fn toggles(app: &mut App, ui: &mut Ui) {
 pub(crate) fn raise(app: &mut App, pane: Pane) {
     app.panes.recent.retain(|p| *p != pane);
     app.panes.recent.insert(0, pane);
+}
+
+/// `pane` as the keyboard names it, when the rail opens it.
+fn region(pane: Pane) -> Option<keyboard::Region> {
+    use keyboard::Region;
+    match pane {
+        Pane::Data => Some(Region::Data),
+        Pane::Build => Some(Region::Build),
+        Pane::Filters => Some(Region::Filters),
+        Pane::Selection => Some(Region::Selection),
+        Pane::Bookmarks => Some(Region::Bookmarks),
+        Pane::Sync => Some(Region::Sync),
+        // opened from the ribbon and the status bar
+        Pane::Perf | Pane::Problems => None,
+    }
 }
 
 /// The rail icon's tip: the pane it opens.
@@ -1304,12 +1366,20 @@ fn keep_width(app: &mut App, ui: &Ui, w: f32, pane: Pane) {
     }
 }
 
+/// What a pane's title leaves to the collapse button.
+const TITLE_BUTTON: f32 = 30.0;
+
 /// A pane's title row: the title (16 semibold) and the collapse button. True when clicked.
 pub(crate) fn title_row(ui: &mut Ui, title: &str, collapse_tip: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let mut collapse = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title).font(theme::bold(14.0)).color(t.text));
+        // a long title goes to a second line, not under the button
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - TITLE_BUTTON).max(0.0));
+            let title = egui::RichText::new(title).font(theme::bold(14.0)).color(t.text);
+            ui.add(egui::Label::new(title).wrap());
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             collapse = widgets::icon_toggle(ui, Icon::ChevronRight, collapse_tip, true, false).clicked();
         });
@@ -1488,7 +1558,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
 /// The state the Data pane's rows need, computed once per frame.
 struct DataCx {
     /// The selected visual and its snapshot entry.
-    sel: Option<(VisualSel, Value)>,
+    sel: Option<(VisualSel, Held)>,
     /// Why fields cannot be added to the selected visual (a reader, a command refused).
     bind: Result<(), String>,
     query: String,
@@ -1499,6 +1569,7 @@ struct DataCx {
     drill: Vec<DrillPage>,
     /// The first field drawn takes the focus (Enter or Down arrow in the search box).
     focus_first: std::cell::Cell<bool>,
+    snap: std::sync::Arc<Value>,
 }
 
 /// A page a field's Add to drillthrough offers.
@@ -1654,6 +1725,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
         drill: drill_pages(&snap, page.as_deref()),
         page,
         focus_first: std::cell::Cell::new(focus_first),
+        snap: snap.clone(),
     };
     let menu_states: Vec<(&'static str, Result<(), String>)> =
         COMMANDS.iter().map(|id| (*id, ribbon::state(app, id))).collect();
@@ -1813,7 +1885,8 @@ fn tree_row(
         font,
         ink,
     );
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, name));
+    widgets::unrolled(ui.ctx(), resp.id, open);
     resp
 }
 
@@ -2214,6 +2287,10 @@ fn field_row(
         );
         // New group (Edit groups on a group column): the Groups dialog (`group_dialog.rs`)
         if !f.measure {
+            let grouped = cx
+                .snap
+                .get("model")
+                .is_some_and(|m| crate::object_menus::is_group(m, &f.table, &f.name));
             menu_rows(
                 ui,
                 cx.lang,
@@ -2223,7 +2300,7 @@ fn field_row(
                     (
                         crate::group_dialog::GROUP,
                         json!({"table": f.table, "column": f.name}),
-                        Some(cx.lang.t("New group", "Nouveau groupe")),
+                        Some(crate::object_menus::group_text(grouped, cx.lang)),
                     ),
                     // the Value styles dialog (`value_styles_dialog.rs`, G152)
                     (
@@ -2661,11 +2738,16 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
             return;
         }
         // Desktop's gallery is there whatever is selected: a click makes a new visual
-        if tab == crate::format_pane::Tab::Build {
-            gallery(app, ui, None, "");
-            ui.add_space(6.0);
-        }
-        ui.label(egui::RichText::new(l.t(en, fr)).color(t.text_dim));
+        egui::ScrollArea::vertical()
+            .id_salt("bicraft-build-nothing-selected")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if tab == crate::format_pane::Tab::Build {
+                    gallery(app, ui, None, "");
+                    ui.add_space(6.0);
+                }
+                ui.label(egui::RichText::new(l.t(en, fr)).color(t.text_dim));
+            });
         return;
     };
     if tab == crate::format_pane::Tab::Format {
@@ -2770,7 +2852,7 @@ const COMMON_TYPES: &[(&str, &str, &str)] = &[
     ("pivotTable", "Matrix", "Matrice"),
     ("card", "Card", "Carte"),
     ("multiRowCard", "Multi-row card", "Carte multiligne"),
-    ("slicer", "Slicer", "Sélecteur"),
+    ("slicer", "Slicer", "Segment"),
     (
         "clusteredColumnChart",
         "Clustered column chart",
@@ -2805,7 +2887,7 @@ const COMMON_TYPES: &[(&str, &str, &str)] = &[
 /// [`COMMON_TYPES`]; the panes and dialogs that name a visual use both.
 const OTHER_TYPES: &[(&str, &str, &str)] = &[
     ("actionButton", "Button", "Bouton"),
-    ("advancedSlicerVisual", "Button slicer", "Sélecteur à boutons"),
+    ("advancedSlicerVisual", "Button slicer", "Segment à boutons"),
     ("aiNarratives", "Narrative", "Texte narratif"),
     ("azureMap", "Azure map", "Carte Azure"),
     ("basicShape", "Shape", "Forme"),
@@ -2835,7 +2917,7 @@ const OTHER_TYPES: &[(&str, &str, &str)] = &[
     ),
     ("image", "Image", "Image"),
     ("keyDriversVisual", "Key influencers", "Influenceurs clés"),
-    ("listSlicer", "List slicer", "Sélecteur en liste"),
+    ("listSlicer", "List slicer", "Segment en liste"),
     ("map", "Map", "Carte géographique"),
     ("pageNavigator", "Page navigator", "Navigateur de pages"),
     ("pythonVisual", "Python visual", "Visuel Python"),
@@ -2847,7 +2929,7 @@ const OTHER_TYPES: &[(&str, &str, &str)] = &[
     ("shape", "Shape", "Forme"),
     ("shapeMap", "Shape map", "Carte de formes"),
     ("stackedAreaChart", "Stacked area chart", "Aires empilées"),
-    ("textSlicer", "Text slicer", "Sélecteur de texte"),
+    ("textSlicer", "Text slicer", "Segment de texte"),
     ("textbox", "Text box", "Zone de texte"),
 ];
 

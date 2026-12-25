@@ -126,7 +126,7 @@ pub(crate) fn pause_visuals(s: &mut Session, p: &Value) -> Result<Value, String>
 /// not. Changes neither the report nor the model.
 pub(crate) fn refresh_visuals(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &[])?;
-    let r = s.report.as_ref().ok_or("the session has no report")?;
+    let r = crate::report::report_ref(s)?;
     let paused = paused(r);
     s.preview.request_refresh();
     Ok(json!({"paused": paused, "refresh": "next view"}))
@@ -137,7 +137,7 @@ pub(crate) fn refresh_visuals(s: &mut Session, p: &Value) -> Result<Value, Strin
 /// neither the report nor the model.
 pub(crate) fn refresh_visual(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual"])?;
-    let r = s.report.as_ref().ok_or("the session has no report")?;
+    let r = crate::report::report_ref(s)?;
     let (page, v) = crate::interact::find_visual(r, p)?;
     let out = json!({"paused": paused(r), "page": page.name, "visual": v.name, "refresh": "next view"});
     s.preview.request_refresh_one(&page.name, &v.name);
@@ -208,7 +208,7 @@ pub(crate) fn query_reduction(s: &mut Session, p: &Value) -> Result<Value, Strin
             .insert("slowDataSourceSettings".into(), Value::Object(slow));
         s.report_dirty = true;
     }
-    let r = s.report.as_ref().ok_or("the session has no report")?;
+    let r = crate::report::report_ref(s)?;
     let mut out = query_reduction_json(r);
     if let Some(o) = out.as_object_mut() {
         o.insert("changed".into(), json!(changed));

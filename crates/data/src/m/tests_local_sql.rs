@@ -9,6 +9,7 @@ use super::eval::Interp;
 use super::local_sql::exec::Rel;
 use super::local_sql::val::{Val, duck_text, parse_date, parse_decimal, parse_timestamp};
 use super::value::Flow;
+use super::{evaluate_with, navigate, sources};
 use crate::{CellValue, SourceOptions};
 
 fn message(f: &Flow) -> String {
@@ -40,6 +41,126 @@ fn fails(opts: &SourceOptions, m: &str) -> String {
         Ok(t) => panic!("{m} gave {} rows", t.row_count()),
         Err(e) => e.to_string(),
     }
+}
+
+/// Checks that `m` gives by columns the table it gives by rows, or its error.
+fn as_by_rows(o: &SourceOptions, m: &str) {
+    let show = |fast: bool| format!("{:?}", evaluate_with(m, o, fast));
+    assert_eq!(show(true), show(false), "{m}");
+}
+
+/// The statements over one table without a sort, a group or a limit are run row by row into
+/// columns; those, like every other, give the table their rows make, or its error, and so do the
+/// views made of them.
+#[test]
+fn statements_and_views_by_column_are_their_rows() {
+    let (_dir, o, path) = sqlite_setup("mq-localsql-by-column");
+    let c = sources::text_literal(&navigate::sqlite_connection(path.to_str().unwrap()));
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(
+        "WITH RECURSIVE r(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM r WHERE i < 400)
+         INSERT INTO people SELECT i, 'P' || (i % 9), i % 5, NULL, i / 7.0, i, CASE i % 3 WHEN 0 THEN i
+             WHEN 1 THEN i / 2.0 END, i % 2 FROM r;
+         UPDATE people SET misc = 3 WHERE id = 5;",
+    )
+    .unwrap();
+    let rowwise = [
+        "SELECT * FROM people",
+        "SELECT p.*, misc AS again FROM people p WHERE age > 2 OR city IS NULL",
+        "SELECT id * 2, upper(name) AS n, age, misc, price + 0.5 AS more FROM people WHERE score < 20",
+        "SELECT CASE WHEN id < 5 THEN 'x' ELSE id END AS mixed, NULL AS nothing, 9007199254740993 AS big \
+         FROM people",
+        "SELECT name FROM people WHERE id < 0",
+        "SELECT id, city FROM people WHERE name COLLATE NOCASE >= 'p3' OR city = 'paris' COLLATE NOCASE",
+    ];
+    let others = [
+        "SELECT id FROM people WHERE id = (SELECT max(id) FROM people)",
+        "SELECT id, row_number() OVER (ORDER BY id) AS r FROM people",
+        "SELECT DISTINCT age FROM people",
+        "SELECT id FROM people LIMIT 3",
+        "SELECT id FROM people UNION ALL SELECT id FROM orders",
+        "SELECT id FROM people EXCEPT SELECT id FROM orders",
+        "SELECT group_concat(name) AS names FROM people",
+        "SELECT id, missing FROM people",
+        "SELECT id, id FROM people",
+    ];
+    for (i, sql) in rowwise.iter().chain(&others).chain(SQLITE_QUERIES).enumerate() {
+        if i < rowwise.len() + others.len() {
+            let mut interp = Interp::new(&o, Vec::new());
+            let streams = super::lib::odbc::sql_streams(&mut interp, path.to_str().unwrap(), sql);
+            assert_eq!(streams, i < rowwise.len(), "{sql}");
+        }
+        as_by_rows(&o, &format!("Odbc.Query({c}, {})", sources::text_literal(sql)));
+        if con.execute(&format!("CREATE VIEW w{i} AS {sql}"), []).is_ok() {
+            as_by_rows(
+                &o,
+                &format!("Odbc.DataSource({c}, []){{[Name = \"w{i}\"]}}[Data]"),
+            );
+        }
+    }
+    con.execute_batch("CREATE VIEW renamed(a, b) AS SELECT id, name || '!' FROM people WHERE id > 3")
+        .unwrap();
+    as_by_rows(
+        &o,
+        &format!("Odbc.DataSource({c}, []){{[Name = \"renamed\"]}}[Data]"),
+    );
+    // the caps are the rows'
+    for (rows, steps) in [(20, u64::MAX), (usize::MAX, 900), (usize::MAX, 4_000)] {
+        let mut o = o.clone();
+        (o.limits.max_rows, o.limits.max_steps) = (rows, steps);
+        as_by_rows(&o, &format!("Odbc.Query({c}, \"SELECT id FROM people\")"));
+    }
+
+    let (_dir, o, path) = duck_setup("mq-localsql-by-column-duckdb");
+    let c = sources::text_literal(&navigate::duckdb_connection(path.to_str().unwrap()));
+    let streams = |sql: &str| {
+        let mut interp = Interp::new(&o, Vec::new());
+        super::lib::duckdb::sql_streams(&mut interp, path.to_str().unwrap(), sql)
+    };
+    let mut streamed = 0;
+    for a in duck_answers() {
+        let sql = a["sql"].as_str().unwrap();
+        // the statement, and without its sort, which reads the table first
+        let unsorted = sql.rsplit_once(" ORDER BY ").filter(|(_, by)| !by.contains(')'));
+        for sql in std::iter::once(sql).chain(unsorted.map(|(q, _)| q)) {
+            streamed += usize::from(streams(sql));
+            as_by_rows(&o, &format!("Odbc.Query({c}, {})", sources::text_literal(sql)));
+        }
+    }
+    assert!(streamed > 60, "{streamed} statements run row by row");
+    for (sql, by_row) in [
+        ("SELECT * EXCLUDE (note, placed) FROM orders", true),
+        (
+            "SELECT o.* EXCLUDE note, id + 1 AS next FROM orders o WHERE id < 12",
+            true,
+        ),
+        ("SELECT id, seen - born AS lived FROM people", true),
+        (
+            "SELECT id, row_number() OVER (ORDER BY id) AS n FROM people QUALIFY n = 1",
+            false,
+        ),
+        ("SELECT id FROM people UNION SELECT id FROM orders", false),
+    ] {
+        assert_eq!(streams(sql), by_row, "{sql}");
+        as_by_rows(&o, &format!("Odbc.Query({c}, {})", sources::text_literal(sql)));
+    }
+    // a time keeps its microseconds in the query's columns, which the model's then drop
+    let sql = "SELECT id, seen + INTERVAL (id) MICROSECOND AS at FROM people WHERE seen IS NOT NULL";
+    assert!(streams(sql));
+    let m = format!(
+        "Table.AddColumn(Odbc.Query({c}, {}), \"us\", each Number.Round(Duration.TotalSeconds([at] - \
+         DateTime.From(Date.From([at]))) * 1000000) - [id], Int64.Type)",
+        sources::text_literal(sql)
+    );
+    as_by_rows(&o, &m);
+    let t = evaluate_with(&m, &o, true).unwrap();
+    let us = &t.column("us").unwrap().values;
+    assert!(us.len() > 1, "{us:?}");
+    assert!(
+        us.iter()
+            .all(|v| matches!(v, CellValue::Int(n) if n % 1_000 == 0)),
+        "{us:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

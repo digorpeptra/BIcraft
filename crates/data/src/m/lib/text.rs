@@ -1,10 +1,16 @@
 //! `Text.*` and `Character.*`. Positions and lengths count Unicode scalar values.
 
+use std::collections::HashSet;
+
 use super::criteria::Equation;
-use super::{Builtin, arg, b, conv_err, count, culture_arg, int, items, opt_number, opt_text, text};
+use super::list::ignore_case;
+use super::{
+    Builtin, NOT_ENOUGH, arg, b, conv_err, count, culture_arg, int, items, opt_number, opt_text,
+    out_of_range, position, text,
+};
 use crate::m::convert;
 use crate::m::eval::Interp;
-use crate::m::value::{Func, Native, Res, Value, expr_err};
+use crate::m::value::{Res, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Text.From", 1, 2, from),
@@ -61,6 +67,33 @@ fn map_text(a: &[Value], f: impl FnOnce(&str) -> String) -> Res<Value> {
 
 fn chars(s: &str) -> Vec<char> {
     s.chars().collect()
+}
+
+/// [`map_text`] of a part of the text.
+fn cut_text(a: &[Value], f: impl FnOnce(&str) -> &str) -> Res<Value> {
+    Ok(match opt_text(arg(a, 0))? {
+        None => Value::Null,
+        Some(t) => Value::text(f(t)),
+    })
+}
+
+/// Where the character `n` of `t` starts, or the end of `t`.
+pub(super) fn place(t: &str, n: usize) -> usize {
+    if t.is_ascii() {
+        return n.min(t.len());
+    }
+    t.char_indices().nth(n).map_or(t.len(), |(i, _)| i)
+}
+
+/// `n` characters of `t` from the character `from`, or those there are.
+pub(super) fn slice(t: &str, from: usize, n: usize) -> &str {
+    let rest = t.get(place(t, from)..).unwrap_or("");
+    rest.get(..place(rest, n)).unwrap_or("")
+}
+
+/// The number of characters of `t`.
+fn length_of(t: &str) -> usize {
+    if t.is_ascii() { t.len() } else { t.chars().count() }
 }
 
 fn from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -127,12 +160,12 @@ fn proper(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     })
 }
 
-fn trim_set(v: &Value) -> Res<Option<Vec<char>>> {
+fn trim_set(v: &Value) -> Res<Option<HashSet<char>>> {
     Ok(match v {
         Value::Null => None,
         Value::Text(t) => Some(t.chars().collect()),
         Value::List(l) => {
-            let mut out = Vec::new();
+            let mut out = HashSet::new();
             for x in l.iter() {
                 out.extend(text(x)?.chars());
             }
@@ -143,6 +176,11 @@ fn trim_set(v: &Value) -> Res<Option<Vec<char>>> {
 }
 
 fn trim_with(a: &[Value], start: bool, end: bool) -> Res<Value> {
+    // a character, or a list of characters: a longer text is no set of them here
+    let one = |v: &Value| matches!(v, Value::Text(t) if t.chars().nth(1).is_some());
+    if one(arg(a, 1)) || matches!(arg(a, 1), Value::List(l) if l.iter().any(one)) {
+        return expr_err("The value isn't a single-character string.");
+    }
     let set = trim_set(arg(a, 1))?;
     let is_trim = |c: char| match &set {
         None => c.is_whitespace(),
@@ -179,64 +217,61 @@ fn clean(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn length(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(match opt_text(arg(a, 0))? {
         None => Value::Null,
-        Some(t) => Value::num(t.chars().count() as f64),
+        Some(t) => Value::num(length_of(t) as f64),
     })
 }
 
 fn start(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let n = count(arg(a, 1))?;
-    map_text(a, |t| t.chars().take(n).collect())
+    cut_text(a, |t| slice(t, 0, n))
 }
 
 fn end(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let n = count(arg(a, 1))?;
-    map_text(a, |t| {
-        let c = chars(t);
-        c.iter().skip(c.len().saturating_sub(n)).collect()
-    })
+    cut_text(a, |t| slice(t, length_of(t).saturating_sub(n), n))
 }
 
 fn middle(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = text_or_null(arg(a, 0))? else {
         return Ok(Value::Null);
     };
-    let c = chars(&t);
+    let len = length_of(&t);
     // A start beyond the end gives "" (as Desktop does), not an error.
-    let s = count(arg(a, 1))?.min(c.len());
+    let s = position(arg(a, 1), "start")?.min(len);
     let n = match arg(a, 2) {
-        Value::Null => c.len() - s,
+        Value::Null => len - s,
         v => count(v)?,
     };
-    Ok(Value::text(c.iter().skip(s).take(n).collect::<String>()))
+    Ok(Value::text(slice(&t, s, n)))
 }
 
 fn range(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = text_or_null(arg(a, 0))? else {
         return Ok(Value::Null);
     };
-    let c = chars(&t);
-    let s = count(arg(a, 1))?;
+    let s = position(arg(a, 1), "offset")?;
+    let Some(left) = length_of(&t).checked_sub(s) else {
+        return out_of_range("offset", arg(a, 1));
+    };
     let n = match arg(a, 2) {
-        Value::Null => c.len().saturating_sub(s),
+        Value::Null => left,
         v => count(v)?,
     };
-    if s > c.len() || s.saturating_add(n) > c.len() {
-        return expr_err("The 'offset' or 'count' argument is out of range.");
+    if n > left {
+        return out_of_range("count", arg(a, 2));
     }
-    Ok(Value::text(c.iter().skip(s).take(n).collect::<String>()))
+    Ok(Value::text(slice(&t, s, n)))
 }
 
 fn at(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = text(arg(a, 0))?;
-    let i = count(arg(a, 1))?;
+    let Some(t) = opt_text(arg(a, 0))? else {
+        return Ok(Value::Null);
+    };
+    let i = position(arg(a, 1), "index")?;
     match t.chars().nth(i) {
         Some(c) => Ok(Value::text(c.to_string())),
-        None => expr_err("The index is out of range."),
+        None => out_of_range("index", arg(a, 1)),
     }
-}
-
-fn ignore_case(v: &Value) -> bool {
-    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })))
 }
 
 fn fold(s: &str, ci: bool) -> String {
@@ -392,14 +427,29 @@ fn replace(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     replace_text(interp, t, old, new)
 }
 
-fn replace_range(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = chars(text(arg(a, 0))?);
-    let off = count(arg(a, 1))?;
-    let n = count(arg(a, 2))?;
-    let new = text(arg(a, 3))?;
-    if off.saturating_add(n) > t.len() {
-        return expr_err("The 'offset' or 'count' argument is out of range.");
+/// The `offset` and the `count` (`default` when null) of the characters of `t` a function changes,
+/// its second and third arguments.
+fn part(t: &[char], a: &[Value], default: usize) -> Res<(usize, usize)> {
+    let off = position(arg(a, 1), "offset")?;
+    let Some(left) = t.len().checked_sub(off) else {
+        return out_of_range("offset", arg(a, 1));
+    };
+    let n = match arg(a, 2) {
+        Value::Null => default,
+        v => count(v)?,
+    };
+    if n > left {
+        return out_of_range("count", arg(a, 2));
     }
+    Ok((off, n))
+}
+
+fn replace_range(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    let Some(t) = opt_text(arg(a, 0))?.map(chars) else {
+        return Ok(Value::Null);
+    };
+    let (off, n) = part(&t, a, 0)?;
+    let new = text(arg(a, 3))?;
     let mut s: String = t.iter().take(off).collect();
     s.push_str(new);
     s.extend(t.iter().skip(off + n));
@@ -407,11 +457,13 @@ fn replace_range(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn insert(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = chars(text(arg(a, 0))?);
-    let off = count(arg(a, 1))?;
+    let Some(t) = opt_text(arg(a, 0))?.map(chars) else {
+        return Ok(Value::Null);
+    };
+    let off = position(arg(a, 1), "offset")?;
     let new = text(arg(a, 2))?;
     if off > t.len() {
-        return expr_err("The 'offset' argument is out of range.");
+        return out_of_range("offset", arg(a, 1));
     }
     let mut s: String = t.iter().take(off).collect();
     s.push_str(new);
@@ -425,15 +477,10 @@ fn remove(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn remove_range(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = chars(text(arg(a, 0))?);
-    let off = count(arg(a, 1))?;
-    let n = match arg(a, 2) {
-        Value::Null => 1,
-        v => count(v)?,
+    let Some(t) = opt_text(arg(a, 0))?.map(chars) else {
+        return Ok(Value::Null);
     };
-    if off.saturating_add(n) > t.len() {
-        return expr_err("The 'offset' or 'count' argument is out of range.");
-    }
+    let (off, n) = part(&t, a, 1)?;
     Ok(Value::text(
         t.iter()
             .take(off)
@@ -458,7 +505,7 @@ fn split(_: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn split_any(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = text(arg(a, 0))?;
-    let seps: Vec<char> = text(arg(a, 1))?.chars().collect();
+    let seps: HashSet<char> = text(arg(a, 1))?.chars().collect();
     Ok(Value::list(
         t.split(|c| seps.contains(&c)).map(Value::text).collect(),
     ))
@@ -634,7 +681,10 @@ fn format(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 .map_err(|_| ())
                 .or_else(|_| expr_err("Bad Text.Format index."))?;
             match &args {
-                Value::List(l) => l.get(i).cloned().unwrap_or(Value::Null).check()?,
+                Value::List(l) => match l.get(i) {
+                    Some(v) => v.clone().check()?,
+                    None => return expr_err(NOT_ENOUGH),
+                },
                 other => return conv_err(other, "List"),
             }
         } else {
@@ -649,6 +699,9 @@ fn format(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn char_from_number(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    if arg(a, 0).is_null() {
+        return Ok(Value::Null);
+    }
     let n = int(arg(a, 0))?;
     match u32::try_from(n).ok().and_then(char::from_u32) {
         Some(c) => Ok(Value::text(c.to_string())),
@@ -657,7 +710,9 @@ fn char_from_number(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn char_to_number(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = text(arg(a, 0))?;
+    let Some(t) = opt_text(arg(a, 0))? else {
+        return Ok(Value::Null);
+    };
     match t.chars().next() {
         Some(c) => Ok(Value::num(f64::from(u32::from(c)))),
         None => expr_err("The text is empty."),

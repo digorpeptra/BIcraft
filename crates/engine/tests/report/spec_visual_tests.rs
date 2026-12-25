@@ -776,7 +776,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
 }
 
 fn golden_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/report/spec_golden.json")
+    Path::new(crate::ENGINE).join("tests/report/spec_golden.json")
 }
 
 /// The Rust layout of every case: `{name: prims}` or `{name: {"error": message}}`.
@@ -1390,6 +1390,7 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
         json!([
             "src/runtime/catalog.ts",
             "src/runtime/contrast.ts",
+            "src/runtime/cuts.ts",
             "src/runtime/data.ts",
             "src/runtime/direction.ts",
             "src/runtime/format.ts",

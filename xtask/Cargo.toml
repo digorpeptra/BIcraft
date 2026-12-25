@@ -61,6 +61,9 @@ bicraft-hive = { workspace = true, optional = true, features = ["fake-server"] }
 bicraft-db2 = { workspace = true, optional = true, features = ["fake-server"] }
 bicraft-mysql = { workspace = true, optional = true, features = ["fake-server"] }
 bicraft-trino = { workspace = true, optional = true, features = ["fake-server"] }
+# BIcraft's own sign-in and TLS provider in `cargo xtask idp-check` (re-runs xtask with `--features idp`).
+bicraft-auth = { workspace = true, optional = true }
+bicraft-http = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The render oracle test renders the local reference reports (rcmp/oracle.rs).
@@ -70,6 +73,7 @@ bicraft-render.workspace = true
 
 [features]
 net = ["dep:ureq"]
+idp = ["dep:ureq", "dep:bicraft-auth", "dep:bicraft-http"]
 fakes = [
     "dep:bicraft-postgres",
     "dep:bicraft-sqlserver",

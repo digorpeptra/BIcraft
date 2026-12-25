@@ -20,6 +20,7 @@
 //! turns the file's auto date/time off (the `__PBI_TimeIntelligenceEnabled` annotation the
 //! Options page writes).
 
+use bicraft_daxlang::{quote_table, text_literal};
 use bicraft_locale::{Locale, calendar};
 use bicraft_model::{Annotation, DataType, SemanticModel};
 use bicraft_vertipaq::CellValue;
@@ -166,7 +167,7 @@ fn clip(s: &str) -> String {
 }
 
 /// `YYYY-MM-DD` of a serial.
-fn iso_text(x: i64) -> String {
+pub(crate) fn iso_text(x: i64) -> String {
     let (y, m, d) = calendar::civil_from_serial(x);
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -330,14 +331,11 @@ fn read_spec(s: &Session, p: &Value) -> Result<(Spec, Option<bool>), String> {
             let (t, c) = parse_column_ref(text).map_err(|e| format!("relate_to[{i}]: {e}"))?;
             let table = m
                 .table(&t)
-                .ok_or_else(|| format!("relate_to[{i}]: no table named `{}`", clip(&t)))?;
-            let col = table.column(&c).filter(|c| !c.is_row_number()).ok_or_else(|| {
-                format!(
-                    "relate_to[{i}]: table `{}` has no column `{}`",
-                    table.name,
-                    clip(&c)
-                )
-            })?;
+                .ok_or_else(|| format!("relate_to[{i}]: {}", crate::not_found::table(m, &t)))?;
+            let col = table
+                .column(&c)
+                .filter(|c| !c.is_row_number())
+                .ok_or_else(|| format!("relate_to[{i}]: {}", crate::not_found::column(table, &c)))?;
             if col.data_type != DataType::DateTime {
                 return Err(format!(
                     "relate_to[{i}]: {} is not a date column (data type {})",
@@ -506,11 +504,6 @@ fn check_span(start: i64, end: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// A DAX string literal.
-fn dax_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 /// An M text literal.
 fn m_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -541,7 +534,7 @@ fn dax_names(selector: &str, names: &[&str], first: usize) -> String {
     let arms: Vec<String> = names
         .iter()
         .enumerate()
-        .map(|(i, n)| format!("{}, {}", i + first, dax_str(n)))
+        .map(|(i, n)| format!("{}, {}", i + first, text_literal(n)))
         .collect();
     format!("SWITCH({selector}, {})", arms.join(", "))
 }
@@ -736,7 +729,7 @@ fn english_columns(spec: &Spec) -> Vec<Col> {
                 let arms: Vec<String> = spec
                     .holidays
                     .iter()
-                    .map(|(d, n)| format!("{}, {}", dax_date(*d), dax_str(n)))
+                    .map(|(d, n)| format!("{}, {}", dax_date(*d), text_literal(n)))
                     .collect();
                 out.push(Col::text(
                     "Holiday",
@@ -758,7 +751,7 @@ fn dax_expression(spec: &Spec, cols: &[Col]) -> String {
     }
     let mut out = format!("ADDCOLUMNS(\n\t{calendar}");
     for c in cols {
-        out.push_str(&format!(",\n\t{}, {}", dax_str(c.name), c.dax));
+        out.push_str(&format!(",\n\t{}, {}", text_literal(c.name), c.dax));
     }
     out.push_str("\n)");
     out
@@ -847,7 +840,11 @@ pub(crate) fn add_date_table(s: &mut Session, p: &Value) -> Result<Value, String
         let edited = apply(s, &json!({}), |m| {
             let mut edit = Edit::new(json!({}));
             if spec.source == "dax" {
-                edit.check(format!("calculated table {}", quoted(&table)), &expression, None);
+                edit.check(
+                    format!("calculated table {}", quote_table(&table)),
+                    &expression,
+                    None,
+                );
             }
             set_columns(m, &table, &cols)?;
             if spec.disable_auto_date {
@@ -917,11 +914,6 @@ pub(crate) fn add_date_table(s: &mut Session, p: &Value) -> Result<Value, String
         }
         Ok(Value::Object(out))
     })
-}
-
-/// A table name as DAX, always quoted (`'Date'`).
-fn quoted(table: &str) -> String {
-    format!("'{}'", table.replace('\'', "''"))
 }
 
 /// Adds an answer's `warnings` to `into`.

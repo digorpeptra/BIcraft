@@ -30,7 +30,7 @@ use crate::refs::field_parts;
 const MAX_DEPTH: usize = 256;
 
 /// A model reference found in a report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ReportRef {
     Column {
         table: String,

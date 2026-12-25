@@ -105,6 +105,12 @@ pub fn text_literal(t: &str) -> Result<String, String> {
     Ok(format!("'{}'", escaped(t, '\'')))
 }
 
+/// Whether a date of the year `year` is one of ClickHouse's (`Date32`): one outside is written
+/// as the nearest it holds, so a comparison with it does not fold.
+pub fn holds_date(year: i32) -> bool {
+    (1900..=2299).contains(&year)
+}
+
 fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
@@ -114,7 +120,7 @@ fn literal(v: &Literal) -> Result<String, String> {
         }
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => {
-            if !(1900..=2299).contains(year) {
+            if !holds_date(*year) {
                 return Err(format!(
                     "the year {year} is outside ClickHouse's dates (1900–2299)"
                 ));
@@ -124,8 +130,28 @@ fn literal(v: &Literal) -> Result<String, String> {
     })
 }
 
-/// The dialect of [`sql_text`].
-struct ClickHouse;
+/// The dialect of [`sql_text`], which writes some conditions by the column's type (observed on
+/// ClickHouse 26.12 on 2026-12-23, beside its documentation):
+///
+/// - `NULLS FIRST` and `NULLS LAST` place `NaN` with the nulls (*ORDER BY Clause*, "Sorting of
+///   Special Values"), where M puts it after every number: a sort by a column that may hold it
+///   sorts first by whether it does. `max` passes `NaN` over, where M's `List.Max` gives it;
+/// - a `Decimal` compared with a whole number past 32 bits may fail (code 407), and a list with a
+///   constant the column's type does not hold does (code 69): such a constant is a `Decimal256`,
+///   and a list is written as equalities.
+#[derive(Default)]
+struct ClickHouse {
+    /// The columns in scope that may hold `NaN` (`Float64`).
+    may_be_nan: Vec<String>,
+    /// Those of the type `Decimal`, or `UInt64`, read as one.
+    decimals: Vec<String>,
+}
+
+impl ClickHouse {
+    fn decimal(&self, column: &str) -> bool {
+        self.decimals.iter().any(|c| c == column)
+    }
+}
 
 impl Dialect for ClickHouse {
     fn ident(&self, name: &str) -> String {
@@ -139,6 +165,42 @@ impl Dialect for ClickHouse {
     fn never(&self) -> &'static str {
         "1 = 0"
     }
+
+    fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
+        match v {
+            Literal::Int(n) if self.decimal(column) && i32::try_from(*n).is_err() => {
+                Ok(format!("toDecimal256({n}, 0)"))
+            }
+            v => literal(v),
+        }
+    }
+
+    fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
+        if self.decimal(column) {
+            let equal: Vec<String> = constants.iter().map(|v| format!("{operand} = {v}")).collect();
+            format!("({})", equal.join(" OR "))
+        } else {
+            format!("{operand} IN ({})", constants.join(", "))
+        }
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let of = |ty: RemoteType| {
+            let of = columns.iter().filter(|c| c.ty == ty);
+            of.map(|c| c.name.clone()).collect()
+        };
+        self.may_be_nan = of(RemoteType::Double);
+        self.decimals = of(RemoteType::Decimal);
+    }
+
+    fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
+        let c = ident(column);
+        if self.may_be_nan.iter().any(|x| x == column) {
+            format!("isNaN({c}) {word}, {c} {word}")
+        } else {
+            format!("{c} {word}")
+        }
+    }
 }
 
 /// `SELECT … FROM table [LEFT JOIN …] [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted
@@ -151,13 +213,28 @@ pub fn select(
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
     sql_text::select_limit(
-        &mut ClickHouse,
+        &mut ClickHouse::default(),
         q,
         table,
         columns,
         joined,
         ("ASC NULLS FIRST", "DESC NULLS LAST"),
         |d, g, from, all| grouped(d, q, g, from, all),
+    )
+}
+
+/// Makes a decimal of 76 digits of one, of the same scale: a sum of a `Decimal` or of a `UInt64` wraps
+/// past the digits of its own type without an error (observed on ClickHouse 26.12, 2026-12-24).
+const WIDE: &str = " * toDecimal256(1, 0)";
+
+/// `whole`, or the largest 64-bit number when one of `near`, doubles it is computed from, is within a
+/// quarter of a percent of 64 bits: ClickHouse's whole numbers wrap past them without an error, where
+/// other sources fail or give that number (DirectQuery then reads the rows).
+fn bounded(whole: &str, near: &[String]) -> String {
+    let past: Vec<String> = near.iter().map(|x| format!("abs({x}) >= 9.2e18")).collect();
+    format!(
+        "CASE WHEN {} THEN CAST(9223372036854775807 AS Int64) ELSE {whole} END",
+        past.join(" OR ")
     )
 }
 
@@ -181,32 +258,54 @@ fn grouped(
         let e = match &a.function {
             AggFn::Sum(c) => {
                 let c = find_column(columns, c)?;
-                if matches!(
-                    c.ty,
-                    RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
-                ) {
-                    format!("CAST(sum({}) AS Int64)", ident(&c.name))
-                } else {
+                if q.wide_sums && c.ty == RemoteType::Int64 {
+                    // a sum of `Int64` wraps past 64 bits without an error
+                    format!("sum(CAST({} AS Nullable(Decimal(38, 0))))", ident(&c.name))
+                } else if c.ty == RemoteType::Int64 {
+                    let x = ident(&c.name);
+                    let near = format!("sum(CAST({x} AS Nullable(Float64)))");
+                    bounded(&format!("CAST(sum({x}) AS Nullable(Int64))"), &[near])
+                } else if matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) {
+                    format!("CAST(sum({}) AS Nullable(Int64))", ident(&c.name))
+                } else if c.ty != RemoteType::Decimal {
                     format!("sum({})", ident(&c.name))
+                } else {
+                    format!("sum({}{WIDE})", ident(&c.name))
                 }
             }
             AggFn::Min(c) => format!("min({})", ident(&find_column(columns, c)?.name)),
-            AggFn::Max(c) => format!("max({})", ident(&find_column(columns, c)?.name)),
-            AggFn::Count(c) => format!("count({})", ident(&find_column(columns, c)?.name)),
-            AggFn::Rows => "count(*)".to_string(),
+            AggFn::Max(c) => {
+                let c = find_column(columns, c)?;
+                let x = ident(&c.name);
+                if c.ty == RemoteType::Double {
+                    format!("CASE WHEN max(isNaN({x})) = 1 THEN nan ELSE max({x}) END")
+                } else {
+                    format!("max({x})")
+                }
+            }
+            // a count is a `UInt64`, which reads as a decimal
+            AggFn::Count(c) => format!("CAST(count({}) AS Int64)", ident(&find_column(columns, c)?.name)),
+            AggFn::Rows => "CAST(count(*) AS Int64)".to_string(),
             AggFn::Row(f, e) => {
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which wrap nowhere
+                let kind = if q.wide_sums && kind == RowKind::Whole {
+                    RowKind::Double
+                } else {
+                    kind
+                };
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
-                    (RowKind::Double, _) => format!("CAST({} AS Float64)", ident(c)),
+                    (RowKind::Double, _) => format!("CAST({} AS Nullable(Float64))", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
-                    _ => format!("CAST({} AS Int64)", ident(c)),
+                    _ => format!("CAST({} AS Nullable(Int64))", ident(c)),
                 };
                 let real = |x: f64| format!("CAST({x:e} AS Float64)");
                 let int = |n: i64| format!("CAST({n} AS Int64)");
-                let units = |e: &str| format!("CAST(CAST(({e}) * 10000 AS Int64) AS Float64)");
-                let whole = |e: &str| format!("CAST({e} AS Int64)");
+                let units =
+                    |e: &str| format!("CAST(CAST(({e}) * 10000 AS Nullable(Int64)) AS Nullable(Float64))");
+                let whole = |e: &str| format!("CAST({e} AS Nullable(Int64))");
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
@@ -219,11 +318,27 @@ fn grouped(
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
                 };
-                let e = format!("{}({})", function(f.sql()), e.sql_typed(kind, columns, &w, &int)?);
-                if kind == RowKind::Whole && *f == ListFn::Sum {
-                    format!("CAST({e} AS Int64)")
+                let wide = if kind == RowKind::Decimal && *f == ListFn::Sum {
+                    WIDE
                 } else {
-                    e
+                    ""
+                };
+                let own = e.sql_typed(kind, columns, &w, &int)?;
+                let own = if wide.is_empty() {
+                    own
+                } else {
+                    format!("({own}){wide}")
+                };
+                let own = format!("{}({own})", function(f.sql()));
+                match f {
+                    ListFn::Count => format!("CAST({own} AS Int64)"),
+                    // a value of a row past 64 bits wraps too: the same in doubles says so
+                    _ if kind == RowKind::Whole => {
+                        let near = e.sql_typed(RowKind::Double, columns, &w, &int)?;
+                        let own = format!("CAST({own} AS Nullable(Int64))");
+                        bounded(&own, &[format!("sum({near})"), format!("max(abs({near}))")])
+                    }
+                    _ => own,
                 }
             }
         };
@@ -343,6 +458,83 @@ mod tests {
         assert!(is_view("MaterializedView") && !is_view("MergeTree"));
     }
 
+    /// What a real server (26.12) answered otherwise than M over the same rows: `NaN` among the
+    /// nulls of a sort, passed over by `max`; a decimal beside a constant its type does not hold.
+    #[test]
+    fn nan_and_decimals_are_read_as_m_reads_them() {
+        let columns = vec![
+            col("x", RemoteType::Double),
+            col("m", RemoteType::Decimal),
+            col("n", RemoteType::Int64),
+        ];
+        let compare = |c: &str, n: i64| Pred::Compare {
+            column: c.into(),
+            op: CmpOp::Lt,
+            value: Literal::Int(n),
+        };
+        let one_of = |c: &str| Pred::In {
+            column: c.into(),
+            values: vec![Literal::Int(2), Literal::Int(8_999_999_999_999_999)],
+        };
+        let key = |c: &str, descending| SortKey {
+            column: c.into(),
+            descending,
+        };
+        let q = RemoteQuery {
+            columns: Some(vec!["n".into()]),
+            filter: vec![compare("m", 7), compare("m", 1 << 31), one_of("m"), one_of("n")],
+            sort: vec![key("x", true), key("m", false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            "SELECT `n` FROM t WHERE `m` < 7 AND `m` < toDecimal256(2147483648, 0) AND (`m` = 2 OR `m` = \
+             toDecimal256(8999999999999999, 0)) AND `n` IN (2, 8999999999999999) ORDER BY isNaN(`x`) DESC \
+             NULLS LAST, `x` DESC NULLS LAST, `m` ASC NULLS FIRST"
+        );
+        let agg = |name: &str, function: AggFn| Aggregate {
+            name: name.into(),
+            function,
+        };
+        let square = RowExpr::Mul(
+            Box::new(RowExpr::Column("n".into())),
+            Box::new(RowExpr::Column("n".into())),
+        );
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![
+                    agg("hi", AggFn::Max("x".into())),
+                    agg("s", AggFn::Sum("n".into())),
+                    agg("p", AggFn::Row(ListFn::Sum, square)),
+                ],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            "SELECT CASE WHEN max(isNaN(`x`)) = 1 THEN nan ELSE max(`x`) END AS `hi`, sum(CAST(`n` AS \
+             Nullable(Decimal(38, 0)))) AS `s`, sum(CAST(`n` AS Nullable(Float64)) * CAST(`n` AS \
+             Nullable(Float64))) AS `p` FROM t HAVING count(*) > 0"
+        );
+        // the model's own sums (DirectQuery) are the 64-bit ones, or the bound past them
+        q.wide_sums = false;
+        let sql = select(&q, "t", &columns, &[]).unwrap();
+        assert!(
+            sql.contains(
+                "nan ELSE max(`x`) END AS `hi`, CASE WHEN abs(sum(CAST(`n` AS Nullable(Float64)))) >= 9.2e18 \
+                 THEN CAST(9223372036854775807 AS Int64) ELSE CAST(sum(`n`) AS Nullable(Int64)) END AS `s`"
+            ),
+            "{sql}"
+        );
+        // (a product that wraps may leave a sum far from the bound)
+        assert!(
+            sql.contains(" OR abs(max(abs(CAST(`n` AS Nullable(Float64)) * "),
+            "{sql}"
+        );
+    }
+
     #[test]
     fn groups_joins_and_rounding() {
         let agg = |name: &str, function: AggFn| Aggregate {
@@ -376,8 +568,8 @@ mod tests {
         let c = vec![col("CID", RemoteType::Int32), col("NAME", RemoteType::Text)];
         assert_eq!(
             select(&q, "`s`.`t`", &cols(), &[("`s`.`c`".into(), c)]).unwrap(),
-            "SELECT `CNAME`, CAST(sum(`ID`) AS Int64) AS `s`, sum(`AMOUNT`) AS `a`, count(`ID`) AS `n`, \
-             count(*) AS `r` FROM `s`.`t` LEFT JOIN (SELECT `CID` AS `bicraft_join0_key0`, `NAME` AS \
+            "SELECT `CNAME`, CAST(sum(`ID`) AS Nullable(Int64)) AS `s`, sum(`AMOUNT` * toDecimal256(1, 0)) AS `a`, CAST(count(`ID`) AS \
+             Int64) AS `n`, CAST(count(*) AS Int64) AS `r` FROM `s`.`t` LEFT JOIN (SELECT `CID` AS `bicraft_join0_key0`, `NAME` AS \
              `CNAME` FROM `s`.`c` WHERE `CID` IS NOT NULL) AS `bicraft_join0` ON `ID` = \
              `bicraft_join0_key0` GROUP BY `CNAME`"
         );
@@ -399,8 +591,8 @@ mod tests {
         // DAX's Currency rounding: the rounded double's whole number of ten-thousandths, cast
         // to `Int64`, by the exact `Decimal128` 0.0001, never by the `Float64` literal `0.0001`
         let sql = select(&round, "t", &cols(), &[]).unwrap();
-        let units = "CAST(CAST((`AMOUNT`) * 10000 AS Int64) AS Float64)";
-        let tail = " AS Int64) * toDecimal128('0.0001', 4))";
+        let units = "CAST(CAST((`AMOUNT`) * 10000 AS Nullable(Int64)) AS Nullable(Float64))";
+        let tail = " AS Nullable(Int64)) * toDecimal128('0.0001', 4))";
         assert!(sql.contains(&format!("floor(abs({units}))")), "{sql}");
         assert!(sql.contains(tail), "{sql}");
         assert!(!sql.contains("* 0.0001"), "{sql}");

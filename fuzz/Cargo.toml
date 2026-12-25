@@ -335,6 +335,34 @@ doc = false
 bench = false
 
 [[bin]]
+name = "zip_read"
+path = "fuzz_targets/zip_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xls_read"
+path = "fuzz_targets/xls_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xlsb_read"
+path = "fuzz_targets/xlsb_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ods_read"
+path = "fuzz_targets/ods_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "xpress8_decompress"
 path = "fuzz_targets/xpress8_decompress.rs"
 test = false

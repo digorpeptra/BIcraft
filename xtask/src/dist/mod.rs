@@ -21,13 +21,15 @@ use std::process::Command;
 use archive::Entry;
 
 const USAGE: &str = "\
-usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [--no-smoke] [--webui DIR]
+usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [--no-smoke] [--any-glibc] [--webui DIR]
 
   --out DIR      output folder (default: $BICRAFT_DIST_DIR, else ~/bicraft-dist)
   --only T       build and package one target (default: windows and linux on Windows, the
                  host's own elsewhere; macos is the Mac's own architecture, arm64 or x64)
   --no-build     package the release binaries already built
   --no-smoke     skip the checks run from the extracted archives
+  --any-glibc    Linux: accept programs that need a newer glibc than the documented one (a build
+                 for this machine on a recent distribution; the archive's README says which)
   --webui DIR    the browser app bundle to embed (default: built by `cargo xtask webui`;
                  docs/webui.md). Release binaries always embed it: a binary without it fails.
 ";
@@ -140,6 +142,8 @@ struct Opts {
     only: Option<Target>,
     build: bool,
     smoke: bool,
+    /// Linux programs may need a newer glibc than [`GLIBC`].
+    any_glibc: bool,
     /// The browser app bundle (`cargo xtask webui` output) to embed.
     webui: Option<PathBuf>,
 }
@@ -150,6 +154,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         only: None,
         build: true,
         smoke: true,
+        any_glibc: false,
         webui: None,
     };
     let mut it = args.iter();
@@ -166,6 +171,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--no-build" => o.build = false,
             "--no-smoke" => o.smoke = false,
+            "--any-glibc" => o.any_glibc = true,
             "--webui" => o.webui = Some(PathBuf::from(it.next().ok_or("--webui needs a folder")?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("dist: unknown argument `{other}`\n\n{USAGE}")),
@@ -264,7 +270,10 @@ fn cli_version(meta: &serde_json::Value) -> Result<String, String> {
 fn in_wsl(opts: &Opts, out: &Path) -> Result<(), String> {
     let repo = super::wsl::to_wsl_path(&super::root().to_string_lossy())?;
     let out = super::wsl::to_wsl_path(&out.to_string_lossy())?;
+    // WSL's Ubuntu is often newer than the release's: this archive is for local use
+    // (docs/releasing.md), its README says the glibc it needs
     let mut args = vec!["dist".to_owned(), "--only".into(), "linux".into()];
+    args.push("--any-glibc".into());
     args.extend(["--out".to_owned(), out]);
     if !opts.build {
         args.push("--no-build".into());
@@ -367,6 +376,9 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
         }
         Target::Linux => {
             let floor = glibc_floor(&cli).max(glibc_floor(&app));
+            if !opts.any_glibc {
+                glibc_within(floor)?;
+            }
             let libc = match floor {
                 Some((maj, min)) => {
                     eprintln!("dist: the binaries need glibc >= {maj}.{min} (their symbol versions)");
@@ -734,7 +746,28 @@ pub(crate) const BUNDLED_LICENSES: &[(&str, &str)] = &[
     ("crates/lucide/vendor/SOURCE.txt", "licenses/lucide/SOURCE.txt"),
     // the C library under TLS and signatures (crate aws-lc-sys), compiled into the programs
     ("crates/http/LICENSE-aws-lc", "licenses/aws-lc/LICENSE"),
+    // the C library that allocates the Linux programs' memory (crate libmimalloc-sys)
+    (
+        "apps/bicraft-cli/LICENSE-MIT-mimalloc",
+        "licenses/mimalloc/LICENSE-MIT-mimalloc",
+    ),
 ];
+
+/// The oldest glibc the Linux release runs on, as documented (docs/desktop.md, "What each
+/// distribution needs"): that of Ubuntu 22.04, which release.yml builds on.
+const GLIBC: (u32, u32) = (2, 35);
+
+/// Err when programs whose [`glibc_floor`] is `floor` need a newer glibc than [`GLIBC`].
+fn glibc_within(floor: Option<(u32, u32)>) -> Result<(), String> {
+    match floor {
+        Some((maj, min)) if (maj, min) > GLIBC => Err(format!(
+            "dist: the programs need glibc {maj}.{min}, newer than the documented {}.{}: build on Ubuntu \
+             22.04 as the release does, or pass --any-glibc for an archive of your own (docs/releasing.md)",
+            GLIBC.0, GLIBC.1
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Highest `GLIBC_x.y` symbol version named in an ELF binary: the oldest glibc it runs on.
 /// A scan of the version strings (`.dynstr`), so an upper bound when some are weak references.
@@ -1106,6 +1139,23 @@ Icon={APP_ID}
         assert_eq!(glibc_floor(b"no versions"), None);
         assert_eq!(glibc_floor(b"GLIBC_"), None);
         assert_eq!(glibc_floor(b"xGLIBC_2."), None);
+    }
+
+    /// A release asking for a newer glibc than the documented one is refused, and the
+    /// documentation gives the number the check goes by.
+    #[test]
+    fn the_programs_need_no_newer_glibc_than_documented() {
+        let floor = |v: &str| glibc_floor(format!("\0GLIBC_2.2.5\0GLIBC_{v}\0").as_bytes());
+        let (maj, min) = GLIBC;
+        assert!(glibc_within(floor(&format!("{maj}.{min}"))).is_ok());
+        // 2.4 is older than 2.35, whatever the order of the texts
+        assert!(glibc_within(floor(&format!("{maj}.4"))).is_ok());
+        let e = glibc_within(floor(&format!("{maj}.{}", min + 1))).unwrap_err();
+        assert!(e.contains(&format!("{maj}.{}", min + 1)), "{e}");
+        for doc in ["docs/desktop.md", "docs/releasing.md"] {
+            let text = std::fs::read_to_string(crate::root().join(doc)).unwrap();
+            assert!(text.contains(&format!("glibc {maj}.{min} or later")), "{doc}");
+        }
     }
 
     #[test]

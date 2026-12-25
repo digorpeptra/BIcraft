@@ -16,8 +16,10 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use super::ast::{Expr, Handler, ListItem};
+use super::coltypes::items as list_items;
 use super::parser::parse;
 use super::steps::{self, Steps};
+use super::transform_parse::{ident, text};
 use super::value::Value;
 use crate::Limits;
 
@@ -229,45 +231,17 @@ struct Walk<'a> {
     hops: Vec<Hop>,
 }
 
-fn ident(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Ident(n) => Some(n),
-        _ => None,
-    }
-}
-
-fn text(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Const(Value::Text(t)) => Some(t.to_string()),
-        _ => None,
-    }
-}
-
-/// The items of a list literal.
-fn list(e: &Expr) -> Option<Vec<&Expr>> {
-    match e {
-        Expr::List(items) => items
-            .iter()
-            .map(|i| match i {
-                ListItem::One(x) => Some(x),
-                ListItem::Range(..) => None,
-            })
-            .collect(),
-        _ => None,
-    }
-}
-
 fn texts(e: &Expr) -> Option<Vec<String>> {
-    list(e)?.into_iter().map(text).collect()
+    list_items(e)?.into_iter().map(text).collect()
 }
 
 /// `{{"a", …}, {"b", …}}` or `{"a", …}`: the first text of each pair.
 fn pairs(e: &Expr) -> Vec<Vec<&Expr>> {
-    let Some(items) = list(e) else {
+    let Some(items) = list_items(e) else {
         return Vec::new();
     };
     if items.iter().all(|i| matches!(i, Expr::List(_))) {
-        items.into_iter().filter_map(list).collect()
+        items.into_iter().filter_map(list_items).collect()
     } else {
         vec![items]
     }
@@ -539,7 +513,7 @@ impl Walk<'_> {
         let mut pending = pending;
         match f {
             "Table.Combine" => {
-                let parts: Vec<String> = list(first)
+                let parts: Vec<String> = list_items(first)
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(ident)

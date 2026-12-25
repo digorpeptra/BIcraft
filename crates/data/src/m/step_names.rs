@@ -6,7 +6,7 @@
 //! (the actions that ask values in a dialog, most added columns). A step name is only a name.
 
 use super::transform::Transform;
-use super::transform_more::{ColumnOp, More, Stat};
+use super::transform_more::{Arithmetic, ColumnOp, More, Stat};
 
 /// The language of the step names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,6 +72,9 @@ fn inserted(name: &str) -> String {
 
 fn french_more(m: &More) -> String {
     match m {
+        More::CountRows => "Lignes comptées".into(),
+        More::ToList(column) => column.clone(),
+        More::SplitLength { .. } => "Colonne fractionnée par position".into(),
         More::RemoveTopRows(_) => "Premières lignes supprimées".into(),
         More::RemoveBottomRows(_) => "Dernières lignes supprimées".into(),
         More::KeepTopRows(_) => "Premières lignes conservées".into(),
@@ -103,6 +106,18 @@ fn french_more(m: &More) -> String {
         More::ColumnOp { op, add: true, .. } => inserted(column_op(op)),
         More::Statistics { stat, add: false, .. } => stat_step(*stat).into(),
         More::Statistics { stat, add: true, .. } => inserted(stat_step(*stat)),
+        More::ColumnArithmetic { op, .. } => match op {
+            Arithmetic::Add => "Addition insérée",
+            Arithmetic::Multiply => "Multiplication insérée",
+            Arithmetic::Subtract => "Soustraction insérée",
+            Arithmetic::Divide => "Division insérée",
+            Arithmetic::IntegerDivide => "Division entière insérée",
+            Arithmetic::Modulo => "Modulo inséré",
+            Arithmetic::Percentage => "Pourcentage inséré",
+            Arithmetic::PercentOf => "Pourcentage de inséré",
+        }
+        .into(),
+        More::InvokeFunction { .. } => "Fonction personnalisée appelée".into(),
     }
 }
 

@@ -14,6 +14,14 @@ pub(super) fn to_f64(n: i64) -> f64 {
     n as f64 / SCALE
 }
 
+/// The place of a Currency value among numbers: its nearest double, then what tells apart those that
+/// share it (0 for most: a double holds the others apart).
+pub(super) fn place(n: i64) -> super::whole::Place {
+    let x = to_f64(n);
+    let near = from_scaled(x * SCALE).unwrap_or(n);
+    (x, n.saturating_sub(near))
+}
+
 /// A result already expressed in 1/10 000 units (`n as f64 * r`), rounded half away from zero.
 /// `None` when it does not fit (the engine reports an overflow).
 pub(super) fn from_scaled(y: f64) -> Option<i64> {
@@ -69,6 +77,60 @@ pub(super) fn from_f64(x: f64) -> Option<i64> {
     Some(if negative { -v } else { v })
 }
 
+/// Why an operation on Currency has no result: DAX gives an error there, never a number or a blank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wrong {
+    /// The result does not fit a Currency.
+    TooLarge,
+    /// A Currency divided by 0 or by a blank.
+    ByZero,
+}
+
+impl Wrong {
+    /// The error's text, the same from every evaluator.
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Wrong::TooLarge => "the result of a Currency operation is too large or too small",
+            Wrong::ByZero => "division by zero",
+        }
+    }
+}
+
+/// Up to this many units, a Currency value converted to a double and back is itself, and so is a
+/// product or a quotient computed with doubles.
+const EXACT: i64 = 1 << 51;
+
+/// Whether a double stands for `n` units exactly.
+pub(super) fn is_small(n: i64) -> bool {
+    n.unsigned_abs() < EXACT.unsigned_abs()
+}
+
+/// `x` as a whole number an exact product or quotient can use.
+fn whole_factor(x: f64) -> Option<i128> {
+    (x.fract() == 0.0 && x.abs() < 9.2e18).then_some(x as i128)
+}
+
+/// `n` units times `x`, rounded half away from zero; exact when `x` has no fraction.
+pub(super) fn times(n: i64, x: f64) -> Option<i64> {
+    let y = n as f64 * x;
+    if !(is_small(n) && y.abs() < EXACT as f64)
+        && let Some(x) = whole_factor(x)
+    {
+        return i64::try_from(i128::from(n).checked_mul(x)?).ok();
+    }
+    from_scaled(y)
+}
+
+/// `n` units divided by `x` (not 0), rounded half away from zero; exact when `x` has no fraction.
+pub(super) fn over(n: i64, x: f64) -> Option<i64> {
+    if !is_small(n)
+        && let Some(x) = whole_factor(x)
+    {
+        return div_round(i128::from(n), x);
+    }
+    from_scaled(n as f64 / x)
+}
+
 /// `a / b` on integers, rounded half away from zero (`None` when `b` is 0 or it overflows).
 pub(super) fn div_round(a: i128, b: i128) -> Option<i64> {
     let (q, r) = (a.checked_div(b)?, a.checked_rem(b)?);
@@ -79,11 +141,6 @@ pub(super) fn div_round(a: i128, b: i128) -> Option<i64> {
         q
     };
     i64::try_from(q).ok()
-}
-
-/// Rounds a number to 4 decimals the way a Currency result is (for code paths that keep doubles).
-pub(super) fn round4(x: f64) -> f64 {
-    from_f64(x).map_or(x, to_f64)
 }
 
 /// The static type of a number, as far as Currency rules care.
@@ -108,36 +165,71 @@ impl Kind {
     }
 }
 
+/// A side of an operation: a number of a type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Side {
+    /// A whole number a double holds.
+    Int(f64),
+    /// Any whole number.
+    Whole(i64),
+    Real(f64),
+    /// Units.
+    Currency(i64),
+}
+
+impl Side {
+    /// A plain number whose value alone is known ([`Kind::of_value`]).
+    pub(super) fn of_value(x: f64) -> Side {
+        match Kind::of_value(x) {
+            Kind::Int => Side::Int(x),
+            _ => Side::Real(x),
+        }
+    }
+
+    pub(super) fn is_zero(self) -> bool {
+        match self {
+            Side::Int(x) | Side::Real(x) => x == 0.0,
+            Side::Whole(n) | Side::Currency(n) => n == 0,
+        }
+    }
+
+    /// Its units, when it is added to a Currency as one.
+    fn units(self) -> Option<i64> {
+        match self {
+            Side::Int(x) => from_f64(x),
+            Side::Whole(n) => n.checked_mul(10_000),
+            Side::Currency(n) => Some(n),
+            Side::Real(_) => None,
+        }
+    }
+}
+
 /// The result of `a op b` when it is Currency, in 1/10 000 units; `None` when the result is
-/// not Currency (the caller computes it with doubles). `Some(None)`: Currency overflow.
+/// not Currency (the caller computes it with doubles).
 ///
 /// Engine rules (Power BI Desktop 2.158): `+`/`-` give Currency for Currency with Currency or
 /// with a whole number, a double for Currency with a double; `*` gives Currency for Currency with
 /// a whole number or a double, a double for Currency × Currency; `/` gives Currency for Currency
 /// divided by a whole number or a double, a double otherwise (`x / Currency`); `^` gives a double.
-/// The caller handles blanks and division by zero first.
-pub(super) fn binary(op: char, a: f64, ka: Kind, b: f64, kb: Kind) -> Option<Option<i64>> {
-    use Kind::{Currency, Int, Real};
-    let scaled = |x: f64, k: Kind| match k {
-        Currency | Int => from_f64(x),
-        Real => None,
-    };
-    match (op, ka, kb) {
-        ('+' | '-', Currency, Currency | Int) | ('+' | '-', Int, Currency) => {
-            let (Some(x), Some(y)) = (scaled(a, ka), scaled(b, kb)) else {
-                return Some(None);
-            };
-            Some(if op == '+' {
-                x.checked_add(y)
-            } else {
-                x.checked_sub(y)
+/// The caller handles blanks first.
+pub(super) fn binary(op: char, a: Side, b: Side) -> Option<Result<i64, Wrong>> {
+    use Side::{Currency, Int, Real, Whole};
+    let r = match (op, a, b) {
+        ('+' | '-', Currency(_), Currency(_) | Int(_) | Whole(_))
+        | ('+' | '-', Int(_) | Whole(_), Currency(_)) => {
+            a.units().zip(b.units()).and_then(|(x, y)| match op {
+                '+' => x.checked_add(y),
+                _ => x.checked_sub(y),
             })
         }
-        ('*', Currency, Int | Real) => Some(from_f64(a).and_then(|x| from_scaled(x as f64 * b))),
-        ('*', Int | Real, Currency) => Some(from_f64(b).and_then(|y| from_scaled(a * y as f64))),
-        ('/', Currency, Int | Real) => Some(from_f64(a).and_then(|x| from_scaled(x as f64 / b))),
-        _ => None,
-    }
+        ('*', Currency(n), Int(x) | Real(x)) | ('*', Int(x) | Real(x), Currency(n)) => times(n, x),
+        ('*', Currency(n), Whole(x)) | ('*', Whole(x), Currency(n)) => n.checked_mul(x),
+        ('/', Currency(_), b) if b.is_zero() => return Some(Err(Wrong::ByZero)),
+        ('/', Currency(n), Int(x) | Real(x)) => over(n, x),
+        ('/', Currency(n), Whole(x)) => div_round(i128::from(n), i128::from(x)),
+        _ => return None,
+    };
+    Some(r.ok_or(Wrong::TooLarge))
 }
 
 /// The kind of `a op b` (for the fast path, which types its expression tree statically).
@@ -194,12 +286,18 @@ mod tests {
         assert_eq!(div_round(-25, 10), Some(-3));
         assert_eq!(div_round(7, 0), None);
         assert_eq!(div_round(i128::MAX, 1), None);
-        assert_eq!(round4(61.403_125), 61.4031);
+        assert_eq!(from_f64(61.403_125), Some(614_031));
     }
 
     #[test]
     fn binary_follows_the_engine() {
         use Kind::{Currency as C, Int as I, Real as R};
+        let side = |x: f64, k: Kind| match k {
+            C => Side::Currency(from_f64(x).unwrap()),
+            I => Side::Int(x),
+            R => Side::Real(x),
+        };
+        let binary = |op, a, ka, b, kb| super::binary(op, side(a, ka), side(b, kb)).map(Result::ok);
         // Values and types the engine returned (see docs/formats/dax-functions.md).
         assert_eq!(binary('/', 10.0, C, 3.0, I), Some(Some(33_333)));
         assert_eq!(binary('/', 10.0, C, 3.3, R), Some(Some(30_303)));
@@ -230,6 +328,7 @@ mod tests {
         assert_eq!(binary('/', -2.5, C, 10_000.0, I), Some(Some(-3)));
         // Overflow.
         assert_eq!(binary('*', 900_000_000_000_000.0, C, 100.0, R), Some(None));
+        assert_eq!(binary('/', 1.0, C, 0.0, R), Some(None));
         assert_eq!(binary_kind('/', C, I), C);
         assert_eq!(binary_kind('/', I, I), R);
         assert_eq!(binary_kind('+', I, I), I);
@@ -237,5 +336,28 @@ mod tests {
         assert_eq!(binary_kind('*', C, C), R);
         assert_eq!(Kind::of_value(3.0), I);
         assert_eq!(Kind::of_value(0.5), R);
+    }
+
+    /// To the last unit a Currency holds, where a double no longer tells two of them apart.
+    #[test]
+    fn the_largest_values_are_exact() {
+        let c = Side::Currency;
+        for most in [i64::MAX, i64::MIN] {
+            for op in ['+', '-'] {
+                assert_eq!(binary(op, c(most), Side::Int(0.0)), Some(Ok(most)));
+            }
+            for op in ['*', '/'] {
+                assert_eq!(binary(op, c(most), Side::Int(1.0)), Some(Ok(most)));
+                assert_eq!(binary(op, c(most), Side::Whole(1)), Some(Ok(most)));
+            }
+            for other in [Side::Int(2.0), Side::Real(2.0), Side::Real(1.5), Side::Whole(2)] {
+                assert_eq!(binary('*', c(most), other), Some(Err(Wrong::TooLarge)));
+            }
+        }
+        assert_eq!(binary('/', c(1), Side::Whole(0)), Some(Err(Wrong::ByZero)));
+        assert_eq!(
+            binary('+', c(1), Side::Whole(i64::MAX)),
+            Some(Err(Wrong::TooLarge))
+        );
     }
 }

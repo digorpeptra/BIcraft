@@ -94,7 +94,7 @@ come with an icon and a word** (never colour alone):
 | `err` | `#cf3434` | `#ff6b6b` | invalid measure, refused action, offline |
 | `err_soft` / `err_text` | `#fde7e9` / `#a4262c` | `#ff6b6b` α 33 / `#ff8a8a` | the error bar above the page (6.2:1) |
 | `warn` | `#a94f07` | `#f59e4b` | warnings; deliberately redder than the accent (hue 25° vs 39°) so a warning never reads as "selected" |
-| `ok` | `#157a6e` | `#3cc2b0` | valid model, accepted command (`✓`) |
+| `ok` | `#147065` | `#4bd0bd` | valid model, accepted command (`✓`) |
 | `live` | `#1f9e8f` | `#1f9e8f` | connection dot "live" (the logo teal; a dot, not text) |
 
 The model diagram's palette (`Pal` in `model_view.rs`, today the viewer's blue-accented colours)
@@ -377,6 +377,32 @@ Pill states (header and status bar):
 | connection: connecting / live / offline · retrying in N s | dot `warn` / `live` / `err` |
 | role: reader / editor | neutral; editor with an `accent` dot |
 | newer snapshot version | `warn` dot, tooltip with the version |
+
+### Every surface
+
+`crates/ui/src/tests/every_surface_ui_tests.rs` opens what the app can show and measures it at the
+smallest window (640 × 420), at 1920 × 1080 and on a full HD screen at 150 %: the window each command of the registry opens and its
+form, the dialogs listed in `dialog_footer_ui_tests.rs`, the views, the panes, the File view, the
+Options pages, the ribbon's tabs with their menus, and the drop-downs of all these but the
+dialogs. It fails on a text cut or drawn over another, a control outside its window, a contrast under
+4.5:1 (texts) or 3:1 (fields, lists, check boxes), a control without a name, a dialog Escape does
+not close and a dialog's body no key scrolls. A new command, ribbon menu, File page or Options page
+is looked at by itself; a dialog no command opens is added to `dialogs()`. What is known and stays is in
+the test's `KNOWN`, with its reason. `BICRAFT_SURFACES=Options BICRAFT_SURFACES_DIR=DIR` draws
+the surfaces of that name, `BICRAFT_SURFACES_LANG=de` those of one language in the nightly tests, and
+`BICRAFT_SURFACES_FONT=FILE#INDEX` draws Japanese and Chinese with a font
+of the machine in place of the stand-in letter the measures use.
+
+The shared parts that make it hold, in `widgets.rs`:
+
+| Part | Use |
+|---|---|
+| `dialog_width` | a dialog's width, or what the window has; never `ui.set_width` |
+| `dialog_body` | also scrolls sideways in a window under 900 points, and by Page Up and Page Down |
+| `page_keys` | the same keys for another list that scrolls in a dialog |
+| `menu_body` | a menu's items, scrolled in a low window |
+| `pane_foot` | the buttons under a pane's list: at most half of a low pane |
+| `strip` | one row of tabs or buttons, scrolled sideways when it is wider than its place |
 
 ## 8. Light, dark and high contrast
 

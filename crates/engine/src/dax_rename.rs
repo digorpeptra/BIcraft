@@ -298,18 +298,26 @@ pub(crate) fn model_sites(m: &SemanticModel) -> Vec<DaxSite> {
                 text,
             ));
         }
-        for (key, kind) in [
+        let group = |keys: &[&'static str]| -> Vec<Seg> {
+            std::iter::once("calculationGroup")
+                .chain(keys.iter().copied())
+                .map(Seg::Key)
+                .collect()
+        };
+        let (several, none) = ("multipleOrEmptySelectionExpression", "noSelectionExpression");
+        let format = "formatStringDefinition";
+        for (path, kind) in [
             (
-                "multipleOrEmptySelectionExpression",
+                group(&[several, "expression"]),
                 "multiple or empty selection expression",
             ),
-            ("noSelectionExpression", "no selection expression"),
+            (
+                group(&[several, format, "expression"]),
+                "multiple or empty selection format string",
+            ),
+            (group(&[none, "expression"]), "no selection expression"),
+            (group(&[none, format, "expression"]), "no selection format string"),
         ] {
-            let path = vec![
-                Seg::Key("calculationGroup"),
-                Seg::Key(key),
-                Seg::Key("expression"),
-            ];
             if let Some(text) = get_path(&t.extra, &path).and_then(expression_text) {
                 out.push(site(
                     Loc::TableExtra(ti, path),

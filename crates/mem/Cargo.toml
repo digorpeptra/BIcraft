@@ -11,5 +11,11 @@ exclude.workspace = true
 
 [dependencies]
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# The process' memory, which Linux gives as a file: safe wrappers over GetProcessMemoryInfo and
+# task_info, on windows-sys and libc, which the tree already has. MIT OR Apache-2.0;
+# THIRD_PARTY_NOTICES.md.
+memory-stats = "1.2"
+
 [lints]
 workspace = true

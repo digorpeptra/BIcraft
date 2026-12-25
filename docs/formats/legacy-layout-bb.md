@@ -94,6 +94,7 @@ is not converted (the engine reports it as dropped).
 | Legacy | PBIR | Source |
 |---|---|---|
 | `config.layouts` id 0 `position` (the container's own `x`, `y`, `z`, `width`, `height`, `tabOrder` when it has none) | `position` (integral numbers without fraction); when both exist and differ Desktop takes the layout's | LO-all, LX-x3 |
+| anything else in the layout of id 0 or in its `position` | unmapped (kept, put back after an edit) | own rule, G480 |
 | `config.name` | `name` | LO-all |
 | `config.layouts` id 1 `position` | `mobile.json` `position`; Desktop writes no phone formatting (`singleVisual.mobileObjects`, `mobileVcObjects` dropped) | LO-mobile |
 | `singleVisual.visualType` | `visual.visualType` | LO-all |

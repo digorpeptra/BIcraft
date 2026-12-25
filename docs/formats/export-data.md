@@ -283,8 +283,58 @@ the list holds either way.
 `visual.export_data` writes CSV this way (`bicraft_locale::vb::format_ungrouped`); an
 aggregation of a column (Sum, Average, Min, Max…) takes the column's format string, counts take
 none (BIcraft's reading: the observed aggregated column had no format string). XLSX keeps typed
-cells (numbers, dates as serial numbers): Desktop wrote no XLSX file to compare. The underlying
+cells ([below](#xlsx-read-by-other-programs-2026-12-24)): Desktop wrote no XLSX file to compare. The underlying
 export and the `Applied filters:` row of an XLSX file could not be compared either.
+
+BIcraft also writes a `'` before a column's name that starts with one of the four signs, a measure's text,
+and a text whose sign comes after tabs or line breaks (2026-12-24): LibreOffice 24.2 ran a measure named
+`=Head` and a measure's `=1` as formulas. `query.export` writes its texts, names and empty texts the same way.
+Whether Desktop guards these was not observed. A table copied in the app (a visual's cells, the Data view, a command's
+answer) has the `'` too, but not a signed amount, nor one cell copied alone.
+
+## Exported as shown (G646, 2026-12-24)
+
+One visual gives its values through its drawing (the app, the PNG and PDF files, the copied cells), `visual.rows`, the HTML
+viewer and the files of `visual.export_data`. They were compared on random reports
+(`crates/engine/src/export_agree_tests.rs`; the viewer in `viewer_templates_tests.rs`). The rules, BIcraft's own where
+Desktop was not observed:
+
+| | Rule |
+|---|---|
+| Rows | the visual's, in its order. A visual with visual calculations, "Show value as", an axis sorted by a value over several fields, or items with no data is evaluated as itself (its rows, columns and legend are what those read), any other as a table of its fields. Where the axis' order cannot be computed (too many rows), the rows come in the order of their own values, with a warning |
+| Columns | those shown, under the names shown (a rename, a translated caption, `%GT Sum of X`); a field the visual hides, as a visual calculation's input can be, is left out |
+| Format of a number | the field's own in the visual (Data format, a percentage of a total), else the value's dynamic one, else the measure's or column's, a hierarchy level's included |
+| Named number formats | `Currency`, `Fixed`, `Standard` and `Percent` are drawn as `FORMAT` writes them (they were drawn as if there were no format) |
+| Commas after the last decimal (`#,0.0,"K"`) | divide by 1,000, as in the drawing; DAX's `FORMAT` ignores them |
+| Rounding | the drawing's: half away from zero on the number's shortest decimal form (128102.85, reached by a product just under it, is `128102.8`), where `FORMAT` rounds its first 15 digits. A format string the drawing leaves to `FORMAT` (scientific, literal text, a section of its own) rounds as `FORMAT` in both |
+| `#,0.###` of 18 | `18`; `FORMAT` gives `18.`. In a workbook the reader's program writes its own point |
+| A section for zero (`+0.0;-0.0;none`) | drawn too |
+| A text that reads as a date (`FORMAT(…, "yyyy-mm-dd")`) | text everywhere, when all the measure's values are texts |
+| A number without a format string | drawn with two decimals at most, exported exactly |
+| Cuts | the CSV file's rows, the workbook's rows, a matrix's 150,000 values and 16,384 columns, 1,000 columns: each with a warning. A copy of more than 20,000 cells says how many it leaves out |
+
+## XLSX read by other programs (2026-12-24)
+
+Sources: ECMA-376 Part 1 (§18.3.1.4 cells, §18.8.30 number formats, §22.9.2.19 escaped characters), Microsoft Support's
+"Excel specifications and limits", and a synthetic report exported by BIcraft, read by LibreOffice 24.2, openpyxl 3.1.5
+and pandas 3.0.5. Excel itself was not tried. The rules are BIcraft's own.
+
+| In the report | In the cell | Why |
+|---|---|---|
+| A number with a format string | the number, with that format (`0.0%`, `$#,0.00;($#,0.00)`, `#,0.00" €"`); a dynamic format string per value | it was shown as `0.1234`. `bicraft_locale::cellformat` translates the string: words quoted, `Currency` with the culture's symbol |
+| A date or a time with a format string | the serial number, with that format; minutes written `n` become `m` | dates were always shown as the reader's short date |
+| A format a spreadsheet has no token for (quarter, week, day of the year, a fourth section) | the default format | |
+| A time of day (a column whose dates are all 1899-12-30) | a fraction of a day, shown as a time | it was shown as a day of 1899 |
+| A date before 1900-03-01 | text, `1850-07-04 06:30:00` | Excel has no day before 1900 and counts a 29 February 1900; openpyxl read 1 January 1900 as 2 January |
+| A whole number of more than 15 significant digits | text, every digit | a cell's number is a double: LibreOffice showed `9.007199254741E+015` |
+| A measure that gives a date | a date | it was text, as the measure's column has no type |
+| A text such as `_x0041_` | `_x005F_x0041_` | it stands for `A` in a workbook: LibreOffice read it so. openpyxl gives it back as written |
+| A text of more than 32,767 characters | its beginning and `…`, with a warning | a cell's limit |
+| A text that starts with `=` | the text | a string cell is never run |
+
+Columns are as wide as what they show, 60 characters at most: dates were `###` in LibreOffice. A matrix
+in its current layout has its columns in the matrix's order (they came as the rows met them), its
+column labels in their formats, and at most a worksheet's 16,384 columns, with a warning.
 
 ## Export to PDF
 

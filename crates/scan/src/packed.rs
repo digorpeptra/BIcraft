@@ -3,9 +3,16 @@
 //! the column's code. Scans unpack a block of rows at a time ([`Col::block`]); nothing holds one
 //! code per row.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use crate::idtable::IdTable;
 use crate::lazy::Lazy;
+use crate::wide::{wide, wide_or, wide_within};
+
+/// Rows of a block are read alone, each out of its word, where they are at most one in this many;
+/// where they are more, unpacking them all costs less.
+pub(crate) const ALONE: usize = 12;
 
 /// Rows of one zone of a segment's zone map ([`Packed::zones`]): one morsel.
 pub const ZONE_ROWS: usize = super::MORSEL;
@@ -63,20 +70,20 @@ impl Ids {
             Ids::Bits { width, base, words } => {
                 let (base, words) = (*base, words.as_slice());
                 match width {
-                    1 => unpack::<1>(words, base, from, out),
-                    2 => unpack::<2>(words, base, from, out),
-                    3 => unpack::<3>(words, base, from, out),
-                    4 => unpack::<4>(words, base, from, out),
-                    5 => unpack::<5>(words, base, from, out),
-                    6 => unpack::<6>(words, base, from, out),
-                    7 => unpack::<7>(words, base, from, out),
-                    8 => unpack::<8>(words, base, from, out),
-                    9 => unpack::<9>(words, base, from, out),
-                    10 => unpack::<10>(words, base, from, out),
-                    12 => unpack::<12>(words, base, from, out),
-                    16 => unpack::<16>(words, base, from, out),
-                    21 => unpack::<21>(words, base, from, out),
-                    32 => unpack::<32>(words, base, from, out),
+                    1 => unpack::<1, 64>(words, base, from, out),
+                    2 => unpack::<2, 32>(words, base, from, out),
+                    3 => unpack::<3, 21>(words, base, from, out),
+                    4 => unpack::<4, 16>(words, base, from, out),
+                    5 => unpack::<5, 12>(words, base, from, out),
+                    6 => unpack::<6, 10>(words, base, from, out),
+                    7 => unpack::<7, 9>(words, base, from, out),
+                    8 => unpack::<8, 8>(words, base, from, out),
+                    9 => unpack::<9, 7>(words, base, from, out),
+                    10 => unpack::<10, 6>(words, base, from, out),
+                    12 => unpack::<12, 5>(words, base, from, out),
+                    16 => unpack::<16, 4>(words, base, from, out),
+                    21 => unpack::<21, 3>(words, base, from, out),
+                    32 => unpack::<32, 2>(words, base, from, out),
                     _ => Self::fill_any(*width, base, words, from, out),
                 }
             }
@@ -148,49 +155,140 @@ impl Ids {
     }
 }
 
-/// `W`-bit ids `from..from + out.len()` (`64 / W` per word, low bits first): whole words at a
-/// time, the field loop unrolled for the width.
-#[inline]
-fn unpack<const W: usize>(words: &[u64], base: u32, from: usize, out: &mut [u32]) {
-    let per = 64 / W;
-    let mask: u64 = if W >= 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << W) - 1
-    };
-    let mut done = 0usize;
-    let mut pos = from;
+/// The `PER` ids of `W` bits a word holds (low bits first), each `base` more than its field.
+#[inline(always)]
+fn fields<const W: usize, const PER: usize>(word: u64, base: u32, out: &mut [u32; PER]) {
+    let mask = u64::MAX >> (64 - W);
+    if W == 21 {
+        return each_field::<W, PER>(word, base, out);
+    }
+    // two at a time: a field in each half of a number, whose halves `base` is added to at once (the
+    // sums stay under 2^32: `unpack`)
+    let bases = u64::from(base) << 32 | u64::from(base);
+    let mut word = word;
+    let (pairs, last) = out.as_chunks_mut::<2>();
+    for pair in pairs {
+        let two = (word & mask) | ((word << (32 - W)) & (mask << 32));
+        let two = two.wrapping_add(bases);
+        *pair = [two as u32, (two >> 32) as u32];
+        word = word.checked_shr(2 * W as u32).unwrap_or(0);
+    }
+    for o in last {
+        *o = base.wrapping_add((word & mask) as u32);
+    }
+}
+
+/// [`fields`], one by one.
+#[inline(always)]
+fn each_field<const W: usize, const PER: usize>(word: u64, base: u32, out: &mut [u32; PER]) {
+    let mask = u64::MAX >> (64 - W);
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = base.wrapping_add(((word >> (i * W)) & mask) as u32);
+    }
+}
+
+/// [`fields`] written for vectors of 256 bits and more, whose lanes are shifted each by its own number of
+/// bits: the form the compiler makes the fewest instructions of, for each width (measured).
+#[inline(always)]
+fn fields_wide<const W: usize, const PER: usize>(word: u64, base: u32, out: &mut [u32; PER]) {
+    match W {
+        1 | 2 => {
+            // no field lies in both halves of the word
+            let halves = [word as u32, (word >> 32) as u32];
+            let mask = u32::MAX >> (32 - W);
+            for (i, o) in out.iter_mut().enumerate() {
+                let half = halves.get(i * W / 32).copied().unwrap_or(0);
+                *o = base.wrapping_add((half >> (i * W % 32)) & mask);
+            }
+        }
+        4 => {
+            // the low field of each byte and the high one, side by side as bytes, then widened
+            let low = (word & 0x0f0f_0f0f_0f0f_0f0f).to_le_bytes();
+            let high = ((word >> 4) & 0x0f0f_0f0f_0f0f_0f0f).to_le_bytes();
+            let mut both = [0u8; PER];
+            for (o, (l, h)) in both
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(low.into_iter().zip(high))
+            {
+                *o = [l, h];
+            }
+            for (o, b) in out.iter_mut().zip(both) {
+                *o = base.wrapping_add(u32::from(b));
+            }
+        }
+        9 | 12 => each_field::<W, PER>(word, base, out),
+        _ => fields::<W, PER>(word, base, out),
+    }
+}
+
+/// Whether an id of `W` bits past `base` may pass 32 bits, and wrap as [`Ids::get`]'s: the ids of 32 bits do
+/// where the segment's smallest is not 0. They are then read one field at a time ([`each_field`]).
+fn wraps<const W: usize>(base: u32) -> bool {
+    base > u32::MAX - (u64::MAX >> (64 - W)) as u32
+}
+
+/// The ids of whole words, on vectors of `bits` bits.
+#[inline(always)]
+fn unpack_words<const W: usize, const PER: usize>(
+    words: &[u64],
+    base: u32,
+    bits: usize,
+    out: &mut [[u32; PER]],
+) {
+    if wraps::<W>(base) {
+        for (chunk, word) in out.iter_mut().zip(words) {
+            each_field::<W, PER>(*word, base, chunk);
+        }
+        return;
+    }
+    for (chunk, word) in out.iter_mut().zip(words) {
+        match bits {
+            256.. => fields_wide::<W, PER>(*word, base, chunk),
+            _ => fields::<W, PER>(*word, base, chunk),
+        }
+    }
+}
+
+/// `W`-bit ids `from..from + out.len()` (`PER` = `64 / W` per word, low bits first): whole words at
+/// a time, the field loop unrolled for the width.
+fn unpack<const W: usize, const PER: usize>(words: &[u64], base: u32, from: usize, out: &mut [u32]) {
     // up to the next word boundary
-    while done < out.len() && !pos.is_multiple_of(per) {
-        let w = words.get(pos / per).copied().unwrap_or(0);
-        if let Some(o) = out.get_mut(done) {
-            *o = base.wrapping_add(((w >> ((pos % per) * W)) & mask) as u32);
-        }
-        done += 1;
-        pos += 1;
+    let head = (from.next_multiple_of(PER) - from).min(out.len());
+    let (first, rest) = out.split_at_mut_checked(head).unwrap_or_default();
+    Ids::fill_any(W as u8, base, words, from, first);
+    let words = words.get(from.div_ceil(PER)..).unwrap_or(&[]);
+    let (whole, last) = rest.as_chunks_mut::<PER>();
+    // (words missing in a malformed segment read as 0)
+    let missing = whole.len().saturating_sub(words.len());
+    let (held, past) = whole.split_at_mut(whole.len() - missing);
+    match W {
+        // (three times as fast as on vectors of 512 bits)
+        4 => wide_within::<256, ()>(
+            #[inline(always)]
+            |bits| unpack_words::<W, PER>(words, base, bits, held),
+        ),
+        _ => wide_or(
+            #[inline(always)]
+            |bits| unpack_words::<W, PER>(words, base, bits, held),
+        ),
     }
-    // whole words
-    let first = pos / per;
-    let rest = out.get_mut(done..).unwrap_or(&mut []);
-    let whole = rest.len() / per;
-    let mut chunks = rest.chunks_exact_mut(per);
-    for (chunk, w) in chunks.by_ref().zip(words.get(first..).unwrap_or(&[]).iter()) {
-        let mut w = *w;
-        for o in chunk.iter_mut() {
-            *o = base.wrapping_add((w & mask) as u32);
-            w >>= W % 64;
-        }
+    for chunk in past {
+        chunk.fill(base);
     }
-    // the tail (and words missing in a malformed segment)
-    let tail_from = first + whole;
-    for (i, o) in chunks.into_remainder().iter_mut().enumerate() {
-        let w = words.get(tail_from).copied().unwrap_or(0);
-        *o = base.wrapping_add(((w >> (i * W)) & mask) as u32);
+    let mut chunk = [0u32; PER];
+    each_field::<W, PER>(words.get(held.len()).copied().unwrap_or(0), base, &mut chunk);
+    for (o, id) in last.iter_mut().zip(chunk) {
+        *o = id;
     }
-    let have = words.len().saturating_sub(first);
-    if whole > have {
-        let bad = rest.get_mut(have * per..whole * per).unwrap_or(&mut []);
-        bad.fill(base);
+}
+
+/// The entries `rows` of `all` into `out`.
+#[inline(always)]
+fn pick_rows(all: &[u32], rows: &[u32], out: &mut [u32]) {
+    for (o, r) in out.iter_mut().zip(rows) {
+        *o = all.get(*r as usize).copied().unwrap_or(0);
     }
 }
 
@@ -199,16 +297,53 @@ fn unpack<const W: usize>(words: &[u64], base: u32, from: usize, out: &mut [u32]
 #[inline]
 fn pick<const W: usize>(words: &[u64], base: u32, from: usize, rows: &[u32], out: &mut Vec<u32>) {
     let per = 64 / W;
-    let mask: u64 = if W >= 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << W) - 1
-    };
-    out.extend(rows.iter().map(|r| {
-        let pos = from.saturating_add(*r as usize);
-        let w = words.get(pos / per).copied().unwrap_or(0);
-        base.wrapping_add(((w >> ((pos % per) * W)) & mask) as u32)
-    }));
+    // (from the first row's word on, the places are below 2^32 and their divisions in 32 bits)
+    let words = words.get(from / per..).unwrap_or(&[]);
+    let first = (from % per) as u32;
+    out.clear();
+    out.resize(rows.len(), 0);
+    wide(
+        #[inline(always)]
+        || pick_fields::<W>(words, base, first, rows, out),
+    );
+}
+
+/// [`pick`] of rows counted from field `first` of `words`.
+#[inline(always)]
+fn pick_fields<const W: usize>(words: &[u64], base: u32, first: u32, rows: &[u32], out: &mut [u32]) {
+    let (per, mask) = (64 / W as u32, u64::MAX >> (64 - W));
+    for (o, r) in out.iter_mut().zip(rows) {
+        let at = r.wrapping_add(first);
+        let word = words.get((at / per) as usize).copied().unwrap_or(0);
+        *o = base.wrapping_add(((word >> (at % per * W as u32)) & mask) as u32);
+    }
+}
+
+/// Marks in each word, by the highest bit of each field of `W` bits, those between `lo` and `lo + span`,
+/// without taking them apart: a subtraction and a comparison of every field of a word at once (Lamport,
+/// CACM 1975; over bit-packed columns, Li and Patel, SIGMOD 2013).
+#[inline(always)]
+fn mark_fields<const W: usize>(words: &[u64], lo: u32, span: u32, marks: &mut [u64]) {
+    // a one in each field
+    let ones = (0..64 / W).fold(0u64, |all, i| all | 1 << (i * W));
+    let high = ones << (W - 1);
+    // (the other bits of the fields: what a malformed word holds above them is left out)
+    let low = high - ones;
+    let (lo, span) = (ones * u64::from(lo), ones * u64::from(span));
+    for (m, word) in marks.iter_mut().zip(words) {
+        // (the high bit of each field is set before it is taken from: none borrows from the next)
+        let less = ((word | high) - (lo & low)) ^ ((word ^ !lo) & high);
+        let within = (span | high) - (less & low);
+        *m = ((span & !less) | (!(span ^ less) & within)) & high;
+    }
+}
+
+/// [`mark_fields`] on the processor's vectors.
+fn marked<const W: usize>(words: &[u64], lo: u32, span: u32, marks: &mut [u64]) {
+    wide(
+        #[inline(always)]
+        || mark_fields::<W>(words, lo, span, marks),
+    );
 }
 
 /// One run of a hybrid RLE segment: `len` rows from `start`, all with data id `id`, or (when
@@ -241,7 +376,80 @@ pub struct Segment {
     pub max_id: u32,
 }
 
+/// The widths [`Ids::fill`] has a loop for.
+const WIDTHS: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21, 32];
+
+/// The fewest bits of a field that holds up to `most`.
+fn width_of(most: u32) -> u8 {
+    let held = |w: &u8| most.checked_shr(u32::from(*w)).unwrap_or(0) == 0;
+    WIDTHS.into_iter().find(held).unwrap_or(32)
+}
+
+impl Ids {
+    /// The places `lut` gives the first `n` ids, all within `lo..=hi` (`None`: one is not).
+    fn placed(&self, n: usize, lut: &IdTable, (lo, hi): (u32, u32)) -> Option<Ids> {
+        let most = hi.checked_sub(lo)?;
+        let width = width_of(most);
+        let per = Self::per(width).max(1);
+        let outside = AtomicBool::new(false);
+        let words = super::pool::filled(n.div_ceil(per), |from, out: &mut [u64]| {
+            let mut buf = [0u32; super::BLOCK];
+            let mut at = from.saturating_mul(per);
+            let mut other = false;
+            for words in out.chunks_mut((super::BLOCK / per).max(1)) {
+                let rows = words.len().saturating_mul(per).min(n.saturating_sub(at));
+                let Some(places) = buf.get_mut(..rows) else {
+                    return outside.store(true, Ordering::Relaxed);
+                };
+                self.fill(at, places);
+                lut.places(places);
+                for (word, fields) in words.iter_mut().zip(places.chunks(per)) {
+                    *word = (0u32..)
+                        .step_by(usize::from(width))
+                        .zip(fields)
+                        .fold(0, |all, (bit, p)| {
+                            let field = p.wrapping_sub(lo);
+                            other |= field > most;
+                            all | u64::from(field).wrapping_shl(bit)
+                        });
+                }
+                at = at.saturating_add(rows);
+            }
+            if other {
+                outside.store(true, Ordering::Relaxed);
+            }
+        });
+        (!outside.into_inner()).then_some(Ids::Bits {
+            width,
+            base: lo,
+            words,
+        })
+    }
+}
+
 impl SegData {
+    /// The data with the place `lut` gives each id in place of it, all within `within` (`None`: one is not).
+    fn placed(&self, rows: usize, lut: &IdTable, within: (u32, u32)) -> Option<SegData> {
+        match self {
+            SegData::Plain(ids) => Some(SegData::Plain(ids.placed(rows, lut, within)?)),
+            SegData::Rle { runs, sub } => {
+                let ends = runs.iter().filter(|r| r.packed);
+                let held = ends.map(|r| (r.id as usize).saturating_add(r.len as usize)).max();
+                let place = |r: &Run| match r.packed {
+                    true => *r,
+                    false => Run {
+                        id: lut.place(r.id),
+                        ..*r
+                    },
+                };
+                Some(SegData::Rle {
+                    runs: runs.iter().map(place).collect(),
+                    sub: sub.placed(held.unwrap_or(0), lut, within)?,
+                })
+            }
+        }
+    }
+
     fn run_at(runs: &[Run], at: usize) -> usize {
         let at = u32::try_from(at).unwrap_or(u32::MAX);
         runs.partition_point(|r| r.start.saturating_add(r.len) <= at)
@@ -263,7 +471,20 @@ impl SegData {
         }
     }
 
-    fn fill(&self, from: usize, out: &mut [u32]) {
+    /// The bit-packed ids rows `from..from + len` lie in, all of them, and the place of the first there.
+    fn fields(&self, from: usize, len: usize) -> Option<(&Ids, usize)> {
+        match self {
+            SegData::Plain(ids) => Some((ids, from)),
+            SegData::Rle { runs, sub } => {
+                let r = runs.get(Self::run_at(runs, from)).filter(|r| r.packed)?;
+                let before = from.checked_sub(r.start as usize)?;
+                (before.saturating_add(len) <= r.len as usize)
+                    .then(|| (sub, (r.id as usize).saturating_add(before)))
+            }
+        }
+    }
+
+    pub(crate) fn fill(&self, from: usize, out: &mut [u32]) {
         match self {
             SegData::Plain(ids) => ids.fill(from, out),
             SegData::Rle { runs, sub } => {
@@ -316,7 +537,7 @@ pub struct Packed {
     /// First row of each segment.
     starts: Vec<usize>,
     /// Data id → code (0: blank, or an id the column does not use).
-    lut: Vec<u32>,
+    lut: Box<IdTable>,
     /// Per segment, statistics read with the column (small materialized aggregates, Moerkotte,
     /// VLDB 1998), exact since computed from the data: the sum of its data ids, its rows of ids
     /// 0, 1 and 2 (the blank ids), and its largest id.
@@ -328,7 +549,35 @@ pub struct Packed {
     /// Segments read on demand (`docs/beyond-ram.md`, lot 3): `segs` then hold only each
     /// segment's rows and id range, the data comes from here.
     lazy: Option<Arc<Lazy>>,
+    value_ids: ValueIds,
+    placed: Placed,
 }
+
+/// [`Packed::value_ids`], made on first use from the id table: two equal columns are equal whether
+/// it is made or not.
+#[derive(Debug, Clone, Default)]
+struct ValueIds(Box<OnceLock<Option<Vec<u64>>>>);
+
+/// Per segment, its rows' places in place of their data ids ([`Packed::number`]), made on first use from
+/// the data and the id table: no part of what tells two columns apart either.
+#[derive(Debug, Clone, Default)]
+struct Placed(Box<OnceLock<Option<Vec<SegData>>>>);
+
+impl PartialEq for Placed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Placed {}
+
+impl PartialEq for ValueIds {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ValueIds {}
 
 impl PartialEq for Lazy {
     fn eq(&self, other: &Self) -> bool {
@@ -339,7 +588,7 @@ impl PartialEq for Lazy {
 impl Eq for Lazy {}
 
 /// A segment's data: in the column, or read on demand.
-enum SegRef<'a> {
+pub(crate) enum SegRef<'a> {
     Here(&'a SegData),
     Read(Arc<SegData>),
 }
@@ -358,6 +607,11 @@ impl Packed {
     /// A column of `segs` in order; `lut` maps data ids to codes. Reads each segment once for
     /// its statistics (several segments at a time).
     pub fn new(segs: Vec<Segment>, lut: Vec<u32>) -> Packed {
+        Packed::with_ids(segs, lut.into())
+    }
+
+    /// [`Packed::new`] with the codes of data ids that may lie far apart.
+    pub fn with_ids(segs: Vec<Segment>, lut: IdTable) -> Packed {
         let mut starts = Vec::with_capacity(segs.len());
         let mut rows = 0usize;
         for s in &segs {
@@ -386,10 +640,12 @@ impl Packed {
             rows,
             segs,
             starts,
-            lut,
+            lut: Box::new(lut),
             id_sums,
             zones,
             lazy: None,
+            value_ids: ValueIds::default(),
+            placed: Placed::default(),
         }
     }
 
@@ -399,7 +655,7 @@ impl Packed {
     /// was read. `None` when the lengths disagree.
     pub fn new_lazy(
         segs: Vec<Segment>,
-        lut: Vec<u32>,
+        lut: IdTable,
         stats: Vec<SegStats>,
         lazy: Arc<Lazy>,
     ) -> Option<Packed> {
@@ -416,10 +672,12 @@ impl Packed {
             rows,
             segs,
             starts,
-            lut,
+            lut: Box::new(lut),
             id_sums: stats,
             zones: Vec::new(),
             lazy: Some(lazy),
+            value_ids: ValueIds::default(),
+            placed: Placed::default(),
         })
     }
 
@@ -435,7 +693,7 @@ impl Packed {
     }
 
     /// The data of segment `i`.
-    fn data(&self, i: usize) -> Option<SegRef<'_>> {
+    pub(crate) fn data(&self, i: usize) -> Option<SegRef<'_>> {
         let s = self.segs.get(i)?;
         Some(match &self.lazy {
             Some(l) => SegRef::Read(l.get(i)),
@@ -615,9 +873,98 @@ impl Packed {
             .sum()
     }
 
-    /// The code of each data id.
+    /// The code of each place of a data id ([`IdTable`]): of each id itself, unless they lie far
+    /// apart ([`Packed::is_far`]).
     pub fn lut(&self) -> &[u32] {
-        &self.lut
+        self.lut.codes()
+    }
+
+    /// Whether the data ids lie far apart, so that their places are not the ids themselves.
+    pub fn is_far(&self) -> bool {
+        self.lut.is_far()
+    }
+
+    /// Keeps the place of each row's data id beside the ids, as they are kept, when they lie far apart: a
+    /// scan then unpacks the places, where it would look for each id among those held. For the thread
+    /// that starts a scan, before its workers read. Segments read on demand stay as they are.
+    pub(crate) fn number(&self) {
+        if self.is_far() && self.lazy.is_none() {
+            self.placed.0.get_or_init(|| {
+                self.segs
+                    .iter()
+                    .map(|s| {
+                        s.data
+                            .placed(s.rows, &self.lut, self.places_within(s.min_id, s.max_id))
+                    })
+                    .collect()
+            });
+        }
+    }
+
+    /// Whether the scans read the places as they are kept ([`Packed::number`]), or the ids are their
+    /// own places.
+    pub(crate) fn is_numbered(&self) -> bool {
+        !self.is_far() || self.placed().is_some()
+    }
+
+    fn placed(&self) -> Option<&[SegData]> {
+        self.placed.0.get()?.as_deref()
+    }
+
+    /// The code of data id `id`.
+    pub fn code_of(&self, id: u32) -> u32 {
+        self.lut.code(id)
+    }
+
+    /// The places of the ids `lo..=hi`: the first and the last (after it: none is held).
+    pub(crate) fn places_within(&self, lo: u32, hi: u32) -> (u32, u32) {
+        self.lut.places_within(lo, hi)
+    }
+
+    /// Places of the data ids: one more than the largest the id table knows.
+    pub(crate) fn places(&self) -> usize {
+        self.lut().len()
+    }
+
+    /// Whether the id table has a place for every row's data id.
+    pub(crate) fn knows_ids(&self) -> bool {
+        self.is_far() || (self.max_id() as usize) < self.places()
+    }
+
+    /// The largest data id of a row, from the segments' statistics (0 without rows).
+    pub(crate) fn max_id(&self) -> u32 {
+        self.id_sums.iter().map(|s| s.max).max().unwrap_or(0)
+    }
+
+    /// The places of data ids that hold a value, one bit each, when no two of them hold the same one
+    /// and place 0 holds none: distinct ids are then distinct codes.
+    pub fn value_ids(&self) -> Option<&[u64]> {
+        let make = || {
+            if self.lut().first().is_none_or(|c| *c != 0) {
+                return None;
+            }
+            let codes = self
+                .lut()
+                .iter()
+                .max()
+                .map_or(0, |c| *c as usize)
+                .saturating_add(1);
+            let mut met = vec![0u64; codes.div_ceil(64)];
+            let mut held = vec![0u64; self.lut().len().div_ceil(64)];
+            for (h, ids) in held.iter_mut().zip(self.lut().chunks(64)) {
+                for (i, c) in ids.iter().enumerate().filter(|(_, c)| **c != 0) {
+                    let w = met.get_mut((*c / 64) as usize)?;
+                    let bit = 1u64 << (*c % 64);
+                    if *w & bit != 0 {
+                        return None;
+                    }
+                    *w |= bit;
+                    *h |= 1 << i;
+                }
+            }
+            Some(held)
+        };
+        self.value_ids.0.get_or_init(make).as_deref()
     }
 
     /// Bytes held (segments and id table; for segments read on demand, their statistics only:
@@ -628,7 +975,7 @@ impl Packed {
                 .segs
                 .len()
                 .saturating_mul(std::mem::size_of::<Segment>() + std::mem::size_of::<SegStats>() + 8)
-                .saturating_add(self.lut.len().saturating_mul(4));
+                .saturating_add(self.lut.bytes());
         }
         let segs: usize = self
             .segs
@@ -644,13 +991,26 @@ impl Packed {
                 }
             })
             .sum();
-        segs + self.lut.len() * 4
+        // (counted before they are made: what holds a column asks once)
+        let placed = match self.is_far() {
+            true => self
+                .rows
+                .div_ceil(Ids::per(width_of(self.places() as u32)).max(1))
+                .saturating_mul(8),
+            false => 0,
+        };
+        segs.saturating_add(placed).saturating_add(self.lut.bytes())
     }
 
     /// The segment holding `row`: (index, first row, rows).
     pub fn segment_at(&self, row: usize) -> Option<(usize, usize, usize)> {
         let si = self.seg_of(row);
         Some((si, *self.starts.get(si)?, self.segs.get(si)?.rows))
+    }
+
+    /// The first row of segment `i`.
+    pub(crate) fn start(&self, i: usize) -> Option<usize> {
+        self.starts.get(i).copied()
     }
 
     fn seg_of(&self, row: usize) -> usize {
@@ -666,8 +1026,9 @@ impl Packed {
         let (Some(d), Some(start)) = (self.data(si), self.starts.get(si)) else {
             return 0;
         };
+        super::count::value();
         let id = d.get(row - start);
-        self.lut.get(id as usize).copied().unwrap_or(0)
+        self.lut.code(id)
     }
 
     /// The data id of row `row` (0 past the end).
@@ -675,6 +1036,7 @@ impl Packed {
         if row >= self.rows {
             return 0;
         }
+        super::count::value();
         let si = self.seg_of(row);
         match (self.data(si), self.starts.get(si)) {
             (Some(d), Some(start)) => d.get(row - start),
@@ -684,29 +1046,38 @@ impl Packed {
 
     /// The data id of rows `start..end` when they all lie in one run of one id (an RLE run).
     pub fn run_through(&self, start: usize, end: usize) -> Option<u32> {
-        let si = self.seg_of(start);
+        self.run_until(start).filter(|(_, e)| *e >= end).map(|(id, _)| id)
+    }
+
+    /// The data id of row `row` and the row its run ends before, when it lies in one (an RLE run).
+    pub(crate) fn run_until(&self, row: usize) -> Option<(u32, usize)> {
+        let si = self.seg_of(row);
         let (d, first) = (self.data(si)?, *self.starts.get(si)?);
         let SegData::Rle { runs, .. } = &*d else {
             return None;
         };
-        let at = start.checked_sub(first)?;
+        let at = row.checked_sub(first)?;
         let r = runs.get(SegData::run_at(runs, at))?;
-        let run_end = first
+        let end = first
             .saturating_add(r.start as usize)
             .saturating_add(r.len as usize);
-        (!r.packed && (r.start as usize) <= at && run_end >= end).then_some(r.id)
+        (!r.packed && (r.start as usize) <= at).then_some((r.id, end))
     }
 
-    /// The runs of one id covering rows `start..end`, as (offset from `start`, rows, id) in
-    /// `out`; `false` (and `out` unspecified) when some of those rows are bit-packed.
+    /// The runs of one id covering rows `start..end`, as (offset from `start`, rows, place of the id)
+    /// in `out`; `false` (and `out` unspecified) when some of those rows are bit-packed.
     pub fn runs_in(&self, start: usize, end: usize, out: &mut Vec<(u32, u32, u32)>) -> bool {
         out.clear();
         let mut at = start;
         while at < end {
             let si = self.seg_of(at);
-            let (Some(s), Some(first), Some(d)) =
-                (self.segs.get(si), self.starts.get(si).copied(), self.data(si))
-            else {
+            let placed = self.placed().and_then(|p| p.get(si)).map(SegRef::Here);
+            let known = placed.is_some();
+            let (Some(s), Some(first), Some(d)) = (
+                self.segs.get(si),
+                self.starts.get(si).copied(),
+                placed.or_else(|| self.data(si)),
+            ) else {
                 return false;
             };
             let SegData::Rle { runs, .. } = &*d else {
@@ -731,7 +1102,7 @@ impl Packed {
                 let (Ok(off), Ok(len)) = (u32::try_from(at - start), u32::try_from(run_end - at)) else {
                     return false;
                 };
-                out.push((off, len, r.id));
+                out.push((off, len, if known { r.id } else { self.lut.place(r.id) }));
                 at = run_end;
                 ri += 1;
             }
@@ -741,6 +1112,13 @@ impl Packed {
 
     /// The data ids of rows `from..from + out.len()` (0 past the end).
     pub fn fill_ids(&self, from: usize, out: &mut [u32]) {
+        self.fill_of(from, out, |si| self.data(si));
+    }
+
+    /// [`Packed::fill_ids`] of what `data` gives for each segment.
+    #[inline]
+    fn fill_of<'a>(&'a self, from: usize, out: &mut [u32], data: impl Fn(usize) -> Option<SegRef<'a>>) {
+        super::count::block(self, from, out.len());
         let mut si = self.seg_of(from);
         let mut at = from;
         let mut done = 0usize;
@@ -757,7 +1135,7 @@ impl Packed {
                 si += 1;
                 continue;
             }
-            if let (Some(slot), Some(d)) = (out.get_mut(done..done + n), self.data(si)) {
+            if let (Some(slot), Some(d)) = (out.get_mut(done..done + n), data(si)) {
                 d.fill(off, slot);
             }
             done += n;
@@ -766,129 +1144,355 @@ impl Packed {
         }
     }
 
-    /// The data ids of the rows `from + r` for each `r` of `rows` (ascending, below `len`) into
-    /// `out`. Rows of one bit-packed segment are read alone; otherwise the `len` rows are read
-    /// and the ones asked for kept.
-    pub fn gather_ids(&self, from: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
-        let si = self.seg_of(from);
-        if let (Some(s), Some(start)) = (self.segs.get(si), self.starts.get(si))
-            && start.saturating_add(s.rows) >= from.saturating_add(len)
-            && let Some(d) = self.data(si)
-            && let SegData::Plain(ids) = &*d
-        {
-            ids.gather(from.saturating_sub(*start), rows, out);
-            return;
+    /// The rows of `from..from + len` (at most [`BLOCK`](super::BLOCK)) whose place lies in `lo..=hi`, as
+    /// offsets from `from` in `rows`, when they are few ([`ALONE`]), found without unpacking the ids. `None`: they
+    /// are not few, not bit-packed in one place, or not numbered ([`Packed::is_numbered`]).
+    pub(crate) fn few_within(
+        &self,
+        from: usize,
+        len: usize,
+        (lo, hi): (u32, u32),
+        rows: &mut Vec<u32>,
+    ) -> Option<()> {
+        rows.clear();
+        let (si, start, held) = self.segment_at(from)?;
+        if start.saturating_add(held) < from.saturating_add(len) {
+            return None;
         }
-        out.resize(len, 0);
-        self.fill_ids(from, out);
-        // (in place: the rows ascend, so the k-th one is never before k)
-        for (k, r) in rows.iter().enumerate() {
-            let id = out.get(*r as usize).copied().unwrap_or(0);
-            if let Some(o) = out.get_mut(k) {
-                *o = id;
+        let d = match self.is_far() {
+            true => SegRef::Here(self.placed()?.get(si)?),
+            false => self.data(si)?,
+        };
+        let (ids, at) = d.fields(from.checked_sub(start)?, len)?;
+        let Ids::Bits { width, base, words } = ids else {
+            return None;
+        };
+        let mark = match width {
+            2 => marked::<2>,
+            3 => marked::<3>,
+            4 => marked::<4>,
+            5 => marked::<5>,
+            6 => marked::<6>,
+            7 => marked::<7>,
+            8 => marked::<8>,
+            9 => marked::<9>,
+            10 => marked::<10>,
+            12 => marked::<12>,
+            16 => marked::<16>,
+            21 => marked::<21>,
+            _ => return None,
+        };
+        let (w, per) = (usize::from(*width), Ids::per(*width));
+        let most = (1u32 << width) - 1;
+        // (ids that wrap are read one by one)
+        base.checked_add(most)?;
+        let lo = lo.saturating_sub(*base);
+        let Some(span) = hi.checked_sub(*base).and_then(|hi| hi.min(most).checked_sub(lo)) else {
+            return Some(());
+        };
+        let end = at.checked_add(len)?;
+        let words = words.get(at / per..end.div_ceil(per))?;
+        super::count::block(self, from, len);
+        // (three fields to a word at least)
+        let mut marks = [0u64; super::BLOCK / 3 + 2];
+        let marks = marks.get_mut(..words.len())?;
+        mark(words, lo, span, marks);
+        // the fields of the first and last words that are other rows'
+        let before = at % per;
+        if let Some(m) = marks.first_mut() {
+            *m &= u64::MAX << (before * w);
+        }
+        if let Some(m) = marks.last_mut().filter(|_| !end.is_multiple_of(per)) {
+            *m &= (1u64 << (end % per * w)) - 1;
+        }
+        let kept = wide(
+            #[inline(always)]
+            || marks.iter().map(|m| u64::from(m.count_ones())).sum::<u64>() as usize,
+        );
+        if kept.saturating_mul(ALONE) > len {
+            return None;
+        }
+        if kept == 0 {
+            return Some(());
+        }
+        for (first, marks) in (0..).step_by(8).zip(marks.chunks(8)) {
+            // (most words hold none: eight are passed over at once)
+            if marks.iter().fold(0, |any, m| any | m) == 0 {
+                continue;
+            }
+            for (word, mut m) in (first..).zip(marks.iter().copied()) {
+                while m != 0 {
+                    let field = word * per + m.trailing_zeros() as usize / w;
+                    rows.push(field.wrapping_sub(before) as u32);
+                    m &= m - 1;
+                }
             }
         }
-        out.truncate(rows.len());
+        Some(())
+    }
+
+    /// The data ids of the rows `from + r` for each `r` of `rows` (ascending, below `len`) into
+    /// `out`. A few rows of one bit-packed segment, or run of one, are read alone ([`ALONE`]); otherwise the `len`
+    /// rows are read and the ones asked for kept.
+    pub fn gather_ids(&self, from: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        self.gather_of(from, len, rows, out, |si| self.data(si));
+    }
+
+    /// [`Packed::gather_ids`] of what `data` gives for each segment.
+    #[inline]
+    fn gather_of<'a>(
+        &'a self,
+        from: usize,
+        len: usize,
+        rows: &[u32],
+        out: &mut Vec<u32>,
+        data: impl Fn(usize) -> Option<SegRef<'a>>,
+    ) {
+        let si = self.seg_of(from);
+        if rows.len().saturating_mul(ALONE) <= len
+            && let (Some(s), Some(start)) = (self.segs.get(si), self.starts.get(si))
+            && start.saturating_add(s.rows) >= from.saturating_add(len)
+            && let Some(d) = data(si)
+            && let Some((ids, at)) = d.fields(from.saturating_sub(*start), len)
+        {
+            super::count::block(self, from, rows.len());
+            ids.gather(at, rows, out);
+            return;
+        }
+        let mut all = [0u32; super::BLOCK];
+        let mut more = Vec::new();
+        let all = match all.get_mut(..len) {
+            Some(all) => all,
+            None => {
+                more.resize(len, 0);
+                more.as_mut_slice()
+            }
+        };
+        self.fill_of(from, all, data);
+        out.resize(rows.len(), 0);
+        wide(
+            #[inline(always)]
+            || pick_rows(all, rows, out),
+        );
+    }
+
+    /// [`Packed::fill_ids`] with the place of each data id.
+    pub(crate) fn fill_places(&self, from: usize, out: &mut [u32]) {
+        match self.placed() {
+            Some(p) => self.fill_of(from, out, |si| p.get(si).map(SegRef::Here)),
+            None => {
+                self.fill_ids(from, out);
+                self.lut.places(out);
+            }
+        }
+    }
+
+    /// [`Packed::gather_ids`] with the place of each data id.
+    pub(crate) fn gather_places(&self, from: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        match self.placed() {
+            Some(p) => self.gather_of(from, len, rows, out, |si| p.get(si).map(SegRef::Here)),
+            None => {
+                self.gather_ids(from, len, rows, out);
+                self.lut.places(out);
+            }
+        }
+    }
+
+    /// The place of the data id of row `row` (0 past the end).
+    pub(crate) fn get_place(&self, row: usize) -> u32 {
+        self.lut.place(self.get_id(row))
+    }
+
+    /// [`Packed::run_through`] with the place of the data id.
+    pub(crate) fn place_through(&self, start: usize, end: usize) -> Option<u32> {
+        self.run_through(start, end).map(|id| self.lut.place(id))
     }
 
     /// The codes of rows `from..from + out.len()` (0 past the end).
     pub fn fill(&self, from: usize, out: &mut [u32]) {
-        self.fill_ids(from, out);
-        for o in out.iter_mut() {
-            *o = self.lut.get(*o as usize).copied().unwrap_or(0);
-        }
+        self.fill_places(from, out);
+        self.lut.codes_at(out);
     }
 
     /// Rows per code over the whole column (`card` codes), from the runs of RLE segments
-    /// (one step per run) and blocks of the others, segments split among `threads` workers.
+    /// (one step per run) and blocks of the others, shared by at most `threads` workers.
     pub fn counts_parallel(&self, card: usize, threads: usize) -> Vec<u64> {
+        self.number();
         // each worker holds a table of `card` counts
+        let bytes = card.max(1).saturating_mul(8);
         let threads = threads
-            .min(self.segs.len())
-            .min((256usize << 20) / card.max(1).saturating_mul(8))
+            .min((256usize << 20) / bytes)
+            .min(super::threads_for(self.rows, bytes))
             .max(1);
-        if threads <= 1 {
-            return self.counts(card);
-        }
-        let per = self.segs.len().div_ceil(threads).max(1);
-        let n = self.segs.len();
-        let chunks: Vec<std::ops::Range<usize>> = (0..n).step_by(per).map(|a| a..(a + per).min(n)).collect();
-        let parts = super::pool::map(chunks.len(), |i| {
-            chunks
-                .get(i)
-                .map_or_else(Vec::new, |c| self.counts_of(c.clone(), card))
-        });
-        // a failed worker: the whole column again on this thread (never a partial answer)
-        let Some(parts) = parts else {
-            return self.counts(card);
-        };
-        let mut out = vec![0u64; card.max(1)];
-        for p in parts {
-            for (a, b) in out.iter_mut().zip(p) {
-                *a = a.wrapping_add(b);
+        let pieces = self.pieces();
+        let next = AtomicUsize::new(0);
+        let count = || {
+            let mut out = Counted::new(card, self.places());
+            let mut buf = vec![0u32; super::BLOCK];
+            while let Some(p) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+                self.count_piece(p, &mut buf, &mut out);
             }
+            super::Counts(out.total(self.lut()))
+        };
+        if threads > 1
+            && let Some(all) = super::pool::map(threads, |_| count())
+            && let Some(Some(all)) = super::merged(all)
+        {
+            return all.0;
         }
-        out
+        // one worker, or a failed one: the whole column on this thread (never a partial answer)
+        next.store(0, Ordering::Relaxed);
+        count().0
     }
 
     /// Rows per code over the whole column (`card` codes), from the runs of RLE segments
     /// (one step per run) and blocks of the others.
     pub fn counts(&self, card: usize) -> Vec<u64> {
-        self.counts_of(0..self.segs.len(), card)
+        self.counts_parallel(card, 1)
     }
 
-    /// [`Packed::counts`] over the segments `segs`.
-    fn counts_of(&self, segs: std::ops::Range<usize>, card: usize) -> Vec<u64> {
-        let lut = &self.lut;
-        let mut out = vec![0u64; card.max(1)];
-        let mut add = |code: u32, n: u64| {
-            if let Some(c) = out.get_mut(code as usize) {
-                *c = c.wrapping_add(n);
-            }
-        };
-        let mut buf = vec![0u32; super::BLOCK];
-        for i in segs {
-            let (Some(s), Some(d)) = (self.segs.get(i), self.data(i)) else {
-                continue;
+    /// The column in pieces of about a morsel's work: the rows of a segment, or its runs.
+    fn pieces(&self) -> Vec<(usize, std::ops::Range<usize>)> {
+        let mut out = Vec::new();
+        for (i, s) in self.segs.iter().enumerate() {
+            // (runs read on demand are cut by the rows they may be)
+            let (n, step) = match &s.data {
+                SegData::Rle { runs, .. } if self.lazy.is_none() => (runs.len(), RUNS),
+                _ => (s.rows, super::MORSEL),
             };
-            match &*d {
-                SegData::Rle { runs, sub } => {
-                    for r in runs {
-                        if r.packed {
-                            let mut left = r.len as usize;
-                            let mut pos = r.id as usize;
-                            while left > 0 {
-                                let n = left.min(buf.len());
-                                if let Some(b) = buf.get_mut(..n) {
-                                    sub.fill(pos, b);
-                                    for id in b.iter() {
-                                        add(lut.get(*id as usize).copied().unwrap_or(0), 1);
-                                    }
-                                }
-                                left -= n;
-                                pos += n;
-                            }
-                        } else {
-                            add(lut.get(r.id as usize).copied().unwrap_or(0), u64::from(r.len));
-                        }
-                    }
-                }
-                SegData::Plain(ids) => {
-                    let mut pos = 0usize;
-                    while pos < s.rows {
-                        let n = (s.rows - pos).min(buf.len());
-                        if let Some(b) = buf.get_mut(..n) {
-                            ids.fill(pos, b);
-                            for id in b.iter() {
-                                add(lut.get(*id as usize).copied().unwrap_or(0), 1);
-                            }
-                        }
-                        pos += n;
-                    }
-                }
-            }
+            out.extend(
+                (0..n)
+                    .step_by(step)
+                    .map(|a| (i, a..a.saturating_add(step).min(n))),
+            );
         }
         out
+    }
+
+    /// Adds the rows of a piece ([`Packed::pieces`]) to `to`, by code.
+    fn count_piece(&self, (i, of): &(usize, std::ops::Range<usize>), buf: &mut [u32], to: &mut Counted) {
+        // (the places kept beside the ids have their runs: [`Packed::number`])
+        let placed = self.placed().and_then(|p| p.get(*i)).map(SegRef::Here);
+        let known = placed.is_some();
+        let mut packed = |ids: &Ids, row: usize, (from, rows): (usize, usize), to: &mut Counted| {
+            let mut done = 0usize;
+            while done < rows {
+                let n = (rows - done).min(buf.len());
+                let Some(b) = buf.get_mut(..n).filter(|b| !b.is_empty()) else {
+                    return;
+                };
+                super::count::block(self, row.saturating_add(done), n);
+                ids.fill(from.saturating_add(done), b);
+                if !known {
+                    self.lut.places(b);
+                }
+                match to.copies.is_empty() {
+                    true => count_codes(b, self.lut(), &mut to.rows),
+                    false => count_in_copies(b, &mut to.copies),
+                }
+                done = done.saturating_add(n);
+            }
+        };
+        let Some(d) = placed.or_else(|| self.data(*i)) else {
+            return;
+        };
+        let code_of = |id: u32| match known {
+            true => self.lut().get(id as usize).copied().unwrap_or(0),
+            false => self.lut.code(id),
+        };
+        let first = self.starts.get(*i).copied().unwrap_or(0);
+        match &*d {
+            SegData::Rle { runs, sub } => {
+                // (all of the runs, once, when they were not known)
+                let runs = match self.lazy.is_none() {
+                    true => runs.get(of.clone()).unwrap_or(&[]),
+                    false if of.start == 0 => runs.as_slice(),
+                    false => &[],
+                };
+                for r in runs {
+                    if r.packed {
+                        let row = first.saturating_add(r.start as usize);
+                        packed(sub, row, (r.id as usize, r.len as usize), to);
+                    } else if let Some(c) = to.rows.get_mut(code_of(r.id) as usize) {
+                        *c = c.wrapping_add(u64::from(r.len));
+                    }
+                }
+            }
+            SegData::Plain(ids) => packed(ids, first.saturating_add(of.start), (of.start, of.len()), to),
+        }
+    }
+}
+
+/// Runs of a piece of a segment ([`Packed::pieces`]).
+const RUNS: usize = 1 << 12;
+
+/// Most places whose rows are counted in four copies ([`Counted`]).
+const COUNT_COPIES: usize = 1 << 10;
+
+/// The rows of each code a worker has counted. Rows of one value often follow each other: each of four
+/// adds to its own copy of the counts, so that none waits for the one before through memory (where they
+/// are few enough to stay in cache). They count places, whose codes are read once at the end; the last
+/// count is of ids without a place.
+struct Counted {
+    rows: Vec<u64>,
+    copies: Vec<[u64; 4]>,
+}
+
+impl Counted {
+    fn new(card: usize, places: usize) -> Counted {
+        let copied = if places <= COUNT_COPIES {
+            places.saturating_add(1)
+        } else {
+            0
+        };
+        Counted {
+            rows: vec![0; card.max(1)],
+            copies: vec![[0; 4]; copied],
+        }
+    }
+
+    /// The rows of each code (`lut`: the code of each place), the copies added together.
+    fn total(mut self, lut: &[u32]) -> Vec<u64> {
+        for (place, c) in self.copies.iter().enumerate() {
+            let code = lut.get(place).copied().unwrap_or(0);
+            if let Some(o) = self.rows.get_mut(code as usize) {
+                *o = c.iter().fold(*o, |n, c| n.wrapping_add(*c));
+            }
+        }
+        self.rows
+    }
+}
+
+/// Counts the rows of each code (`lut`: the code of each place), a row at a time.
+fn count_codes(places: &[u32], lut: &[u32], out: &mut [u64]) {
+    for place in places {
+        let code = lut.get(*place as usize).copied().unwrap_or(0);
+        if let Some(c) = out.get_mut(code as usize) {
+            *c = c.wrapping_add(1);
+        }
+    }
+}
+
+/// Counts the rows of each place, row `i` in copy `i % 4`; those past the last place with it.
+fn count_in_copies(places: &[u32], copies: &mut [[u64; 4]]) {
+    let last = copies.len().saturating_sub(1);
+    let mut add = |place: u32, copy: usize| {
+        if let Some(c) = copies
+            .get_mut((place as usize).min(last))
+            .and_then(|c| c.get_mut(copy))
+        {
+            *c = c.wrapping_add(1);
+        }
+    };
+    let (fours, rest) = places.as_chunks::<4>();
+    for [a, b, c, d] in fours {
+        add(*a, 0);
+        add(*b, 1);
+        add(*c, 2);
+        add(*d, 3);
+    }
+    for place in rest {
+        add(*place, 0);
     }
 }
 
@@ -915,7 +1519,10 @@ impl<'a> Col<'a> {
     #[inline]
     pub fn get(&self, row: usize) -> u32 {
         match self {
-            Col::Plain(c) => c.get(row).copied().unwrap_or(0),
+            Col::Plain(c) => {
+                super::count::value();
+                c.get(row).copied().unwrap_or(0)
+            }
             Col::Packed(p) => p.get(row),
         }
     }
@@ -925,7 +1532,10 @@ impl<'a> Col<'a> {
     pub fn block<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
         match self {
             Col::Plain(c) => match c.get(start..start.saturating_add(len)) {
-                Some(s) => s,
+                Some(s) => {
+                    super::count::block(*c, start, len);
+                    s
+                }
                 None => {
                     buf.clear();
                     buf.extend((start..start.saturating_add(len)).map(|r| c.get(r).copied().unwrap_or(0)));
@@ -936,6 +1546,24 @@ impl<'a> Col<'a> {
                 buf.resize(len, 0);
                 p.fill(start, buf);
                 buf
+            }
+        }
+    }
+    /// The codes of the rows `start + r` for each `r` of `rows` (ascending, below `len`), into
+    /// `out`.
+    pub fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        match self {
+            Col::Plain(c) => {
+                super::count::block(*c, start, rows.len());
+                out.clear();
+                out.extend(
+                    rows.iter()
+                        .map(|r| c.get(start.saturating_add(*r as usize)).copied().unwrap_or(0)),
+                );
+            }
+            Col::Packed(p) => {
+                p.gather_ids(start, len, rows, out);
+                p.lut.to_codes(out);
             }
         }
     }

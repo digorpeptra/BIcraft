@@ -810,9 +810,7 @@ pub(crate) fn report_contrast(s: &Session, p: &Value) -> Result<Value, String> {
             Some(sel) => Some(
                 r.page(&sel)
                     .or_else(|| sel.parse::<usize>().ok().and_then(|i| r.pages.get(i)))
-                    .ok_or_else(|| {
-                        format!("no page `{sel}` (use a page name, display name or 0-based index)")
-                    })?
+                    .ok_or_else(|| crate::not_found::page(r, &sel))?
                     .name
                     .clone(),
             ),

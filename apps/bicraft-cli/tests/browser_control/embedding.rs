@@ -1,12 +1,12 @@
 //! A report embedded in another site, from end to end (docs/embedding.md): the guide's own page on
-//! another host, whose small server asks BIcraft for the tokens, in headless Chromium, over
+//! another host, whose small server asks BIcraft for the tokens, in each browser, over
 //! `bicraft-cli serve` alone, over two replicas and behind the workspace controller's gateway.
-//! Synthetic reports, made here. Chromium only (`BICRAFT_CHROMIUM`): the pages are read, and the
-//! keys pressed, through its DevTools protocol.
+//! Synthetic reports, made here. The pages are read, and the keys pressed, through the browser's own
+//! protocol ([`Page`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 use bicraft_auth::tokens;
 use serde_json::{Value, json};
 
-use super::cdp::Page;
-use super::{Kill, TempDir, chromium, free_port, shots_dir, skipped, spawn};
+use super::{Browser, CTRL, Kill, Page, SHIFT, TempDir, Which, driven, free_port, shots_dir, spawn};
 
 const GUIDE: &str = include_str!("../../../../docs/embedding.md");
 /// The server the guide's examples name.
@@ -27,18 +26,8 @@ const SECRET: &str = "the embedding tests' secret, long enough to sign tokens";
 const START: Duration = Duration::from_secs(120);
 const SOON: Duration = Duration::from_secs(30);
 
-fn chromium_exe() -> Option<PathBuf> {
-    let exe = std::env::var_os("BICRAFT_CHROMIUM")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
-    if exe.is_none() {
-        skipped("BICRAFT_CHROMIUM names no browser");
-    }
-    exe
-}
-
 /// One request over a socket: the status, the head and the body.
-fn http(at: &str, method: &str, path: &str, headers: &str, body: &str) -> (u16, String, String) {
+pub fn http(at: &str, method: &str, path: &str, headers: &str, body: &str) -> (u16, String, String) {
     let mut s = TcpStream::connect(at).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
@@ -280,17 +269,8 @@ impl Site {
 }
 
 /// The browser on the site's page.
-fn look(exe: &Path, tmp: &TempDir, name: &str, site: &Site) -> (Kill, Page) {
-    let profile = tmp.join(name);
-    std::fs::create_dir_all(&profile).unwrap();
-    let more = [
-        "--remote-debugging-port=0",
-        "--lang=en-US",
-        "--force-renderer-accessibility",
-    ];
-    let browser = chromium(exe, &profile, "about:blank", &more);
-    let page = Page::open(&profile, &site.origin);
-    (browser, page)
+fn look(browser: &Browser, tmp: &TempDir, name: &str, site: &Site) -> Box<dyn Page> {
+    browser.open(&tmp.join(name), &site.origin)
 }
 
 /// What the frame's report says in words.
@@ -301,7 +281,7 @@ fn says(text: &str) -> String {
 }
 
 /// The value the card shows, in words.
-fn total(p: &mut Page, value: &str) {
+fn total(p: &mut dyn Page, value: &str) {
     let card = format!(
         "[...document.querySelectorAll('#bicraft_words section')].some(s => \
          s.querySelector('h2').textContent.includes('Card') && [...s.querySelectorAll('td')].some(c => c.textContent === {}))",
@@ -311,7 +291,7 @@ fn total(p: &mut Page, value: &str) {
 }
 
 /// Uses the control of the words named `name`, as a screen reader does.
-fn using(p: &mut Page, name: &str) {
+fn using(p: &mut dyn Page, name: &str) {
     let click = format!(
         "(() => {{ const b = [...document.querySelectorAll('#bicraft_words button')].find(b => b.textContent.startsWith({})); \
          if (!b) return false; b.focus(); b.click(); return true; }})()",
@@ -323,10 +303,8 @@ fn using(p: &mut Page, name: &str) {
 /// The guide's page from its first token to a revocation: the report under its role, its pages and
 /// slicer, the token out of the address, the renewal the page does by itself, access ended by the
 /// owner and given back.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn the_guides_page_embeds_a_report() {
-    let Some(exe) = chromium_exe() else { return };
+pub fn the_guides_page_embeds_a_report(which: Which) {
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-guide");
     let site = Site::start();
     let Some((_server, at)) = set.serve(&site.origin, &[]) else {
@@ -336,12 +314,12 @@ fn the_guides_page_embeds_a_report() {
     // the shortest life the page renews before its end: it waits at least a minute
     let ask = json!({"file": FILE, "ttl_secs": 75, "model_roles": ["East"], "user": "ana@example.com"});
     site.asks(&at, &set.owner, ask);
-    let (_browser, mut p) = look(&exe, &set.tmp, "profile", &site);
+    let mut p = look(&browser, &set.tmp, "profile", &site);
     let shots = shots_dir(&set.tmp, "embed-guide");
 
     p.wait_in_frame("the report in words", &says("Overview"), START);
     let started = Instant::now();
-    total(&mut p, "150");
+    total(&mut *p, "150");
     p.picture(&shots.join("1-report.png"));
     let words = p.in_frame(WORDS).as_str().unwrap().to_string();
     assert!(words.contains("Pears") && !words.contains("Plums"), "{words}");
@@ -349,17 +327,17 @@ fn the_guides_page_embeds_a_report() {
         p.in_frame("location.href + document.cookie + JSON.stringify({...sessionStorage, ...localStorage})");
     assert!(!href.as_str().unwrap().contains("bce_"), "{href}");
 
-    using(&mut p, "Pears");
-    total(&mut p, "50");
-    using(&mut p, "Details");
+    using(&mut *p, "Pears");
+    total(&mut *p, "50");
+    using(&mut *p, "Details");
     p.wait_in_frame(
         "the second page",
         "document.querySelector('#bicraft_words h1').textContent.endsWith('Details')",
         SOON,
     );
     p.picture(&shots.join("2-page.png"));
-    using(&mut p, "Overview");
-    total(&mut p, "50");
+    using(&mut *p, "Overview");
+    total(&mut *p, "50");
 
     // past the first token's life and its leeway, the frame has the second and kept its slicer
     let first_life = Duration::from_secs(75 + 65);
@@ -373,9 +351,9 @@ fn the_guides_page_embeds_a_report() {
     let old = site.token(0)["token"].as_str().unwrap().to_string();
     let bearer = format!("Authorization: Bearer {old}\r\n");
     assert_eq!(http(&at, "POST", "/w/sales/view/api/session", &bearer, "").0, 401);
-    total(&mut p, "50");
-    using(&mut p, "Pears");
-    total(&mut p, "150");
+    total(&mut *p, "50");
+    using(&mut *p, "Pears");
+    total(&mut *p, "150");
 
     // every token given so far ended by the owner
     let headers = format!(
@@ -394,45 +372,56 @@ fn the_guides_page_embeds_a_report() {
     let words = p.in_frame(WORDS).to_string();
     assert!(!words.contains("Pears") && !words.contains("150"), "{words}");
     // the page's next renewal, as the site would do it at once
-    p.eval("fresh().then((t) => frame.contentWindow.postMessage({ type: 'bicraft-embed-token', token: t.token }, server))");
-    total(&mut p, "150");
+    site_eval(
+        &mut *p,
+        "fresh().then((t) => frame.contentWindow.postMessage({ type: 'bicraft-embed-token', token: t.token }, server))",
+    );
+    total(&mut *p, "150");
 }
 
 /// A site the server does not name shows nothing of the report, and its own page is told nothing.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn a_site_that_is_not_allowed_shows_nothing() {
-    let Some(exe) = chromium_exe() else { return };
+pub fn a_site_that_is_not_allowed_shows_nothing(which: Which) {
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-stranger");
     let site = Site::start();
     let Some((_server, at)) = set.serve("https://intranet.example.com", &[]) else {
         return;
     };
     site.guide_page(&at, "?tabs=0");
+    {
+        let mut page = site.page.lock().unwrap();
+        *page = page.replace(
+            "<iframe",
+            "<script>heard = []; addEventListener('message', (e) => heard.push(e.data))</script>\
+             <iframe onload=\"loaded = true\"",
+        );
+    }
     site.asks(&at, &set.owner, json!({"file": FILE}));
-    let (_browser, mut p) = look(&exe, &set.tmp, "profile", &site);
-    p.eval("window.heard = []; addEventListener('message', (e) => heard.push(e.data)); 1");
+    let mut p = look(&browser, &set.tmp, "profile", &site);
     let start = Instant::now();
-    while !p.log.iter().any(|l| l.contains("frame-ancestors")) {
+    // the frame ended loading, on what the browser shows in the report's place
+    while p.eval("Boolean(window.loaded)") != true
+        || p.log()
+            .is_some_and(|l| !l.iter().any(|l| l.contains("frame-ancestors")))
+    {
         assert!(start.elapsed() < SOON, "the browser refused no framing");
         p.listen(Duration::from_millis(200));
     }
     p.listen(Duration::from_secs(2));
-    assert_eq!(
-        p.in_frame("Boolean(document.getElementById('bicraft_canvas'))"),
-        false
+    let shown = p.in_frame("Boolean(document.getElementById('bicraft_canvas'))");
+    assert_ne!(shown, true);
+    site_eval(
+        &mut *p,
+        "frame.contentWindow.postMessage({ type: 'bicraft-embed-token', token: 'bce_x.y' }, '*')",
     );
-    p.eval("frame.contentWindow.postMessage({ type: 'bicraft-embed-token', token: 'bce_x.y' }, '*')");
     p.listen(Duration::from_secs(1));
     assert_eq!(p.eval("heard.length"), 0);
 }
 
 /// Two readers held to different roles, each on a replica of its own: each sees its rows, and an
 /// owner who revokes a token at one replica ends the frame on the other.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn two_replicas_show_each_reader_its_rows() {
-    let Some(exe) = chromium_exe() else { return };
+pub fn two_replicas_show_each_reader_its_rows(which: Which) {
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-replicas");
     let (east, west) = (Site::start(), Site::start());
     let logins = set.path("logins");
@@ -446,15 +435,15 @@ fn two_replicas_show_each_reader_its_rows() {
         site.guide_page(at, "?tabs=0");
         site.asks(at, &set.owner, json!({"file": FILE, "model_roles": [role]}));
     }
-    let (_b1, mut e) = look(&exe, &set.tmp, "east", &east);
-    let (_b2, mut w) = look(&exe, &set.tmp, "west", &west);
+    let mut e = look(&browser, &set.tmp, "east", &east);
+    let mut w = look(&browser, &set.tmp, "west", &west);
     e.wait_in_frame("the East report", &says("Overview"), START);
     w.wait_in_frame("the West report", &says("Overview"), START);
-    total(&mut e, "150");
-    total(&mut w, "12");
-    using(&mut e, "Apples");
-    total(&mut e, "100");
-    total(&mut w, "12");
+    total(&mut *e, "150");
+    total(&mut *w, "12");
+    using(&mut *e, "Apples");
+    total(&mut *e, "100");
+    total(&mut *w, "12");
     let (e_words, w_words) = (e.in_frame(WORDS).to_string(), w.in_frame(WORDS).to_string());
     assert!(!e_words.contains("Plums") && !w_words.contains("Pears"));
 
@@ -472,76 +461,93 @@ fn two_replicas_show_each_reader_its_rows() {
         &says("access to this report has ended"),
         SOON,
     );
-    total(&mut e, "100");
+    total(&mut *e, "100");
 }
 
 /// A frame allowed to export: its page as a PDF under its role, and a print; one that is not has
 /// neither, and nothing is offered.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn a_frame_exports_what_its_token_allows() {
-    let Some(exe) = chromium_exe() else { return };
+pub fn a_frame_exports_what_its_token_allows(which: Which) {
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-export");
     let site = Site::start();
     let Some((_server, at)) = set.serve(&site.origin, &[]) else {
         return;
     };
     let shots = shots_dir(&set.tmp, "embed-export");
-    let files = set.tmp.join("downloads");
-    std::fs::create_dir_all(&files).unwrap();
+    let files = set.tmp.join("profile").join("downloads");
     site.guide_page(&at, "?tabs=0");
     site.asks(
         &at,
         &set.owner,
         json!({"file": FILE, "model_roles": ["East"], "export": ["pdf"]}),
     );
-    let (_browser, mut p) = look(&exe, &set.tmp, "profile", &site);
-    p.downloads(&files);
+    let mut p = look(&browser, &set.tmp, "profile", &site);
     p.wait_in_frame("the report", &says("Overview"), START);
-    total(&mut p, "150");
+    total(&mut *p, "150");
     p.picture(&shots.join("1-allowed.png"));
-    p.eval("frame.focus()");
-    reach(&mut p, "Export to PDF");
-    p.press("Enter", 13, 0);
-    let start = Instant::now();
-    let pdf = loop {
-        let done = std::fs::read_dir(&files)
-            .unwrap()
-            .flatten()
-            .find(|f| f.path().extension().is_some_and(|x| x == "pdf"));
-        if let Some(f) = done {
-            break std::fs::read(f.path()).unwrap();
+    site_eval(&mut *p, "frame.focus()");
+    reach(&mut *p, "Export to PDF");
+    press(&mut *p, "Enter", 13, 0);
+    // the PDF the browser saves, taken away: another of its name may come
+    let saved = |p: &mut dyn Page| {
+        let start = Instant::now();
+        loop {
+            for f in std::fs::read_dir(&files).unwrap().flatten() {
+                // a browser may take the name before it writes the file
+                let is_pdf = f.path().extension().is_some_and(|x| x == "pdf");
+                let bytes = std::fs::read(f.path()).unwrap_or_default();
+                if is_pdf && !bytes.is_empty() {
+                    std::fs::remove_file(f.path()).unwrap();
+                    return bytes;
+                }
+            }
+            assert!(start.elapsed() < SOON, "no PDF was saved");
+            p.listen(Duration::from_millis(200));
         }
-        p.picture(&shots.join("2-exporting.png"));
-        assert!(start.elapsed() < SOON, "no PDF was saved");
-        p.listen(Duration::from_millis(200));
     };
+    let pdf = saved(&mut *p);
     assert!(pdf.starts_with(b"%PDF-"), "{} bytes", pdf.len());
-    // Print hands the browser a PDF in a frame of its own
-    reach(&mut p, "Print");
-    p.press("Enter", 13, 0);
-    p.wait_in_frame(
-        "the PDF to print",
-        "document.getElementById('bicraft-print-frame')?.src.startsWith('blob:')",
-        SOON,
+    // Firefox shows a PDF it saved in a tab of its own
+    p.listen(Duration::from_secs(1));
+    p.close_others();
+    // Print hands the browser a PDF in a frame of its own. The report's page tells of it: a headless
+    // browser that prints may answer nothing more in the frame
+    p.in_frame(
+        "new MutationObserver(() => { const f = document.getElementById('bicraft-print-frame'); \
+         if (f) parent.postMessage({printing: f.src}, '*') }).observe(document.body, {childList: true})",
     );
+    site_eval(
+        &mut *p,
+        "(window.printing = '', addEventListener('message', (e) => printing ||= e.data.printing || ''), 0)",
+    );
+    reach(&mut *p, "Print");
+    p.press("Enter", 13, 0);
+    p.until("printing.startsWith('blob:')");
+    if which == Which::WebKit && cfg!(target_os = "linux") {
+        // WebKit refuses the page's own PDF its frame: it is saved for the reader to print
+        assert!(saved(&mut *p).starts_with(b"%PDF-"));
+    }
     p.listen(Duration::from_secs(2));
-    assert!(!p.log.iter().any(|l| l.contains("Framing 'blob:")), "{:?}", p.log);
+    let refused = p.log().unwrap_or_default().iter();
+    assert_eq!(
+        refused.filter(|l| l.contains("Framing 'blob:")).count(),
+        0,
+        "{:?}",
+        p.log()
+    );
 
     site.asks(&at, &set.owner, json!({"file": FILE, "model_roles": ["East"]}));
-    let (_other, mut p) = look(&exe, &set.tmp, "profile-2", &site);
+    let mut p = look(&browser, &set.tmp, "profile-2", &site);
     p.wait_in_frame("the report again", &says("Overview"), START);
     p.picture(&shots.join("3-not-allowed.png"));
-    p.eval("frame.focus()");
-    let heard = tabs(&mut p, 12);
+    site_eval(&mut *p, "frame.focus()");
+    let heard = tabs(&mut *p, 12);
     assert!(!heard.iter().any(|h| h.contains("PDF")), "{heard:?}");
 }
 
 /// A server that has no room for one more view: the frame says so, and shows the report once there is.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn a_frame_waits_for_room_on_the_server() {
-    let Some(exe) = chromium_exe() else { return };
+pub fn a_frame_waits_for_room_on_the_server(which: Which) {
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-room");
     let site = Site::start();
     let Some((_server, at)) = set.serve(&site.origin, &["--max-views", "1"]) else {
@@ -555,18 +561,30 @@ fn a_frame_waits_for_room_on_the_server() {
     let view: Value = serde_json::from_str(&view).unwrap();
     site.guide_page(&at, "?tabs=0");
     site.asks(&at, &set.owner, body);
-    let (_browser, mut p) = look(&exe, &set.tmp, "profile", &site);
+    let mut p = look(&browser, &set.tmp, "profile", &site);
     p.wait_in_frame("the reason", &says("too many open files"), START);
     p.picture(&shots_dir(&set.tmp, "embed-room").join("1-full.png"));
     let headers = format!("{bearer}X-Bicraft-Token: {}\r\n", view["token"].as_str().unwrap());
     let close = format!("/w/sales/view/api/close?v={}", view["view"].as_str().unwrap());
     assert_eq!(http(&at, "POST", &close, &headers, "").0, 200);
     p.wait_in_frame("the report", &says("Overview"), SOON);
-    total(&mut p, "162");
+    total(&mut *p, "162");
+}
+
+/// Presses a key and leaves the frame the time to take it, as a hand does.
+fn press(p: &mut dyn Page, key: &str, code: u32, modifiers: u8) {
+    p.press(key, code, modifiers);
+    p.listen(Duration::from_millis(250));
+}
+
+/// The value of an expression in the site's own page, which sees what that page's script declares (a
+/// driver's script does not in every browser).
+fn site_eval(p: &mut dyn Page, script: &str) -> Value {
+    p.eval(&format!("window.eval({})", json!(script)))
 }
 
 /// What the keyboard's focus is said to be on, in the frame.
-fn on(p: &mut Page) -> String {
+fn on(p: &mut dyn Page) -> String {
     p.in_frame("document.getElementById('bicraft_words_focus').textContent")
         .as_str()
         .unwrap_or_default()
@@ -574,20 +592,20 @@ fn on(p: &mut Page) -> String {
 }
 
 /// What is said at each of `n` presses of Tab.
-fn tabs(p: &mut Page, n: usize) -> Vec<String> {
+fn tabs(p: &mut dyn Page, n: usize) -> Vec<String> {
     (0..n)
         .map(|_| {
-            p.press("Tab", 9, 0);
+            press(p, "Tab", 9, 0);
             on(p)
         })
         .collect()
 }
 
 /// Tab until the focus is on `name`.
-fn reach(p: &mut Page, name: &str) {
+fn reach(p: &mut dyn Page, name: &str) {
     let mut heard = Vec::new();
     for _ in 0..40 {
-        p.press("Tab", 9, 0);
+        press(p, "Tab", 9, 0);
         heard.push(on(p));
         if heard.last().is_some_and(|h| h.contains(name)) {
             return;
@@ -598,10 +616,8 @@ fn reach(p: &mut Page, name: &str) {
 
 /// The keyboard alone: from the host page into the frame, to the slicer, an item picked, and out of
 /// the frame again on the other side; and what the frame's accessibility tree says.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn a_frame_is_worked_by_keyboard_alone() {
-    let Some(exe) = chromium_exe() else { return };
+pub fn a_frame_is_worked_by_keyboard_alone(which: Which) {
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-keyboard");
     let site = Site::start();
     let Some((_server, at)) = set.serve(&site.origin, &[]) else {
@@ -616,10 +632,10 @@ fn a_frame_is_worked_by_keyboard_alone() {
             .replace("</iframe>", "</iframe><button id=\"after\">After</button>");
     }
     site.asks(&at, &set.owner, json!({"file": FILE}));
-    let (_browser, mut p) = look(&exe, &set.tmp, "profile", &site);
+    let mut p = look(&browser, &set.tmp, "profile", &site);
     let shots = shots_dir(&set.tmp, "embed-keyboard");
     p.wait_in_frame("the report", &says("Overview"), START);
-    total(&mut p, "162");
+    total(&mut *p, "162");
 
     // what a screen reader finds: the place of the keyboard's focus, then the report in words
     let tree = p.accessibility();
@@ -641,31 +657,31 @@ fn a_frame_is_worked_by_keyboard_alone() {
 
     // in from the page, to the slicer; an item picked there filters the card
     p.eval("document.getElementById('before').focus()");
-    reach(&mut p, "Product, Slicer");
+    reach(&mut *p, "Product, Slicer");
     p.picture(&shots.join("1-slicer.png"));
-    p.press("ArrowRight", 39, 2);
-    p.press(" ", 32, 0);
-    total(&mut p, "105");
+    press(&mut *p, "ArrowRight", 39, CTRL);
+    press(&mut *p, " ", 32, 0);
+    total(&mut *p, "105");
     p.picture(&shots.join("2-picked.png"));
-    p.press("Escape", 27, 0);
+    press(&mut *p, "Escape", 27, 0);
     // the page tabs, then out of the frame, on the other side of it
-    reach(&mut p, "Details");
-    p.press("Enter", 13, 0);
+    reach(&mut *p, "Details");
+    press(&mut *p, "Enter", 13, 0);
     p.wait_in_frame(
         "the second page",
         "document.querySelector('#bicraft_words h1').textContent.endsWith('Details')",
         SOON,
     );
-    out(&mut p, 0, "after");
+    out(&mut *p, 0, "after");
     // and back through it
-    out(&mut p, 8, "before");
+    out(&mut *p, SHIFT, "before");
 }
 
-/// Tab (`modifiers` 0) or Shift+Tab (8) until the focus is on the site's own button `id`.
-fn out(p: &mut Page, modifiers: u32, id: &str) {
+/// Tab (`modifiers` 0) or Shift+Tab until the focus is on the site's own button `id`.
+fn out(p: &mut dyn Page, modifiers: u8, id: &str) {
     let mut heard = Vec::new();
     for _ in 0..20 {
-        p.press("Tab", 9, modifiers);
+        press(p, "Tab", 9, modifiers);
         if p.eval("document.activeElement.id") == json!(id) {
             return;
         }
@@ -729,14 +745,12 @@ fn cluster(set: &Setup, kube: Arc<bicraft_controller::FakeKube>, listen: String,
 
 /// Behind the workspace controller's gateway: a frame on a workspace that sleeps says so, wakes it
 /// with its token and shows the report; the workspace stopped under it wakes again for it.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn a_frame_wakes_a_workspace_that_sleeps() {
+pub fn a_frame_wakes_a_workspace_that_sleeps(which: Which) {
     use bicraft_auth::acl::{Access, Acl, Grant};
     use bicraft_auth::{AuthConfig, Authenticator, embed::EmbedKey};
     use bicraft_controller::kube::Kube;
     use bicraft_controller::{Config, Controller, FakeKube, Gateway, GatewayConfig, Resource, Upstream};
-    let Some(exe) = chromium_exe() else { return };
+    let Some(browser) = driven(which) else { return };
     let set = Setup::new("embed-asleep");
     let site = Site::start();
     let at = format!("127.0.0.1:{}", free_port());
@@ -784,42 +798,41 @@ fn a_frame_wakes_a_workspace_that_sleeps() {
     });
     site.guide_page(&at, "?tabs=1");
     assert!(!ctl.workspace("sales").unwrap().awake);
-    let (_browser, mut p) = look(&exe, &set.tmp, "profile", &site);
+    let mut p = look(&browser, &set.tmp, "profile", &site);
     p.wait_in_frame(
         "the page that waits",
         "document.body.textContent.includes('Opening the report')",
         START,
     );
     p.wait_in_frame("the report", &says("Overview"), START);
-    total(&mut p, "150");
-    using(&mut p, "Pears");
-    total(&mut p, "50");
+    total(&mut *p, "150");
+    using(&mut *p, "Pears");
+    total(&mut *p, "50");
 
-    using(&mut p, "Details");
+    using(&mut *p, "Details");
     let details = "document.querySelector('#bicraft_words h1').textContent.endsWith('Details')";
     p.wait_in_frame("the second page", details, SOON);
 
     // the pod stopped under the frame: its next try wakes another, which knows nothing of the
     // frame's view, and the report comes back by itself on the page it showed
-    p.in_frame("window.ended = false; new MutationObserver(() => { ended ||= document.body.textContent.includes('has ended') }).observe(document.body, {subtree: true, childList: true, characterData: true})");
-    let before = p.log.len();
+    p.in_frame("(window.ended = false, new MutationObserver(() => { ended ||= document.body.textContent.includes('has ended') }).observe(document.body, {subtree: true, childList: true, characterData: true}))");
+    p.in_frame("performance.clearResourceTimings()");
     // another view, then the page asked of it
-    let back = |p: &Page| {
-        let mut asked = p.log[before..].iter();
-        asked.any(|l| l.contains("/api/session")) && asked.any(|l| l.contains("/api/interact"))
-    };
+    let back = "(() => { const asked = performance.getEntriesByType('resource').map(e => e.name); \
+                const view = asked.findIndex(a => a.includes('/api/session')); \
+                return view >= 0 && asked.slice(view).some(a => a.includes('/api/interact')); })()";
     ctl.set_awake("sales", false).unwrap();
     let start = Instant::now();
-    while !back(&p) {
+    while p.in_frame(back) != true {
         assert!(start.elapsed() < START, "the frame never opened another view");
         p.listen(Duration::from_millis(200));
     }
     p.listen(Duration::from_secs(1));
     p.wait_in_frame("the same page", details, SOON);
-    using(&mut p, "Overview");
-    total(&mut p, "150");
-    using(&mut p, "Apples");
-    total(&mut p, "100");
+    using(&mut *p, "Overview");
+    total(&mut *p, "150");
+    using(&mut *p, "Apples");
+    total(&mut *p, "100");
     assert_eq!(p.in_frame("ended"), false);
     stop.store(true, Ordering::SeqCst);
 }

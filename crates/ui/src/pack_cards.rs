@@ -95,14 +95,18 @@ pub fn measures_of(snap: &Value) -> Vec<(String, String)> {
 
 /// The `visual.format` parameters binding colour `object.property` to measure `(table, name)`
 /// row by row (none: unbinding it): PBIR's measure expression as the fill, on the entry whose
-/// selector is a data view wildcard (every data point), as Desktop writes a conditional colour.
-pub fn fx_params(object: &str, prop: &str, measure: Option<(&str, &str)>) -> Value {
+/// selector is a data view wildcard (every data point), as Desktop writes a conditional colour;
+/// `whole`, on the entry without a selector (the visual's one colour).
+pub fn fx_params(object: &str, prop: &str, measure: Option<(&str, &str)>, whole: bool) -> Value {
     let value = measure.map_or(Value::Null, |(t, n)| {
         json!({"solid": {"color": {"expr": {"Measure": {
             "Expression": {"SourceRef": {"Entity": t}}, "Property": n}}}}})
     });
-    json!({"objects": [{"object": object, "property": prop, "value": value,
-                        "selector": {"data": [{"dataViewWildcard": {"matchingOption": 0}}]}}]})
+    let mut edit = json!({"object": object, "property": prop, "value": value});
+    if !whole {
+        edit["selector"] = json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]});
+    }
+    json!({"objects": [edit]})
 }
 
 /// The phrase `en` or `fr` in language `l` (English when the French is missing).
@@ -349,8 +353,9 @@ fn row_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, title: &str, r: &Value) -
             picked = control_ui(ui, cx, &key, control, r, &cur, &name);
         });
     });
-    if r.get("fx").and_then(Value::as_bool) == Some(true)
-        && let Some(e) = fx_ui(ui, cx, object, prop, &name)
+    let fx = r.get("fx").unwrap_or(&Value::Null);
+    if (fx == &json!(true) || fx == &json!("whole"))
+        && let Some(e) = fx_ui(ui, cx, (object, prop), &name, fx != &json!(true))
     {
         return Some(e);
     }
@@ -363,8 +368,14 @@ fn row_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, title: &str, r: &Value) -
 }
 
 /// A colour's "Bind to a measure" list: Default (no measure) first, then the model's measures;
-/// the edit it committed.
-fn fx_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, prop: &str, row: &str) -> Option<Edit> {
+/// the edit it committed. `whole`: for the whole visual, not row by row.
+fn fx_ui(
+    ui: &mut Ui,
+    cx: &mut Ctx<'_>,
+    (object, prop): (&str, &str),
+    row: &str,
+    whole: bool,
+) -> Option<Edit> {
     let l = cx.l;
     let key = format!("{object}.{prop}#fx");
     let cur = cx.pending.get(&key).cloned().unwrap_or_else(|| {
@@ -399,7 +410,7 @@ fn fx_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, prop: &str, row: &str) -> 
     });
     Some(Edit {
         key: Some(key),
-        params: fx_params(object, prop, measure),
+        params: fx_params(object, prop, measure, whole),
         shown: v,
     })
 }

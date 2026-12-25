@@ -160,6 +160,27 @@ fn paused_visuals_keep_their_last_data_until_refreshed() {
     assert_eq!(s.snapshot()["report"]["settings"]["paused"], true);
 }
 
+/// `report.validate` looks at the report without drawing it when no chart shows labels: it neither takes
+/// a Refresh visuals nor forgets what a paused report shows.
+#[test]
+fn a_check_of_a_paused_report_leaves_its_refresh_to_the_next_view() {
+    let (mut s, _, card, _) = shop();
+    assert_eq!(total(&s.snapshot(), &card), 155.0);
+    run(&mut s, "report.pause_visuals", json!({}));
+    run(
+        &mut s,
+        "measure.set",
+        json!({"name": "Total", "expression": "SUM(Sales[Amount]) * 2"}),
+    );
+    run(&mut s, "report.validate", json!({}));
+    assert_eq!(total(&s.snapshot(), &card), 155.0);
+    run(&mut s, "report.refresh_visuals", json!({}));
+    run(&mut s, "report.validate", json!({}));
+    let snap = s.snapshot();
+    assert_eq!(total(&snap, &card), 310.0);
+    assert!(data(&snap, &card).get("pending").is_none());
+}
+
 #[test]
 fn the_presets_write_query_reduction_and_turn_default_interactions_off() {
     let (mut s, page, card, chart) = shop();

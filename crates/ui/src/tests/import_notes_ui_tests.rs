@@ -120,3 +120,20 @@ fn imported_objects_say_what_their_source_left_out() {
     steps(&mut h, 6);
     h.get_by_label_contains("“Clients” is left out");
 }
+
+/// A project whose last save was cut short says so when it is opened, once.
+#[test]
+fn an_interrupted_save_is_said_when_the_project_is_opened() {
+    let dir = TempDir::new("ui-interrupted-save");
+    let mut s = bicraft_engine::Session::new();
+    s.execute("project.new", &json!({"dir": dir.path(), "name": "Shop"}))
+        .unwrap();
+    let staging = dir.join(".bicraft-save");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("new-0"), "half").unwrap();
+    let path = dir.join("Shop.pbip");
+    opened("en-US", &path).get_by_label_contains("The last save of this project did not complete");
+    assert!(!staging.exists());
+    let h = opened("fr-FR", &path);
+    assert!(h.query_by_label_contains("n'a pas abouti").is_none());
+}

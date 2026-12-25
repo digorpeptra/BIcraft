@@ -81,9 +81,10 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, Literal, NativeQuery,
-    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, Source,
+    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, RowsFolding, Source, TableKeys,
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
+use bicraft_data::sql_text;
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -363,6 +364,7 @@ impl PostgresConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             redshift: false,
             vertica: true,
             datavirtuality: false,
@@ -414,6 +416,7 @@ impl PostgresConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             redshift: false,
             vertica: false,
             datavirtuality: true,
@@ -581,6 +584,7 @@ impl Connector for PostgresConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             redshift,
             vertica: false,
             datavirtuality: false,
@@ -594,6 +598,8 @@ struct Object {
     schema: String,
     item: String,
     view: bool,
+    /// The numbers of its columns whose collation finds unlike texts equal ([`sql::OBJECTS`]).
+    loose: Vec<i16>,
 }
 
 /// The navigation tree and queries of one connector call.
@@ -618,6 +624,8 @@ struct PgSource {
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the catalog says of a table, by its navigation name.
+    keys: HashMap<String, TableKeys>,
     /// `AmazonRedshift.Database`: schema then table navigation, Redshift's catalog and dialect.
     redshift: bool,
     /// `Vertica.Database`: schema then table navigation, Vertica's protocol, catalog and
@@ -727,7 +735,12 @@ impl PgSource {
         } else {
             sql::OBJECTS
         };
-        let r = self.with(|c| c.simple_query(listing, MAX_LISTING))?;
+        let r = match self.with(|c| c.simple_query(listing, MAX_LISTING)) {
+            Err(e) if listing == sql::OBJECTS && e.kind == ConnectErrorKind::DataSource => {
+                self.with(|c| c.simple_query(sql::PLAIN_OBJECTS, MAX_LISTING))?
+            }
+            r => r?,
+        };
         let list: Vec<Object> = r
             .rows
             .iter()
@@ -736,6 +749,9 @@ impl PgSource {
                     schema: text_at(row, 0)?,
                     item: text_at(row, 1)?,
                     view: matches!(text_at(row, 2)?.as_str(), "v" | "m" | "VIEW"),
+                    loose: text_at(row, 3)
+                        .map(|n| n.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+                        .unwrap_or_default(),
                 })
             })
             .collect();
@@ -782,9 +798,17 @@ impl PgSource {
         let cols: Vec<RemoteColumn> = if self.vertica || self.datavirtuality {
             self.with(|c| c.simple_query(&text, 0))?.columns
         } else {
+            let mut listed = self.listing.iter().flatten();
+            let loose = listed
+                .find(|o| sql::path(&[&o.schema, &o.item]) == name)
+                .map(|o| o.loose.clone())
+                .unwrap_or_default();
             self.with(|c| c.describe(&text, &params))?
                 .iter()
-                .map(|f| types::column(&f.name, f.type_oid))
+                .map(|f| match types::column(&f.name, f.type_oid) {
+                    c if loose.contains(&f.column) => types::under_c(c),
+                    c => c,
+                })
                 .collect()
         };
         self.tables.insert(name.to_string(), cols.clone());
@@ -806,14 +830,31 @@ impl PgSource {
 
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        let mut name = self.table(&q.table)?;
-        let cols = q.own_columns(self.table_columns(&name)?);
+        self.select_columns(q).map(|(text, _)| text)
+    }
+
+    /// The statement of a folded query, and the columns of its rows where another reads them
+    /// ([`RemoteQuery::rows`]; none for a grouping with aggregates, which none reads).
+    fn select_columns(&mut self, q: &RemoteQuery) -> Result<(String, Vec<RemoteColumn>), ConnectError> {
+        let failed = |e: String| ConnectError::new(ConnectErrorKind::DataSource, e);
+        let (mut name, all) = match &q.rows {
+            Some(r) => {
+                let (text, columns) = self.select_columns(&r.query)?;
+                sql::rows(&text, &columns, r.change.as_ref()).map_err(failed)?
+            }
+            None => {
+                let name = self.table(&q.table)?;
+                let all = self.table_columns(&name)?;
+                (name, all)
+            }
+        };
+        let cols = q.own_columns(all.clone());
         if !q.union.is_empty() {
             let mut names = Vec::with_capacity(q.union.len());
             for b in &q.union {
                 names.push(self.table(&b.table)?);
             }
-            name = sql::union(q, &names).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+            name = sql::union(q, &names, &all).map_err(failed)?;
         }
         let mut joined = Vec::with_capacity(q.joins.len());
         for j in &q.joins {
@@ -830,7 +871,14 @@ impl PgSource {
         } else {
             sql::select
         };
-        select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        let text = select(q, &name, &cols, &joined).map_err(failed)?;
+        let read = q.group.as_ref().is_none_or(|g| g.aggregates.is_empty());
+        let columns = if read {
+            sql_text::output(q, &cols, &joined).map_err(failed)?
+        } else {
+            Vec::new()
+        };
+        Ok((text, columns))
     }
 }
 
@@ -1017,9 +1065,11 @@ impl Source for PgSource {
         !self.vertica && !self.datavirtuality
     }
 
-    /// Not a text comparison on Data Virtuality, whose collation is not documented.
+    /// Not a text comparison on Data Virtuality, whose collation is not documented, nor one with a
+    /// text holding a NUL character, which no value here holds and no literal can write.
     fn folds_filter(&self, pred: &Pred) -> bool {
         !(self.datavirtuality && compares_text(pred))
+            && !pred.compares(&|v| matches!(v, Literal::Text(t) if t.contains('\0')))
     }
 
     /// Not on Data Virtuality: its keys may be text, compared under an undocumented collation.
@@ -1046,6 +1096,37 @@ impl Source for PgSource {
     /// Not on Data Virtuality: the join's keys may be text.
     fn folds_join(&self) -> bool {
         self.query.is_none() && !self.datavirtuality
+    }
+
+    /// PostgreSQL's own dialect only.
+    fn folds_rows(&self) -> Option<RowsFolding> {
+        self.folds_union().then_some(RowsFolding {
+            full_join: true,
+            median: true,
+            exact_texts: true,
+        })
+    }
+
+    fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {
+        let [name] = path else {
+            return Ok(TableKeys::default());
+        };
+        if let Some(k) = self.keys.get(name) {
+            return Ok(k.clone());
+        }
+        let list = self.objects()?;
+        let Some(o) = list.iter().find(|o| format!("{}.{}", o.schema, o.item) == *name) else {
+            return Ok(TableKeys::default());
+        };
+        let text = sql::table_keys(&o.schema, &o.item).map_err(unsupported)?;
+        let keys = match self.with(|c| c.simple_query(&text, MAX_LISTING)) {
+            Ok(r) => TableKeys::from_rows(&r.rows),
+            // a server that speaks PostgreSQL's protocol without all of its catalogue
+            Err(e) if e.kind == ConnectErrorKind::DataSource => TableKeys::default(),
+            Err(e) => return Err(e),
+        };
+        self.keys.insert(name.clone(), keys.clone());
+        Ok(keys)
     }
 
     /// PostgreSQL's own dialect only (its `UPPER` under `COLLATE "C"`).
@@ -1130,6 +1211,7 @@ impl Source for PgSource {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            keys: HashMap::new(),
             redshift: self.redshift,
             vertica: self.vertica,
             datavirtuality: self.datavirtuality,

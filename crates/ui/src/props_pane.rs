@@ -386,7 +386,11 @@ impl Props<'_> {
             p.check(ui, l.t("Is hidden", "Masquée"), yes(c, "hidden"), |v| {
                 ("column.set", with(&base, json!({"hidden": v})))
             });
-            let types = values(enum_values("column.set", "data_type"));
+            let types = named(
+                enum_values("column.set", "data_type"),
+                crate::data_view::DATA_TYPES,
+                l,
+            );
             p.choose(
                 ui,
                 &key("data_type"),
@@ -425,7 +429,7 @@ impl Props<'_> {
                 |v| ("column.set", with(&base, json!({"sort_by_column": v}))),
             );
             let mut cats = vec![(None, l.t("Uncategorized", "Non catégorisée").to_string())];
-            cats.extend(values(DATA_CATEGORIES));
+            cats.extend(named(DATA_CATEGORIES, crate::data_view::CATEGORIES, l));
             let cat = c.get("data_category").and_then(Value::as_str);
             p.choose(
                 ui,
@@ -435,7 +439,11 @@ impl Props<'_> {
                 &cats,
                 |v| ("column.set", with(&base, json!({"data_category": v}))),
             );
-            let sums = values(enum_values("column.set", "summarize_by"));
+            let sums = named(
+                enum_values("column.set", "summarize_by"),
+                crate::data_view::SUMMARIZE,
+                l,
+            );
             let sum = c.get("summarize_by").and_then(Value::as_str);
             p.choose(
                 ui,
@@ -485,7 +493,7 @@ impl Props<'_> {
             );
             // Image URL draws the measure's text as an image in tables and matrices
             let mut cats = vec![(None, l.t("Uncategorized", "Non catégorisée").to_string())];
-            cats.extend(values(DATA_CATEGORIES));
+            cats.extend(named(DATA_CATEGORIES, crate::data_view::CATEGORIES, l));
             p.choose(
                 ui,
                 &key("data_category"),
@@ -537,7 +545,7 @@ impl Props<'_> {
             let active = r.get("active").and_then(Value::as_bool) != Some(false);
             p.check(
                 ui,
-                l.t("Make this relationship active", "Relation active"),
+                l.t("Make this relationship active", "Rendre cette relation active"),
                 active,
                 |v| ("relationship.set", with(base, json!({"active": v}))),
             );
@@ -546,7 +554,7 @@ impl Props<'_> {
                 ui,
                 l.t(
                     "Apply security filter in both directions",
-                    "Filtre de sécurité dans les deux sens",
+                    "Appliquer le filtre de sécurité dans les deux sens",
                 ),
                 both,
                 |v| {
@@ -947,7 +955,7 @@ impl Props<'_> {
                     );
                 }
                 let mut cats = vec![(None, l.t("Uncategorized", "Non catégorisée").to_string())];
-                cats.extend(values(DATA_CATEGORIES));
+                cats.extend(named(DATA_CATEGORIES, crate::data_view::CATEGORIES, l));
                 p.choose_mixed(
                     ui,
                     &key("data_category"),
@@ -956,7 +964,11 @@ impl Props<'_> {
                     &cats,
                     |v| set(json!({"data_category": v})),
                 );
-                let sums = values(enum_values("column.set", "summarize_by"));
+                let sums = named(
+                    enum_values("column.set", "summarize_by"),
+                    crate::data_view::SUMMARIZE,
+                    l,
+                );
                 p.choose_mixed(
                     ui,
                     &key("summarize_by"),
@@ -1043,6 +1055,24 @@ fn split_terms(v: &str) -> Vec<String> {
 /// A text field's value for a property that `null` clears.
 fn nullable(v: &str) -> Value {
     if v.is_empty() { Value::Null } else { json!(v) }
+}
+
+/// The choices of a list whose codes have names in `names` (code, English, French), as the Column
+/// tools show them.
+fn named(
+    list: &[&str],
+    names: &[(&str, &'static str, &'static str)],
+    l: Lang,
+) -> Vec<(Option<String>, String)> {
+    list.iter()
+        .map(|v| {
+            let name = names.iter().find(|(code, _, _)| code == v);
+            (
+                Some(v.to_string()),
+                name.map_or(*v, |(_, en, fr)| l.t(en, fr)).to_string(),
+            )
+        })
+        .collect()
 }
 
 fn values(list: &[&str]) -> Vec<(Option<String>, String)> {

@@ -1,15 +1,17 @@
 //! Reading and saving the report of a PBIP project. Reports are read from PBIR (`definition/`,
 //! through `bicraft_pbir`) or from the legacy `report.json` (through `bicraft_layout`), and are
-//! always saved as PBIR. Saving a legacy project converts it: `definition/` is written first,
-//! then `definition.pbir` is raised to a version that makes Desktop read PBIR, and only then is
-//! `report.json` removed (see `docs/formats/pbip.md`, "Saving a report").
+//! always saved as PBIR. Saving a legacy project converts it, in one commit: `definition/` is
+//! written, `definition.pbir` is raised to a version that makes Desktop read PBIR and `report.json`
+//! is removed (see `docs/formats/pbip.md`, "Saving a report").
 
 use std::path::{Path, PathBuf};
 
+use bicraft_env::changes::Changes;
 use bicraft_report::Report;
 use serde_json::Value;
 
-use crate::create::{json_text, replace_file};
+use crate::create::json_text;
+use crate::save::write_all;
 use crate::{Error, Project, ReportFormat, read_capped};
 
 /// `definition.pbir` version from which Desktop reads a PBIR `definition/` folder.
@@ -37,6 +39,13 @@ pub fn read_report(project: &Project) -> Result<Report, Error> {
 /// converted: see the module documentation. Returns the report format now on disk (always
 /// [`ReportFormat::Pbir`]).
 pub fn save_report(project: &Project, report: &Report) -> Result<ReportFormat, Error> {
+    let mut c = Changes::new();
+    plan_report(project, report, &mut c)?;
+    write_all(project, c)?;
+    Ok(ReportFormat::Pbir)
+}
+
+pub(crate) fn plan_report(project: &Project, report: &Report, c: &mut Changes) -> Result<(), Error> {
     let Some(dir) = &project.report else {
         return Err(Error::NoReport(project.root.clone()));
     };
@@ -46,21 +55,21 @@ pub fn save_report(project: &Project, report: &Report) -> Result<ReportFormat, E
         ReportFormat::Pbir => None,
         ReportFormat::Legacy | ReportFormat::Missing => Some(upgraded_definition(dir)?),
     };
-    bicraft_pbir::write_dir(report, dir).map_err(|e| Error::Pbir(dir.join("definition"), e))?;
+    bicraft_pbir::plan_dir(report, dir, c).map_err(|e| Error::Pbir(dir.join("definition"), e))?;
     if let Some(upgrade) = upgrade {
         let written = dir.join("definition").join("report.json");
-        if !written.is_file() {
+        if !c.writes(&written) {
             return Err(Error::ReportNotWritten(written));
         }
         if let Some((path, text)) = upgrade {
-            replace_file(&path, &text)?;
+            c.write(path, text.into_bytes());
         }
         let legacy = dir.join("report.json");
         if legacy.exists() {
-            std::fs::remove_file(&legacy).map_err(|e| Error::Io(legacy, e))?;
+            c.remove(legacy);
         }
     }
-    Ok(ReportFormat::Pbir)
+    Ok(())
 }
 
 /// The new text of `definition.pbir` when its `version` is below 3.0 (Desktop then ignores

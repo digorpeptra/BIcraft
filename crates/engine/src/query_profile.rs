@@ -126,7 +126,7 @@ fn histogram_kind(ty: DataType, kind: Option<DateKind>) -> Option<hist::Kind> {
         DataType::DateTime => match kind {
             Some(DateKind::Date) => Some(hist::Kind::Date),
             None | Some(DateKind::DateTime) => Some(hist::Kind::DateTime),
-            Some(DateKind::Time | DateKind::DateTimeZone | DateKind::Duration) => None,
+            Some(DateKind::Time | DateKind::DateTimeZone | DateKind::Duration | DateKind::Percentage) => None,
         },
         _ => None,
     }

@@ -3,19 +3,22 @@
 //! Use headers as first row, Move (reorder), Duplicate column, Index column, Merge columns,
 //! Conditional column, and the Transform / Add column menus' Format, Extract, Standard,
 //! Scientific, Trigonometry, Rounding, Information, Date, Time and Duration items, each in place
-//! (`Table.TransformColumns`) or as a new column (`Table.AddColumn`).
+//! (`Table.TransformColumns`) or as a new column (`Table.AddColumn`); Count rows, Convert to list,
+//! Split column by number of characters, Invoke custom function, and the Add column tab's
+//! Standard operations between columns.
 //!
 //! The function shapes follow the public Power Query M function reference (Microsoft Learn:
 //! `Table.Skip`, `Table.RemoveLastN`, `Table.FirstN`, `Table.LastN`, `Table.Range`,
 //! `Table.AlternateRows`, `Table.RemoveRowsWithErrors`, `Table.SelectRowsWithErrors`,
 //! `Table.ReplaceErrorValues`, `Table.FillDown`, `Table.FillUp`, `Table.Transpose`,
 //! `Table.ReverseRows`, `Table.DemoteHeaders`, `Table.ReorderColumns`, `Table.DuplicateColumn`,
-//! `Table.AddIndexColumn`, `Table.CombineColumns`, `Table.TransformColumns`, `Table.AddColumn`
+//! `Table.AddIndexColumn`, `Table.CombineColumns`, `Table.TransformColumns`, `Table.AddColumn`,
+//! `Table.RowCount`, `Table.SplitColumn`, `Splitter.SplitTextByRepeatedLengths`, `List.Product`
 //! and the `Text.*`, `Number.*`, `Date.*`, `DateTime.*` and `Time.*` functions they call). The
 //! English step and column names are BIcraft's choice in the style of the first ribbon's; they are
 //! not compared with what Desktop writes.
 
-use super::transform::{FilterOp, Literal, MAX_COLUMNS, field, ident, text};
+use super::transform::{FilterOp, Literal, MAX_COLUMNS, MAX_PARTS, field, ident, text, texts};
 
 /// Largest row count or position a row transform takes.
 pub const MAX_ROWS: u64 = 1_000_000_000;
@@ -825,9 +828,129 @@ impl Stat {
     }
 }
 
+/// An operation of the Standard menu between the values of several columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic {
+    Add,
+    Multiply,
+    Subtract,
+    Divide,
+    IntegerDivide,
+    Modulo,
+    /// `[A] * [B] / 100`: B percent of A.
+    Percentage,
+    /// `[A] / [B] * 100`: A as a percentage of B.
+    PercentOf,
+}
+
+impl Arithmetic {
+    pub const ALL: [Arithmetic; 8] = [
+        Arithmetic::Add,
+        Arithmetic::Multiply,
+        Arithmetic::Subtract,
+        Arithmetic::Divide,
+        Arithmetic::IntegerDivide,
+        Arithmetic::Modulo,
+        Arithmetic::Percentage,
+        Arithmetic::PercentOf,
+    ];
+
+    /// The name of the same operation with a value (`column_op`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Arithmetic::Add => "add",
+            Arithmetic::Multiply => "multiply",
+            Arithmetic::Subtract => "subtract",
+            Arithmetic::Divide => "divide",
+            Arithmetic::IntegerDivide => "integer_divide",
+            Arithmetic::Modulo => "modulo",
+            Arithmetic::Percentage => "percentage",
+            Arithmetic::PercentOf => "percent_of",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    /// Whether it takes more than two columns.
+    pub fn takes_many(self) -> bool {
+        matches!(self, Arithmetic::Add | Arithmetic::Multiply)
+    }
+
+    /// The new column's default name.
+    pub fn column_name(self) -> &'static str {
+        match self {
+            Arithmetic::Add => "Addition",
+            Arithmetic::Multiply => "Multiplication",
+            Arithmetic::Subtract => "Subtraction",
+            Arithmetic::Divide => "Division",
+            Arithmetic::IntegerDivide => "Integer-Division",
+            Arithmetic::Modulo => "Modulo",
+            Arithmetic::Percentage => "Percentage",
+            Arithmetic::PercentOf => "Percent Of",
+        }
+    }
+
+    /// The M over the values `x` (two or more).
+    fn m(self, x: &[String], skip_blanks: bool) -> Result<String, String> {
+        if self.takes_many() && x.len() >= 2 {
+            if skip_blanks {
+                let list = if self == Arithmetic::Add { "Sum" } else { "Product" };
+                return Ok(format!("List.{list}({{{}}})", x.join(", ")));
+            }
+            let sign = if self == Arithmetic::Add { " + " } else { " * " };
+            return Ok(x.join(sign));
+        }
+        let [a, b] = x else {
+            return Err(format!(
+                "column_arithmetic: `{}` takes {} columns",
+                self.name(),
+                if self.takes_many() { "two or more" } else { "two" }
+            ));
+        };
+        Ok(match self {
+            Arithmetic::Add => format!("{a} + {b}"),
+            Arithmetic::Multiply => format!("{a} * {b}"),
+            Arithmetic::Subtract => format!("{a} - {b}"),
+            Arithmetic::Divide => format!("{a} / {b}"),
+            Arithmetic::IntegerDivide => format!("Number.IntegerDivide({a}, {b})"),
+            Arithmetic::Modulo => format!("Number.Mod({a}, {b})"),
+            Arithmetic::Percentage => format!("{a} * {b} / 100"),
+            Arithmetic::PercentOf => format!("{a} / {b} * 100"),
+        })
+    }
+
+    /// The new column's M type.
+    fn ty(self) -> &'static str {
+        match self {
+            Arithmetic::IntegerDivide => "Int64.Type",
+            _ => "type number",
+        }
+    }
+}
+
+/// What a parameter of an invoked function is given.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Argument {
+    /// The row's value in this column.
+    Column(String),
+    Value(Literal),
+}
+
 /// The transforms of this module.
 #[derive(Debug, Clone, PartialEq)]
 pub enum More {
+    /// The query's value becomes the table's number of rows.
+    CountRows,
+    /// Convert to list, Drill down: the query's value becomes the column's values.
+    ToList(String),
+    /// Split a text column every `length` characters into `parts` columns `column.1`…
+    SplitLength {
+        column: String,
+        length: u64,
+        parts: usize,
+    },
     RemoveTopRows(u64),
     RemoveBottomRows(u64),
     KeepTopRows(u64),
@@ -897,7 +1020,26 @@ pub enum More {
         add: bool,
         name: Option<String>,
     },
+    /// Standard over several columns: a new column `name` with `op` between each row's values, in
+    /// the columns' order. A blank gives a blank, as M's operators do, unless `skip_blanks`: Add and
+    /// Multiply then leave it out, as `List.Sum` and `List.Product` do (and Statistics › Sum).
+    ColumnArithmetic {
+        op: Arithmetic,
+        columns: Vec<String>,
+        name: Option<String>,
+        skip_blanks: bool,
+    },
+    /// Invoke custom function: a new column `name` with function query `function` called for
+    /// each row.
+    InvokeFunction {
+        function: String,
+        arguments: Vec<Argument>,
+        name: Option<String>,
+    },
 }
+
+/// Most arguments of one invoked function.
+pub const MAX_ARGUMENTS: usize = 100;
 
 fn columns_ok(what: &str, c: &[String], may_be_empty: bool) -> Result<(), String> {
     if c.is_empty() && !may_be_empty {
@@ -912,11 +1054,13 @@ fn columns_ok(what: &str, c: &[String], may_be_empty: bool) -> Result<(), String
     Ok(())
 }
 
-fn texts(items: &[String]) -> String {
-    format!(
-        "{{{}}}",
-        items.iter().map(|s| text(s)).collect::<Vec<_>>().join(", ")
-    )
+/// A new column's name: the one given (never empty), else `default`.
+fn new_name<'a>(what: &str, given: Option<&'a str>, default: &'a str) -> Result<&'a str, String> {
+    match given.map(str::trim) {
+        None => Ok(default),
+        Some("") => Err(format!("{what}: the new column's name cannot be empty")),
+        Some(n) => Ok(n),
+    }
 }
 
 fn rows_ok(what: &str, n: u64) -> Result<u64, String> {
@@ -930,6 +1074,9 @@ fn rows_ok(what: &str, n: u64) -> Result<u64, String> {
 impl More {
     pub fn kind(&self) -> &'static str {
         match self {
+            More::CountRows => "count_rows",
+            More::ToList(_) => "to_list",
+            More::SplitLength { .. } => "split_length",
             More::RemoveTopRows(_) => "remove_top_rows",
             More::RemoveBottomRows(_) => "remove_bottom_rows",
             More::KeepTopRows(_) => "keep_top_rows",
@@ -952,11 +1099,17 @@ impl More {
             More::ConditionalColumn { .. } => "conditional_column",
             More::ColumnOp { .. } => "column_op",
             More::Statistics { .. } => "statistics",
+            More::ColumnArithmetic { .. } => "column_arithmetic",
+            More::InvokeFunction { .. } => "invoke_function",
         }
     }
 
     pub fn step_name(&self) -> String {
         match self {
+            More::CountRows => "Counted Rows".into(),
+            // the column's name, as a drill down reads in the steps list
+            More::ToList(column) => column.clone(),
+            More::SplitLength { .. } => "Split Column by Position".into(),
             More::RemoveTopRows(_) => "Removed Top Rows".into(),
             More::RemoveBottomRows(_) => "Removed Bottom Rows".into(),
             More::KeepTopRows(_) => "Kept First Rows".into(),
@@ -995,6 +1148,8 @@ impl More {
             } => "Counted Distinct Values".into(),
             More::Statistics { stat, add: false, .. } => format!("Calculated {}", stat.names().0),
             More::Statistics { stat, add: true, .. } => format!("Inserted {}", stat.names().0),
+            More::ColumnArithmetic { op, .. } => format!("Inserted {}", op.column_name()),
+            More::InvokeFunction { .. } => "Invoked Custom Function".into(),
         }
     }
 
@@ -1002,6 +1157,34 @@ impl More {
     pub fn m(&self, prev: &str) -> Result<String, String> {
         let p = ident(prev);
         Ok(match self {
+            More::CountRows => format!("Table.RowCount({p})"),
+            More::ToList(column) => {
+                if column.is_empty() {
+                    return Err("to_list: name the column".into());
+                }
+                format!("{p}{}", field(column))
+            }
+            More::SplitLength {
+                column,
+                length,
+                parts,
+            } => {
+                if column.is_empty() {
+                    return Err("split_length: name the column".into());
+                }
+                if !(1..=MAX_ROWS).contains(length) {
+                    return Err(format!("split_length: `length` 1 to {MAX_ROWS} characters"));
+                }
+                if !(1..=MAX_PARTS).contains(parts) {
+                    return Err(format!("split_length: 1 to {MAX_PARTS} parts"));
+                }
+                let names: Vec<String> = (1..=*parts).map(|i| format!("{column}.{i}")).collect();
+                format!(
+                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByRepeatedLengths({length}), {})",
+                    text(column),
+                    texts(&names)
+                )
+            }
             More::RemoveTopRows(n) => format!("Table.Skip({p},{})", rows_ok("remove_top_rows", *n)?),
             More::RemoveBottomRows(n) => {
                 format!("Table.RemoveLastN({p},{})", rows_ok("remove_bottom_rows", *n)?)
@@ -1206,6 +1389,51 @@ impl More {
                     }
                     stat.m(&format!("{p}{}", field(c)))
                 }
+            }
+            More::ColumnArithmetic {
+                op,
+                columns,
+                name,
+                skip_blanks,
+            } => {
+                columns_ok("column_arithmetic", columns, false)?;
+                let x: Vec<String> = columns.iter().map(|c| field(c)).collect();
+                let n = new_name(self.kind(), name.as_deref(), op.column_name())?;
+                format!(
+                    "Table.AddColumn({p}, {}, each {}, {})",
+                    text(n),
+                    op.m(&x, *skip_blanks)?,
+                    op.ty()
+                )
+            }
+            More::InvokeFunction {
+                function,
+                arguments,
+                name,
+            } => {
+                if function.trim().is_empty() {
+                    return Err("invoke_function: name the function query".into());
+                }
+                if arguments.len() > MAX_ARGUMENTS {
+                    return Err(format!("invoke_function: at most {MAX_ARGUMENTS} arguments"));
+                }
+                let args = arguments
+                    .iter()
+                    .map(|a| match a {
+                        Argument::Column(c) if c.is_empty() => {
+                            Err("invoke_function: a column name cannot be empty".to_string())
+                        }
+                        Argument::Column(c) => Ok(field(c)),
+                        Argument::Value(v) => Ok(v.m()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let n = new_name(self.kind(), name.as_deref(), function)?;
+                format!(
+                    "Table.AddColumn({p}, {}, each {}({}))",
+                    text(n),
+                    ident(function),
+                    args.join(", ")
+                )
             }
         })
     }

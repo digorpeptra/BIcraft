@@ -99,6 +99,9 @@ are taken out; everything else stays in the owning object's `extra`, in order:
 - `= value` -> the kind's default property (`expression` unless listed above); a partition's
   `= m` is `source.type`, and `source = ...` is `source.expression` (or, as a nested block,
   the rest of `source`).
+- `key = value` on a property that is no expression, with exactly the compact JSON of an array or
+  an object as its value, is that value: BIcraft's form for what no line or block gives back (see
+  "Unknown properties and objects" below).
 - `key: value`: double-quoted values are text; object-name keys (`sortByColumn`, level `column`,
   `relationship`, `queryGroup`, `dataSource`, `baseTable`) are unquoted names; `defaultHierarchy`
   and `baseColumn` become `{"table", "hierarchy"/"column"}`; known text keys stay text; other
@@ -158,6 +161,28 @@ same way):
 
 Explicit defaults stay in `extra` (`isHidden: false`, `isActive`, `kind: m`) so they are
 written back. Declaring the same column or measure twice in one table is an error, as in TOM.
+Names of tables, columns and measures compare without letter case, so two tables, or two columns or
+measures of a table, that differ only by case have no TMDL form: `write_folder` refuses the model
+(`Error::SameName`). The other collections keep such names apart, in their `ref` order.
+
+## Unknown properties and objects
+
+What the schema tables (`crates/tmdl/src/schema.rs`) do not name, from a newer Power BI or from a
+TMSL file, is read, kept in `extra` and written back:
+
+| Value of an unknown key | Written as | Read back as |
+|---|---|---|
+| text, number, boolean, `null` | a property line | the same value |
+| object with keyword keys | the key alone, its properties one level deeper | the object |
+| objects with a `name`, under a plural key | `item X` blocks (`items`), `= value` for `expression` | the array |
+| two or more objects without a `name` | one block per object, each under the key | the array |
+| anything else: `[]`, `{}`, an array of scalars, one object without a name, keys that are no keyword, a key whose singular does not give it back (`data`, `x9`, `refs`) | `key = <compact JSON>` on one line | the same value |
+
+A text that looks like JSON follows a colon (`key: [1]`), so the two are not confused. Desktop
+refuses keys its schema does not know, whatever their form. A block without properties of an object
+TMDL knows (`dataAccessOptions`, `kpi`) is an empty object, not `true`. An unknown object below
+`database` is the database's; one TMDL knows is the model's. Checked by the generated models of
+`crates/tmdl/tests/generated.rs` (G480).
 
 ## Writer conventions
 
@@ -200,7 +225,7 @@ exactly).
   the first non-empty line starts with whitespace, a line ends with whitespace, or the text ends
   with a line break, unless a line is ```` ``` ```` apart from whitespace (it would close the
   fence; TMDL has no escape): then the indented form is used, losing only whitespace and empty
-  lines at the very end. Line breaks are normalized to the file's CRLF (TMSL `\r\n` inside an
+  lines at the very end (they are not written, so a second save changes nothing). Line breaks are normalized to the file's CRLF (TMSL `\r\n` inside an
   expression is not preserved, as in Desktop). Empty measure expressions and annotation values
   are written without `=`.
 - **Descriptions**: one `/// ` line per line of text (`/// ` alone for an empty line), trailing
@@ -464,12 +489,15 @@ already exists without one was not tried.
   percent-encoded as `%XX` (uppercase hex of the UTF-8 bytes), as Desktop does: `a/b` -> `a%2Fb`,
   `../x` -> `..%2Fx`, ` lead` -> `%20lead`;
 - bicraft also encodes control characters (Desktop fails on them) and the first character of a
-  Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, also before an extension:
+  Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, with `¹`, `²`, `³` for digits
+  too, as [Naming Files, Paths, and Namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+  lists them, also before an extension or spaces:
   `nul.txt` -> `%6Eul.txt`);
 - stems longer than 120 bytes are truncated at a character boundary (to keep paths under
   Windows' 260-character limit);
 - `%` itself is not encoded (Desktop does not), so `a/b` and `a%2Fb` collide: within a folder,
-  a stem already used (compared case-insensitively) gets `~2`, `~3`, ... Desktop instead appends
+  a stem already used (compared without letter case nor the way accents are written: macOS takes `é`
+  and `e` with a combining accent for one name) gets `~2`, `~3`, ... Desktop instead appends
   both tables to one file. Readers take names from file contents, never from file names.
 
 The result never contains a path separator and, with `.tmdl` appended, is never `.` or `..`.
@@ -499,11 +527,13 @@ listing), on up to 16 threads: on Windows each open costs far more than the byte
   written as property blocks and unknown property names are kept, but Desktop rejects keys its
   schema does not know. Every kind and property TOM 17.0.87 writes at level 1706 is known.
 - Keys that are not TMDL keywords (letters, digits and `_` only), which JSON values can carry:
-  a nested object or collection holding one is written as a single `key: <compact JSON>` line and
-  reads back as that text, not as an object. An object's own such key (TMSL only) is not written.
-- TMSL arrays of expression lines in `extra` are written as joined text and read back as a
-  string, and empty arrays are not written: TOM's own TMSL reader joins and drops them the same
-  way.
+  a nested object or collection holding one is written as `key = <compact JSON>` and reads back as
+  that value. An object's own such key (TMSL only) is not written.
+- TMSL arrays of expression lines of a property TMDL knows are written as joined text and read back
+  as a string, and its empty arrays are not written: TOM's own TMSL reader joins and drops them the
+  same way.
+- A text extended property whose value prints as JSON (`[]`, `{}`) reads back as a JSON one: TMDL has
+  no other sign of the type.
 - Space-indented documents: the level width is the smallest indentation of an entry line;
   expression bodies are skipped, and only used (body indentation over the levels below their
   entry) when no entry line is indented.
