@@ -16117,7 +16117,7 @@ Found by timing each encoding, compression and shape of file alone (`oracles/ope
   ([storage-engine.md](storage-engine.md#members-folded-by-cell-preview_eval_percellrs-cratesscansrcmembersrs-2026-12-24-g686)).
   `CONCATENATEX` is computed for every cell at once, with the conditions and added columns of its rows. The two lots' tables of rows are one loop
   (`Engine::over_steps`). At 10 M rows on six models of two seeds drawn for it, 1.6 to 85 times faster than before
-  ([oracles/open-bench/RESULTS.md](../oracles/open-bench/RESULTS.md) has the others' times).
+  (`oracles/open-bench/RESULTS.md`, private, has the others' times).
 - **Left of 5.** A matrix with its totals over a column of many members (`events`, 283 ms at 1 M rows) and one iterator in another there
   gain less; a `CONCATENATEX` with a condition gains little; a list kept in a variable with `ADDCOLUMNS(VALUES(…), "@a", [Total])` still lists the
   members of each cell first, though its scan has them. S to M each (estimated).
