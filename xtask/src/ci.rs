@@ -4,7 +4,7 @@
 //!
 //! - `lint`: fmt --check, conflicts (no git conflict marker), layers, docs, module-docs (every
 //!   non-test module has its `//!` role line and Role line), temp-dirs (temporary folders come from the
-//!   guards that remove them), assets, lang (the
+//!   guards that remove them), messages (errors' texts can be read), assets, lang (the
 //!   interface's catalogue files), profiles, clippy -D warnings, a check of the cargo-fuzz targets;
 //! - `test`: the tests, with cargo-nextest when it is installed (`cargo test` otherwise), then
 //!   the doctests; the heavy tests of [`crate::heavy`] are left out;
@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::{cargo, heavy, run};
+use crate::{cargo, heavy, run, work_counts};
 
 /// The cargo-nextest version CI installs (`.config/nextest.toml` recommends the same).
 pub const NEXTEST_VERSION: &str = "0.9.150";
@@ -46,6 +46,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
     ("docs", Group::Lint, |_| crate::docs_check::cmd()),
     ("module-docs", Group::Lint, |_| crate::codemap::modules::cmd(&[])),
     ("temp-dirs", Group::Lint, |_| crate::temp_dirs::cmd()),
+    ("messages", Group::Lint, |_| crate::messages::cmd(&[])),
     ("assets", Group::Lint, |_| crate::assets::cmd()),
     ("lang", Group::Lint, |_| crate::lang::cmd(&["--check".into()])),
     ("profiles", Group::Lint, |_| crate::profiles::check()),
@@ -168,29 +169,37 @@ fn use_nextest(no_nextest: bool) -> bool {
     false
 }
 
+/// What a nextest run builds: every target but the examples. They hold no test, each would link
+/// its crate and all those below it, and clippy (`--all-targets`) checks that they compile.
+const TEST_TARGETS: &[&str] = &["--lib", "--bins", "--tests"];
+
+/// A cargo command that runs tests. They neither fill nor read the caches of the person whose machine
+/// it is: what a slow load left there answered the next run of a test that waits for that load. And a
+/// visual has a minute instead of five seconds: on a busy machine its refusal was compared with data.
+fn test_cargo() -> std::process::Command {
+    let mut c = cargo();
+    for cache in ["BICRAFT_TABLE_CACHE", "BICRAFT_AGG_CACHE"] {
+        c.env(cache, "off");
+    }
+    c.env("BICRAFT_VISUAL_SECONDS", "60");
+    c
+}
+
 /// The workspace tests without the heavy ones.
 fn test(no_nextest: bool) -> Result<(), String> {
     if use_nextest(no_nextest) {
         let filter = heavy::exclude_filter();
-        let mut c = cargo();
-        c.args([
-            "nextest",
-            "run",
-            "--workspace",
-            "--profile",
-            "ci",
-            "--no-tests",
-            "warn",
-            "-E",
-            &filter,
-        ]);
+        let mut c = test_cargo();
+        c.args(["nextest", "run", "--workspace"]);
+        c.args(TEST_TARGETS);
+        c.args(["--profile", "ci", "--no-tests", "warn", "-E", &filter]);
         run(c, "cargo nextest run --workspace --profile ci -E <not heavy>")
     } else {
         let mut args: Vec<String> = ["test", "--workspace", "--", "--quiet"]
             .map(String::from)
             .to_vec();
         args.extend(heavy::skip_args());
-        let mut c = cargo();
+        let mut c = test_cargo();
         c.args(&args);
         run(c, "cargo test --workspace -- --skip <heavy>")
     }
@@ -239,34 +248,34 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
     }
     let mut failed = Vec::new();
     if !heavy::HEAVY.is_empty() {
-        let mut c = cargo();
-        c.args(["nextest", "run", "--workspace", "--profile", "heavy", "-E"]);
-        c.arg(heavy::include_filter());
+        let mut c = test_cargo();
+        c.args(["nextest", "run", "--workspace"]);
+        c.args(TEST_TARGETS);
+        c.args(["--profile", "heavy", "-E", &heavy::include_filter()]);
         if let Err(e) = run(c, "cargo nextest run --workspace --profile heavy -E <heavy>") {
             failed.push(e);
         }
     }
     for r in heavy::LONG_RUNS {
-        let mut c = cargo();
+        let mut c = test_cargo();
         c.envs(r.env.iter().copied());
         // `--workspace` with a package filter, not `-p`: the build is the gate's (same features),
         // so it is compiled once for all the runs.
         let filter = format!("package({}) & ({})", r.package, r.filter);
-        c.args([
-            "nextest",
-            "run",
-            "--workspace",
-            "--profile",
-            "heavy",
-            "-E",
-            &filter,
-        ]);
+        c.args(["nextest", "run", "--workspace"]);
+        c.args(TEST_TARGETS);
+        c.args(["--profile", "heavy", "-E", &filter]);
         let env: Vec<String> = r.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let what = format!("{} cargo nextest run --workspace -E '{filter}'", env.join(" "));
         if let Err(e) = run(c, &what) {
             failed.push(e);
         }
     }
+    // (after the tests: a build of its own)
+    let instructions = work_counts::counted_instructions(false).unwrap_or_else(|e| {
+        failed.push(e);
+        "the engine's instructions grew".into()
+    });
     let gpu = match gpu_shots() {
         Ok(GpuShots::Passed) => "the desktop's screenshot tests passed",
         Ok(GpuShots::Skipped) => "gpu-shots skipped (no GPU adapter)",
@@ -277,7 +286,7 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
     };
     if failed.is_empty() {
         println!(
-            "heavy: {} heavy test(s) and {} long run(s) passed; {gpu}",
+            "heavy: {} heavy test(s) and {} long run(s) passed; {instructions}; {gpu}",
             heavy::HEAVY.len(),
             heavy::LONG_RUNS.len()
         );
@@ -370,6 +379,7 @@ mod tests {
                 "docs",
                 "module-docs",
                 "temp-dirs",
+                "messages",
                 "assets",
                 "lang",
                 "profiles",

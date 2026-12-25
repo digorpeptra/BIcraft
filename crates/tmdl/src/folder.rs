@@ -1,31 +1,29 @@
-//! Writing TMDL documents into a `definition/` folder.
+//! Writing TMDL documents into a `definition/` folder: the files to write and the stale ones to
+//! remove.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::par::parallel_map;
-use crate::{Error, MAX_FILE_BYTES, collect_files};
+use bicraft_env::changes::Changes;
 
-pub(crate) fn write(docs: &[(String, String)], dir: &Path) -> Result<(), Error> {
-    for (relative, _) in docs {
+use crate::{Error, collect_files};
+
+/// Adds to `changes` what makes `dir` hold `docs` and no other `.tmdl` file. Nothing is written.
+pub(crate) fn plan(docs: Vec<(String, String)>, dir: &Path, changes: &mut Changes) -> Result<(), Error> {
+    for (relative, _) in &docs {
         check_relative(relative)?;
     }
-    std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.to_path_buf(), e))?;
-
-    // Sub-folders once each (paths have at most two components), then the files on several
-    // threads: on Windows each one costs a few opens.
     let mut folders = HashSet::new();
-    for (relative, _) in docs {
+    for (relative, _) in &docs {
         if let Some((folder, _)) = relative.split_once('/')
             && folders.insert(folder)
         {
-            ensure_dir(&dir.join(folder))?;
+            check_dir(&dir.join(folder))?;
         }
-    }
-    for result in parallel_map(docs, |(relative, text)| {
-        write_file(&join(dir, relative), text.as_bytes())
-    }) {
-        result?;
+        let path = join(dir, relative);
+        if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(Error::Symlink(path));
+        }
     }
 
     // Remove `.tmdl` files the model no longer produces. A file listed under a produced name is
@@ -34,14 +32,16 @@ pub(crate) fn write(docs: &[(String, String)], dir: &Path) -> Result<(), Error> 
     // kept while a stale file on a case-sensitive one is removed.
     let written: HashSet<&str> = docs.iter().map(|(r, _)| r.as_str()).collect();
     let mut by_lowercase: HashMap<String, Vec<&str>> = HashMap::new();
-    for (relative, _) in docs {
+    for (relative, _) in &docs {
         by_lowercase
             .entry(relative.to_lowercase())
             .or_default()
             .push(relative);
     }
     let mut existing = Vec::new();
-    collect_files(dir, dir, 0, &mut existing)?;
+    if dir.symlink_metadata().is_ok() {
+        collect_files(dir, dir, 0, &mut existing)?;
+    }
     for (relative, path, _) in existing {
         if written.contains(relative.as_str()) {
             continue;
@@ -52,14 +52,18 @@ pub(crate) fn write(docs: &[(String, String)], dir: &Path) -> Result<(), Error> 
                 let this = canonical(&path)?;
                 let mut same = false;
                 for c in candidates {
-                    same |= canonical(&join(dir, c))? == this;
+                    // not there: it is a file to come, another one than this
+                    same |= std::fs::canonicalize(join(dir, c)).is_ok_and(|p| p == this);
                 }
                 same
             }
         };
         if !same_file {
-            std::fs::remove_file(&path).map_err(|e| Error::Io(path.clone(), e))?;
+            changes.remove(path);
         }
+    }
+    for (relative, text) in docs {
+        changes.write(join(dir, &relative), text.into_bytes());
     }
     Ok(())
 }
@@ -89,44 +93,16 @@ fn check_relative(relative: &str) -> Result<(), Error> {
     }
 }
 
-/// Creates a sub-folder, refusing to write through a symbolic link.
-fn ensure_dir(path: &Path) -> Result<(), Error> {
+/// A sub-folder that is there must be one, not a symbolic link.
+fn check_dir(path: &Path) -> Result<(), Error> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(Error::Symlink(path.to_path_buf())),
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(Error::Io(
+        Ok(meta) if !meta.is_dir() => Err(Error::Io(
             path.to_path_buf(),
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, "not a directory"),
         )),
-        Err(_) => std::fs::create_dir(path).map_err(|e| Error::Io(path.to_path_buf(), e)),
+        _ => Ok(()),
     }
-}
-
-/// Writes through a temporary file renamed into place; an identical file is left untouched.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(Error::Symlink(path.to_path_buf()));
-        }
-        let same_len = u64::try_from(bytes.len()).is_ok_and(|n| n == meta.len());
-        if meta.is_file()
-            && same_len
-            && meta.len() <= MAX_FILE_BYTES
-            && std::fs::read(path).is_ok_and(|old| old == bytes)
-        {
-            return Ok(());
-        }
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.bicraft-tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| Error::Io(tmp.clone(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        Error::Io(path.to_path_buf(), e)
-    })
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, Error> {

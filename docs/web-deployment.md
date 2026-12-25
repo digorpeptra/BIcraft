@@ -304,7 +304,9 @@ Stage 1, lot 2 (2026-10-26, branch `feat/mcphttp`):
   non-loopback address without `HttpConfig::auth` or under `HostPolicy::Loopback`). Every workspace session is in server mode (wired 2026-10-26, see
   below), so no extra flag is needed for the sandbox: the lot-2 `--insecure-local-only` flag is
   gone (an unknown argument now). Network access (the Databricks connector of `model.refresh`)
-  is off unless `--allow-network` or `BICRAFT_SERVER_NETWORK=1`; an invalid
+  is off unless `--allow-network` or `BICRAFT_SERVER_NETWORK=1`, and never reaches the machine that
+  serves unless `--connect-near` names the address (docs/server-mode.md, "Where the connectors
+  connect"); an invalid
   `BICRAFT_SERVER_NETWORK` value refuses to start.
 - **Sandbox wiring** (2026-10-26, branch `feat/wire`): `bicraft_mcp::http::new_session(dir,
   allow_network)` builds `Session::server(ServerConfig::new(dir)?.allow_network(..))` with the
@@ -330,7 +332,9 @@ Stage 1, lot 2 (2026-10-26, branch `feat/mcphttp`):
   authenticates every request after the `Host` check and the route, before any workspace lookup:
   401 / 403 `insufficient_scope` / 400 with `WWW-Authenticate` (`resource_metadata`, `scope`),
   a closed workspace answers 404 like a missing one, and
-  `/.well-known/oauth-protected-resource[/w/<id>/mcp]` serves the RFC 9728 metadata.
+  `/.well-known/oauth-protected-resource[/w/<id>/mcp]` serves the RFC 9728 metadata. `POST
+  /oidc/backchannel-logout` takes a provider's signed logout token, when an issuer's entry asks for it
+  ([auth.md](auth.md#the-viewer-in-a-browser)).
 
 Left for the next lots: `notifications/progress` on the SSE stream; cancellation of render and save.
 Upload/download, the probes, the SIGTERM drain and the idle close: "Operating `bicraft-cli serve`" below.
@@ -391,7 +395,7 @@ Rules:
   place. A refused archive (400, or 413 past a cap) writes nothing outside the staging folder,
   which is removed. The move itself is file by file (each file atomic, the set not).
 - **Uploads and the open session.** The final step of an upload, an extraction or a deletion runs
-  under one server-wide lock and the workspace's session lock, so it never interleaves with a
+  under one lock per workspace and the workspace's session lock, so it never interleaves with a
   tool call (it waits up to 30 s for a running call, then 503 `Retry-After: 5`). When it would
   replace or remove a file the session has open (the PBIX, `model.bim`, the `.pbip` file or a file
   inside the open project's item folders, or a folder holding one), the workspace's session or a
@@ -475,6 +479,10 @@ before it, so a 10 s DAX query blocked everyone, readers on the clean editor ses
   counts tool calls only: viewer reads wait at the session's lock without taking a place (before
   the load tests, waiting viewer reads filled it and agents got 503 while one tool call ran;
   [Load tests](#load-tests)).
+- Waiting reads stand **in line** (2026-12-24): in the order they came, those of a caller who has fewer reads
+  running first; one caller's reads never take every place, one is left to the others. A viewer's read that finds
+  `--max-waiting-reads` (64) before it is refused at once (503, `Retry-After`), and one whose reader left
+  gives its place up ([Many readers](#many-readers)).
 - A write waits for the running reads and then runs alone. **Writers do not starve**: a waiting
   write stops new reads from entering (writer-preferring gate, not the platform's lock, whose
   fairness is unspecified); the reads behind it see its change.
@@ -502,10 +510,16 @@ the server policy). What such a run still updates is synchronized on its own:
   seed for its revision and data; a model or data change drops them as before). The aggregation
   hits a fork counts and the facts it wished aggregations for go back to the main state, whose
   caller starts the background builds.
+- **The visuals' answers** (2026-12-24, `crates/engine/src/preview_answers.rs`) are not in that state: one store
+  a session, each answer under whose rows it was computed from and what it depends on (the data, the model, the
+  visual, its filters, the day). A page whose answers are known is given without the evaluation state, whatever
+  runs on it; a question another caller is evaluating is waited for, not evaluated twice; an evaluation
+  its caller left keeps nothing.
 - **A short wait before forking.** An evaluation that finds the main state busy waits up to 50 ms
   for it (woken when it is released) before it forks: a fork starts with empty storage-engine
-  result caches, so a warm query is answered faster on the main state a few ms later; a long
-  query is not waited for.
+  result caches, so a warm query is answered faster on the main state a few ms later. An
+  evaluation that has held it for 10 ms is a long one, which is not waited for: the others fork
+  at once.
 - **One read per column.** Evaluations that miss the same stored column at the same time read it
   once: the first claims it, the others wait for it and take the same decoded column (a read
   that succeeded stays listed weakly, for evaluations missing it later while it is alive
@@ -536,6 +550,29 @@ never matches. `run_command` and `batch` take an optional `expected_revision` (i
 Convenience tools (`add_measure`, …) take no precondition: use `run_command` or `batch`. Readers
 cannot pass one (they change nothing; refused). Over stdio the argument works too, without the
 `_meta` revision (use `session.revision`).
+
+**Two editors on one report** (2026-12-24, [G542](gaps-open.md#g542-two-people-on-one-report-for-a-day-2026-12-24)).
+The editors of a workspace share its session: each one's change shows on the other's page at once, and
+the server knows whose each step is.
+
+- **Undo and redo are each one's own**, and what they cannot take back without undoing or breaking the
+  other's work is refused with the reason ([mcp.md](mcp.md#undo-redo-and-atomic-batches)). The buttons are
+  enabled for the editor who has something to undo.
+- **Nothing is replaced unseen.** A formula or a query edited while the other changed it is refused once,
+  with the choice of replacing it. Opening another file is refused while the other has unsaved edits. A
+  value set at once (a title, a position, a format) is the last one's, as both see.
+- **The network.** A page that lost it says so, reconnects by itself and comes to the session as it is.
+  When only the answer to a change was lost, the page says that the change may have been made.
+- **A restart** (with `--recovery-dir`): the pages ask to be loaded again; the workspace has no file open,
+  and whoever opens it is offered the unsaved edits of both, each still undone by its author.
+- **Readers** see saved states only, whole.
+- A **document tab** (Open > Browse) is a session of its own: two people with tabs on one file do not see
+  each other, and the second to save is refused with `file_conflict` ([mcp.md](mcp.md#document-views-bicraft-cli-serve)).
+
+Tests: `crates/engine/tests/model/two_editors_tests.rs` (random days at the command level, every undo
+checked value by value; `BICRAFT_EDITOR_DAYS=600` runs more), `crates/mcp/tests/http_viewer/editors.rs` (over
+HTTP, both at once, five readers), and `two_editors_for_a_day` in seven browsers
+([ci.md](ci.md#the-browser-tests)).
 
 **Metrics.** `bicraft_concurrent_reads` (gauge), `bicraft_write_lock_wait_seconds` (histogram:
 how long a write waited for running reads), `bicraft_revision_conflicts_total` (counter).
@@ -663,11 +700,108 @@ of a core, 0.56 with kept snapshots). The Helm chart sets the two connection fla
 (`server.maxConnections`, `server.maxConnectionsPerAddress`, docs/kubernetes.md; defaults
 unchanged).
 
+### Many readers
+
+Added 2026-12-24 (branch `claude/many-readers`, G162, G271). `cargo xtask readers gen --rows N --out DIR
+--bin BICRAFT` makes the engine bench's star schema with a report of four pages (cards, charts, a table of
+1,000 products, a table of 190,000 customers, a matrix, two slicers a page) and four model roles;
+`cargo xtask readers run --bin BICRAFT --data DIR/readers.pbix [--readers 1,10,50] [--slow DAX]`
+(`xtask/src/readers.rs`) starts a fresh `bicraft-cli serve` for each count and plays that many readers, each
+with an API token of its own, its event stream open and a pause of about a second between two steps: open the
+report, change page, click slicers, scroll the table, export it, leave. One visit in five vanishes in the middle
+of a request. Half the readers see every row, three in ten one region through a role, two in ten their own
+region through `USERPRINCIPALNAME()`. A step is timed from the click until every visual of the page shown has
+its data. Every answer is then compared with the one a reader alone gets, on a fresh server, for the same steps
+under the same roles.
+
+**Measured** on a 4-core test machine (Linux, 15 GB, the glibc release build; the generator on the same machine,
+over loopback; 1,900,000 rows, 20 s per run). These are BIcraft's own numbers. "Before" is the server as it was;
+`--max-connections` and `--max-connections-per-address` are 256 in both, as the old one could not hold 50 readers
+from one address without.
+
+| Readers | Build | Steps | p50 | p95 | Longest | Peak memory | Threads | Server cores |
+|---|---|---|---|---|---|---|---|---|
+| 1 | before | 16 (15 s) | 12 ms | 62 ms | 62 ms | 149 MiB | 11 | 0.03 |
+| 1 | after | 21 | 12 ms | 142 ms | 203 ms | 222 MiB | 12 | 0.07 |
+| 10 | before | 148 (15 s) | 14 ms | 276 ms | 483 ms | 687 MiB | 27 | 0.54 |
+| 10 | after | 200 | 12 ms | 194 ms | 390 ms | 474 MiB | 26 | 0.40 |
+| 50 | before | 383 | 1,436 ms | 4,140 ms | 8,117 ms | 1,998 MiB | 109 | 3.40 |
+| 50 | after | 982 | 12 ms | 322 ms | 1,156 ms | 1,148 MiB | 88 | 1.27 |
+| 50, each a visit of its own (`--visits 64`) | before | 389 | 1,386 ms | 4,100 ms | 6,493 ms | 2,022 MiB | 107 | 3.37 |
+| 50, each a visit of its own (`--visits 64`) | after | 1,011 | 12 ms | 216 ms | 872 ms | 1,310 MiB | 90 | 1.37 |
+| 100, default flags | after | 2,000 | 11 ms | 182 ms | 2,021 ms | 1,362 MiB | 106 | 1.55 |
+| 10 and a slow query | before | 154 | 255 ms | 808 ms | 1,517 ms | 1,205 MiB | 31 | 2.40 |
+| 10 and a slow query | after | 198 | 12 ms | 215 ms | 571 ms | 715 MiB | 29 | 1.40 |
+| 50 and a slow query | before | 226 | 3,210 ms | 7,688 ms | 10,263 ms | 2,012 MiB | 118 | 3.22 |
+| 50 and a slow query | after | 959 | 14 ms | 407 ms | 1,432 ms | 1,290 MiB | 91 | 2.09 |
+
+A lone reader's two rows are too few steps to compare (another visit, other roles). The slow query is a `SUMX`
+over every sale that an editor's token asks again as soon as it ends, 2.1 to 4.4 s each time, before and after. With
+a server just started, the first opening costs the most: the p95 of "open" is 0.5 to 1.1 s, a page already read by
+somebody about 10 ms.
+Every answer of a run of 738 steps by 50 readers was the one a reader alone gets.
+
+**What made them wait, in order, and what the server does now.**
+
+1. **Open pages took their address's connections.** Each page holds an event stream, and an address could have 32
+   connections: 32 pages open from one address, a proxy's for instance, and nothing else was answered, not even an
+   agent's call. A stream now counts for its reader (32 each), and in the total.
+2. **The same question was evaluated for each reader.** A visual's answer is kept for all the callers who see the
+   same rows (`crates/engine/src/preview_answers.rs`), evaluated once when several ask at the same time, and given
+   while another evaluation runs. It is kept under the caller's roles, compared whole: never given under others.
+   Readers of a role whose filter reads the user name share when it keeps exactly the same rows for them. An
+   evaluation that reads `USERPRINCIPALNAME()`, `USERNAME()` or `CUSTOMDATA()` answers its caller alone.
+3. **A filtered state was built again and again.** Eight were kept, one for each user of a role: 171 built for 50
+   readers in 20 s. Now 32 are kept, one for each set of rows: 8 built.
+4. **Every page was evaluated before the first was sent.** The page shown comes first, the others and the
+   file's checks when the page's event stream asks again.
+5. **A reader who left kept their place.** Their evaluation stops, a role's filter included, and their place in the
+   line is given up. Nothing of an evaluation stopped halfway is kept.
+
+While a refresh runs, readers get the last saved data at once: one already waiting leaves the line when the
+refresh starts, and has kept its place in it until then.
+
+**At the limits.** One caller's reads never take every place of `--max-concurrent-reads`; those of a caller with
+fewer running go first. Past `--max-waiting-reads` in line, a read is refused at once (503, `Retry-After`, "too
+many readers are waiting for this report; try again in a moment"), and the page asks again: 100 readers of 64
+different visits with a line of 8 were refused 168 times in 15 s, their median step 22 ms, the longest 6.1 s.
+Past a connection cap the answer is 503 "busy: too many connections, try again in a moment": 50 readers
+who all arrive in the same second from one address meet it 3 to 10 times with the default flags, 100 readers 60
+times, and wait a second. A reader who closes only the sending half of a connection is taken for gone.
+
+Advice for whoever runs the server, from these measures:
+
+- **Connections.** An open page holds one connection and one thread for as long as it is open, and all of them
+  together at most half of `--max-connections`: plan twice as many connections as pages open at once, 128 for
+  up to 64 pages. Behind a proxy every request has the proxy's address: give `--max-connections-per-address` about
+  as many as the pages open at once, or those who arrive together wait a second.
+- **Reads at once.** `--max-concurrent-reads` near the number of cores: more only shares the same cores between
+  more evaluations. `bicraft_viewer_reads_waiting` above 0 most of the time says that readers wait: more cores,
+  or a second server, before a longer line.
+- **Roles.** A role that names its rows (`[Region] = "West"`), or a filter on the user name that gives many readers
+  the same rows, costs one state for all of them. A **measure** that reads the user name gives every reader
+  a state and answers of its own: put the user in the role's filter, not in measures.
+- **Memory.** Count the model decoded, one filtered copy of the columns used for each set of rows the roles give
+  (here 42 MiB each; 32 at most, a quarter of the budget), at most 256 MiB of answers (27 MiB here) and
+  256 MiB of scrolled tables (or a larger one alone, up to 1 GiB). The rest is memory the C library keeps for each thread: `MALLOC_ARENA_MAX=8` in the
+  server's environment brought 50 readers from 1,148 to 778 MiB at the same speed (glibc builds; the container
+  image uses musl, not measured). `dax.memory` says what a session holds.
+- **Slow queries.** One caller never takes every place, and answers already known do not wait. `--max-dax-timeout`
+  bounds what an agent may run beside the readers.
+
+What is left is in [G485](gaps-open.md#g485-many-readers-on-one-server-what-is-left-2026-12-24): the snapshot built
+for each view, a thread for each open page, the container image, a proxy and a second machine not measured. Readers held to
+roles over tables of any size are measured in [benchmarks.md](benchmarks.md), with what
+is left in [G606](gaps-open.md#g606-readers-held-to-roles-on-large-tables-what-is-left-2026-12-24).
+
 ### Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--max-upload-bytes N` | `4G` | largest upload (`K`/`M`/`G` suffixes) |
+| `--connect-near IP:PORT` | none | repeatable (needs `--allow-network`): an address of this machine or its link that the connectors may reach, such as a database on the same host ([server-mode.md](server-mode.md#where-the-connectors-connect-2026-12-23)) |
+| `--proxy URL`, `--no-proxy HOSTS` | the variables `BICRAFT_PROXY`, else those curl reads | the proxy web requests go through, and the hosts reached without it; its sign-in in `BICRAFT_PROXY_USER` and `BICRAFT_PROXY_PASSWORD` ([proxy.md](proxy.md)) |
+| `--proxy-resolves` | off | the proxy is asked for names instead of the addresses the server checked: only with a proxy that refuses its own machine and its cloud's metadata service itself ([proxy.md](proxy.md#on-a-server)) |
 | `--shutdown-grace SECS` | 30 | grace period of the drain (0 to 86 400) |
 | `--idle-timeout SECS` | off | idle close of workspace sessions |
 | `--ready-memory-percent P` | off | `/readyz` 503 above P % of `BICRAFT_MEMORY_LIMIT` |
@@ -678,8 +812,9 @@ unchanged).
 | `--max-viewers N` | 256 | private browser views kept per workspace |
 | `--font-dir DIR` | none | repeatable: fonts for the characters the browser app lacks (Chinese, Japanese…), before those of `BICRAFT_FONT_DIRS` and the system's ([webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)); read-only, only parsed as fonts |
 | `--max-concurrent-reads N` | 4 | read-only calls and viewer reads running at once on one workspace (1: one at a time; added with `feat/concurrency`) |
-| `--max-connections N` | 128 | open connections at most; beyond, the accept thread answers 503 `busy` (added with `feat/serve-load`) |
-| `--max-connections-per-address N` | 32 | open connections per client address (an IPv6 client by its /64). Behind an ingress or the controller's gateway every request comes from the proxy, so this caps the whole server there; raising it trades 503s for waiting ([Load tests](#load-tests); added with `feat/serve-load`) |
+| `--max-waiting-reads N` | 64 | reads waiting for one of those places on one session; beyond, a read is refused at once (503, `Retry-After: 2`, "too many readers are waiting for this report") ([Many readers](#many-readers)) |
+| `--max-connections N` | 128 | open connections at most, half of them event streams (one for each page open in a browser); beyond, the accept thread answers 503 `busy` (added with `feat/serve-load`) |
+| `--max-connections-per-address N` | 32 | open connections per client address (an IPv6 client by its /64), but for the event streams of pages, counted for their reader (32 at most). Behind an ingress or the controller's gateway every request comes from the proxy, so this caps the whole server there; raising it trades 503s for waiting ([Load tests](#load-tests); added with `feat/serve-load`) |
 | `--max-views-per-user N` | 8 | document views (a browser tab on its own file, a session of its own) one identity holds at once, over the server (added with `feat/webui-parallel-views`; docs/mcp.md, "Document views") |
 | `--max-views N` | 32 | document views open on one workspace |
 | `--view-idle SECS` | 1800 | an unused document view closes (four times as long with unsaved edits) |
@@ -772,7 +907,7 @@ screenshots of it: open a file in a document tab, run a command as its button do
 and pages, the palette and the forms, `ui.screenshot`. Off by default; off, the routes below
 answer 404 and the app page has no control slot.
 
-```text
+```text needs-server
 bicraft-cli serve --root R --viewer-control [--viewer-control-file F]   # token in F (owner-only)
 BICRAFT_SERVER_TOKEN=<an editor's API token> \
   bicraft-cli ui --serve --workspace sales ui.inspect                   # the default token file
@@ -867,7 +1002,8 @@ credentials; a PVC needs neither.
 ## Container image
 
 **Implemented** (`feat/deploy`): `deploy/docker/Dockerfile`, `docs/kubernetes.md`. No CA bundle is needed:
-the HTTPS clients use the Mozilla roots compiled into the binary (`webpki-roots`).
+the HTTPS clients use the Mozilla roots compiled into the binary (`webpki-roots`), and an organization's
+own from the file `BICRAFT_CA_FILE` names ([auth.md](auth.md#an-organizations-own-authority)).
 
 - **Binary**: the existing `dist` musl build (static-pie). Image `FROM scratch` (or distroless
   static) + the binary + CA roots only if the Databricks refresh is enabled: about 25 MB. The
@@ -994,9 +1130,8 @@ declared by hand per workspace.
     the workspace's grants and sends the level it granted as that group, and their `NetworkPolicy` admits the controller's pods only. A pod elsewhere in the cluster is
     refused by the policy and, without it, by the trusted-address check.
   - **Availability**: one controller replica is a single point of failure and the upload
-    bandwidth path. Stage 3: leader election for the reconciler (a `Lease`), stateless gateway
-    replicas (activity merged through the workspace status), so the data path scales
-    horizontally.
+    bandwidth path. Since 2026-12-23 a second one can stand by ("Two controllers, one leader"
+    below); several serving at once, so that the data path scales, are not done.
   - **Wake on request**: a request for a workspace at zero replicas sets it awake, applies 1
     replica, and holds the request until the pod's `/readyz` answers 200 (default limit 180 s,
     then 503 with `Retry-After`). Unauthenticated or unauthorized requests never wake anything.
@@ -1035,12 +1170,92 @@ declared by hand per workspace.
   get/list/create/patch; nothing else, no `delete` on children since the garbage collector does
   it, no access to pods or secrets), a `ConfigMap` with the classes, egress profiles and
   workspace pod settings, and optional `Ingress`/`HTTPRoute`.
-- **Scope cut for this lot**: one controller replica (no leader election; Recreate), polling
+- **Scope cut for this lot**: one controller replica (a second one since: next section), polling
   instead of watches, workspaces start at zero replicas and wake on their first request, no
   per-workspace Secrets created by the API (a Databricks token comes from an admin-defined egress
   profile). The viewer, document views and the UI control channel go through the gateway like
   every `/w/<id>/…` path; each workspace also gets a recovery claim `bws-<id>-recovery`
   (`--recovery-dir`) unless `workspaces.recovery.enabled` is false.
+
+## Controller: two replicas, read replicas, lasting logins
+
+Design of 2026-12-23 (branch `claude/controller-replicas`). All three are off by default; with them off
+the controller makes the same calls and the same objects as before.
+
+### Two controllers, one leader
+
+**One replica leads, the other stands by.** The gateway keeps in memory which workspaces are awake
+and which requests run, and the idle stop is only right when one process sees every request. So the
+second replica does not serve: `/readyz` answers 503 `standby`, the Service sends it nothing, and it
+reads the lease only. Two serving gateways would need the running requests of both merged before each
+idle stop, through the API server, with a race a request can lose; that is not done.
+
+- **The lease** is a `coordination.k8s.io/v1` `Lease` named after the release, in its namespace. The
+  leader renews it every 2 s; it lasts 15 s. Each write is a `PUT` carrying the `resourceVersion` it
+  read, so of two takers the API server refuses one (409).
+- **No wall clock decides.** The leader counts its 15 s from *before* it sent the renewal; the
+  standby counts 15 s from *after* it read the record's last change, both on their own monotonic
+  clock. The standby's count therefore ends after the leader's, whatever the machines' dates say.
+  `renewTime` is written for people and never read. What is assumed is that the two clocks run at
+  about the same rate.
+- **Every write to the API goes through the lease** (`Leased`, `crates/controller/src/leader.rs`): it
+  is refused unless more than 5 s of the lease are left, and a call is given up after 5 s, so a
+  leader cut off has no call running when another takes over. One thing stays open, as with any lease: a
+  write the API server had already received and applies late, after its sender gave up. The next leader's
+  passes put the object right (within 5 minutes, the drift repair).
+- **Taking over**: a new leader starts with an empty state and reads which workspaces are awake from
+  their Deployments, as a restart does. It stops nothing for idleness until the idle timeout *plus*
+  the shutdown grace has passed, since the replica it follows may still be finishing requests.
+- **Losing the lease.** A leader that cannot renew stops writing, says 503 on `/readyz`, and goes on
+  forwarding to workspaces that run: during an API server outage nobody can take over and readers
+  keep their reports. If it renews later and nobody led in between, it goes on with its state. If it
+  sees another holder it drains and exits (code 4); the kubelet starts it again as a standby.
+- **Stopping**: on SIGTERM the leader stops writing, waits for its running calls, and empties
+  the lease, so the standby leads within about 2 s. After a crash it takes up to 17 s, and the
+  crashed one, started again as another holder, may be the one that leads next.
+- **`workspaces.gatewayTrustedCidrs` is required.** A workspace pod trusts identity headers from the
+  controller's own address by default; a take-over would change that address in every Deployment
+  and restart every awake workspace. With two replicas the chart and the controller refuse to start
+  without the pods' range. The NetworkPolicy still admits the controller's pods only.
+- **What it costs.** The standby is never Ready: `kubectl rollout status` does not finish, and an
+  alert on unavailable replicas fires. An upgrade replaces both pods at once (a rolling update would
+  wait for a standby to become Ready), so it interrupts as today. A Ready standby would need the
+  leader to change pod labels or EndpointSlices, rights far wider than a lease.
+- **Rights added**, only when `controller.replicas` is above 1: `create` on `leases` (RBAC cannot limit
+  a create to a name) and `get`, `update` on the one lease of that name. No `list`, `watch`, `patch`
+  or `delete`.
+
+### Read replicas of a workspace
+
+`spec.readReplicas: N` (0 by default, at most `workspaces.maxReadReplicas`, 4 unless the admin
+changes it) adds N pods of `bicraft-cli serve --read-only` beside the workspace's pod.
+
+- **Objects**: a second Deployment, headless Service and NetworkPolicy, all named `bwr-<id>` (a
+  prefix of their own: `bws-<id>-read` could be another workspace's). They wake and sleep with the
+  workspace. Back at `readReplicas: 0` the Deployment goes to 0 and stays, without pods, until the
+  workspace is deleted: the controller keeps having no right to delete.
+- **The pod** is the workspace's, with the volume mounted read-only, and without the recovery journal,
+  autosave, the control channel, the embed secret and any editor or owner grant.
+- **Who goes there**: readers (`readers`, `auth.readerGrants`), with their model roles. Editors,
+  owners, embed pages and embed tokens stay on the workspace's pod, the only one that knows the tokens
+  revoked.
+- **A reader stays on one pod**, since a browser view lives in the memory of the pod that made it. The gateway
+  resolves the headless Service (ready pods only), picks a pod from the reader's name, and keeps it
+  while the pod is listed and the reader came within the hour. With no replica ready the workspace's
+  pod serves them, as it does today.
+- **The volume**: a `ReadWriteOnce` claim can be mounted by several pods of one node, so all pods of a
+  workspace with replicas are required to share a node (`podAffinity`). With `spec.volume.accessMode:
+  ReadWriteMany` they spread. Going from 0 to more replicas on a `ReadWriteOnce` claim restarts the
+  workspace's pod, which must carry the same rule.
+
+### Logins and readers' state across restarts
+
+- **`bicraft` chart**: `viewer.logins.enabled` adds a small claim and `--viewer-logins-dir`. Refused
+  with `replicaCount` above 1: each pod would write its own list of logins over the others'.
+- **Controller chart**: `workspaces.pod.viewerLogins` passes `--viewer-logins-dir` on the workspace's
+  recovery claim (`.viewer-logins` in it; no workspace id starts with a dot), so it needs
+  `workspaces.recovery.enabled`. Behind the gateway it matters more than logins: without it an idle
+  stop forgets the embed tokens an owner revoked.
 
 ## Security review items
 
@@ -1130,6 +1345,50 @@ or the persisted logins (checked by value on the black-box run); the logins file
 | A link swapped into a workspace between check and use | Needs write access to the volume itself; the HTTP routes never create links |
 | The metrics listener has no authentication | By design on its own port, for the cluster's scraper only ([kubernetes.md](kubernetes.md)) |
 
+## Security review, 2026-12-23
+
+Scope: what the server took in since the review above: embedding, model roles for readers, the
+readers' viewer and its exports, the controller's gateway and its scope header, uploads over an open
+session, read replicas, the control channel, the connectors a query may call (`crates/mcp/src/http*`,
+`crates/auth`, `crates/view`, `crates/controller/src/gateway.rs`, and the connections of every
+connector crate). Method: a reading of that code with [threat-model.md](threat-model.md) as the list,
+then a test on loopback for each weakness, seen failing before its fix; and one table of the
+workspace's routes asked by ten kinds of caller and every command by the readers
+(`crates/mcp/tests/http_viewer/table.rs`), its answers checked one by one against
+[auth.md](auth.md) and [embedding.md](embedding.md).
+
+**Fixed.**
+
+| Area | What was wrong | Now |
+|---|---|---|
+| Connectors | With `--allow-network`, an editor's query could connect to the machine that serves and be taken for it | No connector reaches the machine, its link or its cloud's metadata service, by any name, redirect or protocol; the operator names exceptions with `--connect-near` ([server-mode.md](server-mode.md#where-the-connectors-connect-2026-12-23)) |
+| Readers | A reader was shown DAX query and TMDL script tabs an editor had not saved; over MCP, a reader could list the editors' steps, recoverable edits and selections, and stop everyone's queries | Unsaved tabs count as unsaved edits; those commands are refused to readers; a reader's `dax.cancel` stops their own queries |
+| Readers under model roles | See records gave the text of hidden filters and of the model's formulas; such a reader could open a file with another file's data under it | Counts instead of texts; a file is opened with its own data only |
+| Frames | A frame was told the names of the workspace's other reports and their pages, and could ask about them; it was told the service a thin report's model is on | Nothing outside the token's file is named, and asking gets one refusal |
+| Rights that end | An event stream opened by a login or an API token stayed open after it ended; an owner ending every login left the links not opened yet | A stream looks at its login, token and grant every second; the links end too |
+| Shared room | One identity could take all the login links, logins, page views and offered exports, one workspace the whole list of revoked embed tokens or the turn of every upload | Each has a share ([auth.md](auth.md), "Shares"); uploads take turns within a workspace |
+| Memory | The images of closed views stayed in memory while the server ran | They go with the view |
+| Caches | The images of a report were sent as cacheable by a proxy in between | `Cache-Control: private` |
+| Gateway | A reader was told who edits a workspace; a caller was shown the cluster's error texts; a name that is no workspace's reached the address of a call to the cluster | Editors see grants, administrators the cluster's texts; such a name answers 404 before any call |
+
+**Checked, holds.** Embed tokens: the signature is checked first and in constant time, nothing of an
+unsigned payload is read, one workspace and one file, an allow-list of routes, exports refused unless
+signed in; renewal messages are taken from the parent window at an allowed origin only, and answered
+there only. Framing: `frame-ancestors 'none'` on every page but the embed page. Cookies: one
+workspace, viewer and downloads only, never MCP, uploads nor a session's opening, and the owner's
+routes only with the id and token of a page of their own. A page belongs to the identity that opened
+it: 404 to any other. The gateway removes every copy of the scope and identity headers a client sends
+and writes its own; the pod refuses what does not read back whole. File routes: attachments under a
+sandboxing policy, paths as in the review above, 403 under model roles. Metrics and request logs: labels and
+fields from fixed sets, no file name, user, token or model text. The font route: bounded answers, one
+search at a time.
+
+**Not looked at.** TLS, client certificates and OCSP (reviewed when they landed), the JWT checks
+beyond their tests, the parsers of the connectors' protocols (fuzzed), the browser app beyond its
+streams and its message listener, the Helm charts and manifests. Nothing was tried on a real cloud,
+behind a real ingress or identity provider, or on Windows and macOS: what that leaves is in
+[G436](gaps-open.md#g436-the-servers-second-security-review-what-is-left-2026-12-23).
+
 ## Engine and API changes
 
 | Change | Where | Stage |
@@ -1176,8 +1435,8 @@ for each item (the server is Linux-first).
 
 - Workspace controller: create, start, route, idle-stop, delete (8 d). **Done** (`feat/controller`,
   `docs/kubernetes.md` "The controller"): CRD, reconciler, gateway with wake on request and idle
-  scale to zero, admin API, chart, `cargo xtask deploy controller-smoke`. Leader election and
-  stateless gateway replicas: stage 3.
+  scale to zero, admin API, chart, `cargo xtask deploy controller-smoke`. Leader election
+  done 2026-12-23; several serving gateways are not.
 - ACL and roles (readers done for MCP and files, `docs/auth.md` "Roles"), viewer for readers
   (4 d). **Done** (`feat/roles`, `feat/viewer`).
 - Metrics, JSON logs, dashboards (3 d). **Done** (2026-10-27, `feat/metrics`).
@@ -1225,8 +1484,8 @@ for each item (the server is Linux-first).
   replicas started** (2026-12-12, `feat/serve-read-replicas`): `bicraft-cli serve --read-only`
   (every caller a reader, nothing written, no lock, so N processes serve one folder) and the Helm
   chart's `server.readOnly` / `replicaCount` / `podDisruptionBudget`, checked by `cargo xtask
-  deploy check`. Left: a `readReplicas` field of the controller's workspace resource (read-only
-  pods behind the workspace's Service), persisted aggregations.
+  deploy check`. The controller's `spec.readReplicas`
+  since 2026-12-23 ("Read replicas of a workspace"). Left: persisted aggregations.
 - Signed images, SBOM, backup and retention policies (2 d). **SBOM done** (2026-12-11): `cargo
   xtask sbom` writes a CycloneDX 1.5 bill of materials of the shipped binaries' crates, with
   licences, purls and `Cargo.lock` checksums, the same bytes on every run

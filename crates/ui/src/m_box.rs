@@ -175,7 +175,7 @@ pub fn show(
             .iter()
             .map(|i| (i.label.as_str(), kind_word(i.kind, l)))
             .collect();
-        if let Some(i) = formula::rows_ui(&ctx, id.with("list"), &rows, *selected, pos, &t, None) {
+        if let Some(i) = formula::rows_ui(&ctx, id.with("list"), &rows, *selected, pos, &t, None, l) {
             accept = Some(i);
         }
     } else if let (Some(pos), Some(cb), true) = (anchor, cursor_byte, resp.has_focus()) {

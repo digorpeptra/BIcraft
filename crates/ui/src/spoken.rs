@@ -126,6 +126,13 @@ impl<'a> Tree<'a> {
             .to_string()
     }
 
+    /// How many items the set that holds `id` has.
+    fn size_of_set(&self, id: NodeId) -> Option<usize> {
+        std::iter::successors(self.parent.get(&id), |p| self.parent.get(p))
+            .take(self.by_id.len())
+            .find_map(|p| self.by_id.get(p)?.size_of_set())
+    }
+
     /// The window that holds `id`, the app's own left out.
     pub fn dialog(&self, id: NodeId) -> Option<(NodeId, String)> {
         // a malformed tree has no more levels than nodes
@@ -244,11 +251,14 @@ impl Speaker {
         words.push(now.name.clone());
         words.extend(role_word(l, n.role()).map(str::to_string));
         words.push(now.state.clone());
-        if let (Some(at), Some(of)) = (n.position_in_set(), n.size_of_set()) {
+        if let (Some(at), Some(of)) = (n.position_in_set(), t.size_of_set(now.id)) {
+            let at = at.saturating_add(1);
             words.push(crate::tr!(l, "{at} of {n}", "{at} sur {n}", at, n = of));
         }
-        // a tooltip that only repeats the name is not read again
-        let more = n.description().filter(|d| !now.name.contains(*d));
+        // a tooltip that only repeats the name, or a state, is not read again
+        let more = n
+            .description()
+            .filter(|d| !now.name.contains(*d) && !now.state.contains(*d));
         words.extend(more.map(str::to_string));
         words.retain(|w| !w.trim().is_empty());
         if !words.is_empty() {

@@ -1,0 +1,76 @@
+Part,Parent,Name,Quantity,Unit Cost,Kind,Supplier
+A00001,,Machine 1,1,,Make,
+A00002,,Machine 2,1,,Make,
+A00003,,Machine 3,1,,Make,
+A00004,,Machine 4,1,,Make,
+A00005,,Machine 5,1,,Make,
+A00006,,Machine 6,1,,Make,
+A00007,A00006,Frame 7,4,,Make,
+A00008,A00004,Hose 8,0.5,6.21,Buy,Alpina
+A00009,A00005,Panel 9,1,,Make,
+A00010,A00002,Motor 10,2,,Make,
+A00011,A00010,Gear 11,1,,Make,
+A00012,A00003,Frame 12,2,,Make,
+A00013,A00009,Plate 13,1,,Make,
+A00014,A00007,Seal 14,8,0.59,Buy,Nordic Steel
+A00015,A00007,Frame 15,8,,Make,
+A00016,A00012,Plate 16,1,,Make,
+A00017,A00001,Motor 17,0.5,,Make,
+A00018,A00001,Frame 18,1,,Make,
+A00019,A00018,Panel 19,0.5,72.86,Buy,Alpina
+A00020,A00013,Valve 20,0.5,,Make,
+A00021,A00001,Hose 21,1,,Make,
+A00022,A00007,Plate 22,4,,Make,
+A00023,A00009,Bolt 23,8,,Make,
+A00024,A00004,Bolt 24,1,,Make,
+A00025,A00007,Shaft 25,8,,Make,
+A00026,A00024,Frame 26,0.5,,Make,
+A00027,A00021,Bolt 27,1,35.07,Buy,Alpina
+A00028,A00025,Panel 28,1,,Make,
+A00029,A00011,Motor 29,4,,Make,
+A00030,A00023,Seal 30,1,7.04,Buy,Nordic Steel
+A00031,A00028,Bolt 31,8,,Make,
+A00032,A00017,Valve 32,1,3.20,Buy,Rio Metais
+A00033,A00002,Valve 33,1,7.19,Buy,Alpina
+A00034,A00002,Bolt 34,4,,Make,
+A00035,A00015,Hose 35,0.5,,Make,
+A00036,A00031,Panel 36,1,13.15,Buy,
+A00037,A00024,Panel 37,1,,Make,
+A00038,A00020,Bolt 38,1,1.48,Buy,Rio Metais
+A00039,A00023,Valve 39,8,3.84,Buy,Rio Metais
+A00040,A00034,Bolt 40,2,,Make,
+A00041,A00037,Motor 41,8,,Make,
+A00042,A00035,Frame 42,0.5,,Make,
+A00043,A00037,Frame 43,1,,Make,
+A00044,A00029,Valve 44,4,,Make,
+A00045,A00018,Plate 45,1,7.67,Buy,Nordic Steel
+A00046,A00043,Frame 46,1,,Make,
+A00047,A00044,Shaft 47,4,6.97,Buy,Alpina
+A00048,A00034,Motor 48,1,,Make,
+A00049,A00041,Frame 49,2,9.48,Buy,Rio Metais
+A00050,A00022,Panel 50,4,,Make,
+A00051,A00037,Valve 51,1,,Make,
+A00052,A00044,Seal 52,1,9.95,Buy,
+A00053,A00035,Panel 53,8,4.59,Buy,Kobe Parts
+A00054,A00046,Bolt 54,0.5,14.94,Buy,
+A00055,A00046,Valve 55,1,9.50,Buy,
+A00056,A00040,Shaft 56,2,,Make,
+A00057,A00041,Frame 57,4,11.63,Buy,
+A00058,A00056,Motor 58,1,32.95,Buy,Nordic Steel
+A00059,A00044,Motor 59,4,18.56,Buy,Nordic Steel
+A00060,A00001,Frame 60,1,2.31,Buy,
+A00061,A00042,Motor 61,8,4.59,Buy,Kobe Parts
+A00062,A00043,Plate 62,1,1.88,Buy,Alpina
+A00063,A00051,Seal 63,2,,Make,
+A00064,A00051,Frame 64,1,18.66,Buy,Alpina
+A00065,A00048,Motor 65,1,1.59,Buy,Kobe Parts
+A00066,A00026,Gear 66,1,35.39,Buy,Nordic Steel
+A00067,A00021,Plate 67,4,3.43,Buy,Nordic Steel
+A00068,A00006,Frame 68,1,,Make,
+A00069,A00068,Seal 69,1,20.01,Buy,Alpina
+A00070,A00050,Hose 70,2,,Make,
+A00071,A00063,Frame 71,8,15.46,Buy,Kobe Parts
+A00072,A00016,Shaft 72,1,4.45,Buy,
+A00073,A00050,Seal 73,0.5,4.50,Buy,Rio Metais
+A00074,A00012,Seal 74,4,3.71,Buy,Nordic Steel
+A00075,A99999,Bolt 75,4,18.86,Buy,Alpina

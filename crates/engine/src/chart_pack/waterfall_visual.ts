@@ -12,10 +12,11 @@ import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, ownFormatsOf, l
 import { Hit, Out, optNum } from "./kit";
 import { Look, minimal, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { MAX_MEASURES, MAX_ROWS, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
+import { MAX_MEASURES, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Slice, card, color, colorRule, group, number, toggle } from "./runtime/formatting";
+import { Slice, card, color, colorMeasure, colorRule, group, number, toggle } from "./runtime/formatting";
+import { MAX_ROWS } from "./runtime/cuts";
 import { fillsOfView } from "./runtime/fills";
 import { langOf, word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
@@ -233,7 +234,7 @@ export class Visual extends PackVisual implements IVisual {
         }
         const keys = [category, groupCol, subtotal];
         let id: any = undefined;
-        if (hit.kind === "step" && this.measures.length > 1) {
+        if (hit.kind === "step" && this.measures.length > 1 && !hit.other) {
             id = measureId(this.host, keys, hit.row, m);
         } else if (hit.row >= 0) {
             id = idOf(this.host, keys, hit.row);
@@ -274,8 +275,8 @@ export class Visual extends PackVisual implements IVisual {
                 dropdown("colors", "colorBy", L("Color by"), choice(dv, "colors", "colorBy", COLOR_BY), items(COLOR_BY)),
                 colorRule("colors", "increase", L("Increase"), objectValue(dv, "colors", "increase", "#1F9D55")),
                 colorRule("colors", "decrease", L("Decrease"), objectValue(dv, "colors", "decrease", "#D64545")),
-                color("colors", "total", L("Total"), objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8")),
-                color("colors", "subtotal", L("Subtotal"), objectValue(dv, "colors", "subtotal", mix(objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8"), "#FFFFFF", 0.35))),
+                colorMeasure("colors", "total", L("Total"), objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8")),
+                colorMeasure("colors", "subtotal", L("Subtotal"), objectValue(dv, "colors", "subtotal", mix(objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8"), "#FFFFFF", 0.35))),
                 number("colors", "ruleValue", L("Rule threshold"), objectValue(dv, "colors", "ruleValue", 0)),
                 color("colors", "ruleAbove", L("At or above the threshold"), objectValue(dv, "colors", "ruleAbove", "#1C8FCC")),
                 color("colors", "ruleBelow", L("Below the threshold"), objectValue(dv, "colors", "ruleBelow", "#BF8700")),

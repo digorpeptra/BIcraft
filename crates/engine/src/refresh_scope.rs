@@ -55,7 +55,7 @@ pub(crate) fn query_set_refresh(s: &mut Session, p: &Value) -> Result<Value, Str
                  takes part in a report refresh"
             ));
         }
-        return Err(format!("the model has no query `{name}`"));
+        return Err(crate::not_found::query(m, name));
     };
     if !t.partitions.iter().any(|x| is_m(&x.source_type)) {
         return Err(format!(
@@ -112,7 +112,7 @@ fn model_type(kind: &str, type_name: &str) -> Result<(Option<DataType>, Option<D
                 "Currency.Type" => DataType::Decimal,
                 _ => DataType::Double,
             }),
-            None,
+            (type_name == "Percentage.Type").then_some(DateKind::Percentage),
         ),
         "date" => (Some(DataType::DateTime), Some(DateKind::Date)),
         "datetime" => (Some(DataType::DateTime), Some(DateKind::DateTime)),
@@ -200,7 +200,7 @@ pub(crate) fn read(model: &SemanticModel, wanted: Option<&[String]>, r: &Reader<
     if let Some(w) = wanted {
         for n in w {
             if !model.tables.iter().any(|t| same(&t.name, n)) {
-                return Err(format!("table '{n}' is not in the model"));
+                return Err(crate::not_found::table(model, n));
             }
         }
     }
@@ -299,7 +299,7 @@ pub(crate) fn apply_schema(
                         "to": dt.as_tmsl(),
                     }));
                     c.data_type = dt;
-                    c.summarize_by = Some(crate::pbix_struct::default_summarize(dt).to_string());
+                    c.summarize_by = Some(crate::desktop_defaults::default_summarize(dt).to_string());
                 }
             }
             None => {

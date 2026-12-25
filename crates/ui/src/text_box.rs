@@ -27,6 +27,18 @@ use crate::bidi::Editable;
 use crate::bidi_code::Code;
 use crate::caret::{self, By, Place};
 
+/// Gives the focus to the next text box drawn, its text selected, so that typing replaces it: for
+/// the first box of a dialog, set just before it is drawn ([`focus_done`] after the last one).
+pub fn focus_next(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("bicraft-focus-next-box"), true));
+}
+
+/// Forgets [`focus_next`]; whether it was still waiting for a box.
+pub fn focus_done(ctx: &Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("bicraft-focus-next-box")))
+        .unwrap_or(false)
+}
+
 type Layouter<'t> = &'t mut dyn FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley>;
 
 /// [`egui::TextEdit`] with the caret and the selection where a text written from right to left is
@@ -181,7 +193,23 @@ impl<'t> TextEdit<'t> {
         self
     }
 
-    pub fn show(mut self, ui: &mut Ui) -> TextEditOutput {
+    pub fn show(self, ui: &mut Ui) -> TextEditOutput {
+        let types_tab = self.lock_focus;
+        let mut out = self.show_box(ui);
+        if focus_done(ui.ctx()) {
+            let end = CCursor::new(out.galley.text().chars().count());
+            let all = CCursorRange::two(CCursor::default(), end);
+            out.state.cursor.set_char_range(Some(all));
+            out.state.clone().store(ui.ctx(), out.response.response.id);
+            out.response.response.request_focus();
+        }
+        if types_tab && out.response.response.has_focus() {
+            crate::keyboard::types_tab(ui.ctx(), out.response.response.id);
+        }
+        out
+    }
+
+    fn show_box(mut self, ui: &mut Ui) -> TextEditOutput {
         if let Some(salt) = self.salt.take() {
             self.id.get_or_insert_with(|| ui.make_persistent_id(salt));
         }

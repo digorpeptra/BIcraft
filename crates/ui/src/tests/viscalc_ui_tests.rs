@@ -159,7 +159,7 @@ fn new_calculation_opens_the_window_and_a_template_applies() {
     let v = table(&h, &sel);
     let (c, values) = column(&v, "Running sum");
     assert_eq!(c["kind"], "visual_calculation");
-    assert_eq!(values, vec![json!(50.0), json!(200.0), json!(500.0)]);
+    assert_eq!(values, vec![json!(50), json!(200), json!(500)]);
     // the field list shows it, with its delete button
     h.get_by_label("Show on the visual: Running sum");
     h.get_by_label("Delete Running sum");
@@ -171,7 +171,7 @@ fn new_calculation_opens_the_window_and_a_template_applies() {
     assert_eq!(s.last().unwrap().0, "visual.calculation.set");
     assert_eq!(s.last().unwrap().1["expression"], "[Total] * 2");
     let (_, values) = column(&table(&h, &sel), "Running sum");
-    assert_eq!(values, vec![json!(100.0), json!(300.0), json!(600.0)]);
+    assert_eq!(values, vec![json!(100), json!(300), json!(600)]);
     // Back to report closes the window
     click(&mut h, "Back to report");
     assert!(h.state().cmd.viscalc.is_none());
@@ -196,7 +196,7 @@ fn the_switch_hides_a_field_and_delete_removes_a_calculation() {
     let (c, _) = column(&v, "Total");
     assert_eq!(c["hidden"], true);
     let (_, values) = column(&v, "Calculation");
-    assert_eq!(values, vec![json!(50.0), json!(200.0), json!(500.0)]);
+    assert_eq!(values, vec![json!(50), json!(200), json!(500)]);
     h.get_by_label("Total (hidden)");
     // shown again
     click(&mut h, "Show on the visual: Total");
@@ -289,7 +289,7 @@ fn typing_previews_the_calculation_without_applying_it() {
         panic!("no preview answer: {:?}", e.live.result)
     };
     let (_, values) = column(r, "Calculation");
-    assert_eq!(values, vec![json!(50.0), json!(200.0), json!(500.0)]);
+    assert_eq!(values, vec![json!(50), json!(200), json!(500)]);
     h.get_by_label("Preview of the expression typed: Apply keeps it.");
     let v = table(&h, &sel);
     assert!(
@@ -325,7 +325,7 @@ fn typing_previews_the_calculation_without_applying_it() {
     click(&mut h, "Apply");
     assert_eq!(sent(&h).len(), 1, "{:?}", sent(&h));
     let (_, values) = column(&table(&h, &sel), "Calculation");
-    assert_eq!(values, vec![json!(50.0), json!(200.0), json!(500.0)]);
+    assert_eq!(values, vec![json!(50), json!(200), json!(500)]);
 }
 
 #[test]

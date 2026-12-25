@@ -37,13 +37,13 @@ C, builds for wasm32), with every size from the file capped:
 - **Encodings:** `PLAIN`, `PLAIN_DICTIONARY` and `RLE_DICTIONARY`, `RLE` (definition levels and
   booleans), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
   `BYTE_STREAM_SPLIT`. The deprecated `BIT_PACKED` level encoding is refused.
-- **Codecs:** uncompressed, Snappy (own decoder), GZIP (flate2, already in the tree), ZSTD
-  (`ruzstd`, MIT, pure Rust), LZ4_RAW and Hadoop-framed LZ4 (own block decoder). LZO and Brotli
+- **Codecs:** uncompressed, Snappy (own decoder), GZIP and ZSTD (own decoders,
+  `flate2` and `ruzstd` for what they leave; *Large files*), LZ4_RAW and Hadoop-framed LZ4 (own block decoder). LZO and Brotli
   are refused with a clear error. Every page's decompressed size is checked against its header
   and a cap before allocating, and so is the number of values a page says it holds: a dictionary of values
   without bytes (`FIXED_LEN_BYTE_ARRAY` of length 0) holds one at most.
-- **Schema:** flat columns (required or optional leaves of the root). A nested group or a
-  repeated field is refused with an error naming the column.
+- **Schema:** flat columns (required or optional leaves of the root) by the fast reader; nested groups and
+  repeated fields by the second one (*Nested columns*, below).
 
 ## Types (BIcraft's mapping, to compare with Desktop)
 
@@ -141,8 +141,9 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   `Table.TransformColumnTypes` step, is loaded without an M row per record. Each column chunk is
   decoded straight into typed buffers (`bicraft_parquet::Reader::read_group_typed`): integers,
   doubles, dates, decimals, bytes and the like, with a validity mask; text is a dictionary
-  decoded once and one code per row when the chunk has a dictionary page, or the rows' bytes in
-  one buffer with the start of each. A dictionary of numbers or dates is converted once, and a
+  decoded once, its entries in one buffer, and one code per row when the chunk has a dictionary page
+  (the values of plain pages after it, as writers go on once a dictionary is full, are entries of their
+  own), or the rows' bytes in one buffer with the start of each. A dictionary of numbers or dates is converted once, and a
   page's indices are unpacked eight at a time, each entry put straight into the column; plain
   numbers are copied as they are. A page is decompressed into memory a former page used, and a
   row group's columns are taken by the threads one after the other, the largest first, since
@@ -153,22 +154,80 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   sink takes at once, each from its own handle on the file, and at most one row group per worker
   and the one handed over are held (two without a sink, which keeps the rows). The conversions are
   `Parquet.Document`'s and the load's; a plain integer, double, text, date or currency skips the
-  M value. The values come back in the file's order whatever order the threads finish in. A
+  M value. The values come back in the file's order whatever order the threads finish in (how the
+  work is shared out changed on 2026-12-24: next entry). A
   refresh hands each row group to its sink and drops it; the full column profile
   (`query.profile {full: true}`) counts each row group as it comes. A file with a column a type step
   makes `type any` is evaluated whole instead: the type of such a column comes from all its values
   (G285). Anything else (a step after
   the source, a value the evaluator would raise on, strict errors, a type step with facets)
   runs through the evaluator as before.
+- **Shared out by ranges of rows** (2026-12-24, G724, `crates/data/src/m/parquetwork.rs`). A row group
+  under 1 MiB once decompressed is one piece of work. Of a larger one each column is opened by a thread
+  (`Reader::open_column`: the page headers, 4 KiB read at the start of each page, and the dictionary);
+  its rows are then cut where the pages of its largest column start (`cuts`; fewer cuts when the
+  pages of the other columns would be decompressed twice for more than an eighth of the bytes), and
+  each range of each column is read, decoded and converted by whatever thread is free
+  (`Reader::read_piece`). So one long column of texts keeps no core waiting, and a column's bytes
+  are never held whole. The sink gets one chunk per range. Two row groups may be held at once, more
+  while they are under 64 MiB in all. Text entries of a dictionary are shared by the ranges, each
+  keeping those its rows use; a range whose rows mostly have a text of their own keeps the decoded
+  buffer itself, with the hash of each text (`TextRows::of_buffer`).
+- **Nearer the pages** (2026-12-24, G774). Texts of `PLAIN` pages whose rows mostly have their own stay as the
+  page has them, each after the four bytes of its length (`TextValues::Pages`, `TextRows::of_pages`): a page is
+  copied once, and the hash of each text is made while the page is in the processor's cache
+  (`Reader::tag_texts`). Those four bytes are ASCII, or made zero when a text is longer than 127 bytes, so that
+  one check says whether the whole buffer is UTF-8. A page two ranges share is decompressed once: the range
+  that ends in it leaves its bytes to the next one (a page of version 1; the levels of version 2 are outside
+  the compressed part). Packed codes are read 256 at a time by a loop for each width, a dictionary's codes looked
+  up, spread over the blank rows and checked by blocks. Row groups under 8 MiB are each read whole by a thread
+  while there are two or more left for each. Short Snappy and LZ4 copies are made as one or two whole words, with no
+  loop over their length.
+- **The rows' values numbered together** (2026-12-25, G774, `crates/vertipaq/src/growing.rs`). A refresh, and a
+  file asked before it is loaded, keep each column as its distinct values and a code a row. While the values are few
+  each row is looked up as it comes. Past 131,072 distinct values, the rows of a column of texts, and those of a
+  column of numbers half of which are still new, wait as they were decoded (`GrowingColumn`). They are numbered
+  together at the end, or once a quarter of the memory limit waits (4 GiB without one): blocks of 65,536 values
+  are shared out by hash into at most 1,024 parts, each part finds the first row of each of its values in an index
+  that fits a core's cache, and the codes follow from the order of those first rows. The threads share every step
+  but the last copy; the column is the same, code for code, as when each row is looked up in turn. A text found by its 64-bit
+  hash is compared with the one it is said to be, and the column goes back to looking each up when two differ. Numbers
+  that only grow are not looked for. Whole numbers and fixed decimals near one another (16 places at most for each
+  value and row to come) are found each at its own place in a table, with no hash (`NearIndex`). Files of other
+  formats and connectors whose rows come in chunks take the same path.
+- **Texts met again on plain pages** (2026-12-25, G774). A writer whose dictionary is full writes the texts that follow
+  on plain pages, repeated ones too. The thread that decodes a range keeps each text once when half of them or
+  more are met again (`TextRows::shared`), told by counting their tags.
+- **Only the columns kept** (2026-12-24, G724). `Table.SelectColumns` and `Table.RemoveColumns`, before or
+  after the type step, take the fast path: the other columns are not read. Files put together by
+  `Table.Combine` are read one after the other ([data-sources.md](data-sources.md#fast-csv-loading)).
+- **Decoders** (2026-12-24, G724). `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `DELTA_LENGTH_BYTE_ARRAY`
+  and `DELTA_BYTE_ARRAY` pages go straight into the column, definition levels are kept as one bit a row,
+  and a dictionary is read from its page without a buffer per entry. GZIP (RFC 1951, 1952) and ZSTD
+  (RFC 8878) pages are decompressed by `inflate.rs` and `zstd.rs`, written from the RFCs, into a buffer
+  of the size the page header says; what is not one sound member or frame of that size goes to
+  `flate2` or `ruzstd`, whose answer or error counts. Neither checks a ZSTD checksum.
+- **Type steps** (2026-12-24, G262). A `Table.TransformColumnTypes` step that names the type the file
+  gives, as Power Query's detected types do, or `type datetime` for a date, loads as no step does
+  (`loads_alike`). Whole numbers to numbers or currencies, doubles that are amounts of at most four
+  decimals and 15 digits to currencies, and timestamps without an offset to dates are converted where
+  they are read. An entry of a dictionary is converted once by the evaluator's conversion, any other
+  value for each row; the columns are packed all the same.
 - **Packed chunks** (G136, `bicraft_data::m::load_m_chunks`, what a refresh calls). The chunk a
   worker hands the refresh holds a column packed when every row of the row group loads straight:
-  a text column read as a dictionary as its distinct values and one code per row
-  (`bicraft_vertipaq::CodedColumn`, built from the dictionary with each entry looked up once),
-  and whole numbers, doubles, dates and a currency's exact ten-thousandths as one machine number
+  texts as [data-sources.md](data-sources.md#fast-csv-loading) says of a CSV file's, truth values as
+  distinct values and codes, and whole numbers, doubles, dates, times, timestamps (texts, times,
+  timestamps and truth values since 2026-12-24) and a currency's exact ten-thousandths as one machine number
   per row with a blank flag, or, since 2026-12-23, as their distinct values and codes too while
   every page of the chunk gives indices into a dictionary of at most one entry for 32 rows
-  (`Reader::read_group_coded`; a chunk whose writer goes on with plain pages has one number per
-  row); any other column is one cell per row as before. The refresh maps a
+  (`Reader::read_piece`; a chunk whose writer goes on with plain pages has one number per
+  row). Since 2026-12-24 (G262) texts without a dictionary, or whose dictionary was full halfway, as
+  writers leave a column of many texts, come as texts coded by the thread that decodes them
+  (`TextRows`: the dictionary's in one buffer, the plain pages' read where they are), truth values as codes, and times and
+  timestamps as numbers. A type step that names the types the file already gives, as detected
+  types do, loads as no step does; whole numbers and doubles made numbers or currencies, and
+  moments made dates, are converted where they are read, an entry of a dictionary once. What else a step asks for is the
+  evaluator's, value by value, and is packed too; any other column is one cell per row as before. The refresh maps a
   chunk onto the model's columns with `bicraft_data::conform_chunk` (`conform`'s rules, a coded
   column converted by its distinct values and an error named at the first row holding the value)
   and appends each column to its coded column on a thread of its own. `load_m_chunked` and the
@@ -176,8 +235,9 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
 
 ## Nested columns
 
-`Parquet.Document` stays flat. A second reader, `bicraft_parquet::nested` (2026-12-23, G108), reads
-groups, lists and maps for the checkpoints of a Delta table's log ([data-sources.md](data-sources.md),
+`Parquet.Document` gives nested groups, lists and maps as records and lists (2026-12-24, G578); a load leaves these
+columns out unless a step expands them. They come from a second reader, `bicraft_parquet::nested` (2026-12-23, G108), first written
+for the checkpoints of a Delta table's log ([data-sources.md](data-sources.md),
 *Delta Lake tables*), from the format's *Nested Encoding* page
 (<https://parquet.apache.org/docs/file-format/nestedencoding/>, definition and repetition levels):
 the caller names the leaves it wants, only those are decoded, and each row comes back as a tree of
@@ -187,18 +247,14 @@ group whose levels disagree make the file malformed. `write_nested` is its tests
 
 ## Refused
 
-- In `Parquet.Document`: nested groups, `LIST` and `MAP` annotations, repeated fields (the error
-  names the column).
 - LZO and Brotli pages, the deprecated `BIT_PACKED` level encoding, `FLOAT16` and `INTERVAL`
   values, logical types the specification added after this reader.
 - Encrypted files (`PARE` footer) and column chunks stored in another file (`file_path`).
 
 ## Not yet
 
-- Pages of `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT` and `BOOLEAN` values go through a vector of
-  physical values, then the column's.
-- The fast path decodes every column: no column pruning (`Table.SelectColumns` is a step after
-  the source, so such a query is evaluated with an M row per record, under the caps).
+- `BOOLEAN` values, times and decimals by their differences, and decimals whose bytes are apart go through a
+  vector of physical values, then the column's.
 - Plain-encoded text reaches a refresh one cell per row (only a dictionary-encoded column is
   handed over as its distinct values and codes), and so does every column of a load that is not
   a refresh (`load_m_chunked`, the column profile, the editor).

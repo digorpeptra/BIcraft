@@ -8,7 +8,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         id: "file.open",
         label: "Open a PBIX, PBIT, PBIP project or model.bim, or import an Excel Power Pivot workbook",
-        params: "{path: string, data_root?: string, cache_abf?: string}: a .pbix/.pbit file, a .pbip file or project folder, a \n                 model.bim, or an Excel workbook (.xlsx/.xlsm) with a Power Pivot data model, imported into a new Power BI \n                 model held in memory (the result's `imported`; save it with file.save_as, the workbook is never written; \n                 docs/formats/powerpivot.md); or (M11.36) a .vpax, .pbids, .pq/.m, .pqt, a Dataflow mashup.pq or \n                 queryMetadata.json, a CDM model.json or *.manifest.cdm.json, or a folder holding one of them, read into a new unsaved model (as model.new: save it \n                 with file.save_as; the result adds `format`, `notes`, `unread` ([{place, count}]: the fields and parts of the file that were not used), `about` (what it says of itself), for a .vpax `statistics` (also model.storage_stats), for a .pbids `connections` (each one's source.navigate params); a .pbit with parameters adds `parameters`, as parameter.list. \n                 `data_root` is the only folder Power Query File.Contents may read when bicraft \n                 runs a table's M query (viewer previews, structural saves); without it (the default, also after another file.open) no file is read. `cache_abf` (PBIP only): read the project's data from this file instead of its own .pbi/cache.abf (e.g. a throwaway copy reading the original's cache); opened read-only, never written or copied; it must exist and be readable",
+        params: "{path: string, data_root?: string, cache_abf?: string}: a .pbix/.pbit file, a .pbip file or project folder, a model.bim, or an Excel workbook (.xlsx/.xlsm) with a Power Pivot data model, imported into a new Power BI model held in memory (the result's `imported`; save it with file.save_as, the workbook is never written; docs/formats/powerpivot.md); or (M11.36) a .vpax, .pbids, .pq/.m, .pqt, a Dataflow mashup.pq or queryMetadata.json, a CDM model.json or *.manifest.cdm.json, or a folder holding one of them, read into a new unsaved model (as model.new: save it with file.save_as; the result adds `format`, `notes`, `unread` ([{place, count}]: the fields and parts of the file that were not used), `about` (what it says of itself), for a .vpax `statistics` (also model.storage_stats), for a .pbids `connections` (each one's source.navigate params); a .pbit with parameters adds `parameters`, as parameter.list. `data_root` is the only folder Power Query File.Contents may read when bicraft runs a table's M query (viewer previews, structural saves); without it (the default, also after another file.open) no file is read. `cache_abf` (PBIP only): read the project's data from this file instead of its own .pbi/cache.abf (e.g. a throwaway copy reading the original's cache); opened read-only, never written or copied; it must exist and be readable",
         at: At::Ribbon { tab: Tab::File, group: "File" },
         button: "Open",
         icon: "folder",
@@ -16,11 +16,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "cache_abf", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Opens,
+        not_undone: Some("Undo does not bring back the document it replaces"),
     },
     Cmd {
         id: "session.revision",
         label: "The session's revision (optimistic concurrency) and unsaved-changes flags",
-        params: "{}: returns {revision, dirty, report_dirty}. The revision goes up by one after every \n                 command that may have changed the session (model, report, open file, settings); read-only \n                 commands leave it alone. run_command and batch take `expected_revision` to run only on that \n                 revision (docs/web-deployment.md, \"Concurrency\")",
+        params: "{}: returns {revision, dirty, report_dirty}. The revision goes up by one after every command that may have changed the session (model, report, open file, settings); read-only commands leave it alone. run_command and batch take `expected_revision` to run only on that revision (docs/web-deployment.md, \"Concurrency\")",
         at: At::Palette,
         button: "Session revision",
         icon: "info",
@@ -28,6 +29,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "file.inspect",
@@ -40,6 +42,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::File],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
+    },
+    Cmd {
+        id: "file.take_changes",
+        label: "Bring in what another program changed in the open file, keeping the unsaved edits",
+        params: "{}: reads the file again when it is not as the session read or saved it last (another BIcraft, Power BI Desktop, git, a synchronised folder), and merges by object what changed in it with the session's unsaved edits, which stay unsaved. Returns {path, changed, dirty, report_dirty}; `changed: false`: the file holds what it held. Refused, with nothing changed, when both sides changed the same thing (the message names it) or the file does not read as it is now. edit.undo goes on taking back the session's own edits (`anyone: true`: the other program's changes too). file.inspect's `changed_on_disk` says when there is something to bring in (docs/several-programs.md)",
+        at: At::Palette,
+        button: "Bring in changes",
+        icon: "reload",
+        shortcut: None,
+        needs: &[Need::File],
+        form: &[],
+        effect: Effect::Mutating,
+        not_undone: Some("Undo takes back your own edits, not what the other program changed"),
     },
     Cmd {
         id: "file.set_cache_abf",
@@ -52,23 +68,25 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Project],
         form: &[Param { name: "cache_abf", kind: Kind::Path, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "file.save",
         label: "Save the model (and the edited report) back to the open file",
-        params: "{backup?: bool (default true), data_root?: string}: PBIP projects and model.bim files are rewritten; PBIX/PBIT files are rewritten in place (atomically, keeping `<name>.bak` unless backup is false). On a PBIX, structural edits (tables, columns, relationships added, removed or renamed; table.import/table.set_data data) are written with their VertiPaq data: import tables run their M query in bicraft's Power Query evaluator (literals, Enter data, common transforms; Csv.Document/Json.Document/Excel.Workbook files only under `data_root`, which is kept for the session), calculated tables and columns are evaluated by bicraft's DAX evaluator; text is stored as Analysis Services stores it; what cannot be written exactly is refused with the reasons. A PBIP report with unsaved edits is written as PBIR; a legacy report.json project is converted to PBIR",
+        params: "{backup?: bool (default true), overwrite?: bool, data_root?: string}: PBIP projects and model.bim files are rewritten; PBIX/PBIT files are rewritten in place (atomically, keeping `<name>.bak` unless backup is false). On a PBIX, structural edits (tables, columns, relationships added, removed or renamed; table.import/table.set_data data) are written with their VertiPaq data: import tables run their M query in bicraft's Power Query evaluator (literals, Enter data, common transforms; Csv.Document/Json.Document/Excel.Workbook files only under `data_root`, which is kept for the session), calculated tables and columns are evaluated by bicraft's DAX evaluator; text is stored as Analysis Services stores it; what cannot be written exactly is refused with the reasons. A PBIP report with unsaved edits is written as PBIR; a legacy report.json project is converted to PBIR. A save changes every file or none, and is refused when another program changed the file since it was opened (overwrite: true writes over it)",
         at: At::Ribbon { tab: Tab::File, group: "File" },
         button: "Save",
         icon: "save",
         shortcut: Some("Ctrl+S"),
         needs: &[Need::File],
-        form: &[Param { name: "backup", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }],
+        form: &[Param { name: "backup", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not take back the file it writes"),
     },
     Cmd {
         id: "file.save_as",
         label: "Save (or convert) the model and report to a PBIX, PBIT, new PBIP project or model.bim; the target becomes the open file",
-        params: "{path: string, format?: \"pbix\"|\"pbit\"|\"pbip-tmdl\"|\"pbip-tmsl\"|\"bim\", report_format?: \"keep\"|\"pbir\", cache?: bool, empty_tables?: bool, overwrite?: bool, strict?: bool, data_root?: string (as for file.save)}: the format defaults from the extension (.pbix, .pbit, .bim, otherwise pbip-tmdl); `out/Sales.pbip` (or `out/Sales`) creates the project Sales in `out` (never over an existing one); `overwrite` replaces an existing .pbix/.pbit/.bim. Conversions: PBIX → PBIP/PBIT, PBIT ↔ PBIP, PBIP TMSL ↔ TMDL, PBIP/PBIT/model.bim/new model → PBIX (a project's .pbi/cache.abf holds the data; without one the DataModel is built from scratch: M queries run in bicraft's Power Query evaluator, files only under data_root, calculated tables and columns in its DAX evaluator; a table whose source bicraft cannot run, such as a database connector, is refused by name unless `empty_tables` writes it without rows for Desktop to load on refresh). A legacy report stays legacy (report.json / Report/Layout) unless report_format is \"pbir\". A PBIP made from a PBIX (or a project with a cache) gets .pbi/cache.abf so Desktop opens it with data (`cache: false` skips it). The model diagram and the report's StaticResources and CustomVisuals are carried over; dropped parts are listed in `warnings`. A model.bim holds no report. Paths Power BI Desktop cannot read (260+ characters) are reported in `warnings` and `long_paths`; with `strict` they are an error and nothing is written",
+        params: "{path: string, format?: \"pbix\"|\"pbit\"|\"pbip-tmdl\"|\"pbip-tmsl\"|\"bim\", report_format?: \"keep\"|\"pbir\", cache?: bool, empty_tables?: bool, overwrite?: bool, strict?: bool, data_root?: string (as for file.save)}: the format defaults from the extension (.pbix, .pbit, .bim, otherwise pbip-tmdl); `out/Sales.pbip` (or `out/Sales`) creates the project Sales in `out` (never over an existing one); `overwrite` replaces an existing .pbix/.pbit/.bim. Conversions: PBIX → PBIP/PBIT, PBIT ↔ PBIP, PBIP TMSL ↔ TMDL, PBIP/PBIT/model.bim/new model → PBIX (a project's rows are the newest known of each table, those its last model.refresh kept or .pbi/cache.abf's, with no source asked again; `read_at` in the result says when each table's were read, `warnings` which are kept ones; a table neither holds is computed: M queries run in bicraft's Power Query evaluator, files only under data_root, calculated tables and columns in its DAX evaluator; a table whose source bicraft cannot run, such as a database connector, is refused by name unless `empty_tables` writes it without rows for Desktop to load on refresh). A legacy report stays legacy (report.json / Report/Layout) unless report_format is \"pbir\". A PBIP made from a PBIX (or a project with a cache) gets .pbi/cache.abf so Desktop opens it with data, and a project made from a project the rows its last model.refresh kept (`cache: false` skips both). The model diagram and the report's StaticResources and CustomVisuals are carried over; dropped parts are listed in `warnings`. A model.bim holds no report. Paths Power BI Desktop cannot read (260+ characters) are reported in `warnings` and `long_paths`; with `strict` they are an error and nothing is written",
         at: At::Ribbon { tab: Tab::File, group: "File" },
         button: "Save as",
         icon: "save-as",
@@ -76,6 +94,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "format", kind: Kind::Enum(&["pbix", "pbit", "pbip-tmdl", "pbip-tmsl", "bim"]), required: false, default: None }, Param { name: "report_format", kind: Kind::Enum(&["keep", "pbir"]), required: false, default: None }, Param { name: "cache", kind: Kind::Bool, required: false, default: None }, Param { name: "empty_tables", kind: Kind::Bool, required: false, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "strict", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not take back the file it writes"),
     },
     Cmd {
         id: "file.redact",
@@ -88,6 +107,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "file.convert",
@@ -100,6 +120,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "from", kind: Kind::Path, required: true, default: None }, Param { name: "to", kind: Kind::Path, required: true, default: None }, Param { name: "format", kind: Kind::Enum(&["pbix", "pbit", "pbip-tmdl", "pbip-tmsl", "bim"]), required: false, default: None }, Param { name: "report_format", kind: Kind::Enum(&["keep", "pbir"]), required: false, default: None }, Param { name: "cache", kind: Kind::Bool, required: false, default: None }, Param { name: "empty_tables", kind: Kind::Bool, required: false, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "strict", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "file.diff",
@@ -112,6 +133,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "a", kind: Kind::Path, required: true, default: None }, Param { name: "b", kind: Kind::Path, required: true, default: None }, Param { name: "a_label", kind: Kind::Text, required: false, default: None }, Param { name: "b_label", kind: Kind::Text, required: false, default: None }, Param { name: "scope", kind: Kind::Enum(&["all", "model", "report"]), required: false, default: None }, Param { name: "ignore_formatting", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "ignore_positions", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "ignore_whitespace", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "format", kind: Kind::Enum(&["json", "text", "markdown"]), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "file.textconv",
@@ -124,6 +146,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "file", kind: Kind::Path, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "rdl.outline",
@@ -136,18 +159,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "file.merge",
-        label: "Merge two versions of a project file by object (a .tmdl file, model.bim, PBIR JSON), as git's merge driver",
-        params: "{base, ours, theirs: string (the common ancestor and the two versions), path?: string (the file's real name, which picks the format; default `ours`), out?: string (write the merge there; without it the answer carries `text`), report?: string (write the conflicts there as JSON)}: a three-way merge by object of a .tmdl file, a .bim (model.bim) or a PBIR report.json, pages.json, page.json, visual.json or bookmark file; any other file is refused. Objects are matched by kind and name, then by lineageTag (a rename on one side follows the object); a property changed on one side takes that side's value, changed on both to different values is a conflict that keeps ours' value (in a .tmdl file an expression or a description gets git's conflict markers around that object's own lines); added on one side is kept; deleted on one side and unchanged on the other is deleted, changed on the other is a conflict; order changes alone are not changes, and ours' order and text are kept for everything theirs did not change. Returns {kind: tmdl|tmsl|pbir, clean, conflicts: [{path, property, base, ours, theirs}], out?, report?, text?} (docs/diff.md, \"Merging branches\"). Also `bicraft-cli merge` and `bicraft-cli merge-driver %O %A %B %P`",
+        label: "Merge two versions of a PBIP project, or of one of its files, by object, as git's merge driver does",
+        params: "{base, ours, theirs: string (the common ancestor and the two versions: three project folders or .pbip files, or three versions of one file), path?: string (one file: its real name, which picks the format; default `ours`), out?: string (write the merge there: a file, or for a project an empty folder or ours' own; without it the answer carries a file's `text`, and a project is only tried), report?: string (write the conflicts and problems there as JSON), on_conflict?: markers|ours|theirs (what is written where both sides changed one value: both between git's conflict markers, the default, or one side's)}: a three-way merge by object of a .tmdl file, a .bim (model.bim), a JSON file of a project, or every file of a project; any other single file is refused. Objects are matched by kind and name, then by lineageTag (a rename on one side follows the object, and a renamed table its file); a property changed on one side takes that side's value, changed on both to different values is a conflict; added on one side is kept; deleted on one side and unchanged on the other is deleted, changed on the other is a conflict (a page or a visual as one object); order changes alone are not changes but for pages, a visual's fields, hierarchy levels and calculation items, and ours' order and text are kept for everything theirs did not change. The merged project or model.bim is read and its references resolved: `problems` lists what neither side had. Returns {kind: tmdl|tmsl|pbir|json|project, clean (no conflict and no error among the problems), conflicts: [{file?, path, property, base, ours, theirs}], problems?: [{severity, object, message, renamed?: [{from, to, by}]}], changes?: [{file, change}] (a project: what changes in ours), out?, report?, text?} (docs/diff.md, \"Merging branches\"). Also `bicraft-cli merge` and `bicraft-cli merge-driver %O %A %B %P`",
         at: At::Palette,
         button: "Merge two versions of a file",
         icon: "compare",
         shortcut: None,
         needs: &[],
-        form: &[Param { name: "base", kind: Kind::Path, required: true, default: None }, Param { name: "ours", kind: Kind::Path, required: true, default: None }, Param { name: "theirs", kind: Kind::Path, required: true, default: None }, Param { name: "path", kind: Kind::Text, required: false, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "report", kind: Kind::Path, required: false, default: None }],
+        form: &[Param { name: "base", kind: Kind::Path, required: true, default: None }, Param { name: "ours", kind: Kind::Path, required: true, default: None }, Param { name: "theirs", kind: Kind::Path, required: true, default: None }, Param { name: "path", kind: Kind::Text, required: false, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "report", kind: Kind::Path, required: false, default: None }, Param { name: "on_conflict", kind: Kind::Enum(&["markers", "ours", "theirs"]), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "objects.import",
@@ -160,6 +185,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "source", kind: Kind::Path, required: true, default: None }, Param { name: "measures", kind: Kind::List, required: false, default: None }, Param { name: "tables", kind: Kind::List, required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "calculation_groups", kind: Kind::List, required: false, default: None }, Param { name: "functions", kind: Kind::List, required: false, default: None }, Param { name: "expressions", kind: Kind::List, required: false, default: None }, Param { name: "roles", kind: Kind::List, required: false, default: None }, Param { name: "relationships", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "pages", kind: Kind::List, required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "target_page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "bookmarks", kind: Kind::List, required: false, default: None }, Param { name: "theme", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "include_dependencies", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "on_conflict", kind: Kind::Enum(&["fail", "skip", "replace", "rename"]), required: false, default: None }, Param { name: "rename_suffix", kind: Kind::Text, required: false, default: None }, Param { name: "into_table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "allow_broken", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "file.open_in_desktop",
@@ -172,18 +198,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::SavedReportFile],
         form: &[Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "project.new",
         label: "Create a PBIP project from the open model and report (or empty ones) and open it",
-        params: "{dir: string, name: string, format?: \"tmdl\"|\"tmsl\", strict?: bool}: creates `<dir>/<name>.pbip`, `<name>.SemanticModel/` (TMDL by default) and `<name>.Report/` (the open report as PBIR, or a blank one-page report). Paths Power BI Desktop cannot read (260+ characters, including the files Desktop adds) are reported in `warnings` and `long_paths`; with `strict` they are an error and nothing is written",
+        params: "{dir: string, name: string, format?: \"tmdl\"|\"tmsl\", strict?: bool, culture?: string (an empty model's; default en-US), page?: string (the blank report's page; default Page 1)}: creates `<dir>/<name>.pbip`, `<name>.SemanticModel/` (TMDL by default) and `<name>.Report/` (the open report as PBIR, or a blank one-page report). Paths Power BI Desktop cannot read (260+ characters, including the files Desktop adds) are reported in `warnings` and `long_paths`; with `strict` they are an error and nothing is written",
         at: At::Ribbon { tab: Tab::File, group: "File" },
         button: "New project",
         icon: "folder",
         shortcut: None,
         needs: &[],
-        form: &[Param { name: "dir", kind: Kind::Path, required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "format", kind: Kind::Enum(&["tmdl", "tmsl"]), required: false, default: None }, Param { name: "strict", kind: Kind::Bool, required: false, default: Some("false") }],
+        form: &[Param { name: "dir", kind: Kind::Path, required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "format", kind: Kind::Enum(&["tmdl", "tmsl"]), required: false, default: None }, Param { name: "strict", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "page", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not take back the file it writes"),
     },
     Cmd {
         id: "model.new",
@@ -196,6 +224,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "culture", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not bring back the document it replaces"),
     },
     Cmd {
         id: "template.list",
@@ -208,6 +237,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "lang", kind: Kind::Enum(&["en", "fr"]), required: false, default: None }, Param { name: "thumbnails", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "template.new",
@@ -220,6 +250,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "id", kind: Kind::Text, required: true, default: None }, Param { name: "lang", kind: Kind::Enum(&["en", "fr"]), required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "variant", kind: Kind::Text, required: false, default: None }, Param { name: "as_of", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not bring back the document it replaces"),
     },
     Cmd {
         id: "model.set",
@@ -232,6 +263,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "discourage_implicit_measures", kind: Kind::Bool, required: false, default: None }, Param { name: "source_query_culture", kind: Kind::Text, required: false, default: None }, Param { name: "auto_date_time", kind: Kind::Bool, required: false, default: None }, Param { name: "relationship_import", kind: Kind::Bool, required: false, default: None }, Param { name: "relationship_refresh", kind: Kind::Bool, required: false, default: None }, Param { name: "autodetect_relationships", kind: Kind::Bool, required: false, default: None }, Param { name: "parallel_loading", kind: Kind::Integer, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.set_annotation",
@@ -244,6 +276,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "value", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set_annotation",
@@ -256,6 +289,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "value", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.set_annotation",
@@ -268,6 +302,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "value", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.set_annotation",
@@ -280,6 +315,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "measure", kind: Kind::Name(Obj::Measure), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "value", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.remove_variation",
@@ -292,18 +328,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "variation", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.summary",
         label: "List the tables, columns, measures and relationships of the open model",
-        params: "{}",
+        params: "{expressions?: bool (default false: true gives each measure as {name, expression} and each calculated column's expression, the DAX of the whole model in one call)}",
         at: At::Palette,
         button: "Model summary",
         icon: "list",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[],
+        form: &[Param { name: "expressions", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.get",
@@ -316,6 +354,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "detail", kind: Kind::Enum(&["summary", "full"]), required: false, default: None }, Param { name: "culture", kind: Kind::Name(Obj::Culture), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "table.get",
@@ -328,6 +367,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "culture", kind: Kind::Name(Obj::Culture), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "column.get",
@@ -340,6 +380,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "culture", kind: Kind::Name(Obj::Culture), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "column.values",
@@ -352,6 +393,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "search", kind: Kind::Text, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "column.set_value_styles",
@@ -364,6 +406,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "styles", kind: Kind::Json, required: true, default: None }, Param { name: "apply", kind: Kind::Bool, required: false, default: None }, Param { name: "override", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.value_styles",
@@ -376,6 +419,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "styles", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.apply_value_styles",
@@ -388,6 +432,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "pages", kind: Kind::List, required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "override", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.rows",
@@ -400,6 +445,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "offset", kind: Kind::Integer, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "sort", kind: Kind::Json, required: false, default: None }, Param { name: "filter", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "measure.get",
@@ -412,6 +458,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Measure), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "culture", kind: Kind::Name(Obj::Culture), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "relationship.list",
@@ -424,6 +471,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.storage_stats",
@@ -436,6 +484,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Stats],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "columns", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "segments", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "row_number", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "cache_abf", kind: Kind::Path, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.export_vpax",
@@ -448,6 +497,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Data],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "model_bim", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "cache_abf", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "dax.validate",
@@ -460,6 +510,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "expression", kind: Kind::Dax, required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["measure", "calculated_column", "calculated_table"]), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.functions",
@@ -472,6 +523,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "query", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "m.validate",
@@ -484,6 +536,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "expression", kind: Kind::M, required: true, default: None }, Param { name: "shared_expressions", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "names", kind: Kind::List, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "m.format",
@@ -496,6 +549,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "apply", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "max_width", kind: Kind::Integer, required: false, default: None }, Param { name: "indent", kind: Kind::Integer, required: false, default: None }, Param { name: "tabs", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "m.complete",
@@ -508,6 +562,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "expression", kind: Kind::M, required: true, default: None }, Param { name: "cursor", kind: Kind::Integer, required: false, default: None }, Param { name: "line", kind: Kind::Integer, required: false, default: None }, Param { name: "column", kind: Kind::Integer, required: false, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "queries", kind: Kind::List, required: false, default: None }, Param { name: "steps", kind: Kind::List, required: false, default: None }, Param { name: "explicit", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "m.signature",
@@ -520,6 +575,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "expression", kind: Kind::M, required: true, default: None }, Param { name: "cursor", kind: Kind::Integer, required: false, default: None }, Param { name: "line", kind: Kind::Integer, required: false, default: None }, Param { name: "column", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "m.hover",
@@ -532,18 +588,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "expression", kind: Kind::M, required: true, default: None }, Param { name: "cursor", kind: Kind::Integer, required: false, default: None }, Param { name: "line", kind: Kind::Integer, required: false, default: None }, Param { name: "column", kind: Kind::Integer, required: false, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "queries", kind: Kind::List, required: false, default: None }, Param { name: "steps", kind: Kind::List, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.preview",
         label: "Preview the first rows of a Power Query (M) query without loading it into the model",
-        params: "{name?: a query (shared expression) or a table (its M partition), partition?: a partition of that table, expression?: M text (instead of name), limit? (1-10000, default 1000), data_root?: string (the folder file functions may read; default the session's), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"synapse\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"datavirtuality\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"analysisservices\" | \"atscale\" | \"azurestorage\" | \"cosmosdb\" | \"resourcegraph\" | \"costmanagement\" | \"activedirectory\" | \"amazons3\" | \"amazonathena\" | \"deltasharing\" | \"fhir\" | \"exasol\" | \"netezza\" | \"oracle\" | \"bigquery\" | \"salesforce\" | \"starburst\" | \"opensearch\" | \"elasticsearch\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\" | \"googlesheets\" | \"googleanalytics\" | \"smartsheet\" | \"sdmx\"] (default none: a query that reads an external source fails), timeout_ms? (default 60000, at most 600000), step?: one of the query's applied steps (query.steps; default the result): the query as it is at that step, queries?: [{name, expression}] (the Power Query editor's drafts of other queries, read in place of the model's queries of those names), scalar? (default false: a query whose value is not a table is refused; true: it previews as one cell, column Value, with scalar: true), sort?: {column, descending?} (the whole query sorted on that column, Table.Sort, before the row limit), explain? (default false; true: the answer's errors: [{column, count, context}] lists the rows' error values, and an M error of the query answers error: {message, context} instead of failing; context says where it starts, docs/mcp.md \"M error context\"), refresh? (default false; true: the query steps' tables kept by earlier previews are dropped first, as Home › Refresh preview does)}: evaluated by bicraft's M evaluator as Table.FirstN(query, limit + 1), with the model's other queries and parameters and its culture; nothing is loaded or changed. A step whose table an earlier preview of this session evaluated whole is read from that table when its text, the steps it reads, the other queries and the settings are the same and the files read are unchanged on disk (docs/formats/data-sources.md \"Step tables kept between previews\"); the call's cancel flag (a newer preview) stops it: \"cancelled by the client\", no rows. Naming allow_connectors opens network connections (refused to readers, and in server mode unless the server allows network access). Returns {name, source: query|table|expression, columns: [{name, data_type, date_kind? (date|datetime|time|datetimezone|duration: the M type the load kept; a duration column stays data_type double and filters as #duration)}], rows: [[values]], row_count, truncated, scalar, sort, connectors, kept_steps: [the query's steps read from kept tables], evaluated_steps: [the steps evaluated, in full or for their first rows], elapsed_ms}",
+        params: "{name?: a query (shared expression) or a table (its M partition), partition?: a partition of that table, expression?: M text (instead of name), limit? (1-10000, default 1000), data_root?: string (the folder file functions may read; default the session's), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"synapse\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"datavirtuality\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"analysisservices\" | \"atscale\" | \"azurestorage\" | \"cosmosdb\" | \"resourcegraph\" | \"costmanagement\" | \"activedirectory\" | \"amazons3\" | \"amazonathena\" | \"deltasharing\" | \"fhir\" | \"exasol\" | \"netezza\" | \"oracle\" | \"bigquery\" | \"salesforce\" | \"starburst\" | \"opensearch\" | \"elasticsearch\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\" | \"googlesheets\" | \"googleanalytics\" | \"smartsheet\" | \"sdmx\"] (default none: a query that reads an external source fails), timeout_ms? (default 60000, at most 600000), step?: one of the query's applied steps (query.steps; default the result): the query as it is at that step, queries?: [{name, expression}] (the Power Query editor's drafts of other queries, read in place of the model's queries of those names), scalar? (default false: a query whose value is not a table is refused; true: it previews as one cell, column Value, a list as a column List of its first values, with scalar: true), sort?: {column, descending?} (the whole query sorted on that column, Table.Sort, before the row limit), explain? (default false; true: the answer's errors: [{column, count, context}] lists the rows' error values, and an M error of the query answers error: {message, context} instead of failing; context says where it starts, docs/mcp.md \"M error context\"), refresh? (default false; true: the query steps' tables kept by earlier previews are dropped first, as Home › Refresh preview does)}: evaluated by bicraft's M evaluator as Table.FirstN(query, limit + 1), with the model's other queries and parameters and its culture; nothing is loaded or changed. A step whose table an earlier preview of this session evaluated whole is read from that table when its text, the steps it reads, the other queries and the settings are the same and the files read are unchanged on disk (docs/formats/data-sources.md \"Step tables kept between previews\"); the call's cancel flag (a newer preview) stops it: \"cancelled by the client\", no rows. of? names the query of an `expression` in the query diagnostics (query.start_diagnostics). Naming allow_connectors opens network connections (refused to readers, and in server mode unless the server allows network access). Returns {name, source: query|table|expression, columns: [{name, data_type, date_kind? (date|datetime|time|datetimezone|duration: the M type the load kept; a duration column stays data_type double and filters as #duration)}], rows: [[values]], row_count, truncated, scalar, sort, connectors, kept_steps: [the query's steps read from kept tables], evaluated_steps: [the steps evaluated, in full or for their first rows], elapsed_ms}",
         at: At::Palette,
         button: "Preview query",
         icon: "table",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }, Param { name: "scalar", kind: Kind::Bool, required: false, default: None }, Param { name: "sort", kind: Kind::Json, required: false, default: None }, Param { name: "explain", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "refresh", kind: Kind::Bool, required: false, default: Some("false") }],
+        form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }, Param { name: "scalar", kind: Kind::Bool, required: false, default: None }, Param { name: "sort", kind: Kind::Json, required: false, default: None }, Param { name: "explain", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "refresh", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "of", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.folding",
@@ -556,6 +614,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.native",
@@ -568,6 +627,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.profile",
@@ -580,6 +640,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "column", kind: Kind::Text, required: false, default: None }, Param { name: "full", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.step_diff",
@@ -592,6 +653,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.check",
@@ -604,6 +666,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "ordered", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "min_rows", kind: Kind::Integer, required: false, default: None }, Param { name: "max_rows", kind: Kind::Integer, required: false, default: None }, Param { name: "rows", kind: Kind::List, required: false, default: None }, Param { name: "no_errors", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "explain", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.expand_columns",
@@ -616,6 +679,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "column", kind: Kind::Text, required: true, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
+    },
+    Cmd {
+        id: "query.detect_types",
+        label: "Detect the data types of a Power Query (M) query's columns from their first values, as the editor's Detect data type does",
+        params: "{name? | expression? (as query.preview), partition?, step?: an applied step (default the result), columns?: [names] (default every column), queries? (the editor's drafts of other queries), data_root?, allow_connectors?, timeout_ms?}: the first 200 rows are evaluated as query.preview evaluates them and read with the model's culture; nothing is loaded or changed. Returns {name, step, columns: [{column, type: text|whole|decimal|currency|date|datetime|logical}], left_out: [names of the columns of tables, records, lists or binaries], rows_read, change_type: {kind: change_type, columns} (the step to add with query.apply_step; null when no column has a type)}",
+        at: At::Menu(Menu::QueryEditor),
+        button: "Detect data type",
+        icon: "column",
+        shortcut: None,
+        needs: &[Need::Model],
+        form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
+        effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.export_template",
@@ -628,6 +705,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.export",
@@ -640,6 +718,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "out", kind: Kind::Path, required: true, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.diagnose",
@@ -652,6 +731,46 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "all_steps", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
+    },
+    Cmd {
+        id: "query.start_diagnostics",
+        label: "Start query diagnostics: record every evaluation of a Power Query query from now on, with BIcraft's own time, rows and the requests sent to its sources",
+        params: "{}: a new recording (an earlier one is dropped): each query.preview, query.profile, query.step_diff, query.expand_columns, query.export or query.column_from_examples of the session is recorded until query.stop_diagnostics (not query.diagnose, which answers by itself, nor model.refresh). Returns query.diagnostics's answer. The model and the file are not changed",
+        at: At::Menu(Menu::QueryEditor),
+        button: "Start diagnostics",
+        icon: "play",
+        shortcut: None,
+        needs: &[],
+        form: &[],
+        effect: Effect::Mutating,
+        not_undone: None,
+    },
+    Cmd {
+        id: "query.stop_diagnostics",
+        label: "Stop query diagnostics and give what was recorded",
+        params: "{}: refused when none run. Returns query.diagnostics's answer; the recording is kept until the next start",
+        at: At::Menu(Menu::QueryEditor),
+        button: "Stop diagnostics",
+        icon: "close",
+        shortcut: None,
+        needs: &[],
+        form: &[],
+        effect: Effect::Mutating,
+        not_undone: None,
+    },
+    Cmd {
+        id: "query.diagnostics",
+        label: "The query diagnostics recorded between Start diagnostics and Stop diagnostics",
+        params: "{}: returns {recording, elapsed_ms, evaluations: [{seq, at_ms, query, step, elapsed_ms (BIcraft's own), rows, error, kept_steps, evaluated_steps, requests: [{connector, kind: list | query | keys, text, rows, elapsed_ms}], requests_total}], dropped (evaluations past the 2000 kept), measured_by: \"BIcraft\"}",
+        at: At::Menu(Menu::QueryEditor),
+        button: "Recorded diagnostics",
+        icon: "list",
+        shortcut: None,
+        needs: &[],
+        form: &[],
+        effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.dependencies",
@@ -664,11 +783,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.list",
         label: "Transform data: list the model's Power Query (M) queries (tables loaded by an M partition, shared queries and parameters) with their M",
-        params: "{}: returns {queries: [{name, source: table|query, expression (the M), partition (a table's M partition), partitions, description (the table's or shared query's), hidden, group (its query group), parameter (a parameter query), load (Enable load: true for a table), include_in_refresh (Include in report refresh of a table; null for a query not loaded), function_of (the sample query a function made by Create function is tied to, else null)}] in the editor's order (the model's PBI_QueryOrder annotation, query.move; queries it does not list after, in model order), groups: [{folder, description}] (the model's query groups), data_root}. Nothing changes. The app's Transform data opens the Power Query editor on them",
+        params: "{}: returns {queries: [{name, source: table|query, expression (the M), partition (a table's M partition), partitions, description (the table's or shared query's), hidden, group (its query group), parameter (a parameter query), load (Enable load: true for a table), include_in_refresh (Include in report refresh of a table; null for a query not loaded), function_of (the sample query a function made by Create function is tied to, else null), function_parameters (a function query's: [{name, type}], else null)}] in the editor's order (the model's PBI_QueryOrder annotation, query.move; queries it does not list after, in model order), groups: [{folder, description}] (the model's query groups), data_root}. Nothing changes. The app's Transform data opens the Power Query editor on them",
         at: At::Ribbon { tab: Tab::Home, group: "Queries" },
         button: "Transform data",
         icon: "edit",
@@ -676,11 +796,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.steps",
         label: "The applied steps of a Power Query (M) query: the variables of its let, as the Power Query editor lists them",
-        params: "{name?: a query or a table (its M partition), partition?, expression?: M text (a draft; instead of name)}: returns {name, source, expression, is_let, steps: [{name, expression (the step's M as written), function (the function it calls first, e.g. Table.SelectRows), settings (the {kind, …} of query.apply_step that writes the step, read back from its M for the transforms that ask values, else null: the step settings gear), move_up, move_down (whether query.move_step takes it there), description (the `//` lines right above its name, else null: its Properties)}], result (the in expression), result_step (the step the result names, else the last), step: null, connectors (the allow_connectors families the query calls, itself or through the model's queries)}. A query that is not a let is one step `Source`. Nothing is evaluated or changed; preview a step with query.preview {step}",
+        params: "{name?: a query or a table (its M partition), partition?, expression?: M text (a draft; instead of name)}: returns {name, source, expression, is_let, steps: [{name, expression (the step's M as written), function (the function it calls first, e.g. Table.SelectRows), settings (the {kind, …} of query.apply_step that writes the step, read back from its M for the transforms that ask values, else null: the step settings gear), move_up, move_down (whether query.move_step takes it there), description (the `//` lines right above its name, else null: its Properties)}], result (the in expression), result_step (the step the result names, else the last), step: null, connectors (the allow_connectors families the query calls, itself or through the model's queries), function_parameters (as query.list's)}. A query that is not a let is one step `Source`. Nothing is evaluated or changed; preview a step with query.preview {step}",
         at: At::Palette,
         button: "Applied steps",
         icon: "list",
@@ -688,11 +809,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.apply_step",
         label: "Add a Power Query step after another: a transform of the editor's ribbon (filter rows, remove or keep columns and rows, rename, change type, promote headers, sort, remove duplicates, replace values or errors, fill, group by, merge, expand, append, custom, conditional and index columns, split, merge columns, unpivot, pivot, transpose, text, number and date transforms) written as Power Query writes it",
-        params: "{name? | expression? (as query.steps), partition?, after?: a step (default the last), step: {kind, …}, step_name? (default the editor's: Filtered Rows, Changed Type1…), ui_language? (a language tag: fr names the step in BIcraft's own French, Lignes filtrées, Type modifié1…; default English)}: kinds: filter_rows {column, op: equals|not_equals|greater|greater_or_equal|less|less_or_equal|contains|not_contains|begins_with|ends_with|is_null|is_not_null, value: text|number|true/false|null, and?: {op, value} (a second condition on the column, joined by and)}; filter_values {column, values: [text|number|true/false|null], exclude? (default false: keep the rows with one of the values; true: drop them)} (a column filter menu's value list); remove_columns|keep_columns|remove_duplicates {columns} (remove_duplicates without columns: whole rows); rename_columns {renames: [{column, new_name}]}; change_type {columns: [{column, type: text|whole|decimal|currency|percentage|date|datetime|datetimezone|time|duration|logical|any}]}; promote_headers {}; sort {columns: [{column, descending?}]}; replace_values {columns, find, replace}; group_by {keys, aggregations: [{name, op: count|count_distinct|sum|average|median|min|max|all_rows, column?}]}; merge {other (a query), keys, other_keys, join?: left_outer|right_outer|full_outer|inner|left_anti|right_anti, column? (default other)}; expand {column, columns, prefix? (default true: Other.Column), record? (default false: a column of tables; true: a column of records, Table.ExpandRecordColumn; query.expand_columns lists the names)}; append {others: [query]}; add_column {name, formula (M for each row, e.g. [Qty] * 2), type?}; split_column {column, delimiter, parts? (default 2)}; unpivot {columns, other? (default true: unpivot the other columns)}; pivot {column, values, aggregate?: none|count|sum|average|median|min|max}; custom {} (Insert step after: = the step before); remove_top_rows|remove_bottom_rows|keep_top_rows|keep_bottom_rows {count}; keep_range {first? (1-based, default 1), count}; remove_alternate_rows {first?, remove?, keep?}; remove_blank_rows {}; remove_errors|keep_errors {columns? (none: any column)}; replace_errors {columns, value}; fill_down|fill_up {columns}; reverse_rows|transpose|demote_headers {}; reorder_columns {columns (the new order)}; duplicate_column {column, name? (default `C - Copy`)}; add_index {name? (Index), start? (0), step? (1)}; merge_columns {columns, delimiter?, name? (Merged), add? (true: a new column, the columns kept)}; conditional_column {name?, rules: [{column, op (as filter_rows), value, output}], otherwise?}; column_op {op: lower|upper|proper|trim|clean|prefix|suffix (text)|length|first_chars|last_chars (count)|text_range (start, count)|before_delimiter|after_delimiter (text)|between_delimiters (text: start delimiter, end: end delimiter)|year|month|day|quarter|month_name|day_name|day_of_week|week_of_year|day_of_year|start_of_month|end_of_month|start_of_year|end_of_year|start_of_quarter|end_of_quarter|start_of_week|end_of_week|start_of_day|end_of_day|days_in_month|week_of_month|age|date_only|time_only|hour|minute|second|start_of_hour|end_of_hour|duration_days|duration_hours|duration_minutes|duration_seconds|total_years|total_days|total_hours|total_minutes|total_seconds|round (count: decimal places)|round_up|round_down|abs|square_root|exponent|log10|ln|factorial|sin|cos|tan|asin|acos|atan|is_even|is_odd|sign|add|subtract|multiply|divide|integer_divide|modulo|percentage|percent_of|power (number)|parse_json|parse_xml, columns, add? (true: a new column `name` from the first column, else in place)}; statistics {op: sum|min|max|median|average|standard_deviation|count|count_distinct, columns, add? (false: of one column, the query's value then (preview it with scalar: true); true: a new column `name` with the statistic of each row's values in the columns)}. A value may be {\"date\": \"YYYY-MM-DD\"} or {\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"} (#date, #datetime). The step reads `after`; the step that read `after` next (or the result) reads the new step. The rest of the text is kept as written. Nothing in the model changes (query.apply writes it). Returns query.steps's answer for the new text, with step (the new step's name) and kind",
+        params: "{name? | expression? (as query.steps), partition?, after?: a step (default the last), step: {kind, …}, step_name? (default the editor's: Filtered Rows, Changed Type1…), ui_language? (a language tag: fr names the step in BIcraft's own French, Lignes filtrées, Type modifié1…; default English)}: kinds: filter_rows {column, op: equals|not_equals|greater|greater_or_equal|less|less_or_equal|contains|not_contains|begins_with|ends_with|is_null|is_not_null, value: text|number|true/false|null, and?: {op, value} (a second condition on the column, joined by and)}; filter_values {column, values: [text|number|true/false|null], exclude? (default false: keep the rows with one of the values; true: drop them)} (a column filter menu's value list); remove_columns|keep_columns|remove_duplicates {columns} (remove_duplicates without columns: whole rows); rename_columns {renames: [{column, new_name}]}; change_type {columns: [{column, type: text|whole|decimal|currency|percentage|date|datetime|datetimezone|time|duration|logical|any}]}; promote_headers {}; sort {columns: [{column, descending?}]}; replace_values {columns, find, replace}; group_by {keys, aggregations: [{name, op: count|count_distinct|sum|average|median|min|max|all_rows, column?}]}; merge {other (a query), keys, other_keys, join?: left_outer|right_outer|full_outer|inner|left_anti|right_anti, column? (default other)}; expand {column, columns, prefix? (default true: Other.Column), record? (default false: a column of tables; true: a column of records, Table.ExpandRecordColumn; query.expand_columns lists the names)}; append {others: [query]}; add_column {name, formula (M for each row, e.g. [Qty] * 2), type?}; split_column {column, delimiter, parts? (default 2)}; unpivot {columns, other? (default true: unpivot the other columns)}; pivot {column, values, aggregate?: none|count|sum|average|median|min|max}; custom {} (Insert step after: = the step before); remove_top_rows|remove_bottom_rows|keep_top_rows|keep_bottom_rows {count}; keep_range {first? (1-based, default 1), count}; remove_alternate_rows {first?, remove?, keep?}; remove_blank_rows {}; remove_errors|keep_errors {columns? (none: any column)}; replace_errors {columns, value}; fill_down|fill_up {columns}; reverse_rows|transpose|demote_headers {}; reorder_columns {columns (the new order)}; duplicate_column {column, name? (default `C - Copy`)}; add_index {name? (Index), start? (0), step? (1)}; merge_columns {columns, delimiter?, name? (Merged), add? (true: a new column, the columns kept)}; count_rows {} (the query's value then: the number of rows); to_list {column} (Convert to list, Drill down: the query's value then: the column's values); split_length {column, length (characters), parts? (default 2)}; conditional_column {name?, rules: [{column, op (as filter_rows), value, output}], otherwise?}; column_op {op: lower|upper|proper|trim|clean|prefix|suffix (text)|length|first_chars|last_chars (count)|text_range (start, count)|before_delimiter|after_delimiter (text)|between_delimiters (text: start delimiter, end: end delimiter)|year|month|day|quarter|month_name|day_name|day_of_week|week_of_year|day_of_year|start_of_month|end_of_month|start_of_year|end_of_year|start_of_quarter|end_of_quarter|start_of_week|end_of_week|start_of_day|end_of_day|days_in_month|week_of_month|age|date_only|time_only|hour|minute|second|start_of_hour|end_of_hour|duration_days|duration_hours|duration_minutes|duration_seconds|total_years|total_days|total_hours|total_minutes|total_seconds|round (count: decimal places)|round_up|round_down|abs|square_root|exponent|log10|ln|factorial|sin|cos|tan|asin|acos|atan|is_even|is_odd|sign|add|subtract|multiply|divide|integer_divide|modulo|percentage|percent_of|power (number)|parse_json|parse_xml, columns, add? (true: a new column `name` from the first column, else in place)}; statistics {op: sum|min|max|median|average|standard_deviation|count|count_distinct, columns, add? (false: of one column, the query's value then (preview it with scalar: true); true: a new column `name` with the statistic of each row's values in the columns)}; column_arithmetic {op: add|multiply (two columns or more)|subtract|divide|integer_divide|modulo|percentage|percent_of (two columns, in order), columns, name?, skip_blanks? (default false: blank where a value is; true, as the kind calculate: add and multiply leave blanks out)} (Standard over several columns: a new column); invoke_function {function (a function query, query.functions), arguments: [{column} | {value}] (in its parameters' order), name? (default the function's)} (a new column: the function called for each row). A value may be {\"date\": \"YYYY-MM-DD\"} or {\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"} (#date, #datetime). The step reads `after`; the step that read `after` next (or the result) reads the new step. The rest of the text is kept as written. Nothing in the model changes (query.apply writes it). Returns query.steps's answer for the new text, with step (the new step's name) and kind",
         at: At::Palette,
         button: "Add step",
         icon: "plus",
@@ -700,6 +822,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "after", kind: Kind::Text, required: false, default: None }, Param { name: "step", kind: Kind::Json, required: true, default: None }, Param { name: "step_name", kind: Kind::Text, required: false, default: None }, Param { name: "ui_language", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.edit_step",
@@ -712,6 +835,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: true, default: None }, Param { name: "formula", kind: Kind::M, required: false, default: None }, Param { name: "settings", kind: Kind::Json, required: false, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.remove_step",
@@ -724,6 +848,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: true, default: None }, Param { name: "until_end", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.move_step",
@@ -736,18 +861,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: true, default: None }, Param { name: "to", kind: Kind::Json, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.new",
-        label: "A new Power Query query for the editor: a blank query, a duplicate of a query or a reference to it",
-        params: "{kind?: blank (default) | duplicate | reference, of?: the query duplicated or referenced, expression?: its M (duplicate: the editor's draft; default the model's; blank: the new query's M, e.g. a query pasted, checked as M), names?: [the names already taken] (default the model's queries)}: returns {name (Query1, Query2… for a blank query; `of (2)`, `of (3)`… otherwise), expression (blank: the M given, else let Source = \"\" in Source; reference: let Source = of in Source), kind}. Nothing in the model changes: query.apply loads it",
+        label: "A new Power Query query for the editor: a blank query, a duplicate of a query, a reference to it or the values of one of its columns",
+        params: "{kind?: blank (default) | duplicate | reference | column (Add as new query: the steps up to `step`, then the list of `column`'s values), of?: the query duplicated, referenced or read, column?, step? (kind column; default the result), expression?: its M (duplicate, column: the editor's draft; default the model's; blank: the new query's M, e.g. a query pasted, checked as M), names?: [the names already taken] (default the model's queries)}: returns {name (Query1, Query2… for a blank query; the column's; `of (2)`, `of (3)`… otherwise), expression (blank: the M given, else let Source = \"\" in Source; reference: let Source = of in Source), kind}. Nothing in the model changes: query.apply loads it",
         at: At::Menu(Menu::QueryEditor),
         button: "Blank query",
         icon: "plus",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[Param { name: "kind", kind: Kind::Text, required: false, default: None }, Param { name: "of", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "names", kind: Kind::List, required: false, default: None }],
+        form: &[Param { name: "kind", kind: Kind::Text, required: false, default: None }, Param { name: "of", kind: Kind::Text, required: false, default: None }, Param { name: "column", kind: Kind::Text, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "names", kind: Kind::List, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.extract_previous",
@@ -760,6 +887,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "names", kind: Kind::List, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.convert_parameter",
@@ -772,6 +900,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "to", kind: Kind::Text, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.create_function",
@@ -784,6 +913,33 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "of", kind: Kind::Text, required: false, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "names", kind: Kind::List, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
+    },
+    Cmd {
+        id: "query.functions",
+        label: "The Power Query queries that are functions, with the parameters each takes (Invoke custom function)",
+        params: "{queries?: [{name, expression}] (the editor's drafts, read before the model's queries of those names)}: returns {functions: [{name, parameters: [{name, type (any without a declared one), nullable, optional}]}]}, read from the M text: nothing is evaluated. query.apply_step {kind: invoke_function} calls one for each row",
+        at: At::Menu(Menu::QueryEditor),
+        button: "Invoke custom function",
+        icon: "calculator",
+        shortcut: None,
+        needs: &[Need::Model],
+        form: &[Param { name: "queries", kind: Kind::Json, required: false, default: None }],
+        effect: Effect::ReadOnly,
+        not_undone: None,
+    },
+    Cmd {
+        id: "query.column_from_examples",
+        label: "Column from examples: the M formula that gives the values typed for some rows, looked for among a small, stated set of expressions",
+        params: "{name? | expression? (as query.preview), partition?, step?: an applied step (default the result), examples: [{row (0-based, among the rows read), value: text (a number, a date YYYY-MM-DD or true/false may be typed as text) | number | true/false}], columns? (the columns to read; default all, the first 50), new_name?, limit? (rows read, 1-1000, default 100), queries?, data_root?, allow_connectors?, timeout_ms? (as query.preview)}: the set: a text as it is, in another case, trimmed, its length; part of a text (before, after, between delimiters, first, last, middle characters, digits); texts, numbers and date parts joined with fixed text; part of a date or a usual date format; a number rounded, formatted, padded, or its range (20-29); a number changed by one constant (two examples or more); two numbers combined. Each formula is evaluated by bicraft's M evaluator over the query; the simplest that gives every example is returned. Returns {name, step, rows_read, columns, tried, found: true, formula, type, new_name, values (the new column over the rows read), errors, fits (how many formulas fit), others: [{formula, differs: rows where it gives another value}], ambiguous (one about as simple differs: give another example), apply (the add_column step for query.apply_step)} or {…, found: false, reason}. Nothing is added or changed",
+        at: At::Menu(Menu::QueryEditor),
+        button: "Column from examples",
+        icon: "column",
+        shortcut: None,
+        needs: &[Need::Model],
+        form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: false, default: None }, Param { name: "partition", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "step", kind: Kind::Text, required: false, default: None }, Param { name: "examples", kind: Kind::Json, required: true, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "queries", kind: Kind::Json, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }],
+        effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.rename",
@@ -796,18 +952,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }, Param { name: "queries", kind: Kind::Json, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "query.apply",
         label: "Close & Apply: write the Power Query editor's queries back to the model and reload their tables, as one edit",
-        params: "{queries: [{name, expression, function_of?: the sample query of a function made by Create function, which it then follows}] (1 to 200: a shared query, a table loaded by one M partition, or a new name: a new import table, as source.load), renamed?: [{name, new_name}] (model queries or tables renamed in the editor, first, in order; the M of the other queries follows; `queries` names them by their new names), removed?: [name] (model queries or tables deleted in the editor, last; refused while another M query reads one), groups?: [{op: add|rename|remove|order, folder, new_folder?, position?}] (the query groups the editor added, renamed, deleted or ordered, after the renames, in order, as query_group.* do), moves?: [{name, group: folder|null}] (queries moved to a group, as query.set_group), loads?: [{name, load}] (Enable load turned on or off, as query.set_load; a new query with load false is written as a shared query, not loaded), includes?: [{name, include}] (Include in report refresh turned on or off, as query.set_refresh, after the loads), descriptions?: [{name, description: text | null}] (a query's Properties: table.set's or expression.set's description, after the deletions), order?: [name] (the editor's queries in its list's order, last: written to PBI_QueryOrder as query.move does, the queries it does not name after, as they were), data_root?: string (the folder file functions may read, kept for the session as table.import does), refresh?: bool (default true: each changed table, and each table that reads a changed shared query, is reloaded by bicraft's M evaluator: its columns follow the query's, its partition keeps its name and mode; false: the text only, as partition.set and expression.set)}: all or nothing, one edit.undo step; a query left as it was is skipped. A table of several M partitions gets the text in its first one and every partition is run (they must give the same columns; the rows add up); an incremental refresh range partition (policyRange) runs the text with RangeStart and RangeEnd set to its start and end; a table with another partition that is not M (DAX, entity) is refused while refresh is on. Returns {queries: [{name, source, changed?, new?, reloaded?, rows?, columns?}], refreshed, warnings, renamed, removed, groups, moves, loads, includes, descriptions (how many of each were applied), order (whether it was written), functions (the functions tied to a sample this apply changed, written anew from it; a tied function whose own text changed is untied; a renamed sample follows into the binding), autodetected?: {added} (with autodetect after load on: the relationships relationship.autodetect finds with a new table at one end, added in the same step, as Desktop's Close & Apply does)}",
+        params: "{queries: [{name, expression, expected_expression?: the text the new one was written from (refused, changing nothing, when the query has another by now), function_of?: the sample query of a function made by Create function, which it then follows}] (1 to 200: a shared query, a table loaded by one M partition, or a new name: a new import table, as source.load), renamed?: [{name, new_name}] (model queries or tables renamed in the editor, first, in order; the M of the other queries follows; `queries` names them by their new names), removed?: [name] (model queries or tables deleted in the editor, last; refused while another M query reads one), groups?: [{op: add|rename|remove|order, folder, new_folder?, position?}] (the query groups the editor added, renamed, deleted or ordered, after the renames, in order, as query_group.* do), moves?: [{name, group: folder|null}] (queries moved to a group, as query.set_group), loads?: [{name, load}] (Enable load turned on or off, as query.set_load; a new query with load false is written as a shared query, not loaded), includes?: [{name, include}] (Include in report refresh turned on or off, as query.set_refresh, after the loads), descriptions?: [{name, description: text | null}] (a query's Properties: table.set's or expression.set's description, after the deletions), order?: [name] (the editor's queries in its list's order, last: written to PBI_QueryOrder as query.move does, the queries it does not name after, as they were), data_root?: string (the folder file functions may read, kept for the session as table.import does), allow_connectors?: [string] (the connectors the reloaded queries may use, as table.import), refresh?: bool (default true: each changed table, and each table that reads a changed shared query, is reloaded by bicraft's M evaluator: its columns follow the query's, its partition keeps its name and mode; false: the text only, as partition.set and expression.set)}: all or nothing, one edit.undo step; a query left as it was is skipped. A table of several M partitions gets the text in its first one and every partition is run (they must give the same columns; the rows add up); an incremental refresh range partition (policyRange) runs the text with RangeStart and RangeEnd set to its start and end; a table with another partition that is not M (DAX, entity) is refused while refresh is on. Returns {queries: [{name, source, changed?, new?, reloaded?, rows?, columns?}], refreshed, warnings, renamed, removed, groups, moves, loads, includes, descriptions (how many of each were applied), order (whether it was written), functions (the functions tied to a sample this apply changed, written anew from it; a tied function whose own text changed is untied; a renamed sample follows into the binding), autodetected?: {added} (with autodetect after load on: the relationships relationship.autodetect finds with a new table at one end, added in the same step, as Desktop's Close & Apply does)}",
         at: At::Palette,
         button: "Close & Apply (Power Query)",
         icon: "check",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[Param { name: "queries", kind: Kind::Json, required: false, default: None }, Param { name: "renamed", kind: Kind::Json, required: false, default: None }, Param { name: "removed", kind: Kind::List, required: false, default: None }, Param { name: "groups", kind: Kind::Json, required: false, default: None }, Param { name: "moves", kind: Kind::Json, required: false, default: None }, Param { name: "loads", kind: Kind::Json, required: false, default: None }, Param { name: "includes", kind: Kind::Json, required: false, default: None }, Param { name: "descriptions", kind: Kind::Json, required: false, default: None }, Param { name: "order", kind: Kind::List, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "refresh", kind: Kind::Bool, required: false, default: Some("true") }],
+        form: &[Param { name: "queries", kind: Kind::Json, required: false, default: None }, Param { name: "renamed", kind: Kind::Json, required: false, default: None }, Param { name: "removed", kind: Kind::List, required: false, default: None }, Param { name: "groups", kind: Kind::Json, required: false, default: None }, Param { name: "moves", kind: Kind::Json, required: false, default: None }, Param { name: "loads", kind: Kind::Json, required: false, default: None }, Param { name: "includes", kind: Kind::Json, required: false, default: None }, Param { name: "descriptions", kind: Kind::Json, required: false, default: None }, Param { name: "order", kind: Kind::List, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "refresh", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query_group.add",
@@ -820,11 +978,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "folder", kind: Kind::Text, required: true, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query_group.rename",
         label: "Rename a query group; its queries and subgroups follow",
-        params: "{folder, new_folder}: `new_folder` may be a path (`Parent\\Child`) and must be free; a group does not move under itself. On a PBIX with data, refused when a table's query is in the group. Returns {group, renamed, queries (the queries moved)}",
+        params: "{folder, new_folder}: `new_folder` may be a path (`Parent\\Child`) and must be free; a group does not move under itself. Returns {group, renamed, queries (the queries moved)}",
         at: At::Menu(Menu::QueryEditor),
         button: "Rename query group",
         icon: "rename",
@@ -832,11 +991,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "folder", kind: Kind::Text, required: true, default: None }, Param { name: "new_folder", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query_group.remove",
         label: "Delete a query group: its queries and subgroups move to its parent group (out of every group at the top level); no query is deleted",
-        params: "{folder}: on a PBIX with data, refused when a table's query is in the group. Returns {removed, moved_to (the parent, or null), queries (the queries moved)}",
+        params: "{folder}: returns {removed, moved_to (the parent, or null), queries (the queries moved)}",
         at: At::Menu(Menu::QueryEditor),
         button: "Delete query group",
         icon: "delete",
@@ -844,11 +1004,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "folder", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query_group.order",
         label: "Order a query group among the groups of its parent in the Power Query editor's queries list",
-        params: "{folder, position: 0-based among its sibling groups (past the end: the last)}: each sibling keeps its place in its PBI_QueryGroupOrder annotation (BIcraft's reading of the annotation: the place among the siblings); query.list gives the groups in that order, each followed by its subgroups. Returns {group, position}",
+        params: "{folder, position: 0-based among its sibling groups (past the end: the last)}: each sibling keeps its place in its PBI_QueryGroupOrder annotation (the place among the siblings, as Power BI Desktop writes it); query.list gives the groups in that order, each followed by its subgroups. Returns {group, position}",
         at: At::Menu(Menu::QueryEditor),
         button: "Order query group",
         icon: "sort",
@@ -856,11 +1017,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "folder", kind: Kind::Text, required: true, default: None }, Param { name: "position", kind: Kind::Integer, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.set_group",
         label: "Move a Power Query query to a query group, or out of every group",
-        params: "{name: a shared M query or a table loaded by M, group: a group's folder (created, with its parents, when new) or null (out of every group)}: a table's group is kept on each of its M partitions (`queryGroup`), refused on a PBIX with data. Returns {query, group}",
+        params: "{name: a shared M query or a table loaded by M, group: a group's folder (created, with its parents, when new) or null (out of every group)}: a table's group is kept on each of its M partitions (`queryGroup`). Returns {query, group}",
         at: At::Menu(Menu::QueryEditor),
         button: "Move query to group",
         icon: "folder",
@@ -868,6 +1030,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "group", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.move",
@@ -880,11 +1043,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "to", kind: Kind::Json, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.set_load",
         label: "Enable load: whether a Power Query query loads into the model as a table",
-        params: "{name, load: bool, data_root?: the folder file functions may read (as query.apply)}: load false turns a table of one M partition into a shared M query of the same name, M text and query group (the table goes; refused while it has measures, calculated columns, hierarchies or relationships, or DAX or the report reads it); load true loads a shared M query (not a parameter) into a new import table of the same name, its rows run by bicraft's M evaluator (refused, nothing changed, when the query does not give a table). Not on a PBIX with data. Returns {query, load, changed, rows?, columns?}",
+        params: "{name, load: bool, data_root?: the folder file functions may read (as query.apply)}: load false turns a table of one M partition into a shared M query of the same name, M text and query group (the table goes; refused while it has measures, calculated columns, hierarchies or relationships, or DAX or the report reads it); load true loads a shared M query (not a parameter) into a new import table of the same name, its rows run by bicraft's M evaluator (refused, nothing changed, when the query does not give a table). Returns {query, load, changed, rows?, columns?}",
         at: At::Menu(Menu::QueryEditor),
         button: "Enable load",
         icon: "check",
@@ -892,6 +1056,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "load", kind: Kind::Bool, required: true, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "query.set_refresh",
@@ -904,11 +1069,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "include", kind: Kind::Bool, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.validate",
         label: "Validate every DAX object of the open model (measures, calculated columns and tables, row filters): types, evaluation contexts and circular dependencies; and the M of partitions and shared expressions (`m`: syntax, undefined names); and relationships Power BI Desktop does not open (`relationships.invalid`: a one-to-one relationship with single-direction cross filtering); and warnings (`format_strings`) for a visual's own date format of a field whose lowercase m Power BI's visuals read as minutes",
-        params: "{}",
+        params: "{}: returns {valid, invalid_count, checked_count, objects_with_diagnostics, cycles, m, relationships, format_strings, warnings? (what is valid but gives wrong totals: active many-to-many relationships, time intelligence over a column of a table that is not a date table; each with `next`, how to repair it), next? (some DAX names what the model lacks)}",
         at: At::Pane("Problems pane"),
         button: "Validate model",
         icon: "validate",
@@ -916,23 +1082,25 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.analyze",
         label: "Best-practice analysis of the open model: Microsoft's BPA rules (embedded) plus any rule file in the same format (JSON rules with Dynamic LINQ expressions), and, with a report open, the report's references to fields the model no longer has",
-        params: "{rules?: string | string[] | rules (a rule file path, several paths, or inline rules: a JSON array of {ID, Name, Category, Description, Severity, Scope, Expression, FixExpression?, CompatibilityLevel?}), default_rules?: bool (default true: the embedded Microsoft rules), rule_ids?: string[], severity_min?: 1-5 | \"info\" | \"warning\" | \"error\", max_findings?: number (default 10000), report_rules?: bool (default true: with a report open, the REPORT_* rules: fields missing from the model in visuals, sorts, filters, drillthrough, formatting, bookmarks, properties and field parameters, stale queryRefs and formatting selectors, dangling visual interactions; each finding has `location` {kind, page, page_name, visual?, role?, bookmark?...}, `message`, `suggestion?` and `fix?` {command, params} when an existing command removes the stale reference; also the REPORT_* layout rules: duplicate page or visual names, visuals off their page or of no size), model_rules?: bool (default true: BIcraft's MODEL_* and M_* rules: two active relationships between the same tables, ambiguous filter paths, key columns of different types, sort-by cycles, sort-by columns with several values per value in the data, a static and a dynamic format string, visible measures in hidden tables, M names that do not exist; same finding shape)}: returns findings (rule, severity, object) and, per rule, whether it was evaluated, partly evaluated or not evaluated (with the reason)",
+        params: "{rules?: string | string[] | rules (a rule file path, several paths, or inline rules: a JSON array of {ID, Name, Category, Description, Severity, Scope, Expression, FixExpression?, CompatibilityLevel?}), default_rules?: bool (default true: the embedded Microsoft rules), rule_ids?: string[], severity_min?: 1-5 | \"info\" | \"warning\" | \"error\", max_findings?: number (default 10000), report_rules?: bool (default true: with a report open, the REPORT_* rules: fields missing from the model in visuals, sorts, filters, drillthrough, formatting, bookmarks, properties and field parameters, stale queryRefs and formatting selectors, dangling visual interactions; each finding has `location` {kind, page, page_name, visual?, role?, bookmark?...}, `message`, `suggestion?` and `fix?` {command, params} when an existing command removes the stale reference; also the REPORT_* layout rules: duplicate page or visual names, visuals off their page or of no size), model_rules?: bool (default true: BIcraft's MODEL_* and M_* rules: two active relationships between the same tables, ambiguous filter paths, key columns of different types, sort-by cycles, sort-by columns with several values per value in the data, a static and a dynamic format string, visible measures in hidden tables, M names that do not exist; same finding shape), all_rules?: bool (default false: `rules` lists those with findings or not fully evaluated, `rules_without_findings` the ids of the others; true: every rule in `rules`)}: returns findings (rule, severity, object) and, per rule, whether it was evaluated, partly evaluated or not evaluated (with the reason)",
         at: At::Ribbon { tab: Tab::Analyze, group: "Validate" },
         button: "Best practices",
         icon: "check",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[Param { name: "rules", kind: Kind::Paths, required: false, default: None }, Param { name: "default_rules", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "rule_ids", kind: Kind::List, required: false, default: None }, Param { name: "severity_min", kind: Kind::Text, required: false, default: None }, Param { name: "max_findings", kind: Kind::Integer, required: false, default: None }, Param { name: "report_rules", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "model_rules", kind: Kind::Bool, required: false, default: Some("true") }],
+        form: &[Param { name: "rules", kind: Kind::Paths, required: false, default: None }, Param { name: "default_rules", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "rule_ids", kind: Kind::List, required: false, default: None }, Param { name: "severity_min", kind: Kind::Text, required: false, default: None }, Param { name: "max_findings", kind: Kind::Integer, required: false, default: None }, Param { name: "report_rules", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "model_rules", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "all_rules", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.lineage",
         label: "Show lineage: where a visual's field, a measure or a column comes from, back through DAX, relationships and Power Query steps to the data source",
-        params: "{field?: Table[Column] | [Measure] | Sum(Table[Column]), measure?, table?, column?,                  page?, visual? (with visual: each of the visual's fields, or only `field`), depth?:                  1-64 (default 32)}: nothing is evaluated. Returns {tree, nodes, truncated, depth}:                  a node is {kind: visual | field | measure | column | table | relationship |                  query_column | query | computed | source | unknown, label?, children?, …}; a                  measure or calculated column has its expression and children for the relationships                  its RELATED / RELATEDTABLE / USERELATIONSHIP / CROSSFILTER calls cross and the                  objects it reads; an import column a query_column {query, column, steps: [{step,                  function, action: renamed | type | transformed | replaced | duplicated | expanded                  | merged | navigated | promoted_headers | touched, from, to, detail}]} whose child                  is its source {step, column, sources: [{label, function}]}, another query's column,                  a computed column {step, expression, reads} or an unknown {reason}. Each object is                  expanded once (then `repeated`); `cycle` marks an object met again on its own                  path, `truncated` the depth or node limit (2000 nodes)",
+        params: "{field?: Table[Column] | [Measure] | Sum(Table[Column]), measure?, table?, column?, page?, visual? (with visual: each of the visual's fields, or only `field`), depth?: 1-64 (default 32)}: nothing is evaluated. Returns {tree, nodes, truncated, depth}: a node is {kind: visual | field | measure | column | table | relationship |query_column | query | computed | source | unknown, label?, children?, …}; a measure or calculated column has its expression and children for the relationships its RELATED / RELATEDTABLE / USERELATIONSHIP / CROSSFILTER calls cross and the objects it reads; an import column a query_column {query, column, steps: [{step, function, action: renamed | type | transformed | replaced | duplicated | expanded | merged | navigated | promoted_headers | touched, from, to, detail}]} whose child is its source {step, column, sources: [{label, function}]}, another query's column, a computed column {step, expression, reads} or an unknown {reason}. Each object is expanded once (then `repeated`); `cycle` marks an object met again on its own path, `truncated` the depth or node limit (2000 nodes)",
         at: At::Menu(Menu::ModelObject),
         button: "Show lineage",
         icon: "model",
@@ -940,6 +1108,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "measure", kind: Kind::Name(Obj::Measure), required: false, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: false, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "depth", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.document",
@@ -952,6 +1121,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "out", kind: Kind::Path, required: true, default: None }, Param { name: "format", kind: Kind::Enum(&["markdown", "html", "xlsx"]), required: false, default: None }, Param { name: "split", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "include_usage", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "include_hidden", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "m_source", kind: Kind::Enum(&["full", "redact", "omit"]), required: false, default: Some("\"full\"") }, Param { name: "reports", kind: Kind::Paths, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.usage",
@@ -964,6 +1134,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "object", kind: Kind::Text, required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["table", "column", "measure", "expression"]), required: false, default: None }, Param { name: "reports", kind: Kind::Paths, required: false, default: None }, Param { name: "graph", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.unused",
@@ -976,11 +1147,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "reports", kind: Kind::Paths, required: false, default: None }, Param { name: "allow", kind: Kind::List, required: false, default: None }, Param { name: "kept", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "keep_metadata", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "model.remove_unused",
         label: "Remove unused measures, columns, calculated tables and shared M expressions (all, or a chosen subset) in one undoable edit",
-        params: "{objects?: string[] (default: everything model.unused lists), reports?: string[], allow?: string[] and keep_metadata?: bool (as for model.unused), dry_run?: bool, force?: bool}: each object must still be unused under the same reports and allow-list (else nothing is removed); the removal runs the mutations of table.remove / column.remove / measure.remove as one model edit (one edit.undo step), drops perspective and translation entries, and is refused when it would break a DAX expression or the M of an expression left behind (an unused object that uses a removed one) unless force; removing expressions is refused on a PBIX with data, like expression.remove. Returns {removed: {tables, columns, measures, expressions}, count, broken, removed_relationships, dry_run, perspective_entries_dropped?, translations_dropped?, reports, warnings}; dry_run returns the same without changing the session",
+        params: "{objects?: string[] (default: everything model.unused lists), reports?: string[], allow?: string[] and keep_metadata?: bool (as for model.unused), dry_run?: bool, force?: bool}: each object must still be unused under the same reports and allow-list (else nothing is removed); the removal runs the mutations of table.remove / column.remove / measure.remove as one model edit (one edit.undo step), drops perspective and translation entries, and is refused when it would break a DAX expression or the M of an expression left behind (an unused object that uses a removed one) unless force. Returns {removed: {tables, columns, measures, expressions}, count, broken, removed_relationships, dry_run, perspective_entries_dropped?, translations_dropped?, reports, warnings}; dry_run returns the same without changing the session",
         at: At::Ribbon { tab: Tab::Analyze, group: "Usage" },
         button: "Remove unused",
         icon: "delete",
@@ -988,11 +1160,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "objects", kind: Kind::List, required: false, default: None }, Param { name: "reports", kind: Kind::Paths, required: false, default: None }, Param { name: "allow", kind: Kind::List, required: false, default: None }, Param { name: "keep_metadata", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.add",
         label: "Add a table",
-        params: "{name, description?, hidden?: bool, partition?: {source_type: \"m\"|\"calculated\", expression}, force?: bool}: a calculated partition's expression is validated as DAX and                  evaluated at once, as table.import {dax} does, so the table has its columns and rows (it is                  added unevaluated, without columns, when it cannot be evaluated here or with force)",
+        params: "{name, description?, hidden?: bool, partition?: {source_type: \"m\"|\"calculated\", expression}, force?: bool}: a calculated partition's expression is validated as DAX and evaluated at once, as table.import {dax} does, so the table has its columns and rows (it is added unevaluated, without columns, when it cannot be evaluated here or with force)",
         at: At::Ribbon { tab: Tab::Model, group: "Calculations" },
         button: "New table",
         icon: "table",
@@ -1000,6 +1173,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "partition", kind: Kind::Json, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.add_date_table",
@@ -1012,18 +1186,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: false, default: Some("\"Date\"") }, Param { name: "source", kind: Kind::Enum(&["dax", "m"]), required: false, default: Some("\"dax\"") }, Param { name: "start", kind: Kind::Text, required: false, default: None }, Param { name: "end", kind: Kind::Text, required: false, default: None }, Param { name: "auto", kind: Kind::Bool, required: false, default: None }, Param { name: "fiscal_year_start_month", kind: Kind::Integer, required: false, default: Some("1") }, Param { name: "first_day_of_week", kind: Kind::Enum(&["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]), required: false, default: None }, Param { name: "iso_weeks", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "holidays", kind: Kind::List, required: false, default: None }, Param { name: "mark_as_date_table", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "relate_to", kind: Kind::List, required: false, default: None }, Param { name: "disable_auto_date", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "localized_names", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "source.navigate",
         label: "Get data: list the sheets, tables or items of a local file or folder, with the Power Query (M) query that loads each",
-        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|access|sqlite|duckdb|pdf|folder (default: the extension, folder for a folder), delimiter?: string (a text file's, one character or \"tab\"; default found from its first line), data_root?: string (the folder file functions may read; default the session's when the path is under it, else the file's own folder, the folder itself for a folder), detect_types?: bool (default true)}: what Power BI Desktop's Navigator lists: a workbook's sheets, tables and named ranges (kind Sheet, Table, DefinedName; hidden sheets say so), a text file (File), a JSON file's list and its record's lists and records (List, Record), a folder's file list (Folder) and its CSV files appended (Combined), a Parquet file (File: Parquet.Document(File.Contents(path)), typed by the file, no type step), an XML document's tables (Table, named by element path root/child/…: Xml.Tables(File.Contents(path)), each nested element's tables appended with Table.Combine, the columns holding nested tables removed), a PDF file's pages and the tables found in them (Page, Table, named by Id: Pdf.Tables(File.Contents(path), [Implementation=\"1.3\"]) then Source{[Id=id]}[Data], a header row promoted), an Access database's tables and saved queries (.accdb, .mdb; Table, View: Access.Database(File.Contents(path), [CreateNavigationProperties=true]) then a step _item, Source{[Schema=\"\",Item=item]}[Data]; typed by the file, no type step; a simple saved query (one table or two joined on equal columns, columns, WHERE, ORDER BY, DISTINCT, TOP) runs, another has `error` with why and its SQL), a SQLite database's tables and views (.db, .sqlite, .sqlite3, .db3; Table, View: Odbc.DataSource(\"driver={SQLite3 ODBC Driver};database=path\", [HierarchicalNavigation=true]) then a step name_Table, Source{[Name=name,Kind=\"Table\"]}[Data] (_View for a view); read by BIcraft without a driver, typed by the declared columns, no type step; a view that is not SELECT * FROM a table has `error`), a DuckDB database's tables and views (.duckdb, .ddb, or kind duckdb for another extension such as .db; Table, View, each schema's: Odbc.DataSource(\"driver={DuckDB Driver};database=path\", [HierarchicalNavigation=true]) then steps db_Database, schema_Schema, name_Table (_View for a view), each previous{[Name=…,Kind=…]}[Data]; read by BIcraft without a driver, typed by the file, no type step; an item that another schema also has is named schema.name; a view that is not SELECT * FROM a table has `error`; a file whose .wal still holds changes is refused, saying to checkpoint). Each item's `m` is the query Desktop's Load writes: the source, the first row promoted to headers when it reads as one, a Table.TransformColumnTypes step with types detected from the first 200 rows; an item whose query does not load has `error`. Nothing changes: preview an item with query.preview {expression: m, data_root}, load the ones picked with source.load. Returns {kind, path, data_root, items: [{name, kind, m, hidden, error?}], truncated}. kind sqlserver {server: string (host, host,port or host\\instance), database: string, query?: string (a native SQL query)}: the database's user tables and views (kind Table, View; name schema.item, the item alone in dbo) through the SQL Server connector, each `m` a Sql.Database(server, database){[Schema, Item]}[Data] query (with `query`: one item Query1, Sql.Database(server, database, [Query = …])); opens a TLS connection to the server with the credentials of source.credentials (else BICRAFT_SQLSERVER_USER / _PASSWORD), so it is refused to readers and in server mode unless the server allows network access; preview and load with allow_connectors [\"sqlserver\"]. Returns {kind, server, database, items, truncated, allow_connectors}. kind postgresql {server: string (host or host:port), database: string, query?: string}: the same through the PostgreSQL connector, each `m` a PostgreSQL.Database(server, database){[Schema, Item]}[Data] query (tables, views, materialized views and foreign tables the user may read), with the credentials of source.credentials {kind: postgresql} (else BICRAFT_POSTGRESQL_USER / _PASSWORD); preview and load with allow_connectors [\"postgresql\"]. kind mysql {server: string (host or host:port), database: string, query?: string}: the same through the MySQL connector, each `m` a MySQL.Database(server, database){[Schema, Item]}[Data] query (the tables and views the user may see in every database but MySQL's own; Schema is the database), with the credentials of source.credentials {kind: mysql} (else BICRAFT_MYSQL_USER / _PASSWORD); preview and load with allow_connectors [\"mysql\"]. kind azure_postgresql and kind azure_mysql {server: string (<name>.postgres.database.azure.com or <name>.mysql.database.azure.com, optionally :port), database: string}: the same as postgresql and mysql (their credentials, allow_connectors [\"postgresql\"] and [\"mysql\"]), each `m` over the Azure connectors' functions, AzurePostgreSQL.Database(server, database) and AzureDatabaseForMySQL.Database(server, database), always over TLS; no `query`. kind dataverse {server: string (a Dataverse environment's domain, <org>.crm.dynamics.com, optionally ,port)}: the environment's tables (schema dbo, named by logical name) over its TDS endpoint through the SQL Server connector, each `m` a CommonDataService.Database(server){[Schema, Item]}[Data] query; Microsoft Entra sign-in only (source.sign_in {kind: sqlserver, server}), read-only, no `query` (a Value.NativeQuery over the source runs a SELECT in Dataverse's SQL); preview and load with allow_connectors [\"sqlserver\"]. kind dataverse_legacy {url: string (a Dataverse environment's URL, https://<org>.crm.dynamics.com/)}: the environment's entity sets (kind Table) through its Web API (Common Data Service (legacy), the OData connector), each `m` Cds.Entities(url, [ReorderColumns=null, UseFormattedValue=null]) then Source{[Group=\"entities\"]}[Data] and entities{[EntitySetName]}[Data] (a _display column per choice field); Microsoft Entra sign-in only (source.sign_in {kind: odata, url}). kind business_central {environment: string (Production, a sandbox's name), company?: string (one company alone; default every one)}: the standard API's (v2.0) entity sets of each company (name company.set) of a Business Central online environment through the OData connector, each `m` Dynamics365BusinessCentral.ApiContentsWithOptions(environment, company | null, null, [UseReadOnlyReplica = null]) then {[Name=company]}[Data] (without `company`), {[Name=\"v2.0\"]}[Data] and {[Name, Signature=\"table\"]}[Data]; Microsoft Entra sign-in only (source.sign_in {kind: odata, url: \"https://api.businesscentral.dynamics.com/\"}). kind dynamics_nav {url: string (a Dynamics NAV or Business Central on-premises server instance's OData URL, https://<server>:<port>/<instance>/ODataV4/), company: string}: the company's published OData web services (kind Table) through the OData connector, each `m` DynamicsNav.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only (a user name and a password or web service access key: source.credentials {kind: web, url, authentication: basic}). kind business_central_onprem {url: string (a Business Central on-premises server instance's OData URL), company: string}: the same through Business Central on premises' own connector, each `m` Dynamics365BusinessCentralOnPremises.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only, Windows sign-in is not sent. kind intune {url: string (the Intune Data Warehouse's OData feed URL from the Intune admin center, https://fef.<location>.manage.microsoft.com/…/DataWarehouseFEService?api-version=v1.0), max_history_days?: int (1 to 7, 14 or 30)}: the feed's entity collections (kind Table) through the OData connector, each `m` IntuneV2.Contents(url[, [maxHistoryDays = n]]) then {[Name, Signature=\"table\"]}[Data]; the URL's query options (api-version, added as v1.0 when absent) go with every request; Microsoft Entra sign-in only (source.sign_in {kind: odata, url}, scope https://api.manage.microsoft.com/.default, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind cognite {project: string (a Cognite Data Fusion project name, or a data model's OData service URL), environment?: string (the CDF API URL, default https://api.cognitedata.com; one path segment is the API version, default v1)}: the entity sets (kind Table) of the service <environment>/odata/<version>/projects/<project> through the OData connector, each `m` Cognite.Contents(project[, environment]) then {[Name, Signature=\"table\"]}[Data]; custom queries refused; Microsoft Entra sign-in only (source.sign_in {kind: odata, url: the service URL}, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind datamarts {server: string (a Power BI datamart's TDS endpoint)}: the tables and views of each database the endpoint lists (name database.table), each `m` PowerBI.Datamarts(server){[Name, Kind=\"Database\"]}[Data]{[Name, Kind]}[Data]; Microsoft Entra sign-in only (source.sign_in {kind: sqlserver, server}); preview and load with allow_connectors [\"sqlserver\"]. kind sdmx {url: string (an SDMX REST data query URL whose service answers SDMX-CSV), option: \"Show codes and labels\" | \"Show codes only\" | \"Show labels only\", language?: string (IETF BCP 47 tags, \"fr-CH, fr, en\")}: one item (kind Table, named after the URL's dataflow id, else Query), the call SDMX.Contents(url, option[, language]) itself, read once (anonymous); preview and load with allow_connectors [\"sdmx\"]. kind outlook_calendar {hierarchical?: bool (default true), column_view?: \"Basic\" | \"All\" (default Basic)}: Microsoft Outlook Calendar, the signed-in user's calendars from Microsoft Graph (kind Table, each `m` MicrosoftGraphCalendar.Contents([…]) then {[Name]}[Data], its events; with hierarchical false one item Events, the call itself); Microsoft Entra sign-in only (source.sign_in {kind: odata, url: \"https://graph.microsoft.com/\"}, or a pasted token: source.credentials {kind: web, url: \"https://graph.microsoft.com/\", authentication: bearer}); returns {kind, source, hierarchical, column_view, items, truncated, allow_connectors}. All six preview and load with allow_connectors [\"odata\"]. kind mariadb {server: string (host, host:port or host:port;database), database?: string (default the server text's; none: every database)}: the tables and views through the MariaDB connector (the MySQL connector's client), each `m` the navigation query of MariaDB.Contents(server[, database]): with a database, Source{[Name, Kind=\"Table\" or \"View\"]}[Data] (name table); without one, a step per database, Source{[Name, Kind=\"Database\"]}[Data], then its table (name database.table), with the credentials of source.credentials {kind: mariadb} (else BICRAFT_MARIADB_USER / _PASSWORD); no `query`; preview and load with allow_connectors [\"mariadb\"]. kind vertica {server: string (host or host:port; default 5433), database: string}: the tables and views of each schema through the Vertica connector (the PostgreSQL connector's client in its Vertica mode, the PostgreSQL TLS settings), each `m` Vertica.Database(server, database) then Source{[Name, Kind=\"Schema\"]}[Data] and schema{[Name, Kind=\"Table\" or \"View\"]}[Data] (name schema.table), with the credentials of source.credentials {kind: vertica} (else BICRAFT_VERTICA_USER / _PASSWORD); no `query`; preview and load with allow_connectors [\"vertica\"]. kind datavirtuality {server: string (host or host:port; default 35433), database: string (a virtual database)}: the tables and views of each schema through the Data Virtuality connector (the PostgreSQL connector's client, simple queries only, the PostgreSQL TLS settings), each `m` DataVirtuality.Database(server, database) then Source{[Name, Kind=\"Schema\"]}[Data] and schema{[Name, Kind=\"Table\" or \"View\"]}[Data] (name schema.table), with the credentials of source.credentials {kind: datavirtuality} (else BICRAFT_DATAVIRTUALITY_USER / _PASSWORD); no `query`; preview and load with allow_connectors [\"datavirtuality\"]. kind amazon_redshift {server: string (<cluster>.<id>.<region>.redshift.amazonaws.com or <workgroup>.<account>.<region>.redshift-serverless.amazonaws.com, optionally :port; default 5439), database: string}: the same through the PostgreSQL connector (its credentials, allow_connectors [\"postgresql\"]), always over TLS, each `m` AmazonRedshift.Database(server, database, [Implementation=\"2.0\"]) then a step named by the schema, Source{[Name]}[Data], and one named by the table, schema{[Name]}[Data] (name schema.table); no `query`. kind azure_horizondb {server: string (an Azure HorizonDB endpoint, <cluster>.rw.<id>.<region>.horizondb.azure.com, optionally :port; default 5432), database: string}: the same as postgresql (its credentials, allow_connectors [\"postgresql\"]), always over TLS, each `m` over AzureHorizonDB.Database(server, database){[Schema, Item]}[Data]; no `query`. kind singlestore {server: string (host or host:port; default 3306), database: string}: the database's tables and views through the MySQL connector (its credentials, allow_connectors [\"mysql\"]), each `m` SingleStoreODBC.Contents(server, database) then Source{[Name, Kind=\"Table\" or \"View\"]}[Data] (name table); no `query`. kind db2 {server: string (host or host:port, the server's TLS port; default 50000), database: string (1 to 18 letters, digits, _, @, # or $), query?: string}: the same through the IBM Db2 connector, each `m` a DB2.Database(server, database){[Schema, Item]}[Data] query (the tables and views of the database's catalog outside its system schemas), with the credentials of source.credentials {kind: db2} (else BICRAFT_DB2_USER / _PASSWORD); preview and load with allow_connectors [\"db2\"]. kind informix {server: string (host:port, the Informix server's DRDA port), database: string, query?: string}: the same through the IBM Informix connector (the Db2 connector's DRDA client), each `m` an Informix.Database(server, database){[Schema, Item]}[Data] query (the tables and views of systables past the system catalog; Schema is the owner), with the credentials of source.credentials {kind: informix} (else BICRAFT_INFORMIX_USER / _PASSWORD); preview and load with allow_connectors [\"informix\"]. kind saphana {server: string (host:port; default port 30015), query?: string; no database}: the same through the SAP HANA connector, each `m` a SapHana.Database(server, [Implementation=\"2.0\"]){[Schema, Item]}[Data] query (the tables and views outside SAP HANA's own schemas), with the credentials of source.credentials {kind: saphana} (else BICRAFT_SAPHANA_USER / _PASSWORD); preview and load with allow_connectors [\"saphana\"]. kind oracle {server: string (host, host:port/service_name or tcps://host:port/service_name; default port 1521), query?: string; no database}: the same through the Oracle connector, each `m` an Oracle.Database(server){[Schema, Item]}[Data] query (the tables and views outside the schemas Oracle maintains), with the credentials of source.credentials {kind: oracle} (else BICRAFT_ORACLE_USER / _PASSWORD); preview and load with allow_connectors [\"oracle\"]. kind clickhouse {server: string (host or host:port), port?: int (default: the server text's, else 8443), database?: string}: the tables and views of each database (of `database` alone when given; name database.table) through the ClickHouse connector (its HTTP interface, HTTPS unless BICRAFT_CLICKHOUSE_ENCRYPT=0), each `m` ClickHouse.Database(server, port[, database]) then Source{[Name, Kind=\"Database\"]}[Data] and db{[Name, Kind=\"Table\" or \"View\"]}[Data], with the credentials of source.credentials {kind: clickhouse} (else BICRAFT_CLICKHOUSE_USER / _PASSWORD); preview and load with allow_connectors [\"clickhouse\"]. kind kusto {server: string (an Azure Data Explorer cluster: its URL or host), database?: string}: the databases, then each database's tables (of `database` alone when given; name database.table), through the Azure Data Explorer connector (its REST API, HTTPS unless BICRAFT_KUSTO_ENCRYPT=0), each `m` AzureDataExplorer.Databases(cluster) or AzureDataExplorer.Contents(cluster, database) navigated by Name, with the access token of source.sign_in or source.credentials {kind: kusto} (else BICRAFT_KUSTO_TOKEN); preview and load with allow_connectors [\"kusto\"]. kind cosmosdb {url: string (an Azure Cosmos DB account's endpoint, https://<account>.documents.azure.com:443/), database?: string}: the databases, then each database's collections (of `database` alone when given; name database.collection), through the Azure Cosmos DB connector (its REST API, HTTPS unless BICRAFT_COSMOSDB_ENCRYPT=0), each `m` DocumentDB.Contents(url, database, collection) (one Document record per document), with the key of source.credentials {kind: cosmosdb} (else BICRAFT_COSMOSDB_KEY); preview and load with allow_connectors [\"cosmosdb\"]. kind fabric_sql {workspace: string, database: string (a workspace id and a SQL database id of the Fabric REST API)}: the tables and views of that SQL database in Fabric, each `m` FabricSql.Contents(){[workspaceId]}[Data]{[sqlDatabaseId]}[Data]{[Schema, Item]}[Data]; kind fabric_sql_analytics {workspace: string (a workspace id), database: string (an item's name), artifact_type: string (Lakehouse or Warehouse)}: the tables and views of that item's SQL analytics endpoint, each `m` OneLake.SqlAnalytics(workspace, database, artifact_type){[Schema, Item]}[Data]; both signed in as the Warehouse entry (source.sign_in {kind: sqlserver} for servers api.fabric.microsoft.com and fabric.microsoft.com); preview and load with allow_connectors [\"sqlserver\"]. kind synapse_workspace {workspace?: string, pool?: string (a SQL pool, Built-in for the serverless one), database?: string (a database of the pool; a dedicated pool's is the pool, the default)}: one level of an Azure Synapse Analytics workspace (docs/formats/synapse-workspace.md): without workspace its workspaces, with a workspace alone its pools (each with its status; a dedicated pool not Online with an error naming it), with Built-in and no database its databases, each such entry with no `m` and a `navigate` (the parameters that list what it holds); else the tables and views of that database, each `m` Synapse.Contents(){[Name=workspace]}[Data]{[Name=pool]}[Data]{[Name=database]}[Data]{[Schema, Item]}[Data]; the workspaces and pools are listed on Azure Resource Manager with the Azure Resource Graph token (source.sign_in {kind: resourcegraph}), the pool read over TDS with a Microsoft Entra sign-in to the endpoint or to sql.azuresynapse.net (source.sign_in {kind: sqlserver}); preview and load with allow_connectors [\"synapse\"]. kind onelake {path: string (a OneLake path /<workspace>/<item>[/<folder>...], the item an id or a name with its type such as Orders.Lakehouse), delimiter?, detect_types?}: the files under that folder, as a folder's (its file list and its CSV files appended), each `m` over OneLake.Contents(path), through the Azure Storage connector with a Microsoft Entra token for the account onelake (source.sign_in {kind: azurestorage, account: onelake}); preview and load with allow_connectors [\"azurestorage\"]. kind cosmosdb_v2 {url: string (an Azure Cosmos DB account's endpoint)}: the containers of each database (name database.container) through the Azure Cosmos DB v2 connector, each `m` CosmosDB.Contents(url) then {[Name, Kind=\"Database\"]}[Data] and {[Name, Kind=\"Table\"]}[Data]: one column per property holding text, numbers or logicals in the container's first 1000 documents (objects and arrays left out), with the key of source.credentials {kind: cosmosdb}; preview and load with allow_connectors [\"cosmosdb\"]. kind amazons3 {url?: string (a bucket or a folder, https://<bucket>.s3.<region>.amazonaws.com/<folder>/ or https://s3.<region>.amazonaws.com/<bucket>/<folder>/)}: without url, the buckets of the access key, each `m` AmazonS3.Storage(){[Name=...]}[Data]; with url, the bucket or folder as one item, `m` AmazonS3.Storage(url) (a folder table: Content, Name, Extension, the dates, Attributes, Folder Path; folders first), through the Amazon S3 connector (SigV4-signed REST, HTTPS unless BICRAFT_AMAZON_S3_ENCRYPT=0), with the access key of source.credentials {kind: amazons3} (else BICRAFT_AMAZON_S3_ACCESS_KEY_ID / BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY); preview and load with allow_connectors [\"amazons3\"]. kind amazonathena {dsn: string (an ODBC data source of the Amazon Athena ODBC driver: AwsRegion, Workgroup, S3OutputLocation, AuthenticationType=IAM Credentials, UID, PWD; read from the registry's ODBC.INI on Windows, odbc.ini elsewhere, or BICRAFT_AMAZON_ATHENA_ODBC_INI)}: the tables and views of each database of each data catalog (name catalog.database.table), each `m` AmazonAthena.Databases(dsn) then {[Name, Kind=\"Database\"]}[Data], {[Name, Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\" or \"View\"]}[Data], through the Amazon Athena connector (Athena's API, SigV4-signed, HTTPS unless BICRAFT_AMAZON_ATHENA_ENCRYPT=0), with the access key of source.credentials {kind: amazonathena} (else BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID / BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY, else the DSN's); preview and load with allow_connectors [\"amazonathena\"]. kind deltasharing {url: string (a Delta Sharing server's URL, the endpoint of the provider's profile file), share?: string}: the tables of each schema of each share (of `share` alone), named share.schema.table, each `m` DeltaSharing.Contents(url) then {[Name, Kind=\"Share\"]}[Data], {[Name, Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\"]}[Data], through the Delta Sharing connector (its REST protocol, HTTPS unless BICRAFT_DELTA_SHARING_ENCRYPT=0; a table's Parquet files read from their pre-signed URLs), with the bearer token of source.credentials {kind: deltasharing} (else BICRAFT_DELTA_SHARING_TOKEN or the profile file BICRAFT_DELTA_SHARING_PROFILE); preview and load with allow_connectors [\"deltasharing\"]. kind fhir {url: string (a FHIR server's base URL), search_query?: string (Learn's Query: <ResourceType>?<parameters>, relative to the URL, e.g. Patient?gender=female)}: the resource types its CapabilityStatement (GET [base]/metadata) says it searches (the searched type alone with search_query), each `m` Fhir.Contents(url, search_query or null) then Source{[Name=\"<Type>\"]}[Data]; a type's table reads every page of its search through the Bundles' next links (on the server's URL only), each resource one row, its top-level elements as columns (records, lists, arrays of elements as nested tables) and <referenceId>, through the FHIR connector (HTTPS unless BICRAFT_FHIR_ENCRYPT=0), anonymously or with the organizational account token of source.credentials {kind: fhir}, else of source.sign_in {kind: fhir, url}; preview and load with allow_connectors [\"fhir\"]. kind resourcegraph {query: string (a Resource Graph query, `Resources | project name, type`), scope?: Tenant (the default without ids) | Subscription | Management group, subscriptions?: string (comma-separated subscription ids, the Subscription scope), management_groups?: string (comma-separated management group ids, the Management group scope), result_truncated?: bool (default true: the first 1000 records, as Desktop's connector; false: every page)}: the query run once through the Azure Resource Graph connector (Resource Graph's REST API on Azure Resource Manager, HTTPS unless BICRAFT_RESOURCE_GRAPH_ENCRYPT=0), one item `Query` with its `columns`, its `m` AzureResourceGraph.Query(query, scope, subscriptions, management groups, [resultTruncated = false]), with the token of source.sign_in or source.credentials {kind: resourcegraph} (else BICRAFT_RESOURCE_GRAPH_TOKEN); preview and load with allow_connectors [\"resourcegraph\"]. kind costmanagement {scope: Enrollment Number | Manually Input Scope (Billing Profile Id is refused: its REST path also names the billing account), scope_value: string (an enrollment number, or /providers/Microsoft.Billing/billingAccounts/{id}[/billingProfiles/{id}]), months: number (0 to 120: the current month and the ones before it; 0 reads start_date and end_date), start_date?, end_date?: YYYY-MM-DD}: the Azure Cost Management tables Learn lists for the scope's level (billing account or billing profile) whose REST call is documented, each `m` AzureCostManagement.Tables(scope, value, months[, [startDate, endDate]]){[Key=…]}[Data] with its `key` and `columns`; nothing is read (docs/formats/cost-management.md). The tables read Microsoft.Consumption's lists on Azure Resource Manager with the Azure Resource Graph token (source.sign_in or source.credentials {kind: resourcegraph}); preview and load with allow_connectors [\"costmanagement\"]. kind activedirectory {domain: string (the forest root domain, contoso.com, or host:port; LDAPS on port 636 unless BICRAFT_ACTIVEDIRECTORY_SECURITY=starttls)}: each domain of the forest (from its partitions), then the domain's object categories (from the schema; name domain.category), through the Active Directory connector, each `m` ActiveDirectory.Domains(domain){[Name = d]}[Data]{[Name = category]}[Data] (distinguishedName, objectClass and an Attributes record per object), with the user name and password of source.credentials {kind: activedirectory} (else BICRAFT_ACTIVEDIRECTORY_USER / _PASSWORD), sent only over TLS; preview and load with allow_connectors [\"activedirectory\"]. kind exasol {server: string (host, host list or range, :port; default port 8563; host/FINGERPRINT pins the certificate), encrypted?: bool (default true)}: the schemas, then each schema's tables and views, through the Exasol connector, each `m` an Exasol.Database(server, \"Yes\" | \"No\") query navigated by Name and Kind (Schema, then Table or View), with the credentials of source.credentials {kind: exasol} (else BICRAFT_EXASOL_USER / _PASSWORD); preview and load with allow_connectors [\"exasol\"]. kind netezza {server: string (host[:port]; default port 5480), database: string}: the tables and views of an IBM Netezza database, flat (name SCHEMA.ITEM), through the IBM Netezza connector, each `m` a Netezza.Database(server, database) query navigated by Schema and Item, with the credentials of source.credentials {kind: netezza} (else BICRAFT_NETEZZA_USER / _PASSWORD); preview and load with allow_connectors [\"netezza\"]. kind azurestorage {account: string (an Azure Storage account: its name or Blob URL), container?: string, service?: blob (default) | hdinsight | table} or {url: string (a Data Lake folder, https://<account>.dfs.core.windows.net/<filesystem>[/<folder>])}: through the Azure Blob Storage and Data Lake Storage Gen2 connector, an account's containers (kind Folder, each `m` AzureStorage.Blobs(account){[Name]}[Data] with its loadable columns; HdInsight.Containers(account) for service hdinsight, Azure HDInsight (HDFS)); with `container`, or for a Data Lake `url`, the files as a folder's (kind Folder: the file list's loadable columns; kind Combined: its CSV files appended; HdInsight.Files(account, container) for service hdinsight); service table {account}: the account's tables (Azure Table Storage; kind Table, each `m` AzureStorage.Tables(account){[Name]}[Data]: PartitionKey, RowKey, Timestamp and Content, a record of the other properties), with the credential of source.credentials or source.sign_in {kind: azurestorage} (else BICRAFT_AZURE_STORAGE_KEY / _TOKEN); preview and load with allow_connectors [\"azurestorage\"]. kind bigquery {project?: string (one project alone), billing_project?: string}: the tables and views of each dataset of each project the token lists (name project.dataset.table) through the Google BigQuery connector (the BigQuery REST API v2), each `m` GoogleBigQuery.Database([BillingProject]?) then Source{[Name]}[Data], project{[Name, Kind=\"Schema\"]}[Data] and dataset{[Name, Kind=\"Table\" or \"View\"]}[Data], with the token of source.credentials {kind: bigquery} (else BICRAFT_BIGQUERY_TOKEN); preview and load with allow_connectors [\"bigquery\"]. kind bigquery_entra {billing_project: string, project?: string, audience?: string (the Google workforce pool provider's audience, //iam.googleapis.com/...; default powerquery-<tenant id>/providers/azuread), use_storage_api?: bool, connection_timeout?: int, command_timeout?: int (seconds, 1 to 86400; Learn's advanced options)}: the same, each `m` GoogleBigQueryAad.Database(billing_project[, [BYOID_AudienceUri, UseStorageApi, ConnectionTimeout, CommandTimeout]]) (Google BigQuery signed in with Microsoft Entra ID: the Entra token of source.credentials {kind: bigquery, server: GoogleBigQueryAad} or source.sign_in {kind: bigquery, scope}, exchanged for a Google token at Google's Security Token Service); preview and load with allow_connectors [\"bigquery\"]. kind salesforce {url?: string (the login URL: https://login.salesforce.com by default, https://test.salesforce.com for a sandbox, or a My Domain URL), reports?: bool (default false: Salesforce Objects; true: Salesforce Reports), api_version?: string (default 29.0, as Learn documents)}: the org's queryable objects by API name, or its reports by name, through the Salesforce connector (Salesforce's REST API), each `m` Salesforce.Data(url[, [ApiVersion]]) or Salesforce.Reports(…) then Source{[Name]}[Data], with the access token of source.sign_in or source.credentials {kind: salesforce} (else BICRAFT_SALESFORCE_TOKEN); preview and load with allow_connectors [\"salesforce\"]. kind starburst {server: string (host or host:port), port?: int (default: the server text's, else 443), catalog?: string}: the tables and views of each schema of each catalog (of `catalog` alone when given; name catalog.schema.table) through the Starburst connector (Trino's HTTP client protocol, HTTPS unless BICRAFT_STARBURST_ENCRYPT=0), each `m` StarburstPresto.Contents(host, port[, [Catalog]]) navigated by Name and Kind (Database for the catalog, Schema, then Table or View), with the credentials of source.credentials {kind: starburst} (else BICRAFT_STARBURST_USER / _PASSWORD); preview and load with allow_connectors [\"starburst\"]. kind starburst_entra: the same parameters, each `m` StarburstAad.Contents(host, port[, [Catalog]]) (Starburst secured by Microsoft Entra ID), signed in with the host's access token (source.credentials {kind: starburst, authentication: token}, else source.sign_in {kind: starburst}), else its user name and password. kind opensearch {server: string (a host, or a URL whose host is kept), port?: int (default 9200), use_ssl?: bool (default true)}: the cluster's indexes, one flat list (Kind Table), through the OpenSearch connector (the SQL plugin's REST API, JDBC answers paged with cursors), each `m` OpenSearchProject.Contents(server, port, use_ssl){[Name, Kind=\"Table\"]}[Data]; signed in with the credential of source.credentials {kind: opensearch} (anonymous, basic or aws_sigv4; else BICRAFT_OPENSEARCH_*, else anonymous); preview and load with allow_connectors [\"opensearch\"]. kind amazon_opensearch: the same parameters (port default 443), each `m` AmazonOpenSearchService.Contents(server, port, use_ssl). kind elasticsearch {url: string (https://host[:port] or http://…, an optional path every request goes under), key_column?: string (Learn's keyColumnName: the column, first, that holds each document's identifier, read through the search API; empty: none)}: the cluster's indexes, one flat list (Kind Table), through the Elasticsearch connector (the SQL REST API, JSON answers paged with cursors), each `m` ElasticSearch.Database(url) (ElasticSearch.Database(url, key_column) with a key column){[Name, Kind=\"Table\"]}[Data]; signed in with the credential of source.credentials {kind: elasticsearch} (anonymous or basic; else BICRAFT_ELASTICSEARCH_USER / _PASSWORD, else anonymous); preview and load with allow_connectors [\"elasticsearch\"]. kind atscale {server: string (the https:// URL of AtScale's XMLA endpoint, https://<host>:10502/xmla/<organization>)}: the cubes and perspectives of each catalog (an AtScale project), named catalog.view, Kind Cube or Perspective, each `m` AtScale.Cubes(server){[Name, Kind=\"Database\"]}[Data]{[Id]}[Data]{[Id]}[Data], an `error` (a cube loads once Cube.Transform adds its dimensions and measures) and its `view` {database, cube, view}; signed in with the credential of source.credentials {kind: atscale}; preview and load with allow_connectors [\"atscale\"]. kind analysisservices {server: string (the https:// URL of msmdpump.dll), database?: string (one database; default every database)}: the cubes and perspectives of each database, named database.view, Kind Cube or Perspective, each `m` AnalysisServices.Databases(server){[Name, Kind=\"Database\"]}[Data]{[Id]}[Data]{[Id]}[Data] (AnalysisServices.Database(server, database){[Id]}[Data]{[Id]}[Data] with a database), an `error` (a cube loads once Cube.Transform adds its dimensions and measures) and its `view`; signed in with the credential of source.credentials {kind: analysisservices} or source.sign_in {kind: analysisservices}; preview and load with allow_connectors [\"analysisservices\"]. Both kinds also take view?: {database: string (the database or AtScale catalog), cube: string, view?: string (the cube itself by default, or one of its perspectives)} and fields?: [string] (with view: the unique names of levels and measures, at most 256), answering one cube's view instead of the list: {kind, server, view {database, cube, view, kind}, dimensions [{name, caption, hierarchies [{name, caption, levels [{name, caption}]}]}], measures [{name, caption, folder}], fields, m, error, allow_connectors}, its `m` the view's query then #\"Added Items\" = Cube.Transform(view, {{Cube.AddAndExpandDimensionColumn, dimension, {levels}, {\"Dimension.Level\" names}}, {Cube.AddMeasureColumn, caption, measure}…}) in the cube's order (no field: the view alone, with its `error`); two levels of one hierarchy are written and refused when the query runs. kind spark {server: string (host:port, default port 10000; for protocol http a URL http[s]://host[:port][/path], default path /cliservice), protocol?: standard (default) | http, hierarchical?: bool (default false)}: the tables and views (name schema.table, the table alone in default) through the Spark connector, each `m` an ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, HierarchicalNavigation=null, Implementation=null]){[Schema, Item]}[Data] query, as Desktop writes it; with hierarchical, Desktop's view by database (name database.table): HierarchicalNavigation=true and {[Name, Kind=\"Schema\"]}[Data]{[Name, Kind]}[Data] steps; with the credentials of source.credentials {kind: spark} (else BICRAFT_SPARK_USER / _PASSWORD); preview and load with allow_connectors [\"spark\"]. kind impala {server: string (host:port, default port 21050)}: the tables and views of each database (name database.table) through the Impala connector, each `m` an Impala.Database(server, [Implementation=null, ConnectionTimeout=null, CommandTimeout=null]) {[Name, Kind=\"Schema\"]}[Data]{[Name, Kind]}[Data] query, as Desktop writes it, with the credentials of source.credentials {kind: impala} (else BICRAFT_IMPALA_USER / _PASSWORD); preview and load with allow_connectors [\"impala\"]. kind hivellap {server: string (host:port, default port 10500; for protocol http a URL http[s]://host[:port][/path], default port 10501 and path /cliservice), database: string, protocol?: standard (default) | http}: the tables and views of that database through the Hive LLAP connector, each `m` an ApacheHiveLLAP.Database(server, database, HiveProtocol.Standard | HiveProtocol.HTTP) {[Name, Kind]}[Data] query (the Thrift transport constants, 1 and 2), with the credentials of source.credentials {kind: hivellap} (else BICRAFT_HIVELLAP_USER / _PASSWORD); preview and load with allow_connectors [\"hivellap\"]. kind azurehivellap {server: string (an Azure HDInsight cluster host or URL; HTTPS, default port 443 and path /hive2), database: string}: the same through AzureHiveLLAP.Database(server, database) (kind azurehivellap, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD, allow_connectors [\"azurehivellap\"]). kind snowflake {server: string (the account host, <account>.snowflakecomputing.com), warehouse: string, role?: string, database?: string (only that database; default every one)}: the tables and views (kind Table, View; name database.schema.table; INFORMATION_SCHEMA left out) through the Snowflake connector, each `m` the navigation query Desktop writes: Snowflake.Databases(server, warehouse, [Role, Implementation=\"2.0\"]) then {[Name, Kind=\"Database\"]}[Data], {[Name, Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\" or \"View\"]}[Data] steps, with the token of source.credentials {kind: snowflake} (else BICRAFT_SNOWFLAKE_TOKEN / _FILE); at most 200 listings (truncated says when it stopped); preview and load with allow_connectors [\"snowflake\"]. Returns {kind, server, warehouse, role?, database?, items, truncated, allow_connectors}. kind databricks {server: string (the workspace host), http_path: string (/sql/1.0/warehouses/<id>), database?: string (only that catalog)}: the same over the catalogs, schemas and tables through the Databricks connector, each `m` a DatabricksMultiCloud.Catalogs(server, http_path, [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null]) navigation query (Databricks.Catalogs for an *.azuredatabricks.net host), with the token of source.credentials {kind: databricks} (else BICRAFT_DATABRICKS_TOKEN); allow_connectors [\"databricks\"]. Returns {kind, server, http_path, database?, items, truncated, allow_connectors}. kind web {url: string (http or https), delimiter?, detect_types?}: the resource read once through the Web connector (with the credential source.credentials {kind: web} holds for the URL, else anonymously): a JSON document lists as a JSON file does (Json.Document(Web.Contents(url))), other text as a text file (Csv.Document(Web.Contents(url), …)); an HTML page as its tables that have rows (kind Table, named by caption, else Table n: Web.Page(Web.Contents(url)){n}[Data]); an XML document is refused. kind odata {url: string (a service root, or an entity set)}: the service's entity sets (kind Table) through the OData connector, each `m` an OData.Feed(url, null, [Implementation=\"2.0\"]){[Name, Signature=\"table\"]}[Data] query. kind sharepoint_folder {url: string (a site's root address)}: the site's files through the SharePoint connector, as a folder's (kind Folder: SharePoint.Files(url, [ApiVersion = 15]) with its loadable columns; kind Combined: its CSV files appended). kind sharepoint_list {url}: the site's lists (kind Table, named by title), each `m` a SharePoint.Tables(url, [Implementation = \"2.0\", ViewMode = \"All\"]){[Id = …]}[Items] query. kind hdfs {url: string (a Hadoop name node's WebHDFS address and a folder, http[s]://host:port/folder)}: the folder's files and its subfolders' through the HDFS connector, as a folder's (kind Folder: Hdfs.Files(url) with its loadable columns; kind Combined: its CSV files appended), anonymously or with the credential source.credentials {kind: web} holds for the URL. kind googlesheets {url: string (a Google Sheets spreadsheet, https://docs.google.com/spreadsheets/d/<id>/…; other URLs are refused)}: the spreadsheet's sheets through the Google Sheets connector (exported as a workbook by the Google Drive API, at most 10 MB), listed as an Excel workbook's are (kind Sheet), each `m` GoogleSheets.Contents(url){[Item, Kind=\"Sheet\"]}[Data] with its headers promoted and types detected, with the token of source.credentials {kind: googlesheets} (else BICRAFT_GOOGLE_SHEETS_TOKEN). These open network connections to the URL, so they are refused to readers and in server mode unless the server allows network access; preview and load with allow_connectors [\"web\"], [\"odata\"], [\"sharepoint\"], [\"hdfs\"] or [\"googlesheets\"]. Returns {kind, url, items, truncated, allow_connectors}. kind odbc {connection_string: string (driver={…};server=…;database=…, without a user name or password), query?: string (a SQL statement)}: the tables and views of the database a connection string reaches through a driver BIcraft stands in for (Microsoft's ODBC drivers for SQL Server, psqlODBC, MySQL Connector/ODBC, MariaDB's, Snowflake's, ClickHouse's, the Databricks and Spark drivers, IBM's Db2 and Informix drivers, the Impala and Hive drivers, Exasol's, Vertica's, SAP HANA's: docs/formats/odbc.md), listed by that connector, each `m` an Odbc.DataSource(connection_string){[Schema, Item]}[Data] query, or one {[Name, Kind]}[Data] step per level where the connector's node is a tree, the item named by its path (with `query`: one item Query1, Odbc.Query(connection_string, query)), with that connector's credentials (source.credentials with the returned `credentials` {kind, server}); a DSN, another driver, a credential in the string or a SQLite or DuckDB file (kind sqlite, duckdb) is refused; preview and load with allow_connectors [kind]. Returns {kind, connection_string, credentials, database, items, truncated, allow_connectors}. kind python | r {script: string, allow_connectors: [\"python\"] or [\"r\"] (required: the script runs in the user's own interpreter, docs/formats/scripts.md)}: the data frames the script leaves (kind Table), each `m` Python.Execute(script) or R.Execute(script) then Source{[Name=name]}[Value]; refused without that allowance, to readers and in server mode; preview and load with the same allow_connectors. Returns {kind, items, truncated, allow_connectors}. kind oledb {connection_string: string (Provider=…;Data Source=…;Initial Catalog=…, without a user name or password), query?: string (a SQL statement)}: the same through an OLE DB provider BIcraft stands in for (MSOLEDBSQL, SQLOLEDB and SQLNCLI as the SQL Server connector, MSDASQL as the ODBC mapping: docs/formats/oledb.md), each `m` an OleDb.DataSource(connection_string) query (a SQL Server database's schemas, then their tables) or OleDb.Query; another provider, a credential, an Access file (kind access) or an Analysis Services endpoint is refused; same answer with kind oledb. kind googleanalytics {property?: string (a Google Analytics 4 property number), dimensions?: [string], measures?: [string] (API names, as the property's fields list them)}: through the Google Analytics connector (Google's Analytics Admin and Data APIs) with the token of source.credentials {kind: googleanalytics} (else BICRAFT_GOOGLE_ANALYTICS_TOKEN); without `property`, the properties of every account the token reaches (kind Cube, each with its `account`, `property` and an `error` saying to choose its fields); with it, `fields` (the property's dimensions and measures: {id, name, folder, kind: Dimension | Measure, type?}) and as items one query per field (a one-column report), or with `dimensions` or `measures` the one query of that view (kind Table: GoogleAnalytics.Accounts([Implementation=\"2.0\"]), the account and property by Id, then Cube.Transform with Cube.AddAndExpandDimensionColumn and Cube.AddMeasureColumn); preview and load with allow_connectors [\"googleanalytics\"]. Returns {kind, server (GoogleAnalytics), items, truncated, allow_connectors, property?, account?, fields?}. kind smartsheet {region?: US | EU (default US), within?: [string] (the ids from the root to a workspace or folder, as an item's `within` gives them; sheets or reports first for the root's two folders)}: through the Smartsheet connector (Smartsheet's REST API, the region's host) with the token of source.credentials {kind: smartsheet} (else BICRAFT_SMARTSHEET_TOKEN); without `within`, the workspaces (kind Workspace, each with its `within`) then every sheet (Sheets › name) and every report (Reports › name); with it, that workspace's or folder's folders, sheets and reports; a sheet or report has its `m` (SmartsheetGlobal.Contents(region), then each level by Id: docs/formats/smartsheet.md); preview and load with allow_connectors [\"smartsheet\"]. Returns {kind, server (Smartsheet), region, within, items, truncated, allow_connectors}. kind pbids (the default for a .pbids path) {path, connection?: number (1-based, default 1)}: the Navigator of the data source file's connection, as opening it in Desktop leads to: a local file or folder (a relative path from the .pbids file's folder) is listed as above, with `pbids`: {path, connection, connections: [{connection, protocol, navigate?, network?, reason?}], protocol}; a database or a URL is not contacted: the answer is {kind: pbids, path, pbids, navigate (the source.navigate params that list it), items: [], truncated, connect}; a protocol without a Navigator (analysis-services, a server without a database, another file type) is an error",
+        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|access|sqlite|duckdb|pdf|zip|folder (default: the extension, folder for a folder), delimiter?: string (a text file's, one character or \"tab\"; default found from its first records), encoding?: string (a text file's code page or charset name, e.g. 1250, 932, utf-16; default a byte order mark's, else UTF-8 when it reads so, else the culture's own page), culture?: string (how the source writes its numbers and dates, e.g. de-DE; the type step then names it; default the model's query culture), data_root?: string (the folder file functions may read; default the session's when the path is under it, else the file's own folder, the folder itself for a folder), detect_types?: bool (default true)}: what Power BI Desktop's Navigator lists: a workbook's sheets, tables and named ranges (kind Sheet, Table, DefinedName; hidden sheets say so), a text file (File), a JSON file's list and its record's lists and records (List, Record), a folder's file list (Folder) and its CSV files appended (Combined), a Parquet file (File: Parquet.Document(File.Contents(path)), typed by the file, no type step), an XML document's tables (Table, named by element path root/child/…: Xml.Tables(File.Contents(path)), each nested element's tables appended with Table.Combine, the columns holding nested tables removed), a PDF file's pages and the tables found in them (Page, Table, named by Id: Pdf.Tables(File.Contents(path), [Implementation=\"1.3\"]) then Source{[Id=id]}[Data], a header row promoted), an Access database's tables and saved queries (.accdb, .mdb; Table, View: Access.Database(File.Contents(path), [CreateNavigationProperties=true]) then a step _item, Source{[Schema=\"\",Item=item]}[Data]; typed by the file, no type step; a simple saved query (one table or two joined on equal columns, columns, WHERE, ORDER BY, DISTINCT, TOP) runs, another has `error` with why and its SQL), a SQLite database's tables and views (.db, .sqlite, .sqlite3, .db3; Table, View: Odbc.DataSource(\"driver={SQLite3 ODBC Driver};database=path\", [HierarchicalNavigation=true]) then a step name_Table, Source{[Name=name,Kind=\"Table\"]}[Data] (_View for a view); read by BIcraft without a driver, typed by the declared columns, no type step; a view that is not SELECT * FROM a table has `error`), a DuckDB database's tables and views (.duckdb, .ddb, or kind duckdb for another extension such as .db; Table, View, each schema's: Odbc.DataSource(\"driver={DuckDB Driver};database=path\", [HierarchicalNavigation=true]) then steps db_Database, schema_Schema, name_Table (_View for a view), each previous{[Name=…,Kind=…]}[Data]; read by BIcraft without a driver, typed by the file, no type step; an item that another schema also has is named schema.name; a view that is not SELECT * FROM a table has `error`; a file whose .wal still holds changes is refused, saying to checkpoint), a ZIP archive's files (.zip: the items of each file as if it were alone, named after the file when the archive holds several; Combined: its CSV files appended when two or more have the same headers; the query reads the archive's own list of files, then unpacks the one it names with Binary.Decompress; a file that is protected, damaged or of a kind not read has `error`). Each item's `m` is the query Desktop's Load writes: the source, the first row promoted to headers when it reads as one, a Table.TransformColumnTypes step with types detected from the first 200 rows; an item whose query does not load has `error`. Nothing changes: preview an item with query.preview {expression: m, data_root}, load the ones picked with source.load. Returns {kind, path, data_root, items: [{name, kind, m, hidden, error?, warnings?: [{column, kind, text, read?, other?, row, count, message}], blank_marks?: {m, warnings}}], truncated}; blank_marks, when texts such as NA, - or .. stand among numbers or dates and keep their column text: the query that makes them null and types the column. kind sqlserver {server: string (host, host,port or host\\instance), database: string, query?: string (a native SQL query)}: the database's user tables and views (kind Table, View; name schema.item, the item alone in dbo) through the SQL Server connector, each `m` a Sql.Database(server, database){[Schema, Item]}[Data] query (with `query`: one item Query1, Sql.Database(server, database, [Query = …])); opens a TLS connection to the server with the credentials of source.credentials (else BICRAFT_SQLSERVER_USER / _PASSWORD), so it is refused to readers and in server mode unless the server allows network access; preview and load with allow_connectors [\"sqlserver\"]. Returns {kind, server, database, items, truncated, allow_connectors}. kind postgresql {server: string (host or host:port), database: string, query?: string}: the same through the PostgreSQL connector, each `m` a PostgreSQL.Database(server, database){[Schema, Item]}[Data] query (tables, views, materialized views and foreign tables the user may read), with the credentials of source.credentials {kind: postgresql} (else BICRAFT_POSTGRESQL_USER / _PASSWORD); preview and load with allow_connectors [\"postgresql\"]. kind mysql {server: string (host or host:port), database: string, query?: string}: the same through the MySQL connector, each `m` a MySQL.Database(server, database){[Schema, Item]}[Data] query (the tables and views the user may see in every database but MySQL's own; Schema is the database), with the credentials of source.credentials {kind: mysql} (else BICRAFT_MYSQL_USER / _PASSWORD); preview and load with allow_connectors [\"mysql\"]. kind azure_postgresql and kind azure_mysql {server: string (<name>.postgres.database.azure.com or <name>.mysql.database.azure.com, optionally :port), database: string}: the same as postgresql and mysql (their credentials, allow_connectors [\"postgresql\"] and [\"mysql\"]), each `m` over the Azure connectors' functions, AzurePostgreSQL.Database(server, database) and AzureDatabaseForMySQL.Database(server, database), always over TLS; no `query`. kind dataverse {server: string (a Dataverse environment's domain, <org>.crm.dynamics.com, optionally ,port)}: the environment's tables (schema dbo, named by logical name) over its TDS endpoint through the SQL Server connector, each `m` a CommonDataService.Database(server){[Schema, Item]}[Data] query; Microsoft Entra sign-in only (source.sign_in {kind: sqlserver, server}), read-only, no `query` (a Value.NativeQuery over the source runs a SELECT in Dataverse's SQL); preview and load with allow_connectors [\"sqlserver\"]. kind dataverse_legacy {url: string (a Dataverse environment's URL, https://<org>.crm.dynamics.com/)}: the environment's entity sets (kind Table) through its Web API (Common Data Service (legacy), the OData connector), each `m` Cds.Entities(url, [ReorderColumns=null, UseFormattedValue=null]) then Source{[Group=\"entities\"]}[Data] and entities{[EntitySetName]}[Data] (a _display column per choice field); Microsoft Entra sign-in only (source.sign_in {kind: odata, url}). kind business_central {environment: string (Production, a sandbox's name), company?: string (one company alone; default every one)}: the standard API's (v2.0) entity sets of each company (name company.set) of a Business Central online environment through the OData connector, each `m` Dynamics365BusinessCentral.ApiContentsWithOptions(environment, company | null, null, [UseReadOnlyReplica = null]) then {[Name=company]}[Data] (without `company`), {[Name=\"v2.0\"]}[Data] and {[Name, Signature=\"table\"]}[Data]; Microsoft Entra sign-in only (source.sign_in {kind: odata, url: \"https://api.businesscentral.dynamics.com/\"}). kind dynamics_nav {url: string (a Dynamics NAV or Business Central on-premises server instance's OData URL, https://<server>:<port>/<instance>/ODataV4/), company: string}: the company's published OData web services (kind Table) through the OData connector, each `m` DynamicsNav.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only (a user name and a password or web service access key: source.credentials {kind: web, url, authentication: basic}). kind business_central_onprem {url: string (a Business Central on-premises server instance's OData URL), company: string}: the same through Business Central on premises' own connector, each `m` Dynamics365BusinessCentralOnPremises.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only, Windows sign-in is not sent. kind intune {url: string (the Intune Data Warehouse's OData feed URL from the Intune admin center, https://fef.<location>.manage.microsoft.com/…/DataWarehouseFEService?api-version=v1.0), max_history_days?: int (1 to 7, 14 or 30)}: the feed's entity collections (kind Table) through the OData connector, each `m` IntuneV2.Contents(url[, [maxHistoryDays = n]]) then {[Name, Signature=\"table\"]}[Data]; the URL's query options (api-version, added as v1.0 when absent) go with every request; Microsoft Entra sign-in only (source.sign_in {kind: odata, url}, scope https://api.manage.microsoft.com/.default, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind cognite {project: string (a Cognite Data Fusion project name, or a data model's OData service URL), environment?: string (the CDF API URL, default https://api.cognitedata.com; one path segment is the API version, default v1)}: the entity sets (kind Table) of the service <environment>/odata/<version>/projects/<project> through the OData connector, each `m` Cognite.Contents(project[, environment]) then {[Name, Signature=\"table\"]}[Data]; custom queries refused; Microsoft Entra sign-in only (source.sign_in {kind: odata, url: the service URL}, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind datamarts {server: string (a Power BI datamart's TDS endpoint)}: the tables and views of each database the endpoint lists (name database.table), each `m` PowerBI.Datamarts(server){[Name, Kind=\"Database\"]}[Data]{[Name, Kind]}[Data]; Microsoft Entra sign-in only (source.sign_in {kind: sqlserver, server}); preview and load with allow_connectors [\"sqlserver\"]. kind sdmx {url: string (an SDMX REST data query URL whose service answers SDMX-CSV), option: \"Show codes and labels\" | \"Show codes only\" | \"Show labels only\", language?: string (IETF BCP 47 tags, \"fr-CH, fr, en\")}: one item (kind Table, named after the URL's dataflow id, else Query), the call SDMX.Contents(url, option[, language]) itself, read once (anonymous); preview and load with allow_connectors [\"sdmx\"]. kind outlook_calendar {hierarchical?: bool (true when left out), column_view?: \"Basic\" | \"All\" (default Basic)}: Microsoft Outlook Calendar, the signed-in user's calendars from Microsoft Graph (kind Table, each `m` MicrosoftGraphCalendar.Contents([…]) then {[Name]}[Data], its events; with hierarchical false one item Events, the call itself); Microsoft Entra sign-in only (source.sign_in {kind: odata, url: \"https://graph.microsoft.com/\"}, or a pasted token: source.credentials {kind: web, url: \"https://graph.microsoft.com/\", authentication: bearer}); returns {kind, source, hierarchical, column_view, items, truncated, allow_connectors}. All six preview and load with allow_connectors [\"odata\"]. kind mariadb {server: string (host, host:port or host:port;database), database?: string (default the server text's; none: every database)}: the tables and views through the MariaDB connector (the MySQL connector's client), each `m` the navigation query of MariaDB.Contents(server[, database]): with a database, Source{[Name, Kind=\"Table\" or \"View\"]}[Data] (name table); without one, a step per database, Source{[Name, Kind=\"Database\"]}[Data], then its table (name database.table), with the credentials of source.credentials {kind: mariadb} (else BICRAFT_MARIADB_USER / _PASSWORD); no `query`; preview and load with allow_connectors [\"mariadb\"]. kind vertica {server: string (host or host:port; default 5433), database: string}: the tables and views of each schema through the Vertica connector (the PostgreSQL connector's client in its Vertica mode, the PostgreSQL TLS settings), each `m` Vertica.Database(server, database) then Source{[Name, Kind=\"Schema\"]}[Data] and schema{[Name, Kind=\"Table\" or \"View\"]}[Data] (name schema.table), with the credentials of source.credentials {kind: vertica} (else BICRAFT_VERTICA_USER / _PASSWORD); no `query`; preview and load with allow_connectors [\"vertica\"]. kind datavirtuality {server: string (host or host:port; default 35433), database: string (a virtual database)}: the tables and views of each schema through the Data Virtuality connector (the PostgreSQL connector's client, simple queries only, the PostgreSQL TLS settings), each `m` DataVirtuality.Database(server, database) then Source{[Name, Kind=\"Schema\"]}[Data] and schema{[Name, Kind=\"Table\" or \"View\"]}[Data] (name schema.table), with the credentials of source.credentials {kind: datavirtuality} (else BICRAFT_DATAVIRTUALITY_USER / _PASSWORD); no `query`; preview and load with allow_connectors [\"datavirtuality\"]. kind amazon_redshift {server: string (<cluster>.<id>.<region>.redshift.amazonaws.com or <workgroup>.<account>.<region>.redshift-serverless.amazonaws.com, optionally :port; default 5439), database: string}: the same through the PostgreSQL connector (its credentials, allow_connectors [\"postgresql\"]), always over TLS, each `m` AmazonRedshift.Database(server, database, [Implementation=\"2.0\"]) then a step named by the schema, Source{[Name]}[Data], and one named by the table, schema{[Name]}[Data] (name schema.table); no `query`. kind azure_horizondb {server: string (an Azure HorizonDB endpoint, <cluster>.rw.<id>.<region>.horizondb.azure.com, optionally :port; default 5432), database: string}: the same as postgresql (its credentials, allow_connectors [\"postgresql\"]), always over TLS, each `m` over AzureHorizonDB.Database(server, database){[Schema, Item]}[Data]; no `query`. kind singlestore {server: string (host or host:port; default 3306), database: string}: the database's tables and views through the MySQL connector (its credentials, allow_connectors [\"mysql\"]), each `m` SingleStoreODBC.Contents(server, database) then Source{[Name, Kind=\"Table\" or \"View\"]}[Data] (name table); no `query`. kind db2 {server: string (host or host:port, the server's TLS port; default 50000), database: string (1 to 18 letters, digits, _, @, # or $), query?: string}: the same through the IBM Db2 connector, each `m` a DB2.Database(server, database){[Schema, Item]}[Data] query (the tables and views of the database's catalog outside its system schemas), with the credentials of source.credentials {kind: db2} (else BICRAFT_DB2_USER / _PASSWORD); preview and load with allow_connectors [\"db2\"]. kind informix {server: string (host:port, the Informix server's DRDA port), database: string, query?: string}: the same through the IBM Informix connector (the Db2 connector's DRDA client), each `m` an Informix.Database(server, database){[Schema, Item]}[Data] query (the tables and views of systables past the system catalog; Schema is the owner), with the credentials of source.credentials {kind: informix} (else BICRAFT_INFORMIX_USER / _PASSWORD); preview and load with allow_connectors [\"informix\"]. kind saphana {server: string (host:port; default port 30015), query?: string; no database}: the same through the SAP HANA connector, each `m` a SapHana.Database(server, [Implementation=\"2.0\"]){[Schema, Item]}[Data] query (the tables and views outside SAP HANA's own schemas), with the credentials of source.credentials {kind: saphana} (else BICRAFT_SAPHANA_USER / _PASSWORD); preview and load with allow_connectors [\"saphana\"]. kind oracle {server: string (host, host:port/service_name or tcps://host:port/service_name; default port 1521), query?: string; no database}: the same through the Oracle connector, each `m` an Oracle.Database(server){[Schema, Item]}[Data] query (the tables and views outside the schemas Oracle maintains), with the credentials of source.credentials {kind: oracle} (else BICRAFT_ORACLE_USER / _PASSWORD); preview and load with allow_connectors [\"oracle\"]. kind clickhouse {server: string (host or host:port), port?: int (default: the server text's, else 8443), database?: string}: the tables and views of each database (of `database` alone when given; name database.table) through the ClickHouse connector (its HTTP interface, HTTPS unless BICRAFT_CLICKHOUSE_ENCRYPT=0), each `m` ClickHouse.Database(server, port[, database]) then Source{[Name, Kind=\"Database\"]}[Data] and db{[Name, Kind=\"Table\" or \"View\"]}[Data], with the credentials of source.credentials {kind: clickhouse} (else BICRAFT_CLICKHOUSE_USER / _PASSWORD); preview and load with allow_connectors [\"clickhouse\"]. kind kusto {server: string (an Azure Data Explorer cluster: its URL or host), database?: string}: the databases, then each database's tables (of `database` alone when given; name database.table), through the Azure Data Explorer connector (its REST API, HTTPS unless BICRAFT_KUSTO_ENCRYPT=0), each `m` AzureDataExplorer.Databases(cluster) or AzureDataExplorer.Contents(cluster, database) navigated by Name, with the access token of source.sign_in or source.credentials {kind: kusto} (else BICRAFT_KUSTO_TOKEN); preview and load with allow_connectors [\"kusto\"]. kind cosmosdb {url: string (an Azure Cosmos DB account's endpoint, https://<account>.documents.azure.com:443/), database?: string}: the databases, then each database's collections (of `database` alone when given; name database.collection), through the Azure Cosmos DB connector (its REST API, HTTPS unless BICRAFT_COSMOSDB_ENCRYPT=0), each `m` DocumentDB.Contents(url, database, collection) (one Document record per document), with the key of source.credentials {kind: cosmosdb} (else BICRAFT_COSMOSDB_KEY); preview and load with allow_connectors [\"cosmosdb\"]. kind fabric_sql {workspace: string, database: string (a workspace id and a SQL database id of the Fabric REST API)}: the tables and views of that SQL database in Fabric, each `m` FabricSql.Contents(){[workspaceId]}[Data]{[sqlDatabaseId]}[Data]{[Schema, Item]}[Data]; kind fabric_sql_analytics {workspace: string (a workspace id), database: string (an item's name), artifact_type: string (Lakehouse or Warehouse)}: the tables and views of that item's SQL analytics endpoint, each `m` OneLake.SqlAnalytics(workspace, database, artifact_type){[Schema, Item]}[Data]; both signed in as the Warehouse entry (source.sign_in {kind: sqlserver} for servers api.fabric.microsoft.com and fabric.microsoft.com); preview and load with allow_connectors [\"sqlserver\"]. kind synapse_workspace {workspace?: string, pool?: string (a SQL pool, Built-in for the serverless one), database?: string (a database of the pool; a dedicated pool's is the pool, the default)}: one level of an Azure Synapse Analytics workspace (docs/formats/synapse-workspace.md): without workspace its workspaces, with a workspace alone its pools (each with its status; a dedicated pool not Online with an error naming it), with Built-in and no database its databases, each such entry with no `m` and a `navigate` (the parameters that list what it holds); else the tables and views of that database, each `m` Synapse.Contents(){[Name=workspace]}[Data]{[Name=pool]}[Data]{[Name=database]}[Data]{[Schema, Item]}[Data]; the workspaces and pools are listed on Azure Resource Manager with the Azure Resource Graph token (source.sign_in {kind: resourcegraph}), the pool read over TDS with a Microsoft Entra sign-in to the endpoint or to sql.azuresynapse.net (source.sign_in {kind: sqlserver}); preview and load with allow_connectors [\"synapse\"]. kind onelake {path: string (a OneLake path /<workspace>/<item>[/<folder>...], the item an id or a name with its type such as Orders.Lakehouse), delimiter?, detect_types?}: the files under that folder, as a folder's (its file list and its CSV files appended), each `m` over OneLake.Contents(path), through the Azure Storage connector with a Microsoft Entra token for the account onelake (source.sign_in {kind: azurestorage, account: onelake}); preview and load with allow_connectors [\"azurestorage\"]. kind cosmosdb_v2 {url: string (an Azure Cosmos DB account's endpoint)}: the containers of each database (name database.container) through the Azure Cosmos DB v2 connector, each `m` CosmosDB.Contents(url) then {[Name, Kind=\"Database\"]}[Data] and {[Name, Kind=\"Table\"]}[Data]: one column per property holding text, numbers or logicals in the container's first 1000 documents (objects and arrays left out), with the key of source.credentials {kind: cosmosdb}; preview and load with allow_connectors [\"cosmosdb\"]. kind amazons3 {url?: string (a bucket or a folder, https://<bucket>.s3.<region>.amazonaws.com/<folder>/ or https://s3.<region>.amazonaws.com/<bucket>/<folder>/)}: without url, the buckets of the access key, each `m` AmazonS3.Storage(){[Name=...]}[Data]; with url, the bucket or folder as one item, `m` AmazonS3.Storage(url) (a folder table: Content, Name, Extension, the dates, Attributes, Folder Path; folders first), through the Amazon S3 connector (SigV4-signed REST, HTTPS unless BICRAFT_AMAZON_S3_ENCRYPT=0), with the access key of source.credentials {kind: amazons3} (else BICRAFT_AMAZON_S3_ACCESS_KEY_ID / BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY); preview and load with allow_connectors [\"amazons3\"]. kind amazonathena {dsn: string (an ODBC data source of the Amazon Athena ODBC driver: AwsRegion, Workgroup, S3OutputLocation, AuthenticationType=IAM Credentials, UID, PWD; read from the registry's ODBC.INI on Windows, odbc.ini elsewhere, or BICRAFT_AMAZON_ATHENA_ODBC_INI)}: the tables and views of each database of each data catalog (name catalog.database.table), each `m` AmazonAthena.Databases(dsn) then {[Name, Kind=\"Database\"]}[Data], {[Name, Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\" or \"View\"]}[Data], through the Amazon Athena connector (Athena's API, SigV4-signed, HTTPS unless BICRAFT_AMAZON_ATHENA_ENCRYPT=0), with the access key of source.credentials {kind: amazonathena} (else BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID / BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY, else the DSN's); preview and load with allow_connectors [\"amazonathena\"]. kind deltasharing {url: string (a Delta Sharing server's URL, the endpoint of the provider's profile file), share?: string}: the tables of each schema of each share (of `share` alone), named share.schema.table, each `m` DeltaSharing.Contents(url) then {[Name, Kind=\"Share\"]}[Data], {[Name, Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\"]}[Data], through the Delta Sharing connector (its REST protocol, HTTPS unless BICRAFT_DELTA_SHARING_ENCRYPT=0; a table's Parquet files read from their pre-signed URLs), with the bearer token of source.credentials {kind: deltasharing} (else BICRAFT_DELTA_SHARING_TOKEN or the profile file BICRAFT_DELTA_SHARING_PROFILE); preview and load with allow_connectors [\"deltasharing\"]. kind fhir {url: string (a FHIR server's base URL), search_query?: string (Learn's Query: <ResourceType>?<parameters>, relative to the URL, e.g. Patient?gender=female)}: the resource types its CapabilityStatement (GET [base]/metadata) says it searches (the searched type alone with search_query), each `m` Fhir.Contents(url, search_query or null) then Source{[Name=\"<Type>\"]}[Data]; a type's table reads every page of its search through the Bundles' next links (on the server's URL only), each resource one row, its top-level elements as columns (records, lists, arrays of elements as nested tables) and <referenceId>, through the FHIR connector (HTTPS unless BICRAFT_FHIR_ENCRYPT=0), anonymously or with the organizational account token of source.credentials {kind: fhir}, else of source.sign_in {kind: fhir, url}; preview and load with allow_connectors [\"fhir\"]. kind resourcegraph {query: string (a Resource Graph query, `Resources | project name, type`), scope?: Tenant (the default without ids) | Subscription | Management group, subscriptions?: string (comma-separated subscription ids, the Subscription scope), management_groups?: string (comma-separated management group ids, the Management group scope), result_truncated?: bool (default true: the first 1000 records, as Desktop's connector; false: every page)}: the query run once through the Azure Resource Graph connector (Resource Graph's REST API on Azure Resource Manager, HTTPS unless BICRAFT_RESOURCE_GRAPH_ENCRYPT=0), one item `Query` with its `columns`, its `m` AzureResourceGraph.Query(query, scope, subscriptions, management groups, [resultTruncated = false]), with the token of source.sign_in or source.credentials {kind: resourcegraph} (else BICRAFT_RESOURCE_GRAPH_TOKEN); preview and load with allow_connectors [\"resourcegraph\"]. kind costmanagement {scope: Enrollment Number | Manually Input Scope (Billing Profile Id is refused: its REST path also names the billing account), scope_value: string (an enrollment number, or /providers/Microsoft.Billing/billingAccounts/{id}[/billingProfiles/{id}]), months: number (0 to 120: the current month and the ones before it; 0 reads start_date and end_date), start_date?, end_date?: YYYY-MM-DD}: the Azure Cost Management tables Learn lists for the scope's level (billing account or billing profile) whose REST call is documented, each `m` AzureCostManagement.Tables(scope, value, months[, [startDate, endDate]]){[Key=…]}[Data] with its `key` and `columns`; nothing is read (docs/formats/cost-management.md). The tables read Microsoft.Consumption's lists on Azure Resource Manager with the Azure Resource Graph token (source.sign_in or source.credentials {kind: resourcegraph}); preview and load with allow_connectors [\"costmanagement\"]. kind activedirectory {domain: string (the forest root domain, contoso.com, or host:port; LDAPS on port 636 unless BICRAFT_ACTIVEDIRECTORY_SECURITY=starttls)}: each domain of the forest (from its partitions), then the domain's object categories (from the schema; name domain.category), through the Active Directory connector, each `m` ActiveDirectory.Domains(domain){[Name = d]}[Data]{[Name = category]}[Data] (distinguishedName, objectClass and an Attributes record per object), with the user name and password of source.credentials {kind: activedirectory} (else BICRAFT_ACTIVEDIRECTORY_USER / _PASSWORD), sent only over TLS; preview and load with allow_connectors [\"activedirectory\"]. kind exasol {server: string (host, host list or range, :port; default port 8563; host/FINGERPRINT pins the certificate), encrypted?: bool (default true)}: the schemas, then each schema's tables and views, through the Exasol connector, each `m` an Exasol.Database(server, \"Yes\" | \"No\") query navigated by Name and Kind (Schema, then Table or View), with the credentials of source.credentials {kind: exasol} (else BICRAFT_EXASOL_USER / _PASSWORD); preview and load with allow_connectors [\"exasol\"]. kind netezza {server: string (host[:port]; default port 5480), database: string}: the tables and views of an IBM Netezza database, flat (name SCHEMA.ITEM), through the IBM Netezza connector, each `m` a Netezza.Database(server, database) query navigated by Schema and Item, with the credentials of source.credentials {kind: netezza} (else BICRAFT_NETEZZA_USER / _PASSWORD); preview and load with allow_connectors [\"netezza\"]. kind azurestorage {account: string (an Azure Storage account: its name or Blob URL), container?: string, service?: blob (default) | hdinsight | table} or {url: string (a Data Lake folder, https://<account>.dfs.core.windows.net/<filesystem>[/<folder>])}: through the Azure Blob Storage and Data Lake Storage Gen2 connector, an account's containers (kind Folder, each `m` AzureStorage.Blobs(account){[Name]}[Data] with its loadable columns; HdInsight.Containers(account) for service hdinsight, Azure HDInsight (HDFS)); with `container`, or for a Data Lake `url`, the files as a folder's (kind Folder: the file list's loadable columns; kind Combined: its CSV files appended; HdInsight.Files(account, container) for service hdinsight); service table {account}: the account's tables (Azure Table Storage; kind Table, each `m` AzureStorage.Tables(account){[Name]}[Data]: PartitionKey, RowKey, Timestamp and Content, a record of the other properties), with the credential of source.credentials or source.sign_in {kind: azurestorage} (else BICRAFT_AZURE_STORAGE_KEY / _TOKEN); preview and load with allow_connectors [\"azurestorage\"]. kind bigquery {project?: string (one project alone), billing_project?: string}: the tables and views of each dataset of each project the token lists (name project.dataset.table) through the Google BigQuery connector (the BigQuery REST API v2), each `m` GoogleBigQuery.Database([BillingProject]?) then Source{[Name]}[Data], project{[Name, Kind=\"Schema\"]}[Data] and dataset{[Name, Kind=\"Table\" or \"View\"]}[Data], with the token of source.credentials {kind: bigquery} (else BICRAFT_BIGQUERY_TOKEN); preview and load with allow_connectors [\"bigquery\"]. kind bigquery_entra {billing_project: string, project?: string, audience?: string (the Google workforce pool provider's audience, //iam.googleapis.com/...; default powerquery-<tenant id>/providers/azuread), use_storage_api?: bool, connection_timeout?: int, command_timeout?: int (seconds, 1 to 86400; Learn's advanced options)}: the same, each `m` GoogleBigQueryAad.Database(billing_project[, [BYOID_AudienceUri, UseStorageApi, ConnectionTimeout, CommandTimeout]]) (Google BigQuery signed in with Microsoft Entra ID: the Entra token of source.credentials {kind: bigquery, server: GoogleBigQueryAad} or source.sign_in {kind: bigquery, scope}, exchanged for a Google token at Google's Security Token Service); preview and load with allow_connectors [\"bigquery\"]. kind salesforce {url?: string (the login URL: https://login.salesforce.com by default, https://test.salesforce.com for a sandbox, or a My Domain URL), reports?: bool (default false: Salesforce Objects; true: Salesforce Reports), api_version?: string (default 29.0, as Learn documents)}: the org's queryable objects by API name, or its reports by name, through the Salesforce connector (Salesforce's REST API), each `m` Salesforce.Data(url[, [ApiVersion]]) or Salesforce.Reports(…) then Source{[Name]}[Data], with the access token of source.sign_in or source.credentials {kind: salesforce} (else BICRAFT_SALESFORCE_TOKEN); preview and load with allow_connectors [\"salesforce\"]. kind starburst {server: string (host or host:port), port?: int (default: the server text's, else 443), catalog?: string}: the tables and views of each schema of each catalog (of `catalog` alone when given; name catalog.schema.table) through the Starburst connector (Trino's HTTP client protocol, HTTPS unless BICRAFT_STARBURST_ENCRYPT=0), each `m` StarburstPresto.Contents(host, port[, [Catalog]]) navigated by Name and Kind (Database for the catalog, Schema, then Table or View), with the credentials of source.credentials {kind: starburst} (else BICRAFT_STARBURST_USER / _PASSWORD); preview and load with allow_connectors [\"starburst\"]. kind starburst_entra: the same parameters, each `m` StarburstAad.Contents(host, port[, [Catalog]]) (Starburst secured by Microsoft Entra ID), signed in with the host's access token (source.credentials {kind: starburst, authentication: token}, else source.sign_in {kind: starburst}), else its user name and password. kind opensearch {server: string (a host, or a URL whose host is kept), port?: int (default 9200), use_ssl?: bool (default true)}: the cluster's indexes, one flat list (Kind Table), through the OpenSearch connector (the SQL plugin's REST API, JDBC answers paged with cursors), each `m` OpenSearchProject.Contents(server, port, use_ssl){[Name, Kind=\"Table\"]}[Data]; signed in with the credential of source.credentials {kind: opensearch} (anonymous, basic or aws_sigv4; else BICRAFT_OPENSEARCH_*, else anonymous); preview and load with allow_connectors [\"opensearch\"]. kind amazon_opensearch: the same parameters (port default 443), each `m` AmazonOpenSearchService.Contents(server, port, use_ssl). kind elasticsearch {url: string (https://host[:port] or http://…, an optional path every request goes under), key_column?: string (Learn's keyColumnName: the column, first, that holds each document's identifier, read through the search API; empty: none)}: the cluster's indexes, one flat list (Kind Table), through the Elasticsearch connector (the SQL REST API, JSON answers paged with cursors), each `m` ElasticSearch.Database(url) (ElasticSearch.Database(url, key_column) with a key column){[Name, Kind=\"Table\"]}[Data]; signed in with the credential of source.credentials {kind: elasticsearch} (anonymous or basic; else BICRAFT_ELASTICSEARCH_USER / _PASSWORD, else anonymous); preview and load with allow_connectors [\"elasticsearch\"]. kind atscale {server: string (the https:// URL of AtScale's XMLA endpoint, https://<host>:10502/xmla/<organization>)}: the cubes and perspectives of each catalog (an AtScale project), named catalog.view, Kind Cube or Perspective, each `m` AtScale.Cubes(server){[Name, Kind=\"Database\"]}[Data]{[Id]}[Data]{[Id]}[Data], an `error` (a cube loads once Cube.Transform adds its dimensions and measures) and its `view` {database, cube, view}; signed in with the credential of source.credentials {kind: atscale}; preview and load with allow_connectors [\"atscale\"]. kind analysisservices {server: string (the https:// URL of msmdpump.dll), database?: string (one database; default every database)}: the cubes and perspectives of each database, named database.view, Kind Cube or Perspective, each `m` AnalysisServices.Databases(server){[Name, Kind=\"Database\"]}[Data]{[Id]}[Data]{[Id]}[Data] (AnalysisServices.Database(server, database){[Id]}[Data]{[Id]}[Data] with a database), an `error` (a cube loads once Cube.Transform adds its dimensions and measures) and its `view`; signed in with the credential of source.credentials {kind: analysisservices} or source.sign_in {kind: analysisservices}; preview and load with allow_connectors [\"analysisservices\"]. Both kinds also take view?: {database: string (the database or AtScale catalog), cube: string, view?: string (the cube itself by default, or one of its perspectives)} and fields?: [string] (with view: the unique names of levels and measures, at most 256), answering one cube's view instead of the list: {kind, server, view {database, cube, view, kind}, dimensions [{name, caption, hierarchies [{name, caption, levels [{name, caption}]}]}], measures [{name, caption, folder}], fields, m, error, allow_connectors}, its `m` the view's query then #\"Added Items\" = Cube.Transform(view, {{Cube.AddAndExpandDimensionColumn, dimension, {levels}, {\"Dimension.Level\" names}}, {Cube.AddMeasureColumn, caption, measure}…}) in the cube's order (no field: the view alone, with its `error`); two levels of one hierarchy are written and refused when the query runs. kind spark {server: string (host:port, default port 10000; for protocol http a URL http[s]://host[:port][/path], default path /cliservice), protocol?: standard (default) | http, hierarchical?: bool (false when left out)}: the tables and views (name schema.table, the table alone in default) through the Spark connector, each `m` an ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, HierarchicalNavigation=null, Implementation=null]){[Schema, Item]}[Data] query, as Desktop writes it; with hierarchical, Desktop's view by database (name database.table): HierarchicalNavigation=true and {[Name, Kind=\"Schema\"]}[Data]{[Name, Kind]}[Data] steps; with the credentials of source.credentials {kind: spark} (else BICRAFT_SPARK_USER / _PASSWORD); preview and load with allow_connectors [\"spark\"]. kind impala {server: string (host:port, default port 21050)}: the tables and views of each database (name database.table) through the Impala connector, each `m` an Impala.Database(server, [Implementation=null, ConnectionTimeout=null, CommandTimeout=null]) {[Name, Kind=\"Schema\"]}[Data]{[Name, Kind]}[Data] query, as Desktop writes it, with the credentials of source.credentials {kind: impala} (else BICRAFT_IMPALA_USER / _PASSWORD); preview and load with allow_connectors [\"impala\"]. kind hivellap {server: string (host:port, default port 10500; for protocol http a URL http[s]://host[:port][/path], default port 10501 and path /cliservice), database: string, protocol?: standard (default) | http}: the tables and views of that database through the Hive LLAP connector, each `m` an ApacheHiveLLAP.Database(server, database, HiveProtocol.Standard | HiveProtocol.HTTP) {[Name, Kind]}[Data] query (the Thrift transport constants, 1 and 2), with the credentials of source.credentials {kind: hivellap} (else BICRAFT_HIVELLAP_USER / _PASSWORD); preview and load with allow_connectors [\"hivellap\"]. kind azurehivellap {server: string (an Azure HDInsight cluster host or URL; HTTPS, default port 443 and path /hive2), database: string}: the same through AzureHiveLLAP.Database(server, database) (kind azurehivellap, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD, allow_connectors [\"azurehivellap\"]). kind snowflake {server: string (the account host, <account>.snowflakecomputing.com), warehouse: string, role?: string, database?: string (only that database; default every one)}: the tables and views (kind Table, View; name database.schema.table; INFORMATION_SCHEMA left out) through the Snowflake connector, each `m` the navigation query Desktop writes: Snowflake.Databases(server, warehouse, [Role, Implementation=\"2.0\"]) then {[Name, Kind=\"Database\"]}[Data], {[Name, Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\" or \"View\"]}[Data] steps, with the token of source.credentials {kind: snowflake} (else BICRAFT_SNOWFLAKE_TOKEN / _FILE); at most 200 listings (truncated says when it stopped); preview and load with allow_connectors [\"snowflake\"]. Returns {kind, server, warehouse, role?, database?, items, truncated, allow_connectors}. kind databricks {server: string (the workspace host), http_path: string (/sql/1.0/warehouses/<id>), database?: string (only that catalog)}: the same over the catalogs, schemas and tables through the Databricks connector, each `m` a DatabricksMultiCloud.Catalogs(server, http_path, [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null]) navigation query (Databricks.Catalogs for an *.azuredatabricks.net host), with the token of source.credentials {kind: databricks} (else BICRAFT_DATABRICKS_TOKEN); allow_connectors [\"databricks\"]. Returns {kind, server, http_path, database?, items, truncated, allow_connectors}. kind web {url: string (http or https), delimiter?, encoding?, culture?, detect_types?}: the resource read once through the Web connector (with the credential source.credentials {kind: web} holds for the URL, else anonymously): a JSON document lists as a JSON file does (Json.Document(Web.Contents(url))), other text as a text file (Csv.Document(Web.Contents(url), …)); an HTML page as its tables that have rows (kind Table, named by caption, else Table n: Web.Page(Web.Contents(url)){n}[Data]); a ZIP archive as kind zip lists one (its items' queries over Web.Contents(url)), a file compressed with gzip as the one in it; an XML document is refused. kind odata {url: string (a service root, or an entity set)}: the service's entity sets (kind Table) through the OData connector, each `m` an OData.Feed(url, null, [Implementation=\"2.0\"]){[Name, Signature=\"table\"]}[Data] query. kind sharepoint_folder {url: string (a site's root address)}: the site's files through the SharePoint connector, as a folder's (kind Folder: SharePoint.Files(url, [ApiVersion = 15]) with its loadable columns; kind Combined: its CSV files appended; then the items of its first ZIP archives, as kind zip lists them). kind sharepoint_list {url}: the site's lists (kind Table, named by title), each `m` a SharePoint.Tables(url, [Implementation = \"2.0\", ViewMode = \"All\"]){[Id = …]}[Items] query. kind hdfs {url: string (a Hadoop name node's WebHDFS address and a folder, http[s]://host:port/folder)}: the folder's files and its subfolders' through the HDFS connector, as a folder's (kind Folder: Hdfs.Files(url) with its loadable columns; kind Combined: its CSV files appended), anonymously or with the credential source.credentials {kind: web} holds for the URL. kind googlesheets {url: string (a Google Sheets spreadsheet, https://docs.google.com/spreadsheets/d/<id>/…; other URLs are refused)}: the spreadsheet's sheets through the Google Sheets connector (exported as a workbook by the Google Drive API, at most 10 MB), listed as an Excel workbook's are (kind Sheet), each `m` GoogleSheets.Contents(url){[Item, Kind=\"Sheet\"]}[Data] with its headers promoted and types detected, with the token of source.credentials {kind: googlesheets} (else BICRAFT_GOOGLE_SHEETS_TOKEN). These open network connections to the URL, so they are refused to readers and in server mode unless the server allows network access; preview and load with allow_connectors [\"web\"], [\"odata\"], [\"sharepoint\"], [\"hdfs\"] or [\"googlesheets\"]. Returns {kind, url, items, truncated, allow_connectors}. kind odbc {connection_string: string (driver={…};server=…;database=…, without a user name or password), query?: string (a SQL statement)}: the tables and views of the database a connection string reaches through a driver BIcraft stands in for (Microsoft's ODBC drivers for SQL Server, psqlODBC, MySQL Connector/ODBC, MariaDB's, Snowflake's, ClickHouse's, the Databricks and Spark drivers, IBM's Db2 and Informix drivers, the Impala and Hive drivers, Exasol's, Vertica's, SAP HANA's: docs/formats/odbc.md), listed by that connector, each `m` an Odbc.DataSource(connection_string){[Schema, Item]}[Data] query, or one {[Name, Kind]}[Data] step per level where the connector's node is a tree, the item named by its path (with `query`: one item Query1, Odbc.Query(connection_string, query)), with that connector's credentials (source.credentials with the returned `credentials` {kind, server}); a DSN, another driver, a credential in the string or a SQLite or DuckDB file (kind sqlite, duckdb) is refused; preview and load with allow_connectors [kind]. Returns {kind, connection_string, credentials, database, items, truncated, allow_connectors}. kind python | r {script: string, allow_connectors: [\"python\"] or [\"r\"] (required: the script runs in the user's own interpreter, docs/formats/scripts.md)}: the data frames the script leaves (kind Table), each `m` Python.Execute(script) or R.Execute(script) then Source{[Name=name]}[Value]; refused without that allowance, to readers and in server mode; preview and load with the same allow_connectors. Returns {kind, items, truncated, allow_connectors}. kind oledb {connection_string: string (Provider=…;Data Source=…;Initial Catalog=…, without a user name or password), query?: string (a SQL statement)}: the same through an OLE DB provider BIcraft stands in for (MSOLEDBSQL, SQLOLEDB and SQLNCLI as the SQL Server connector, MSDASQL as the ODBC mapping: docs/formats/oledb.md), each `m` an OleDb.DataSource(connection_string) query (a SQL Server database's schemas, then their tables) or OleDb.Query; another provider, a credential, an Access file (kind access) or an Analysis Services endpoint is refused; same answer with kind oledb. kind googleanalytics {property?: string (a Google Analytics 4 property number), dimensions?: [string], measures?: [string] (API names, as the property's fields list them)}: through the Google Analytics connector (Google's Analytics Admin and Data APIs) with the token of source.credentials {kind: googleanalytics} (else BICRAFT_GOOGLE_ANALYTICS_TOKEN); without `property`, the properties of every account the token reaches (kind Cube, each with its `account`, `property` and an `error` saying to choose its fields); with it, `fields` (the property's dimensions and measures: {id, name, folder, kind: Dimension | Measure, type?}) and as items one query per field (a one-column report), or with `dimensions` or `measures` the one query of that view (kind Table: GoogleAnalytics.Accounts([Implementation=\"2.0\"]), the account and property by Id, then Cube.Transform with Cube.AddAndExpandDimensionColumn and Cube.AddMeasureColumn); preview and load with allow_connectors [\"googleanalytics\"]. Returns {kind, server (GoogleAnalytics), items, truncated, allow_connectors, property?, account?, fields?}. kind smartsheet {region?: US | EU (default US), within?: [string] (the ids from the root to a workspace or folder, as an item's `within` gives them; sheets or reports first for the root's two folders)}: through the Smartsheet connector (Smartsheet's REST API, the region's host) with the token of source.credentials {kind: smartsheet} (else BICRAFT_SMARTSHEET_TOKEN); without `within`, the workspaces (kind Workspace, each with its `within`) then every sheet (Sheets › name) and every report (Reports › name); with it, that workspace's or folder's folders, sheets and reports; a sheet or report has its `m` (SmartsheetGlobal.Contents(region), then each level by Id: docs/formats/smartsheet.md); preview and load with allow_connectors [\"smartsheet\"]. Returns {kind, server (Smartsheet), region, within, items, truncated, allow_connectors}. kind pbids (the default for a .pbids path) {path, connection?: number (1-based, default 1)}: the Navigator of the data source file's connection, as opening it in Desktop leads to: a local file or folder (a relative path from the .pbids file's folder) is listed as above, with `pbids`: {path, connection, connections: [{connection, protocol, navigate?, network?, reason?}], protocol}; a database or a URL is not contacted: the answer is {kind: pbids, path, pbids, navigate (the source.navigate params that list it), items: [], truncated, connect}; a protocol without a Navigator (analysis-services, a server without a database, another file type) is an error",
         at: At::Ribbon { tab: Tab::Home, group: "Data" },
         button: "Get data",
         icon: "table",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["excel", "csv", "json", "xml", "parquet", "access", "sqlite", "duckdb", "pdf", "folder", "sqlserver", "postgresql", "mysql", "mariadb", "vertica", "datavirtuality", "azure_postgresql", "azure_mysql", "dataverse", "amazon_redshift", "azure_horizondb", "singlestore", "db2", "informix", "saphana", "clickhouse", "kusto", "azurestorage", "cosmosdb", "resourcegraph", "costmanagement", "synapse_workspace", "activedirectory", "amazons3", "amazonathena", "deltasharing", "fhir", "exasol", "netezza", "oracle", "bigquery", "bigquery_entra", "salesforce", "starburst", "opensearch", "amazon_opensearch", "elasticsearch", "analysisservices", "atscale", "spark", "impala", "hivellap", "azurehivellap", "snowflake", "databricks", "web", "odata", "sharepoint_folder", "sharepoint_list", "hdfs", "googlesheets", "odbc", "oledb", "googleanalytics", "smartsheet", "python", "r", "pbids"]), required: false, default: None }, Param { name: "delimiter", kind: Kind::Text, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "detect_types", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "server", kind: Kind::Text, required: false, default: None }, Param { name: "database", kind: Kind::Text, required: false, default: None }, Param { name: "query", kind: Kind::Text, required: false, default: None }, Param { name: "url", kind: Kind::Text, required: false, default: None }, Param { name: "connection", kind: Kind::Integer, required: false, default: None }, Param { name: "warehouse", kind: Kind::Text, required: false, default: None }, Param { name: "role", kind: Kind::Text, required: false, default: None }, Param { name: "http_path", kind: Kind::Text, required: false, default: None }, Param { name: "protocol", kind: Kind::Enum(&["standard", "http"]), required: false, default: None }, Param { name: "port", kind: Kind::Integer, required: false, default: None }, Param { name: "catalog", kind: Kind::Text, required: false, default: None }, Param { name: "dsn", kind: Kind::Text, required: false, default: None }, Param { name: "encrypted", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "use_ssl", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "project", kind: Kind::Text, required: false, default: None }, Param { name: "billing_project", kind: Kind::Text, required: false, default: None }, Param { name: "audience", kind: Kind::Text, required: false, default: None }, Param { name: "use_storage_api", kind: Kind::Bool, required: false, default: None }, Param { name: "connection_timeout", kind: Kind::Integer, required: false, default: None }, Param { name: "command_timeout", kind: Kind::Integer, required: false, default: None }, Param { name: "account", kind: Kind::Text, required: false, default: None }, Param { name: "container", kind: Kind::Text, required: false, default: None }, Param { name: "service", kind: Kind::Enum(&["blob", "table", "hdinsight"]), required: false, default: None }, Param { name: "reports", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "api_version", kind: Kind::Text, required: false, default: None }, Param { name: "connection_string", kind: Kind::Text, required: false, default: None }, Param { name: "scope", kind: Kind::Enum(&["Tenant", "Subscription", "Management group", "Enrollment Number", "Manually Input Scope", "Billing Profile Id"]), required: false, default: None }, Param { name: "subscriptions", kind: Kind::Text, required: false, default: None }, Param { name: "management_groups", kind: Kind::Text, required: false, default: None }, Param { name: "result_truncated", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "workspace", kind: Kind::Text, required: false, default: None }, Param { name: "pool", kind: Kind::Text, required: false, default: None }, Param { name: "scope_value", kind: Kind::Text, required: false, default: None }, Param { name: "months", kind: Kind::Integer, required: false, default: None }, Param { name: "start_date", kind: Kind::Text, required: false, default: None }, Param { name: "end_date", kind: Kind::Text, required: false, default: None }, Param { name: "property", kind: Kind::Text, required: false, default: None }, Param { name: "dimensions", kind: Kind::List, required: false, default: None }, Param { name: "measures", kind: Kind::List, required: false, default: None }, Param { name: "region", kind: Kind::Enum(&["US", "EU"]), required: false, default: None }, Param { name: "within", kind: Kind::List, required: false, default: None }, Param { name: "script", kind: Kind::Text, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "domain", kind: Kind::Text, required: false, default: None }, Param { name: "share", kind: Kind::Text, required: false, default: None }, Param { name: "search_query", kind: Kind::Text, required: false, default: None }, Param { name: "key_column", kind: Kind::Text, required: false, default: None }],
+        form: &[Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["excel", "csv", "json", "xml", "parquet", "access", "sqlite", "duckdb", "pdf", "zip", "folder", "sqlserver", "postgresql", "mysql", "mariadb", "vertica", "datavirtuality", "azure_postgresql", "azure_mysql", "dataverse", "amazon_redshift", "azure_horizondb", "singlestore", "db2", "informix", "saphana", "clickhouse", "kusto", "azurestorage", "cosmosdb", "resourcegraph", "costmanagement", "synapse_workspace", "activedirectory", "amazons3", "amazonathena", "deltasharing", "fhir", "exasol", "netezza", "oracle", "bigquery", "bigquery_entra", "salesforce", "starburst", "opensearch", "amazon_opensearch", "elasticsearch", "analysisservices", "atscale", "spark", "impala", "hivellap", "azurehivellap", "snowflake", "databricks", "web", "odata", "sharepoint_folder", "sharepoint_list", "hdfs", "googlesheets", "odbc", "oledb", "googleanalytics", "smartsheet", "python", "r", "pbids"]), required: false, default: None }, Param { name: "delimiter", kind: Kind::Text, required: false, default: None }, Param { name: "encoding", kind: Kind::Text, required: false, default: None }, Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "detect_types", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "server", kind: Kind::Text, required: false, default: None }, Param { name: "database", kind: Kind::Text, required: false, default: None }, Param { name: "query", kind: Kind::Text, required: false, default: None }, Param { name: "url", kind: Kind::Text, required: false, default: None }, Param { name: "connection", kind: Kind::Integer, required: false, default: None }, Param { name: "warehouse", kind: Kind::Text, required: false, default: None }, Param { name: "role", kind: Kind::Text, required: false, default: None }, Param { name: "http_path", kind: Kind::Text, required: false, default: None }, Param { name: "protocol", kind: Kind::Enum(&["standard", "http"]), required: false, default: None }, Param { name: "hierarchical", kind: Kind::Bool, required: false, default: None }, Param { name: "port", kind: Kind::Integer, required: false, default: None }, Param { name: "catalog", kind: Kind::Text, required: false, default: None }, Param { name: "dsn", kind: Kind::Text, required: false, default: None }, Param { name: "encrypted", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "use_ssl", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "project", kind: Kind::Text, required: false, default: None }, Param { name: "billing_project", kind: Kind::Text, required: false, default: None }, Param { name: "audience", kind: Kind::Text, required: false, default: None }, Param { name: "use_storage_api", kind: Kind::Bool, required: false, default: None }, Param { name: "connection_timeout", kind: Kind::Integer, required: false, default: None }, Param { name: "command_timeout", kind: Kind::Integer, required: false, default: None }, Param { name: "account", kind: Kind::Text, required: false, default: None }, Param { name: "container", kind: Kind::Text, required: false, default: None }, Param { name: "service", kind: Kind::Enum(&["blob", "table", "hdinsight"]), required: false, default: None }, Param { name: "reports", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "api_version", kind: Kind::Text, required: false, default: None }, Param { name: "connection_string", kind: Kind::Text, required: false, default: None }, Param { name: "scope", kind: Kind::Enum(&["Tenant", "Subscription", "Management group", "Enrollment Number", "Manually Input Scope", "Billing Profile Id"]), required: false, default: None }, Param { name: "subscriptions", kind: Kind::Text, required: false, default: None }, Param { name: "management_groups", kind: Kind::Text, required: false, default: None }, Param { name: "result_truncated", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "workspace", kind: Kind::Text, required: false, default: None }, Param { name: "pool", kind: Kind::Text, required: false, default: None }, Param { name: "scope_value", kind: Kind::Text, required: false, default: None }, Param { name: "months", kind: Kind::Integer, required: false, default: None }, Param { name: "start_date", kind: Kind::Text, required: false, default: None }, Param { name: "end_date", kind: Kind::Text, required: false, default: None }, Param { name: "property", kind: Kind::Text, required: false, default: None }, Param { name: "dimensions", kind: Kind::List, required: false, default: None }, Param { name: "measures", kind: Kind::List, required: false, default: None }, Param { name: "region", kind: Kind::Enum(&["US", "EU"]), required: false, default: None }, Param { name: "within", kind: Kind::List, required: false, default: None }, Param { name: "script", kind: Kind::Text, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "domain", kind: Kind::Text, required: false, default: None }, Param { name: "share", kind: Kind::Text, required: false, default: None }, Param { name: "search_query", kind: Kind::Text, required: false, default: None }, Param { name: "key_column", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "source.credentials",
@@ -1036,6 +1212,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "kind", kind: Kind::Enum(&["sqlserver", "postgresql", "mysql", "mariadb", "vertica", "datavirtuality", "db2", "informix", "saphana", "clickhouse", "kusto", "analysisservices", "atscale", "azurestorage", "cosmosdb", "resourcegraph", "activedirectory", "amazons3", "amazonathena", "deltasharing", "fhir", "exasol", "netezza", "oracle", "bigquery", "googlesheets", "googleanalytics", "smartsheet", "salesforce", "starburst", "opensearch", "elasticsearch", "spark", "impala", "hivellap", "azurehivellap", "snowflake", "databricks", "web", "odata", "sharepoint"]), required: false, default: None }, Param { name: "server", kind: Kind::Text, required: false, default: None }, Param { name: "account", kind: Kind::Text, required: false, default: None }, Param { name: "url", kind: Kind::Text, required: false, default: None }, Param { name: "domain", kind: Kind::Text, required: false, default: None }, Param { name: "authentication", kind: Kind::Enum(&["sql", "database", "alternate", "anonymous", "basic", "key", "bearer", "windows", "token", "sas", "aws_sigv4"]), required: false, default: None }, Param { name: "user", kind: Kind::Text, required: false, default: None }, Param { name: "password", kind: Kind::Text, required: false, default: None }, Param { name: "key", kind: Kind::Text, required: false, default: None }, Param { name: "header", kind: Kind::Text, required: false, default: None }, Param { name: "token", kind: Kind::Text, required: false, default: None }, Param { name: "access_key_id", kind: Kind::Text, required: false, default: None }, Param { name: "secret_access_key", kind: Kind::Text, required: false, default: None }, Param { name: "session_token", kind: Kind::Text, required: false, default: None }, Param { name: "dsn", kind: Kind::Text, required: false, default: None }, Param { name: "region", kind: Kind::Text, required: false, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "source.sign_in",
@@ -1048,6 +1225,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "kind", kind: Kind::Enum(&["sqlserver", "kusto", "analysisservices", "azurestorage", "resourcegraph", "salesforce", "starburst", "bigquery", "fhir", "web", "odata", "sharepoint"]), required: false, default: None }, Param { name: "server", kind: Kind::Text, required: false, default: None }, Param { name: "account", kind: Kind::Text, required: false, default: None }, Param { name: "url", kind: Kind::Text, required: false, default: None }, Param { name: "flow", kind: Kind::Enum(&["browser", "device"]), required: false, default: None }, Param { name: "client_id", kind: Kind::Text, required: false, default: None }, Param { name: "tenant", kind: Kind::Text, required: false, default: None }, Param { name: "authority", kind: Kind::Text, required: false, default: None }, Param { name: "scope", kind: Kind::Text, required: false, default: None }, Param { name: "remember", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "wait", kind: Kind::Number, required: false, default: None }, Param { name: "redirect_port", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "source.sign_out",
@@ -1060,6 +1238,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "kind", kind: Kind::Enum(&["sqlserver", "kusto", "analysisservices", "azurestorage", "resourcegraph", "salesforce", "starburst", "bigquery", "fhir", "web", "odata", "sharepoint"]), required: false, default: None }, Param { name: "server", kind: Kind::Text, required: false, default: None }, Param { name: "account", kind: Kind::Text, required: false, default: None }, Param { name: "url", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
+    },
+    Cmd {
+        id: "source.proxy",
+        label: "Proxy of the network: the one web requests go through, and its user name and password",
+        params: "{mode?: environment (what HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY say) | none (no proxy) | address (the default with `address`), address?: string (http://host:port, or https:// for a proxy spoken to over TLS; without a user or password), except?: string (the hosts reached without the proxy, separated by commas, as in NO_PROXY: example.com with what is below it, 10.0.0.0/8, *), user?: string, password?: string (left out, the one this user has on this proxy stays), remember?: bool (default true: kept in the user's credential store for the next sessions and the command line)}; without parameters, only reads. For every connector over HTTP, web page, storage and sign-in, in this program from now on; a database's own protocol does not go through a proxy, nor this machine's own addresses. Returns {mode, proxies: [{address, named_by, user, password_set}], except, remembered, kept_in, problem}, never the password. Not available in server mode: its operator's (bicraft-cli serve --proxy)",
+        at: At::Palette,
+        button: "Network proxy",
+        icon: "lock",
+        shortcut: None,
+        needs: &[],
+        form: &[Param { name: "mode", kind: Kind::Enum(&["environment", "none", "address"]), required: false, default: None }, Param { name: "address", kind: Kind::Text, required: false, default: None }, Param { name: "except", kind: Kind::Text, required: false, default: None }, Param { name: "user", kind: Kind::Text, required: false, default: None }, Param { name: "password", kind: Kind::Text, required: false, default: None }, Param { name: "remember", kind: Kind::Bool, required: false, default: Some("true") }],
+        effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "source.privacy",
@@ -1072,6 +1264,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "source", kind: Kind::Text, required: true, default: None }, Param { name: "level", kind: Kind::Enum(&["none", "public", "organizational", "private"]), required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["web", "odata", "sharepoint", "sqlserver", "postgresql", "mysql", "mariadb", "vertica", "datavirtuality", "db2", "informix", "saphana", "clickhouse", "kusto", "analysisservices", "atscale", "azurestorage", "cosmosdb", "resourcegraph", "costmanagement", "synapse", "activedirectory", "amazons3", "amazonathena", "deltasharing", "fhir", "exasol", "netezza", "oracle", "bigquery", "googlesheets", "googleanalytics", "smartsheet", "salesforce", "starburst", "opensearch", "elasticsearch", "spark", "impala", "hivellap", "azurehivellap", "snowflake", "databricks", "file"]), required: false, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "source.firewall",
@@ -1084,11 +1277,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "ignore_privacy_levels", kind: Kind::Bool, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "source.settings",
         label: "Data source settings: the model's data sources with their credential kind and your privacy level",
-        params: "{}: the data sources the model's Power Query (M) names with a literal (URLs of Web.Contents, OData.Feed and SharePoint.*, SQL Server servers, file and folder paths; as sources.list finds them), the sources this session holds a credential, sign-in or privacy level for and                  those the user set a privacy level for. Returns {sources: [{kind: web|sqlserver|file,                  source, key (normalized), functions, credential:                  anonymous|basic|key|bearer|database|windows|organizational|null (the kind only, never the                  secret), sign_in?: {state: pending|signed_in|failed, flow: browser|device|remembered,                  remember, account?, authorize_url?, user_code?, verification_uri?, message?, expires_in?,                  error?, not_remembered?} (an organizational account's sign-in, source.sign_in), privacy:                  none|public|organizational|private|null (its own level), applies: the level the firewall                  uses (its own, else that of a URL or folder above it) | null, applies_from: that URL or                  folder | null}], firewall: bool (whether the privacy firewall runs), ignore_privacy_levels: bool (the file's option, source.firewall, confirmed by the user in this session), file_ignores_privacy_levels: bool (the file asks to ignore the levels), note?: what to do when the file asks and the user has not confirmed it}. Read-only",
+        params: "{}: the data sources the model's Power Query (M) names with a literal (URLs of Web.Contents, OData.Feed and SharePoint.*, SQL Server servers, file and folder paths; as sources.list finds them), the sources this session holds a credential, sign-in or privacy level for and those the user set a privacy level for. Returns {sources: [{kind: web|sqlserver|file, source, key (normalized), functions, credential: anonymous|basic|key|bearer|database|windows|organizational|null (the kind only, never the secret), sign_in?: {state: pending|signed_in|failed, flow: browser|device|remembered, remember, account?, authorize_url?, user_code?, verification_uri?, message?, expires_in?, error?, not_remembered?} (an organizational account's sign-in, source.sign_in), privacy: none|public|organizational|private|null (its own level), applies: the level the firewall uses (its own, else that of a URL or folder above it) | null, applies_from: that URL or folder | null}], firewall: bool (whether the privacy firewall runs), ignore_privacy_levels: bool (the file's option, source.firewall, confirmed by the user in this session), file_ignores_privacy_levels: bool (the file asks to ignore the levels), note?: what to do when the file asks and the user has not confirmed it}. Read-only",
         at: At::Ribbon { tab: Tab::Home, group: "Queries" },
         button: "Data source settings",
         icon: "lock",
@@ -1096,6 +1290,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "source.load",
@@ -1108,11 +1303,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "tables", kind: Kind::Json, required: true, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.enter_data",
         label: "Enter data: a table typed in as a grid of typed columns, stored as Power BI Desktop's Enter data query",
-        params: "{name, columns: [string | {name, type?: auto|text|whole|number|fixed|date|datetime|logical}] (auto, the default: detected from the cells as Power Query does), rows: [[text | number | true/false | null]] (shorter rows end in nulls; an empty text is a null outside text columns), culture?: string (how the texts are written, e.g. fr-FR; default the model's query culture), replace?: bool (give an existing table these rows, Edit data), hidden?: bool, description?}: the rows become the compressed JSON of Desktop's Enter data query (Table.FromRows(Json.Document(Binary.Decompress(…)))) and one Table.TransformColumnTypes step, each cell written as the model's query culture reads it back; checked to load the values typed in. One edit (one edit.undo step). At most 1,000 columns and 1,000,000 cells. Returns table.import's answer with {types: [{name, type}], culture}",
+        params: "{name, columns: [string | {name, type?: auto|text|whole|number|fixed|percentage|date|datetime|logical}] (auto, the default: detected from the cells as Power Query does), rows: [[text | number | true/false | null]] (shorter rows end in nulls; an empty text is a null outside text columns), culture?: string (how the texts are written, e.g. fr-FR; default the model's query culture), replace?: bool (give an existing table these rows, Edit data), hidden?: bool, description?}: the rows become the compressed JSON of Desktop's Enter data query (Table.FromRows(Json.Document(Binary.Decompress(…)))) and one Table.TransformColumnTypes step, each cell written as the model's query culture reads it back; checked to load the values typed in. One edit (one edit.undo step). At most 1,000 columns and 1,000,000 cells. Returns table.import's answer with {types: [{name, type}], culture}",
         at: At::Ribbon { tab: Tab::Home, group: "Data" },
         button: "Enter data",
         icon: "grid",
@@ -1120,6 +1316,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "columns", kind: Kind::Json, required: true, default: None }, Param { name: "rows", kind: Kind::Json, required: false, default: None }, Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "replace", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "description", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.entered_data",
@@ -1132,6 +1329,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "table.import",
@@ -1144,6 +1342,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "csv", kind: Kind::PathOrText, required: false, default: None }, Param { name: "m", kind: Kind::M, required: false, default: None }, Param { name: "dax", kind: Kind::Dax, required: false, default: None }, Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "delimiter", kind: Kind::Text, required: false, default: None }, Param { name: "types", kind: Kind::Json, required: false, default: None }, Param { name: "replace", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.add_refresh_info",
@@ -1156,6 +1355,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: false, default: Some("\"Refresh info\"") }, Param { name: "measure", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "measure_name", kind: Kind::Text, required: false, default: Some("\"Last refresh\"") }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "parameter.what_if",
@@ -1168,6 +1368,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "min", kind: Kind::Number, required: true, default: None }, Param { name: "max", kind: Kind::Number, required: true, default: None }, Param { name: "increment", kind: Kind::Number, required: true, default: None }, Param { name: "default", kind: Kind::Number, required: false, default: None }, Param { name: "data_type", kind: Kind::Enum(&["whole", "decimal", "fixed"]), required: false, default: None }, Param { name: "add_slicer", kind: Kind::Bool, required: false, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "parameter.fields",
@@ -1180,6 +1381,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "fields", kind: Kind::List, required: true, default: None }, Param { name: "add_slicer", kind: Kind::Bool, required: false, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "parameter.fix_field",
@@ -1192,6 +1394,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "field", kind: Kind::Text, required: true, default: None }, Param { name: "to", kind: Kind::Field, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set_data",
@@ -1204,6 +1407,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "csv", kind: Kind::PathOrText, required: false, default: None }, Param { name: "m", kind: Kind::M, required: false, default: None }, Param { name: "dax", kind: Kind::Dax, required: false, default: None }, Param { name: "culture", kind: Kind::Text, required: false, default: None }, Param { name: "delimiter", kind: Kind::Text, required: false, default: None }, Param { name: "types", kind: Kind::Json, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.remove",
@@ -1216,6 +1420,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.rename",
@@ -1228,6 +1433,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set",
@@ -1240,6 +1446,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "data_category", kind: Kind::Text, required: false, default: None }, Param { name: "key_column", kind: Kind::Name(Obj::Column), required: false, default: None }, Param { name: "row_label", kind: Kind::Name(Obj::Column), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.set_properties",
@@ -1252,11 +1459,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "objects", kind: Kind::Json, required: true, default: None }, Param { name: "props", kind: Kind::Json, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.replace_dax",
         label: "Find and replace in the DAX of measures, calculated columns and calculated tables (and optionally calculation items, KPIs, functions)",
-        params: "{find (1 to 10000 characters), replace, regex?: bool (the regex crate's syntax; the                  replacement takes $1, ${name}), match_case?: bool, whole_word?: bool (no letter, digit or                  underscore next to the match), scope?: {kinds?: [measure|calculated_column|calculated_table|                 calculation_item|kpi|function|format_string|detail_rows|row_filter] (default the first                  three), tables?: [string], display_folders?: [string] (a folder and the folders inside                  it), name?: string (part of the object's name)}, objects?: [{kind, table, name, measure?}]                  (only these, as the preview lists them), preview?: bool, force?: bool}: the text is                  searched as text (strings and comments too). Every new expression is validated with the                  DAX binder against the model with all the changes; apply refuses, naming the objects,                  when one does not validate (unless force). At most 10000 objects, expressions up to 1 MB.                  One undo step, all or nothing; a preview changes nothing. Returns {preview, objects:                  [{kind, table, name, measure?, label, matches, before, after, spans_before, spans_after (byte ranges of the matches and of their replacements), valid, diagnostics?}],                  changed, matches, invalid, warnings?}",
+        params: "{find (1 to 10000 characters), replace, regex?: bool (the regex crate's syntax; the replacement takes $1, ${name}), match_case?: bool, whole_word?: bool (no letter, digit or underscore next to the match), scope?: {kinds?: [measure|calculated_column|calculated_table|calculation_item|kpi|function|format_string|detail_rows|row_filter] (default the first three), tables?: [string], display_folders?: [string] (a folder and the folders inside it), name?: string (part of the object's name)}, objects?: [{kind, table, name, measure?}] (only these, as the preview lists them), preview?: bool, force?: bool}: the text is searched as text (strings and comments too). Every new expression is validated with the DAX binder against the model with all the changes; apply refuses, naming the objects, when one gets an error it did not have (unless force); one left with some of its old errors is changed and named in `warnings`, so several broken names are replaced one call each. At most 10000 objects, expressions up to 1 MB. One undo step, all or nothing; a preview changes nothing. Returns {preview, objects: [{kind, table, name, measure?, label, matches, before, after, spans_before, spans_after (byte ranges of the matches and of their replacements), valid, diagnostics?}], changed, matches, invalid, warnings?}",
         at: At::Ribbon { tab: Tab::Model, group: "Calculations" },
         button: "Find and replace in DAX",
         icon: "search",
@@ -1264,11 +1472,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "find", kind: Kind::Text, required: true, default: None }, Param { name: "replace", kind: Kind::Text, required: true, default: None }, Param { name: "regex", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "match_case", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "whole_word", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "scope", kind: Kind::Json, required: false, default: None }, Param { name: "objects", kind: Kind::Json, required: false, default: None }, Param { name: "preview", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.from_template",
         label: "New measures from a template: one measure per chosen base measure, from a DAX template with placeholders",
-        params: "{measures: [name] (1 to 1000 base measures), template?: ytd|mtd|previous_year|                 year_over_year_percent (BIcraft's ready templates) | expression?: DAX with {measure} (the                  base measure's name, `]` doubled), {table} (its table, `'` doubled), {date} (the date                  column), name?: pattern such as \"{measure} YTD\" (needed with expression; a template has                  its own), table?: target table (default each base measure's), display_folder?: string                  (absent: the base measure's; empty: none), format_string?: string (absent: the base                  measure's, or the template's own; empty: none), date_column?: 'Date'[Date] (default the                  key column of the one table marked as a date table), on_conflict?: refuse|skip (a name                  already taken), preview?: bool, force?: bool}: every new expression is validated with                  the DAX binder; one undo step, all or nothing. Returns {preview, created: [{table,                  measure, base, expression, format_string, display_folder, valid, diagnostics?}],                  skipped: [{measure, base, reason}], invalid, warnings?}",
+        params: "{measures: [name] (1 to 1000 base measures), template?: ytd|mtd|previous_year|year_over_year_percent (BIcraft's ready templates) | expression?: DAX with {measure} (the base measure's name, `]` doubled), {table} (its table, `'` doubled), {date} (the date column), name?: pattern such as \"{measure} YTD\" (needed with expression; a template has its own), table?: target table (default each base measure's), display_folder?: string (absent: the base measure's; empty: none), format_string?: string (absent: the base measure's, or the template's own; empty: none), date_column?: 'Date'[Date] (default the key column of the one table marked as a date table), on_conflict?: refuse|skip (a name already taken), preview?: bool, force?: bool}: every new expression is validated with the DAX binder; one undo step, all or nothing. Returns {preview, created: [{table, measure, base, expression, format_string, display_folder, valid, diagnostics?}], skipped: [{measure, base, reason}], invalid, warnings?}",
         at: At::Ribbon { tab: Tab::Model, group: "Calculations" },
         button: "Measures from a template",
         icon: "measure",
@@ -1276,6 +1485,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "measures", kind: Kind::List, required: true, default: None }, Param { name: "template", kind: Kind::Enum(&["ytd", "mtd", "previous_year", "year_over_year_percent"]), required: false, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "date_column", kind: Kind::Field, required: false, default: None }, Param { name: "on_conflict", kind: Kind::Enum(&["refuse", "skip"]), required: false, default: None }, Param { name: "preview", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set_storage_mode",
@@ -1288,11 +1498,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "mode", kind: Kind::Enum(&["import", "directQuery", "dual"]), required: true, default: None }, Param { name: "dual_related", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set_refresh_policy",
         label: "Set a table's incremental refresh policy (archive and refresh periods, detect data changes, real time)",
-        params: "{table, store: {n, unit: day|month|quarter|year} (Archive data starting n units before the refresh date), refresh: {n, unit} (Incrementally refresh data starting n units before the refresh date), detect_changes?: column (a date/time column whose maximum per period is polled), only_complete_periods?: bool, realtime?: bool (the latest data in real time with DirectQuery: a hybrid table; turns only_complete_periods on)}: writes the table's TMSL `refreshPolicy` (TMDL, TMSL, PBIX). Needs the RangeStart and RangeEnd Date/Time parameters (names case-sensitive), an Import table and a Power Query filter step on both; the error lists what is missing. Raises the compatibility level to 1550 (1565 for real time). The policy applies when the service refreshes the published model; the table keeps its partition here. One undo step",
+        params: "{table, store: {n, unit: day|month|quarter|year} (Archive data starting n units before the refresh date), refresh: {n, unit} (Incrementally refresh data starting n units before the refresh date), detect_changes?: column (a date/time column whose maximum per period is polled), only_complete_periods?: bool, realtime?: bool (the latest data in real time with DirectQuery: a hybrid table; turns only_complete_periods on)}: writes the table's TMSL `refreshPolicy` (TMDL, TMSL, PBIX). Needs the RangeStart and RangeEnd Date/Time parameters (names case-sensitive), an Import table and a Power Query filter step on both; the error lists what is missing. Raises the compatibility level to 1550 (1565 for real time). The table keeps its partitions until a refresh applies the policy: the service's, or model.refresh {apply_refresh_policy: true}. One undo step",
         at: At::Menu(Menu::ModelObject),
         button: "Incremental refresh",
         icon: "calendar",
@@ -1300,11 +1511,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "store", kind: Kind::Json, required: true, default: None }, Param { name: "refresh", kind: Kind::Json, required: true, default: None }, Param { name: "detect_changes", kind: Kind::Name(Obj::Column), required: false, default: None }, Param { name: "only_complete_periods", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "realtime", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.remove_refresh_policy",
         label: "Remove a table's incremental refresh policy",
-        params: "{table}: removes the table's `refreshPolicy`; partitions the service created from it are kept. One undo step",
+        params: "{table}: removes the table's `refreshPolicy`; a table whose partitions are the policy's ranges gets one partition again, with the query. One undo step",
         at: At::Palette,
         button: "Remove incremental refresh",
         icon: "delete",
@@ -1312,6 +1524,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set_aggregations",
@@ -1324,11 +1537,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "columns", kind: Kind::Json, required: true, default: None }, Param { name: "precedence", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "partition.set",
         label: "Replace a partition's source (M or DAX) in place, keeping the table, columns, relationships and measures",
-        params: "{table, partition? (name; default: the table's only partition), expression, kind?: \"m\"|\"calculated\" (default: the partition's), mode?: import|directQuery|dual, force?: bool, new_name?: string, update_report?: bool, update_dax?: bool}: M is checked without running it (m.validate: syntax errors and undefined names refuse unless force; connectors are fine), DAX is bound as a calculated table. The partition keeps its name. An M table's columns are not changed; a calculated table's new expression gives its columns, as Power BI Desktop re-derives them (evaluated over the session's data: a column of the same source or name keeps its properties, others are added, data columns the expression no longer gives are removed with their relationships; `columns: {added, removed, retyped}`; kept, with a note, when the expression cannot be evaluated). `new_name` also renames the table as table.rename does, in the same undo step (`renamed`). On a PBIX with data, file.save reloads the table with the new source, so a source bicraft cannot run (a connector) is refused: edit a PBIP instead. Returns previous_expression and m_diagnostics",
+        params: "{table, partition? (name; default: the table's only partition), expression, expected_expression? (as measure.set), kind?: \"m\"|\"calculated\" (default: the partition's), mode?: import|directQuery|dual, force?: bool, new_name?: string, update_report?: bool, update_dax?: bool}: M is checked without running it (m.validate: syntax errors and undefined names refuse unless force; connectors are fine), DAX is bound as a calculated table. The partition keeps its name. An M table's columns are not changed; a calculated table's new expression gives its columns, as Power BI Desktop re-derives them (evaluated over the session's data: a column of the same source or name keeps its properties, others are added, data columns the expression no longer gives are removed with their relationships; `columns: {added, removed, retyped}`; kept, with a note, when the expression cannot be evaluated). `new_name` also renames the table as table.rename does, in the same undo step (`renamed`). On a PBIX with data, file.save reloads the table with the new source, so a source bicraft cannot run (a connector) is refused: edit a PBIP instead. Returns previous_expression and m_diagnostics",
         at: At::Menu(Menu::ModelObject),
         button: "Edit partition",
         icon: "edit",
@@ -1336,6 +1550,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "partition", kind: Kind::Name(Obj::Partition), required: false, default: None }, Param { name: "expression", kind: Kind::Code, required: true, default: None }, Param { name: "kind", kind: Kind::Enum(&["m", "calculated"]), required: false, default: None }, Param { name: "mode", kind: Kind::Enum(&["import", "directQuery", "dual"]), required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "table.set_partition",
@@ -1348,6 +1563,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "partition", kind: Kind::Name(Obj::Partition), required: false, default: None }, Param { name: "expression", kind: Kind::Code, required: true, default: None }, Param { name: "kind", kind: Kind::Enum(&["m", "calculated"]), required: false, default: None }, Param { name: "mode", kind: Kind::Enum(&["import", "directQuery", "dual"]), required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "partition.add",
@@ -1360,6 +1576,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::Code, required: true, default: None }, Param { name: "kind", kind: Kind::Enum(&["m", "calculated"]), required: false, default: None }, Param { name: "mode", kind: Kind::Enum(&["import", "directQuery", "dual"]), required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "partition.remove",
@@ -1372,11 +1589,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Partition), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "expression.add",
         label: "Add a shared M expression (a query or parameter that tables' queries can use)",
-        params: "{name, expression, kind?: \"m\", description?, query_group?, force?}: checked like partition.set; names are unique across tables and shared expressions; gets Desktop's PBI_ResultType annotation when the text tells the result type. Not on a PBIX with data",
+        params: "{name, expression, kind?: \"m\", description?, query_group?, force?}: checked like partition.set; names are unique across tables and shared expressions; gets Desktop's PBI_ResultType annotation when the text tells the result type",
         at: At::Palette,
         button: "New query",
         icon: "plus",
@@ -1384,6 +1602,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::M, required: true, default: None }, Param { name: "kind", kind: Kind::Enum(&["m"]), required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "query_group", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "expression.set",
@@ -1396,11 +1615,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: true, default: None }, Param { name: "expression", kind: Kind::M, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "query_group", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "expression.rename",
         label: "Rename a shared M expression; the M queries that use it follow",
-        params: "{name, new_name, update_m?: bool (default true)}: rewrites the references in other M queries (`m_rewritten`; `m_not_rewritten`: queries that do not parse). Not on a PBIX with data",
+        params: "{name, new_name, update_m?: bool (default true)}: rewrites the references in other M queries (`m_rewritten`; `m_not_rewritten`: queries that do not parse); on a PBIX with data, refused when a loaded table whose source bicraft cannot run uses it",
         at: At::Menu(Menu::ModelObject),
         button: "Rename query",
         icon: "rename",
@@ -1408,11 +1628,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }, Param { name: "update_m", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "expression.remove",
         label: "Remove a shared M expression",
-        params: "{name, force?: bool}: refused while M queries use it (listed), unless force (`used_by`). Not on a PBIX with data",
+        params: "{name, force?: bool}: refused while M queries use it (listed), unless force (`used_by`)",
         at: At::Menu(Menu::ModelObject),
         button: "Delete query",
         icon: "delete",
@@ -1420,6 +1641,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Expression), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "function.add",
@@ -1432,6 +1654,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "parameters", kind: Kind::Json, required: false, default: None }, Param { name: "body", kind: Kind::Dax, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "function.set",
@@ -1444,6 +1667,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "parameters", kind: Kind::Json, required: false, default: None }, Param { name: "body", kind: Kind::Dax, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "function.rename",
@@ -1456,6 +1680,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "function.references",
@@ -1468,6 +1693,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "parameter", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "function.rename_parameter",
@@ -1480,6 +1706,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "parameter", kind: Kind::Text, required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "function.remove",
@@ -1492,6 +1719,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "tmdl.script",
@@ -1504,6 +1732,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "objects", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "tmdl.format",
@@ -1516,6 +1745,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "script", kind: Kind::Code, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "tmdl.apply",
@@ -1528,6 +1758,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "script", kind: Kind::Code, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "upgrade", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "tmdl.check",
@@ -1540,6 +1771,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "script", kind: Kind::Code, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "tmdl.scripts",
@@ -1552,6 +1784,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "tmdl.set_scripts",
@@ -1564,6 +1797,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "tabs", kind: Kind::Json, required: true, default: None }, Param { name: "default_tab", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets the tabs' text: Undo does not take it back"),
     },
     Cmd {
         id: "sources.list",
@@ -1576,6 +1810,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "source.export_pbids",
@@ -1588,6 +1823,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "query", kind: Kind::Text, required: false, default: None }, Param { name: "mode", kind: Kind::Enum(&["Import", "DirectQuery"]), required: false, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "sources.rebase",
@@ -1600,6 +1836,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "from", kind: Kind::Text, required: false, default: None }, Param { name: "to", kind: Kind::Text, required: false, default: None }, Param { name: "param", kind: Kind::Text, required: false, default: None }, Param { name: "servers", kind: Kind::Json, required: false, default: None }, Param { name: "databases", kind: Kind::Json, required: false, default: None }, Param { name: "hosts", kind: Kind::Json, required: false, default: None }, Param { name: "http_paths", kind: Kind::Json, required: false, default: None }, Param { name: "urls", kind: Kind::Json, required: false, default: None }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "env.apply",
@@ -1612,11 +1849,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "profile", kind: Kind::Name(Obj::Profile), required: true, default: None }, Param { name: "env_file", kind: Kind::Paths, required: false, default: None }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "env.list",
         label: "List the environment profiles of the project's profile file",
-        params: "{env_file?: string|object (as for env.apply)}: returns {env_file, count, profiles:                  [{name, description, parameters (how many it sets)}]}. Read-only",
+        params: "{env_file?: string|object (as for env.apply)}: returns {env_file, count, profiles: [{name, description, parameters (how many it sets)}]}. Read-only",
         at: At::Palette,
         button: "Environment profiles",
         icon: "list",
@@ -1624,6 +1862,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "env_file", kind: Kind::Paths, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "env.check",
@@ -1636,6 +1875,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "profile", kind: Kind::Name(Obj::Profile), required: true, default: None }, Param { name: "env_file", kind: Kind::Paths, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "parameter.list",
@@ -1648,6 +1888,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "parameter.set",
@@ -1660,6 +1901,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "values", kind: Kind::Json, required: true, default: None }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.add",
@@ -1672,6 +1914,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "data_type", kind: Kind::Enum(&["string", "int64", "double", "decimal", "dateTime", "boolean", "binary", "variant"]), required: true, default: None }, Param { name: "source_column", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "summarize_by", kind: Kind::Enum(&["none", "sum", "min", "max", "count", "average", "distinctCount", "default"]), required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "sort_by_column", kind: Kind::Name(Obj::Column), required: false, default: None }, Param { name: "is_available_in_mdx", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "is_key", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_category", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.group",
@@ -1684,6 +1927,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["list", "bin"]), required: false, default: None }, Param { name: "groups", kind: Kind::List, required: false, default: None }, Param { name: "other", kind: Kind::Bool, required: false, default: None }, Param { name: "bin_size", kind: Kind::Number, required: false, default: None }, Param { name: "bin_count", kind: Kind::Number, required: false, default: None }, Param { name: "unit", kind: Kind::Enum(&["number", "year", "month", "day", "hour", "minute", "second"]), required: false, default: None }, Param { name: "replace", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.group_points",
@@ -1696,11 +1940,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "points", kind: Kind::Json, required: false, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "group", kind: Kind::Text, required: false, default: None }, Param { name: "other", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.include",
         label: "Include: keep only the data points picked in a visual (a visual-level Include filter)",
-        params: "{page, visual, points?: [[{c, v}]] (the points as view.interact `select` takes them; without them, the page's data-point selection in that visual, Ctrl+click), point?: [{c, v}] (the point right-clicked, when nothing is selected in the visual)}: adds a filter card of type Include whose condition is an `In` over the first point's grouping columns, one row of values per point (docs/formats/pbir.md, \"Include and Exclude\"); each call adds a card. The visual's point selection is cleared. Returns visual.filter's result with {points}",
+        params: "{page, visual, points?: [[{c, v}]] (the points as view.interact `select` takes them; without them, the page's data-point selection in that visual, Ctrl+click), point?: [{c, v}] (the point right-clicked, when nothing is selected in the visual)}: adds a filter card of type Include whose condition is an `In` over the first point's grouping columns, one row of values per point (docs/formats/pbir.md, \"Include and Exclude\"); a second call replaces the card. The visual's point selection is cleared. Returns visual.filter's result with {points}",
         at: At::Menu(Menu::Visual),
         button: "Include",
         icon: "filter",
@@ -1708,6 +1953,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "points", kind: Kind::Json, required: false, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.exclude",
@@ -1720,11 +1966,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "points", kind: Kind::Json, required: false, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.set",
         label: "Change or rename a column (a rename rewrites the DAX that uses it)",
-        params: "{table, name, new_name?, data_type?, source_column? (data columns), expression? (calculated columns), format_string?, display_folder?, summarize_by?, description? (string, or null to clear), hidden?: bool, force?: bool, update_dax?: bool (default true), update_report?: bool}: a rename rewrites every DAX reference to the column (`dax_rewritten`) and returns `broken`. sort_by_column?: \"Column\"|null (same table; refused when it has more than one value per value of the column, checked on the data when there is data, else a warning; no cycles; force applies anyway), is_available_in_mdx?: bool (false refused while the column is a sort-by column or a hierarchy level, as the engine does), is_key?: bool (one per table; unique non-blank values when there is data), data_category?: Address|Place|City|County|StateOrProvince|PostalCode|Country|Continent|Latitude|Longitude|WebUrl|ImageUrl|Barcode|null (others kept with a warning)",
+        params: "{table, name, new_name?, data_type?, source_column? (data columns), expression? (calculated columns), expected_expression? (as measure.set), format_string?, display_folder?, summarize_by?, description? (string, or null to clear), hidden?: bool, force?: bool, update_dax?: bool (default true), update_report?: bool}: a rename rewrites every DAX reference to the column (`dax_rewritten`) and returns `broken`. sort_by_column?: \"Column\"|null (same table; refused when it has more than one value per value of the column, checked on the data when there is data, else a warning; no cycles; force applies anyway), is_available_in_mdx?: bool (false refused while the column is a sort-by column or a hierarchy level, as the engine does), is_key?: bool (one per table; unique non-blank values when there is data), data_category?: Address|Place|City|County|StateOrProvince|PostalCode|Country|Continent|Latitude|Longitude|WebUrl|ImageUrl|Barcode|null (others kept with a warning)",
         at: At::Ribbon { tab: Tab::Table, group: "Columns" },
         button: "Column properties",
         icon: "settings",
@@ -1732,6 +1979,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "data_type", kind: Kind::Enum(&["string", "int64", "double", "decimal", "dateTime", "boolean", "binary", "variant"]), required: false, default: None }, Param { name: "source_column", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "summarize_by", kind: Kind::Enum(&["none", "sum", "min", "max", "count", "average", "distinctCount", "default"]), required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "sort_by_column", kind: Kind::Name(Obj::Column), required: false, default: None }, Param { name: "is_available_in_mdx", kind: Kind::Bool, required: false, default: None }, Param { name: "is_key", kind: Kind::Bool, required: false, default: None }, Param { name: "data_category", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.rename",
@@ -1744,6 +1992,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "column.remove",
@@ -1756,11 +2005,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Column), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.add",
         label: "Add a measure",
-        params: "{table, name, expression (validated as DAX against the model), format_string?, display_folder?, description?, hidden?: bool, format_string_definition?: string (dynamic format string, validated as a scalar DAX expression), data_category?: string (as column.set:                  ImageUrl, WebUrl, Barcode…; an unknown one is kept with a warning), force?: bool}",
+        params: "{table, name, expression (validated as DAX against the model), format_string?, display_folder?, description?, hidden?: bool, format_string_definition?: string (dynamic format string, validated as a scalar DAX expression), data_category?: string (as column.set: ImageUrl, WebUrl, Barcode…; an unknown one is kept with a warning), force?: bool}",
         at: At::Ribbon { tab: Tab::Home, group: "Calculations" },
         button: "New measure",
         icon: "measure",
@@ -1768,6 +2018,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: true, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "format_string_definition", kind: Kind::Dax, required: false, default: None }, Param { name: "data_category", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.quick",
@@ -1780,11 +2031,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "kind", kind: Kind::Enum(&["average_per_category", "variance_per_category", "max_per_category", "min_per_category", "weighted_average_per_category", "filtered_value", "difference_from_filtered_value", "percentage_difference_from_filtered_value", "sales_from_new_customers", "year_to_date", "quarter_to_date", "month_to_date", "year_over_year_change", "quarter_over_quarter_change", "month_over_month_change", "rolling_average", "running_total", "total_for_category_filtered", "total_for_category_unfiltered", "addition", "subtraction", "multiplication", "division", "percentage_difference", "correlation_coefficient", "star_rating", "concatenated_list"]), required: true, default: None }, Param { name: "params", kind: Kind::Json, required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.set",
         label: "Change or rename a measure (a rename rewrites the DAX that uses it)",
-        params: "{name, table? (checked when given), new_name?, expression?, format_string?, display_folder?, description? (string, or null to clear), hidden?: bool, force?: bool, update_dax?: bool (default true), update_report?: bool}: a rename rewrites every DAX reference to the measure (`dax_rewritten`) and returns `broken`. format_string_definition?: string|null sets the dynamic format string (a scalar DAX expression, validated) or removes it. The engine refuses a measure with both, so the static format_string is cleared, as in TOM, and removing it leaves no format string unless format_string is passed in the same call (format_string alone on a measure with a dynamic one is refused). data_category?: string|null sets the measure's data                  category (as column.set: ImageUrl draws its text as an image in tables and matrices;                  an unknown one is kept with a warning) or clears it",
+        params: "{name, table? (checked when given), new_name?, expression?, expected_expression?: string (the formula the new one was written from: refused, changing nothing, when it is another by now), format_string?, display_folder?, description? (string, or null to clear), hidden?: bool, force?: bool, update_dax?: bool (default true), update_report?: bool}: a rename rewrites every DAX reference to the measure (`dax_rewritten`) and returns `broken`. format_string_definition?: string|null sets the dynamic format string (a scalar DAX expression, validated) or removes it. The engine refuses a measure with both, so the static format_string is cleared, as in TOM, and removing it leaves no format string unless format_string is passed in the same call (format_string alone on a measure with a dynamic one is refused). data_category?: string|null sets the measure's data category (as column.set: ImageUrl draws its text as an image in tables and matrices; an unknown one is kept with a warning) or clears it",
         at: At::Ribbon { tab: Tab::Measure, group: "Properties" },
         button: "Measure properties",
         icon: "settings",
@@ -1792,6 +2044,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Measure), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "format_string_definition", kind: Kind::Dax, required: false, default: None }, Param { name: "data_category", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.rename",
@@ -1804,6 +2057,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Measure), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.remove",
@@ -1816,11 +2070,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Measure), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "measure.move",
         label: "Move a measure to another table",
-        params: "{name, to_table, force?: bool}",
+        params: "{name, to_table, force?: bool, update_dax?: bool (default true: Table[Measure] references follow), update_report?: bool (default false; true rewrites the visuals and filters that use it)}",
         at: At::Ribbon { tab: Tab::Measure, group: "Structure" },
         button: "Home table",
         icon: "table",
@@ -1828,6 +2083,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Measure), required: true, default: None }, Param { name: "to_table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "update_dax", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "hierarchy.add",
@@ -1840,6 +2096,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "levels", kind: Kind::List, required: true, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "hierarchy.remove",
@@ -1852,18 +2109,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Hierarchy), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "hierarchy.set",
         label: "Change a user hierarchy: rename it or its levels, reorder or replace its levels, hide it",
-        params: "{table, name, new_name?, levels?: [column name | {name?, column}] (the new level layout, top level first; kept columns keep their level's properties), rename_levels?: {old: new}, hidden?: bool, description?: string|null, display_folder?: string|null}: a rename follows perspectives, translations and date variations (`metadata_updated`); on a PBIX, file.save rebuilds a renamed or restructured hierarchy's node table",
+        params: "{table, name, new_name?, levels?: [column name | {name?, column}] (the new level layout, top level first; kept columns keep their level's properties), rename_levels?: {old: new}, hidden?: bool, description?: string|null, display_folder?: string|null, update_report?: bool (the visuals, filters and bookmarks that name the hierarchy or a renamed level follow)}: a rename follows perspectives, translations and date variations (`metadata_updated`); on a PBIX, file.save rebuilds a renamed or restructured hierarchy's node table",
         at: At::Menu(Menu::ModelObject),
         button: "Edit hierarchy",
         icon: "edit",
         shortcut: None,
         needs: &[Need::Model],
-        form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Hierarchy), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "levels", kind: Kind::List, required: false, default: None }, Param { name: "rename_levels", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }],
+        form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::Hierarchy), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "levels", kind: Kind::List, required: false, default: None }, Param { name: "rename_levels", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "update_report", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "calculation_group.add",
@@ -1876,6 +2135,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "precedence", kind: Kind::Integer, required: false, default: None }, Param { name: "column", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "calculation_group.set",
@@ -1888,6 +2148,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::CalculationGroup), required: true, default: None }, Param { name: "precedence", kind: Kind::Integer, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "multiple_or_empty_selection_expression", kind: Kind::Dax, required: false, default: None }, Param { name: "no_selection_expression", kind: Kind::Dax, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "calculation_group.remove",
@@ -1900,6 +2161,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::CalculationGroup), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "calculation_item.add",
@@ -1912,6 +2174,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "group", kind: Kind::Name(Obj::CalculationGroup), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: true, default: None }, Param { name: "ordinal", kind: Kind::Integer, required: false, default: None }, Param { name: "format_string_expression", kind: Kind::Dax, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "calculation_item.set",
@@ -1924,6 +2187,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "group", kind: Kind::Name(Obj::CalculationGroup), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::CalculationItem), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "ordinal", kind: Kind::Integer, required: false, default: None }, Param { name: "format_string_expression", kind: Kind::Dax, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "calculation_item.remove",
@@ -1936,6 +2200,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "group", kind: Kind::Name(Obj::CalculationGroup), required: true, default: None }, Param { name: "name", kind: Kind::Name(Obj::CalculationItem), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "relationship.add",
@@ -1948,6 +2213,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "from", kind: Kind::Field, required: true, default: None }, Param { name: "to", kind: Kind::Field, required: true, default: None }, Param { name: "active", kind: Kind::Bool, required: false, default: None }, Param { name: "cross_filter", kind: Kind::Enum(&["single", "both"]), required: false, default: None }, Param { name: "from_cardinality", kind: Kind::Enum(&["one", "many"]), required: false, default: None }, Param { name: "to_cardinality", kind: Kind::Enum(&["one", "many"]), required: false, default: None }, Param { name: "security_filtering", kind: Kind::Enum(&["single", "both", "none"]), required: false, default: None }, Param { name: "assume_referential_integrity", kind: Kind::Bool, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "check", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "relationship.remove",
@@ -1960,6 +2226,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Relationship), required: false, default: None }, Param { name: "from", kind: Kind::Field, required: false, default: None }, Param { name: "to", kind: Kind::Field, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "relationship.set",
@@ -1972,6 +2239,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Relationship), required: false, default: None }, Param { name: "from", kind: Kind::Field, required: false, default: None }, Param { name: "to", kind: Kind::Field, required: false, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "new_from", kind: Kind::Field, required: false, default: None }, Param { name: "new_to", kind: Kind::Field, required: false, default: None }, Param { name: "active", kind: Kind::Bool, required: false, default: None }, Param { name: "cross_filter", kind: Kind::Enum(&["single", "both"]), required: false, default: None }, Param { name: "from_cardinality", kind: Kind::Enum(&["one", "many"]), required: false, default: None }, Param { name: "to_cardinality", kind: Kind::Enum(&["one", "many"]), required: false, default: None }, Param { name: "security_filtering", kind: Kind::Enum(&["single", "both", "none"]), required: false, default: None }, Param { name: "assume_referential_integrity", kind: Kind::Bool, required: false, default: None }, Param { name: "check", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "relationship.autodetect",
@@ -1984,6 +2252,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "apply", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "only", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "diagram.move",
@@ -1996,6 +2265,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: true, default: None }, Param { name: "y", kind: Kind::Number, required: true, default: None }, Param { name: "diagram", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "diagram.add",
@@ -2008,6 +2278,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "tables", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "diagram.rename",
@@ -2020,6 +2291,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "diagram.remove",
@@ -2032,6 +2304,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "diagram.remove_tables",
@@ -2044,6 +2317,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "tables", kind: Kind::List, required: true, default: None }, Param { name: "diagram", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "diagram.set",
@@ -2056,6 +2330,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "diagram", kind: Kind::Text, required: false, default: None }, Param { name: "show_database", kind: Kind::Bool, required: false, default: None }, Param { name: "related_when_collapsed", kind: Kind::Bool, required: false, default: None }, Param { name: "related_on_top", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "role.add",
@@ -2068,6 +2343,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "model_permission", kind: Kind::Enum(&["none", "read", "readRefresh", "refresh", "administrator"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "role.set_filter",
@@ -2080,6 +2356,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "role", kind: Kind::Name(Obj::Role), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "filter_expression", kind: Kind::Dax, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "role.remove",
@@ -2092,6 +2369,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Role), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "role.rename",
@@ -2104,6 +2382,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Role), required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "role.set",
@@ -2116,6 +2395,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Role), required: true, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "model_permission", kind: Kind::Enum(&["none", "read", "readRefresh", "refresh", "administrator"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "role.check_filter",
@@ -2128,6 +2408,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "role", kind: Kind::Name(Obj::Role), required: false, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "filter_expression", kind: Kind::Dax, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "role.set_permission",
@@ -2140,6 +2421,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "role", kind: Kind::Name(Obj::Role), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Text, required: false, default: None }, Param { name: "metadata_permission", kind: Kind::Enum(&["none", "read", "default"]), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perspective.add",
@@ -2152,6 +2434,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "tables", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perspective.set",
@@ -2164,6 +2447,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "tables", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perspective.remove",
@@ -2176,18 +2460,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.new",
         label: "Start a blank report (one empty page) for a session that has none, e.g. after model.new",
-        params: "{base_theme?: \"fluent2\"|\"none\"}: the report names Desktop's own base theme for a new report, Fluent 2; `none` leaves it out, and Desktop draws its earlier plain look under the report's own theme (docs/formats/pbip.md). Saved by project.new / file.save_as to a PBIP; fails when a report is open",
+        params: "{pages?: [display names] (default one, Page 1), base_theme?: \"fluent2\"|\"none\"}: the report names Desktop's own base theme for a new report, Fluent 2; `none` leaves it out, and Desktop draws its earlier plain look under the report's own theme (docs/formats/pbip.md). Saved by project.new / file.save_as to a PBIP; fails when a report is open",
         at: At::Ribbon { tab: Tab::Insert, group: "Pages" },
         button: "New report",
         icon: "page",
         shortcut: None,
         needs: &[Need::NoReport],
-        form: &[Param { name: "base_theme", kind: Kind::Enum(&["fluent2", "none"]), required: false, default: None }],
+        form: &[Param { name: "pages", kind: Kind::List, required: false, default: None }, Param { name: "base_theme", kind: Kind::Enum(&["fluent2", "none"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.summary",
@@ -2200,6 +2486,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visuals", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report.render",
@@ -2212,18 +2499,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "scale", kind: Kind::Number, required: false, default: None }, Param { name: "format", kind: Kind::Enum(&["png"]), required: false, default: None }, Param { name: "font_dirs", kind: Kind::Paths, required: false, default: None }, Param { name: "system_fonts", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "badges", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "ui_language", kind: Kind::Text, required: false, default: None }, Param { name: "culture", kind: Kind::Name(Obj::Culture), required: false, default: None }, Param { name: "format_culture", kind: Kind::Text, required: false, default: None }, Param { name: "as_of", kind: Kind::Text, required: false, default: None }, Param { name: "text_dump", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "lcd_text", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "high_contrast", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "cache_abf", kind: Kind::Path, required: false, default: None }, Param { name: "fail_on_empty", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "key_influencers", kind: Kind::Enum(&["placeholder", "estimate"]), required: false, default: None }, Param { name: "scroll", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report.export_pdf",
         label: "Export report pages to a PDF file (vector shapes, selectable text with embedded fonts), as Desktop's Export to PDF",
-        params: "{out?: string (the .pdf file; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), pages?: \"all\" (default: every page not hidden) | \"current\" (the active page) | \"2-4\" (a 1-based range, \"1,3-5\") | a page name, display name or 0-based index | [those] (pages named one by one are exported even when hidden), hidden?: bool (include hidden pages in \"all\" and ranges; default false), title?: string (the document title; default the file's name), scale?: number (1–4, default 2: the resolution of images and of parts placed as images), font_dirs?: [string], system_fonts?: bool (default true), ui_language?: string, format_culture?: string, as_of?: string, pdf_ua?: bool (default true: identified as PDF/UA-1 in its XMP metadata; the structure tree, with tables tagged as tables, is written either way), pdf_a?: bool (default false: identified as PDF/A-2b, with XMP metadata and an sRGB output intent), high_contrast?: bool (default false: the pages drawn with the high-contrast palette, as report.render {high_contrast} and View › High-contrast colours draw them: black page, white text, bright series colours; the report file does not change), scroll?: {visual name: number} (as report.render)}: one PDF page per report page at its size (0.75 pt per report pixel), drawn as report.render draws it; returns {path (with out), bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals: [{name, type, status}], raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: \"2b\"|null}, skipped_hidden, warnings?}. Also `bicraft-cli export-pdf`",
+        params: "{out?: string (the .pdf file; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), pages?: \"all\" (default: every page not hidden) | \"current\" (the active page) | \"2-4\" (a 1-based range, \"1,3-5\") | a page name, display name or 0-based index | [those] (pages named one by one are exported even when hidden), hidden?: bool (include hidden pages in \"all\" and ranges; default false), title?: string (the document title; default the file's name), scale?: number (1–4, default 2: the resolution of images and of parts placed as images), font_dirs?: [string], system_fonts?: bool (default true), ui_language?: string, format_culture?: string, as_of?: string, pdf_ua?: bool (default true: identified as PDF/UA-1 in its XMP metadata; the structure tree, with tables tagged as tables, is written either way), pdf_a?: bool (default false: identified as PDF/A-2b, with XMP metadata and an sRGB output intent), data_tables?: bool (default true: the structure tree gives a chart's first 100 rows as a table for screen readers, nothing drawn; never when the report does not allow exporting data), high_contrast?: bool (default false: the pages drawn with the high-contrast palette, as report.render {high_contrast} and View › High-contrast colours draw them: black page, white text, bright series colours; the report file does not change), scroll?: {visual name: number} (as report.render)}: one PDF page per report page at its size (0.75 pt per report pixel), drawn as report.render draws it; returns {path (with out), bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals: [{name, type, status, note}], raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: \"2b\"|null}, skipped_hidden, warnings?}. Also `bicraft-cli export-pdf`",
         at: At::Ribbon { tab: Tab::File, group: "Export" },
         button: "Export to PDF",
         icon: "export",
         shortcut: None,
         needs: &[Need::Report],
-        form: &[Param { name: "out", kind: Kind::Path, required: true, default: None }, Param { name: "pages", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "title", kind: Kind::Text, required: false, default: None }, Param { name: "scale", kind: Kind::Number, required: false, default: None }, Param { name: "font_dirs", kind: Kind::Paths, required: false, default: None }, Param { name: "system_fonts", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "ui_language", kind: Kind::Text, required: false, default: None }, Param { name: "format_culture", kind: Kind::Text, required: false, default: None }, Param { name: "as_of", kind: Kind::Text, required: false, default: None }, Param { name: "pdf_ua", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "pdf_a", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "high_contrast", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "scroll", kind: Kind::Json, required: false, default: None }],
+        form: &[Param { name: "out", kind: Kind::Path, required: true, default: None }, Param { name: "pages", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "title", kind: Kind::Text, required: false, default: None }, Param { name: "scale", kind: Kind::Number, required: false, default: None }, Param { name: "font_dirs", kind: Kind::Paths, required: false, default: None }, Param { name: "system_fonts", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "ui_language", kind: Kind::Text, required: false, default: None }, Param { name: "format_culture", kind: Kind::Text, required: false, default: None }, Param { name: "as_of", kind: Kind::Text, required: false, default: None }, Param { name: "pdf_ua", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "pdf_a", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_tables", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "high_contrast", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "scroll", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report.print",
@@ -2236,6 +2525,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "pages", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "title", kind: Kind::Text, required: false, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "ui_language", kind: Kind::Text, required: false, default: None }, Param { name: "scroll", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.export_data",
@@ -2248,6 +2538,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report, Need::Model],
         form: &[Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "out", kind: Kind::Path, required: true, default: None }, Param { name: "format", kind: Kind::Enum(&["csv", "xlsx"]), required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["summarized", "underlying", "current_layout"]), required: false, default: None }, Param { name: "format_culture", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "view.set_language",
@@ -2260,6 +2551,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "ui_language", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "view.set_culture",
@@ -2272,11 +2564,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "culture", kind: Kind::Name(Obj::Culture), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "view.set_as_of",
         label: "Set the date and time TODAY()/NOW() and relative date filters use in the viewer and report.render",
-        params: "{as_of: string|null (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\"; null: the system clock, UTC)}: returns {as_of}; for reproducible previews; the model and report are not changed",
+        params: "{as_of: string|null (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\"; null: the clock, in local time; a server's is UTC unless it is given a zone)}: returns {as_of}; for reproducible previews; the model and report are not changed",
         at: At::Ribbon { tab: Tab::View, group: "Preview" },
         button: "As-of date",
         icon: "calendar",
@@ -2284,6 +2577,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "as_of", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "view.set_direct_query",
@@ -2296,11 +2590,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "allow_connectors", kind: Kind::List, required: true, default: None }, Param { name: "max_rows", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "view.interact",
         label: "Act on the report as a reader in the live viewer: click slicer items, select data points (cross-filtering), change page, click buttons",
-        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value, ctrl?} |                  \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [], inverted?} |                  \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a                  date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual,                  range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar                  years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure)} |                  \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page,                  visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\"}:                  Power BI Desktop's click rules (docs/view-snapshot.md, Interactions); returns {action, changed, state}.                  The snapshot shows the report under this state; the model, the report and the files are never changed",
+        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value, ctrl?} | \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [], inverted?} | \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual, range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure)} | \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page, visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\"}: Power BI Desktop's click rules (docs/view-snapshot.md, Interactions); returns {action, changed, state}. The snapshot shows the report under this state; the model, the report and the files are never changed",
         at: At::Palette,
         button: "Reader action",
         icon: "chart",
@@ -2308,6 +2603,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "action", kind: Kind::Enum(&["page", "back", "slicer_toggle", "slicer_select_all", "slicer_set", "slicer_clear", "slicer_range", "slicer_text", "slicer_relative", "select", "clear_selection", "clear_slicers", "apply_slicers", "slicer_apply", "button", "bookmark", "bookmark_deselect", "decomp_path", "decomp_expand", "decomp_collapse", "decomp_scroll", "key_influencers", "key_influencers_select", "drill_down", "drill_up", "drill_next", "drill_expand", "drill_mode", "matrix_expand", "matrix_collapse", "drillthrough", "drillthrough_apply", "tooltip", "focus", "show_table", "records", "rows", "spotlight", "sort", "tree_toggle", "gantt_toggle", "filter", "filter_clear", "view_as", "reset"]), required: true, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "value", kind: Kind::Json, required: false, default: None }, Param { name: "values", kind: Kind::List, required: false, default: None }, Param { name: "ctrl", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "inverted", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "from", kind: Kind::Json, required: false, default: None }, Param { name: "to", kind: Kind::Json, required: false, default: None }, Param { name: "text", kind: Kind::Text, required: false, default: None }, Param { name: "range", kind: Kind::Enum(&["last", "next", "this"]), required: false, default: None }, Param { name: "duration", kind: Kind::Integer, required: false, default: None }, Param { name: "period", kind: Kind::Text, required: false, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }, Param { name: "level", kind: Kind::Integer, required: false, default: None }, Param { name: "start", kind: Kind::Integer, required: false, default: None }, Param { name: "shift", kind: Kind::Integer, required: false, default: None }, Param { name: "path", kind: Kind::List, required: false, default: None }, Param { name: "column", kind: Kind::Field, required: false, default: None }, Param { name: "ai", kind: Kind::Enum(&["high", "low"]), required: false, default: None }, Param { name: "columns", kind: Kind::List, required: false, default: None }, Param { name: "mode", kind: Kind::Enum(&["estimate", "placeholder"]), required: false, default: None }, Param { name: "role", kind: Kind::Text, required: false, default: None }, Param { name: "target", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "report", kind: Kind::Path, required: false, default: None }, Param { name: "context", kind: Kind::List, required: false, default: None }, Param { name: "source", kind: Kind::Json, required: false, default: None }, Param { name: "on", kind: Kind::Json, required: false, default: None }, Param { name: "all", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "bookmark", kind: Kind::Text, required: false, default: None }, Param { name: "roles", kind: Kind::List, required: false, default: None }, Param { name: "user", kind: Kind::Text, required: false, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "direction", kind: Kind::Enum(&["asc", "desc", "top", "bottom"]), required: false, default: None }, Param { name: "then", kind: Kind::List, required: false, default: None }, Param { name: "layout", kind: Kind::Enum(&["under", "beside"]), required: false, default: None }, Param { name: "id", kind: Kind::Text, required: false, default: None }, Param { name: "collapsed", kind: Kind::Bool, required: false, default: None }, Param { name: "in", kind: Kind::List, required: false, default: None }, Param { name: "not_in", kind: Kind::List, required: false, default: None }, Param { name: "op", kind: Kind::Enum(&["=", "<>", ">", ">=", "<", "<=", "contains", "not_contains", "starts_with", "not_starts_with"]), required: false, default: None }, Param { name: "conditions", kind: Kind::List, required: false, default: None }, Param { name: "logic", kind: Kind::Enum(&["and", "or"]), required: false, default: None }, Param { name: "relative", kind: Kind::Json, required: false, default: None }, Param { name: "top", kind: Kind::Integer, required: false, default: None }, Param { name: "by", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "view.interactions",
@@ -2320,11 +2616,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "view.keep_drill",
         label: "Keep the reader's drill and matrix expansion in the report, as Power BI Desktop saves them",
-        params: "{page?, visual?}: writes the drill state set with view.interact (displayed levels as the \n                 projections' `active` flags, the values drilled into as `howCreated: Drill` filters, a \n                 matrix's `expansionStates`) into the report for every drilled visual, the visuals of `page`, \n                 or `visual`; their reader drill state is dropped. Returns {kept: [{page, visual}], changed}",
+        params: "{page?, visual?}: writes the drill state set with view.interact (displayed levels as the projections' `active` flags, the values drilled into as `howCreated: Drill` filters, a matrix's `expansionStates`) into the report for every drilled visual, the visuals of `page`, or `visual`; their reader drill state is dropped. Returns {kept: [{page, visual}], changed}",
         at: At::Menu(Menu::Visual),
         button: "Keep drill state",
         icon: "hierarchy",
@@ -2332,11 +2629,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.expand",
         label: "Expand or collapse a matrix's rows or columns in the report (+/-, Expand / Collapse, the header's expand and level buttons), as Power BI Desktop saves it",
-        params: "{page, visual, role?: \"Rows\"|\"Columns\" (default: the first with two or more \n                 levels), then one of path: [values, top level shown first] (one member: +/-, \n                 Selection), level: n (an entire level, 0: the top one shown), all: true (All), with \n                 collapse?: bool (default false: expand); or step: \"expand_all\" (Expand all down one \n                 level) | \"next\" (Go to the next level) | \"up\" (Drill up)}: writes the role's \n                 projections' `active` flags and the visual's `expansionStates` (Desktop's PBIR \n                 shapes), saved with the file and undoable; a reader's drill state on the visual is \n                 dropped. Returns {page, visual, changed, drill}",
+        params: "{page, visual, role?: \"Rows\"|\"Columns\" (default: the first with two or more levels), then one of path: [values, top level shown first] (one member: +/-, Selection), level: n (an entire level, 0: the top one shown), all: true (All), with collapse?: bool (default false: expand); or step: \"expand_all\" (Expand all down one level) | \"next\" (Go to the next level) | \"up\" (Drill up)}: writes the role's projections' `active` flags and the visual's `expansionStates` (Desktop's PBIR shapes), saved with the file and undoable; a reader's drill state on the visual is dropped. Returns {page, visual, changed, drill}",
         at: At::Menu(Menu::Visual),
         button: "Expand or collapse",
         icon: "hierarchy",
@@ -2344,6 +2642,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Enum(&["Rows", "Columns"]), required: false, default: None }, Param { name: "path", kind: Kind::List, required: false, default: None }, Param { name: "level", kind: Kind::Integer, required: false, default: None }, Param { name: "all", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "collapse", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "step", kind: Kind::Enum(&["expand_all", "next", "up"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.toggle_node",
@@ -2356,6 +2655,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "id", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "culture.add",
@@ -2368,6 +2668,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "culture.remove",
@@ -2380,6 +2681,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "name", kind: Kind::Name(Obj::Culture), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "translation.set",
@@ -2392,6 +2694,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "culture", kind: Kind::Name(Obj::Culture), required: true, default: None }, Param { name: "object", kind: Kind::Json, required: true, default: None }, Param { name: "property", kind: Kind::Enum(&["caption", "description", "display_folder"]), required: true, default: None }, Param { name: "value", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "translation.list",
@@ -2404,6 +2707,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "culture", kind: Kind::Name(Obj::Culture), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "translations.export",
@@ -2416,6 +2720,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "format", kind: Kind::Enum(&["csv", "xlsx"]), required: false, default: None }, Param { name: "cultures", kind: Kind::List, required: false, default: None }, Param { name: "missing_only", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "translations.import",
@@ -2428,6 +2733,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Text, required: false, default: None }, Param { name: "format", kind: Kind::Enum(&["csv", "xlsx"]), required: false, default: None }, Param { name: "preview", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.custom_visuals",
@@ -2440,6 +2746,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.import_custom",
@@ -2452,6 +2759,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.remove_custom",
@@ -2464,6 +2772,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.scaffold",
@@ -2476,6 +2785,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "folder", kind: Kind::Path, required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "display_name", kind: Kind::Text, required: false, default: None }, Param { name: "data_roles", kind: Kind::List, required: false, default: None }, Param { name: "format_options", kind: Kind::List, required: false, default: None }, Param { name: "author", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "guid", kind: Kind::Text, required: false, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "template", kind: Kind::Enum(&["default", "spec"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.build",
@@ -2488,6 +2798,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "folder", kind: Kind::Path, required: true, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "minify", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "source_map", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.pack",
@@ -2500,6 +2811,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "folder", kind: Kind::Path, required: true, default: None }, Param { name: "out", kind: Kind::Path, required: false, default: None }, Param { name: "minify", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "source_map", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.export_bicraft_visual",
@@ -2512,6 +2824,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "name", kind: Kind::Enum(&["all", "bicraftSpec", "bicraftHistogram", "bicraftBullet", "bicraftBoxPlot", "bicraftDumbbell", "bicraftOrgChart", "bicraftVenn", "bicraftMarimekko", "bicraftCalendarHeatmap", "bicraftSankey", "bicraftScatterPlus", "bicraftLineAreaPlus", "bicraftWaterfallPlus", "bicraftGaugeKpi", "bicraftCard", "bicraftListSlicer", "bicraftMatrix"]), required: true, default: None }, Param { name: "out", kind: Kind::Path, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_spec",
@@ -2524,6 +2837,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "spec", kind: Kind::Json, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.spec_template",
@@ -2536,6 +2850,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "kind", kind: Kind::Enum(&["bar", "line", "area", "point", "scatter", "combo", "text", "rule"]), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_bicraft_visual",
@@ -2548,18 +2863,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "kind", kind: Kind::Enum(&["histogram", "bullet", "box_plot", "dumbbell"]), required: true, default: None }, Param { name: "options", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.validate",
         label: "Validate the report: PBIR schemas, structure, data roles, report measures, and every field against the model",
-        params: "{}: returns {valid, error_count, warning_count, checked_against_model, schema_issues, issues}; unknown tables, columns and measures in visuals and filters are errors; data roles are checked per built-in visual type (unknown role, measure in a column-only role, too many fields: errors; nothing to draw: warning); report-level measures' DAX is validated; visuals sticking out of their page and overlapping visible visuals are warnings; data labels inside their bars with less than 4.5:1 of contrast are a warning per series (`series`, `ratio`; `labels_not_checked`: the charts whose values could not be evaluated in time); a field projected under its queryRef and that queryRef plus a digit suffix (`Sum(T.C)`, `Sum(T.C)1`) is an error that report.repair fixes",
+        params: "{values?: bool (default false)}: returns {valid, error_count, warning_count, checked_against_model, schema_issues, issues}; unknown tables, columns and measures in visuals and filters are errors; data roles are checked per built-in visual type (unknown role, measure in a column-only role, too many fields: errors; nothing to draw: warning); report-level measures' DAX is validated; visuals sticking out of their page and overlapping visible visuals are warnings; data labels inside their bars with less than 4.5:1 of contrast are a warning per series (`series`, `ratio`; `labels_not_checked`: the charts whose values could not be evaluated in time); a visual whose values give an error, one that shows nothing although its tables have rows (its filters keep none) and a field that filters none of the visual's values are warnings, said of the visuals evaluated already, and of all of them with `values` (`values_not_checked`: the others); actions, tooltip pages, pictures, themes and custom visuals the file does not hold, a visual without a field, a sum over a text are warnings; texts under 8 pt are a warning; `next?` names the command that repairs what was found; a field projected under its queryRef and that queryRef plus a digit suffix (`Sum(T.C)`, `Sum(T.C)1`) is an error that report.repair fixes",
         at: At::Pane("Problems pane"),
         button: "Validate report",
         icon: "validate",
         shortcut: None,
         needs: &[Need::Report],
-        form: &[],
+        form: &[Param { name: "values", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report.contrast",
@@ -2572,11 +2889,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "include_theme", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "theme", kind: Kind::Json, required: false, default: None }, Param { name: "builtin", kind: Kind::Text, required: false, default: None }, Param { name: "min_text", kind: Kind::Number, required: false, default: None }, Param { name: "min_large_text", kind: Kind::Number, required: false, default: None }, Param { name: "min_shapes", kind: Kind::Number, required: false, default: None }, Param { name: "min_series", kind: Kind::Number, required: false, default: None }, Param { name: "failures_only", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report.repair",
         label: "Repair report defects Power BI Desktop cannot open that report.validate reports as fixable",
-        params: "{page?, visual? (needs page)}: default every visual. Points every projection of a field projected under its queryRef plus a digit suffix (a query saved by an older bicraft) at its first queryRef, so the query selects the field once (legacy layouts lose the duplicate select item on save); returns {count, fixed: [{page, visual, kind, kept, replaced}]}",
+        params: "{page?, visual? (needs page)}: default every visual. Points every projection of a field projected under its queryRef plus a digit suffix (a query saved by an older bicraft) at its first queryRef, so the query selects the field once (legacy layouts lose the duplicate select item on save), and puts the visuals of a group saved by bicraft 0.9.0 or before back in it (with visual: that one's group); returns {count, fixed: [{page, visual, kind: duplicate_query_ref, kept, replaced} | {page, visual (the group), kind: shifted_group, moved}]}",
         at: At::Ribbon { tab: Tab::Analyze, group: "Validate" },
         button: "Repair report",
         icon: "settings",
@@ -2584,18 +2902,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.rebind",
-        label: "Re-bind every report reference to a field the model lacks to another field",
-        params: "{from: \"Table[Name]\" (a column or measure the model does not have), to: field (a column or measure of the model)}, or two hierarchy levels as Table[Hierarchy].[Level]: every reference of that kind (as `to`'s) in visual roles, sorts, filters, drillthrough and tooltip bindings, formatting, bookmarks and properties is pointed at `to`, with the queryRefs and selectors that name it, as a rename with update_report does; refused when `from` is in the model, nothing refers to it, or a reference goes through a query alias shared with other fields. Returns {from, to, kind, affected_bindings, affected_binding_count, other_references, other_reference_count, query_refs_updated?} (levels: {from, to, kind, reference_count, query_refs_updated})",
+        label: "Re-bind every report reference to a field (one the model lacks, or replaced) to another field",
+        params: "{from: \"Table[Name]\" (a column or measure the model does not have, or \"[Measure]\"), to: field (a column or measure of the model), replace?: bool (default false; true: also a `from` the model has, to show another field in its place everywhere in the report)}, or two hierarchy levels as Table[Hierarchy].[Level]: every reference of that kind (as `to`'s) in visual roles, sorts, filters, drillthrough and tooltip bindings, formatting, bookmarks and properties is pointed at `to`, with the queryRefs and selectors that name it, as a rename with update_report does; refused when `from` is in the model without `replace`, nothing refers to it, or a reference goes through a query alias shared with other fields. Returns {from, to, kind, affected_bindings, affected_binding_count, other_references, other_reference_count, query_refs_updated?} (levels: {from, to, kind, reference_count, query_refs_updated})",
         at: At::Palette,
         button: "Re-bind field",
         icon: "link",
         shortcut: None,
         needs: &[Need::Report, Need::Model],
-        form: &[Param { name: "from", kind: Kind::Text, required: true, default: None }, Param { name: "to", kind: Kind::Field, required: true, default: None }],
+        form: &[Param { name: "from", kind: Kind::Text, required: true, default: None }, Param { name: "to", kind: Kind::Field, required: true, default: None }, Param { name: "replace", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.remove_reference",
@@ -2608,6 +2928,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "field", kind: Kind::Text, required: false, default: None }, Param { name: "place", kind: Kind::Enum(&["drillthrough", "formatting", "bookmark", "sort", "filter", "property", "selector", "interaction"]), required: true, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "bookmark", kind: Kind::Text, required: false, default: None }, Param { name: "query_ref", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.fix_query_refs",
@@ -2620,6 +2941,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report_measure.list",
@@ -2632,6 +2954,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report_measure.add",
@@ -2644,6 +2967,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: true, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "data_type", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report_measure.set",
@@ -2656,6 +2980,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "name", kind: Kind::Name(Obj::ReportMeasure), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "format_string", kind: Kind::Text, required: false, default: None }, Param { name: "data_type", kind: Kind::Text, required: false, default: None }, Param { name: "description", kind: Kind::Text, required: false, default: None }, Param { name: "display_folder", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report_measure.remove",
@@ -2668,6 +2993,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "name", kind: Kind::Name(Obj::ReportMeasure), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.apply",
@@ -2680,6 +3006,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "spec", kind: Kind::Json, required: true, default: None }, Param { name: "prune", kind: Kind::Json, required: false, default: None }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.check",
@@ -2692,6 +3019,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "spec", kind: Kind::Json, required: true, default: None }, Param { name: "prune", kind: Kind::Json, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "report.extract",
@@ -2704,6 +3032,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "page.add",
@@ -2716,6 +3045,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "display_name", kind: Kind::Text, required: true, default: None }, Param { name: "width", kind: Kind::Integer, required: false, default: None }, Param { name: "height", kind: Kind::Integer, required: false, default: None }, Param { name: "display_option", kind: Kind::Enum(&["FitToPage", "FitToWidth", "ActualSize"]), required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "key", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.remove",
@@ -2728,6 +3058,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.rename",
@@ -2740,6 +3071,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "display_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.move",
@@ -2752,6 +3084,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "index", kind: Kind::Integer, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.set_active",
@@ -2764,6 +3097,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.set_landing",
@@ -2776,6 +3110,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.set_display_option",
@@ -2788,18 +3123,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "display_option", kind: Kind::Enum(&["FitToPage", "FitToWidth", "ActualSize"]), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.add",
         label: "Add a visual to a page, optionally with fields",
-        params: "{page, visual_type (e.g. card, clusteredColumnChart, tableEx, slicer, lineChart), x, y, width, height, z?, fields?: [{role, field}], force?: bool}: a field is \"Table[Column]\", \"[Measure]\" or \"Sum(Table[Column])\" (Sum, Avg, Count, Min, Max, CountNonNull, Median, StandardDeviation, Variance), resolved against the model (unknown fields are rejected unless force); roles are the visual's data roles (Values, Category, Y, Legend, Rows...). One of BIcraft's visuals (`bicraftSpec`; report.custom_visuals `bicraft` lists them) is named or given by its guid: the visual carries the guid, its roles are checked and its package is embedded on first use (a missing or older build replaced, `installed`; PBIR reports only); a Spec visual starts with visual.spec_template's bar spec, which draws each value bound as its own series (`spec_template`). Returns the generated visual name; with `key?`, the name report.apply gives that key on that page",
+        params: "{page, visual_type (e.g. card, clusteredColumnChart, tableEx (table), pivotTable (matrix), slicer, lineChart; everyday names such as matrix or column chart are understood), x, y, width, height, z?, title?: string, fields?: [{role, field}], force?: bool}: a field is \"Table[Column]\", \"[Measure]\" or \"Sum(Table[Column])\" (Sum, Avg, Count, Min, Max, CountNonNull, Median, StandardDeviation, Variance), resolved against the model (unknown fields are rejected unless force); roles are the visual's data roles (Values, Category, Y, Legend, Rows...). One of BIcraft's visuals (`bicraftSpec`; report.custom_visuals `bicraft` lists them) is named or given by its guid: the visual carries the guid, its roles are checked and its package is embedded on first use (a missing or older build replaced, `installed`; PBIR reports only); a Spec visual starts with visual.spec_template's bar spec, which draws each value bound as its own series (`spec_template`). Returns the generated visual name; with `key?`, the name report.apply gives that key on that page",
         at: At::Ribbon { tab: Tab::Insert, group: "Visuals" },
         button: "New visual",
         icon: "chart",
         shortcut: None,
         needs: &[Need::Report],
-        form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual_type", kind: Kind::Name(Obj::VisualType), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: true, default: None }, Param { name: "y", kind: Kind::Number, required: true, default: None }, Param { name: "width", kind: Kind::Number, required: true, default: None }, Param { name: "height", kind: Kind::Number, required: true, default: None }, Param { name: "z", kind: Kind::Integer, required: false, default: None }, Param { name: "fields", kind: Kind::List, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "key", kind: Kind::Text, required: false, default: None }],
+        form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual_type", kind: Kind::Name(Obj::VisualType), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: true, default: None }, Param { name: "y", kind: Kind::Number, required: true, default: None }, Param { name: "width", kind: Kind::Number, required: true, default: None }, Param { name: "height", kind: Kind::Number, required: true, default: None }, Param { name: "z", kind: Kind::Integer, required: false, default: None }, Param { name: "title", kind: Kind::Text, required: false, default: None }, Param { name: "fields", kind: Kind::List, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "key", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.set_direction",
@@ -2812,6 +3149,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "direction", kind: Kind::Enum(&["none", "auto", "ltr", "rtl"]), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.turn_for_desktop",
@@ -2824,6 +3162,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "on", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_position",
@@ -2836,6 +3175,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "z", kind: Kind::Integer, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.place",
@@ -2848,6 +3188,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "col", kind: Kind::Integer, required: true, default: None }, Param { name: "row", kind: Kind::Integer, required: true, default: None }, Param { name: "col_span", kind: Kind::Integer, required: false, default: None }, Param { name: "row_span", kind: Kind::Integer, required: false, default: None }, Param { name: "grid", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.arrange",
@@ -2860,6 +3201,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "layout", kind: Kind::Json, required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "dry_run", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.bind",
@@ -2872,6 +3214,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: true, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.unbind",
@@ -2884,6 +3227,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.move_field",
@@ -2896,6 +3240,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "to_role", kind: Kind::Name(Obj::DataRole), required: false, default: None }, Param { name: "to_index", kind: Kind::Integer, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_aggregation",
@@ -2908,6 +3253,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "aggregation", kind: Kind::Enum(&["none", "Sum", "Avg", "Count", "Min", "Max", "CountNonNull", "Median", "StandardDeviation", "Variance"]), required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_type",
@@ -2920,6 +3266,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "visual_type", kind: Kind::Name(Obj::VisualType), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.rename_field",
@@ -2932,6 +3279,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.show_value_as",
@@ -2944,6 +3292,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "as", kind: Kind::Enum(&["none", "percent_of_grand_total", "percent_of_column_total", "percent_of_row_total"]), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.show_items_no_data",
@@ -2956,6 +3305,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "show", kind: Kind::Bool, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_data_format",
@@ -2968,6 +3318,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "type", kind: Kind::Enum(&["auto", "general", "whole", "decimal", "percentage", "currency", "scientific", "date", "custom"]), required: false, default: None }, Param { name: "format", kind: Kind::Text, required: false, default: None }, Param { name: "decimals", kind: Kind::Integer, required: false, default: None }, Param { name: "thousands", kind: Kind::Bool, required: false, default: None }, Param { name: "currency_symbol", kind: Kind::Text, required: false, default: None }, Param { name: "date_format", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.add_sparkline",
@@ -2980,6 +3331,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "y", kind: Kind::Field, required: true, default: None }, Param { name: "summarization", kind: Kind::Enum(&["Sum", "Average", "Min", "Max", "Count", "CountNonNull", "Median", "StandardDeviation", "Variance"]), required: false, default: None }, Param { name: "x", kind: Kind::Field, required: true, default: None }, Param { name: "apply_calculation_group_to", kind: Kind::Enum(&["point", "sparkline"]), required: false, default: None }, Param { name: "chart_type", kind: Kind::Enum(&["line", "column"]), required: false, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "markers", kind: Kind::List, required: false, default: None }, Param { name: "marker_color", kind: Kind::Color, required: false, default: None }, Param { name: "marker_shape", kind: Kind::Enum(&["circle", "square", "diamond", "triangle", "x", "shortDash", "longDash", "plus"]), required: false, default: None }, Param { name: "marker_size", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.edit_sparkline",
@@ -2992,6 +3344,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "y", kind: Kind::Field, required: false, default: None }, Param { name: "summarization", kind: Kind::Enum(&["Sum", "Average", "Min", "Max", "Count", "CountNonNull", "Median", "StandardDeviation", "Variance"]), required: false, default: None }, Param { name: "x", kind: Kind::Field, required: false, default: None }, Param { name: "apply_calculation_group_to", kind: Kind::Enum(&["point", "sparkline"]), required: false, default: None }, Param { name: "chart_type", kind: Kind::Enum(&["line", "column"]), required: false, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "markers", kind: Kind::List, required: false, default: None }, Param { name: "marker_color", kind: Kind::Color, required: false, default: None }, Param { name: "marker_shape", kind: Kind::Enum(&["circle", "square", "diamond", "triangle", "x", "shortDash", "longDash", "plus"]), required: false, default: None }, Param { name: "marker_size", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.calculation.add",
@@ -3004,6 +3357,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: true, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "preview", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.calculation.set",
@@ -3016,6 +3370,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "expression", kind: Kind::Dax, required: false, default: None }, Param { name: "new_name", kind: Kind::Text, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "preview", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.calculation.remove",
@@ -3028,6 +3383,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "name", kind: Kind::Text, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.bind_hierarchy",
@@ -3040,6 +3396,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report, Need::Model],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "role", kind: Kind::Name(Obj::DataRole), required: true, default: None }, Param { name: "hierarchy", kind: Kind::Name(Obj::Hierarchy), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "levels", kind: Kind::List, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "textbox.add",
@@ -3052,6 +3409,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }, Param { name: "paragraphs", kind: Kind::Json, required: false, default: None }, Param { name: "text", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "textbox.set",
@@ -3064,6 +3422,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "paragraphs", kind: Kind::Json, required: false, default: None }, Param { name: "text", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "image.add",
@@ -3076,6 +3435,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Text, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }, Param { name: "scaling", kind: Kind::Enum(&["normal", "fit", "fill"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "image.set",
@@ -3088,6 +3448,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Text, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "scaling", kind: Kind::Enum(&["normal", "fit", "fill"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "shape_map.set_map",
@@ -3100,6 +3461,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Text, required: false, default: None }, Param { name: "builtin", kind: Kind::Enum(&["world_countries", "country_regions"]), required: false, default: None }, Param { name: "country", kind: Kind::Text, required: false, default: None }, Param { name: "level", kind: Kind::Integer, required: false, default: None }, Param { name: "key", kind: Kind::Text, required: false, default: None }, Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "remove", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
+    },
+    Cmd {
+        id: "shape_map.properties",
+        label: "What the areas of a shape map's map can be matched by, before the map is added",
+        params: "{page, visual, path? | data? | builtin?, country?, level?} (the map, as shape_map.set_map takes it; none: the custom map the visual has): writes nothing. Returns {areas, locations (how many distinct ones the visual has; null without a location or data), properties: [{name (what set_map's `key` takes), areas (how many have it), values (how many it takes), samples, matched (how many of the visual's locations are one of them, ignoring case; left out without locations)}]}",
+        at: At::Palette,
+        button: "Properties of a map",
+        icon: "image",
+        shortcut: None,
+        needs: &[Need::Report],
+        form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "data", kind: Kind::Text, required: false, default: None }, Param { name: "builtin", kind: Kind::Enum(&["world_countries", "country_regions"]), required: false, default: None }, Param { name: "country", kind: Kind::Text, required: false, default: None }, Param { name: "level", kind: Kind::Integer, required: false, default: None }],
+        effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "button.add",
@@ -3112,6 +3487,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "kind", kind: Kind::Enum(&["left_arrow", "right_arrow", "reset", "back", "information", "help", "qna", "bookmark", "blank", "apply_all_slicers", "clear_all_slicers", "page_navigator", "bookmark_navigator"]), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "shape.add",
@@ -3124,6 +3500,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "shape", kind: Kind::Enum(&["rectangle", "rectangleRounded", "rectangleRoundedByPixel", "oval", "line", "triangleIsoc", "triangleRight", "arrow", "arrowChevron", "arrowPentagon", "pentagon", "hexagon", "octagon", "parallelogram", "trapezoid", "pill", "heart", "speechbubbleRectangle", "tabCutCorner", "tabCutTopCorners", "tabCutTopCornersByPixel", "tabRoundCorner", "tabRoundTopCorners"]), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "icon.add",
@@ -3136,6 +3513,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "icon", kind: Kind::Text, required: true, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "theme_color", kind: Kind::Integer, required: false, default: None }, Param { name: "size", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "stroke_width", kind: Kind::Number, required: false, default: None }, Param { name: "alt_text", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "icon.set",
@@ -3148,6 +3526,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "icon", kind: Kind::Text, required: false, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "theme_color", kind: Kind::Integer, required: false, default: None }, Param { name: "stroke_width", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "icon.search",
@@ -3160,6 +3539,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "query", kind: Kind::Text, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_action",
@@ -3172,6 +3552,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "type", kind: Kind::Enum(&["none", "back", "bookmark", "drillthrough", "page_navigation", "qna", "web_url", "apply_all_slicers", "clear_all_slicers"]), required: true, default: None }, Param { name: "destination", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "bookmark", kind: Kind::Text, required: false, default: None }, Param { name: "url", kind: Kind::Text, required: false, default: None }, Param { name: "tooltip", kind: Kind::Text, required: false, default: None }, Param { name: "destination_field", kind: Kind::Text, required: false, default: None }, Param { name: "tooltip_field", kind: Kind::Text, required: false, default: None }, Param { name: "enabled_tooltip", kind: Kind::Text, required: false, default: None }, Param { name: "disabled_tooltip", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.format",
@@ -3184,6 +3565,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "background_color", kind: Kind::Color, required: false, default: None }, Param { name: "background_transparency", kind: Kind::Number, required: false, default: None }, Param { name: "background_image_path", kind: Kind::Path, required: false, default: None }, Param { name: "background_image", kind: Kind::Text, required: false, default: None }, Param { name: "background_scaling", kind: Kind::Enum(&["normal", "fit", "fill"]), required: false, default: None }, Param { name: "wallpaper_color", kind: Kind::Color, required: false, default: None }, Param { name: "wallpaper_transparency", kind: Kind::Number, required: false, default: None }, Param { name: "wallpaper_image_path", kind: Kind::Path, required: false, default: None }, Param { name: "wallpaper_image", kind: Kind::Text, required: false, default: None }, Param { name: "wallpaper_scaling", kind: Kind::Enum(&["normal", "fit", "fill"]), required: false, default: None }, Param { name: "size", kind: Kind::Enum(&["16:9", "4:3", "letter", "tooltip", "custom"]), required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }, Param { name: "vertical_alignment", kind: Kind::Enum(&["top", "middle"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.format_filter_pane",
@@ -3196,6 +3578,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "card", kind: Kind::Enum(&["pane", "available", "applied"]), required: false, default: None }, Param { name: "reset", kind: Kind::Bool, required: false, default: None }, Param { name: "background_color", kind: Kind::Color, required: false, default: None }, Param { name: "transparency", kind: Kind::Number, required: false, default: None }, Param { name: "foreground_color", kind: Kind::Color, required: false, default: None }, Param { name: "font_family", kind: Kind::Text, required: false, default: None }, Param { name: "border", kind: Kind::Bool, required: false, default: None }, Param { name: "border_color", kind: Kind::Color, required: false, default: None }, Param { name: "input_box_color", kind: Kind::Color, required: false, default: None }, Param { name: "title_size", kind: Kind::Number, required: false, default: None }, Param { name: "header_size", kind: Kind::Number, required: false, default: None }, Param { name: "search_text_size", kind: Kind::Number, required: false, default: None }, Param { name: "checkbox_color", kind: Kind::Color, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "text_size", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.remove",
@@ -3208,6 +3591,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_title",
@@ -3220,6 +3604,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "title", kind: Kind::Text, required: false, default: None }, Param { name: "show", kind: Kind::Bool, required: false, default: None }, Param { name: "font_size", kind: Kind::Number, required: false, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "alignment", kind: Kind::Enum(&["left", "center", "right"]), required: false, default: None }, Param { name: "bold", kind: Kind::Bool, required: false, default: None }, Param { name: "italic", kind: Kind::Bool, required: false, default: None }, Param { name: "underline", kind: Kind::Bool, required: false, default: None }, Param { name: "font_family", kind: Kind::Text, required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_sort",
@@ -3232,6 +3617,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: true, default: None }, Param { name: "direction", kind: Kind::Enum(&["asc", "desc"]), required: false, default: None }, Param { name: "then", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.records",
@@ -3244,11 +3630,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }, Param { name: "points", kind: Kind::Json, required: false, default: None }, Param { name: "measure", kind: Kind::Json, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "sort", kind: Kind::Json, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.rows",
         label: "Read a window of a visual's rows past those the snapshot gives (scrolling a table, matrix, multi-row card or slicer)",
-        params: "{page (name, display name or index), visual, offset? (0-2000000000, default 0), limit? (1-1000, default 1000), search? (a slicer of one field, a table or a multi-row card: the rows whose first value holds this text, case ignored, at most 200 characters), as_table? (true: any visual's rows as a table lists them, as Show as a table reads them: one per row of its result, without its subtotals, totals and highlights)}: the visual's data as the snapshot gives it (columns, rows, total_rows, truncated, totals, cell_styles, ...), its rows from `offset` in the visual's order, under the reader's state (slicer selections, cross-filters, View as) as the visual shows it. Each window is cut from the visual's whole result, evaluated once and kept between window reads, so total_rows, truncated and a table's totals are the whole result's, and visual calculations and \"Show value as\" are computed over every row (a table of more than 100000 rows with them answers status `unsupported` past offset 0); an offset past the last row gives no rows; with `search`, total_rows counts the rows that match and data.search echoes it. A matrix (pivotTable) counts its body rows instead (members, subtotal rows, leaves, as drawn): its data holds the rows of the window's members and of the members above its first row, its subtotal levels for them and its grand total whole, and `body` {rows (every body row), lead (rows above the window its data also gives), count (the window's body rows), depth (the deepest level shown)}; truncated: body rows follow; a matrix without row fields or of more than 100000 data rows answers `unsupported`. Returns {page, visual, offset, limit, data: {status, columns, rows, offset, total_rows, truncated, body?, ...}}",
+        params: "{page (name, display name or index), visual, offset? (0-2000000000, default 0), limit? (1-1000, default 1000), search? (a slicer of one field, a table or a multi-row card: the rows whose first value holds this text, case ignored, at most 200 characters), as_table? (true: any visual's rows as a table lists them, as Show as a table reads them: one per row of its result, without its subtotals, totals and highlights)}: the visual's data as the snapshot gives it (columns, rows, total_rows, truncated, totals, cell_styles, ...), its rows from `offset` in the visual's order, under the reader's state (slicer selections, cross-filters, View as) as the visual shows it. Each window is cut from the visual's whole result, evaluated once and kept between window reads, so total_rows, truncated and a table's totals are the whole result's, and visual calculations and \"Show value as\" are computed over every row, up to 5000000 rows (2000000 when several columns of many values group the visual). A larger table without them is read up to its row 1000000: a window that reaches it says so in data.unread {from (the first row not read), why}. What is not read otherwise answers status `unsupported` with the reason. An offset past the last row gives no rows; with `search`, total_rows counts the rows that match and data.search echoes it. A matrix (pivotTable) counts its body rows instead (members, subtotal rows, leaves, as drawn): its data holds the rows of the window's members and of the members above its first row, its subtotal levels for them and its grand total whole, and `body` {rows (every body row), lead (rows above the window its data also gives), count (the window's body rows), depth (the deepest level shown)}; truncated: body rows follow; a matrix without row fields answers `unsupported`. Returns {page, visual, offset, limit, data: {status, columns, rows, offset, total_rows, truncated, body?, ...}}",
         at: At::Palette,
         button: "Visual rows (read)",
         icon: "table",
@@ -3256,6 +3643,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "offset", kind: Kind::Integer, required: false, default: None }, Param { name: "limit", kind: Kind::Integer, required: false, default: None }, Param { name: "search", kind: Kind::Text, required: false, default: None }, Param { name: "as_table", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.analyze",
@@ -3268,6 +3656,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["auto", "change", "distribution"]), required: false, default: None }, Param { name: "fields", kind: Kind::List, required: false, default: None }, Param { name: "measure", kind: Kind::Field, required: false, default: None }, Param { name: "pairs", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "bins", kind: Kind::Integer, required: false, default: None }, Param { name: "top", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.add_analysis",
@@ -3280,6 +3669,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }, Param { name: "kind", kind: Kind::Enum(&["auto", "change", "distribution"]), required: false, default: None }, Param { name: "fields", kind: Kind::List, required: false, default: None }, Param { name: "measure", kind: Kind::Field, required: false, default: None }, Param { name: "pairs", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "bins", kind: Kind::Integer, required: false, default: None }, Param { name: "rank", kind: Kind::Integer, required: false, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.explain_anomaly",
@@ -3292,6 +3682,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model, Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "point", kind: Kind::Json, required: false, default: None }, Param { name: "compare", kind: Kind::Enum(&["expected", "previous"]), required: false, default: None }, Param { name: "fields", kind: Kind::List, required: false, default: None }, Param { name: "top", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.filter",
@@ -3304,6 +3695,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: true, default: None }, Param { name: "in", kind: Kind::List, required: false, default: None }, Param { name: "not_in", kind: Kind::List, required: false, default: None }, Param { name: "op", kind: Kind::Enum(&["=", "<>", ">", ">=", "<", "<=", "contains", "not_contains", "starts_with", "not_starts_with"]), required: false, default: None }, Param { name: "value", kind: Kind::Json, required: false, default: None }, Param { name: "conditions", kind: Kind::List, required: false, default: None }, Param { name: "logic", kind: Kind::Enum(&["and", "or"]), required: false, default: None }, Param { name: "top", kind: Kind::Integer, required: false, default: None }, Param { name: "by", kind: Kind::Field, required: false, default: None }, Param { name: "direction", kind: Kind::Enum(&["top", "bottom"]), required: false, default: None }, Param { name: "relative", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "locked", kind: Kind::Bool, required: false, default: None }, Param { name: "card", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.clear_filters",
@@ -3316,6 +3708,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "keep_cards", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "card", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.filter",
@@ -3328,6 +3721,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: true, default: None }, Param { name: "in", kind: Kind::List, required: false, default: None }, Param { name: "not_in", kind: Kind::List, required: false, default: None }, Param { name: "op", kind: Kind::Enum(&["=", "<>", ">", ">=", "<", "<=", "contains", "not_contains", "starts_with", "not_starts_with"]), required: false, default: None }, Param { name: "value", kind: Kind::Json, required: false, default: None }, Param { name: "conditions", kind: Kind::List, required: false, default: None }, Param { name: "logic", kind: Kind::Enum(&["and", "or"]), required: false, default: None }, Param { name: "relative", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "locked", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.clear_filters",
@@ -3340,6 +3734,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "keep_cards", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.filter",
@@ -3352,6 +3747,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "field", kind: Kind::Field, required: true, default: None }, Param { name: "in", kind: Kind::List, required: false, default: None }, Param { name: "not_in", kind: Kind::List, required: false, default: None }, Param { name: "op", kind: Kind::Enum(&["=", "<>", ">", ">=", "<", "<=", "contains", "not_contains", "starts_with", "not_starts_with"]), required: false, default: None }, Param { name: "value", kind: Kind::Json, required: false, default: None }, Param { name: "conditions", kind: Kind::List, required: false, default: None }, Param { name: "logic", kind: Kind::Enum(&["and", "or"]), required: false, default: None }, Param { name: "relative", kind: Kind::Json, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }, Param { name: "locked", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "filter.order",
@@ -3364,6 +3760,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "level", kind: Kind::Enum(&["visual", "page", "report"]), required: true, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "to", kind: Kind::Integer, required: false, default: None }, Param { name: "sort", kind: Kind::Enum(&["ascending", "descending", "custom"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.clear_filters",
@@ -3376,6 +3773,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "keep_cards", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.format",
@@ -3388,6 +3786,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "background", kind: Kind::Json, required: false, default: None }, Param { name: "border", kind: Kind::Json, required: false, default: None }, Param { name: "padding", kind: Kind::Json, required: false, default: None }, Param { name: "shadow", kind: Kind::Json, required: false, default: None }, Param { name: "header", kind: Kind::Bool, required: false, default: None }, Param { name: "alt_text", kind: Kind::Text, required: false, default: None }, Param { name: "subtitle", kind: Kind::Json, required: false, default: None }, Param { name: "data_labels", kind: Kind::Json, required: false, default: None }, Param { name: "legend", kind: Kind::Json, required: false, default: None }, Param { name: "x_axis", kind: Kind::Json, required: false, default: None }, Param { name: "y_axis", kind: Kind::Json, required: false, default: None }, Param { name: "objects", kind: Kind::List, required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.props",
@@ -3400,11 +3799,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "layout", kind: Kind::Enum(&["desktop", "mobile"]), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.axis",
         label: "Format a chart axis: range, log scale, gridlines, title, display units, labels",
-        params: "{page, visual, axis: \"x\"|\"y\"|\"y2\", show?, title?: bool|\"text\", title_text?, min?, max?, min_measure?, max_measure? (a measure such as \"[Axis top]\" for the start or end, evaluated in the visual's filters, instead of min or max), start_at_zero?: true, scale?: \"linear\"|\"log\", gridlines?: bool|{show?, color?, width?, style?: solid|dashed|dotted}, display_units?: auto|none|thousands|millions|billions|trillions, precision? (0-15), font_size? (8-60), color?, invert?, type?: \"categorical\"|\"continuous\" (x), clear?: true}: x is categoryAxis, y valueAxis, y2 the secondary axis (combo, line and area charts); null removes one setting, clear removes them all. visuals?: [names] formats those visuals' axis too, in one step. Returns {changed, changes, props}",
+        params: "{page, visual, axis: \"x\"|\"y\"|\"y2\", show?, title?: bool|\"text\", title_text?, min?, max?, min_measure?, max_measure? (a measure such as \"[Axis top]\" for the start or end, evaluated in the visual's filters, instead of min or max), start_at_zero?: true, scale?: \"linear\"|\"log\", gridlines?: bool|{show?, color?, width?, style?: solid|dashed|dotted}, display_units?: auto|none|thousands|millions|billions|trillions, precision? (0-15), font_size? (8-60), color?, invert?, type?: \"categorical\"|\"continuous\" (x), clear?: true}: x is categoryAxis, y valueAxis, y2 the secondary axis (combo, line and area charts); null removes one setting, clear removes them all; ticks and label_angle are refused, Desktop has no such setting. visuals?: [names] formats those visuals' axis too, in one step. Returns {changed, changes, props}",
         at: At::Palette,
         button: "Axes",
         icon: "chart",
@@ -3412,6 +3812,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "axis", kind: Kind::Enum(&["x", "y", "y2"]), required: true, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "show", kind: Kind::Bool, required: false, default: None }, Param { name: "title", kind: Kind::Json, required: false, default: None }, Param { name: "title_text", kind: Kind::Text, required: false, default: None }, Param { name: "min", kind: Kind::Number, required: false, default: None }, Param { name: "max", kind: Kind::Number, required: false, default: None }, Param { name: "min_measure", kind: Kind::Text, required: false, default: None }, Param { name: "max_measure", kind: Kind::Text, required: false, default: None }, Param { name: "start_at_zero", kind: Kind::Bool, required: false, default: None }, Param { name: "scale", kind: Kind::Enum(&["linear", "log"]), required: false, default: None }, Param { name: "gridlines", kind: Kind::Json, required: false, default: None }, Param { name: "display_units", kind: Kind::Enum(&["auto", "none", "thousands", "millions", "billions", "trillions"]), required: false, default: None }, Param { name: "precision", kind: Kind::Integer, required: false, default: None }, Param { name: "font_size", kind: Kind::Number, required: false, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "invert", kind: Kind::Bool, required: false, default: None }, Param { name: "type", kind: Kind::Enum(&["categorical", "continuous"]), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "label_angle", kind: Kind::Number, required: false, default: None }, Param { name: "ticks", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.analytics",
@@ -3424,6 +3825,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "lines", kind: Kind::List, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.small_multiples",
@@ -3436,6 +3838,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "field", kind: Kind::Field, required: false, default: None }, Param { name: "rows", kind: Kind::Integer, required: false, default: None }, Param { name: "columns", kind: Kind::Integer, required: false, default: None }, Param { name: "title", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.tooltip_page",
@@ -3448,6 +3851,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "tooltip_page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.set_type",
@@ -3460,6 +3864,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "type", kind: Kind::Enum(&["report", "tooltip", "drillthrough"]), required: true, default: None }, Param { name: "fields", kind: Kind::List, required: false, default: None }, Param { name: "keep_all_filters", kind: Kind::Bool, required: false, default: None }, Param { name: "cross_report", kind: Kind::Bool, required: false, default: None }, Param { name: "back_button", kind: Kind::Bool, required: false, default: None }, Param { name: "width", kind: Kind::Integer, required: false, default: None }, Param { name: "height", kind: Kind::Integer, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "page.interactions",
@@ -3472,6 +3877,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "rules", kind: Kind::List, required: true, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "slicer.sync_list",
@@ -3484,6 +3890,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "slicer.set_sync",
@@ -3496,6 +3903,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "segments", kind: Kind::List, required: false, default: None }, Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "group", kind: Kind::Text, required: true, default: None }, Param { name: "field_changes", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "filter_changes", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.list",
@@ -3508,11 +3916,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.capture",
         label: "Capture the current state as a bookmark (Desktop's Add bookmark)",
-        params: "{display_name, group?: a group's name or display name, data?: bool (default true), display?: bool (default true), current_page?: bool (default false), visuals?: [names of the active page] (a bookmark of those visuals), key?: string}: writes definition/bookmarks/<name>.bookmark.json (page, hidden visuals, filters) and lists it in bookmarks.json. Returns {bookmark, display_name, group, page}",
+        params: "{display_name, group?: a group's name or display name, data?: bool (default true), display?: bool (default true), current_page?: bool (default false), visuals?: [names of the page shown] (a bookmark of those visuals), key?: string}: writes definition/bookmarks/<name>.bookmark.json (page, hidden visuals, filters) and lists it in bookmarks.json. Returns {bookmark, display_name, group, page}",
         at: At::Pane("Bookmarks pane"),
         button: "Add bookmark",
         icon: "pin",
@@ -3520,6 +3929,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "display_name", kind: Kind::Text, required: true, default: None }, Param { name: "group", kind: Kind::Text, required: false, default: None }, Param { name: "data", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "display", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "current_page", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "key", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.update",
@@ -3532,6 +3942,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "bookmark", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.set",
@@ -3544,6 +3955,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "bookmark", kind: Kind::Text, required: true, default: None }, Param { name: "display_name", kind: Kind::Text, required: false, default: None }, Param { name: "data", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "display", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "current_page", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "group", kind: Kind::Text, required: false, default: None }, Param { name: "index", kind: Kind::Integer, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.remove",
@@ -3556,6 +3968,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "bookmark", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.group",
@@ -3568,6 +3981,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "bookmarks", kind: Kind::List, required: true, default: None }, Param { name: "display_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.ungroup",
@@ -3580,6 +3994,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "group", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.rename_group",
@@ -3592,6 +4007,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "group", kind: Kind::Text, required: true, default: None }, Param { name: "display_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "bookmark.apply",
@@ -3604,6 +4020,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "bookmark", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.settings",
@@ -3616,6 +4033,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "default_interaction", kind: Kind::Enum(&["highlight", "filter"]), required: false, default: None }, Param { name: "drill_filters_other_visuals", kind: Kind::Bool, required: false, default: None }, Param { name: "export_data", kind: Kind::Enum(&["AllowSummarized", "AllowSummarizedAndUnderlying", "None"]), required: false, default: None }, Param { name: "persistent_filters", kind: Kind::Bool, required: false, default: None }, Param { name: "personalize_visuals", kind: Kind::Bool, required: false, default: None }, Param { name: "cross_report_drillthrough", kind: Kind::Bool, required: false, default: None }, Param { name: "filter_pane_visible", kind: Kind::Bool, required: false, default: None }, Param { name: "allow_change_filter_types", kind: Kind::Bool, required: false, default: None }, Param { name: "hide_visual_header", kind: Kind::Bool, required: false, default: None }, Param { name: "modern_visual_header", kind: Kind::Bool, required: false, default: None }, Param { name: "comments", kind: Kind::Bool, required: false, default: None }, Param { name: "enhanced_tooltips", kind: Kind::Bool, required: false, default: None }, Param { name: "scaled_tooltips", kind: Kind::Bool, required: false, default: None }, Param { name: "filter_pane_search", kind: Kind::Bool, required: false, default: None }, Param { name: "filter_pane_hidden_in_edit_mode", kind: Kind::Bool, required: false, default: None }, Param { name: "pages_position", kind: Kind::Enum(&["PagesPane", "Bottom"]), required: false, default: None }, Param { name: "automated_insights", kind: Kind::Bool, required: false, default: None }, Param { name: "default_aggregate_names", kind: Kind::Bool, required: false, default: None }, Param { name: "developer_mode", kind: Kind::Bool, required: false, default: None }, Param { name: "query_limit", kind: Kind::Enum(&["None", "Shared", "Premium", "SQLServerAS", "AzureAS", "Custom", "Auto"]), required: false, default: None }, Param { name: "custom_memory_limit", kind: Kind::Text, required: false, default: None }, Param { name: "custom_timeout_limit", kind: Kind::Text, required: false, default: None }, Param { name: "default_perspective", kind: Kind::Text, required: false, default: None }, Param { name: "locale", kind: Kind::Text, required: false, default: None }, Param { name: "display_units_none", kind: Kind::Bool, required: false, default: None }, Param { name: "field_parameter_skip_levels", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.pause_visuals",
@@ -3628,6 +4046,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "paused", kind: Kind::Bool, required: false, default: Some("true") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.refresh_visuals",
@@ -3640,11 +4059,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.refresh",
         label: "Refresh one visual: evaluate it once on the next view, the report's other visuals staying paused",
-        params: "{page, visual}: the Refresh of a paused visual's pending-changes banner (Desktop's Optimize                  › Pause visuals): the next view evaluates that visual once; the report stays paused and its                  other visuals keep their last state. The report and the model are not changed. Returns                  {paused, page, visual, refresh}",
+        params: "{page, visual}: the Refresh of a paused visual's pending-changes banner (Desktop's Optimize › Pause visuals): the next view evaluates that visual once; the report stays paused and its other visuals keep their last state. The report and the model are not changed. Returns {paused, page, visual, refresh}",
         at: At::Menu(Menu::Visual),
         button: "Refresh visual",
         icon: "reload",
@@ -3652,6 +4072,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.query_reduction",
@@ -3664,11 +4085,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "preset", kind: Kind::Enum(&["query_reduction", "interactivity"]), required: false, default: None }, Param { name: "disable_cross_highlighting", kind: Kind::Bool, required: false, default: None }, Param { name: "slicers", kind: Kind::Enum(&["instantly", "apply_button"]), required: false, default: None }, Param { name: "filters", kind: Kind::Enum(&["instantly", "apply_buttons", "single_button"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "report.add_apply_all_slicers",
         label: "Insert an Apply all slicers button on a page (Optimize: Apply all slicers)",
-        params: "{page, x?, y?, width?, height?}: Desktop's Optimize › Apply all slicers: an Apply all slicers                  button on the page, as button.add {kind: apply_all_slicers} inserts it (default 100 x 40,                  centred); the page's slicers' changes then wait until a reader presses it (view.interact                  button). Returns button.add's answer {page, visual, kind, action, position, warnings}",
+        params: "{page, x?, y?, width?, height?}: Desktop's Optimize › Apply all slicers: an Apply all slicers button on the page, as button.add {kind: apply_all_slicers} inserts it (default 100 x 40, centred); the page's slicers' changes then wait until a reader presses it (view.interact button). Returns button.add's answer {page, visual, kind, action, position, warnings}",
         at: At::Ribbon { tab: Tab::Optimize, group: "Apply" },
         button: "Apply all slicers",
         icon: "check",
@@ -3676,11 +4098,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.drill_filter",
         label: "Apply a visual's drill down filters to the entire page or to the visual only",
-        params: "{page, visual, apply_to: \"page\"|\"visual\"|\"default\"}: Desktop's \"Apply drill down filters \n                 to\" (drillFilterOtherVisuals): \"page\" makes drilling into the visual filter the page's \n                 other visuals, \"visual\" keeps the drill to the visual, \"default\" removes it (Desktop then keeps the drill \n                 to the visual; the report's \"Drilling filters other visuals\" is not read). Returns {visual, changed, apply_to, \n                 filters_other_visuals}",
+        params: "{page, visual, apply_to: \"page\"|\"visual\"|\"default\"}: Desktop's \"Apply drill down filters to\" (drillFilterOtherVisuals): \"page\" makes drilling into the visual filter the page's other visuals, \"visual\" keeps the drill to the visual, \"default\" removes it (Desktop then keeps the drill to the visual; the report's \"Drilling filters other visuals\" is not read). Returns {visual, changed, apply_to, filters_other_visuals}",
         at: At::Ribbon { tab: Tab::Format, group: "Interactions" },
         button: "Apply drill down filters to",
         icon: "hierarchy",
@@ -3688,6 +4111,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "apply_to", kind: Kind::Enum(&["page", "visual", "default"]), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.order",
@@ -3700,6 +4124,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "to", kind: Kind::Enum(&["front", "back", "forward", "backward"]), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.set_hidden",
@@ -3712,6 +4137,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "hidden", kind: Kind::Bool, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.rename_group",
@@ -3724,6 +4150,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "group", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "display_name", kind: Kind::Text, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.tab_order",
@@ -3736,6 +4163,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visuals", kind: Kind::List, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.copy",
@@ -3748,6 +4176,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "visual.cut",
@@ -3760,6 +4189,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.paste",
@@ -3772,6 +4202,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "clip", kind: Kind::Json, required: true, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "mobile", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.copy_format",
@@ -3784,6 +4215,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "from", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "to", kind: Kind::List, required: true, default: None }, Param { name: "to_page", kind: Kind::Name(Obj::Page), required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.duplicate",
@@ -3796,6 +4228,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "mobile", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.move",
@@ -3808,6 +4241,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visuals", kind: Kind::Json, required: true, default: None }, Param { name: "within_page", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.align",
@@ -3820,6 +4254,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "to", kind: Kind::Enum(&["left", "center", "right", "top", "middle", "bottom", "distribute_horizontal", "distribute_vertical"]), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.group",
@@ -3832,6 +4267,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "visuals", kind: Kind::List, required: false, default: None }, Param { name: "display_name", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.ungroup",
@@ -3844,6 +4280,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.mobile",
@@ -3856,6 +4293,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "x", kind: Kind::Number, required: false, default: None }, Param { name: "y", kind: Kind::Number, required: false, default: None }, Param { name: "width", kind: Kind::Number, required: false, default: None }, Param { name: "height", kind: Kind::Number, required: false, default: None }, Param { name: "layout", kind: Kind::Json, required: false, default: None }, Param { name: "visuals", kind: Kind::Json, required: false, default: None }, Param { name: "snap", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.mobile_format",
@@ -3868,6 +4306,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "title", kind: Kind::Json, required: false, default: None }, Param { name: "background", kind: Kind::Json, required: false, default: None }, Param { name: "border", kind: Kind::Json, required: false, default: None }, Param { name: "objects", kind: Kind::Json, required: false, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.mobile_auto",
@@ -3880,6 +4319,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.mobile_remove_all",
@@ -3892,6 +4332,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.series",
@@ -3904,11 +4345,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "target", kind: Kind::Json, required: false, default: None }, Param { name: "color", kind: Kind::Color, required: false, default: None }, Param { name: "labels", kind: Kind::Json, required: false, default: None }, Param { name: "line", kind: Kind::Json, required: false, default: None }, Param { name: "objects", kind: Kind::List, required: false, default: None }, Param { name: "clear", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "series", kind: Kind::List, required: false, default: None }, Param { name: "colors", kind: Kind::Json, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.conditional",
         label: "Set or remove a conditional format: color scale, rules, field value, icons, data bars, web URL",
-        params: "{page, visual, target?: background|font_color|icon|data_bars|web_url (tables), font_color|category_color (cards), data_color|label_color (charts), title_text|title_color|title_background|subtitle_text|subtitle_color|visual_background|border_color (every visual: one value, no series) | {object, property}, series?: field (the column or measure formatted; tables need it unless the rule's field is bound), occurrence?: n (which binding of series when it is bound more than once; 1), apply_to?: values|values_and_totals|totals, rule: {gradient: {field, min, mid?, max, empty?: zero|none|#hex}} | {rules: {field, cases: [{op: =|>|>=|<|<=|between, value|values, color}], else?}} | {field_value: {field, as?: color|value}} | {icons: {field, cases: [{op, value, icon}] | preset + thresholds: [low, high], else?, position?: before|after|only, align?: top|middle|bottom}} | {data_bars: {positive?, negative?, axis?, reverse?, show_bar_only?, min?, max?}} | {web_url: {field}} | null} or {page, visual, conditional: [items like that]}: stops are \"#hex\", {color, value} or {color, value: 0-100, percent: true} (a percent of                  the lowest to highest value)",
+        params: "{page, visual, target?: background|font_color|icon|data_bars|web_url (tables), font_color|category_color (cards), data_color|label_color (charts), title_text|title_color|title_background|subtitle_text|subtitle_color|visual_background|border_color (every visual: one value, no series) | {object, property}, series?: field (the column or measure formatted; tables need it unless the rule's field is bound), occurrence?: n (which binding of series when it is bound more than once; 1), apply_to?: values|values_and_totals|totals, rule: {gradient: {field, min, mid?, max, empty?: zero|none|#hex}} | {rules: {field, cases: [{op: =|>|>=|<|<=|between, value|values, color}], else?}} | {field_value: {field, as?: color|value}} | {icons: {field, cases: [{op, value, icon}] | preset + thresholds: [low, high], else?, position?: before|after|only, align?: top|middle|bottom}} | {data_bars: {positive?, negative?, axis?, reverse?, show_bar_only?, min?, max?}} | {web_url: {field}} | null} or {page, visual, conditional: [items like that]}: stops are \"#hex\", {color, value} or {color, value: 0-100, percent: true} (a percent of the lowest to highest value)",
         at: At::Palette,
         button: "Conditional formatting",
         icon: "palette",
@@ -3916,6 +4358,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: true, default: None }, Param { name: "target", kind: Kind::Json, required: false, default: None }, Param { name: "series", kind: Kind::Field, required: false, default: None }, Param { name: "occurrence", kind: Kind::Integer, required: false, default: None }, Param { name: "apply_to", kind: Kind::Enum(&["values", "values_and_totals", "totals"]), required: false, default: None }, Param { name: "rule", kind: Kind::Json, required: false, default: None }, Param { name: "conditional", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "visual.options",
@@ -3928,6 +4371,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "visual_type", kind: Kind::Name(Obj::VisualType), required: false, default: None }, Param { name: "object", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "theme.get",
@@ -3940,6 +4384,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "theme.set",
@@ -3952,6 +4397,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "theme", kind: Kind::Json, required: false, default: None }, Param { name: "builtin", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.import",
@@ -3964,6 +4410,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.export",
@@ -3976,6 +4423,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "path", kind: Kind::Path, required: true, default: None }, Param { name: "overwrite", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.remove",
@@ -3988,6 +4436,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.set_colors",
@@ -4000,6 +4449,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "data_colors", kind: Kind::List, required: false, default: None }, Param { name: "background", kind: Kind::Color, required: false, default: None }, Param { name: "foreground", kind: Kind::Color, required: false, default: None }, Param { name: "table_accent", kind: Kind::Color, required: false, default: None }, Param { name: "good", kind: Kind::Color, required: false, default: None }, Param { name: "neutral", kind: Kind::Color, required: false, default: None }, Param { name: "bad", kind: Kind::Color, required: false, default: None }, Param { name: "maximum", kind: Kind::Color, required: false, default: None }, Param { name: "center", kind: Kind::Color, required: false, default: None }, Param { name: "minimum", kind: Kind::Color, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.set_text_classes",
@@ -4012,6 +4462,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "callout", kind: Kind::Json, required: false, default: None }, Param { name: "title", kind: Kind::Json, required: false, default: None }, Param { name: "header", kind: Kind::Json, required: false, default: None }, Param { name: "label", kind: Kind::Json, required: false, default: None }, Param { name: "largeTitle", kind: Kind::Json, required: false, default: None }, Param { name: "dataTitle", kind: Kind::Json, required: false, default: None }, Param { name: "boldLabel", kind: Kind::Json, required: false, default: None }, Param { name: "largeLabel", kind: Kind::Json, required: false, default: None }, Param { name: "largeLightLabel", kind: Kind::Json, required: false, default: None }, Param { name: "lightLabel", kind: Kind::Json, required: false, default: None }, Param { name: "semiboldLabel", kind: Kind::Json, required: false, default: None }, Param { name: "smallLabel", kind: Kind::Json, required: false, default: None }, Param { name: "smallLightLabel", kind: Kind::Json, required: false, default: None }, Param { name: "smallDataLabel", kind: Kind::Json, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.set_visual_style",
@@ -4024,6 +4475,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "visual_type", kind: Kind::Name(Obj::VisualType), required: true, default: None }, Param { name: "object", kind: Kind::Text, required: true, default: None }, Param { name: "property", kind: Kind::Text, required: true, default: None }, Param { name: "value", kind: Kind::Json, required: true, default: None }, Param { name: "state", kind: Kind::Text, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "theme.customize",
@@ -4036,6 +4488,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Report],
         form: &[Param { name: "name", kind: Kind::Text, required: false, default: None }, Param { name: "data_colors", kind: Kind::List, required: false, default: None }, Param { name: "background", kind: Kind::Color, required: false, default: None }, Param { name: "foreground", kind: Kind::Color, required: false, default: None }, Param { name: "table_accent", kind: Kind::Color, required: false, default: None }, Param { name: "good", kind: Kind::Color, required: false, default: None }, Param { name: "neutral", kind: Kind::Color, required: false, default: None }, Param { name: "bad", kind: Kind::Color, required: false, default: None }, Param { name: "maximum", kind: Kind::Color, required: false, default: None }, Param { name: "center", kind: Kind::Color, required: false, default: None }, Param { name: "minimum", kind: Kind::Color, required: false, default: None }, Param { name: "text_classes", kind: Kind::Json, required: false, default: None }, Param { name: "styles", kind: Kind::Json, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "dax.validate_query",
@@ -4048,11 +4501,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "query", kind: Kind::Dax, required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.evaluate",
         label: "Run a DAX query (DEFINE / EVALUATE / ORDER BY / START AT) over the open file's stored data and return the rows",
-        params: "{query: string, max_rows?: int (rows returned per EVALUATE, default 10000, at most 1000000), timeout_ms?: int (default 30000, at most 600000), as_of?: string (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\": what TODAY()/NOW() return, local time; default the session's clock), utc_offset_minutes?: int (local time minus UTC, -1080 to 1080, default the process's local clock: the machine's time zone in the desktop app and the CLI, UTC or --local-offset on a server; what UTCNOW()/UTCTODAY() subtract from NOW()/TODAY(), as Desktop's machine time zone does), allow_cache_abf?: bool (default true), cache_abf?: string (PBIP: read this cache.abf instead of the project's, read-only), detail?: bool (default false: also return the query detail)}: data comes from a PBIX's DataModel, a PBIP's bicraft data snapshot (.pbi/bicraft-data.bin, written by model.refresh, while it is newer than .pbi/cache.abf), else its .pbi/cache.abf (or the session's or the command's cache_abf, which wins; not read when allow_cache_abf is false), then the tables' partitions (M queries, DAX literal tables). The query is validated first. DEFINE MEASURE/VAR/TABLE/COLUMN are supported (FUNCTION is not). Returns {results: [{columns: [{name, type}], rows: [{column: value}], row_count, truncated}] (one per EVALUATE), data_source, elapsed_ms, detail?}: with detail: true, detail is {total_ms, storage_ms (BIcraft's column-store requests), evaluation_ms (the rest of its evaluation), storage_requests, cache_hits, rows_scanned, rows_materialized, requests: [{kind, function?, table, columns, group_by, filters, rows_scanned, rows_returned, ms, cache (none, miss, hit, derived, aggregation), level, answered}], requests_dropped}, BIcraft's own timings of its own engine. Model columns are named Table[Column], others [Name]; dates are ISO text, blanks null. A function or construct bicraft's evaluator does not support is an error naming it; nothing is changed",
+        params: "{query: string, max_rows?: int (rows returned per EVALUATE, default 10000, at most 1000000), timeout_ms?: int (default 30000, at most 600000), as_of?: string (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\": what TODAY()/NOW() return, local time; default the session's clock), utc_offset_minutes?: int (local time minus UTC, -1080 to 1080, default the process's local clock: the machine's time zone in the desktop app and the CLI, UTC or --local-offset on a server; what UTCNOW()/UTCTODAY() subtract from NOW()/TODAY(), as Desktop's machine time zone does), allow_cache_abf?: bool (default true), cache_abf?: string (PBIP: read this cache.abf instead of the project's, read-only), detail?: bool (default false: also return the query detail)}: data comes from a PBIX's DataModel, a PBIP's bicraft data snapshot (.pbi/bicraft-data.bin, written by model.refresh, while it is newer than .pbi/cache.abf), else its .pbi/cache.abf (or the session's or the command's cache_abf, which wins; not read when allow_cache_abf is false), then the tables' partitions (M queries, calculated tables computed over them). The query is validated first. DEFINE MEASURE/VAR/TABLE/COLUMN/FUNCTION are supported. Returns {results: [{columns: [{name, type}], rows: [{column: value}], row_count, truncated}] (one per EVALUATE), data_source, elapsed_ms, detail?, aggregations? (the user-defined aggregation tables that answered the query, or why none did)}: with detail: true, detail is {total_ms, storage_ms (BIcraft's column-store requests), evaluation_ms (the rest of its evaluation), storage_requests, cache_hits, rows_scanned, rows_materialized, work_units (steps of its evaluator), rows_one_by_one (rows it took one at a time), requests: [{kind, function?, table, columns, group_by, filters, rows_scanned, rows_returned, ms, cache (none, miss, hit, derived, aggregation), level, answered}], requests_dropped}, BIcraft's own timings of its own engine. Model columns are named Table[Column], others [Name]; dates are ISO text, blanks null. A function or construct bicraft's evaluator does not support is an error naming it; nothing is changed",
         at: At::Pane("DAX query view"),
         button: "Run DAX query",
         icon: "play",
@@ -4060,6 +4514,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "query", kind: Kind::Dax, required: true, default: None }, Param { name: "max_rows", kind: Kind::Integer, required: false, default: None }, Param { name: "timeout_ms", kind: Kind::Integer, required: false, default: None }, Param { name: "as_of", kind: Kind::Text, required: false, default: None }, Param { name: "utc_offset_minutes", kind: Kind::Integer, required: false, default: None }, Param { name: "allow_cache_abf", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "cache_abf", kind: Kind::Path, required: false, default: None }, Param { name: "detail", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.apply_define",
@@ -4072,11 +4527,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "query", kind: Kind::Dax, required: true, default: None }, Param { name: "measures", kind: Kind::List, required: false, default: None }, Param { name: "functions", kind: Kind::List, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "dax.format",
         label: "Format a DAX query or expression: one clause per line, long calls broken, comments kept",
-        params: "{query: string (a DAX query starting with DEFINE or EVALUATE, or a DAX expression),                  max_width?: int (20 to 1000, default 100), indent?: int (spaces per level, 0 to 16, default                  4), style?: query (default) | formula (the formula bar's Format DAX: BIcraft's style after the DAX formatting conventions SQLBI describes publicly: function names and keywords in upper case, `SUM ( T[C] )`, the expression after RETURN on its own line one level in)}: returns {query (the formatted text), changed}. Except the formula style's upper case, only white space changes: tokens,                  comments, texts and names stay as written, and the result is checked to hold the same                  tokens and comments. DEFINE, EVALUATE, ORDER BY and START AT start a line, each definition                  one level in; a call or {…} that does not fit, or holds VAR or a line comment, gets one                  argument per line. Idempotent: formatting the result changes nothing. Text that does not                  parse is an error; nothing is changed",
+        params: "{query: string (a DAX query starting with DEFINE or EVALUATE, or a DAX expression), max_width?: int (20 to 1000, default 100), indent?: int (spaces per level, 0 to 16, default 4), style?: query (default) | formula (the formula bar's Format DAX: BIcraft's style after the DAX formatting conventions SQLBI describes publicly: function names and keywords in upper case, `SUM ( T[C] )`, the expression after RETURN on its own line one level in)}: returns {query (the formatted text), changed}. Except the formula style's upper case, only white space changes: tokens, comments, texts and names stay as written, and the result is checked to hold the same tokens and comments. DEFINE, EVALUATE, ORDER BY and START AT start a line, each definition one level in; a call or {…} that does not fit, or holds VAR or a line comment, gets one argument per line. Idempotent: formatting the result changes nothing. Text that does not parse is an error; nothing is changed",
         at: At::Palette,
         button: "Format query",
         icon: "format",
@@ -4084,6 +4540,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "query", kind: Kind::Dax, required: true, default: None }, Param { name: "max_width", kind: Kind::Integer, required: false, default: None }, Param { name: "indent", kind: Kind::Integer, required: false, default: None }, Param { name: "style", kind: Kind::Enum(&["query", "formula"]), required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.define_query",
@@ -4096,6 +4553,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "measure", kind: Kind::Name(Obj::Measure), required: false, default: None }, Param { name: "references", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "daxq.quick_query",
@@ -4108,6 +4566,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "kind", kind: Kind::Enum(&["top_rows", "distinct_values", "evaluate_measure", "define_measures", "define_with_references", "evaluate_function", "define_function", "define_function_with_references", "define_functions", "define_new_function"]), required: true, default: None }, Param { name: "table", kind: Kind::Name(Obj::Table), required: false, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: false, default: None }, Param { name: "measure", kind: Kind::Name(Obj::Measure), required: false, default: None }, Param { name: "function", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "daxq.column_statistics",
@@ -4120,11 +4579,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "table", kind: Kind::Name(Obj::Table), required: true, default: None }, Param { name: "column", kind: Kind::Name(Obj::Column), required: true, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.cancel",
         label: "Cancel the running DAX queries of this session",
-        params: "{}: every dax.evaluate of this session that started before this call stops at its next                  budget check and fails with \"cancelled by the client\"; returns {running} (how many were                  running). Read-only: a server runs it beside the query it stops. Nothing else is changed",
+        params: "{}: every dax.evaluate of this session that started before this call stops at its next budget check and fails with \"cancelled by the client\"; returns {running} (how many were running). Read-only: a server runs it beside the query it stops. Nothing else is changed",
         at: At::Palette,
         button: "Cancel query",
         icon: "close",
@@ -4132,11 +4592,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.queries",
         label: "The DAX query view's tabs of the open file",
-        params: "{}: returns {tabs: [{name, text}], default_tab, saved_in: project|session, dirty, generation,                  error}: what file.open read from a PBIP project's DAXQueries folder (one .dax file per tab,                  .pbi/daxQueries.json for the order and the tab shown; docs/formats/dax-queries.md), as                  dax.set_queries changed it. `saved_in` is session for a PBIX, PBIT or model.bim (the tabs                  are not written into those); `generation` changes with every file.open",
+        params: "{}: returns {tabs: [{name, text}], default_tab, saved_in: project|session, dirty, generation, error}: what file.open read from a PBIP project's DAXQueries folder (one .dax file per tab, .pbi/daxQueries.json for the order and the tab shown; docs/formats/dax-queries.md), as dax.set_queries changed it. `saved_in` is session for a PBIX, PBIT or model.bim (the tabs are not written into those); `generation` changes with every file.open",
         at: At::Palette,
         button: "DAX query tabs",
         icon: "list",
@@ -4144,11 +4605,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "dax.set_queries",
         label: "Set the DAX query view's tabs that the next save writes into the project",
-        params: "{tabs: [{name: string, text?: string}], default_tab?: string}: replaces the open file's DAX                  query tabs (at most 1000; each name a valid file name on Windows and Linux, unique                  ignoring case, at most 200 characters; each text at most 16 MiB). An unsaved change                  (`dirty.queries` of the snapshot), not a model edit and no undo step: file.save writes                  them into a PBIP project's DAXQueries folder (one `<name>.dax` file per tab, removing the                  files of closed tabs, and .pbi/daxQueries.json), file.save_as and project.new into the new                  project; a PBIX, PBIT or model.bim keeps them for the session. Returns {tabs, changed,                  dirty, saved_in}",
+        params: "{tabs: [{name: string, text?: string}], default_tab?: string}: replaces the open file's DAX query tabs (at most 1000; each name a valid file name on Windows and Linux, unique ignoring case, at most 200 characters; each text at most 16 MiB). An unsaved change (`dirty.queries` of the snapshot), not a model edit and no undo step: file.save writes them into a PBIP project's DAXQueries folder (one `<name>.dax` file per tab, removing the files of closed tabs, and .pbi/daxQueries.json), file.save_as and project.new into the new project; a PBIX, PBIT or model.bim keeps them for the session. Returns {tabs, changed, dirty, saved_in}",
         at: At::Palette,
         button: "Keep DAX query tabs",
         icon: "save",
@@ -4156,11 +4618,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "tabs", kind: Kind::Json, required: true, default: None }, Param { name: "default_tab", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("It sets the tabs' text: Undo does not take it back"),
     },
     Cmd {
         id: "dax.clear_cache",
         label: "Drop what DAX queries and the viewer keep between them, keeping the open data and its decoded columns",
-        params: "{}: clears the storage engine's cache (grouped scans, lookup tables, kept tables and                  iterator results), what it computed from the rows of each column (rows per code) and                  the viewer's cached results, as Analysis Services' ClearCache leaves the data and its                  dictionaries in memory and the caches empty; the next query runs cold. Returns                  {columns, results}: the columns cleared and the results dropped",
+        params: "{}: clears the storage engine's cache (grouped scans, lookup tables, kept tables and iterator results), what it computed from the rows of each column (rows per code) and the viewer's cached results, as Analysis Services' ClearCache leaves the data and its dictionaries in memory and the caches empty; the next query runs cold. Returns {columns, results}: the columns cleared and the results dropped",
         at: At::Ribbon { tab: Tab::Optimize, group: "DAX engine" },
         button: "Clear cache",
         icon: "reload",
@@ -4168,6 +4631,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::Mutating,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "dax.aggregations",
@@ -4180,11 +4644,12 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "enabled", kind: Kind::Bool, required: false, default: None }, Param { name: "build", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::ReadOnly,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "dax.memory",
         label: "Memory budget for the data DAX queries keep: set it for the session and report what is held",
-        params: "{budget?: int | string | null (bytes, or text with a binary K, M, G or T suffix such as \"300M\"; 0 or \"unlimited\": no budget; null: back to the environment variable BICRAFT_MEMORY_BUDGET, else no budget), query_budget?: int | string | null (the cap of one query's formula-engine memory, same forms; null: back to BICRAFT_QUERY_BUDGET, else the memory budget)}: a query whose tables, groupings, scan states, sort keys and answer rows would exceed its cap is refused with an error naming the part and the cap (a TOPN over a large grouping, or an ORDER BY cut by max_rows, is selected block by block instead); under a budget the stored data's decompressed backup is moved to a temporary file (BICRAFT_SPILL_DIR, else the system's temporary folder) and read from it, the storage engine's caches take at most a quarter of the budget and are dropped first, then the least recently used decoded columns not in use by a query are dropped (read again when needed, with the same results); a column over half the budget is read segment by segment from the temporary file through a segment cache of at most half the budget; a column whose values, or one of whose segments, cannot fit is refused with an error naming it. Without a budget the DataModel of a large file stays compressed in memory and only what queries read is decompressed (backup.where: memory, compressed or file). A budget set before file.open leaves the DataModel in the package file and decompresses it as a stream to the temporary file. Returns {budget, budget_source, counted_bytes, peak_counted_bytes, columns, column_bytes, largest_column_bytes, columns_held_elsewhere, storage_cache_bytes, backup: {where, bytes}, spill_dir, spill_error, evictions, plain_dropped, cache_drops, refused, lazy_columns, lazy_reads, column_reads, segment_cache: {bytes, protected_bytes, cap, segments, loads, hits, shared, evictions}, segment_load_failures, query: {cap, cap_source, last_peak_bytes, peak_bytes, refused}, limit: {limit, reserved_bytes, peak_reserved_bytes, by_class: {kept, query, background, io}, refused, evictions, running_queries, session_reserved_bytes, process_peak_bytes}}. Under the process' memory limit (BICRAFT_MEMORY_LIMIT) there is always a budget (half of it unless set), and every large allocation is reserved against the limit first: what does not fit frees what sessions keep, then is refused with an error naming it; running queries share the limit fairly",
+        params: "{budget?: int | string | null (bytes, or text with a binary K, M, G or T suffix such as \"300M\"; 0 or \"unlimited\": no budget; null: back to the environment variable BICRAFT_MEMORY_BUDGET, else half the process' memory limit), query_budget?: int | string | null (the cap of one query's formula-engine memory, same forms; null: back to BICRAFT_QUERY_BUDGET, else the memory budget)}: a query whose tables, groupings, scan states, sort keys and answer rows would exceed its cap is refused with an error naming the part and the cap (a TOPN over a large grouping, or an ORDER BY cut by max_rows, is selected block by block instead); under a budget the stored data's decompressed backup is moved to a temporary file (BICRAFT_SPILL_DIR, else the system's temporary folder) and read from it, the storage engine's caches take at most a quarter of the budget and are dropped first, then the least recently used decoded columns not in use by a query are dropped (read again when needed, with the same results); a column over half the budget is read segment by segment from the temporary file through a segment cache of at most half the budget; a column whose values, or one of whose segments, cannot fit is refused with an error naming it. Without a budget the DataModel of a large file stays compressed in memory and only what queries read is decompressed (backup.where: memory, compressed or file). A budget set before file.open leaves the DataModel in the package file and decompresses it as a stream to the temporary file. Returns {budget, budget_source, counted_bytes, peak_counted_bytes, columns, column_bytes, largest_column_bytes, columns_held_elsewhere, storage_cache_bytes, backup: {where, bytes}, spill_dir, spill_error, evictions, plain_dropped, values_dropped, cache_drops, refused, lazy_columns, lazy_reads, column_reads, segment_cache: {bytes, protected_bytes, cap, segments, loads, hits, shared, evictions}, segment_load_failures, query: {cap, cap_source, last_peak_bytes, peak_bytes, refused}, limit: {limit, reserved_bytes, peak_reserved_bytes, by_class: {kept, query, background, io}, refused, evictions, running_queries, session_reserved_bytes, process_peak_bytes}}. Under the process' memory limit (BICRAFT_MEMORY_LIMIT, else three quarters of the memory the machine or its container gives, where the system says it) there is always a budget (half of it unless set), and every large allocation is reserved against the limit first: what does not fit frees what sessions keep, then is refused with an error naming it; running queries share the limit fairly",
         at: At::Ribbon { tab: Tab::Optimize, group: "DAX engine" },
         button: "Memory budget",
         icon: "settings",
@@ -4192,18 +4657,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "budget", kind: Kind::Text, required: false, default: None }, Param { name: "query_budget", kind: Kind::Text, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: Some("It sets this session, not the file: Undo does not take it back"),
     },
     Cmd {
         id: "perf.results",
         label: "The Performance analyzer's recording: BIcraft's evaluation and render time and DAX query text of each visual evaluated",
-        params: "{}: returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, cause: \"refresh\"|\"view\"|\"window\" (`visual.rows`' whole result), evaluation_ms, render_ms|null, total_ms, status, reason?, rows, query|null, query_notes}], dropped, clock: \"monotonic\", measured_by: \"BIcraft\"}. Times are BIcraft's own (its evaluator, its renderer), in milliseconds from a monotonic clock",
+        params: "{requests?: bool (default false: each event's detail gives its totals and the five slowest storage requests; true: every request)}: returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, cause: \"refresh\"|\"view\"|\"window\" (`visual.rows`' whole result), evaluation_ms, render_ms|null, total_ms, status, reason?, rows, query|null, query_notes, detail? (as dax.evaluate {detail: true}, requests_omitted)}], dropped, clock: \"monotonic\", measured_by: \"BIcraft\"}. Times are BIcraft's own (its evaluator, its renderer), in milliseconds from a monotonic clock",
         at: At::Ribbon { tab: Tab::Optimize, group: "Performance" },
         button: "Performance analyzer",
         icon: "chart",
         shortcut: None,
         needs: &[],
-        form: &[],
+        form: &[Param { name: "requests", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perf.start",
@@ -4216,18 +4683,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perf.refresh",
         label: "Refresh visuals: evaluate every visual of a page afresh (without the result cache), each timed and recorded",
-        params: "{page?: string (name or display name; default the page shown), visual?: string (only this visual)}: needs a recording (perf.start); the visuals are evaluated under the viewer's slicer selections and cross-filters, decoded columns staying cached; returns {page, visuals: [events as perf.results lists them]}",
+        params: "{page?: string (name or display name; default the page shown), visual?: string (only this visual), requests?: bool (as perf.results)}: needs a recording (perf.start); the visuals are evaluated under the viewer's slicer selections and cross-filters, decoded columns staying cached; returns {page, visuals: [events as perf.results lists them]}",
         at: At::Palette,
         button: "Refresh visuals",
         icon: "reload",
         shortcut: None,
         needs: &[Need::Report],
-        form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }],
+        form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: false, default: None }, Param { name: "visual", kind: Kind::Name(Obj::Visual), required: false, default: None }, Param { name: "requests", kind: Kind::Bool, required: false, default: Some("false") }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perf.stop",
@@ -4240,6 +4709,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perf.clear",
@@ -4252,6 +4722,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perf.render",
@@ -4264,6 +4735,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "page", kind: Kind::Name(Obj::Page), required: true, default: None }, Param { name: "times", kind: Kind::Json, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "perf.export",
@@ -4276,18 +4748,20 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "out", kind: Kind::Path, required: true, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "model.refresh",
         label: "Refresh the open PBIX file's or PBIP project's import tables with bicraft (Power Query evaluator, explicitly allowed connectors such as Databricks): into the PBIX's DataModel, or the project's own data snapshot",
-        params: "{tables?: [string] (default: every table whose Include in report refresh is on; a table left out, excludeFromModelRefresh, is listed in `skipped`), schema?: bool (default false: data only, the rows loaded into the columns the model has; true: schema and data, each table's columns first follow its query's, as model.refresh_schema does, then the rows load; the result's `schema` lists the column changes), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"synapse\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"datavirtuality\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"analysisservices\" | \"atscale\" | \"azurestorage\" | \"cosmosdb\" | \"resourcegraph\" | \"costmanagement\" | \"activedirectory\" | \"amazons3\" | \"amazonathena\" | \"deltasharing\" | \"fhir\" | \"exasol\" | \"netezza\" | \"oracle\" | \"bigquery\" | \"salesforce\" | \"starburst\" | \"opensearch\" | \"elasticsearch\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\" | \"googlesheets\" | \"googleanalytics\" | \"smartsheet\" | \"sdmx\"] (default none: a query that reads an external source fails, as before), external_links?: bool (default false: Databricks results inline, network only to the workspace host the query names; true: large results through presigned cloud-storage links, fetched without the token), data_root?: string, force?: bool (PBIX, default false: refused while the model has unsaved edits; true: the file's saved model is refreshed and the edits stay unsaved), backup?: bool (PBIX, default false: true keeps the previous file as <name>.bak), utc_offset_minutes?: int (local time minus UTC, -1080 to 1080, default the process's local clock, as in dax.evaluate: what DateTime.LocalNow() adds to the refresh time and what NOW()/TODAY() in calculated tables and columns add to UTCNOW()/UTCTODAY()), full?: bool (default false: an import table whose query, the queries and parameters it references, the refresh's options and every local file or folder it read (size and modification time) are the same as at the last refresh keeps its rows, listed in `reused`; a query that reads a connector or the clock always runs; true: every query runs again)}. On a PBIX the new rows are written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, partitions Ready with the refresh time): every import and calculated table, or the `tables` named plus the calculated tables and columns that read them (a table whose calculated columns read them keeps its stored rows and gets those columns recomputed, origin `stored`); the other tables keep their storage byte for byte. Nothing is written unless every table loads; the file is written to a temporary sibling, reopened with bicraft's reader, then replaced atomically; the rows are reserved against the memory limit (BICRAFT_MEMORY_LIMIT) as they load. A PBIX returns {path, format: pbix, refreshed_at, tables: [{table, origin (m|dax|stored), rows, columns, partitions, ms}], kept, reused (tables whose storage was kept, their sources unchanged since this session's last refresh of the file), written (false: every table was reused, the file is left as it was), skipped, stale: [{table, column, reason}], connectors, statements, bytes, previous_bytes, backup, verified, phases_ms: {load, encode, write_verify}, elapsed_ms, warnings}. On a PBIP project: M partitions run in bicraft's Power Query evaluator (column selections, simple row filters and row limits fold into the source query; DateTimeZone.UtcNow() is the refresh time), then calculated tables and columns in its DAX evaluator. A Snowflake or Databricks token source.credentials keeps for the query's host is used first; else the Databricks token is read from the environment variable BICRAFT_DATABRICKS_TOKEN (the CLI asks for it, masked, when unset), the Snowflake programmatic access token from BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names (the CLI also asks), when the first request is made; a token is never written, logged or returned. SQL Server credentials come from source.credentials (this session, in memory) or BICRAFT_SQLSERVER_USER / BICRAFT_SQLSERVER_PASSWORD, read when a connection opens, never written, logged or returned. PostgreSQL credentials likewise come from source.credentials {kind: postgresql} or BICRAFT_POSTGRESQL_USER / BICRAFT_POSTGRESQL_PASSWORD. MySQL credentials from source.credentials {kind: mysql} or BICRAFT_MYSQL_USER / BICRAFT_MYSQL_PASSWORD. MariaDB credentials from source.credentials {kind: mariadb} or BICRAFT_MARIADB_USER / BICRAFT_MARIADB_PASSWORD. Vertica credentials from source.credentials {kind: vertica} or BICRAFT_VERTICA_USER / BICRAFT_VERTICA_PASSWORD. Data Virtuality credentials from source.credentials {kind: datavirtuality} or BICRAFT_DATAVIRTUALITY_USER / BICRAFT_DATAVIRTUALITY_PASSWORD. Db2 credentials from source.credentials {kind: db2} or BICRAFT_DB2_USER / BICRAFT_DB2_PASSWORD. Informix credentials from source.credentials {kind: informix} or BICRAFT_INFORMIX_USER / BICRAFT_INFORMIX_PASSWORD. SAP HANA credentials from source.credentials {kind: saphana} or BICRAFT_SAPHANA_USER / BICRAFT_SAPHANA_PASSWORD. ClickHouse credentials from source.credentials {kind: clickhouse} or BICRAFT_CLICKHOUSE_USER / BICRAFT_CLICKHOUSE_PASSWORD. Azure Data Explorer tokens from source.sign_in or source.credentials {kind: kusto}, else BICRAFT_KUSTO_TOKEN. Azure Storage credentials from source.credentials or source.sign_in {kind: azurestorage}, else BICRAFT_AZURE_STORAGE_KEY or BICRAFT_AZURE_STORAGE_TOKEN. Azure Cosmos DB keys from source.credentials {kind: cosmosdb}, else BICRAFT_COSMOSDB_KEY. Azure Resource Graph tokens from source.sign_in or source.credentials {kind: resourcegraph}, else BICRAFT_RESOURCE_GRAPH_TOKEN. Active Directory credentials from source.credentials {kind: activedirectory} or BICRAFT_ACTIVEDIRECTORY_USER / BICRAFT_ACTIVEDIRECTORY_PASSWORD. Amazon S3 access keys from source.credentials {kind: amazons3}, else BICRAFT_AMAZON_S3_ACCESS_KEY_ID / BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY. Amazon Athena access keys from source.credentials {kind: amazonathena}, else BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID / BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY, else the DSN's. Delta Sharing bearer tokens from source.credentials {kind: deltasharing}, else BICRAFT_DELTA_SHARING_TOKEN or the profile file BICRAFT_DELTA_SHARING_PROFILE. FHIR organizational account tokens from source.credentials {kind: fhir}, else anonymous access. Exasol credentials from source.credentials {kind: exasol} or BICRAFT_EXASOL_USER / BICRAFT_EXASOL_PASSWORD. IBM Netezza credentials from source.credentials {kind: netezza} or BICRAFT_NETEZZA_USER / BICRAFT_NETEZZA_PASSWORD. Oracle credentials from source.credentials {kind: oracle} or BICRAFT_ORACLE_USER / BICRAFT_ORACLE_PASSWORD. The Google BigQuery token from source.credentials {kind: bigquery} or BICRAFT_BIGQUERY_TOKEN. The Google Sheets token from source.credentials {kind: googlesheets} or BICRAFT_GOOGLE_SHEETS_TOKEN. The Google Analytics token from source.credentials {kind: googleanalytics} or BICRAFT_GOOGLE_ANALYTICS_TOKEN. The Smartsheet token from source.credentials {kind: smartsheet} or BICRAFT_SMARTSHEET_TOKEN. Starburst credentials from source.credentials {kind: starburst} or BICRAFT_STARBURST_USER / BICRAFT_STARBURST_PASSWORD. OpenSearch credentials from source.credentials {kind: opensearch}, else BICRAFT_OPENSEARCH_*, else anonymous. Spark, Impala and Hive LLAP credentials from source.credentials {kind: spark | impala | hivellap | azurehivellap} or BICRAFT_SPARK_USER / _PASSWORD, BICRAFT_IMPALA_USER / _PASSWORD, BICRAFT_HIVELLAP_USER / _PASSWORD, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD. Writes <Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; .pbi/cache.abf is never read, written or copied) only when every import table loads; with `tables`, the other tables of the previous snapshot are kept. dax.evaluate, report.render and the viewer then read that snapshot while it is newer than the project's cache.abf and no explicit cache_abf is set. Returns {path, refreshed_at, bytes, tables: [{table, origin (m|dax), rows, columns, ms, statements: [{host, sql, rows, ms}], reused}], kept, reused (tables whose rows were read back from the previous snapshot, their sources unchanged), new_tables (tables loaded for the first time: not in the previous snapshot), written (false: every table in scope was reused and nothing is computed over them, the snapshot is left as it was), skipped, not_computed: [{table, column, reason}], connectors, elapsed_ms, warnings, source_relationships?: {added, removed, updated: [{before, after}], passed: [{table, to_table?, reason}]} (with model.set {relationship_import: true} and new tables, or {relationship_refresh: true} and relationships imported before: the sources' foreign keys applied in the same undo step, the imported ones recorded in the snapshot)}. A project's import tables load in parallel, at most model.set {parallel_loading} at once (one at a time while a Databricks or Snowflake connector logs its statements); the results and errors keep the model's table order",
+        params: "{tables?: [string] (default: every table whose Include in report refresh is on; a table left out, excludeFromModelRefresh, is listed in `skipped`), schema?: bool (default false: data only, the rows loaded into the columns the model has; true: schema and data, each table's columns first follow its query's, as model.refresh_schema does, then the rows load; the result's `schema` lists the column changes), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"synapse\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"datavirtuality\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"analysisservices\" | \"atscale\" | \"azurestorage\" | \"cosmosdb\" | \"resourcegraph\" | \"costmanagement\" | \"activedirectory\" | \"amazons3\" | \"amazonathena\" | \"deltasharing\" | \"fhir\" | \"exasol\" | \"netezza\" | \"oracle\" | \"bigquery\" | \"salesforce\" | \"starburst\" | \"opensearch\" | \"elasticsearch\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\" | \"googlesheets\" | \"googleanalytics\" | \"smartsheet\" | \"sdmx\"] (default none: a query that reads an external source fails, as before), external_links?: bool (default false: Databricks results inline, network only to the workspace host the query names; true: large results through presigned cloud-storage links, fetched without the token), data_root?: string (the folder file functions may read, kept for the session), force?: bool (PBIX, default false: refused while the model has unsaved edits; true: the file's saved model is refreshed and the edits stay unsaved), backup?: bool (PBIX, default false: true keeps the previous file as <name>.bak), utc_offset_minutes?: int (local time minus UTC, -1080 to 1080, default the process's local clock, as in dax.evaluate: what DateTime.LocalNow() adds to the refresh time and what NOW()/TODAY() in calculated tables and columns add to UTCNOW()/UTCTODAY()), full?: bool (default false: an import table whose query, the queries and parameters it references, the refresh's options and every local file or folder it read (size and modification time) are the same as at the last refresh keeps its rows, listed in `reused`; a query that reads a connector or the clock always runs; true: every query runs again), apply_refresh_policy?: bool (default: a table's incremental refresh policy is applied once an earlier refresh applied it; true: applied, as the Power BI service does: the table's partitions become the policy's periods (2026, 2027Q1, 2027Q204, 2027Q20415), those of the refresh period are read, all or those whose detect-changes value moved, the archive is read once and kept, periods out of it go; false: no partition changes, all are read), effective_date?: yyyy-MM-dd (the policy's current date, default the refresh's local date), partitions?: [names] (with one table in `tables`: these ranges of its policy are read again whole, the others kept)}. A table read by a policy has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry. On a PBIX the new rows are written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, partitions Ready with the refresh time): every import and calculated table, or the `tables` named plus the calculated tables and columns that read them (a table whose calculated columns read them keeps its stored rows and gets those columns recomputed, origin `stored`); the other tables keep their storage byte for byte. Nothing is written unless every table loads; the file is written to a temporary sibling, reopened with bicraft's reader, then replaced atomically; the rows are reserved against the memory limit (BICRAFT_MEMORY_LIMIT) as they load. A PBIX returns {path, format: pbix, refreshed_at, tables: [{table, origin (m|dax|stored), rows, columns, partitions, ms}], kept, reused (tables whose storage was kept, their sources unchanged since this session's last refresh of the file), written (false: every table was reused, the file is left as it was), skipped, stale: [{table, column, reason}], connectors, statements, bytes, previous_bytes, backup, verified, phases_ms: {load, encode, write_verify}, elapsed_ms, warnings}. On a PBIP project: M partitions run in bicraft's Power Query evaluator (column selections, simple row filters and row limits fold into the source query; DateTimeZone.UtcNow() is the refresh time), then calculated tables and columns in its DAX evaluator. A Snowflake or Databricks token source.credentials keeps for the query's host is used first; else the Databricks token is read from the environment variable BICRAFT_DATABRICKS_TOKEN (the CLI asks for it, masked, when unset), the Snowflake programmatic access token from BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names (the CLI also asks), when the first request is made; a token is never written, logged or returned. SQL Server credentials come from source.credentials (this session, in memory) or BICRAFT_SQLSERVER_USER / BICRAFT_SQLSERVER_PASSWORD, read when a connection opens, never written, logged or returned. PostgreSQL credentials likewise come from source.credentials {kind: postgresql} or BICRAFT_POSTGRESQL_USER / BICRAFT_POSTGRESQL_PASSWORD. MySQL credentials from source.credentials {kind: mysql} or BICRAFT_MYSQL_USER / BICRAFT_MYSQL_PASSWORD. MariaDB credentials from source.credentials {kind: mariadb} or BICRAFT_MARIADB_USER / BICRAFT_MARIADB_PASSWORD. Vertica credentials from source.credentials {kind: vertica} or BICRAFT_VERTICA_USER / BICRAFT_VERTICA_PASSWORD. Data Virtuality credentials from source.credentials {kind: datavirtuality} or BICRAFT_DATAVIRTUALITY_USER / BICRAFT_DATAVIRTUALITY_PASSWORD. Db2 credentials from source.credentials {kind: db2} or BICRAFT_DB2_USER / BICRAFT_DB2_PASSWORD. Informix credentials from source.credentials {kind: informix} or BICRAFT_INFORMIX_USER / BICRAFT_INFORMIX_PASSWORD. SAP HANA credentials from source.credentials {kind: saphana} or BICRAFT_SAPHANA_USER / BICRAFT_SAPHANA_PASSWORD. ClickHouse credentials from source.credentials {kind: clickhouse} or BICRAFT_CLICKHOUSE_USER / BICRAFT_CLICKHOUSE_PASSWORD. Azure Data Explorer tokens from source.sign_in or source.credentials {kind: kusto}, else BICRAFT_KUSTO_TOKEN. Azure Storage credentials from source.credentials or source.sign_in {kind: azurestorage}, else BICRAFT_AZURE_STORAGE_KEY or BICRAFT_AZURE_STORAGE_TOKEN. Azure Cosmos DB keys from source.credentials {kind: cosmosdb}, else BICRAFT_COSMOSDB_KEY. Azure Resource Graph tokens from source.sign_in or source.credentials {kind: resourcegraph}, else BICRAFT_RESOURCE_GRAPH_TOKEN. Active Directory credentials from source.credentials {kind: activedirectory} or BICRAFT_ACTIVEDIRECTORY_USER / BICRAFT_ACTIVEDIRECTORY_PASSWORD. Amazon S3 access keys from source.credentials {kind: amazons3}, else BICRAFT_AMAZON_S3_ACCESS_KEY_ID / BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY. Amazon Athena access keys from source.credentials {kind: amazonathena}, else BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID / BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY, else the DSN's. Delta Sharing bearer tokens from source.credentials {kind: deltasharing}, else BICRAFT_DELTA_SHARING_TOKEN or the profile file BICRAFT_DELTA_SHARING_PROFILE. FHIR organizational account tokens from source.credentials {kind: fhir}, else anonymous access. Exasol credentials from source.credentials {kind: exasol} or BICRAFT_EXASOL_USER / BICRAFT_EXASOL_PASSWORD. IBM Netezza credentials from source.credentials {kind: netezza} or BICRAFT_NETEZZA_USER / BICRAFT_NETEZZA_PASSWORD. Oracle credentials from source.credentials {kind: oracle} or BICRAFT_ORACLE_USER / BICRAFT_ORACLE_PASSWORD. The Google BigQuery token from source.credentials {kind: bigquery} or BICRAFT_BIGQUERY_TOKEN. The Google Sheets token from source.credentials {kind: googlesheets} or BICRAFT_GOOGLE_SHEETS_TOKEN. The Google Analytics token from source.credentials {kind: googleanalytics} or BICRAFT_GOOGLE_ANALYTICS_TOKEN. The Smartsheet token from source.credentials {kind: smartsheet} or BICRAFT_SMARTSHEET_TOKEN. Starburst credentials from source.credentials {kind: starburst} or BICRAFT_STARBURST_USER / BICRAFT_STARBURST_PASSWORD. OpenSearch credentials from source.credentials {kind: opensearch}, else BICRAFT_OPENSEARCH_*, else anonymous. Spark, Impala and Hive LLAP credentials from source.credentials {kind: spark | impala | hivellap | azurehivellap} or BICRAFT_SPARK_USER / _PASSWORD, BICRAFT_IMPALA_USER / _PASSWORD, BICRAFT_HIVELLAP_USER / _PASSWORD, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD. Writes <Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; .pbi/cache.abf is never read, written or copied) only when every import table loads; with `tables`, the other tables of the previous snapshot are kept. dax.evaluate, report.render and the viewer then read that snapshot while it is newer than the project's cache.abf and no explicit cache_abf is set. Returns {path, refreshed_at, bytes, tables: [{table, origin (m|dax), rows, columns, ms, statements: [{host, sql, rows, ms}], reused}], kept, reused (tables whose rows were read back from the previous snapshot, their sources unchanged), new_tables (tables loaded for the first time: not in the previous snapshot), written (false: every table in scope was reused and nothing is computed over them, the snapshot is left as it was), skipped, not_computed: [{table, column, reason}], connectors, elapsed_ms, warnings, source_relationships?: {added, removed, updated: [{before, after}], passed: [{table, to_table?, reason}]} (with model.set {relationship_import: true} and new tables, or {relationship_refresh: true} and relationships imported before: the sources' foreign keys applied in the same undo step, the imported ones recorded in the snapshot)}. A project's import tables load in parallel, at most model.set {parallel_loading} at once (one at a time while a Databricks or Snowflake connector logs its statements); the results and errors keep the model's table order",
         at: At::Ribbon { tab: Tab::Home, group: "Queries" },
         button: "Refresh",
         icon: "reload",
         shortcut: Some("F5"),
         needs: &[Need::Refreshable],
-        form: &[Param { name: "tables", kind: Kind::List, required: false, default: None }, Param { name: "schema", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "external_links", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "backup", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "utc_offset_minutes", kind: Kind::Integer, required: false, default: None }, Param { name: "full", kind: Kind::Bool, required: false, default: Some("false") }],
+        form: &[Param { name: "tables", kind: Kind::List, required: false, default: None }, Param { name: "schema", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }, Param { name: "external_links", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "force", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "backup", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "utc_offset_minutes", kind: Kind::Integer, required: false, default: None }, Param { name: "full", kind: Kind::Bool, required: false, default: Some("false") }, Param { name: "apply_refresh_policy", kind: Kind::Bool, required: false, default: None }, Param { name: "effective_date", kind: Kind::Text, required: false, default: None }, Param { name: "partitions", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not bring back the rows it replaces"),
     },
     Cmd {
         id: "model.refresh_schema",
@@ -4300,42 +4774,72 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::Model],
         form: &[Param { name: "tables", kind: Kind::List, required: false, default: None }, Param { name: "data_root", kind: Kind::Path, required: false, default: None }, Param { name: "allow_connectors", kind: Kind::List, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
+    },
+    Cmd {
+        id: "model.data_state",
+        label: "Kept data: when the open project's tables were read from their sources, and what makes them stale",
+        params: "{}: what the open PBIP project keeps from its last model.refresh (.pbi/bicraft-data.bin). Returns {from: \"bicraft-data\" | \"cache.abf\" (Desktop's data is newer, or a cache_abf is set) | null, path, read_at (ISO-8601 UTC), bytes, git: ignored | not_ignored | tracked | null (whether git would take the file), tables: [{table, state, read_at, connectors}], stale: [table], missing: [table], connectors: the allow_connectors a refresh needs, sources: [{kind, source}]}. state: kept | query_changed (its query, a parameter, a source option such as a role, or its columns changed since: its rows are not shown) | other_sign_in (its rows were read under another user name than this session's for the same source) | not_kept (a table over a database or the web that no refresh loaded) | unknown (a file written before 0.15). A query over local files is listed once a refresh kept it. Under model roles (server mode) only read_at. Read-only",
+        at: At::Palette,
+        button: "Kept data",
+        icon: "info",
+        shortcut: None,
+        needs: &[Need::Model],
+        form: &[],
+        effect: Effect::ReadOnly,
+        not_undone: None,
+    },
+    Cmd {
+        id: "model.forget_data",
+        label: "Remove the rows the open project keeps from its last refresh, or this user's cache of loaded tables",
+        params: "{project?: bool (default true, false with cache: true): removes the open PBIP project's .pbi/bicraft-data.bin; its tables over a database or the web have no rows until the next model.refresh, cache?: bool (default false): empties this user's folder of tables kept between sessions (BICRAFT_TABLE_CACHE; refused in server mode, which keeps none)}. Desktop's .pbi/cache.abf is never touched. Not undone by edit.undo. Returns {project?: {removed, path, bytes}, cache?: {folder, files, bytes}}",
+        at: At::Palette,
+        button: "Remove the kept data",
+        icon: "delete",
+        shortcut: None,
+        needs: &[Need::Model],
+        form: &[Param { name: "project", kind: Kind::Bool, required: false, default: Some("true") }, Param { name: "cache", kind: Kind::Bool, required: false, default: Some("false") }],
+        effect: Effect::Mutating,
+        not_undone: Some("Undo does not bring back the rows it removes"),
     },
     Cmd {
         id: "edit.undo",
         label: "Undo the last edits (model and report; files written by saves stay)",
-        params: "{steps? (default 1)}: returns {undone: [{label, commands, at_ms}], can_undo, can_redo, dirty, report_dirty}; fails when there is nothing to undo. An atomic batch is one step; file.open and model.new clear the history",
+        params: "{steps? (default 1), anyone?: bool}: returns {undone: [{label, commands, at_ms}], can_undo, can_redo, dirty, report_dirty}; fails when there is nothing to undo. An atomic batch is one step; file.open and model.new clear the history. Where several editors share the session (bicraft-cli serve), it takes back the caller's own last steps and leaves what the others did since, or fails, changing nothing, when they changed or use the same thing; `anyone`: the last steps whoever made them",
         at: At::TitleRow,
         button: "Undo",
         icon: "undo",
         shortcut: Some("Ctrl+Z"),
         needs: &[Need::Undo],
-        form: &[Param { name: "steps", kind: Kind::Integer, required: false, default: None }],
+        form: &[Param { name: "steps", kind: Kind::Integer, required: false, default: None }, Param { name: "anyone", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "edit.redo",
         label: "Redo edits undone by edit.undo",
-        params: "{steps? (default 1)}: returns {redone: [...], can_undo, can_redo, dirty, report_dirty}; any new edit clears what can be redone",
+        params: "{steps? (default 1), anyone?: bool}: returns {redone: [...], can_undo, can_redo, dirty, report_dirty}; any new edit clears what its author can redo. The caller's own steps, or with `anyone` those of every editor of the session, as edit.undo",
         at: At::TitleRow,
         button: "Redo",
         icon: "redo",
         shortcut: Some("Ctrl+Y"),
         needs: &[Need::Redo],
-        form: &[Param { name: "steps", kind: Kind::Integer, required: false, default: None }],
+        form: &[Param { name: "steps", kind: Kind::Integer, required: false, default: None }, Param { name: "anyone", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: None,
     },
     Cmd {
         id: "edit.history",
         label: "List the undo and redo steps",
-        params: "{}: returns {undo: [{label, commands, at_ms}] (next to undo first), redo: [...] (next to redo first), can_undo, can_redo, bytes (estimated snapshot memory), limits: {max_steps, max_bytes}}",
+        params: "{anyone?: bool}: returns {undo: [{label, commands, at_ms}] (next to undo first), redo: [...] (next to redo first): the caller's own steps, or with `anyone` those of every editor of the session, each with `yours`; can_undo, can_redo, bytes (estimated snapshot memory), limits: {max_steps, max_bytes}}",
         at: At::TitleRow,
         button: "History",
         icon: "list",
         shortcut: None,
         needs: &[],
-        form: &[],
+        form: &[Param { name: "anyone", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "project.test",
@@ -4348,6 +4852,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "path", kind: Kind::Path, required: false, default: None }, Param { name: "tests", kind: Kind::Paths, required: false, default: None }, Param { name: "format", kind: Kind::Json, required: false, default: None }, Param { name: "fail_on", kind: Kind::Enum(&["error", "warning"]), required: false, default: None }, Param { name: "base_dir", kind: Kind::Path, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "about.licenses",
@@ -4360,6 +4865,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "about.diagnostics",
@@ -4372,6 +4878,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "recovery.list",
@@ -4384,6 +4891,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "all", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::ReadOnly,
+        not_undone: None,
     },
     Cmd {
         id: "recovery.apply",
@@ -4396,6 +4904,7 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[Need::File],
         form: &[Param { name: "id", kind: Kind::Text, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo takes back the edits it runs again, not this command"),
     },
     Cmd {
         id: "recovery.discard",
@@ -4408,5 +4917,6 @@ pub static COMMANDS: &[Cmd] = &[
         needs: &[],
         form: &[Param { name: "id", kind: Kind::Text, required: false, default: None }, Param { name: "all", kind: Kind::Bool, required: false, default: None }, Param { name: "current", kind: Kind::Bool, required: false, default: None }],
         effect: Effect::Mutating,
+        not_undone: Some("Undo does not bring back the recovery file it removes"),
     },
 ];

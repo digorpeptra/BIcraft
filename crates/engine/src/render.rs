@@ -2,9 +2,10 @@
 //! viewer draws (`docs/render.md`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use bicraft_env::changes::Changes;
 use bicraft_render::{FontBook, RenderOptions};
 use serde_json::{Value, json};
 
@@ -52,7 +53,11 @@ fn slug(s: &str) -> String {
         .take(60)
         .collect();
     let t = t.trim_matches('_').to_string();
-    if t.is_empty() { "page".into() } else { t }
+    if t.is_empty() {
+        "page".into()
+    } else {
+        bicraft_env::files::no_device(t)
+    }
 }
 
 pub(crate) fn report_render(s: &Session, p: &Value) -> Result<Value, String> {
@@ -124,6 +129,8 @@ fn render_on(
         }
     };
     let ui_language = crate::ui_lang::param(p)?;
+    // a language nobody translated: said, not drawn in English without a word
+    let no_language = ui_language.as_ref().and_then(crate::UiLanguage::not_translated);
     let culture = crate::params::opt_str(p, "culture")?.filter(|c| !c.trim().is_empty());
     let as_of = opt_str(p, "as_of")?
         .map(crate::preview::filters::parse_as_of)
@@ -243,6 +250,7 @@ fn render_on(
         scroll,
         read_further: drawn.read_further,
         windows: drawn.windows,
+        unread: drawn.unread,
         ..RenderOptions::default()
     };
 
@@ -264,7 +272,10 @@ fn render_on(
     let mut pngs = Vec::new();
     let mut empty: Vec<String> = Vec::new();
     let mut inline_bytes = 0usize;
+    // written once every page is drawn: a render stopped on the way leaves no page behind
+    let mut files = Changes::new();
     for i in pages {
+        crate::server_limits::still_time()?;
         let img = bicraft_render::render_page(&snap, i, &assets, &fonts, &opts).map_err(|e| e.to_string())?;
         let label = if img.display_name.is_empty() {
             img.page.clone()
@@ -292,16 +303,16 @@ fn render_on(
         let texts = text_dump.then(|| texts_json(&img.texts));
         match target(i, &label) {
             Some(path) => {
-                write_png(&path, &img.png)?;
                 r["path"] = json!(path.display().to_string());
                 r["bytes"] = json!(img.png.len());
                 if let Some(t) = texts {
                     // next to the PNG, as the render oracle reads it (oracles/render-oracle)
                     let tp = path.with_extension("json");
                     let doc = json!({"page": img.page, "texts": t});
-                    write_png(&tp, doc.to_string().as_bytes())?;
                     r["text_path"] = json!(tp.display().to_string());
+                    files.write(tp, doc.to_string().into_bytes());
                 }
+                files.write(path, img.png);
             }
             None => {
                 if let Some(t) = texts {
@@ -320,6 +331,7 @@ fn render_on(
         }
         results.push(r);
     }
+    files.apply_each().map_err(|e| format!("cannot write {e}"))?;
     let drawn_by = if fonts.has_family("segoe ui") {
         "Segoe UI"
     } else {
@@ -336,6 +348,7 @@ fn render_on(
             list.join("; ")
         ));
     }
+    warnings.extend(no_language);
     let mut r = json!({"pages": results, "font": drawn_by});
     // characters no font has: drawn as boxes, listed once per render (docs/render.md, "Text")
     let missing = fonts.missing_glyphs();
@@ -454,15 +467,6 @@ pub(crate) fn as_of_text(x: f64) -> String {
     }
 }
 
-fn write_png(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +480,7 @@ mod tests {
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(slug("Sales / Overview"), "Sales___Overview");
         assert_eq!(slug("///"), "page");
+        assert_eq!(slug("aux"), "_aux");
     }
 
     fn shop() -> Session {
@@ -496,7 +501,6 @@ mod tests {
             json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])", "format_string": "#,0"}),
         );
         run("report.new", json!({}));
-        drop(run);
         let page = s.report.as_ref().unwrap().pages[0].display_name.clone();
         for (t, x) in [("card", 10), ("clusteredColumnChart", 320)] {
             s.execute(
@@ -656,7 +660,6 @@ mod tests {
                 json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
             );
             run("report.new", json!({}));
-            drop(run);
             let page = s.report.as_ref().unwrap().pages[0].display_name.clone();
             let visuals = [
                 (

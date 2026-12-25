@@ -2,20 +2,21 @@
 //! is each category's share of the total, so every segment's area is its share of the whole.
 //! The Rust twin of `crates/engine/src/chart_pack/mekko.ts`.
 
-use std::collections::HashMap;
-
 use serde_json::{Value, json};
 
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted, hl_num, lang_of,
-    legend, legend_extra, line, look_of, names_of, opt_bool, opt_color, opt_enum, opt_num, options_of,
-    outlined, pct_label, plot_back, rows_of, text, text_in, title_above, title_below, title_row,
+    legend, legend_aside, legend_extra, legend_place, legend_title, line, look_of, names_of, opt_bool,
+    opt_color, opt_num, options_of, other_ink, outlined, pct_label, places_of, plot_back, rows_of, text,
+    text_in, title_above, title_below, title_row,
 };
 use crate::inks::Ink;
 use crate::look::text_w;
 use crate::spec::{Prim, TextOpts, dressed};
 
-pub const MAX_ROWS: usize = 3000;
+pub use crate::cuts::MAX_ROWS;
+/// Most columns, and most series; past them the last one, Other, adds up the rest, so that every
+/// share is of all the data.
 pub const MAX_CATEGORIES: usize = 50;
 pub const MAX_SERIES: usize = 20;
 /// Series with a colour option (`color1` … `color20`): every series drawn.
@@ -37,7 +38,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let ty = text_in(input, "y", k.tick, k.text);
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
-    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let place = legend_place(input, "Top");
+    let legend_top = place != "Bottom";
+    let lg_title = legend_title(input, 1);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
     let txt = text_in(input, "xTitle", k.tick, k.text);
     let tyt = text_in(input, "yTitle", k.tick, k.text);
@@ -56,40 +59,43 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let sort_columns = opt_bool(o, "sortColumns", false);
     let width_axis = opt_bool(o, "widthAxis", false);
     let mut out = Out::default();
+    let rows = rows_of(input, MAX_ROWS);
+    let (cat_ix, more_cats) = places_of(rows.iter().map(|r| cell_text(r.first())), MAX_CATEGORIES);
+    let (ser_ix, more_series) = places_of(rows.iter().map(|r| cell_text(r.get(1))), MAX_SERIES);
+    let other = |more: usize, i: usize, most: usize| more > 0 && i + 1 == most;
+    let other_name = crate::visual_words::word(lang, "Other");
+    out.cuts.add("Categories grouped as Other: {0}", more_cats);
+    out.cuts.add("Series grouped as Other: {0}", more_series);
+    // the values below zero, and whether there is a value
+    let (mut negative, mut any) = (0, false);
     let mut cats: Vec<String> = Vec::new();
     let mut series: Vec<String> = Vec::new();
-    let mut cat_ix: HashMap<String, usize> = HashMap::new();
-    let mut ser_ix: HashMap<String, usize> = HashMap::new();
     // (value, first row, highlighted part) by category, then series; the part is `None` when
     // none of its rows is highlighted
     let lit = highlighted(input);
     let mut cell: Vec<Vec<Option<(f64, usize, Option<f64>)>>> = Vec::new();
-    for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
-        let c = cell_text(r.first());
-        let s = cell_text(r.get(1));
-        let ci = match cat_ix.get(&c) {
-            Some(&ci) => ci,
-            None => {
-                if cats.len() >= MAX_CATEGORIES {
-                    continue;
-                }
-                cat_ix.insert(c, cats.len());
-                cats.push(cell_label(input, 0, r.first()));
-                cell.push(Vec::new());
-                cats.len() - 1
-            }
+    for (i, r) in rows.into_iter().enumerate() {
+        let (Some(&ci), Some(&si)) = (
+            cat_ix.get(&cell_text(r.first())),
+            ser_ix.get(&cell_text(r.get(1))),
+        ) else {
+            continue;
         };
-        let si = match ser_ix.get(&s) {
-            Some(&si) => si,
-            None => {
-                if series.len() >= MAX_SERIES {
-                    continue;
-                }
-                ser_ix.insert(s, series.len());
-                series.push(cell_label(input, 1, r.get(1)));
-                series.len() - 1
-            }
-        };
+        if ci == cats.len() {
+            cats.push(if other(more_cats, ci, MAX_CATEGORIES) {
+                other_name.to_string()
+            } else {
+                cell_label(input, 0, r.first())
+            });
+            cell.push(Vec::new());
+        }
+        if si == series.len() {
+            series.push(if other(more_series, si, MAX_SERIES) {
+                other_name.to_string()
+            } else {
+                cell_label(input, 1, r.get(1))
+            });
+        }
         let v = cell_num(r.get(2));
         let Some(row) = cell.get_mut(ci) else { continue };
         if row.len() <= si {
@@ -97,10 +103,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         let Some(slot) = row.get_mut(si) else { continue };
         let entry = slot.get_or_insert((0.0, i, None));
-        if let Some(v) = v
-            && v > 0.0
-        {
-            entry.0 += v;
+        if let Some(v) = v {
+            any = true;
+            if v > 0.0 {
+                entry.0 += v;
+            } else if v < 0.0 {
+                negative += 1;
+            }
         }
         if let Some(hv) = hl_num(input, i)
             && hv > 0.0
@@ -108,7 +117,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             entry.2 = Some(entry.2.unwrap_or(0.0) + hv);
         }
     }
-    if cats.is_empty() {
+    out.cuts.add("Negative values not drawn: {0}", negative);
+    if !cell.iter().flatten().flatten().any(|c| c.0 > 0.0) {
+        out.cuts.nothing(any);
         return out;
     }
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
@@ -116,6 +127,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // over them, the default colour when set
     let colors: Vec<String> = (0..series.len())
         .map(|i| {
+            if other(more_series, i, MAX_SERIES) {
+                return other_ink(&k);
+            }
             let base = opt_color(o, "segmentFill", &k.color(i));
             if i < SERIES_COLORS {
                 opt_color(o, &format!("color{}", i + 1), &base)
@@ -127,7 +141,26 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     k.push_card(&mut out.prims, w, h);
     // Modern and Bold part the columns and the segments with a surface gap
     let gap = if k.minimal() { 0.0 } else { 2.0 };
-    let with_legend = show_legend && !(series.len() == 1 && series.first().is_some_and(String::is_empty));
+    let named = show_legend && !(series.len() == 1 && series.first().is_some_and(String::is_empty));
+    // the legend at the left or right takes its column from the plot
+    let side = if named {
+        let size = (w, h);
+        legend_aside(
+            &mut out,
+            &k,
+            place,
+            &lg_title,
+            &series,
+            &colors,
+            size,
+            &tg,
+            &Ink::Hatch,
+        )
+    } else {
+        0.0
+    };
+    let w = w - side;
+    let with_legend = named && side == 0.0;
     // the legend's row: at the top, or at the bottom under the category names
     let legend_row = if with_legend {
         20.0 + legend_extra(&k, &tg)
@@ -139,6 +172,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &k,
+            &lg_title,
             &series,
             &colors,
             PAD,
@@ -179,6 +213,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &k,
+            &lg_title,
             &series,
             &colors,
             PAD,
@@ -275,12 +310,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 }
                 let share = v / total;
                 let sh = ph * share;
-                out.hit(
-                    first as i64,
-                    json!({"category": ci, "series": si, "share": share}),
-                );
+                // a segment of Other stands for several categories or series: it has no row
+                let grouped = other(more_cats, ci, MAX_CATEGORIES) || other(more_series, si, MAX_SERIES);
+                let row = if grouped { -1 } else { first as i64 };
+                let mut extra = json!({"category": ci, "series": si, "share": share});
+                if grouped {
+                    extra["other"] = json!(true);
+                    extra["categoryLabel"] = json!(name);
+                    extra["seriesLabel"] = json!(series.get(si));
+                    extra["value"] = json!(v);
+                }
+                out.hit(row, extra.clone());
                 // a colour from a measure on the segment's first row, else its series'
-                let color = super::fill_at(input, "colors.default", first as i64)
+                let color = super::fill_at(input, "colors.default", row)
                     .or_else(|| colors.get(si).cloned())
                     .unwrap_or_else(|| k.color(0));
                 // the gap under every segment but the lowest, when the segment keeps 2 px
@@ -298,10 +340,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 // its highlighted part from its foot, over the dimmed segment
                 if let Some(hv) = crate::look::part(v, hsum.filter(|_| lit)) {
                     let hp = ((sh - g) * hv) / v;
-                    out.hit(
-                        first as i64,
-                        json!({"category": ci, "series": si, "share": share}),
-                    );
+                    out.hit(row, extra);
                     out.prims.push(
                         k.tile(x, base - g - hp, inner, hp, &color, 3.0, true)
                             .inked(Ink::Hatch(si)),

@@ -9,11 +9,13 @@
 //! table's, a multi-row card's and a one-field slicer's window is a range of its rows
 //! ([`Held::cut_rows`]), which a slicer's search may narrow to the values that hold it. Each
 //! window is cut from the visual's whole result, evaluated once and kept between window reads
-//! ([`Wholes`]) with its rows packed and its body rows or categories numbered ([`Held`]), so scrolling through a visual evaluates it once, not once per window, and its
-//! visual calculations and "Show value as" read every row in every window.
+//! ([`Wholes`]) as columns, its body rows or categories numbered ([`Held`]), so scrolling through
+//! a visual evaluates it once, not once per window, and its visual calculations and "Show value
+//! as" read every row in every window. Only a window's own rows are written, with what dresses
+//! them (docs/render.md "Results past a million rows").
 //! Role: load row visual
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -24,30 +26,30 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::packed_rows::Packed;
 use crate::params::allow;
-use crate::preview::columns::ColumnRows;
+use crate::preview::columns::{ColumnRows, Numbered};
+use crate::preview::every::{EVERY, Every};
+use crate::row_slots::Slots;
 
 /// Most rows one window holds (the snapshot's rows of a visual).
 pub(crate) const MAX_WINDOW: usize = 1_000;
 /// Largest offset taken: the storage engine's row limit (`preview::STORAGE_TABLE_ROWS`).
 pub(crate) const MAX_OFFSET: usize = 2_000_000_000;
-/// Most rows of a matrix's result its body rows are built from (`visual.rows` reads the whole
-/// result to cut a window of them); past them its rows are read from the snapshot's only. The
-/// visual calculations' own cap (the rows their visual matrix holds).
-pub(crate) const MATRIX_SOURCE_ROWS: usize = 1_000_000;
-
-/// Most rows of a table's, a multi-row card's or a one-field slicer's result read whole for its
-/// windows (the visual calculations' cap too); a window past them, or of a result larger than
-/// [`MAX_WHOLE_BYTES`], is evaluated on its own.
-pub(crate) const TABLE_SOURCE_ROWS: usize = 1_000_000;
-/// Most whole results kept between window reads, per evaluation state (the session's, and each
-/// View as or served roles' state of its own).
-pub(crate) const MAX_WHOLES: usize = 4;
-/// Most bytes the whole results kept hold together, as estimated ([`Held::size`]); a result
-/// larger than that alone is not kept. A result of 1,000,000 rows of three columns takes some
-/// 40 MB, its rows packed.
+/// Most rows of a result kept whole for its windows: the combinations the evaluators compute at once
+/// (`general::MAX_COLUMN_CANDIDATES`). A plain table's window past them is evaluated on its own.
+const WHOLE_ROWS: usize = 5_000_000;
+/// Most rows of a result that needs them written one by one (sparklines, estimates, the groups a
+/// DirectQuery source answers), and the last row read of a table past [`WHOLE_ROWS`].
+const WRITTEN_ROWS: usize = 1_000_000;
+/// Most whole results kept between window reads, for all the callers of a session.
+pub(crate) const MAX_WHOLES: usize = 16;
+/// Most bytes the whole results kept hold together, as estimated ([`Held::size`]); a larger one
+/// is kept alone. A result of 1,000,000 rows of three columns takes some 20 MB.
 pub(crate) const MAX_WHOLE_BYTES: usize = 256 << 20;
-/// Most keys of results found larger than [`MAX_WHOLE_BYTES`] remembered, so that their next
-/// windows are not evaluated whole again.
+/// Most bytes of a result kept alone: a larger one is evaluated again at each window. (Its
+/// evaluation held it whole: keeping the last one adds nothing to the peak.)
+const MAX_ALONE_BYTES: usize = 1 << 30;
+/// Most keys of results that could not be kept remembered, so that a plain table's next windows are
+/// not evaluated whole again.
 pub(crate) const MAX_TOO_LARGE: usize = 16;
 /// What a visual's data holds besides its rows, which `as_table` leaves out: the levels, the
 /// highlighted part and the marks that only the visual itself draws.
@@ -59,20 +61,58 @@ pub(crate) const NOT_OF_A_TABLE: &[&str] = &[
     "anomalies",
     "row_colors",
 ];
+
+/// [`WHOLE_ROWS`], fewer in some tests.
+pub(crate) fn whole_rows() -> usize {
+    #[cfg(test)]
+    if let Some(n) = CAPS.with(std::cell::Cell::get).0 {
+        return n;
+    }
+    WHOLE_ROWS
+}
+
+/// [`WRITTEN_ROWS`], fewer in some tests.
+pub(crate) fn written_rows() -> usize {
+    #[cfg(test)]
+    if let Some(n) = CAPS.with(std::cell::Cell::get).1 {
+        return n;
+    }
+    WRITTEN_ROWS
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPS: std::cell::Cell<(Option<usize>, Option<usize>)> = const { std::cell::Cell::new((None, None)) };
+}
+
+/// Lowers [`whole_rows`] and [`written_rows`] on this thread (tests of what comes past them);
+/// `None` restores each.
+#[cfg(test)]
+pub(crate) fn set_caps(whole: Option<usize>, written: Option<usize>) {
+    CAPS.with(|c| c.set((whole, written)));
+}
+
+/// Which caps [`set_caps`] lowered: 1 the first, 2 the second.
+#[cfg(test)]
+pub(crate) fn caps_set() -> u8 {
+    let (whole, written) = CAPS.with(std::cell::Cell::get);
+    u8::from(whole.is_some()) | (u8::from(written.is_some()) << 1)
+}
+
 /// Longest search taken, in characters.
 const MAX_SEARCH: usize = 200;
 
 /// The whole results of the visuals last read in windows (`visual.rows`), least recently used
-/// first: at most [`MAX_WHOLES`] of them and [`MAX_WHOLE_BYTES`] bytes together. Each is keyed by
+/// first: at most [`MAX_WHOLES`] of them and [`MAX_WHOLE_BYTES`] bytes together, or a larger one
+/// alone. Each is keyed by
 /// everything it depends on (`preview::visual_window`: the data's generation, the model, the
-/// visual, the filters under the reader's state, the clock), and the evaluation state it lives in
-/// is the reader's (View as, a server's model roles), so a window is never cut from a result
-/// those changed.
-#[derive(Debug, Default)]
-pub(crate) struct Wholes {
-    entries: Vec<Whole>,
-    /// The keys of the last results found larger than [`MAX_WHOLE_BYTES`] alone.
-    too_large: Vec<u64>,
+/// visual, the filters under the reader's state, the clock) and by whose rows it was computed from
+/// (`K`: View as, a server's model roles), so a window is never cut from a result those changed.
+#[derive(Debug)]
+pub(crate) struct Wholes<K = u64> {
+    entries: Vec<Whole<K>>,
+    /// The keys of the last results that could not be kept.
+    too_large: Vec<K>,
     /// Evaluations made for windows: whole results, and windows evaluated on their own (tests:
     /// one per visual and state, not one per window).
     pub(crate) evaluated: u64,
@@ -80,15 +120,27 @@ pub(crate) struct Wholes {
 
 /// A whole result kept: its key, its data and the bytes it holds.
 #[derive(Debug)]
-struct Whole {
-    key: u64,
+struct Whole<K> {
+    key: K,
     data: Arc<Held>,
     bytes: usize,
+    /// Its share of the process' memory limit.
+    reserved: bicraft_mem::Reservation,
 }
 
-impl Wholes {
+impl<K> Default for Wholes<K> {
+    fn default() -> Self {
+        Wholes {
+            entries: Vec::new(),
+            too_large: Vec::new(),
+            evaluated: 0,
+        }
+    }
+}
+
+impl<K: PartialEq> Wholes<K> {
     /// The result kept under `key`, now the most recently used.
-    pub(crate) fn get(&mut self, key: u64) -> Option<Arc<Held>> {
+    pub(crate) fn get(&mut self, key: K) -> Option<Arc<Held>> {
         let i = self.entries.iter().position(|e| e.key == key)?;
         let e = self.entries.remove(i);
         let kept = Arc::clone(&e.data);
@@ -96,13 +148,21 @@ impl Wholes {
         Some(kept)
     }
 
-    /// Keeps `d` under `key`, the least recently used going while the cap is passed. A result
-    /// larger than the cap alone is not kept: false, and `key` is remembered as too large
-    /// ([`Wholes::too_large`]).
-    pub(crate) fn insert(&mut self, key: u64, d: Arc<Held>) -> bool {
+    /// Keeps `d` under `key`, the least recently used going while the caps are passed, its bytes
+    /// counted in `pool`. One that cannot be kept (past [`MAX_ALONE_BYTES`], or what a memory
+    /// limit leaves): false, and `key` is remembered ([`Wholes::too_large`]).
+    pub(crate) fn insert(&mut self, key: K, d: Arc<Held>, pool: &'static bicraft_mem::Pool) -> bool {
         self.entries.retain(|e| e.key != key);
-        let size = d.size();
-        if size > MAX_WHOLE_BYTES || keep_none() {
+        let bytes = d.size();
+        // (one that is never kept takes no place from the other readers')
+        while bytes <= alone_bytes()
+            && !self.entries.is_empty()
+            && (self.entries.len() >= MAX_WHOLES || self.bytes().saturating_add(bytes) > MAX_WHOLE_BYTES)
+        {
+            self.entries.remove(0);
+        }
+        let mut reserved = pool.empty(bicraft_mem::Class::Kept);
+        if bytes > alone_bytes() || reserved.try_grow(bytes).is_err() {
             self.too_large.retain(|k| *k != key);
             if self.too_large.len() >= MAX_TOO_LARGE {
                 self.too_large.remove(0);
@@ -113,20 +173,29 @@ impl Wholes {
         self.entries.push(Whole {
             key,
             data: d,
-            bytes: size,
+            bytes,
+            reserved,
         });
-        while self.entries.len() > MAX_WHOLES || self.bytes() > MAX_WHOLE_BYTES {
-            if self.entries.is_empty() {
-                break;
-            }
-            self.entries.remove(0);
-        }
         true
     }
 
-    /// Whether the result under `key` was found larger than the cap alone.
-    pub(crate) fn too_large(&self, key: u64) -> bool {
+    /// Drops every result kept, for a reservation that does not fit under the memory limit: the
+    /// bytes given back.
+    pub(crate) fn release(&mut self) -> usize {
+        let bytes = self.entries.iter().map(|e| e.reserved.bytes());
+        let bytes = bytes.fold(0, usize::saturating_add);
+        self.entries.clear();
+        bytes
+    }
+
+    /// Whether the result under `key` could not be kept.
+    pub(crate) fn too_large(&self, key: K) -> bool {
         self.too_large.contains(&key)
+    }
+
+    /// One more evaluation made for windows.
+    pub(crate) fn count(&mut self) {
+        self.evaluated = self.evaluated.saturating_add(1);
     }
 
     /// Results kept.
@@ -149,28 +218,31 @@ impl Wholes {
     }
 }
 
-/// Whether every whole result counts as too large to keep (tests, [`set_keep_none`]).
-fn keep_none() -> bool {
+/// [`MAX_ALONE_BYTES`], less in some tests.
+fn alone_bytes() -> usize {
     #[cfg(test)]
-    {
-        KEEP_NONE.with(std::cell::Cell::get)
+    if let Some(n) = ALONE.with(std::cell::Cell::get) {
+        return n;
     }
-    #[cfg(not(test))]
-    {
-        false
-    }
+    MAX_ALONE_BYTES
 }
 
 #[cfg(test)]
 thread_local! {
-    static KEEP_NONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALONE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lowers the bytes of a result kept alone on this thread (tests); `None` restores them.
+#[cfg(test)]
+pub(crate) fn set_alone_bytes(most: Option<usize>) {
+    ALONE.with(|k| k.set(most));
 }
 
 /// Takes every whole result as too large to keep, on this thread: the windows after the first
 /// are evaluated on their own (tests).
 #[cfg(test)]
 pub(crate) fn set_keep_none(on: bool) {
-    KEEP_NONE.with(|k| k.set(on));
+    set_alone_bytes(on.then_some(0));
 }
 
 /// Bytes an object's entry takes besides its key's text and its value (its map's share).
@@ -199,7 +271,7 @@ pub(crate) fn bytes(d: &Value) -> usize {
 }
 
 /// A whole number `key` from `min` to `max`, `default` when absent.
-fn count(p: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
+pub(crate) fn count(p: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -259,6 +331,9 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         return Err("`search` reads the rows of a slicer of one field, a table or a multi-row card".into());
     }
     let mut data = crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table);
+    if let Some(mut told) = crate::role_values::Told::of(s) {
+        told.data(v, &mut data);
+    }
     if let Some(o) = data.as_object_mut() {
         o.insert("offset".into(), json!(offset));
     }
@@ -275,6 +350,14 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         bicraft_render::mark_texts(&mut out, culture);
     }
     Ok(out)
+}
+
+/// Table result `d` without its rows, nor what it gives row by row.
+pub(crate) fn without_rows(mut d: Value) -> Value {
+    if let Some(o) = d.as_object_mut() {
+        o.remove("formats");
+    }
+    Value::Object(Held::of(d, Cut::Rows, None).take(&[]))
 }
 
 /// Whether visual `v`'s windows are ranges of its rows: a table, a multi-row card, a slicer of one
@@ -368,10 +451,7 @@ impl Labels {
                 .and_then(|m| m.culture.clone())
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| "en-US".to_string()),
-            blank: s.ui_language_now().snapshot_json()["blank"]
-                .as_str()
-                .unwrap_or("(Blank)")
-                .to_string(),
+            blank: s.ui_language_now().blank().to_string(),
         }
     }
 
@@ -393,55 +473,141 @@ pub(crate) enum Cut<'a> {
     Chart(&'a ChartCut),
 }
 
-/// A whole result as it is kept for its windows (G246): its rows packed, and what every window
-/// would otherwise work out from all of them, worked out once. A window then reads its own rows
+/// A whole result as it is kept for its windows (G246): its rows as columns, and what every window
+/// would otherwise work out from all of them, worked out once. A window then writes its own rows
 /// only.
 #[derive(Debug)]
 pub(crate) struct Held {
-    /// The result but its packed rows (`rows`, `highlights`, a matrix's subtotal rows).
+    /// The result but its rows (`rows`, a matrix's subtotal rows, what dresses them).
     rest: Value,
     rows: Rows,
-    highlights: Option<Packed>,
-    /// A matrix's subtotal rows, by entry of `subtotals`.
-    levels: Vec<Option<Packed>>,
     layout: Layout,
 }
 
-/// A whole result's rows: packed, or as columns (G247).
+/// A whole result's rows: as columns, or written one by one and packed.
 #[derive(Debug)]
 enum Rows {
-    Packed(Packed),
-    Columns(ColumnRows),
+    Every(Every),
+    Packed {
+        rows: Packed,
+        highlights: Option<Packed>,
+        /// A matrix's subtotal rows, by entry of `subtotals`.
+        levels: Vec<Option<Packed>>,
+    },
+}
+
+/// Rows whatever holds them, by column of the data.
+trait Table {
+    fn count(&self) -> usize;
+    /// The value of a column on a row, as it is written.
+    fn at(&self, row: usize, column: usize) -> Value;
+    /// The rows numbered by the values of some columns.
+    fn numbered(&self, columns: &[usize]) -> Numbered;
+    /// The rows `at`, in that order.
+    fn pick(&self, at: &[usize]) -> Value;
+}
+
+impl Table for ColumnRows {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn at(&self, row: usize, column: usize) -> Value {
+        self.value(row, column)
+    }
+
+    fn numbered(&self, columns: &[usize]) -> Numbered {
+        ColumnRows::numbered(self, columns)
+    }
+
+    fn pick(&self, at: &[usize]) -> Value {
+        ColumnRows::pick(self, at)
+    }
+}
+
+impl Table for Packed {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn at(&self, row: usize, column: usize) -> Value {
+        self.get(row)
+            .and_then(|mut r| r.get_mut(column).map(Value::take))
+            .unwrap_or(Value::Null)
+    }
+
+    fn numbered(&self, columns: &[usize]) -> Numbered {
+        let mut at: HashMap<String, u32> = HashMap::new();
+        let mut out = Numbered::default();
+        let mut key = String::new();
+        for i in 0..self.len() {
+            cells_text(&mut key, &self.get(i).unwrap_or(Value::Null), columns);
+            let n = match at.get(&key) {
+                Some(n) => *n,
+                None => {
+                    let n = number(at.len());
+                    at.insert(key.clone(), n);
+                    out.first.push(number(i));
+                    n
+                }
+            };
+            out.of.push(n);
+        }
+        out
+    }
+
+    fn pick(&self, at: &[usize]) -> Value {
+        Packed::pick(self, at)
+    }
 }
 
 impl Rows {
-    fn len(&self) -> usize {
+    fn table(&self) -> &dyn Table {
         match self {
-            Rows::Packed(p) => p.len(),
-            Rows::Columns(c) => c.len(),
+            Rows::Every(e) => &e.main.rows,
+            Rows::Packed { rows, .. } => rows,
+        }
+    }
+
+    /// The rows of entry `i` of `subtotals`, when they are kept here.
+    fn level(&self, i: usize) -> Option<&dyn Table> {
+        match self {
+            Rows::Every(e) => Some(&e.levels.get(i)?.as_ref()?.rows),
+            Rows::Packed { levels, .. } => Some(levels.get(i)?.as_ref()?),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.table().count()
+    }
+
+    /// Keeps the rows where `keep` is true.
+    fn keep(&mut self, keep: &[bool]) {
+        let kept = |p: &Packed| {
+            let on = keep.iter().enumerate().filter(|(_, on)| **on);
+            Packed::of(on.filter_map(|(i, _)| p.get(i)).collect())
+        };
+        match self {
+            Rows::Every(e) => e.main.rows.keep(keep),
+            Rows::Packed { rows, highlights, .. } => {
+                *rows = kept(rows);
+                *highlights = highlights.as_ref().map(kept);
+            }
         }
     }
 
     fn size(&self) -> usize {
         match self {
-            Rows::Packed(p) => p.size(),
-            Rows::Columns(c) => c.size(),
-        }
-    }
-
-    /// The first cell of row `i`.
-    fn first(&self, i: usize) -> Option<Value> {
-        match self {
-            Rows::Packed(p) => p.first(i),
-            Rows::Columns(c) => c.first(i),
-        }
-    }
-
-    /// The rows `at`, in that order (null for a row not held).
-    fn pick(&self, at: &[usize]) -> Value {
-        match self {
-            Rows::Packed(p) => p.pick(at),
-            Rows::Columns(c) => c.pick(at),
+            Rows::Every(e) => e.size(),
+            Rows::Packed {
+                rows,
+                highlights,
+                levels,
+            } => highlights
+                .iter()
+                .chain(levels.iter().flatten())
+                .map(Packed::size)
+                .fold(rows.size(), usize::saturating_add),
         }
     }
 }
@@ -467,44 +633,51 @@ fn held_by<T>(v: &[T]) -> usize {
     std::mem::size_of_val(v)
 }
 
-/// The rows of `d` under `key`, taken out of it (null at their place).
+/// The rows of `d` under `key`, taken out of it (none at their place).
 fn taken(d: &mut Value, key: &str) -> Option<Vec<Value>> {
-    match d.get_mut(key).filter(|a| a.is_array()).map(Value::take) {
-        Some(Value::Array(a)) => Some(a),
-        _ => None,
-    }
+    d.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take)
 }
 
 impl Held {
-    /// Whole result `d` (one whose `status` is `ok`), laid out for windows of kind `cut`; its rows
-    /// are `columns` when it was evaluated so.
-    pub(crate) fn of(mut d: Value, cut: Cut<'_>, columns: Option<ColumnRows>) -> Held {
-        let layout = match cut {
-            Cut::Rows => Layout::Rows,
-            Cut::Matrix(table) => match Body::of(&d, table) {
-                Ok(b) => Layout::Body(b),
-                Err(why) => Layout::Refused(unsupported(&why)),
+    /// Whole result `d` (one whose `status` is `ok`), laid out for windows of kind `cut`; `every`
+    /// its rows, unless it writes them.
+    pub(crate) fn of(mut d: Value, cut: Cut<'_>, every: Option<Every>) -> Held {
+        if let Some(o) = d.as_object_mut() {
+            o.remove(EVERY);
+        }
+        // a whole range whose points were chosen while it was evaluated
+        let chosen = d.as_object_mut().and_then(|o| o.remove(REDUCED));
+        let mut rows = match every {
+            Some(e) => Rows::Every(e),
+            None => Rows::Packed {
+                rows: Packed::of(taken(&mut d, "rows").unwrap_or_default()),
+                highlights: taken(&mut d, "highlights").map(Packed::of),
+                levels: match (cut, d.get_mut("subtotals").and_then(Value::as_array_mut)) {
+                    (Cut::Matrix(_), Some(levels)) => levels
+                        .iter_mut()
+                        .map(|l| taken(l, "data").map(Packed::of))
+                        .collect(),
+                    _ => Vec::new(),
+                },
             },
-            Cut::Chart(c) => chart_layout(&mut d, c).unwrap_or_else(|why| Layout::Refused(unsupported(&why))),
         };
+        let layout = match cut {
+            Cut::Rows => Ok(Layout::Rows),
+            Cut::Matrix(table) => Body::of(&d, &rows, table).map(Layout::Body),
+            Cut::Chart(c) => chart_layout(&mut d, &mut rows, chosen, c),
+        };
+        let layout = layout.unwrap_or_else(|why| Layout::Refused(unsupported(&why)));
         if matches!(layout, Layout::Refused(_)) {
             d = Value::Null;
+            rows = Rows::Packed {
+                rows: Packed::default(),
+                highlights: None,
+                levels: Vec::new(),
+            };
         }
-        let rows = taken(&mut d, "rows").unwrap_or_default();
-        let rows = columns.map_or_else(|| Rows::Packed(Packed::of(rows)), Rows::Columns);
-        let highlights = taken(&mut d, "highlights").map(Packed::of);
-        let levels = match (&layout, d.get_mut("subtotals").and_then(Value::as_array_mut)) {
-            (Layout::Body(_), Some(levels)) => levels
-                .iter_mut()
-                .map(|l| taken(l, "data").map(Packed::of))
-                .collect(),
-            _ => Vec::new(),
-        };
         Held {
             rest: d,
             rows,
-            highlights,
-            levels,
             layout,
         }
     }
@@ -529,12 +702,9 @@ impl Held {
             Layout::Range(r) => r.series.iter().flatten().map(bytes).sum(),
             Layout::Refused(why) => bytes(why),
         };
-        self.highlights
-            .iter()
-            .chain(self.levels.iter().flatten())
-            .map(Packed::size)
-            .chain([self.rows.size(), layout])
-            .fold(bytes(&self.rest), usize::saturating_add)
+        bytes(&self.rest)
+            .saturating_add(self.rows.size())
+            .saturating_add(layout)
     }
 
     /// The window `offset` to `offset + limit` of the result, in the unit it is cut by; `exact`
@@ -559,6 +729,16 @@ impl Held {
     /// The result with its rows `at` only, and what it gives row by row (`highlights`,
     /// `error_bars` bounds, `row_colors`, `cell_styles` renumbered) for them.
     fn take(&self, at: &[usize]) -> Map<String, Value> {
+        let (packed, highlights) = match &self.rows {
+            Rows::Every(e) => {
+                let mut out = self.rest.as_object().cloned().unwrap_or_default();
+                let (rows, dressed) = e.main.window(at);
+                out.insert("rows".into(), rows);
+                dressed.put(&mut out);
+                return out;
+            }
+            Rows::Packed { rows, highlights, .. } => (rows, highlights),
+        };
         let pick = |a: &Value| -> Value {
             Value::Array(
                 at.iter()
@@ -569,8 +749,8 @@ impl Held {
         let mut out = Map::new();
         for (k, v) in self.rest.as_object().into_iter().flatten() {
             let x = match k.as_str() {
-                "rows" => self.rows.pick(at),
-                "highlights" => self.highlights.as_ref().map_or_else(|| v.clone(), |h| h.pick(at)),
+                "rows" => packed.pick(at),
+                "highlights" => highlights.as_ref().map_or_else(|| v.clone(), |h| h.pick(at)),
                 "error_bars" => Value::Array(
                     v.as_array()
                         .into_iter()
@@ -606,18 +786,22 @@ impl Held {
                         .enumerate()
                         .map(|(n, i)| (*i as u64, n as u64))
                         .collect();
-                    Value::Array(
-                        v.as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|st| {
-                                let r = to.get(&st.get("r").and_then(Value::as_u64)?)?;
-                                let mut st = st.clone();
-                                st["r"] = json!(r);
-                                Some(st)
-                            })
-                            .collect(),
-                    )
+                    let styles: Vec<Value> = v
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|st| {
+                            let r = to.get(&st.get("r").and_then(Value::as_u64)?)?;
+                            let mut st = st.clone();
+                            st["r"] = json!(r);
+                            Some(st)
+                        })
+                        .collect();
+                    // (none of these rows has one: no key, as `Dressed::put` leaves it)
+                    if styles.is_empty() {
+                        continue;
+                    }
+                    Value::Array(styles)
                 }
                 _ => v.clone(),
             };
@@ -631,9 +815,9 @@ impl Held {
     /// (`total_rows`, a table's `totals`, its columns) the whole result's. `search`: the rows whose
     /// first value's label ([`Labels`]) holds it, case ignored, their count the `total_rows`
     /// (`data.search`); refused (`unsupported`) when the result is not whole. `None` (the window
-    /// is evaluated on its own) when the window is not all in it, a result past
-    /// [`TABLE_SOURCE_ROWS`], or when `exact` (visual calculations or "Show value as", which read
-    /// every row) and it is not whole.
+    /// is evaluated on its own) when the window is not all in it, a result past [`whole_rows`], or
+    /// when `exact` (visual calculations or "Show value as", which read every row) and it is not
+    /// whole.
     fn cut_rows(
         &self,
         offset: usize,
@@ -652,16 +836,17 @@ impl Held {
         let (count, window): (Option<usize>, Vec<usize>) = match search {
             Some(_) if !complete => {
                 return Some(unsupported(&format!(
-                    "the visual has more than {TABLE_SOURCE_ROWS} rows: a search reads the values shown first only"
+                    "the visual has more than {given} rows: a search reads the values shown first only"
                 )));
             }
             Some((q, labels)) => {
                 let q = q.to_lowercase();
                 let found: Vec<usize> = (0..given)
                     .filter(|i| {
-                        self.rows
-                            .first(*i)
-                            .is_some_and(|x| labels.text(&x).to_lowercase().contains(&q))
+                        labels
+                            .text(&self.rows.table().at(*i, 0))
+                            .to_lowercase()
+                            .contains(&q)
                     })
                     .collect();
                 let n = found.len();
@@ -716,12 +901,12 @@ impl Held {
         let mut out = self.take(&kept(&b.of));
         if let Some(levels) = out.get_mut("subtotals").and_then(Value::as_array_mut) {
             for (i, l) in levels.iter_mut().enumerate() {
-                let (Some(Some(held)), Some(l)) = (self.levels.get(i), l.as_object_mut()) else {
+                let (Some(held), Some(l)) = (self.rows.level(i), l.as_object_mut()) else {
                     continue;
                 };
                 let at = match b.levels.get(i) {
                     Some(Some(of)) => kept(of),
-                    _ => (0..held.len()).collect(),
+                    _ => (0..held.count()).collect(),
                 };
                 l.insert("data".into(), held.pick(&at));
             }
@@ -905,51 +1090,140 @@ struct BodyRow {
     kind: RowKind,
 }
 
-/// Member paths numbered as they are met.
-#[derive(Default)]
-struct Paths {
-    /// A path's number, by the number of the path above it and its last member (as JSON).
-    at: HashMap<String, u32>,
+/// The member paths of a matrix's rows and of its subtotal levels', numbered as they are met. A
+/// path is the one above it and its last member, told apart by its value as it is written.
+struct Paths<'a> {
+    /// The data's rows, then each level's.
+    tables: Vec<&'a dyn Table>,
+    /// The row fields.
+    fields: &'a [usize],
+    /// By depth, where each member was first met (a table, a row), and those found again.
+    members: Vec<(Vec<(u32, u32)>, Slots)>,
     above: Vec<u32>,
-    key: String,
+    /// The last member of each path.
+    last: Vec<u32>,
+    found: Slots,
 }
 
-impl Paths {
-    /// The number of the path of `members`.
-    fn of<'a>(&mut self, members: impl Iterator<Item = &'a Value>) -> u32 {
-        let mut path = NO_PATH;
-        for m in members {
-            self.key.clear();
-            // writing to a text does not fail
-            let _ = write!(self.key, "{path} {m}");
-            path = match self.at.get(&self.key) {
-                Some(p) => *p,
-                None => {
-                    let n = u32::try_from(self.above.len()).unwrap_or(NO_PATH);
-                    self.above.push(path);
-                    self.at.insert(self.key.clone(), n);
-                    n
-                }
-            };
+impl<'a> Paths<'a> {
+    fn new(tables: Vec<&'a dyn Table>, fields: &'a [usize]) -> Self {
+        Paths {
+            tables,
+            fields,
+            members: fields.iter().map(|_| Default::default()).collect(),
+            above: Vec::new(),
+            last: Vec::new(),
+            found: Slots::default(),
         }
-        path
+    }
+
+    /// The member met `n`-th at depth `depth` (from 0).
+    fn member(&self, depth: usize, n: u32) -> Value {
+        let met = self.members.get(depth).and_then(|(m, _)| m.get(n as usize));
+        match (met, self.fields.get(depth)) {
+            (Some((t, row)), Some(c)) => self
+                .tables
+                .get(*t as usize)
+                .map_or(Value::Null, |t| t.at(*row as usize, *c)),
+            _ => Value::Null,
+        }
+    }
+
+    /// The path of each row of table `t`, at each of the `depth` first depths.
+    fn along(&mut self, t: usize, depth: usize) -> Vec<Vec<u32>> {
+        let Some(table) = self.tables.get(t).copied() else {
+            return Vec::new();
+        };
+        let mut out: Vec<Vec<u32>> = Vec::new();
+        for (d, c) in self.fields.iter().enumerate().take(depth) {
+            // this table's members, by their numbers over every table
+            let numbered = table.numbered(&[*c]);
+            let to: Vec<u32> = match self.members.get_mut(d) {
+                Some((met, slots)) => numbered
+                    .first
+                    .iter()
+                    .map(|row| {
+                        let next = number(met.len());
+                        let text = |t: u32, row: u32| {
+                            let t = self.tables.get(t as usize);
+                            t.map_or(Value::Null, |t| t.at(row as usize, *c)).to_string()
+                        };
+                        let n = slots.find_or_add(&text(number(t), *row), next, |n| {
+                            met.get(n as usize)
+                                .map_or(String::new(), |(t, row)| text(*t, *row))
+                        });
+                        if n == next {
+                            met.push((number(t), *row));
+                        }
+                        n
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let mut paths = Vec::with_capacity(numbered.of.len());
+            for (i, n) in numbered.of.iter().enumerate() {
+                let up = d
+                    .checked_sub(1)
+                    .and_then(|u| out.get(u)?.get(i))
+                    .copied()
+                    .unwrap_or(NO_PATH);
+                let member = to.get(*n as usize).copied().unwrap_or(NO_PATH);
+                let next = number(self.above.len());
+                let (above, last) = (&self.above, &self.last);
+                let path = self.found.find_or_add(&(up, member), next, |p| {
+                    let at = |v: &[u32]| v.get(p as usize).copied().unwrap_or(NO_PATH);
+                    (at(above), at(last))
+                });
+                if path == next {
+                    self.above.push(up);
+                    self.last.push(member);
+                }
+                paths.push(path);
+            }
+            out.push(paths);
+        }
+        out
+    }
+
+    /// The members of path `path`, top level first.
+    fn members_of(&self, path: u32) -> Vec<Value> {
+        let mut up = Vec::new();
+        let mut p = path as usize;
+        while let (Some(above), Some(last)) = (self.above.get(p), self.last.get(p)) {
+            up.push(*last);
+            p = *above as usize;
+        }
+        up.iter()
+            .rev()
+            .enumerate()
+            .map(|(d, n)| self.member(d, *n))
+            .collect()
     }
 }
 
+/// Each of `paths` once, in order of first appearance.
+fn each_once(paths: &[u32], all: usize) -> Vec<u32> {
+    let mut seen = vec![false; all];
+    let new = |p: &&u32| match seen.get_mut(**p as usize) {
+        Some(s) => !std::mem::replace(s, true),
+        None => false,
+    };
+    paths.iter().filter(new).copied().collect()
+}
+
 impl Body {
-    /// The body rows of matrix data `d` (its whole result) under its `format.table`, laid out
-    /// once per result kept; why not for a result past [`MATRIX_SOURCE_ROWS`], a matrix without
-    /// row fields or without its subtotals.
-    fn of(d: &Value, table: &Value) -> Result<Body, String> {
+    /// The body rows of matrix data `d` (its whole result, `rows` its rows) under its
+    /// `format.table`, laid out once per result kept; why not for a result that is not whole, a
+    /// matrix without row fields or without its subtotals.
+    fn of(d: &Value, rows: &Rows, table: &Value) -> Result<Body, String> {
         let r_i = row_fields(d);
         if r_i.is_empty() {
             return Err("a matrix without row fields has one row".into());
         }
-        let given = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
-        let total = d.get("total_rows").and_then(whole);
-        if d.get("truncated").and_then(Value::as_bool) == Some(true) || total.is_none_or(|t| t > given) {
+        let given = rows.len();
+        if partial(d, given) {
             return Err(format!(
-                "the matrix's result has more than {MATRIX_SOURCE_ROWS} rows: its rows past the first are not read"
+                "the matrix's result has more than {given} rows: its rows past the first are not read"
             ));
         }
         // without the engine's subtotals the renderer would add up the window's leaves only
@@ -958,78 +1232,79 @@ impl Body {
                 "the matrix's subtotals could not be evaluated: its rows past the first are not read".into(),
             );
         };
-        let mut paths = Paths::default();
-        let mut depth = 0;
-        let rows = bicraft_render::matrix_outline(d, &r_i, table)
-            .into_iter()
-            .map(|(p, kind)| {
-                depth = depth.max(p.len());
-                BodyRow {
-                    path: paths.of(p.iter()),
-                    depth: u8::try_from(p.len()).unwrap_or(u8::MAX),
-                    kind,
-                }
-            })
-            .collect();
-        let mut paths_of = |rows: Option<&Value>, depth: usize| -> Vec<u32> {
-            rows.and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|row| {
-                    paths.of(r_i
-                        .iter()
-                        .take(depth)
-                        .map(|i| row.get(*i).unwrap_or(&Value::Null)))
-                })
-                .collect()
+        // the tables: the data's rows, then each level's that is of some row fields
+        let dims = |l: &Value| {
+            let n = |k: &str| l.get(k).and_then(whole).unwrap_or(0);
+            (n("rows"), n("columns"))
         };
-        let of = paths_of(d.get("rows"), r_i.len());
-        let levels = subtotals
+        let mut tables = vec![rows.table()];
+        let at: Vec<Option<usize>> = subtotals
             .iter()
-            .map(|l| {
-                let depth = l.get("rows").and_then(whole).filter(|r| *r > 0)?;
-                Some(paths_of(l.get("data"), depth))
+            .enumerate()
+            .map(|(i, l)| {
+                let level = rows.level(i).filter(|_| dims(l).0 > 0)?;
+                tables.push(level);
+                Some(tables.len().saturating_sub(1))
             })
             .collect();
+        let nr = r_i.len();
+        let mut paths = Paths::new(tables, &r_i);
+        let mut leaves = paths.along(0, nr);
+        let mut levels = Vec::with_capacity(at.len());
+        // the members of each depth: in their subtotal level's order, else in the rows'
+        let mut members: Vec<Option<Vec<u32>>> = vec![None; nr];
+        for (t, l) in at.iter().zip(subtotals) {
+            let (depth, columns) = dims(l);
+            let of = t.and_then(|t| paths.along(t, depth).pop());
+            if let (Some(of), 0, true) = (&of, columns, depth < nr)
+                && let Some(m) = depth.checked_sub(1).and_then(|d| members.get_mut(d))
+            {
+                *m = Some(each_once(of, paths.above.len()));
+            }
+            levels.push(of);
+        }
+        let members: Vec<Vec<u32>> = members
+            .into_iter()
+            .zip(&leaves)
+            .map(|(m, of)| m.unwrap_or_else(|| each_once(of, paths.above.len())))
+            .collect();
+        let mut depth = 0;
+        let rows = bicraft_render::matrix_outline(
+            d,
+            &members,
+            &|p| paths.above.get(p as usize).copied().unwrap_or(NO_PATH),
+            &|p| paths.members_of(p),
+            table,
+        )
+        .into_iter()
+        .map(|(path, d, kind)| {
+            depth = depth.max(d);
+            BodyRow {
+                path,
+                depth: u8::try_from(d).unwrap_or(u8::MAX),
+                kind,
+            }
+        })
+        .collect();
         Ok(Body {
             rows,
+            of: leaves.pop().unwrap_or_default(),
             above: paths.above,
-            of,
             levels,
             depth,
         })
     }
 }
 
-/// Most rows of a chart's result (its categories × series) its category windows are cut from;
-/// past them its categories are the snapshot's.
-pub(crate) const CHART_SOURCE_ROWS: usize = 1_000_000;
+/// Whether data `d` says it has more rows than the `given` ones, or does not say how many.
+fn partial(d: &Value, given: usize) -> bool {
+    let total = d.get("total_rows").and_then(whole);
+    d.get("truncated").and_then(Value::as_bool) == Some(true) || total.is_none_or(|t| t > given)
+}
+
 /// Most rows one window of a chart's categories holds (the rows the renderer reads of a visual's
 /// data): a window of many series holds fewer categories.
 const CHART_WINDOW_ROWS: usize = 5_000;
-
-/// Whether visual type `t` scrolls its categories along a scroll bar: column, bar and combo
-/// charts, a waterfall (with a breakdown), and line and area charts over a categorical axis.
-pub(crate) fn category_chart(t: &str) -> bool {
-    matches!(
-        t.to_ascii_lowercase().as_str(),
-        "linechart"
-            | "areachart"
-            | "stackedareachart"
-            | "hundredpercentstackedareachart"
-            | "clusteredcolumnchart"
-            | "columnchart"
-            | "stackedcolumnchart"
-            | "hundredpercentstackedcolumnchart"
-            | "clusteredbarchart"
-            | "barchart"
-            | "stackedbarchart"
-            | "hundredpercentstackedbarchart"
-            | "lineclusteredcolumncombochart"
-            | "linestackedcolumncombochart"
-            | "waterfallchart"
-    )
-}
 
 /// What a chart's window depends on besides its data: whether it is a waterfall (and its
 /// `format.waterfall`) and whether its category axis is set categorical. `multiples`: the data
@@ -1115,35 +1390,42 @@ struct Range {
 /// once, its points reduced ([`Range`]; the other rows leave `d`). An axis expanded down several
 /// levels numbers its categories by their values at every level (the renderer's concatenated
 /// labels), so a window's categories keep the labels of every level. A hierarchy slicer's
-/// (`cut.items`) categories are its first column's values. A result past [`CHART_SOURCE_ROWS`], a
-/// chart without a category column, a waterfall over a continuous axis, without a breakdown or
+/// (`cut.items`) categories are its first column's values. A result that is not whole, a chart
+/// without a category column, a waterfall over a continuous axis, without a breakdown or
 /// expanded several levels are refused, with why: their categories are not one to one with the
-/// scroll bar's.
-fn chart_layout(d: &mut Value, cut: &ChartCut) -> Result<Layout, String> {
-    // a whole range whose points were chosen while it was evaluated
-    let chosen = d.as_object_mut().and_then(|o| o.remove(REDUCED));
+/// scroll bar's. `rows` are its rows, `chosen` what was said of them when their points were chosen while they
+/// were evaluated ([`REDUCED`]).
+fn chart_layout(
+    d: &mut Value,
+    rows: &mut Rows,
+    chosen: Option<Value>,
+    cut: &ChartCut,
+) -> Result<Layout, String> {
     let refuse = |why: &str| Err(why.to_string());
-    let given = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
-    let total = d.get("total_rows").and_then(whole);
-    let partial =
-        d.get("truncated").and_then(Value::as_bool) == Some(true) || total.is_none_or(|t| t > given);
+    let given = rows.len();
+    let partial = partial(d, given);
     if let Some(mi) = cut.multiples {
         if partial {
             return refuse(&format!(
-                "the visual's result has more than {CHART_SOURCE_ROWS} rows: its small multiples past those shown first are not read"
+                "the visual's result has more than {given} rows: its small multiples past those shown first are not read"
             ));
         }
-        let (of, all) = bicraft_render::multiple_ranks(
-            cut.lang,
-            d.get("rows")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|r| r.get(mi).unwrap_or(&Value::Null)),
-        );
+        let table = rows.table();
+        let numbered = table.numbered(&[mi]);
+        let values: Vec<Value> = firsts(table, &numbered, mi, usize::MAX);
+        let keys = d
+            .get("columns")
+            .and_then(|c| c.get(mi))
+            .and_then(bicraft_render::sort_keys_of);
+        let (ranks, all) = bicraft_render::multiple_ranks(cut.lang, keys.as_ref(), &values);
+        let of: Vec<u32> = numbered
+            .of
+            .iter()
+            .map(|n| ranks.get(*n as usize).copied().map_or(u32::MAX, number))
+            .collect();
         return Ok(Layout::Multiples {
-            per: counts(of.iter().copied(), all),
-            of: of.into_iter().map(number).collect(),
+            per: counts(&of, all),
+            of,
         });
     }
     let columns: Vec<Value> = d
@@ -1191,85 +1473,113 @@ fn chart_layout(d: &mut Value, cut: &ChartCut) -> Result<Layout, String> {
     if waterfall.is_some() && !columns.iter().any(|c| role(c, "Breakdown")) {
         return refuse("a waterfall without a breakdown lays out every category it reads");
     }
-    if continuous && let Some(m) = chosen {
+    let range = |m: &Value| {
         let n = |k: &str| m.get(k).and_then(whole).unwrap_or(0);
-        let series = m.get("series").and_then(Value::as_array).cloned();
-        return Ok(Layout::Range(Range {
+        Layout::Range(Range {
             kept: n("kept"),
             all: n("sampled"),
-            series,
-        }));
+            series: m.get("series").and_then(Value::as_array).cloned(),
+        })
+    };
+    if continuous && let Some(m) = &chosen {
+        return Ok(range(m));
     }
     if partial {
         return refuse(&format!(
-            "the visual's result has more than {CHART_SOURCE_ROWS} rows: its categories or items past those shown first are not read"
+            "the visual's result has more than {given} rows: its categories or items past those shown first are not read"
         ));
     }
-    // each row's category, the categories in order of first appearance
-    let li = columns.iter().position(|c| role(c, "Series"));
-    let mut at: HashMap<String, usize> = HashMap::new();
-    let mut series: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut key = String::new();
-    let of: Vec<usize> = d
-        .get("rows")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|r| {
-            if let Some(li) = li
-                && let Some(lv) = r.get(li)
-                && series.len() < MAX_WINDOW
-            {
-                cells_text(&mut key, r, &[li]);
-                if !seen.contains(&key) {
-                    seen.insert(key.clone());
-                    series.push(lv.clone());
-                }
-            }
-            cells_text(&mut key, r, &levels);
-            match at.get(&key) {
-                Some(n) => *n,
-                None => {
-                    let n = at.len();
-                    at.insert(key.clone(), n);
-                    n
-                }
-            }
-        })
-        .collect();
-    let all = at.len();
-    let series = li.map(|_| series);
-    if continuous {
-        let keep = bicraft_render::continuous_keep(d).unwrap_or_else(|| vec![true; of.len()]);
-        let kept: HashSet<usize> = of
-            .iter()
-            .zip(&keep)
-            .filter(|(_, k)| **k)
-            .map(|(c, _)| *c)
-            .collect();
+    if continuous && let Some((keep, m)) = kept_points(&columns, rows.table()) {
+        rows.keep(&keep);
         if let Some(o) = d.as_object_mut() {
             keep_rows(o, &keep);
         }
+        return Ok(range(&m));
+    }
+    // each row's category, the categories in order of first appearance
+    let table = rows.table();
+    let of = table.numbered(&levels);
+    let all = of.first.len();
+    let series = columns
+        .iter()
+        .position(|c| role(c, "Series"))
+        .map(|li| firsts(table, &table.numbered(&[li]), li, MAX_WINDOW));
+    if continuous {
         return Ok(Layout::Range(Range {
-            kept: kept.len(),
+            kept: all,
             all,
             series,
         }));
     }
     let steps = match waterfall {
-        Some(w) => match bicraft_render::waterfall_steps(d, w).filter(|s| s.len() == all) {
-            Some(s) => Some(s),
-            None => return refuse("the waterfall's steps could not be counted"),
-        },
+        Some(w) => {
+            let value = |row: usize, column: usize| table.at(row, column);
+            match bicraft_render::waterfall_steps(&columns, given, &value, w).filter(|s| s.len() == all) {
+                Some(s) => Some(s),
+                None => return refuse("the waterfall's steps could not be counted"),
+            }
+        }
         None => None,
     };
     Ok(Layout::Categories(Categories {
-        per: counts(of.iter().copied(), all),
-        of: of.into_iter().map(number).collect(),
+        per: counts(&of.of, all),
+        of: of.of,
         steps,
         series,
     }))
+}
+
+/// The values of column `column` the rows of `table` are numbered by, the `most` first.
+fn firsts(table: &dyn Table, numbered: &Numbered, column: usize, most: usize) -> Vec<Value> {
+    let first = numbered.first.iter().take(most);
+    first.map(|r| table.at(*r as usize, column)).collect()
+}
+
+/// The rows of a chart's sorted result (`columns` its shown columns) that its drawing keeps over a
+/// continuous axis (`bicraft_render::keep_points`), and the entry that tells [`chart_layout`] so
+/// ([`REDUCED`]); `None` when the axis is not continuous or every point is drawn.
+pub(crate) fn continuous_kept(columns: &[Value], rows: &ColumnRows) -> Option<(Vec<bool>, Value)> {
+    kept_points(columns, rows)
+}
+
+fn kept_points(columns: &[Value], table: &dyn Table) -> Option<(Vec<bool>, Value)> {
+    if !continuous_axis(columns) {
+        return None;
+    }
+    let (ci, li, vals) = bicraft_render::point_columns(columns)?;
+    let rows = table.count();
+    // each row's cells as they are written, a value told apart once
+    let told = |c: usize| {
+        let numbered = table.numbered(&[c]);
+        (firsts(table, &numbered, c, usize::MAX), numbered.of)
+    };
+    let (cat_values, cat_of) = told(ci);
+    let cats: Vec<&Value> = cat_of
+        .iter()
+        .map(|n| cat_values.get(*n as usize).unwrap_or(&Value::Null))
+        .collect();
+    let legend = li.map(told);
+    let series: Option<Vec<Option<&Value>>> = legend
+        .as_ref()
+        .map(|(values, of)| of.iter().map(|n| values.get(*n as usize)).collect());
+    let width = vals.len();
+    let ys: Vec<Option<f64>> = (0..rows)
+        .flat_map(|r| vals.iter().map(move |c| table.at(r, *c).as_f64()))
+        .collect();
+    let kept = bicraft_render::keep_points(&cats, series.as_deref(), width, |r, j| {
+        ys.get(r.checked_mul(width)?.checked_add(j)?).copied().flatten()
+    })?;
+    let mut m = Map::new();
+    m.insert("kept".into(), json!(kept.kept));
+    m.insert("sampled".into(), json!(kept.categories));
+    if let Some(s) = &series {
+        let first = kept.series_rows.iter().take(MAX_WINDOW);
+        let first: Vec<Value> = first
+            .filter_map(|r| s.get(*r).copied().flatten().cloned())
+            .collect();
+        m.insert("series".into(), Value::Array(first));
+    }
+    Some((kept.rows, Value::Object(m)))
 }
 
 /// Writes cells `cells` of row `r` in `key`, as JSON.
@@ -1282,35 +1592,30 @@ fn cells_text(key: &mut String, r: &Value, cells: &[usize]) {
 }
 
 /// How many of `of` each number from 0 to `all` has.
-fn counts(of: impl Iterator<Item = usize>, all: usize) -> Vec<usize> {
+fn counts(of: &[u32], all: usize) -> Vec<usize> {
     let mut per = vec![0usize; all];
     for c in of {
-        if let Some(n) = per.get_mut(c) {
+        if let Some(n) = per.get_mut(*c as usize) {
             *n = n.saturating_add(1);
         }
     }
     per
 }
 
-/// A row's number kept in four bytes (a result has at most [`CHART_SOURCE_ROWS`] rows).
+/// A row's number kept in four bytes (a result has at most [`whole_rows`] rows).
 fn number(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Keeps the rows of data `o` where `keep` is true: its `rows` and what it gives row by row
-/// (`highlights`, `error_bars` bounds, `row_colors`, `cell_styles` renumbered).
-pub(crate) fn keep_rows(o: &mut Map<String, Value>, keep: &[bool]) {
+/// Keeps, of what data `o` gives row by row besides its rows (`error_bars` bounds, `row_colors`,
+/// `cell_styles` renumbered), that of the rows where `keep` is true.
+fn keep_rows(o: &mut Map<String, Value>, keep: &[bool]) {
     let kept = |a: &mut Value| {
         if let Some(a) = a.as_array_mut() {
             let old = std::mem::take(a);
             a.extend(old.into_iter().zip(keep).filter(|(_, k)| **k).map(|(x, _)| x));
         }
     };
-    for k in ["rows", "highlights"] {
-        if let Some(a) = o.get_mut(k) {
-            kept(a);
-        }
-    }
     if let Some(bars) = o.get_mut("error_bars").and_then(Value::as_array_mut) {
         for e in bars {
             for k in ["upper", "lower"] {

@@ -19,6 +19,7 @@
 //! selection cross-highlights the visual, its filters come from the highlight report (the
 //! selection added): the rows of the highlighted part, `cross_highlight` naming the source.
 
+use bicraft_daxlang::{column_ref, quote_table};
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::FieldRef;
 use serde_json::{Value, json};
@@ -36,14 +37,6 @@ const MAX_POINTS: usize = 1_000;
 const MAX_MEASURE_DEPTH: usize = 8;
 /// Most measures followed to find it.
 const MAX_MEASURES: usize = 256;
-
-fn quote_table(t: &str) -> String {
-    format!("'{}'", t.replace('\'', "''"))
-}
-
-fn column_ref(t: &str, c: &str) -> String {
-    format!("{}[{}]", quote_table(t), c.replace(']', "]]"))
-}
 
 /// A DAX literal of `v` for a column of type `ty` (`None`: a blank).
 fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
@@ -296,12 +289,16 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
     };
     // the reader's own View as, as its snapshot is read under it
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
-    let base = s.report.as_ref().ok_or("no report is open")?;
+    let base = crate::report::report_ref(s)?;
     // the reader's state (slicer selections, cross-filters), as the visual shows it
     let effective = crate::interact::effective_shown(s, view, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let (page, v) = crate::interact::find_visual(report, p)?;
+    // a visual that needs an object the server's model roles hide says no more than its snapshot
+    if s.conceals(v) {
+        return Err(crate::snapshot::CONCEALED.into());
+    }
     // a mark standing for several points (a histogram bin, a Venn set, a Sankey node of
     // BIcraft's visuals) sends them all as `points`, `point` the first: the rows of every one
     let mut points: Vec<Vec<crate::interact::Pv>> = Vec::new();

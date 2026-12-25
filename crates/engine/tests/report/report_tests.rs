@@ -580,7 +580,8 @@ fn validate_cross_checks_fields_and_filters_against_the_model() {
         );
         r.bookmarks.push(bicraft_report::NamedDocument {
             name: "bm".into(),
-            document: json!({"Column": {"Expression": {"SourceRef": {"Entity": "Gone"}}, "Property": "X"}}),
+            document: json!({"Column": {"Expression": {"SourceRef": {"Entity": "Gone"}}, "Property": "X"}})
+                .into(),
         });
     }
     let v = run(&mut s, "report.validate", json!({}));

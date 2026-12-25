@@ -49,17 +49,21 @@ fn canonical(mode: &str) -> Option<&'static str> {
         .find(|x| x.eq_ignore_ascii_case(mode))
 }
 
+/// A partition's storage mode (`default` or none is the model's default).
+pub(crate) fn partition_mode(m: &SemanticModel, p: &bicraft_model::Partition) -> &'static str {
+    match p.mode.as_deref().and_then(canonical) {
+        None | Some("default") => canonical(model_default(m)).unwrap_or("import"),
+        Some(x) => x,
+    }
+}
+
 /// A table's storage mode: its partitions' mode (`default` or none is the model's default),
 /// `hybrid` when they differ (an incremental refresh policy with real time), `import` for a
 /// table without partitions.
 pub(crate) fn table_mode(m: &SemanticModel, t: &Table) -> &'static str {
-    let dflt = canonical(model_default(m)).unwrap_or("import");
     let mut seen: Option<&'static str> = None;
     for p in &t.partitions {
-        let mode = match p.mode.as_deref().and_then(canonical) {
-            None | Some("default") => dflt,
-            Some(x) => x,
-        };
+        let mode = partition_mode(m, p);
         match seen {
             None => seen = Some(mode),
             Some(x) if x == mode => {}
@@ -220,7 +224,15 @@ pub(crate) fn table_set_storage_mode(s: &mut Session, p: &Value) -> Result<Value
     let table = str_param(p, "table")?;
     let mode = parse_mode(p)?;
     let dual_related = opt_bool(p, "dual_related")?.unwrap_or(false);
-    let pbix = crate::partition::pbix_with_data(s);
+    // (a table added since the last save has no rows there)
+    let added = crate::history::saved_model(s).is_some_and(|saved| {
+        !saved
+            .get()
+            .tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(table))
+    });
+    let pbix = crate::partition::pbix_with_data(s) && !added;
     apply(s, p, |m| {
         let ti = table_index(m, table)?;
         let t = m.tables.get(ti).ok_or("internal: table index out of range")?;

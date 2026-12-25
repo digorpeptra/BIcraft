@@ -219,7 +219,7 @@ fn slicers_filter_the_other_visuals_of_their_page() {
     let snap = s.snapshot();
     assert_eq!(
         rows(&visual_json(&snap, &slicer)["data"]),
-        vec![json!(["Toys"]), json!(["Wheels"])]
+        vec![json!([null]), json!(["Toys"]), json!(["Wheels"])]
     );
     assert_eq!(
         rows(&visual_json(&snap, &second)["data"]),

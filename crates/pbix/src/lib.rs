@@ -96,19 +96,49 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
+/// The path a report part's name stands for: a package holds part names as URIs, so a file
+/// `my logo.png` is the part `my%20logo.png` ([`report::encode_part_name`]). A name whose decoded form
+/// is no path a folder can hold stays as it is.
+pub(crate) fn report_path(name: &str) -> String {
+    let path = percent_decode(name);
+    let fits = |segment: &str| {
+        !matches!(segment, "" | "." | "..")
+            && !segment
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    };
+    if path.split('/').count() == name.split('/').count() && path.split('/').all(fits) {
+        path
+    } else {
+        name.to_string()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Package(#[from] bicraft_opc::Error),
-    #[error("DataModelSchema: {0}")]
+    #[error("the file's model (DataModelSchema) cannot be read: {0}")]
     Schema(#[from] bicraft_tmsl::Error),
-    #[error("DataModel: XPress9: {0}")]
+    #[error(
+        "the file's data model cannot be read, it is damaged or of a form BIcraft does not know: take another \
+         copy, or open it in Power BI Desktop and save it again (DataModel: XPress9: {0})"
+    )]
     Xpress9(#[from] bicraft_xpress9::Error),
-    #[error("DataModel: ABF: {0}")]
+    #[error(
+        "the file's data model cannot be read, it is damaged or of a form BIcraft does not know: take another \
+         copy, or open it in Power BI Desktop and save it again (DataModel: ABF: {0})"
+    )]
     Abf(#[from] bicraft_abf::Error),
-    #[error("DataModel: the backup has no metadata.sqlitedb")]
+    #[error(
+        "the file's data model cannot be read, it is damaged or of a form BIcraft does not know: take another \
+         copy, or open it in Power BI Desktop and save it again (DataModel: no metadata.sqlitedb)"
+    )]
     NoMetadata,
-    #[error("DataModel: metadata.sqlitedb: {0}")]
+    #[error(
+        "the file's data model cannot be read, it is damaged or of a form BIcraft does not know: take another \
+         copy, or open it in Power BI Desktop and save it again (DataModel: metadata.sqlitedb: {0})"
+    )]
     Metadata(#[from] bicraft_metadata::Error),
     #[error(
         "the package has no semantic model: a thin report, whose model is published in the Power BI \
@@ -124,14 +154,17 @@ pub enum Error {
     /// The edited model differs from the file's in ways a metadata-only save cannot write
     /// (they would need new VertiPaq data). Lists every such difference.
     #[error(
-        "these model changes cannot be saved into a PBIX (only metadata edits are supported: measures,          descriptions, display properties, annotations, roles, shared expression text): {}",
-        list_changes(.0)
+        "these model changes cannot be saved into a PBIX (the rows it stores would no longer be what \
+         the model says): {}", list_changes(.0)
     )]
     UnsupportedChange(Vec<bicraft_metadata::UnsupportedChange>),
     /// A structural model change (tables, columns, relationships, data) that cannot be written,
     /// with the reasons.
     #[error("these model changes cannot be saved into the PBIX: {0}")]
     Structural(String),
+    /// The caller has no memory for rows written again ([`structural::DataModelEditor::with_count`]).
+    #[error("{0}")]
+    Uncounted(String),
     /// The re-compressed `DataModel` did not decode back to the backup that was written.
     /// The `DataModel` part is too large to rewrite (it was left in the file when the package
     /// was opened, see `bicraft_opc::Part::deferred`).
@@ -489,15 +522,17 @@ pub fn read_data_model_keeping(
     let model = {
         let abf = bicraft_abf::Abf::parse(&abf_bytes)?;
         let sqlitedb = abf.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
-        bicraft_metadata::read_sqlitedb(sqlitedb)?
+        model_from_sqlitedb(sqlitedb, abf.compatibility_level())?
     };
     Ok((model, Some(abf_bytes)))
 }
 
 /// The semantic model of a backup's `metadata.sqlitedb` (read apart, e.g. by
-/// [`backup_index_at`]).
-pub fn model_from_sqlitedb(sqlitedb: &[u8]) -> Result<SemanticModel, Error> {
-    Ok(bicraft_metadata::read_sqlitedb(sqlitedb)?)
+/// [`backup_index_at`]), with the compatibility level its database document says.
+pub fn model_from_sqlitedb(sqlitedb: &[u8], level: Option<u32>) -> Result<SemanticModel, Error> {
+    let mut model = bicraft_metadata::read_sqlitedb(sqlitedb)?;
+    model.compatibility_level = level;
+    Ok(model)
 }
 
 /// Writes `model` into a copy of `pkg`, which must be the package the model was read from (with
@@ -534,21 +569,21 @@ pub fn write_model_with(
     // a part left in the file by choice (under a memory budget) is read for the write
     let bytes = part.bytes()?;
     let data = write_data_model_with(&bytes, model, limits)?;
+    drop(bytes);
     let name = part.name.clone();
     let mut out = pkg.clone();
-    out.put(&name, data, true);
+    out.put_shared(&name, data);
     Ok(out)
 }
 
-/// Writes `model` into a PBIX `DataModel` part (or a PBIP `cache.abf`): decompress → parse the
-/// ABF → rewrite `metadata.sqlitedb` (`bicraft_metadata::write_sqlitedb`) → re-pack the ABF
-/// (only that file changes) → re-compress in the single-threaded XPress9 framing, following
-/// the original part's banner, encoder parameters and chunk size
-/// (`bicraft_xpress9::compress_datamodel`). A part that was a bare ABF stays one.
+/// Writes `model` into a PBIX `DataModel` part (or a PBIP `cache.abf`): rewrite `metadata.sqlitedb`
+/// (`bicraft_metadata::write_sqlitedb`) → re-pack the ABF (only that file changes) → re-compress
+/// what changed in the single-threaded XPress9 framing, following the original part's banner,
+/// encoder parameters and chunk size, the other blocks copied ([`metadata_save`]). A part the block
+/// reader does not take is decompressed and compressed whole; one that was a bare ABF stays one.
 ///
-/// The result is decoded again and compared with the written ABF before it is returned
-/// (`bicraft_xpress9::verify_datamodel`, in parallel). When the ABF comes out byte-identical,
-/// `part` is returned unchanged.
+/// What is compressed is decoded again and compared before it is returned. When the ABF comes out
+/// byte-identical, `part` is returned unchanged.
 pub fn write_data_model(part: &[u8], model: &SemanticModel) -> Result<Vec<u8>, Error> {
     write_data_model_with(part, model, &DataModelLimits::default())
 }
@@ -559,6 +594,11 @@ pub fn write_data_model_with(
     model: &SemanticModel,
     limits: &DataModelLimits,
 ) -> Result<Vec<u8>, Error> {
+    if let Ok(stored) = metadata_save::StoredModel::open(&part, limits)
+        && let Some(written) = stored.write_or_whole(model)
+    {
+        return written.map(|new| new.unwrap_or_else(|| part.to_vec()));
+    }
     let info = bicraft_xpress9::inspect_datamodel(part)?;
     let abf_bytes = decompress_data_model(part, limits)?;
     let abf = bicraft_abf::Abf::parse(&abf_bytes)?;
@@ -568,29 +608,24 @@ pub fn write_data_model_with(
     if new_sqlitedb != sqlitedb {
         writer.replace_metadata_sqlitedb(new_sqlitedb)?;
     }
+    if let Some(level) = model.compatibility_level {
+        writer.raise_compatibility_level(&abf, level)?;
+    }
     let new_abf = writer.finish()?;
     if new_abf == abf_bytes {
         // the backup did not change: the part already decodes to it, keep its bytes
         return Ok(part.to_vec());
     }
-    if info.layout == bicraft_xpress9::Layout::Uncompressed {
-        return Ok(new_abf);
-    }
-    let out = bicraft_xpress9::compress_datamodel(&new_abf, Some(&info))?;
-    // decodes the new part in parallel against the backup (bicraft_xpress9::verify_datamodel)
-    if !bicraft_xpress9::verify_datamodel(&out, &new_abf)? {
-        return Err(Error::Verify(
-            "the compressed DataModel does not decode to the written backup",
-        ));
-    }
-    Ok(out)
+    drop(abf_bytes);
+    structural::seal(&info, new_abf)
 }
 
 /// Reads the report of a PBIX or PBIT. PBIR parts win over a legacy `Report/Layout`, like
 /// Desktop does. For a legacy layout, the `Report/StaticResources/` parts are attached as
 /// resources when the layout reader did not provide any. In both forms the embedded custom
 /// visuals (`Report/CustomVisuals/…`) are attached as resources, byte for byte; saving keeps
-/// their parts as they are.
+/// their parts as they are. Resources have the paths of their files (`my logo.png`), not the
+/// escaped part names.
 pub fn read_report(pkg: &Package) -> Result<Report, Error> {
     if pkg.parts.iter().any(|p| p.name.starts_with(PBIR_PREFIX)) {
         let docs: Vec<(String, Vec<u8>)> = pkg
@@ -604,7 +639,7 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
             .filter_map(|p| {
                 p.name
                     .strip_prefix(REPORT_PREFIX)
-                    .map(|rel| (rel.to_string(), p.data.clone()))
+                    .map(|rel| (report_path(rel), p.data.clone()))
             })
             .collect();
         return Ok(bicraft_pbir::read_documents(&docs)?);
@@ -621,7 +656,7 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
             .filter(|p| p.name.starts_with(STATIC_RESOURCES_PREFIX))
             .filter_map(|p| {
                 p.name.strip_prefix(REPORT_PREFIX).map(|rel| Resource {
-                    path: rel.to_string(),
+                    path: report_path(rel),
                     bytes: p.data.clone(),
                 })
             })
@@ -633,10 +668,14 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
         .parts
         .iter()
         .filter(|p| p.name.starts_with(CUSTOM_VISUALS_PREFIX))
-        .filter_map(|p| p.name.strip_prefix(REPORT_PREFIX).map(|rel| (rel, p)))
+        .filter_map(|p| {
+            p.name
+                .strip_prefix(REPORT_PREFIX)
+                .map(|rel| (report_path(rel), p))
+        })
         .filter(|(rel, _)| !known.contains(&rel.to_lowercase()))
         .map(|(rel, p)| Resource {
-            path: rel.to_string(),
+            path: rel,
             bytes: p.data.clone(),
         })
         .collect();
@@ -647,6 +686,7 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
 pub mod fresh;
 pub mod large;
 pub mod mashup;
+pub mod metadata_save;
 pub mod pbiviz;
 pub mod storage;
 pub mod structural;

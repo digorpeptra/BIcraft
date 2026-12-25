@@ -85,7 +85,7 @@ flag and position (§9, §11).
 | Folder part | Layout | Label |
 |---|---|---|
 | `/Report/CustomVisuals` | `<visualGuid>/package.json`, `<visualGuid>/resources/<file>`; the `CustomVisualMetadata` item path is relative to `<visualGuid>/resources/` | Observed (§11, "Custom visuals") |
-| `/Report/StaticResources` | one part per resource, `RegisteredResources/<name>`, names percent-encoded as OPC requires (PK-PCT, ORA-n01) | Observed, Public (OPC) |
+| `/Report/StaticResources` | one part per resource, `RegisteredResources/<name>`, names percent-encoded as OPC requires (PK-PCT, ORA-n01); the report names the file, so BIcraft reads the resource `a b.png` from the part `a%20b.png` (a name that decodes to no plain relative path stays escaped) | Observed, Public (OPC) |
 | `/Report/definition` | the PBIR files of [pbir.md](pbir.md): `version.json`, `report.json`, `pages/…`, `bookmarks/…` | Observed, Public (schemas) |
 | `/Copilot`, `/VerifiedAnswers` | containers with one `version.json` each; layout in "Copilot containers" below | Observed (G26), Public (schemas) |
 
@@ -365,24 +365,48 @@ was read from; the engine's `file.save` / `file.save_as` use it. Recipe:
 | Package | What changes | How |
 |---|---|---|
 | PBIT (`/DataModelSchema`) | the TMSL text | `bicraft_tmsl::write(model)`, encoded in the part's original encoding (UTF-16LE for Desktop files) |
-| PBIX (`/DataModel`) | `metadata.sqlitedb` inside the backup | decompress (XPress9) → parse the ABF → `bicraft_metadata::write_sqlitedb` (apply the metadata-only diff, rewrite only the changed SQLite tables) → `AbfWriter::replace_metadata_sqlitedb` → `finish` → `compress_datamodel(abf, Some(&original_framing))` (section "Writing the DataModel framing" of `xpress9.md`) → decompress again and compare with the written ABF |
+| PBIX (`/DataModel`) | `metadata.sqlitedb` inside the backup | read the backup's documents and `metadata.sqlitedb` by ranges → `bicraft_metadata::write_sqlitedb` (apply the metadata-only diff, rewrite only the changed SQLite tables) → `AbfWriter::replace_metadata_sqlitedb` → copy the compressed chunks that did not change, compress the others and compare them once decoded (below, "Writes that do not hold the backup") |
 
 - Every other part keeps its name, position, bytes and compression flag. `/DataModel` is
   written **stored** (section 1). A `/DataModel` that was a bare ABF stays a bare ABF.
 - Supported PBIX edits are those `apply_model` writes (`metadata-sqlitedb.md`, "Writing"):
-  measures (add, remove, move, expression, format string, display folder, description, hidden),
-  descriptions and display properties of tables and columns, annotations, roles and their RLS
-  filters, shared expression text. `write_model` refuses anything that needs VertiPaq data
+  measures, the properties of the model, its tables and columns that no stored row depends on,
+  lineage tags, annotations, roles, perspectives, translations, shared expressions, query groups, the
+  names and notes of partitions. `write_model` refuses anything that needs VertiPaq data
   with `Error::UnsupportedChange`; the engine sends those saves through the structural writer
   below.
 
+### Writes that do not hold the backup (`bicraft_pbix::metadata_save`, G438, 2026-12-24)
+
+- `StoredModel::open(source)` reads the header page, the virtual directory, the BackupLog, the database document and
+  `metadata.sqlitedb` through `RangedDataModel` (`xpress9.md` §7), from memory or from the package file.
+- The new backup is a list of pieces (`bicraft_abf::Backup`): ranges of the stored one, and new bytes. Its documents are
+  read back and checked as a whole backup's are; `Backup::unchanged` gives the ranges that hold the same bytes at the same
+  place, and `recompress_datamodel` (`xpress9.md` §6.1.1) compresses the rest, reading 2 MiB at a time.
+  A new file is compared with what is at its place up to the first difference, 64 KiB, then 8 MiB at a time (G736).
+- `metadata.sqlitedb` is near the end of Desktop's backups and of ours: after a measure, a format or a description,
+  the chunks before it stay, but for the first three (the header page is in the first, and the window reaches back
+  two more). New files go before it too. A table given new rows leaves a hole that the next files fill: what follows
+  moves, and is compressed again.
+- The new files are let go of as they are written: `recompress_datamodel` says the place before which it will read nothing
+  again (`NewBackup::Once`), a window before the first chunk not appended yet, and `Backup::written_before` frees what
+  ends there. A `.pbix` made from scratch is written to its temporary file and read back from it, its part left there.
+- A part left in its file is read there; its CRC-32 is checked before anything made of it is written.
+- A bare ABF, or a part the fast decoder does not read, is decompressed whole as before, and the new one compressed whole.
+
 ### Structural saves (`bicraft_pbix::structural`, engine `pbix_struct.rs`)
 
-`DataModelEditor::open(part)` decompresses `/DataModel` once; `changes(model)` diffs the edited
+`DataModelEditor::open_stored(source)` reads what a write needs of `/DataModel` where it is (above), `open(part)`
+decompresses it once: both write the same bytes. `changes(model)` diffs the edited
 model against the stored one: tables and columns added, removed or **renamed** (a different
-name with the same lineage tag), tables whose partitions changed (**replaced** data),
-relationships added or removed (by name) and user hierarchies added, removed or restructured
-(levels changed). Without such changes `write` is the metadata-only
+name with the same lineage tag), tables whose partitions load something else (**replaced** data; their
+names, groups and notes are metadata), relationships added or removed (by name; a rename of an end is no
+change) and user hierarchies added, removed or restructured
+(levels changed), and columns whose definition is not the stored one (expression, data type, source
+column, available in MDX). An object is known by its lineage tag before its name, so two that
+exchange their names keep each its rows; without tags, data columns are told by their source column. What a
+text of the model does not say is kept from the file before the comparison (`settled`): the hidden
+row-number column and the lineage tags, so a table replaced by a TMDL script is the stored table. Without such changes `write` is the metadata-only
 path above. Otherwise the caller supplies the values of every new table and new column
 (`StructuralData`) and `write`:
 
@@ -406,12 +430,19 @@ path above. Otherwise the caller supplies the values of every new table and new 
 3. writes the rows with `bicraft_metadata::write_structural_sqlitedb_renamed_at`: renames are
    applied to the base rows first (`Table.Name`, `Column.ExplicitName` only: storage names,
    folders and files keep the old name next to the object ID), then the structural edit;
-4. a replaced table is written in two stages: first without it (and the relationships, role
-   permissions and perspective memberships that touch it), then with it back, same name,
+4. a replaced table is written in two stages: first without it (and what names it: relationships, role
+   permissions, perspective memberships, translations, variations, `alternateOf`), then with it back, same name,
    lineage tags, measures, hierarchies, calculated columns and perspective memberships, new
-   data, relationships rebuilt;
+   data, relationships rebuilt. A kept column given new values, or whose stored form a relationship or a
+   hierarchy cannot use, is written again in place under its ID
+   ([metadata-sqlitedb.md](metadata-sqlitedb.md#rows-written-for-new-values-of-a-kept-column)): the
+   "one" end of a relationship stored by value, or a many side of keys far apart, gets a dictionary, and the
+   rest of its table stays as it is;
 5. applies the files to remove and add to the ABF (`AbfWriter`), re-compresses like the
    original part and reads it back.
+
+`into_refreshed` lets go of the values of each column once it is encoded, unless a relationship, a user hierarchy, a
+column sorted by it or several partitions ask for them again (`asked_again`).
 
 The engine (`file.save` / `file.save_as` on a PBIX) gathers the values: `m` partitions run in
 BIcraft's Power Query evaluator with the model's culture and shared queries, reading files only
@@ -421,13 +452,29 @@ Desktop), and text is stored as the engine stores it (`data-sources.md`, *Stored
 calculated tables load through the DAX literal loaders or, otherwise,
 the viewer's DAX evaluator in an empty filter context (a calculated table without declared
 columns gets them from the result, as `calculatedTableColumn`s), calculated columns are
-evaluated row by row with that row as row context (in passes, so they may depend on each
-other and on new calculated tables). A table of several `m` partitions runs each partition's
+evaluated row by row with that row as row context, each after what it reads. A DirectQuery table is
+written without rows, its query kept, and a new calculated object that reads its rows is refused.
+
+What an edit makes stale elsewhere is computed again (`crates/engine/src/recalc.rs`): the calculated
+tables and calculated columns that read something with new rows, new values or another definition,
+through measures, user-defined functions, calculation items, and the relationships filters go
+through between the tables they read (from a table up to the one side, then down to the many
+side); also the many side of a table whose blank row they show, and the date table's marking. One
+whose values come out the same keeps its storage; one BIcraft cannot compute keeps its stored
+values and `file.save` names it in `warnings`. Of a table that keeps its rows only the columns
+concerned are written again ([metadata-sqlitedb.md](metadata-sqlitedb.md#rows-written-for-new-values-of-a-kept-column)).
+The rows shown before the save are found the same way (`preview_stored.rs`).
+
+A table of several `m` partitions runs each partition's
 query on its own (policy-range and other partition kinds are refused). A data column added to
 an existing import table reads its values from the table's `m` partitions run again: every row
 of the result is matched to a stored row through the columns already stored (in order when
 they agree, else by value), so the values follow the engine's row order; refused when the query
-no longer returns the stored rows (then `table.set_data`). Anything the evaluator does not
+no longer returns the stored rows (then `table.set_data`). So does a data column of another type or
+source; one of another type whose query cannot run here takes its stored values, converted when
+each converts. The "one" end of a new relationship stored by value is encoded again by hash from its
+stored values. A DirectQuery table, or the DirectQuery partition of a hybrid one, is written without
+rows, as in a file built from scratch. Anything the evaluator does not
 support is refused with its reason. Nothing is written when anything is refused.
 - An unchanged model rewrites nothing in `metadata.sqlitedb` and re-packs the ABF byte for
   byte; only the XPress9 session signature and block header CRCs of `/DataModel` differ from
@@ -445,8 +492,6 @@ leftovers (many-to-many, one-to-one and both-direction relationships, hierarchie
 several partitions, perspective memberships of replaced tables, a calculated table's column
 removed) are engine-checked during development (`metadata-sqlitedb.md`, "Engine check of
 the structural writer").
-
----
 
 ## 9. Saving report edits into an existing package (BIcraft)
 

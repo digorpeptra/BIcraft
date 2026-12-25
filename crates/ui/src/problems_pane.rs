@@ -161,7 +161,7 @@ pub fn answer(app: &mut App, rev: u64, bpa: bool, check: Check, r: Result<Value,
     p.analysed = Some((rev, bpa));
     let answers = std::mem::take(&mut p.answers);
     let snap = app.loaded.as_ref().map(|l| l.snap.as_ref());
-    let rows = problem_rows::collect(answers, snap, MAX_FINDINGS);
+    let rows = problem_rows::collect(answers, snap, MAX_FINDINGS, app.lang);
     p.findings = rows.findings;
     p.omitted = rows.omitted;
     p.error = rows.error;
@@ -341,7 +341,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
                     1 => ("⚠", l.t("Warning", "Avertissement"), t.warn),
                     _ => ("ℹ", l.t("Info", "Info"), t.text_dim),
                 };
-                let message = message(f);
+                let message = crate::engine_words::said(l, message(f));
                 let place = where_text(app, f);
                 let mut text = egui::text::LayoutJob::default();
                 let font = crate::theme::font(13.0);
@@ -362,7 +362,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
                     &crate::tr!(l, "{mark} {word}: ", "{mark} {word} : ", mark, word),
                     color,
                 );
-                add(&mut text, &clip(message, 400), t.text);
+                add(&mut text, &clip(&message, 400), t.text);
                 if !place.is_empty() {
                     add(&mut text, &format!("\n{place}"), t.text_dim);
                 }

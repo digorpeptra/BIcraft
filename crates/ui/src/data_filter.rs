@@ -76,7 +76,7 @@ impl Kind {
     pub fn title(self, l: Lang) -> &'static str {
         match self {
             Kind::Text => l.t("Text filters", "Filtres de texte"),
-            Kind::Number => l.t("Number filters", "Filtres de nombre"),
+            Kind::Number => l.t("Number filters", "Filtres numériques"),
             Kind::Date => l.t("Date filters", "Filtres de date"),
         }
     }
@@ -294,7 +294,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(400.0);
+            widgets::dialog_width(ui, 400.0);
             ui.label(
                 RichText::new(crate::tr!(
                     l,

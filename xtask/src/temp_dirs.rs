@@ -12,6 +12,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ("testsupport/tempdir.rs", 1, "the tests' guard"),
     ("crates/env/src/scratch.rs", 1, "the shipped code's guard"),
     (
+        "crates/env/src/files.rs",
+        1,
+        "the lock files of the paths being written, a fixed number, never removed",
+    ),
+    (
         "testsupport/smoke.rs",
         1,
         "a failing input kept to be replayed, under a fixed name",
@@ -25,11 +30,6 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "crates/engine/src/preview_memory.rs",
         1,
         "spill files: unlinked (Unix) or deleted on close (Windows) by the system",
-    ),
-    (
-        "crates/*/tests/fuzz_smoke.rs",
-        1,
-        "a failing input kept to be replayed, under a fixed name",
     ),
     (
         "fuzz/src/lib.rs",

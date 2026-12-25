@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use super::{HEADING, family, fill, numeric, size, switch};
+use super::{ALIGN_AUTO, HEADING, bold, choice, family, fill, italic, numeric, size, switch, underline};
 use crate::chart_pack::{Def, GRIDLINES, Object, Prop, PropKind, Role, STYLE};
 
 /// The layout's module.
@@ -22,7 +22,7 @@ pub(crate) const DEF: Def = Def {
     guid: GUID,
     name: "bicraftMatrix",
     display_name: "BIcraft Matrix",
-    version: "1.0.2.0",
+    version: "1.0.3.0",
     description: "Row and column members with their values where they meet, expanded and collapsed, with subtotals and headers that stay in place, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {
@@ -53,8 +53,12 @@ pub(crate) const DEF: Def = Def {
             props: &[
                 family("colHeadFamily"),
                 size("colHeadSize"),
+                bold("colHeadBold"),
+                italic("colHeadItalic"),
+                underline("colHeadUnderline"),
                 fill("color", "Color", "colHeadColor"),
                 fill("background", "Background color", "colHeadFill"),
+                choice("align", "Alignment", ALIGN_AUTO, "colHeadAlign"),
             ],
         },
         Object {
@@ -63,14 +67,22 @@ pub(crate) const DEF: Def = Def {
             props: &[
                 family("rowHeadFamily"),
                 size("rowHeadSize"),
+                bold("rowHeadBold"),
+                italic("rowHeadItalic"),
+                underline("rowHeadUnderline"),
                 fill("color", "Color", "rowHeadColor"),
+                fill("background", "Background color", "rowHeadFill"),
+                numeric("indent", "Indent of each level", "rowIndent"),
             ],
         },
         // the values' text card (`crate::visual_runtime::TEXT_PROPS`) under its own name
         Object {
             name: "labels",
             display: "Values",
-            props: &[],
+            props: &[
+                fill("background", "Background color", "valueFill"),
+                choice("align", "Alignment", ALIGN_AUTO, "valueAlign"),
+            ],
         },
         Object {
             name: "subTotals",
@@ -85,6 +97,7 @@ pub(crate) const DEF: Def = Def {
                     key: "totalLabel",
                 },
                 fill("background", "Background color", "totalFill"),
+                fill("color", "Text color", "totalColor"),
             ],
         },
         Object {
@@ -105,6 +118,8 @@ pub(crate) const DEF: Def = Def {
                 GRIDLINES[3],
                 fill("axisColor", "Line under the headers", "axisColor"),
                 switch("bands", "Shade every other row", "bands"),
+                fill("bandColor", "Color of the shaded rows", "bandColor"),
+                switch("verticalShow", "Vertical gridlines", "verticalShow"),
                 numeric("rowPadding", "Row padding", "rowPadding"),
             ],
         },

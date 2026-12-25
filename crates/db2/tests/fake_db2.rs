@@ -6,13 +6,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteType, RemoteValue, Source};
+use bicraft_data::connect::{
+    Arg, ConnectErrorKind, Connector, Connectors, RemoteQuery, RemoteType, RemoteValue, Source,
+};
 use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_db2::ddm::{self, Ddm, cp, dss};
 use bicraft_db2::fake::{self, Col, FakeServer, Reply, Script};
 use bicraft_db2::types::sqltype;
 use bicraft_db2::{Credential, Db2Connector, Password, Settings, sql, tls};
+
+#[path = "fake_db2/real_server.rs"]
+mod real_server;
 
 const USER: &str = "db2inst1";
 const PASSWORD: &str = "s3cret!";
@@ -130,6 +135,15 @@ const MANY_ROWS: usize = 3000;
 /// A view with a large object.
 const RECENT: &str = "\"SHOP\".\"RECENT\"";
 
+const ITEMS: &str = "\"STOCK\".\"ITEMS\"";
+
+const ALL_ITEMS: &str = "SELECT \"KEPT\", \"N\" FROM \"STOCK\".\"ITEMS\"";
+const KEPT_ITEMS: &str = "SELECT \"KEPT\", \"N\" FROM \"STOCK\".\"ITEMS\" WHERE \"KEPT\" = TRUE";
+
+fn items_columns() -> Vec<Col> {
+    ["KEPT", "N"].map(|n| Col::new(n, sqltype::SMALL)).to_vec()
+}
+
 /// The answers of the fake `SAMPLE` database.
 fn answer(q: &str) -> Reply {
     let all = names();
@@ -144,6 +158,23 @@ fn answer(q: &str) -> Reply {
             other => other,
         },
         s if s == select_of(&names()) => orders_of(&all),
+        s if s == sql::booleans("SHOP", "ORDERS").unwrap() => {
+            Reply::rows(&[Col::new("COLNAME", sqltype::VARCHAR)], &[])
+        }
+        // a BOOLEAN as Db2 11.5.8 describes and sends it to this client: a SMALLINT
+        s if s == sql::columns(ITEMS) => Reply::rows(&items_columns(), &[]),
+        s if s == sql::booleans("STOCK", "ITEMS").unwrap() => {
+            Reply::rows(&[Col::new("COLNAME", sqltype::VARCHAR)], &[&[Some("KEPT")]])
+        }
+        ALL_ITEMS => Reply::rows(
+            &items_columns(),
+            &[
+                &[Some("1"), Some("1")],
+                &[Some("0"), Some("0")],
+                &[None, Some("0")],
+            ],
+        ),
+        KEPT_ITEMS => Reply::rows(&items_columns(), &[&[Some("1"), Some("1")]]),
         s if s == select_of(&without_raw()) => {
             let without: Vec<&str> = all.iter().copied().filter(|n| *n != "RAW").collect();
             orders_of(&without)
@@ -217,7 +248,7 @@ fn connector(user: &str, password: &str) -> Arc<Db2Connector> {
 }
 
 fn options(c: &Arc<Db2Connector>) -> SourceOptions {
-    let mut connectors = bicraft_data::connect::Connectors::new();
+    let mut connectors = Connectors::new();
     connectors.push(c.clone());
     SourceOptions {
         connectors,
@@ -293,6 +324,7 @@ fn desktop_navigation_query_loads_every_type() {
         [
             sql::OBJECTS_LUW.to_string(),
             sql::columns(ORDERS),
+            sql::booleans("SHOP", "ORDERS").unwrap(),
             select_of(&without_raw())
         ]
     );
@@ -369,6 +401,28 @@ fn common_steps_fold_into_one_select() {
     .unwrap();
     assert_eq!(col(&t, "ID"), [CellValue::Int(1)]);
     assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+}
+
+/// Db2 for Linux, UNIX and Windows describes a `BOOLEAN` as a `SMALLINT` (seen on 11.5.8), which a logical
+/// column of the model refused: the catalog tells it from the others.
+#[test]
+fn a_boolean_sent_as_a_number_is_logical() {
+    let srv = start();
+    let items = |step: &str| {
+        let m = format!(
+            "let S = DB2.Database(\"{}\", \"sample\"), T = S{{[Schema=\"STOCK\",Item=\"ITEMS\"]}}[Data] in {step}",
+            srv.server()
+        );
+        let t = load_m_with(&m, &options(&connector(USER, PASSWORD)));
+        t.unwrap_or_else(|e| panic!("{e}: {:#?}", srv.seen().queries))
+    };
+    let t = items("T");
+    let kept = [CellValue::Bool(true), CellValue::Bool(false), CellValue::Null];
+    assert_eq!(col(&t, "KEPT"), kept);
+    assert_eq!(col(&t, "N")[0], CellValue::Int(1));
+    let t = items("Table.SelectRows(T, each [KEPT] = true)");
+    assert_eq!(col(&t, "KEPT"), &kept[..1]);
+    assert_eq!(srv.seen().queries.last().unwrap(), KEPT_ITEMS);
 }
 
 #[test]

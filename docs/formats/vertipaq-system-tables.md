@@ -289,7 +289,9 @@ index loads and gives wrong relationship answers).
 2. ~~Segment size of very large system tables~~: an `H$` keeps `RecordsPerSegment` = its
    member count even with 10M members (no 2^20 split); `R$`/`U$` stay single-segment.
 3. ~~`R$` of a value-encoded from column~~: `max id + 1` records, confirmed (a 20 000-key
-   value-encoded column, byte for byte).
+   value-encoded column, byte for byte). The length follows the spread of the numbers, not their
+   count, so BIcraft hashes a from column whose ids lie far apart
+   ([`vertipaq.md`](vertipaq.md)) and refuses an index of over 2^22 entries and 64 for each key.
 4. Sort-by ties, NaN, and mixed-type sort keys: order assumed.
 5. Collation: why en-US dictionary equality folds ASCII case only, which other cultures do the
    same, explicit SQL collations, and the engine's order for weight-equal strings.

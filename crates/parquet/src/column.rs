@@ -2,11 +2,14 @@
 //! their column chunks.
 
 use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::codec;
 use crate::encoding::{self as enc, Cur, Phys, PhysType};
 use crate::meta::{self, ChunkMeta, FileMeta, Logical, SchemaElement, Unit};
-use crate::{Budget, Caps, ColumnType, Error, Pages, Result, Value};
+use crate::typed::Validity;
+use crate::{Budget, Caps, ColumnType, Error, Pages, Result, Source, Value};
 
 /// How physical values become [`Value`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +22,8 @@ pub enum Conv {
     /// An `INT64` read as unsigned (an exact decimal).
     UInt64,
     Float,
+    /// Two bytes, the low one first.
+    Half,
     Decimal(u32),
     Date,
     Time(Unit),
@@ -108,7 +113,7 @@ pub(crate) fn leaf_type(e: &SchemaElement, p: PhysType) -> Result<(ColumnType, C
             },
             Logical::Unknown => (T::Null, Conv::Null),
             Logical::Uuid => (T::Text, Conv::Uuid),
-            Logical::Float16 => return Err(unsupported("FLOAT16 values are not read")),
+            Logical::Float16 => (T::Single, Conv::Half),
             Logical::Map | Logical::List => {
                 return Err(unsupported("nested columns (MAP, LIST) are not read"));
             }
@@ -152,6 +157,7 @@ pub(crate) fn leaf_type(e: &SchemaElement, p: PhysType) -> Result<(ColumnType, C
         Conv::UInt32 | Conv::Date => p == P::Int32,
         Conv::UInt64 => p == P::Int64,
         Conv::Float => matches!(p, P::Float | P::Double),
+        Conv::Half => p == P::Fixed(2),
         Conv::Decimal(_) => ints || matches!(p, P::ByteArray | P::Fixed(_)),
         Conv::Time(Unit::Millis) => p == P::Int32,
         Conv::Time(_) | Conv::Timestamp(_) => p == P::Int64,
@@ -168,37 +174,88 @@ pub(crate) fn leaf_type(e: &SchemaElement, p: PhysType) -> Result<(ColumnType, C
     Ok((t, c))
 }
 
-/// The leaves of a flat schema; a nested group or a repeated field is refused, naming it.
-pub fn leaves(meta: &FileMeta) -> Result<Vec<Leaf>> {
-    let (root, rest) = meta
+/// A column of the root that is not one leaf of a value a row: its name, and why it is not read.
+#[derive(Debug, Clone)]
+pub struct Aside {
+    pub name: String,
+    /// Its first leaf's place among the row groups' column chunks.
+    pub chunk: usize,
+    why: &'static str,
+}
+
+impl Aside {
+    /// The error of a reader of flat columns.
+    pub fn refused(&self) -> Error {
+        unsupported(format!(
+            "column '{}' {}; only flat columns are read",
+            self.name, self.why
+        ))
+    }
+}
+
+/// A file's columns.
+#[derive(Debug, Default)]
+pub struct Columns {
+    /// Those that hold one value a row, each with its place among the row groups' column chunks.
+    pub flat: Vec<(usize, Leaf)>,
+    /// The nested groups and repeated fields.
+    pub nested: Vec<Aside>,
+    /// The leaves of both: a row group's column chunks.
+    pub chunks: usize,
+}
+
+/// The elements after the first `count` fields of `rest`, and the leaves among those.
+fn after(rest: &[SchemaElement], count: i32) -> Result<(&[SchemaElement], usize)> {
+    let (mut rest, mut left, mut leaves) = (rest, i64::from(count), 0usize);
+    while left > 0 {
+        let short = || Error::Malformed("a group counts more fields than the schema holds".into());
+        let (e, more) = rest.split_first().ok_or_else(short)?;
+        rest = more;
+        left -= 1;
+        match e.ty {
+            Some(_) => leaves += 1,
+            None => left = left.saturating_add(i64::from(e.num_children.unwrap_or(0).max(0))),
+        }
+    }
+    Ok((rest, leaves))
+}
+
+/// The columns of a file's root.
+pub fn columns(meta: &FileMeta) -> Result<Columns> {
+    let (root, mut rest) = meta
         .schema
         .split_first()
         .ok_or_else(|| Error::Malformed("an empty schema".into()))?;
-    let mut out = Vec::with_capacity(rest.len());
-    for e in rest {
-        if e.num_children.is_some_and(|n| n > 0) || e.ty.is_none() {
-            return Err(unsupported(format!(
-                "column '{}' is a nested group; only flat columns are read",
-                e.name
-            )));
-        }
-        if e.repetition == Some(2) {
-            return Err(unsupported(format!(
-                "column '{}' is repeated; only flat columns are read",
-                e.name
-            )));
+    let mut out = Columns::default();
+    let mut fields = 0i64;
+    while let Some((e, more)) = rest.split_first() {
+        fields += 1;
+        let group = e.num_children.is_some_and(|n| n > 0) || e.ty.is_none();
+        if group || e.repetition == Some(2) {
+            out.nested.push(Aside {
+                name: e.name.clone(),
+                chunk: out.chunks,
+                why: if group { "is a nested group" } else { "is repeated" },
+            });
+            let (next, leaves) = after(more, if group { e.num_children.unwrap_or(0) } else { 0 })?;
+            out.chunks += if group { leaves } else { 1 };
+            rest = next;
+            continue;
         }
         let phys = phys_type(e).map_err(|err| name_error(err, &e.name))?;
         let (ty, conv) = leaf_type(e, phys).map_err(|err| name_error(err, &e.name))?;
-        out.push(Leaf {
+        let leaf = Leaf {
             name: e.name.clone(),
             phys,
             optional: e.repetition == Some(1),
             ty,
             conv,
-        });
+        };
+        out.flat.push((out.chunks, leaf));
+        out.chunks += 1;
+        rest = more;
     }
-    if root.num_children.unwrap_or(0) as i64 != out.len() as i64 {
+    if i64::from(root.num_children.unwrap_or(0)) != fields {
         return Err(Error::Malformed(
             "the schema's root counts another number of columns".into(),
         ));
@@ -226,6 +283,19 @@ pub(crate) fn time(v: i64, unit: Unit) -> Result<Value> {
         return Err(bad("a time of day out of range"));
     }
     Ok(Value::Time(ms))
+}
+
+/// A half-precision number (IEEE 754 `binary16`), the low byte first; `None` for another length.
+pub(crate) fn half(b: &[u8]) -> Option<f64> {
+    let bits = u16::from_le_bytes(b.try_into().ok()?);
+    let (exponent, fraction) = (i32::from(bits >> 10 & 0x1f), f64::from(bits & 0x3ff));
+    let size = match exponent {
+        0 => fraction * 2f64.powi(-24),
+        31 if fraction == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        e => (1024.0 + fraction) * 2f64.powi(e - 25),
+    };
+    Some(if bits >> 15 == 1 { -size } else { size })
 }
 
 /// A big-endian two's complement unscaled decimal.
@@ -304,6 +374,14 @@ pub fn convert(p: Phys, c: Conv, budget: &mut Budget) -> Result<Vec<Value>> {
         Conv::Float => match p {
             Phys::F32(v) => v.into_iter().map(|x| Value::Double(f64::from(x))).collect(),
             Phys::F64(v) => v.into_iter().map(Value::Double).collect(),
+            _ => return Err(bad("values of another physical type")),
+        },
+        Conv::Half => match p {
+            Phys::Bytes(v) => {
+                let halves = v.iter().map(|b| half(b).map(Value::Double));
+                let halves: Option<Vec<Value>> = halves.collect();
+                halves.ok_or_else(|| bad("a half-precision number of another length"))?
+            }
             _ => return Err(bad("values of another physical type")),
         },
         Conv::Decimal(s) => match p {
@@ -432,13 +510,13 @@ pub(crate) fn page_phys(
 }
 
 /// Appends `vals` to `out`, putting nulls where the definition levels say.
-fn interleave(out: &mut Vec<Value>, levels: Option<&[u32]>, vals: Vec<Value>) -> Result<()> {
+fn interleave(out: &mut Vec<Value>, levels: Option<&Validity>, vals: Vec<Value>) -> Result<()> {
     match levels {
         None => out.extend(vals),
         Some(levels) => {
             let mut it = vals.into_iter();
-            for l in levels {
-                out.push(if *l == 1 {
+            for defined in levels.iter() {
+                out.push(if defined {
                     it.next()
                         .ok_or_else(|| bad("fewer values than definition levels"))?
                 } else {
@@ -450,22 +528,67 @@ fn interleave(out: &mut Vec<Value>, levels: Option<&[u32]>, vals: Vec<Value>) ->
     Ok(())
 }
 
-/// The definition levels of a page; `None` when every value is defined (no per-value
-/// interleaving then, the pages' common case).
-fn levels(cur: &mut Cur, n: usize) -> Result<Option<Vec<u32>>> {
-    // every value defined, written as one run: nothing to unpack
-    let mut run = Cur::new(cur.buf.get(cur.pos..).unwrap_or_default());
-    if let (Ok(header), Ok([1])) = (run.uleb(), run.take(1))
-        && header & 1 == 0
-        && usize::try_from(header >> 1).is_ok_and(|count| count >= n)
-    {
-        return Ok(None);
+/// Which of the `n` values of a page its definition levels say are defined; `None` when every one is (the
+/// pages' common case).
+fn levels(cur: &mut Cur, n: usize) -> Result<Option<Validity>> {
+    let mut out = Validity::default();
+    while out.rows() < n {
+        if cur.left() == 0 {
+            return Err(bad("an RLE run is truncated"));
+        }
+        let header = cur.uleb()?;
+        let count = usize::try_from(header >> 1).unwrap_or(usize::MAX);
+        let want = n.saturating_sub(out.rows());
+        if header & 1 == 0 {
+            // a run of one level
+            let word = match cur.take(1)? {
+                [0] => 0,
+                [1] => u64::MAX,
+                _ => return Err(bad("a definition level over the maximum")),
+            };
+            let mut left = count.min(want);
+            while left > 0 {
+                let rows = left.min(64);
+                out.push_bits(
+                    if rows == 64 {
+                        word
+                    } else {
+                        word & ((1 << rows) - 1)
+                    },
+                    rows,
+                );
+                left -= rows;
+            }
+            continue;
+        }
+        // groups of eight levels, one bit each; the last run may stop short of its padding
+        let data = cur.take(count.min(cur.left()))?;
+        if data.is_empty() {
+            return Err(bad("an RLE run is truncated"));
+        }
+        let mut left = data.len().saturating_mul(8).min(want);
+        for bytes in data.chunks(8) {
+            let mut word = [0u8; 8];
+            for (to, from) in word.iter_mut().zip(bytes) {
+                *to = *from;
+            }
+            let rows = left.min(bytes.len() * 8);
+            let word = u64::from_le_bytes(word);
+            out.push_bits(
+                if rows == 64 {
+                    word
+                } else {
+                    word & ((1 << rows) - 1)
+                },
+                rows,
+            );
+            left -= rows;
+            if left == 0 {
+                break;
+            }
+        }
     }
-    let l = enc::hybrid(cur, 1, n)?;
-    if l.iter().any(|x| *x > 1) {
-        return Err(bad("a definition level over the maximum"));
-    }
-    Ok((!l.iter().all(|x| *x == 1)).then_some(l))
+    Ok((out.nulls() > 0).then_some(out))
 }
 
 pub(crate) fn size(v: i32, caps: &Caps) -> Result<usize> {
@@ -505,6 +628,19 @@ pub(crate) trait Target {
     type Dict;
     /// The rows appended so far.
     fn len(&self) -> usize;
+    /// Whether [`Target::plain_dictionary`] reads some dictionaries.
+    const PLAIN: bool = false;
+    /// The dictionary of the `n` `PLAIN` values of a page, `None` when [`Target::dictionary`] makes it of
+    /// them.
+    fn plain_dictionary(
+        &mut self,
+        _bytes: &[u8],
+        _n: usize,
+        _leaf: &Leaf,
+        _budget: &mut Budget,
+    ) -> Result<Option<Self::Dict>> {
+        Ok(None)
+    }
     /// The dictionary page's values.
     fn dictionary(&mut self, phys: Phys, leaf: &Leaf, budget: &mut Budget) -> Result<Self::Dict>;
     /// One data page: `nn` defined values among the rows `levels` describes.
@@ -512,7 +648,7 @@ pub(crate) trait Target {
         &mut self,
         cur: &mut Cur,
         encoding: i32,
-        levels: Option<&[u32]>,
+        levels: Option<&Validity>,
         nn: usize,
         dict: Option<&Self::Dict>,
         budget: &mut Budget,
@@ -544,7 +680,7 @@ impl Target for AsValues<'_> {
         &mut self,
         cur: &mut Cur,
         encoding: i32,
-        levels: Option<&[u32]>,
+        levels: Option<&Validity>,
         nn: usize,
         dict: Option<&Vec<Value>>,
         budget: &mut Budget,
@@ -593,11 +729,282 @@ pub fn read_chunk_typed(
     (rows, take): (usize, usize),
     with: (&Caps, &Pages),
     budget: &mut Budget,
-    coded: bool,
 ) -> Result<crate::typed::ColumnValues> {
-    let mut target = crate::typed::AsTyped::new(leaf, take.min(rows), coded);
+    let mut target = crate::typed::AsTyped::new(leaf, take.min(rows), false);
     read_chunk_into(data, chunk, leaf, (rows, take), with, budget, &mut target)?;
     Ok(target.finish())
+}
+
+/// One data page of a [`Pieces`].
+#[derive(Debug)]
+struct PageAt {
+    header: meta::PageHeader,
+    body: Range<usize>,
+    /// Its rows in the chunk.
+    rows: Range<usize>,
+    /// The dictionary page came before it.
+    coded: bool,
+}
+
+/// The bytes of a column chunk held once it is open: a longer one is read again page by page (few in
+/// tests, as [`HEADER`]).
+const HELD: usize = if cfg!(test) { 200 } else { 1 << 20 };
+/// The bytes read at the start of each page of a longer one, to find its header.
+const HEADER: usize = if cfg!(test) { 8 } else { 4 << 10 };
+
+/// Where the bytes of a column chunk are: from `start` of its source on.
+pub(crate) struct Place {
+    pub(crate) start: u64,
+    pub(crate) len: usize,
+}
+
+/// A column chunk whose pages are found and whose dictionary is decoded, so that any thread can decode
+/// any range of its rows ([`Pieces::read`]).
+pub(crate) struct Pieces {
+    place: Place,
+    /// The whole chunk, when it is short.
+    data: Option<Vec<u8>>,
+    codec: i32,
+    pages: Vec<PageAt>,
+    dict: Option<crate::typed::Dict>,
+    /// By page, its bytes once decompressed, from the range of rows that ends in it to the next one, which
+    /// starts there.
+    begun: Vec<Mutex<Option<Vec<u8>>>>,
+}
+
+/// The buffers used again, of bytes read and of pages.
+pub(crate) type Buffers<'a> = (&'a Pages, &'a Pages);
+
+/// `len` bytes of the chunk at `place` from `at` on, read into `spare`.
+fn read_bytes(
+    src: &mut impl Source,
+    place: &Place,
+    at: usize,
+    len: usize,
+    spare: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let outside = || bad("a column chunk lies outside the file");
+    let start = place.start.checked_add(at as u64).ok_or_else(outside)?;
+    src.read_into(start, len, spare).map_err(|_| outside())
+}
+
+impl Pieces {
+    /// The pages of the chunk at `place` of `src`, of `rows` rows.
+    pub(crate) fn new(
+        src: &mut impl Source,
+        place: Place,
+        (chunk, leaf): (&ChunkMeta, &Leaf),
+        rows: usize,
+        (caps, (reads, buffers)): (&Caps, Buffers<'_>),
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        check_chunk(chunk, leaf, rows)?;
+        let whole = place.len <= HELD;
+        // what is read of the chunk, from `from` on
+        let mut held = read_bytes(
+            src,
+            &place,
+            0,
+            if whole { place.len } else { HEADER },
+            reads.take(),
+        )?;
+        let mut from = 0usize;
+        let mut pages = Vec::new();
+        let mut dict = None;
+        let (mut pos, mut row) = (0usize, 0usize);
+        while row < rows {
+            let mut ahead = HEADER;
+            let (h, at) = loop {
+                let rest = pos
+                    .checked_sub(from)
+                    .and_then(|at| held.get(at..))
+                    .unwrap_or_default();
+                let page = page_at(rest, pos, place.len, caps);
+                let left = place.len.saturating_sub(pos);
+                // a header may go on after the bytes read
+                if whole || page.is_ok() || rest.len() >= left {
+                    break page?;
+                }
+                ahead = ahead.saturating_mul(if rest.is_empty() { 1 } else { 4 });
+                held = read_bytes(src, &place, pos, ahead.min(left), held)?;
+                from = pos;
+            };
+            pos = at.end;
+            if h.ty == meta::DICTIONARY_PAGE {
+                if dict.is_some() {
+                    return Err(bad("a second dictionary page"));
+                }
+                let unc = size(h.uncompressed, caps)?;
+                let read;
+                let body = if whole {
+                    held.get(at).unwrap_or_default()
+                } else {
+                    read = read_bytes(src, &place, at.start, at.len(), reads.take())?;
+                    &read
+                };
+                let mut target = crate::typed::AsTyped::new(leaf, 0, false);
+                dict = Some(dictionary(
+                    &h,
+                    chunk.codec,
+                    body,
+                    unc,
+                    leaf,
+                    buffers,
+                    budget,
+                    &mut target,
+                )?);
+                continue;
+            }
+            let n = page_rows(&h, rows.saturating_sub(row))?;
+            if n > 0 {
+                pages.push(PageAt {
+                    header: h,
+                    body: at,
+                    rows: row..row.saturating_add(n),
+                    coded: dict.is_some(),
+                });
+                row = row.saturating_add(n);
+            }
+        }
+        let data = if whole {
+            Some(held)
+        } else {
+            reads.give(held);
+            None
+        };
+        Ok(Self {
+            place,
+            data,
+            codec: chunk.codec,
+            begun: pages.iter().map(|_| Mutex::new(None)).collect(),
+            pages,
+            dict,
+        })
+    }
+
+    /// The first row of each page.
+    pub(crate) fn starts(&self) -> impl Iterator<Item = usize> {
+        self.pages.iter().map(|p| p.rows.start)
+    }
+
+    /// The bytes of the pages once decompressed.
+    pub(crate) fn size(&self) -> usize {
+        let sizes = self.pages.iter().map(|p| p.header.uncompressed);
+        sizes.fold(0, |sum, n| sum.saturating_add(usize::try_from(n).unwrap_or(0)))
+    }
+
+    /// The place where the bytes of page `at` wait for the next range.
+    fn waiting(&self, at: usize) -> Option<MutexGuard<'_, Option<Vec<u8>>>> {
+        let page = self.begun.get(at)?;
+        // (a buffer is put or taken whole)
+        Some(page.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The buffer of the bytes held, for the next chunk's.
+    pub(crate) fn into_data(self) -> Option<Vec<u8>> {
+        self.data
+    }
+
+    /// The values of `rows`, `src` being the chunk's source; `coded`: a column of numbers may be given by
+    /// its codes; `tag`: texts may be left as the pages have them, with what it makes of each.
+    pub(crate) fn read(
+        &self,
+        src: &mut impl Source,
+        leaf: &Leaf,
+        rows: Range<usize>,
+        (caps, (reads, buffers)): (&Caps, Buffers<'_>),
+        budget: &mut Budget,
+        (coded, tag): (bool, Option<crate::typed::Tag>),
+    ) -> Result<crate::typed::ColumnValues> {
+        let first = self.pages.partition_point(|p| p.rows.end <= rows.start);
+        let after = self.pages.partition_point(|p| p.rows.start < rows.end);
+        let pages = self.pages.get(first..after).unwrap_or_default();
+        // the page the range before this one ended in, if that one is done
+        let mut ready = pages
+            .first()
+            .filter(|p| p.rows.start < rows.start)
+            .and_then(|_| self.waiting(first)?.take());
+        let to = pages.last().map_or(0, |p| p.body.end);
+        let from = pages.get(usize::from(ready.is_some()));
+        let from = from.map_or(to, |p| p.body.start);
+        let read = match &self.data {
+            Some(_) => None,
+            None if from == to => None,
+            None => Some(read_bytes(
+                src,
+                &self.place,
+                from,
+                to.saturating_sub(from),
+                reads.take(),
+            )?),
+        };
+        let mut target = crate::typed::AsTyped::new(leaf, rows.len(), coded);
+        if let Some(tag) = tag {
+            target.tag_texts(tag);
+        }
+        if let Some(dict) = self
+            .dict
+            .as_ref()
+            .filter(|_| pages.first().is_some_and(|p| p.coded))
+        {
+            target.start_codes(dict);
+        }
+        // (a file may say more than it holds)
+        let texts = pages
+            .iter()
+            .map(|p| usize::try_from(p.header.uncompressed).unwrap_or(0));
+        let texts = texts.fold(0usize, usize::saturating_add);
+        target.expect_bytes(texts.min(to.saturating_sub(from).saturating_mul(8)));
+        let mut spare = buffers.take();
+        for (at, page) in (first..).zip(pages) {
+            let body = match (&self.data, &read) {
+                (Some(data), _) => data.get(page.body.clone()),
+                (None, Some(read)) => {
+                    let at = |at: usize| at.checked_sub(from);
+                    at(page.body.start)
+                        .zip(at(page.body.end))
+                        .and_then(|(a, b)| read.get(a..b))
+                }
+                _ => None,
+            };
+            let dict = self.dict.as_ref().filter(|_| page.coded);
+            let n = page.rows.len();
+            let wanted = rows.end.saturating_sub(page.rows.start).min(n);
+            let (page_of, of) = ((&page.header, body.unwrap_or_default()), (self.codec, leaf));
+            let ready = ready.take();
+            spare = data_page(
+                page_of,
+                ready,
+                (n, wanted),
+                of,
+                caps,
+                spare,
+                dict,
+                budget,
+                &mut target,
+            )?;
+            if page.rows.end > rows.end
+                && !spare.is_empty()
+                && self.codec != codec::UNCOMPRESSED
+                // (the levels of the other form are not in the part decompressed)
+                && page.header.ty == meta::DATA_PAGE
+                && let Some(mut page) = self.waiting(at)
+            {
+                *page = Some(std::mem::replace(&mut spare, buffers.take()));
+            }
+            // (only the first page may start before the rows)
+            let before = rows.start.saturating_sub(page.rows.start);
+            if before > 0 {
+                target.skip(before, budget);
+            }
+        }
+        target.truncate(rows.len());
+        buffers.give(spare);
+        if let Some(read) = read {
+            reads.give(read);
+        }
+        Ok(target.finish())
+    }
 }
 
 /// The buffer of a page that was decompressed.
@@ -626,6 +1033,33 @@ pub(crate) fn check_type(chunk: &ChunkMeta, leaf: &Leaf) -> Result<()> {
     Ok(())
 }
 
+/// The dictionary `target` makes of a dictionary page's `body`, whose header is `h`.
+#[allow(clippy::too_many_arguments)]
+fn dictionary<T: Target>(
+    h: &meta::PageHeader,
+    codec: i32,
+    body: &[u8],
+    unc: usize,
+    leaf: &Leaf,
+    pages: &Pages,
+    budget: &mut Budget,
+    target: &mut T,
+) -> Result<T::Dict> {
+    let n = dictionary_count(h, leaf.phys)?;
+    if T::PLAIN {
+        // straight from the page
+        let bytes = codec::decompress(codec, body, unc, pages.take())?;
+        let dict = target.plain_dictionary(&bytes, n, leaf, budget)?;
+        pages.give(used(bytes));
+        if let Some(dict) = dict {
+            return Ok(dict);
+        }
+    }
+    let (p, buffer) = dictionary_page(h, codec, body, unc, leaf.phys, pages.take())?;
+    pages.give(buffer);
+    target.dictionary(p, leaf, budget)
+}
+
 /// The values of a dictionary page's `body`, whose header is `h`.
 pub(crate) fn dictionary_page(
     h: &meta::PageHeader,
@@ -635,6 +1069,14 @@ pub(crate) fn dictionary_page(
     phys: PhysType,
     spare: Vec<u8>,
 ) -> Result<(Phys, Vec<u8>)> {
+    let n = dictionary_count(h, phys)?;
+    let bytes = codec::decompress(codec, body, unc, spare)?;
+    let values = enc::plain(phys, &mut Cur::new(&bytes), n)?;
+    Ok((values, used(bytes)))
+}
+
+/// How many values a dictionary page of header `h` holds.
+fn dictionary_count(h: &meta::PageHeader, phys: PhysType) -> Result<usize> {
     let d = h
         .dict
         .as_ref()
@@ -650,9 +1092,7 @@ pub(crate) fn dictionary_page(
     if phys == PhysType::Fixed(0) && n > 1 {
         return Err(bad("a dictionary of more than one empty value"));
     }
-    let bytes = codec::decompress(codec, body, unc, spare)?;
-    let values = enc::plain(phys, &mut Cur::new(&bytes), n)?;
-    Ok((values, used(bytes)))
+    Ok(n)
 }
 
 /// How many of the `n` rows of a page are decoded when the first `wanted` are: those, in an encoding
@@ -671,6 +1111,127 @@ fn decoded(n: usize, wanted: usize, encoding: i32, caps: &Caps) -> Result<usize>
     Ok(n)
 }
 
+/// Refuses a column chunk of another type or of another number of values than its row group's `rows`.
+fn check_chunk(chunk: &ChunkMeta, leaf: &Leaf, rows: usize) -> Result<()> {
+    check_type(chunk, leaf)?;
+    if usize::try_from(chunk.num_values).ok() != Some(rows) {
+        return Err(bad(
+            "the column chunk's value count differs from its row group's rows",
+        ));
+    }
+    Ok(())
+}
+
+/// The page at `pos` of a column chunk of `len` bytes, of which `rest` are those from `pos` on: its header
+/// and where its body lies in the chunk.
+fn page_at(rest: &[u8], pos: usize, len: usize, caps: &Caps) -> Result<(meta::PageHeader, Range<usize>)> {
+    if rest.is_empty() {
+        return Err(bad("the column chunk ends before all its values"));
+    }
+    let (h, hlen) = meta::page_header(rest)?;
+    size(h.uncompressed, caps)?;
+    let comp = size(h.compressed, caps)?;
+    let start = pos.checked_add(hlen).ok_or_else(|| bad("bad page"))?;
+    let end = start.checked_add(comp).ok_or_else(|| bad("bad page"))?;
+    if end > len {
+        return Err(bad("a page past its chunk"));
+    }
+    Ok((h, start..end))
+}
+
+/// The rows of a page, none for one that holds no data; `left`: the rows of its chunk after the pages
+/// before it.
+fn page_rows(h: &meta::PageHeader, left: usize) -> Result<usize> {
+    let n = match h.ty {
+        meta::DATA_PAGE => h.data.as_ref().map(|d| d.num_values),
+        meta::DATA_PAGE_V2 => h.v2.as_ref().map(|d| d.num_values),
+        // index pages and page types this reader does not know
+        _ => return Ok(0),
+    };
+    let n = n.ok_or_else(|| bad("a data page without its header"))?;
+    let n = usize::try_from(n).map_err(|_| bad("a negative value count"))?;
+    if n > left {
+        return Err(bad("a page holds more values than its column chunk"));
+    }
+    Ok(n)
+}
+
+/// Decodes into `target` the first `wanted` of the `n` rows of a data page (or some more, see
+/// [`decoded`]); gives back the buffer of the page, which was decompressed in `spare`, or before: `ready`
+/// is then what this gave back.
+#[allow(clippy::too_many_arguments)]
+fn data_page<T: Target>(
+    (h, body): (&meta::PageHeader, &[u8]),
+    ready: Option<Vec<u8>>,
+    (n, wanted): (usize, usize),
+    (codec, leaf): (i32, &Leaf),
+    caps: &Caps,
+    spare: Vec<u8>,
+    dict: Option<&T::Dict>,
+    budget: &mut Budget,
+    target: &mut T,
+) -> Result<Vec<u8>> {
+    let unc = size(h.uncompressed, caps)?;
+    if let Some(d) = &h.data
+        && h.ty == meta::DATA_PAGE
+    {
+        let n = decoded(n, wanted, d.encoding, caps)?;
+        let bytes = match ready {
+            Some(bytes) => Cow::Owned(bytes),
+            None => codec::decompress(codec, body, unc, spare)?,
+        };
+        let mut cur = Cur::new(&bytes);
+        let lv = if leaf.optional {
+            if d.def_encoding != enc::RLE {
+                return Err(unsupported(format!(
+                    "{} definition levels are not read",
+                    enc::name(d.def_encoding)
+                )));
+            }
+            let len = cur.u32_le()? as usize;
+            levels(&mut Cur::new(cur.take(len)?), n)?
+        } else {
+            None
+        };
+        let nn = lv.as_ref().map_or(n, |l| n.saturating_sub(l.nulls()));
+        target.page(&mut cur, d.encoding, lv.as_ref(), nn, dict, budget)?;
+        return Ok(used(bytes));
+    }
+    let Some(d) = h.v2.as_ref().filter(|_| h.ty == meta::DATA_PAGE_V2) else {
+        return Ok(spare);
+    };
+    if d.rep_len != 0 {
+        return Err(bad("repetition levels in a flat column"));
+    }
+    let all = n;
+    let n = decoded(n, wanted, d.encoding, caps)?;
+    let def_len = usize::try_from(d.def_len).map_err(|_| bad("a negative level length"))?;
+    let (lv_bytes, vals_bytes) = body
+        .split_at_checked(def_len)
+        .ok_or_else(|| bad("levels longer than their page"))?;
+    let lv = if leaf.optional {
+        levels(&mut Cur::new(lv_bytes), n)?
+    } else {
+        None
+    };
+    let vsize = unc
+        .checked_sub(def_len)
+        .ok_or_else(|| bad("levels longer than their page"))?;
+    let bytes: Cow<[u8]> = if d.compressed {
+        codec::decompress(codec, vals_bytes, vsize, spare)?
+    } else if vals_bytes.len() == vsize {
+        Cow::Borrowed(vals_bytes)
+    } else {
+        return Err(bad("an uncompressed page of another size than its header's"));
+    };
+    let nn = lv.as_ref().map_or(n, |l| n.saturating_sub(l.nulls()));
+    if n == all && usize::try_from(d.num_nulls).ok() != Some(n - nn) {
+        return Err(bad("a page's null count differs from its levels"));
+    }
+    target.page(&mut Cur::new(&bytes), d.encoding, lv.as_ref(), nn, dict, budget)?;
+    Ok(used(bytes))
+}
+
 fn read_chunk_into<T: Target>(
     data: &[u8],
     chunk: &ChunkMeta,
@@ -680,116 +1241,48 @@ fn read_chunk_into<T: Target>(
     budget: &mut Budget,
     target: &mut T,
 ) -> Result<()> {
-    check_type(chunk, leaf)?;
-    if usize::try_from(chunk.num_values).ok() != Some(rows) {
-        return Err(bad(
-            "the column chunk's value count differs from its row group's rows",
-        ));
-    }
+    check_chunk(chunk, leaf, rows)?;
     let stop = take.min(rows);
-    let goal = rows;
     let mut pos = 0usize;
     let mut dict: Option<T::Dict> = None;
     // the last page's buffer, for the next one
     let mut spare = pages.take();
     while target.len() < stop {
-        let rest = data
-            .get(pos..)
-            .filter(|r| !r.is_empty())
-            .ok_or_else(|| bad("the column chunk ends before all its values"))?;
-        let (h, hlen) = meta::page_header(rest)?;
-        let unc = size(h.uncompressed, caps)?;
-        let comp = size(h.compressed, caps)?;
-        let body_start = pos.checked_add(hlen).ok_or_else(|| bad("bad page"))?;
-        let body_end = body_start.checked_add(comp).ok_or_else(|| bad("bad page"))?;
-        let body = data
-            .get(body_start..body_end)
-            .ok_or_else(|| bad("a page past its chunk"))?;
-        pos = body_end;
-        let left = goal.saturating_sub(target.len());
-        let wanted = stop.saturating_sub(target.len());
-        match h.ty {
-            meta::DICTIONARY_PAGE => {
-                if dict.is_some() {
-                    return Err(bad("a second dictionary page"));
-                }
-                let (p, buffer) =
-                    dictionary_page(&h, chunk.codec, body, unc, leaf.phys, std::mem::take(&mut spare))?;
-                dict = Some(target.dictionary(p, leaf, budget)?);
-                spare = buffer;
+        let rest = data.get(pos..).unwrap_or_default();
+        let (h, at) = page_at(rest, pos, data.len(), caps)?;
+        pos = at.end;
+        let body = data.get(at).unwrap_or_default();
+        if h.ty == meta::DICTIONARY_PAGE {
+            if dict.is_some() {
+                return Err(bad("a second dictionary page"));
             }
-            meta::DATA_PAGE => {
-                let d = h.data.ok_or_else(|| bad("a data page without its header"))?;
-                let n = usize::try_from(d.num_values).map_err(|_| bad("a negative value count"))?;
-                if n > left {
-                    return Err(bad("a page holds more values than its column chunk"));
-                }
-                let n = decoded(n, wanted, d.encoding, caps)?;
-                let bytes = codec::decompress(chunk.codec, body, unc, std::mem::take(&mut spare))?;
-                let mut cur = Cur::new(&bytes);
-                let lv = if leaf.optional {
-                    if d.def_encoding != enc::RLE {
-                        return Err(unsupported(format!(
-                            "{} definition levels are not read",
-                            enc::name(d.def_encoding)
-                        )));
-                    }
-                    let len = cur.u32_le()? as usize;
-                    levels(&mut Cur::new(cur.take(len)?), n)?
-                } else {
-                    None
-                };
-                let nn = lv.as_ref().map_or(n, |l| l.iter().filter(|x| **x == 1).count());
-                target.page(&mut cur, d.encoding, lv.as_deref(), nn, dict.as_ref(), budget)?;
-                spare = used(bytes);
-            }
-            meta::DATA_PAGE_V2 => {
-                let d = h.v2.ok_or_else(|| bad("a data page without its header"))?;
-                let n = usize::try_from(d.num_values).map_err(|_| bad("a negative value count"))?;
-                if n > left {
-                    return Err(bad("a page holds more values than its column chunk"));
-                }
-                if d.rep_len != 0 {
-                    return Err(bad("repetition levels in a flat column"));
-                }
-                let all = n;
-                let n = decoded(n, wanted, d.encoding, caps)?;
-                let def_len = usize::try_from(d.def_len).map_err(|_| bad("a negative level length"))?;
-                let (lv_bytes, vals_bytes) = body
-                    .split_at_checked(def_len)
-                    .ok_or_else(|| bad("levels longer than their page"))?;
-                let lv = if leaf.optional {
-                    levels(&mut Cur::new(lv_bytes), n)?
-                } else {
-                    None
-                };
-                let vsize = unc
-                    .checked_sub(def_len)
-                    .ok_or_else(|| bad("levels longer than their page"))?;
-                let bytes: Cow<[u8]> = if d.compressed {
-                    codec::decompress(chunk.codec, vals_bytes, vsize, std::mem::take(&mut spare))?
-                } else if vals_bytes.len() == vsize {
-                    Cow::Borrowed(vals_bytes)
-                } else {
-                    return Err(bad("an uncompressed page of another size than its header's"));
-                };
-                let nn = lv.as_ref().map_or(n, |l| l.iter().filter(|x| **x == 1).count());
-                if n == all && usize::try_from(d.num_nulls).ok() != Some(n - nn) {
-                    return Err(bad("a page's null count differs from its levels"));
-                }
-                target.page(
-                    &mut Cur::new(&bytes),
-                    d.encoding,
-                    lv.as_deref(),
-                    nn,
-                    dict.as_ref(),
-                    budget,
-                )?;
-                spare = used(bytes);
-            }
-            // index pages and page types this reader does not know
-            _ => {}
+            let unc = size(h.uncompressed, caps)?;
+            dict = Some(dictionary(
+                &h,
+                chunk.codec,
+                body,
+                unc,
+                leaf,
+                pages,
+                budget,
+                target,
+            )?);
+            continue;
         }
+        let n = page_rows(&h, rows.saturating_sub(target.len()))?;
+        let wanted = stop.saturating_sub(target.len());
+        let of = (chunk.codec, leaf);
+        spare = data_page(
+            (&h, body),
+            None,
+            (n, wanted),
+            of,
+            caps,
+            spare,
+            dict.as_ref(),
+            budget,
+            target,
+        )?;
     }
     target.truncate(stop);
     pages.give(spare);
@@ -809,7 +1302,10 @@ mod tests {
 
     #[test]
     fn levels_written_as_runs() {
-        let read = |bytes: &[u8], n| levels(&mut Cur::new(bytes), n);
+        let read = |bytes: &[u8], n| {
+            let levels = levels(&mut Cur::new(bytes), n)?;
+            Ok::<_, Error>(levels.map(|l| l.iter().map(u32::from).collect::<Vec<_>>()))
+        };
         // every row has a value, in one run (that may go on past the page) or in several
         assert_eq!(read(&runs(&[(1, 60)]), 60).unwrap(), None);
         assert_eq!(read(&runs(&[(1, 60)]), 59).unwrap(), None);
@@ -822,6 +1318,38 @@ mod tests {
         // no row has one
         assert_eq!(read(&runs(&[(0, 60)]), 60).unwrap(), Some(vec![0; 60]));
         assert!(read(&runs(&[(2, 60)]), 60).is_err());
+        // runs of any length between groups of eight levels, wherever a word of them ends
+        let mut seed = 7usize;
+        for _ in 0..300 {
+            let (mut bytes, mut want) = (Vec::new(), Vec::new());
+            for _ in 0..6 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+                let n = 1 + (seed >> 8) % 90;
+                if seed & 1 << 20 == 0 {
+                    let level = (seed >> 21 & 1) as u8;
+                    let mut v = n << 1;
+                    while v >= 0x80 {
+                        bytes.push(v as u8 | 0x80);
+                        v >>= 7;
+                    }
+                    bytes.extend([v as u8, level]);
+                    want.extend(vec![u32::from(level); n]);
+                } else {
+                    let groups = 1 + n % 20;
+                    bytes.push((groups << 1 | 1) as u8);
+                    for g in 0..groups {
+                        let b = (seed >> (g % 16)) as u8;
+                        bytes.push(b);
+                        want.extend((0..8).map(|k| u32::from(b >> k & 1)));
+                    }
+                }
+            }
+            for n in [want.len(), want.len() - 1, want.len() / 2] {
+                let got = read(&bytes, n).unwrap().unwrap_or_else(|| vec![1; n]);
+                assert_eq!(got, want[..n]);
+            }
+            assert!(read(&bytes, want.len() + 1).is_err());
+        }
     }
 
     /// A page of the thrift field `field` (5 a data page, 7 a dictionary page) saying that it holds `n`

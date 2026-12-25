@@ -99,8 +99,16 @@ pub fn record_name(kind: &str, source: &str) -> String {
 pub trait TokenStore: Send + Sync {
     /// What it is, for messages (`Windows Credential Manager`, a folder, `memory`).
     fn describe(&self) -> String;
-    fn load(&self, name: &str) -> Result<Option<Saved>, String>;
-    fn save(&self, name: &str, saved: &Saved) -> Result<(), String>;
+    /// The bytes of a record, of whatever kind (the network's proxy is one: docs/proxy.md).
+    fn load_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
+    /// Keeps a record, [`MAX_RECORD`] bytes at most.
+    fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
+    fn load(&self, name: &str) -> Result<Option<Saved>, String> {
+        Ok(self.load_bytes(name)?.and_then(|b| Saved::from_bytes(&b)))
+    }
+    fn save(&self, name: &str, saved: &Saved) -> Result<(), String> {
+        self.save_bytes(name, &saved.to_bytes())
+    }
     /// Whether there was a record.
     fn delete(&self, name: &str) -> Result<bool, String>;
 }
@@ -139,16 +147,15 @@ impl TokenStore for MemoryStore {
         "memory".into()
     }
 
-    fn load(&self, name: &str) -> Result<Option<Saved>, String> {
-        Ok(self.map().get(name).and_then(|b| Saved::from_bytes(b)))
+    fn load_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.map().get(name).cloned())
     }
 
-    fn save(&self, name: &str, saved: &Saved) -> Result<(), String> {
-        let b = saved.to_bytes();
+    fn save_bytes(&self, name: &str, b: &[u8]) -> Result<(), String> {
         if b.len() > MAX_RECORD {
             return Err("the sign-in is too large to remember".into());
         }
-        self.map().insert(name.to_string(), b);
+        self.map().insert(name.to_string(), b.to_vec());
         Ok(())
     }
 
@@ -177,7 +184,7 @@ mod windows {
     use keyring_core::Error;
     use keyring_core::api::CredentialStoreApi;
 
-    use super::{CHUNK, MAX_RECORD, Saved, TokenStore};
+    use super::{CHUNK, MAX_RECORD, TokenStore};
 
     const SERVICE: &str = "bicraft-sign-in";
     /// Most chunks of one record.
@@ -219,7 +226,7 @@ mod windows {
             "Windows Credential Manager".into()
         }
 
-        fn load(&self, name: &str) -> Result<Option<Saved>, String> {
+        fn load_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
             let Some(first) = read(name, 0)? else {
                 return Ok(None);
             };
@@ -237,11 +244,10 @@ mod windows {
                     None => return Ok(None),
                 }
             }
-            Ok(Saved::from_bytes(&bytes))
+            Ok(Some(bytes))
         }
 
-        fn save(&self, name: &str, saved: &Saved) -> Result<(), String> {
-            let bytes = saved.to_bytes();
+        fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
             if bytes.len() > MAX_RECORD {
                 return Err("the sign-in is too large to remember".into());
             }
@@ -290,7 +296,7 @@ pub mod files {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::PathBuf;
 
-    use super::{MAX_RECORD, Saved, TokenStore};
+    use super::{MAX_RECORD, TokenStore};
 
     pub struct FileStore {
         dir: Option<PathBuf>,
@@ -335,10 +341,13 @@ pub mod files {
             }
         }
 
-        fn load(&self, name: &str) -> Result<Option<Saved>, String> {
+        fn load_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+            if self.dir.is_none() {
+                return Ok(None);
+            }
             let path = self.path(name)?;
             match std::fs::read(&path) {
-                Ok(b) if b.len() <= MAX_RECORD => Ok(Saved::from_bytes(&b)),
+                Ok(b) if b.len() <= MAX_RECORD => Ok(Some(b)),
                 Ok(_) => Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(format!(
@@ -348,9 +357,8 @@ pub mod files {
             }
         }
 
-        fn save(&self, name: &str, saved: &Saved) -> Result<(), String> {
+        fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
             let path = self.path(name)?;
-            let bytes = saved.to_bytes();
             if bytes.len() > MAX_RECORD {
                 return Err("the sign-in is too large to remember".into());
             }
@@ -367,7 +375,7 @@ pub mod files {
                 .mode(0o600)
                 .open(&tmp)
                 .map_err(fail)?;
-            f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(fail)?;
+            f.write_all(bytes).and_then(|()| f.sync_all()).map_err(fail)?;
             drop(f);
             std::fs::rename(&tmp, &path).map_err(fail)
         }

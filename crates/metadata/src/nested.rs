@@ -338,11 +338,11 @@ impl<'a> Lookups<'a> {
         find_id(&self.tables, name)
     }
 
-    fn column_id(&self, table: Option<i64>, name: &str) -> Option<i64> {
+    pub(crate) fn column_id(&self, table: Option<i64>, name: &str) -> Option<i64> {
         find_id(self.table_columns.get(&table?)?, name)
     }
 
-    fn measure_id(&self, table: Option<i64>, name: &str) -> Option<i64> {
+    pub(crate) fn measure_id(&self, table: Option<i64>, name: &str) -> Option<i64> {
         if let Some(id) = table
             .and_then(|t| self.table_measures.get(&t))
             .and_then(|l| find_id(l, name))
@@ -726,6 +726,28 @@ pub(crate) fn ole_date(days: f64) -> Option<String> {
     let (y, m, d) = civil_from_days(unix_days);
     let (h, mi, s) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
     Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}"))
+}
+
+/// [`ole_date`] read back: `yyyy-MM-dd`, with or without `THH:mm:ss`.
+pub(crate) fn ole_days(text: &str) -> Option<f64> {
+    let (date, time) = text.trim().split_once('T').unwrap_or((text.trim(), "00:00:00"));
+    let numbers = |s: &str, by: char| -> Option<Vec<i64>> { s.split(by).map(|x| x.parse().ok()).collect() };
+    let (d, t) = (numbers(date, '-')?, numbers(time, ':')?);
+    let (&[y, m, d], &[h, mi, s]) = (d.as_slice(), t.as_slice()) else {
+        return None;
+    };
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    if !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&s) {
+        return None;
+    }
+    let days = bicraft_locale::calendar::days_from_civil(y, m, d).checked_add(25_569)?;
+    let secs = h
+        .checked_mul(3600)?
+        .checked_add(mi.checked_mul(60)?)?
+        .checked_add(s)?;
+    Some(days as f64 + secs as f64 / 86_400.0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1684,11 +1706,10 @@ impl<'w, 'a> Writer<'w, 'a> {
             }
             for m in items(&t, "measures")? {
                 let n = name_of(&m)?;
+                // (a measure this edit moves here is still listed under its old table)
                 let id = self
                     .look
-                    .table_measures
-                    .get(&tid)
-                    .and_then(|l| find_id(l, &n))
+                    .measure_id(Some(tid), &n)
                     .ok_or_else(|| format!("translations: no measure '{name}'[{n}]"))?;
                 for (p, s) in props(&m, &[])? {
                     out.insert((8, id, p), s);

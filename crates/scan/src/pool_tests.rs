@@ -88,6 +88,115 @@ fn pool_background_loops_stay_off_the_foreground_workers() {
     assert!(!fg.iter().any(|n| n.starts_with("bicraft-bg-")), "{fg:?}");
 }
 
+/// The loops of a short query end while those of a long one hold their workers.
+#[test]
+fn pool_a_short_loop_does_not_wait_for_a_long_one() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (ended, late, started) = (
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicUsize::new(0),
+    );
+    let threads = configured_threads();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            // every worker of the loop is held until the other loops have ended
+            run(threads, |_| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let from = Instant::now();
+                while !ended.load(Ordering::SeqCst) {
+                    if from.elapsed() > Duration::from_secs(20) {
+                        late.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        });
+        // (fewer than all when another test has a loop)
+        let from = Instant::now();
+        while started.load(Ordering::SeqCst) < threads && from.elapsed() < Duration::from_millis(300) {
+            std::thread::yield_now();
+        }
+        for _ in 0..3 {
+            assert_eq!(map(8, |i| i).unwrap(), (0..8).collect::<Vec<_>>());
+        }
+        ended.store(true, Ordering::SeqCst);
+    });
+    assert!(!late.load(Ordering::SeqCst), "it waited for the long loop");
+}
+
+#[test]
+fn pool_loops_at_once_share_the_workers() {
+    for threads in 1..40 {
+        assert_eq!(helpers(threads, 1), threads - 1);
+        let mut before = usize::MAX;
+        for loops in 1..=threads + 1 {
+            let n = helpers(threads, loops);
+            assert!(n <= before, "{threads} threads, {loops} loops");
+            before = n;
+        }
+        assert_eq!(before, 0);
+    }
+}
+
+/// The sample sort is the sort: few values and many, in order, backwards, all the same.
+#[test]
+fn pool_sort_is_the_sort() {
+    let mut r = 7u64;
+    let mut next = |n: u64| {
+        r = r
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        (r >> 33) % n
+    };
+    for n in [0usize, 1, 2 * SORTED - 1, 2 * SORTED, 100_003, 300_000] {
+        for values in [1u64, 3, 1000, u64::from(u32::MAX)] {
+            let mut v: Vec<(u32, u32)> = (0..n).map(|i| (next(values) as u32, i as u32)).collect();
+            for order in 0..3 {
+                let mut want = v.clone();
+                want.sort_unstable();
+                let mut got = v.clone();
+                sort(&mut got);
+                assert!(got == want, "{n} of {values}, {order}");
+                v = want;
+                if order == 1 {
+                    v.reverse();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pool_concat_joins_parts_of_any_size() {
+    for sizes in [
+        vec![],
+        vec![0, 3, 0],
+        vec![40_000, 0, 1, 1_100_001, 16_384],
+        vec![9; 9_000],
+    ] {
+        let mut n = 0u32;
+        let mut part = |len: usize| -> Vec<u32> {
+            n += len as u32;
+            (n - len as u32..n).collect()
+        };
+        let parts: Vec<Vec<u32>> = sizes.iter().map(|s| part(*s)).collect();
+        assert_eq!(concat(&parts), parts.concat());
+    }
+}
+
+#[test]
+fn pool_fill_rows_gives_each_row_its_place() {
+    for (width, n) in [(3usize, 5usize), (3, 400_000), (1, 20_000), (0, 4)] {
+        let mut out = vec![0usize; width * n];
+        fill_rows(&mut out, width, |i, row| {
+            row.iter_mut().zip(0..).for_each(|(o, k)| *o = i * 10 + k)
+        });
+        assert!((0..width * n).all(|at| out[at] == at / width * 10 + at % width));
+    }
+}
+
 /// Waking the pool against starting scoped threads, per loop of `n` empty tasks.
 #[test]
 #[ignore]
@@ -190,6 +299,19 @@ fn pool_foreground_latency_under_background_load() {
             });
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         });
+    }
+}
+
+/// The room asked for after the rows is there: one more row does not double millions of them.
+#[test]
+fn rows_and_the_blank_one_after_them_take_no_more_than_that() {
+    let codes: Vec<u32> = (0..300_000).map(|i| i % 700).collect();
+    let packed = kernel_tests::pack_rle(&codes, 5_000);
+    for column in [Col::Plain(&codes), Col::Packed(&packed)] {
+        let mut rows = mapped_and(column, 1, |c| c + 1);
+        assert!(rows.iter().zip(&codes).all(|(a, b)| *a == b + 1) && rows.len() == codes.len());
+        rows.push(1);
+        assert!(rows.capacity() < codes.len() + codes.len() / 2);
     }
 }
 

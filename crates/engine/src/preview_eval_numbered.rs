@@ -1,0 +1,583 @@
+//! Groupings of far more combinations than rows (`docs/storage-engine.md`, "Groupings by the
+//! combinations the rows hold").
+//! Role: group column row (fast-path)
+//!
+//! A grouped scan has a group for every combination its columns could make, numbered from their
+//! codes: 100,000 customers by 2,000 products are 200 million groups for a million sales, and
+//! 100,000 customers by the 2,000 cities they live in as many, for 100,000 customers. Past what a
+//! scan holds, or once most groups would be empty, the scan is keyed by numbers instead:
+//!
+//! - **Columns read through one column of the table** (the customer and the customer's city, by
+//!   the customer's key) are one key, whose codes are the combinations that column's values
+//!   make: known from its dictionary, without reading a row.
+//! - **The combinations of keys** that the rows of the scan hold are listed
+//!   ([`scan::Combined`]), and each row gets the number of its own. They follow the order of the
+//!   keys, and there are at most as many as rows.
+//!
+//! The groups hold the same rows either way, so every aggregation gives the same value.
+
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use scan::Combined;
+
+use super::fused::{hit, most_groups};
+use super::{
+    ColId, Engine, FCtx, Fail, Lut, MAX_ENTRY_BYTES, PredSet, RelKey, TabId, internal, rel_key, scan,
+};
+use crate::preview::limit;
+
+/// Groups up to which a scan has one for every combination, whatever the rows.
+const FEW_GROUPS: usize = limit(1 << 16, 64);
+
+/// Groups per row of the table up to which a scan has one for every combination.
+const GROUPS_PER_ROW: usize = 4;
+
+/// Columns read through one column of the table are one key when that leaves this many times fewer groups, and
+/// there would be more than so many, and one for this many rows (or as many as sums of doubles take another way
+/// for): fewer cost little beside the rows, and what is read off a kept scan of every combination is not
+/// off one of a merged key. The combinations are read off the column's dictionary.
+const FEWER_GROUPS: usize = limit(8, 2);
+const MANY_GROUPS: usize = limit(1 << 14, 8);
+const ROWS_PER_GROUP: usize = 4;
+const MANY_ORDERED: usize = limit(1 << 16, 1 << 12);
+
+/// The keys of a scan: each a grouping column (for the scan cache) and how the rows give its code.
+pub(in crate::preview::general) type Keys = Vec<(ColId, Arc<Lut>)>;
+
+/// The places of the grouping columns each key stands for, with the combinations of their codes when
+/// it stands for several.
+type Takes = Vec<(Vec<usize>, Option<Combined>)>;
+
+/// The combinations of keys rows hold, by steps: how many more keys each reads.
+type Steps = Vec<(usize, Arc<Combined>)>;
+
+/// What a numbered grouping is kept under: the table, the grouping columns with the fingerprint of
+/// how each is read, the filters and the relationships.
+pub(super) type NumberedKey = (TabId, Vec<(ColId, u64)>, Vec<u64>, RelKey);
+
+/// How the groups of a scan are numbered from the codes of its grouping columns (see the module's
+/// notes).
+#[derive(Debug)]
+pub(in crate::preview::general) struct Numbered {
+    /// The grouping columns each key stands for.
+    takes: Takes,
+    /// Codes of each key.
+    cards: Vec<usize>,
+    /// The combinations of keys the rows hold: each step is over the number the one before gives,
+    /// then that many more keys (more than one when 64 bits do not number them all). Empty: a group
+    /// for every combination of the keys.
+    steps: Steps,
+    /// Grouping columns.
+    columns: usize,
+}
+
+/// What reading the codes of groups keeps from one to the next ([`Numbered::codes`]).
+#[derive(Default)]
+pub(in crate::preview::general) struct Work {
+    keys: Vec<u32>,
+    own: Vec<u32>,
+}
+
+impl Numbered {
+    /// Groups that are the combinations `held` of the codes of columns of `cards` codes.
+    pub(super) fn of_combinations(held: Combined, cards: &[usize]) -> Numbered {
+        Numbered {
+            takes: (0..cards.len()).map(|i| (vec![i], None)).collect(),
+            cards: cards.to_vec(),
+            steps: vec![(cards.len(), Arc::new(held))],
+            columns: cards.len(),
+        }
+    }
+
+    /// The combinations a list of `len` holds, `columns` giving the codes of each of its columns and how
+    /// many codes that column has, with the number of each: however many the columns could make.
+    /// `None`: a worker failed.
+    pub(in crate::preview::general) fn of_list(
+        columns: &[(Vec<u32>, usize)],
+        len: usize,
+    ) -> Result<Option<(Numbered, Vec<u32>)>, Fail> {
+        let parts: Vec<scan::KeyPart<'_>> = columns
+            .iter()
+            .map(|(codes, card)| scan::KeyPart {
+                codes: scan::Col::Plain(codes),
+                lut: None,
+                card: *card,
+            })
+            .collect();
+        let Some(mut steps) = in_steps(&scan::Selection::all(len), &parts, len, || Ok(()))? else {
+            return Ok(None);
+        };
+        let ids = match steps.pop() {
+            Some((take, held)) => {
+                let ids = held.ids().to_vec();
+                steps.push((take, Arc::new(Arc::unwrap_or_clone(held).without_ids())));
+                ids
+            }
+            None => Vec::new(),
+        };
+        let by = Numbered {
+            takes: (0..columns.len()).map(|i| (vec![i], None)).collect(),
+            cards: columns.iter().map(|(_, card)| *card).collect(),
+            steps,
+            columns: columns.len(),
+        };
+        Ok(Some((by, ids)))
+    }
+
+    /// The groups.
+    pub(in crate::preview::general) fn groups(&self) -> usize {
+        match self.steps.last() {
+            Some((_, held)) => held.len(),
+            None => product(&self.cards).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The group of a combination of codes of the grouping columns, `code` giving that of each;
+    /// `None`: no row holds it.
+    pub(in crate::preview::general) fn group(&self, code: impl Fn(usize) -> Option<u32>) -> Option<usize> {
+        let key = |k: usize| -> Option<u32> {
+            let (at, held) = self.takes.get(k)?;
+            match held {
+                None => code(*at.first()?),
+                Some(h) => {
+                    let codes = at.iter().map(|i| code(*i).unwrap_or(u32::MAX));
+                    u32::try_from(h.id(codes)?).ok()
+                }
+            }
+        };
+        if self.steps.is_empty() {
+            let mut g = 0usize;
+            for (k, card) in self.cards.iter().enumerate() {
+                let c = key(k)? as usize;
+                if c >= (*card).max(1) {
+                    return None;
+                }
+                g = g.checked_mul((*card).max(1))?.checked_add(c)?;
+            }
+            return Some(g);
+        }
+        let mut next = 0usize;
+        let mut so_far = None;
+        for (take, held) in &self.steps {
+            let keys = (next..next.saturating_add(*take)).map(|k| key(k).unwrap_or(u32::MAX));
+            let id = held.id(so_far.into_iter().chain(keys))?;
+            so_far = Some(u32::try_from(id).ok()?);
+            next = next.saturating_add(*take);
+        }
+        so_far.map(|g| g as usize)
+    }
+
+    /// The code of each grouping column in group `g`, into `out` (`w`: kept from one group to the
+    /// next).
+    pub(in crate::preview::general) fn codes(&self, g: usize, w: &mut Work, out: &mut [u32]) {
+        let Work { keys, own } = w;
+        keys.clear();
+        keys.resize(self.cards.len(), 0);
+        if self.steps.is_empty() {
+            super::iterx::decode(&self.cards, g, keys);
+        }
+        let (mut id, mut end) = (g, self.cards.len());
+        for (take, held) in self.steps.iter().rev() {
+            held.codes(id, own);
+            let start = end.saturating_sub(*take);
+            // (after the number the step before gives)
+            let more = own.iter().skip(own.len().saturating_sub(*take));
+            for (slot, c) in keys.iter_mut().skip(start).zip(more) {
+                *slot = *c;
+            }
+            id = own.first().map_or(0, |c| *c as usize);
+            end = start;
+        }
+        for ((at, held), key) in self.takes.iter().zip(keys.iter()) {
+            match held {
+                None => {
+                    if let Some(slot) = at.first().and_then(|i| out.get_mut(*i)) {
+                        *slot = *key;
+                    }
+                }
+                Some(h) => {
+                    h.codes(*key as usize, own);
+                    for (i, c) in at.iter().zip(own.iter()) {
+                        if let Some(slot) = out.get_mut(*i) {
+                            *slot = *c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The groups in the order of their first rows, among the `n` rows they number, those `p`
+    /// selects. `None`: they number no rows, or a worker failed.
+    pub(in crate::preview::general) fn first_rows(&self, n: usize, p: Option<&PredSet>) -> Option<Vec<u32>> {
+        let (_, held) = self.steps.last()?;
+        let all = PredSet::all(n);
+        let (rows, groups) = held.first_rows(&p.unwrap_or(&all).selection())?;
+        // (a group has one first row)
+        let mut at = vec![u32::MAX; n];
+        for (row, g) in rows.iter().zip(&groups) {
+            if let Some(slot) = at.get_mut(*row as usize) {
+                *slot = *g;
+            }
+        }
+        at.retain(|g| *g != u32::MAX);
+        Some(at)
+    }
+
+    /// Grouping columns.
+    pub(in crate::preview::general) fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Bytes it holds.
+    pub(super) fn bytes(&self) -> usize {
+        let keys: usize = self
+            .takes
+            .iter()
+            .filter_map(|(_, h)| h.as_ref())
+            .map(Combined::bytes)
+            .sum();
+        let steps: usize = self.steps.iter().map(|(_, h)| h.bytes()).sum();
+        keys.saturating_add(steps)
+    }
+}
+
+/// The combinations of columns of `cards` codes.
+pub(in crate::preview::general) fn product(cards: &[usize]) -> Option<usize> {
+    cards.iter().try_fold(1usize, |a, c| a.checked_mul((*c).max(1)))
+}
+
+/// Whether a scan of `rows` rows has a group for every combination of its keys, `groups` of them
+/// (`None`: more than can be counted) of `bytes` each.
+pub(super) fn every(groups: Option<usize>, bytes: usize, rows: usize) -> bool {
+    groups.is_some_and(|g| (g <= FEW_GROUPS || g <= rows.saturating_mul(GROUPS_PER_ROW)) && holds(g, bytes))
+}
+
+/// Whether a group for every combination takes more room than numbering the `rows` rows by those they
+/// hold: worth counting the rows left first.
+pub(super) fn roomy(groups: Option<usize>, bytes: usize, rows: usize) -> bool {
+    groups.is_some_and(|g| g > FEW_GROUPS && g.saturating_mul(bytes) > rows.saturating_mul(8))
+}
+
+/// Whether a scan can hold `groups` groups of `bytes` each.
+pub(super) fn holds(groups: usize, bytes: usize) -> bool {
+    groups <= most_groups() && groups.saturating_mul(bytes) <= MAX_ENTRY_BYTES
+}
+
+impl Engine<'_, '_> {
+    /// What the numbers of a scan of `t` under `base` grouped by `keys` are kept under.
+    fn numbered_key(
+        &mut self,
+        t: TabId,
+        base: &FCtx,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<NumberedKey, Fail> {
+        let mut fps = Vec::with_capacity(base.filters.len());
+        for f in &base.filters {
+            fps.push(self.filter_fp(f)?);
+        }
+        fps.sort_unstable();
+        let read = keys.iter().zip(self.wanted_fps(keys));
+        let of = read.map(|((g, _), fp)| (*g, fp)).collect();
+        Ok((t, of, fps, rel_key(base)))
+    }
+
+    /// Whether the combinations of `keys` that the rows of `t` hold under `base` are numbered already:
+    /// a scan by their numbers has fewer groups than one of every combination, `groups` of them.
+    pub(super) fn numbers_known(
+        &mut self,
+        t: TabId,
+        base: &FCtx,
+        keys: &[(ColId, Arc<Lut>)],
+        groups: Option<usize>,
+    ) -> Result<bool, Fail> {
+        if groups.is_some_and(|g| g <= FEW_GROUPS) || self.store_mut()?.numbered.is_empty() {
+            return Ok(false);
+        }
+        let key = self.numbered_key(t, base, keys)?;
+        Ok(self.store_mut()?.numbered.contains_key(&key))
+    }
+
+    /// The keys of a scan of the `n` rows of `t`, those `p` selects (the filters `base`), grouped by
+    /// `keys`, and how they number the groups, `bytes` each; `None`: a group for every combination
+    /// of `keys` (`each`: never, but when they cannot be numbered).
+    pub(in crate::preview::general) fn numbered(
+        &mut self,
+        (t, n): (TabId, usize),
+        base: &FCtx,
+        p: Option<&PredSet>,
+        keys: &[(ColId, Arc<Lut>)],
+        (bytes, each): (usize, bool),
+    ) -> Result<Option<(Keys, Arc<Numbered>)>, Fail> {
+        let cards: Vec<usize> = keys.iter().map(|(_, l)| l.card).collect();
+        let whole = !each && every(product(&cards), bytes, n);
+        if keys.is_empty() || whole && !self.classes_share(keys)? && !self.fewer_as_one(keys, n)? {
+            return Ok(None);
+        }
+        let (mut own, takes) = self.one_key_each(keys)?;
+        let own_cards: Vec<usize> = own.iter().map(|(_, l)| l.card).collect();
+        if !each && every(product(&own_cards), bytes, n) {
+            let by = Numbered {
+                takes,
+                cards: own_cards,
+                steps: Vec::new(),
+                columns: keys.len(),
+            };
+            hit();
+            return Ok(Some((own, Arc::new(by))));
+        }
+        let key = self.numbered_key(t, base, keys)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&key.1, &key.2).hash(&mut h);
+        let fp = h.finish() | 1;
+        let first = keys.first().map(|(g, _)| *g).unwrap_or_default();
+        let by = match self.store_mut()?.numbered.get(&key) {
+            Some(by) => Arc::clone(by),
+            None => {
+                let Some(steps) = self.steps(n, p, &own)? else {
+                    return Ok(None);
+                };
+                let by = Arc::new(Numbered {
+                    takes,
+                    cards: own_cards,
+                    steps,
+                    columns: keys.len(),
+                });
+                let held = by.bytes();
+                if !self.keep_soft(&|| "the combinations a grouping's rows hold".into(), held) {
+                    return Ok(None);
+                }
+                self.store_mut()?.keep_numbered(key, Arc::clone(&by), held);
+                by
+            }
+        };
+        let Some((_, ids)) = by.steps.last() else {
+            return internal();
+        };
+        let l = own.first().map(|(_, l)| l.col).unwrap_or_default();
+        own = vec![(
+            first,
+            Arc::new(Lut {
+                col: l,
+                map: None,
+                card: ids.len(),
+                ids: Some(Arc::clone(ids)),
+                fp,
+                one_each: Default::default(),
+            }),
+        )];
+        hit();
+        Ok(Some((own, by)))
+    }
+
+    /// Whether `keys` make far fewer groups over `rows` rows when those read through one column of the table are one key: at
+    /// most a group for each of that column's codes.
+    pub(super) fn fewer_as_one(&mut self, keys: &[(ColId, Arc<Lut>)], rows: usize) -> Result<bool, Fail> {
+        // each column read, and the combinations of the keys read through it
+        let mut columns: Vec<(ColId, usize)> = Vec::new();
+        let mut groups = 1usize;
+        for (_, l) in keys {
+            groups = groups.saturating_mul(l.card.max(1));
+            match columns.iter_mut().find(|(c, _)| *c == l.col && l.ids.is_none()) {
+                Some((_, n)) => *n = n.saturating_mul(l.card.max(1)),
+                None => columns.push((l.col, l.card.max(1))),
+            }
+        }
+        let many = (rows / ROWS_PER_GROUP).clamp(MANY_GROUPS, MANY_ORDERED);
+        if groups < many || columns.len() == keys.len() {
+            return Ok(false);
+        }
+        let mut fewer = 1usize;
+        for (c, n) in columns {
+            fewer = fewer.saturating_mul(n.min(self.col(c)?.values.len().max(1)));
+        }
+        Ok(fewer <= groups / FEWER_GROUPS)
+    }
+
+    /// `keys` with those read through one column of the table as one, and the places in `keys` each
+    /// stands for.
+    fn one_key_each(&mut self, keys: &[(ColId, Arc<Lut>)]) -> Result<(Keys, Takes), Fail> {
+        let fps = self.wanted_fps(keys);
+        let mut own: Keys = Vec::new();
+        let mut takes = Takes::new();
+        let mut places: Vec<Vec<usize>> = Vec::new();
+        for (i, (_, l)) in keys.iter().enumerate() {
+            let same = |at: &&mut Vec<usize>| {
+                let k = at.first().and_then(|j| keys.get(*j));
+                l.ids.is_none() && k.is_some_and(|(_, k)| k.col == l.col && k.ids.is_none())
+            };
+            match places.iter_mut().find(same) {
+                Some(at) => at.push(i),
+                None => places.push(vec![i]),
+            }
+        }
+        for at in places {
+            let of: Vec<&(ColId, Arc<Lut>)> = at.iter().filter_map(|i| keys.get(*i)).collect();
+            let Some((g, l)) = of.first() else {
+                continue;
+            };
+            let mut held = None;
+            if of.len() > 1 {
+                let codes = self.col(l.col)?.values.len();
+                self.tick(codes)?;
+                let own: Vec<u32> = (0..u32::try_from(codes).unwrap_or(u32::MAX)).collect();
+                let parts: Vec<scan::KeyPart<'_>> = of
+                    .iter()
+                    .map(|(_, l)| scan::KeyPart {
+                        codes: scan::Col::Plain(l.map.as_deref().unwrap_or(&own)),
+                        lut: None,
+                        card: l.card,
+                    })
+                    .collect();
+                held = Combined::of(&scan::Selection::all(codes), &parts, codes);
+            }
+            match held {
+                Some(h) => {
+                    let mut fp = std::collections::hash_map::DefaultHasher::new();
+                    at.iter()
+                        .filter_map(|i| Some((keys.get(*i)?.0, fps.get(*i)?)))
+                        .for_each(|of| of.hash(&mut fp));
+                    own.push((
+                        *g,
+                        Arc::new(Lut {
+                            col: l.col,
+                            map: Some(h.ids().to_vec()),
+                            card: h.len(),
+                            ids: None,
+                            fp: fp.finish() | 1,
+                            one_each: Default::default(),
+                        }),
+                    ));
+                    takes.push((at, Some(h.without_ids())));
+                }
+                None => {
+                    for (i, k) in at.iter().zip(&of) {
+                        own.push((*k).clone());
+                        takes.push((vec![*i], None));
+                    }
+                }
+            }
+        }
+        Ok((own, takes))
+    }
+
+    /// How many of `n` rows `p` selects.
+    pub(in crate::preview::general) fn selected(
+        &mut self,
+        n: usize,
+        p: Option<&PredSet>,
+    ) -> Result<usize, Fail> {
+        let Some(p) = p else {
+            return Ok(n);
+        };
+        self.tick_scan(n)?;
+        let threads = scan::threads_for(n, 0);
+        let one = || scan::Counts::new(1);
+        match scan::scan(&p.selection(), &scan::Key::single(), None, threads, one) {
+            Some(c) => Ok(c.0.first().map_or(0, |k| usize::try_from(*k).unwrap_or(n))),
+            None => internal(),
+        }
+    }
+
+    /// Whether the first of the `n` rows, among those `p` selects, hold more than `most`
+    /// combinations of `keys` already: all of them do then.
+    pub(in crate::preview::general) fn more_than(
+        &mut self,
+        n: usize,
+        p: Option<&PredSet>,
+        keys: &[(ColId, Arc<Lut>)],
+        most: usize,
+    ) -> Result<bool, Fail> {
+        let read = most.saturating_mul(4);
+        let cards: Vec<usize> = keys.iter().map(|(_, l)| l.card).collect();
+        if read >= n || !Combined::fits(&cards) {
+            return Ok(false);
+        }
+        self.tick_scan(read)?;
+        let what = move || format!("the combinations {read} rows hold");
+        let _held = self.charge_bytes(&what, Combined::bytes_for(read, read))?;
+        let mut datas = Vec::with_capacity(keys.len());
+        for (_, l) in keys {
+            datas.push(self.col(l.col)?);
+        }
+        let parts: Vec<scan::KeyPart<'_>> = keys.iter().zip(&datas).map(|((_, l), d)| l.part(d)).collect();
+        let all = PredSet::all(n);
+        let mut first = p.unwrap_or(&all).selection();
+        first.rows = read;
+        Ok(Combined::of(&first, &parts, read).is_some_and(|c| c.len() > most))
+    }
+
+    /// The combinations of `keys` that the rows `p` selects hold ([`Numbered::steps`]); `None`: the
+    /// query's memory does not hold them.
+    fn steps(
+        &mut self,
+        n: usize,
+        p: Option<&PredSet>,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<Option<Steps>, Fail> {
+        let all = PredSet::all(n);
+        let sel = p.unwrap_or(&all).selection();
+        let kept = self.selected(n, p)?;
+        let refused = self.mem.refused;
+        let what = move || format!("the combinations {kept} rows hold");
+        let Ok(_held) = self.charge_bytes(&what, Combined::bytes_for(n, kept)) else {
+            self.mem.refused = refused;
+            return Ok(None);
+        };
+        let mut datas = Vec::with_capacity(keys.len());
+        for (_, l) in keys {
+            datas.push(self.col(l.col)?);
+        }
+        let parts: Vec<scan::KeyPart<'_>> = keys.iter().zip(&datas).map(|((_, l), d)| l.part(d)).collect();
+        in_steps(&sel, &parts, kept, || {
+            self.tick_scan(n)?;
+            self.trace_scanned(n);
+            Ok(())
+        })
+    }
+}
+
+/// The combinations of `parts` that the `kept` rows of `sel` hold, in as many steps as 64 bits need to
+/// number them all, each a reading of the rows (`read`, called before it). `None`: a worker failed, or
+/// there is nothing to number.
+fn in_steps(
+    sel: &scan::Selection<'_>,
+    parts: &[scan::KeyPart<'_>],
+    kept: usize,
+    mut read: impl FnMut() -> Result<(), Fail>,
+) -> Result<Option<Steps>, Fail> {
+    let mut out = Steps::new();
+    // the last step, whose numbers the next one reads
+    let mut last: Option<(usize, Combined)> = None;
+    let mut at = 0usize;
+    while at < parts.len() {
+        read()?;
+        let mut of: Vec<scan::KeyPart<'_>> = Vec::new();
+        if let Some((_, h)) = &last {
+            of.push(scan::KeyPart {
+                codes: scan::Col::Plain(h.ids()),
+                lut: None,
+                card: h.len(),
+            });
+        }
+        let mut cards: Vec<usize> = of.iter().map(|p| p.card).collect();
+        let from = at;
+        while let Some(k) = parts.get(at) {
+            cards.push(k.card);
+            if !Combined::fits(&cards) {
+                break;
+            }
+            of.push(*k);
+            at = at.saturating_add(1);
+        }
+        let Some(held) = Combined::of(sel, &of, kept).filter(|_| at > from) else {
+            return Ok(None);
+        };
+        if let Some((take, h)) = last.replace((at.saturating_sub(from), held)) {
+            out.push((take, Arc::new(h.without_ids())));
+        }
+    }
+    out.extend(last.map(|(take, h)| (take, Arc::new(h))));
+    Ok((!out.is_empty()).then_some(out))
+}

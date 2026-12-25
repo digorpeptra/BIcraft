@@ -171,6 +171,9 @@ pub enum Request {
     Reload,
     /// The remote change feed saw a change (internal).
     Changed,
+    /// The document is the one the window shows (`true`), or waits in a tab behind it. A browser
+    /// gives a page few connections: a source there keeps one open for the document shown only.
+    Shown(bool),
     Stop,
 }
 
@@ -195,6 +198,10 @@ pub enum Update {
     Snapshot(Loaded),
     /// An error to show; the last snapshot stays.
     Error(String),
+    /// The source read its file whole: the last [`Update::Error`] is over.
+    Read,
+    /// Another program changed the open file: what became of it.
+    Outside(crate::other_program::Outside),
     /// The source lost its server and asks again in `wait_ms` milliseconds; the last snapshot
     /// stays.
     Offline {
@@ -381,7 +388,9 @@ pub fn spawn(link: Link, run: impl FnOnce(&Link) + Send + 'static) -> Running {
             let notify = Arc::clone(&link.notify);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&link)));
             if r.is_err() {
-                let _ = updates.send(Update::Error("internal error in the data source".into()));
+                let _ = updates.send(Update::Error("internal error: a fault of BIcraft stopped the reading of this document; save it, close it and open \
+                     it again"
+                        .into()));
                 notify();
             }
         });
@@ -398,6 +407,8 @@ pub struct Worker {
     calls: CallFlags,
     rx: Receiver<Update>,
     running: Running,
+    /// What the source was last told by [`Worker::set_shown`].
+    shown: std::cell::Cell<Option<bool>>,
 }
 
 impl Worker {
@@ -422,6 +433,14 @@ impl Worker {
             calls,
             rx,
             running,
+            shown: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Tells the source whether its document is the one shown, when that changes.
+    pub fn set_shown(&self, shown: bool) {
+        if self.shown.replace(Some(shown)) != Some(shown) {
+            self.send(Request::Shown(shown));
         }
     }
 

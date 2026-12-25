@@ -51,6 +51,8 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Pages connected at once at most (`bicraft-cli view`).
 const MAX_PAGES: usize = 8;
 const KEEPALIVE: Duration = Duration::from_secs(15);
+/// How often a page's stream asks whether it is stopped.
+const STOP_POLL: Duration = Duration::from_secs(1);
 
 /// A relay's bounds (the defaults are `bicraft-cli view`'s; a server passes its own caps).
 #[derive(Debug, Clone)]
@@ -399,7 +401,8 @@ impl Relay {
                     let Some(left) = KEEPALIVE.checked_sub(last.elapsed()).filter(|d| !d.is_zero()) else {
                         break None;
                     };
-                    q = match self.changed.wait_timeout(q, left) {
+                    // (what `stopped` looks at does not wake the stream)
+                    q = match self.changed.wait_timeout(q, left.min(STOP_POLL)) {
                         Ok((g, _)) => g,
                         Err(p) => p.into_inner().0,
                     };

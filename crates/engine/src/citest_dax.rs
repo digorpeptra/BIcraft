@@ -17,8 +17,9 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::citest::{Case, Finding, Status, Target, elapsed};
+use crate::citest::{Case, Finding, Status, Target};
 use crate::citest_spec::{DaxTarget, DaxTest, Expected, TypeRule};
+use crate::pbix_struct::millis_since;
 
 /// Most rows read back for a table assertion.
 const MAX_ROWS: u64 = 100_000;
@@ -70,7 +71,7 @@ fn one(s: &mut Session, t: &DaxTest) -> Case {
     };
     let params = json!({"query": query, "max_rows": max_rows, "timeout_ms": t.timeout_ms});
     let result = crate::cache_abf::dax_evaluate(s, &params);
-    case.elapsed_ms = elapsed(started);
+    case.elapsed_ms = millis_since(started);
     let here = Target::TestFile(t.name.clone());
     let v = match result {
         Ok(v) => v,

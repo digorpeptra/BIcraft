@@ -20,7 +20,8 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::commands::model;
 use crate::edit::{Edit, apply, check_name, dax_table, new_guid, table_index};
-use crate::params::{allow, change_str, opt_bool, opt_str, str_param};
+use crate::params::{allow, change_str, opt_bool, opt_str, opt_text, str_param};
+use crate::translations::name_of;
 
 /// Lowest compatibility level with calculation groups.
 const MIN_COMPATIBILITY_LEVEL: u32 = 1500;
@@ -29,10 +30,6 @@ const MAX_ITEMS: usize = 10_000;
 
 fn group(t: &Table) -> Option<&Map<String, Value>> {
     t.extra.get("calculationGroup").and_then(Value::as_object)
-}
-
-fn item_name(v: &Value) -> &str {
-    v.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 
 fn ordinal(v: &Value) -> Option<i64> {
@@ -119,7 +116,7 @@ pub(crate) fn calculation_group_add(s: &mut Session, p: &Value) -> Result<Value,
         );
     }
     let wanted = opt_i64(p, "precedence")?;
-    let description = opt_str(p, "description")?.map(str::to_string);
+    let description = opt_text(p, "description")?.map(str::to_string);
     let hidden = opt_bool(p, "hidden")?.unwrap_or(false);
     apply(s, p, |m| {
         if let Some(t) = m.table(&name) {
@@ -327,15 +324,15 @@ pub(crate) fn calculation_item_add(s: &mut Session, p: &Value) -> Result<Value, 
     check_name("calculation item", &name)?;
     let expression = str_param(p, "expression")?.to_string();
     let wanted = opt_i64(p, "ordinal")?;
-    let format = opt_str(p, "format_string_expression")?.map(str::to_string);
-    let description = opt_str(p, "description")?.map(str::to_string);
+    let format = opt_text(p, "format_string_expression")?.map(str::to_string);
+    let description = opt_text(p, "description")?.map(str::to_string);
     apply(s, p, |m| {
         let i = group_index(m, group_name)?;
         let notes = prepare_model(m)?;
         let (table, g) = group_mut(m, i)?;
         let table = table.to_string();
         let items = items_mut(g)?;
-        if items.iter().any(|x| item_name(x).eq_ignore_ascii_case(&name)) {
+        if items.iter().any(|x| name_of(x).eq_ignore_ascii_case(&name)) {
             return Err(format!(
                 "calculation group `{table}` already has an item named `{name}`"
             ));
@@ -438,13 +435,20 @@ pub(crate) fn calculation_item_set(s: &mut Session, p: &Value) -> Result<Value, 
         let items = items_mut(g)?;
         let k = items
             .iter()
-            .position(|x| item_name(x).eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("calculation group `{table}` has no item named `{name}`"))?;
+            .position(|x| name_of(x).eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                crate::not_found::with_names(
+                    format!("calculation group `{table}` has no item named `{name}`"),
+                    name,
+                    "items",
+                    items.iter().map(name_of),
+                )
+            })?;
         if let Some(n) = &new_name
             && items
                 .iter()
                 .enumerate()
-                .any(|(j, x)| j != k && item_name(x).eq_ignore_ascii_case(n))
+                .any(|(j, x)| j != k && name_of(x).eq_ignore_ascii_case(n))
         {
             return Err(format!(
                 "calculation group `{table}` already has an item named `{n}`"
@@ -471,7 +475,7 @@ pub(crate) fn calculation_item_set(s: &mut Session, p: &Value) -> Result<Value, 
         }
         let k = items
             .iter()
-            .position(|x| item_name(x).eq_ignore_ascii_case(name))
+            .position(|x| name_of(x).eq_ignore_ascii_case(name))
             .ok_or("internal: calculation item lost")?;
         let item = items
             .get_mut(k)
@@ -486,7 +490,7 @@ pub(crate) fn calculation_item_set(s: &mut Session, p: &Value) -> Result<Value, 
         }
         let shown = new_name
             .clone()
-            .unwrap_or_else(|| item_name(&Value::Object(item.clone())).to_string());
+            .unwrap_or_else(|| name_of(&Value::Object(item.clone())).to_string());
         if let Some(e) = &expression {
             item.insert("expression".into(), json!(e));
             checks.push((
@@ -547,12 +551,28 @@ pub(crate) fn calculation_item_remove(s: &mut Session, p: &Value) -> Result<Valu
         let items = items_mut(g)?;
         let k = items
             .iter()
-            .position(|x| item_name(x).eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("calculation group `{table}` has no item named `{name}`"))?;
+            .position(|x| name_of(x).eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                crate::not_found::with_names(
+                    format!("calculation group `{table}` has no item named `{name}`"),
+                    name,
+                    "items",
+                    items.iter().map(name_of),
+                )
+            })?;
         let removed = items.remove(k);
+        // the items after it move up by one, as a TMDL file numbers them (by position)
+        for x in items.iter_mut() {
+            if let (Some(gone), Some(o)) = (ordinal(&removed), ordinal(x))
+                && o > gone
+                && let Some(obj) = x.as_object_mut()
+            {
+                obj.insert("ordinal".into(), json!(o.saturating_sub(1)));
+            }
+        }
         Ok(Edit::new(json!({
             "group": table,
-            "removed": item_name(&removed),
+            "removed": name_of(&removed),
             "remaining": items.len(),
         })))
     })

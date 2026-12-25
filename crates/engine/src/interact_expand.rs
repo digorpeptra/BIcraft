@@ -62,7 +62,7 @@ pub(crate) fn visual_expand(s: &mut Session, p: &Value) -> Result<Value, String>
             );
         }
     }
-    let report = s.report.as_ref().ok_or("the session has no report")?;
+    let report = crate::report::report_ref(s)?;
     let (page, v) = find_visual(report, p)?;
     let h = drill::hierarchy(s.model.as_ref(), v, role).ok_or_else(|| {
         format!(

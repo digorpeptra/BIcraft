@@ -45,12 +45,13 @@ pub(crate) struct Entry {
 /// the connectors allowed. The UTC clock is not part of it: a query that reads it is volatile.
 pub(crate) fn options_text(expr: &str, o: &SourceOptions) -> String {
     format!(
-        "{expr}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{:?}",
+        "{expr}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{:?}",
         o.shared,
         o.culture,
         o.file_roots,
         o.privacy,
         o.clock_local_offset_minutes,
+        o.local_zone,
         o.limits,
         o.strict_errors,
         o.stored_text,
@@ -68,6 +69,28 @@ fn key(definition: u64, options: &[String], stamps: &[(SourceKind, &Path, u64)])
     }
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     fingerprint(&refs)
+}
+
+/// What a refresh says of the values of `table` that did not read as their column's type: the load leaves
+/// them blank, so a source that changed would lose them without a word.
+pub(crate) fn unread_remark(table: &str, trace: &Trace) -> Option<String> {
+    const MOST: usize = 10;
+    let columns = trace.unread_columns();
+    let mut said: Vec<String> = columns
+        .iter()
+        .take(MOST)
+        .map(|(column, n)| format!("`{column}` ({n})"))
+        .collect();
+    if columns.len() > MOST {
+        said.push(format!("{} more columns", columns.len() - MOST));
+    }
+    (!said.is_empty()).then(|| {
+        format!(
+            "table '{table}': values that do not read as their column's type are left blank, in {}: change the \
+             type in the query, or replace these values there",
+            said.join(", ")
+        )
+    })
 }
 
 impl Entry {

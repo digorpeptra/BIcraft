@@ -68,13 +68,21 @@ pub(super) fn rich_app_at(lang: &str, size: (f32, f32)) -> Harness<'static, App>
     rich_app_in(lang, size, engine_shell(Caps::DESKTOP, rich_session), harness)
 }
 
-/// [`rich_app_at`] in Japanese or Chinese, whose characters the bundled faces lack: each is as
-/// wide as the em dash, one em, as in every font of these languages.
-fn rich_app_em_wide(lang: &str, size: (f32, f32)) -> Harness<'static, App> {
+/// A face for the characters the bundled ones lack, each as wide as the em dash; for pictures to
+/// read, the font file `BICRAFT_SURFACES_FONT` names (`FILE` or `FILE#INDEX` in a collection).
+pub(super) fn em_wide() -> crate::shell::FindFaces {
     use bicraft_render::fallback::{FoundFace, stand_in};
-    let mut shell = engine_shell(Caps::DESKTOP, rich_session);
-    shell.find_faces = Some(crate::shell::FindFaces {
+    crate::shell::FindFaces {
         find: Box::new(|ask, found| {
+            if let Ok(font) = std::env::var("BICRAFT_SURFACES_FONT") {
+                let (file, index) = font.split_once('#').unwrap_or((&font, "0"));
+                let face = FoundFace {
+                    name: "pictures".into(),
+                    data: Arc::new(std::fs::read(file).unwrap()),
+                    index: index.parse().unwrap(),
+                };
+                return found(vec![(Arc::new(face), ask.chars)]);
+            }
             let data = stand_in("Em wide", &ask.chars, '\u{2014}').unwrap();
             let face = FoundFace {
                 name: "em wide".into(),
@@ -84,7 +92,14 @@ fn rich_app_em_wide(lang: &str, size: (f32, f32)) -> Harness<'static, App> {
             found(vec![(Arc::new(face), ask.chars)]);
         }),
         on_server: false,
-    });
+    }
+}
+
+/// [`rich_app_at`] in Japanese or Chinese, whose characters the bundled faces lack: each is as
+/// wide as the em dash, one em, as in every font of these languages.
+fn rich_app_em_wide(lang: &str, size: (f32, f32)) -> Harness<'static, App> {
+    let mut shell = engine_shell(Caps::DESKTOP, rich_session);
+    shell.find_faces = Some(em_wide());
     let mut h = rich_app_in(lang, size, shell, super::language_ui_tests::boxes_allowed);
     steps(&mut h, 20);
     assert_ne!(h.state().lang, crate::i18n::Lang::En, "the face is found");
@@ -532,7 +547,7 @@ fn a_sparklines_colour_is_picked_as_a_cards() {
     let mut h = rich_app("en-US");
     crate::form::open(h.state_mut(), "visual.add_sparkline", json!({}));
     steps(&mut h, 4);
-    let name = crate::form::field_label("color", crate::i18n::Lang::En);
+    let name = crate::form::field_label("visual.add_sparkline", "color", crate::i18n::Lang::En);
     let hex = |h: &Harness<'_, App>| {
         h.state()
             .form

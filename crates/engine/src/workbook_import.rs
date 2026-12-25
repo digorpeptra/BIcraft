@@ -43,17 +43,6 @@ pub(crate) struct Imported {
     pub info: Value,
 }
 
-/// Windows FILETIME ticks now.
-fn filetime_now() -> Result<i64, String> {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "the system clock is before 1970".to_string())?;
-    i64::try_from(since.as_nanos() / 100)
-        .ok()
-        .and_then(|t| t.checked_add(116_444_736_000_000_000))
-        .ok_or_else(|| "clock overflow".to_string())
-}
-
 pub(crate) fn open(path: &Path) -> Result<Imported, String> {
     // the file's name only: callers (the app, `file.convert`) already name the full path
     let name = path.file_name().map_or_else(
@@ -88,12 +77,14 @@ pub(crate) fn open(path: &Path) -> Result<Imported, String> {
     let data = StructuralData {
         tables,
         columns: Vec::new(),
+        replaced_columns: Vec::new(),
     };
-    let part = bicraft_pbix::fresh::build_data_model_at(&model, &data, filetime_now()?).map_err(|e| {
-        at(&format!(
-            "the imported model cannot be written as a Power BI model: {e}"
-        ))
-    })?;
+    let part = bicraft_pbix::fresh::build_data_model_at(&model, &data, crate::pbix_new::filetime_now()?)
+        .map_err(|e| {
+            at(&format!(
+                "the imported model cannot be written as a Power BI model: {e}"
+            ))
+        })?;
     let report = bicraft_pbip::blank_report(&bicraft_pbip::ProjectIds::random().page_name);
     let docs = bicraft_pbir::write_documents(&report);
     let package = bicraft_pbixwriter::write_pbix(

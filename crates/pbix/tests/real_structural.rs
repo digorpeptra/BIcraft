@@ -31,7 +31,7 @@ fn sample() -> Option<(PathBuf, PathBuf)> {
     Some((file, dir.join("m5")))
 }
 
-fn editor(pkg: &Package) -> DataModelEditor {
+fn editor(pkg: &Package) -> DataModelEditor<'static> {
     let part = &pkg.get(DATA_MODEL).expect("DataModel").data;
     DataModelEditor::open(part, &DataModelLimits::default()).expect("open")
 }
@@ -131,6 +131,7 @@ fn real_pbix_structural_saves() {
         ..Default::default()
     });
     let data1 = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "bicraft Fact".into(),
             columns: vec![
@@ -168,6 +169,7 @@ fn real_pbix_structural_saves() {
     });
     let doubled: Vec<Cell> = (0..rows).map(|i| Cell::Int(2 * (i as i64 + 1))).collect();
     let data2 = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![],
         columns: vec![NewColumnValues {
             table: "bicraft Fact".into(),
@@ -222,6 +224,7 @@ fn real_pbix_structural_saves() {
         })
         .collect();
     let data4 = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "bicraft Sales".into(),
             columns: vec![
@@ -336,6 +339,7 @@ fn real_pbix_structural_saves() {
         ..Default::default()
     });
     let data6 = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "bicraft Calc".into(),
             columns: vec![

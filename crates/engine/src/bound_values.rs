@@ -49,6 +49,10 @@ pub(crate) enum Slot {
     /// value at the tree's total (docs/render.md, "Decomposition tree"); the snapshot's
     /// `data.decomp.options.dataBars.positiveBarColor`.
     DecompBarColor,
+    /// A colour of a visual of BIcraft's chart pack that a measure sets for the whole visual (a
+    /// Waterfall+'s total, a gauge without rows): the layout option of the snapshot's
+    /// `chart_pack.options` it feeds.
+    PackColor(&'static str),
 }
 
 /// Most reference labels read on one new card.
@@ -103,6 +107,16 @@ const AXIS_BOUNDS: &[(&str, &str, &str, &str)] = &[
     ("valueAxis", "secStart", "y2_axis", "min"),
     ("valueAxis", "secEnd", "y2_axis", "max"),
 ];
+
+/// The first entry of `objects.<object>` (`visual_extra.objects`) whose selector is
+/// `{"id": state}`, else the one without a selector.
+pub(crate) fn object_entry<'a>(
+    v: &'a Visual,
+    object: &str,
+    state: Option<&str>,
+) -> Option<&'a Map<String, Value>> {
+    entry(v.visual_extra.get("objects"), object, state)
+}
 
 /// The entry of `<group>.<object>` for `state` (`selector.id`), else the one without a selector.
 fn entry<'a>(group: Option<&'a Value>, object: &str, state: Option<&str>) -> Option<&'a Map<String, Value>> {
@@ -218,6 +232,13 @@ pub(crate) fn fields(v: &Visual) -> Vec<(Slot, FieldRef)> {
             .and_then(|s| s.get("color"));
         if let Some(f) = expr_field(colour) {
             out.push((Slot::DecompBarColor, f));
+        }
+    }
+    if let Some(d) = crate::chart_pack::def_of_type(ty) {
+        for (object, property, f) in crate::bvis::whole_color_measures(d.kind, v) {
+            if let Some(key) = crate::chart_pack::option_key(d, object, property) {
+                out.push((Slot::PackColor(key), f));
+            }
         }
     }
     for (slot, object) in [(Slot::Title, "title"), (Slot::Subtitle, "subTitle")] {
@@ -528,6 +549,17 @@ pub(crate) fn apply(
                     if let Some(bars) = bars.as_object_mut() {
                         bars.insert("positiveBarColor".into(), json!(text));
                     }
+                }
+            }
+            Slot::PackColor(key) => {
+                let options = o
+                    .get_mut("chart_pack")
+                    .and_then(|c| c.get_mut("options"))
+                    .and_then(Value::as_object_mut);
+                if let Some(options) = options
+                    && bicraft_render::bvis::is_color(&text)
+                {
+                    options.insert((*key).into(), json!(text));
                 }
             }
             Slot::Title => {

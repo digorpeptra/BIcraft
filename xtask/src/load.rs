@@ -262,7 +262,7 @@ type Outcome = Option<String>;
 
 /// A failed request's class: its status, and for a 503 which cap answered (the accept thread's
 /// connection caps write `busy`; a full workspace queue is JSON-RPC error -31001).
-fn status_class(r: &Response) -> String {
+pub(crate) fn status_class(r: &Response) -> String {
     if r.status != 503 {
         return format!("HTTP {}", r.status);
     }
@@ -304,7 +304,7 @@ struct Targets {
     visual: Option<(String, String)>,
 }
 
-fn meta(html: &str, name: &str) -> Option<String> {
+pub(crate) fn meta(html: &str, name: &str) -> Option<String> {
     let needle = format!(r#"<meta name="{name}" content=""#);
     let at = html.find(&needle)? + needle.len();
     html.get(at..)?.split('"').next().map(str::to_owned)
@@ -474,7 +474,7 @@ struct Sample {
 }
 
 /// The server's memory and threads from `/proc` (Linux): (VmRSS MiB, Threads).
-fn proc_now(pid: u32) -> Option<(f64, u64)> {
+pub(crate) fn proc_now(pid: u32) -> Option<(f64, u64)> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let field = |name: &str| {
         s.lines()
@@ -486,7 +486,7 @@ fn proc_now(pid: u32) -> Option<(f64, u64)> {
 
 /// CPU seconds a process used so far, from `/proc/<pid>/stat` (Linux; user + system time in
 /// clock ticks of 1/100 s, the kernel's `USER_HZ` on every Linux architecture BIcraft builds for).
-fn proc_cpu(pid: &str) -> Option<f64> {
+pub(crate) fn proc_cpu(pid: &str) -> Option<f64> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = s.get(s.rfind(')')? + 1..)?;
     let f: Vec<&str> = rest.split_whitespace().collect();
@@ -494,7 +494,7 @@ fn proc_cpu(pid: &str) -> Option<f64> {
     Some(ticks as f64 / 100.0)
 }
 
-fn percentile(sorted: &[u64], p: f64) -> f64 {
+pub(crate) fn percentile(sorted: &[u64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -666,7 +666,7 @@ fn tier(o: &Opts, n: usize, root: &Path, tokens: &[String], tokens_file: &Path) 
 }
 
 /// A short class for a client-side failure (connect refused, reset, timeout).
-fn io_class(e: &str) -> String {
+pub(crate) fn io_class(e: &str) -> String {
     let lower = e.to_ascii_lowercase();
     for (needle, class) in [
         ("refused", "io: connection refused"),

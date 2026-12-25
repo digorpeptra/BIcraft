@@ -824,6 +824,17 @@ fn check_controller_values(v: &Yaml, errors: &mut Vec<String>) {
         matches!(lookup(v, "auth.requireBoundTokens"), Some(Yaml::Boolean(false))),
         "auth.requireBoundTokens must default to false",
     );
+    need(
+        int_of(lookup(v, "controller.replicas")) == Some(1),
+        "controller.replicas must default to 1 (several need workspaces.gatewayTrustedCidrs)",
+    );
+    need(
+        matches!(
+            lookup(v, "workspaces.pod.viewerLogins"),
+            Some(Yaml::Boolean(false))
+        ),
+        "workspaces.pod.viewerLogins must default to false",
+    );
     let default_class = str_of(lookup(v, "workspaces.defaultClass")).unwrap_or_default();
     match lookup(v, "workspaces.classes").and_then(Yaml::as_hash) {
         Some(classes) if !classes.is_empty() => {
@@ -895,7 +906,6 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
         "\"secrets\"",
         "\"pods\"",
         "\"*\"",
-        "\"update\"",
         "escalate",
         "\"bind\"",
     ] {
@@ -905,6 +915,7 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
             ));
         }
     }
+    check_controller_lease(deployment, rbac, errors);
     let deletes = rbac.lines().filter(|l| l.contains("\"delete\"")).count();
     let rules = rbac.lines().filter(|l| l.contains("resources:")).count();
     let delete_ok = deletes == 1
@@ -912,9 +923,9 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
             .lines()
             .zip(rbac.lines().skip(1))
             .any(|(a, b)| a.contains("[\"bicraftworkspaces\"]") && b.contains("\"delete\""));
-    if !delete_ok || rules != 5 {
+    if !delete_ok || rules != 7 {
         errors.push(format!(
-            "{CTL}/templates/rbac.yaml: `delete` only on bicraftworkspaces (the garbage collector deletes the rest), five rules"
+            "{CTL}/templates/rbac.yaml: `delete` only on bicraftworkspaces (the garbage collector deletes the rest), five rules and two for the lease"
         ));
     }
     for needed in [
@@ -926,6 +937,50 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
         if !crd.contains(needed) {
             errors.push(format!("{CTL}/templates/crd.yaml: `{needed}` missing"));
         }
+    }
+}
+
+/// Several controllers: the lease's flag, its rights and more than one replica only when
+/// `controller.replicas` asks for them, `update` on that one lease alone.
+fn check_controller_lease(deployment: &str, rbac: &str, errors: &mut Vec<String>) {
+    const SEVERAL: &str = "if gt (int .Values.controller.replicas) 1 }}";
+    // the text between the guard and its `end` or `else`
+    let guarded = |text: &str| -> Vec<String> {
+        text.split(SEVERAL)
+            .skip(1)
+            .filter_map(|t| t.split("{{- e").next().map(str::to_string))
+            .collect()
+    };
+    for (file, text, needed) in [
+        ("deployment.yaml", deployment, "- --lease"),
+        (
+            "deployment.yaml",
+            deployment,
+            "replicas: {{ int .Values.controller.replicas }}",
+        ),
+        ("deployment.yaml", deployment, "maxUnavailable: 100%"),
+        (
+            "rbac.yaml",
+            rbac,
+            "resources: [\"leases\"]\n    verbs: [\"create\"]",
+        ),
+        (
+            "rbac.yaml",
+            rbac,
+            "resources: [\"leases\"]\n    resourceNames: [{{ include \"bicraft-controller.fullname\" . | quote }}]\n    verbs: [\"get\", \"update\"]",
+        ),
+    ] {
+        if text.matches(needed).count() != 1 || !guarded(text).iter().any(|t| t.contains(needed)) {
+            errors.push(format!(
+                "{CTL}/templates/{file}: `{}` must be there once, inside `{{{{- {SEVERAL}`",
+                needed.lines().last().unwrap_or_default().trim()
+            ));
+        }
+    }
+    if rbac.matches("\"update\"").count() != 1 || rbac.matches("\"leases\"").count() != 2 {
+        errors.push(format!(
+            "{CTL}/templates/rbac.yaml: `update` only on the controller's own lease"
+        ));
     }
 }
 
@@ -1398,6 +1453,27 @@ mod tests {
         let mut e = Vec::new();
         check_controller_templates(&d, &deleting, &c, &mut e);
         assert!(e.iter().any(|m| m.contains("delete")), "{e:?}");
+        // the lease: `update` on every lease, or rights and flag for a single controller
+        for (d2, r2) in [
+            (d.clone(), r.replace("    resourceNames:", "    # resourceNames:")),
+            (
+                d.clone(),
+                r.replace("\"create\", \"patch\"]\n  {{-", "\"create\", \"update\"]\n  {{-"),
+            ),
+            (
+                d.clone(),
+                r.replace("if gt (int .Values.controller.replicas) 1", "if true"),
+            ),
+            (
+                d.replace("if gt (int .Values.controller.replicas) 1", "if true"),
+                r.clone(),
+            ),
+        ] {
+            assert!((&d2, &r2) != (&d, &r));
+            let mut e = Vec::new();
+            check_controller_templates(&d2, &r2, &c, &mut e);
+            assert!(!e.is_empty());
+        }
         let mut e = Vec::new();
         check_controller_templates(&d.replace("readOnlyRootFilesystem: true", ""), &r, &c, &mut e);
         assert_eq!(e.len(), 1, "{e:?}");

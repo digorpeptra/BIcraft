@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use crate::table_pack::{family, fill, size};
+
 use super::{Def, Object, Prop, PropKind, Role};
 
 const fn measure(name: &'static str, display: &'static str) -> Role {
@@ -22,39 +24,12 @@ const fn numeric(name: &'static str, display: &'static str) -> Prop {
     }
 }
 
-const fn fill(name: &'static str, display: &'static str, key: &'static str) -> Prop {
-    Prop {
-        name,
-        display,
-        kind: PropKind::Fill,
-        key,
-    }
-}
-
-const fn font_family(key: &'static str) -> Prop {
-    Prop {
-        name: "fontFamily",
-        display: "Font",
-        kind: PropKind::FontFamily,
-        key,
-    }
-}
-
-const fn font_size(key: &'static str) -> Prop {
-    Prop {
-        name: "fontSize",
-        display: "Text size",
-        kind: PropKind::FontSize,
-        key,
-    }
-}
-
 pub(crate) const DEF: Def = Def {
     kind: "gauge",
     guid: "bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F",
     name: "bicraftGaugeKpi",
     display_name: "BIcraft Gauge / KPI+",
-    version: "1.0.18.0",
+    version: "1.0.19.0",
     description: "A gauge or KPI: one value against free colour bands, a target and up to three thresholds, as a radial arc, a linear bullet or a KPI card with its variance and a trend sparkline, one per category as small multiples (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -182,8 +157,8 @@ pub(crate) const DEF: Def = Def {
             name: "scaleLabels",
             display: "Scale labels",
             props: &[
-                font_family("scaleLabelFamily"),
-                font_size("scaleLabelSize"),
+                family("scaleLabelFamily"),
+                size("scaleLabelSize"),
                 fill("color", "Color", "scaleLabelColor"),
             ],
         },
@@ -191,8 +166,8 @@ pub(crate) const DEF: Def = Def {
             name: "targetLabel",
             display: "Target label",
             props: &[
-                font_family("targetLabelFamily"),
-                font_size("targetLabelSize"),
+                family("targetLabelFamily"),
+                size("targetLabelSize"),
                 fill("color", "Color", "targetLabelColor"),
             ],
         },

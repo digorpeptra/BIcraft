@@ -160,7 +160,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(360.0);
+            widgets::dialog_width(ui, 360.0);
             widgets::dialog_body(ui, "bicraft-view-as-body", |ui| body(ui, &mut d, l));
             let primary = widgets::Primary {
                 label: l.t("OK", "OK"),
@@ -307,6 +307,24 @@ pub fn served_text(l: Lang, n: usize) -> String {
     )
 }
 
+/// Whether the server's model roles cannot be applied to this reader (`view.roles_refused`): it
+/// sends no page then.
+fn served_refused(app: &App) -> bool {
+    app.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/view/roles_refused"))
+        .is_some_and(Value::is_string)
+}
+
+/// The banner's words when nothing can be shown to this reader.
+pub fn refused_text(l: Lang) -> String {
+    crate::tr!(
+        l,
+        "The model roles the server applies to you cannot be applied to this report, so nothing is shown. Ask the owner of the report.",
+        "Les rôles du modèle que le serveur vous applique ne peuvent pas être appliqués à ce rapport : rien n'est affiché. Adressez-vous au propriétaire du rapport."
+    )
+}
+
 /// The banner over the views while the server applies model roles to this reader: an icon and
 /// words, keyboard reachable, announced once through the status bar's live region.
 pub fn served_banner(app: &mut App, ui: &mut Ui) {
@@ -316,7 +334,11 @@ pub fn served_banner(app: &mut App, ui: &mut Ui) {
         ui.data_mut(|d| d.remove::<String>(said));
         return;
     }
-    let text = served_text(app.lang, n);
+    let text = if served_refused(app) {
+        refused_text(app.lang)
+    } else {
+        served_text(app.lang, n)
+    };
     if ui.data(|d| d.get_temp::<String>(said)).as_deref() != Some(text.as_str()) {
         ui.data_mut(|d| d.insert_temp(said, text.clone()));
         app.status = text.clone();

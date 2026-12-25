@@ -11,7 +11,7 @@
 //!   `BICRAFT_MICRO_ONLY=Q05,Q13` runs some of the queries, `BICRAFT_MICRO_QUERY` others (`;;`
 //!   between queries).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
@@ -399,7 +399,7 @@ pub(super) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
             let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
-            x == y || (x - y).abs() <= 1e-12 * x.abs().max(y.abs())
+            x == y
         }
         (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b)),
         (Value::Object(x), Value::Object(y)) => {
@@ -476,23 +476,20 @@ fn storage_engine_matches_the_reference_on_sorted_runs() {
 }
 
 /// A smoke test of speed for the CI: every bench query on 20 k compressed rows answers, as the
-/// reference does, and in a bound wide enough for any machine and a debug build (a gross
-/// regression, such as a scan per cell, goes over it).
+/// reference does, and in a bound wide enough for a debug build (a gross regression, such as a
+/// scan per cell, goes over it).
 #[test]
 fn storage_smoke_bench_queries_answer_in_bounds() {
     let mut s = star_with(20_000, true, true);
     for (id, q) in bench_queries() {
-        let start = Instant::now();
-        let got = evaluate(&mut s, &q, true).unwrap_or_else(|e| panic!("{id}: {e}"));
-        let ms = start.elapsed().as_millis();
-        assert!(ms < 20_000, "{id}: {ms} ms");
-        let warm = Instant::now();
-        assert_eq!(evaluate(&mut s, &q, true).unwrap(), got, "{id}: warm");
-        assert!(
-            warm.elapsed().as_millis() < 5_000,
-            "{id}: warm {} ms",
-            warm.elapsed().as_millis()
-        );
+        let got = crate::pace::within(Duration::from_secs(20), || {
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            evaluate(&mut s, &q, true).unwrap_or_else(|e| panic!("{id}: {e}"))
+        })
+        .unwrap_or_else(|e| panic!("{id}: {e}"));
+        let warm = crate::pace::within(Duration::from_secs(5), || evaluate(&mut s, &q, true).unwrap())
+            .unwrap_or_else(|e| panic!("{id}: warm {e}"));
+        assert_eq!(warm, got, "{id}: warm");
     }
 }
 
@@ -661,4 +658,212 @@ fn a_column_holding_nan_has_a_largest_number() {
         let r = evaluate(&mut s, q, storage).unwrap();
         assert_eq!(r["results"][0]["rows"][0]["[max]"], json!(largest), "{r}");
     }
+}
+
+/// Several columns of a dimension that together have more combinations than a scan can number are
+/// numbered by those its rows have: one scan for the fact, for the dimension's own columns, for an
+/// iterator and for a cell evaluated alone, with the reference's answers.
+#[test]
+fn columns_of_one_dimension_are_numbered_together() {
+    use super::storage::fused::{fused_groupings, set_most_groups};
+    let mut s = star_with(4_000, true, true);
+    let by = "Produit[Produit], Produit[SousCategorie], Produit[PrixCatalogue]";
+    for (items, scans) in [
+        ("\"v\", SUM(Ventes[Montant]), \"n\", COUNTROWS(Ventes)", 2),
+        ("\"v\", SUM(Produit[PrixCatalogue]), \"n\", COUNTROWS(Produit)", 2),
+        (
+            "\"v\", MAXX(Ventes, Ventes[Montant] * RELATED(Produit[PrixCatalogue]))",
+            1,
+        ),
+        ("\"v\", DIVIDE(SUM(Ventes[Montant]), COUNTROWS(Produit)) + 0", 2),
+        ("\"v\", DISTINCTCOUNT(Ventes[ClientKey]) & \"\"", 1),
+    ] {
+        let q = format!("EVALUATE SUMMARIZECOLUMNS({by}, {items})");
+        let reference = evaluate(&mut s, &q, false).unwrap();
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let before = fused_groupings();
+        set_most_groups(Some(3_000));
+        let got = evaluate(&mut s, &q, true);
+        set_most_groups(None);
+        assert!(same(&reference, &got.unwrap()), "{q}");
+        assert!(
+            fused_groupings() >= before + scans,
+            "{q}: {}",
+            fused_groupings() - before
+        );
+    }
+}
+
+/// Text functions of a column of many texts, beside a constant, on the worker threads.
+#[test]
+fn conditions_on_a_part_of_a_text_match_the_reference() {
+    let mut s = star_with(4_000, true, true);
+    for p in [
+        "CONTAINSSTRING(Produit[Produit], \"p00?1\")",
+        "CONTAINSSTRINGEXACT(Produit[Produit], \"P001\")",
+        "NOT(CONTAINSSTRING(Produit[Produit], BLANK()))",
+        "LEFT(Produit[Produit], 3) = \"p02\"",
+        "RIGHT(Produit[Produit], 1) IN {\"3\", \"7\"} && LEN(Produit[Produit]) > 4",
+        "LEN(Produit[Produit]) = 0 || LEFT(Produit[Produit], 0) = \"\"",
+        "LEFT(Produit[Produit], -1) = \"\"",
+    ] {
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", CALCULATE([CA], {p}), \"n\", COUNTROWS(FILTER(ALL(Produit[Produit]), {p})))"
+        );
+        match evaluate(&mut s, &q, false) {
+            Ok(reference) => assert!(same(&reference, &evaluate(&mut s, &q, true).unwrap()), "{p}"),
+            Err(_) => assert!(evaluate(&mut s, &q, true).is_err(), "{p}"),
+        }
+    }
+}
+
+/// Values added to the rows of a table, a condition over two of its columns and groups of them read the
+/// columns they name; the reference reads every column of every row.
+#[test]
+fn rows_read_by_column_match_the_reference() {
+    let mut s = star_with(4_000, true, true);
+    let cond = "Ventes[Montant] > Ventes[Quantite] * RELATED(Produit[PrixCatalogue])";
+    for q in [
+        format!("ROW(\"n\", COUNTROWS(FILTER(Ventes, {cond})))"),
+        format!("GROUPBY(ADDCOLUMNS(FILTER(Ventes, {cond}), \"b\", INT(Ventes[Montant] / 100)), [b], Ventes[Quantite], \"n\", COUNTX(CURRENTGROUP(), 1))"),
+        "SELECTCOLUMNS(Ventes, \"d\", Ventes[Date], \"p\", RELATED(Produit[Produit]), \"x\", Ventes[Montant] - Ventes[Quantite])".into(),
+        "SUMMARIZE(ADDCOLUMNS(Ventes, \"b\", Ventes[Quantite] > 5), Produit[Categorie], [b])".into(),
+        "SELECTCOLUMNS(FILTER(ALL(Produit), Produit[PrixCatalogue] > 50), \"p\", Produit[Produit], \"n\", [CA])".into(),
+    ] {
+        let q = format!("EVALUATE {q}");
+        let reference = evaluate(&mut s, &q, false).unwrap();
+        assert!(same(&reference, &evaluate(&mut s, &q, true).unwrap()), "{q}");
+    }
+}
+
+/// The combinations a table's rows hold, counted from distinct counts the cells share.
+#[test]
+fn combinations_are_counted_from_distinct_counts() {
+    use super::storage::combined::combined_counts;
+    let mut s = star_with(4_000, true, true);
+    let count = "COUNTROWS(SUMMARIZE(Ventes, Ventes[ProduitKey], Ventes[Quantite], Ventes[MagasinKey]))";
+    for q in [
+        format!("ROW(\"n\", {count})"),
+        format!("SUMMARIZECOLUMNS(Magasin[Region], \"n\", {count})"),
+        format!(
+            "SUMMARIZECOLUMNS(Produit[Categorie], TREATAS({{2022, 2023}}, Calendrier[Annee]), \"n\", {count})"
+        ),
+        format!("SUMMARIZECOLUMNS(Ventes[Quantite], \"n\", {count})"),
+        format!("SUMMARIZECOLUMNS(Produit[ProduitKey], \"n\", {count})"),
+        format!(
+            "SUMMARIZECOLUMNS(Calendrier[AnneeMois], \"n\", CALCULATE({count}, Produit[PrixCatalogue] > 50))"
+        ),
+        format!("ROW(\"n\", CALCULATE({count}, Ventes[Quantite] = 1000))"),
+    ] {
+        let q = format!("EVALUATE {q}");
+        let reference = evaluate(&mut s, &q, false).unwrap();
+        let before = combined_counts();
+        assert!(same(&reference, &evaluate(&mut s, &q, true).unwrap()), "{q}");
+        assert!(combined_counts() > before, "{q}");
+    }
+}
+
+/// A measure with `ALLSELECTED` somewhere in the model leaves the iterations that do not read it as
+/// they were: their rows are not spread over the tables they reach.
+#[test]
+fn allselected_elsewhere_costs_an_iteration_nothing() {
+    let work = |s: &mut Session| {
+        let q = "EVALUATE GROUPBY(ADDCOLUMNS(FILTER(Ventes, Ventes[Montant] > 100), \"b\", INT(Ventes[Montant])), \
+                 [b], \"n\", SUMX(CURRENTGROUP(), Ventes[Montant] * Ventes[Quantite]))";
+        let before = super::shadows_made();
+        let v = evaluate(s, q, true).unwrap();
+        (v, super::shadows_made() - before)
+    };
+    let mut s = star_with(4_000, false, true);
+    let (alone, _) = work(&mut s);
+    let part = json!({"table": "Ventes", "name": "Part", "expression": "DIVIDE([CA], CALCULATE([CA], ALLSELECTED(Produit)))"});
+    s.execute("measure.add", &part).unwrap();
+    let (beside, made) = work(&mut s);
+    assert!(same(&alone, &beside));
+    assert_eq!(made, 0);
+}
+
+/// A condition kept for the next cells is another one when its constant, or the data, changes.
+#[test]
+fn a_kept_condition_is_the_one_asked() {
+    let mut s = star_with(4_000, true, true);
+    let q = |n: u32| {
+        format!(
+            "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", VAR x = {n} RETURN CALCULATE([CA], \
+             LEFT(Produit[Produit], x) = \"P01\", Ventes[ClientKey] <> x))"
+        )
+    };
+    let mut seen = Vec::new();
+    for n in [10, 3, 10] {
+        let reference = evaluate(&mut s, &q(n), false).unwrap();
+        let got = evaluate(&mut s, &q(n), true).unwrap();
+        assert!(same(&reference, &got), "{n}");
+        seen.push(got["results"][0]["row_count"].clone());
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
+/// A slicer's condition on a column of many values is looked up by the next query, as long as the values it
+/// chooses among are the same ones, and is made again once the caches are emptied.
+#[test]
+fn a_slicers_condition_is_kept_for_the_next_query() {
+    use super::pred::conditions_made;
+    // (the reference in a session of its own: it does not use what the other one keeps)
+    let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
+    let slicer = "FILTER(KEEPFILTERS(VALUES(Produit[Produit])), SEARCH(\"1\", Produit[Produit], 1, 0) >= 1)";
+    let by = |c: &str, outer: &str| {
+        format!("EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS({c}, \"v\", CALCULATE([CA], {slicer})){outer})")
+    };
+    let narrower = ", Produit[Produit] < \"P02\"";
+    let mut made = |q: &str| {
+        let reference = evaluate(&mut apart, q, false).unwrap();
+        let before = conditions_made();
+        let got = evaluate(&mut s, q, true).unwrap();
+        assert!(same(&reference, &got), "{q}");
+        conditions_made() - before
+    };
+    assert_eq!(made(&by("Magasin[Region]", "")), 1);
+    assert_eq!(made(&by("Magasin[Magasin]", "")), 0);
+    assert!(made(&by("Magasin[Region]", narrower)) > 0);
+    assert_eq!(made(&by("Magasin[Region]", "")), 0);
+    s.execute("dax.clear_cache", &json!({})).unwrap();
+    let q = by("Magasin[Region]", "");
+    let before = conditions_made();
+    evaluate(&mut s, &q, true).unwrap();
+    assert_eq!(conditions_made() - before, 1);
+}
+
+/// A column with blanks read from a file has as many values of its own as one without: the shared
+/// scans take it too.
+#[test]
+fn a_blank_in_an_imported_column_leaves_its_values_their_own_keys() {
+    use super::storage::combined::combined_counts;
+    let dir = crate::tempdir::TempDir::new("blank-keys");
+    let path = dir.join("m.pbix").display().to_string();
+    let rows: Vec<String> = (0..300)
+        .map(|i| match i % 7 {
+            0 => format!("{{{}, null, \"t{}\"}}", i % 5, i % 11),
+            1 => format!("{{{}, {}, null}}", i % 5, i % 13),
+            _ => format!("{{{}, {}, \"t{}\"}}", i % 5, i % 13, i % 11),
+        })
+        .collect();
+    let m = format!(
+        "#table(type table [A = Int64.Type, B = Int64.Type, C = text], {{{}}})",
+        rows.join(", ")
+    );
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "M", "culture": "en-US"})),
+        ("table.import", json!({"name": "T", "m": m})),
+        ("report.new", json!({})),
+        ("file.save_as", json!({"path": path})),
+        ("file.open", json!({"path": path})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let q = "EVALUATE SUMMARIZECOLUMNS(T[A], \"n\", COUNTROWS(SUMMARIZE(T, T[B], T[C])))";
+    let reference = evaluate(&mut s, q, false).unwrap();
+    let before = combined_counts();
+    assert!(same(&reference, &evaluate(&mut s, q, true).unwrap()));
+    assert!(combined_counts() > before);
 }

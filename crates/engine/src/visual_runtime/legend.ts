@@ -7,7 +7,7 @@
 "use strict";
 
 import { word } from "./strings";
-import { r2 } from "./style";
+import { clipTo, estW, r2 } from "./style";
 
 const SVG = "http://www.w3.org/2000/svg";
 /** From an entry's swatch to its name. */
@@ -60,22 +60,18 @@ export interface Entry { i: number; x: number; name: string; }
 /** What a row draws: the entries, the "+7" and its left, and the view of a row that overflows. */
 export interface Row { entries: Entry[]; mark: { x: number; name: string } | null; view: LegendView | null; }
 
-function est(s: string, size: number): number {
-    return Array.from(s).length * size * 0.55;
-}
-
 function clip(s: string, n: number): string {
     const a = Array.from(s);
     return a.length <= n ? s : a.slice(0, Math.max(n - 1, 0)).join("") + "…";
 }
 
-/** `s` shortened so its estimated width fits `width` ("" when not 2 characters fit). */
+/** `s` shortened so its estimated width fits `width` ("" when not 2 average letters fit). */
 function fit(s: string, size: number, width: number): string {
-    if (est(s, size) <= width) {
+    if (estW(s, size) <= width) {
         return s;
     }
     const n = Math.floor(width / (size * 0.55));
-    return n < 2 ? "" : clip(s, n);
+    return n < 2 ? "" : clipTo(s, n);
 }
 
 /** The first entry a layout is asked for, as a whole number. */
@@ -87,7 +83,7 @@ export function legendFirst(v: any): number {
 export function legendRowOf(names: string[], short: (s: string) => string, at: Place, want: number, ink: string): Row {
     const n = names.length;
     let labels = names.map(short);
-    const wide = (s: string) => SWATCH + est(s, at.size);
+    const wide = (s: string) => SWATCH + estW(s, at.size);
     // the entries from `from` that fit before `end`
     const fitted = (from: number, end: number): Entry[] => {
         let x = at.x0;
@@ -105,7 +101,7 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
     if (all.length === n) {
         return { entries: all, mark: null, view: null };
     }
-    const end = at.right - est("+" + n, at.size) - at.gap;
+    const end = at.right - estW("+" + n, at.size) - at.gap;
     const cut = (to: number): boolean => {
         labels = labels.map((s) => fit(s, at.size, to - at.x0 - SWATCH));
         // a series without a name keeps its swatch
@@ -146,7 +142,7 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
         bar: [at.x0, at.bar, strip, BAR].map(r2),
         thumb: [r2(((strip - len) * first) / Math.max(last, 1)), r2(len)],
         ink,
-        mark: [mx, at.top, est(mark, at.size), at.height].map(r2),
+        mark: [mx, at.top, estW(mark, at.size), at.height].map(r2),
         rest: names.slice(0, first).concat(names.slice(first + shown)).slice(0, TIP).map((s) => clip(s, TIP_CHARS)),
         reversed: false,
     };

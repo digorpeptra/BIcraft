@@ -1,0 +1,35 @@
+expected.json: synthetic models and the rows expected of DAX time functions over them, ours (G570,
+2026-12-24). Made by a short Python program of ours that shares no code with BIcraft: its dates are
+Python's `datetime`, its rules are read from the public reference (the page of each function under
+https://learn.microsoft.com/en-us/dax/time-intelligence-functions-dax, read 2026-12-24, and
+https://learn.microsoft.com/en-us/power-bi/visuals/desktop-slicer-filter-date-range for the slicer).
+No answer of Power BI's engine is in it: nothing here was compared with Desktop.
+
+Models (columns as runs [value, how many]; dates as day numbers from 1899-12-30; `Sales` related to
+`Cal` on its order date, and on its ship date by an inactive relationship):
+  retail   en-US  years from the Sunday nearest to February 1st, 2021 to 2024 (2023 has 53 weeks), with
+                  a 4-5-4 and a 4-4-5 calendar; week 53 is in the last month
+  iso      fr-FR  ISO weeks of 2020 (53 of them) to 2022, with a calendar of years, weeks and dates
+  fiscal   ar-SA  April years; the table goes from 2022-04-10 to 2024-10-20, the facts from March 2022
+                  to December 2024
+  holes    th-TH  Monday to Friday, August 2024 missing, every date at 06:00
+  moments  en-US  no to four moments a day in the date column
+  auto     fr-FR  no date table: the automatic one of the order date
+
+queries: one entry per grouping (`by`, its `keys`). `tables`: for each table of dates, per key, [rows
+of Cal, first day, last day, quantity ordered, quantity shipped] (days counted from the table's first
+one), null when there is none. `values`: for each number, its value per key.
+visuals: a matrix with every total (last year, a fiscal year to date, 28 days), a line by day and the
+days left by each relative date slicer.
+
+The blank member of `retail`, `iso` and `holes`, whose ship dates alone go past the table, was added on
+the same day (G687, https://learn.microsoft.com/en-us/power-bi/guidance/relationships-active-inactive) by a
+second program that adds up the rows above: every day where `DATESBETWEEN` has a blank bound, the first
+one where a calendar's `DATESINPERIOD` starts on a blank (docs/formats/dax-functions.md), the quantity
+shipped on no day of the table where `Shipped` looks for a day that is not blank, nothing elsewhere.
+
+Left out, because the reference refuses the question or does not answer it (G571): DATEADD and
+SAMEPERIODLASTYEAR over days that do not follow each other. The readings taken where it leaves a doubt
+are in docs/formats/dax-functions.md, "Odd calendars".
+
+Replayed by crates/engine/src/preview_eval_odd_calendars_tests.rs.

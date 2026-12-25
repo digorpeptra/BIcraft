@@ -724,7 +724,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 return;
             }
             let Ok(v) = r else { return };
-            t.diagnostics = diagnostics(&v);
+            t.diagnostics = diagnostics(&v, l);
             app.cmd.dax_query.job = None;
         }
         Step::Format(id, h) => {
@@ -776,7 +776,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
 pub const CANCELLED: &str = "cancelled by the client";
 
 /// `dax.validate_query`'s diagnostics (the first 50).
-fn diagnostics(v: &Value) -> Vec<crate::formula::Diag> {
+fn diagnostics(v: &Value, l: Lang) -> Vec<crate::formula::Diag> {
     v.get("diagnostics")
         .and_then(Value::as_array)
         .into_iter()
@@ -787,11 +787,11 @@ fn diagnostics(v: &Value) -> Vec<crate::formula::Diag> {
             let start = usize::try_from(n("/span/start")).unwrap_or(0);
             let end = usize::try_from(n("/span/end")).unwrap_or(0);
             crate::formula::Diag {
-                message: d
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                message: crate::engine_words::said(
+                    l,
+                    d.get("message").and_then(Value::as_str).unwrap_or_default(),
+                )
+                .into_owned(),
                 span: start..end.max(start),
                 line: n("/line"),
                 column: n("/column"),
@@ -1043,7 +1043,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
         .active_tab()
         .is_none_or(|q| q.text.trim().is_empty());
     let running = app.cmd.dax_query.active_tab().is_some_and(|q| q.running);
-    ui.horizontal_centered(|ui| {
+    widgets::strip(ui, "bicraft-dax-query-tools", |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let why = match &run_ok {
             Err(e) => e.clone(),
@@ -1103,6 +1103,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
         crate::dax_query_tools::edit_buttons(app, ui, Pad::Dax);
         let shown = !app.cmd.dax_query.data.hidden;
         let r = widgets::small_button(ui, Icon::Table, l.t("Data pane", "Volet Données"), true, shown);
+        widgets::switches(&r, shown);
         let tip = l.t(
             "Show or hide the model's tables, columns and measures",
             "Afficher ou masquer les tables, colonnes et mesures du modèle",
@@ -1228,6 +1229,8 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .desired_rows(8)
+                        // a click under the last line is in the box too
+                        .min_size(vec2(0.0, rect.height() - 14.0))
                         .hint_text(l.t(
                             "Write a DAX query: EVALUATE and a table expression, DEFINE MEASURE blocks before it",
                             "Écrivez une requête DAX : EVALUATE et une expression de table, les blocs DEFINE MEASURE avant",
@@ -1360,6 +1363,7 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
         true,
         on,
     );
+    widgets::switches(&r, on);
     let tip = l.t(
         "Also measure where the query spends its time: BIcraft's column-store requests and the rest of its evaluation",
         "Mesurer aussi où la requête passe son temps : les requêtes de BIcraft au stockage en colonnes et le reste de son évaluation",

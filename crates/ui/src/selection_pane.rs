@@ -206,131 +206,130 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .as_deref()
         .and_then(|n| rows.iter().find(|r| r.name == n))
         .is_some_and(|r| r.group);
-    egui::Panel::bottom("bicraft-selection-actions")
-        .frame(egui::Frame::NONE)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let pick = l.t("select a visual", "sélectionnez un visuel");
-                let order = need(ribbon::state(app, "visual.order"), !sel.is_empty(), pick);
-                let r = widgets::small_button(
-                    ui,
-                    Icon::ChevronUp,
-                    l.t("Move forward", "Avancer"),
-                    order.is_ok(),
-                    false,
-                );
-                if reason(r, l, &order).clicked() {
-                    act = Some((
-                        "visual.order",
-                        json!({"page": page, "visuals": sel, "to": "forward"}),
-                    ));
-                }
-                let r = widgets::small_button(
-                    ui,
-                    Icon::ChevronDown,
-                    l.t("Move backward", "Reculer"),
-                    order.is_ok(),
-                    false,
-                );
-                if reason(r, l, &order).clicked() {
-                    act = Some((
-                        "visual.order",
-                        json!({"page": page, "visuals": sel, "to": "backward"}),
-                    ));
-                }
-                let group = need(
-                    ribbon::state(app, "visual.group"),
-                    sel.len() >= 2,
-                    l.t("select two visuals or more", "sélectionnez au moins deux visuels"),
-                );
-                let r = widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), group.is_ok(), false);
-                if reason(r, l, &group).clicked() {
-                    act = Some(("visual.group", json!({"page": page, "visuals": sel})));
-                }
-                let ungroup = need(ribbon::state(app, "visual.ungroup"), primary.is_some(), pick);
-                let r = widgets::small_button(
-                    ui,
-                    Icon::Ungroup,
-                    l.t("Ungroup", "Dissocier"),
-                    ungroup.is_ok(),
-                    false,
-                );
-                if reason(r, l, &ungroup).clicked()
-                    && let Some(name) = &primary
-                {
-                    act = Some(("visual.ungroup", json!({"page": page, "visual": name})));
-                }
-                let rename = need(
-                    ribbon::state(app, "visual.rename_group"),
-                    is_group,
-                    l.t("select a group", "sélectionnez un groupe"),
-                );
-                let r = widgets::small_button(
-                    ui,
-                    Icon::Rename,
-                    l.t("Rename group", "Renommer le groupe"),
-                    rename.is_ok(),
-                    false,
-                );
-                if reason(r, l, &rename).clicked()
-                    && let Some(row) = primary.as_deref().and_then(|n| rows.iter().find(|r| r.name == n))
-                {
-                    app.selection.renaming = Some((row.name.clone(), row.label.clone()));
-                    app.selection.focus = true;
-                }
-            });
-            // Tab order: the keyboard order of every visual of the page, moved one step at a time.
-            let total = rows.iter().filter(|_| app.selection.tab_order).count();
-            ui.horizontal_wrapped(|ui| {
-                let tab_order = ribbon::state(app, "visual.tab_order");
-                let r = widgets::small_button(
-                    ui,
-                    Icon::Sort,
-                    l.t("Tab order", "Ordre de tabulation"),
-                    tab_order.is_ok(),
-                    app.selection.tab_order,
-                );
-                if reason(r, l, &tab_order).clicked() {
-                    app.selection.tab_order = !app.selection.tab_order;
-                }
-                if app.selection.tab_order && total > 1 {
-                    let mut step = |dir: i64, ui: &mut Ui| {
-                        let Some(row) = primary
-                            .as_deref()
-                            .and_then(|n| rows.iter().position(|r| r.name == n))
-                        else {
-                            return;
-                        };
-                        let target = row as i64 + dir;
-                        if target < 0 || target as usize >= rows.len() {
-                            return;
-                        }
-                        let mut names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
-                        names.swap(row, target as usize);
-                        let r = widgets::icon_toggle(
-                            ui,
-                            if dir < 0 {
-                                Icon::ChevronUp
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            if dir < 0 {
-                                l.t("Earlier in the tab order", "Plus tôt dans l'ordre")
-                            } else {
-                                l.t("Later in the tab order", "Plus tard dans l'ordre")
-                            },
-                            tab_order.is_ok(),
-                            false,
-                        );
-                        if reason(r, l, &tab_order).clicked() {
-                            act = Some(("visual.tab_order", json!({"page": page, "visuals": names})));
-                        }
-                    };
-                    step(-1, ui);
-                    step(1, ui);
-                }
-            });
+    widgets::pane_foot(ui, "bicraft-selection-actions", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let pick = l.t("select a visual", "sélectionnez un visuel");
+            let order = need(ribbon::state(app, "visual.order"), !sel.is_empty(), pick);
+            let r = widgets::small_button(
+                ui,
+                Icon::ChevronUp,
+                l.t("Move forward", "Avancer"),
+                order.is_ok(),
+                false,
+            );
+            if reason(r, l, &order).clicked() {
+                act = Some((
+                    "visual.order",
+                    json!({"page": page, "visuals": sel, "to": "forward"}),
+                ));
+            }
+            let r = widgets::small_button(
+                ui,
+                Icon::ChevronDown,
+                l.t("Move backward", "Reculer"),
+                order.is_ok(),
+                false,
+            );
+            if reason(r, l, &order).clicked() {
+                act = Some((
+                    "visual.order",
+                    json!({"page": page, "visuals": sel, "to": "backward"}),
+                ));
+            }
+            let group = need(
+                ribbon::state(app, "visual.group"),
+                sel.len() >= 2,
+                l.t("select two visuals or more", "sélectionnez au moins deux visuels"),
+            );
+            let r = widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), group.is_ok(), false);
+            if reason(r, l, &group).clicked() {
+                act = Some(("visual.group", json!({"page": page, "visuals": sel})));
+            }
+            let ungroup = need(ribbon::state(app, "visual.ungroup"), primary.is_some(), pick);
+            let r = widgets::small_button(
+                ui,
+                Icon::Ungroup,
+                l.t("Ungroup", "Dissocier"),
+                ungroup.is_ok(),
+                false,
+            );
+            if reason(r, l, &ungroup).clicked()
+                && let Some(name) = &primary
+            {
+                act = Some(("visual.ungroup", json!({"page": page, "visual": name})));
+            }
+            let rename = need(
+                ribbon::state(app, "visual.rename_group"),
+                is_group,
+                l.t("select a group", "sélectionnez un groupe"),
+            );
+            let r = widgets::small_button(
+                ui,
+                Icon::Rename,
+                l.t("Rename group", "Renommer le groupe"),
+                rename.is_ok(),
+                false,
+            );
+            if reason(r, l, &rename).clicked()
+                && let Some(row) = primary.as_deref().and_then(|n| rows.iter().find(|r| r.name == n))
+            {
+                app.selection.renaming = Some((row.name.clone(), row.label.clone()));
+                app.selection.focus = true;
+            }
         });
+        // Tab order: the keyboard order of every visual of the page, moved one step at a time.
+        let total = rows.iter().filter(|_| app.selection.tab_order).count();
+        ui.horizontal_wrapped(|ui| {
+            let tab_order = ribbon::state(app, "visual.tab_order");
+            let r = widgets::small_button(
+                ui,
+                Icon::Sort,
+                l.t("Tab order", "Ordre de tabulation"),
+                tab_order.is_ok(),
+                app.selection.tab_order,
+            );
+            widgets::switches(&r, app.selection.tab_order);
+            if reason(r, l, &tab_order).clicked() {
+                app.selection.tab_order = !app.selection.tab_order;
+            }
+            if app.selection.tab_order && total > 1 {
+                let mut step = |dir: i64, ui: &mut Ui| {
+                    let Some(row) = primary
+                        .as_deref()
+                        .and_then(|n| rows.iter().position(|r| r.name == n))
+                    else {
+                        return;
+                    };
+                    let target = row as i64 + dir;
+                    if target < 0 || target as usize >= rows.len() {
+                        return;
+                    }
+                    let mut names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+                    names.swap(row, target as usize);
+                    let r = widgets::icon_toggle(
+                        ui,
+                        if dir < 0 {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        if dir < 0 {
+                            l.t("Earlier in the tab order", "Plus tôt dans l'ordre")
+                        } else {
+                            l.t("Later in the tab order", "Plus tard dans l'ordre")
+                        },
+                        tab_order.is_ok(),
+                        false,
+                    );
+                    if reason(r, l, &tab_order).clicked() {
+                        act = Some(("visual.tab_order", json!({"page": page, "visuals": names})));
+                    }
+                };
+                step(-1, ui);
+                step(1, ui);
+            }
+        });
+    });
 
     let states: HashMap<&'static str, Result<(), String>> =
         ROW_MENU.iter().map(|id| (*id, ribbon::state(app, id))).collect();

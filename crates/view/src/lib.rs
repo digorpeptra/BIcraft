@@ -166,8 +166,9 @@ pub fn draw_page(
 pub const PAGE_CONTENT_SECURITY_POLICY: &str = PAGE_CSP;
 /// The headers of an asset response: inert as a document, same-origin only.
 pub const ASSET_CONTENT_SECURITY_POLICY: &str = ASSET_CSP;
-/// The `Cache-Control` of an asset (content-addressed, immutable).
-pub const ASSET_CACHE_CONTROL: &str = ASSET_CACHE;
+/// The `Cache-Control` of an asset (content-addressed, immutable) of a server's viewer: for the
+/// browser that asked, not for a proxy its answer passes through.
+pub const ASSET_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 
 /// The route of the fonts made for characters the browser app lacks, relative to the viewer
 /// (`bicraft-cli serve` answers it under `/w/<id>/view/` too).
@@ -582,7 +583,11 @@ pub fn download_name(name: &str, ext: &str) -> String {
         .take(100)
         .collect();
     let t = s.trim_matches(|c: char| c == ' ' || c == '.').to_string();
-    s = if t.is_empty() { "export".into() } else { t };
+    s = if t.is_empty() {
+        "export".into()
+    } else {
+        bicraft_env::files::no_device(t)
+    };
     format!("{s}.{ext}")
 }
 
@@ -1433,6 +1438,62 @@ mod tests {
             big,
             "event: snapshot\nid: 4\ndata: {\"revision\":3,\"seq\":4}\n\n"
         );
+    }
+
+    /// The first string literal of `s` (`'…'` or `"…"`) and what follows it.
+    fn literal(s: &str) -> Option<(String, &str)> {
+        let s = s.trim_start();
+        let quote = s.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let (mut out, mut escaped) = (String::new(), false);
+        for (i, c) in s.char_indices().skip(1) {
+            match c {
+                _ if escaped => {
+                    out.push(c);
+                    escaped = false;
+                }
+                '\\' => escaped = true,
+                c if c == quote => return Some((out, &s[i + 1..])),
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// Every phrase of the viewer, `T('français', 'English')`, is in the other languages, with the
+    /// spaces that join it to its neighbours, and none is left of a phrase that is gone.
+    #[test]
+    fn the_viewers_words_are_in_every_language() {
+        let mut said = std::collections::BTreeSet::new();
+        for (at, _) in PAGE.match_indices("T(") {
+            if PAGE[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            if let Some((_, rest)) = literal(&PAGE[at + 2..])
+                && let Some((en, _)) = rest.trim_start().strip_prefix(',').and_then(literal)
+            {
+                said.insert(en);
+            }
+        }
+        assert!(said.len() > 100, "{}", said.len());
+        let table = PAGE.split_once("const WORDS = new Map([\n").unwrap().1;
+        let table = table.split_once("\n]);").unwrap().0;
+        let mut kept = std::collections::BTreeSet::new();
+        for line in table.lines() {
+            let row: (String, Vec<String>) = serde_json::from_str(line.trim().trim_end_matches(',')).unwrap();
+            let (en, words) = row;
+            assert_eq!(words.len(), 5, "{en}");
+            for w in &words {
+                assert!(!w.trim().is_empty(), "{en}");
+                // full-width marks carry their own space
+                let open = w.ends_with(['：', '～']);
+                assert!(
+                    !en.ends_with(' ') || open || w.ends_with(' '),
+                    "{en:?} joins the next text, {w:?} does not"
+                );
+            }
+            kept.insert(en);
+        }
+        assert_eq!(said, kept);
     }
 
     #[test]

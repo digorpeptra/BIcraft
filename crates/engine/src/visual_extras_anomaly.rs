@@ -186,16 +186,7 @@ pub(super) fn parse_anomaly(
 
 /// The friendly form of an `anomalyDetection` entry BIcraft writes, else `None` (kept raw).
 pub(super) fn decode_anomaly(entry: &Value, ctx: &Ctx<'_>) -> Option<Value> {
-    let e = entry.as_object()?;
-    if e.keys().any(|k| k != "properties" && k != "selector") {
-        return None;
-    }
-    let props = e.get("properties")?.as_object()?;
-    if props.keys().any(|k| !ANOMALY_PROPS.contains(&k.as_str())) {
-        return None;
-    }
-    let selector = e.get("selector")?.as_object().filter(|s| s.len() == 1)?;
-    let meta = selector.get("metadata")?.as_str()?;
+    let (props, meta) = measure_entry(entry, ANOMALY_PROPS)?;
     let mut out = Map::new();
     out.insert("kind".into(), json!("anomaly_detection"));
     out.insert("measure".into(), json!(measure_of(ctx, meta)?));

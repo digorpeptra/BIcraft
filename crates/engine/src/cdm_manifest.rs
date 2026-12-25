@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::cdm::{list, text};
 use crate::readers::{MAX_OBJECTS, Note};
 use crate::unread::Unread;
 
@@ -25,14 +26,6 @@ pub(crate) struct Converted {
     pub model: Value,
     pub notes: Vec<Note>,
     pub unread: Unread,
-}
-
-fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
-fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
-    v.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice)
 }
 
 /// Whether `v` is a manifest, not a `model.json`.

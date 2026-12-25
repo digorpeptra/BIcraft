@@ -5,6 +5,7 @@ use bicraft_metadata::{
     tables_from_sqlitedb, tables_to_rows,
 };
 use bicraft_model::{Annotation, Measure, Role, SemanticModel, TablePermission};
+use serde_json::json;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/synthetic_metadata.sqlitedb");
 /// A fixed FILETIME clock (2026-01-01T00:00:00Z) so outputs are deterministic.
@@ -386,7 +387,7 @@ fn unsupported_changes_are_listed() {
         "column 'Sales'[Day]: column removed",
         "table 'New': table added",
         "relationship 'rel-day': relationship ends or cardinality changed",
-        "expression 'Rate': kind changed",
+        "expression 'Rate': unknown kind `dax`",
     ];
     assert_eq!(got, expect);
 }
@@ -484,4 +485,111 @@ fn rows_for_reproduces_the_stored_rows() {
         tables_to_rows(&b).rows_for(info),
         Err(Error::Invalid(_))
     ));
+}
+
+/// A file may spell out what a property says when it is absent, or hold an empty text: neither is a
+/// change of the stored model.
+#[test]
+fn a_default_spelled_out_is_no_change() {
+    let b = base();
+    let mut m = build_model(&b).unwrap();
+    let spell = |extra: &mut bicraft_model::Properties, list: serde_json::Value| {
+        for (k, v) in list.as_object().unwrap() {
+            extra.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    };
+    spell(
+        &mut m.extra,
+        json!({"defaultMode": "import", "forceUniqueNames": false, "collation": "",
+            "maxParallelismPerQuery": 0, "directLakeBehavior": "automatic"}),
+    );
+    for t in &mut m.tables {
+        spell(
+            &mut t.extra,
+            json!({"isPrivate": false, "dataCategory": "", "directLakeIndexingBehavior": "default"}),
+        );
+        t.description.get_or_insert_default();
+        for c in &mut t.columns {
+            spell(
+                &mut c.extra,
+                json!({"isAvailableInMdx": true, "isNullable": true, "encodingHint": "Default",
+                    "isUnique": false, "displayOrdinal": 0}),
+            );
+            c.summarize_by.get_or_insert_with(|| "default".into());
+            c.format_string.get_or_insert_default();
+        }
+        for x in &mut t.measures {
+            spell(&mut x.extra, json!({"isHidden": false, "isSimpleMeasure": false}));
+        }
+        for p in &mut t.partitions {
+            spell(&mut p.extra, json!({"dataView": "default", "description": ""}));
+            p.mode.get_or_insert_with(|| "default".into());
+        }
+    }
+    for r in &mut m.relationships {
+        spell(
+            &mut r.extra,
+            json!({"joinOnDateBehavior": "dateAndTime", "securityFilteringBehavior": "oneDirection"}),
+        );
+    }
+    for e in &mut m.expressions {
+        spell(&mut e.extra, json!({"mAttributes": "", "sourceLineageTag": ""}));
+    }
+    assert_eq!(apply_model_at(&b, &m, NOW).unwrap(), b);
+    // the same properties at another value are changes
+    m.extra.insert("forceUniqueNames".into(), json!(true));
+    assert_eq!(
+        unsupported(apply_model_at(&b, &m, NOW)),
+        ["model: property `forceUniqueNames` changed"]
+    );
+}
+
+#[test]
+fn annotations_of_a_partition_are_metadata() {
+    let mut m = build_model(&base()).unwrap();
+    let sales = m.table_mut("Sales").unwrap();
+    sales.partitions[0].extra.insert(
+        "annotations".into(),
+        json!([{"name": "Owner", "value": "Finance"}]),
+    );
+    let out = round_trip(&m);
+    assert_eq!(changed(&out), ["Annotation", "DBPROPERTIES"]);
+
+    // and so are its name and description
+    let sales = m.table_mut("Sales").unwrap();
+    sales.partitions[0].name = "Other".into();
+    sales.partitions[0]
+        .extra
+        .insert("description".into(), json!("The sales"));
+    let out = round_trip(&m);
+    assert_eq!(changed(&out), ["Annotation", "DBPROPERTIES", "Partition"]);
+
+    // what the partition loads is data
+    let sales = m.table_mut("Sales").unwrap();
+    sales.partitions[0].expression = Some("let x = 1 in x".into());
+    assert_eq!(
+        unsupported(apply_model_at(&base(), &m, NOW)),
+        ["table 'Sales': partitions changed"]
+    );
+}
+
+/// The column an M parameter is bound to reads as TMSL and TMDL name it: `{table, column}`.
+#[test]
+fn a_bound_parameter_names_its_table_and_column() {
+    let b = base();
+    let column = b
+        .rows("Column")
+        .iter()
+        .find(|r| get(r, "ExplicitName") == &MetaValue::from("Amount"))
+        .and_then(|r| int(r, "ID"))
+        .unwrap();
+    let mut rows = b.rows("Expression").to_vec();
+    rows[0].insert("ParameterValuesColumnID".into(), column.into());
+    let mut t = b.clone();
+    t.insert_table("Expression", rows);
+    let m = build_model(&t).unwrap();
+    assert_eq!(
+        m.expressions[0].extra["parameterValuesColumn"],
+        json!({"table": "Sales", "column": "Amount"})
+    );
 }

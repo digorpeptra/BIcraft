@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::create::replace_file;
+use bicraft_env::changes::Changes;
+
+use crate::save::write_all;
 use crate::{Error, Project, read_capped};
 
 /// The folder, relative to the semantic model folder.
@@ -33,6 +35,9 @@ pub const MAX_QUERY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ALL_QUERY_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest tab name (it becomes a file name).
 pub const MAX_QUERY_NAME: usize = 200;
+/// Longest tab name in bytes: a file name holds 255, its extension and the suffix of the temporary
+/// file it is written through included.
+const MAX_FILE_BYTES: usize = 230;
 
 /// One tab: its name (the file name without `.dax`) and its text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -80,25 +85,21 @@ const TMDL: Kind = Kind {
 /// Why `name` cannot be a tab name: it becomes a file name, so it must be one on Windows and
 /// Linux.
 pub fn check_query_name(name: &str) -> Result<(), &'static str> {
-    const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
-    let upper = name.to_ascii_uppercase();
-    let stem = upper.split('.').next().unwrap_or("");
-    let reserved = RESERVED.contains(&stem)
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.ends_with(|c: char| c.is_ascii_digit()));
     if name.trim().is_empty() {
         return Err("a tab needs a name");
     }
     if name.chars().count() > MAX_QUERY_NAME {
         return Err("a tab name is at most 200 characters");
     }
+    if name.len() > MAX_FILE_BYTES {
+        return Err("a tab name becomes a file name: this one takes more bytes than a file name holds");
+    }
     if name.ends_with(['.', ' '])
         || name.starts_with([' ', '.'])
         || name
             .chars()
             .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-        || reserved
+        || bicraft_env::files::is_device_name(name)
     {
         return Err(
             "a tab name becomes a file name: no < > : \" / \\ | ? *, no leading or trailing dot or \
@@ -232,16 +233,36 @@ fn read_tabs(project: &Project, kind: &Kind) -> Result<Option<DaxQueries>, Error
 /// Writes the tabs into the project: one `.dax` file each, the settings file, and removes the
 /// `.dax` files of tabs that are gone. Every name is checked before anything is written.
 pub fn write_dax_queries(project: &Project, queries: &DaxQueries) -> Result<(), Error> {
-    write_tabs(project, queries, &DAX)
+    let mut c = Changes::new();
+    plan_dax_queries(project, queries, &mut c)?;
+    write_all(project, c)
+}
+
+pub(crate) fn plan_dax_queries(
+    project: &Project,
+    queries: &DaxQueries,
+    c: &mut Changes,
+) -> Result<(), Error> {
+    plan_tabs(project, queries, &DAX, c)
 }
 
 /// Writes the TMDL script tabs into the project's `TMDLScripts` folder, as
 /// [`write_dax_queries`] writes the DAX query tabs (`.tmdl` files, `tmdlscripts.json`).
 pub fn write_tmdl_scripts(project: &Project, scripts: &TmdlScripts) -> Result<(), Error> {
-    write_tabs(project, scripts, &TMDL)
+    let mut c = Changes::new();
+    plan_tmdl_scripts(project, scripts, &mut c)?;
+    write_all(project, c)
 }
 
-fn write_tabs(project: &Project, queries: &DaxQueries, kind: &Kind) -> Result<(), Error> {
+pub(crate) fn plan_tmdl_scripts(
+    project: &Project,
+    scripts: &TmdlScripts,
+    c: &mut Changes,
+) -> Result<(), Error> {
+    plan_tabs(project, scripts, &TMDL, c)
+}
+
+fn plan_tabs(project: &Project, queries: &DaxQueries, kind: &Kind, c: &mut Changes) -> Result<(), Error> {
     let dir = folder(project, kind).ok_or_else(|| Error::NoModel(project.root.clone()))?;
     if queries.tabs.len() > MAX_QUERY_TABS {
         return Err(Error::BadDefinition(dir, kind.too_many));
@@ -260,14 +281,14 @@ fn write_tabs(project: &Project, queries: &DaxQueries, kind: &Kind) -> Result<()
     if queries.tabs.is_empty() && !dir.is_dir() {
         return Ok(());
     }
-    let pbi = dir.join(".pbi");
-    std::fs::create_dir_all(&pbi).map_err(|e| Error::Io(pbi.clone(), e))?;
     for t in &queries.tabs {
-        replace_file(&dir.join(format!("{}{}", t.name, kind.ext)), &t.text)?;
+        c.write(dir.join(format!("{}{}", t.name, kind.ext)), t.text.clone().into());
     }
-    for (name, path) in tab_files(&dir, kind)? {
-        if !queries.tabs.iter().any(|t| t.name == name) {
-            std::fs::remove_file(&path).map_err(|e| Error::Io(path, e))?;
+    if dir.is_dir() {
+        for (name, path) in tab_files(&dir, kind)? {
+            if !queries.tabs.iter().any(|t| t.name == name) {
+                c.remove(path);
+            }
         }
     }
     let mut settings = read_settings(&dir, kind).ok().flatten().unwrap_or_default();
@@ -295,7 +316,8 @@ fn write_tabs(project: &Project, queries: &DaxQueries, kind: &Kind) -> Result<()
     let path = dir.join(kind.settings);
     let text =
         serde_json::to_string_pretty(&Value::Object(settings)).map_err(|e| Error::Json(path.clone(), e))?;
-    replace_file(&path, &text)
+    c.write(path, text.into_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -420,7 +442,21 @@ mod tests {
     #[test]
     fn names_that_are_not_file_names_are_refused_before_anything_is_written() {
         let (_tmp, p) = project("names");
-        for bad in ["", " x", "x.", "a/b", "a:b", "CON", "com1.x", "..", "a\u{7}"] {
+        let long = "\u{1f600}".repeat(100);
+        for bad in [
+            "",
+            " x",
+            "x.",
+            "a/b",
+            "a:b",
+            "CON",
+            "com1.x",
+            "aux .x",
+            "COM\u{b9}",
+            "..",
+            "a\u{7}",
+            &long,
+        ] {
             assert!(check_query_name(bad).is_err(), "{bad:?}");
             let r = write_dax_queries(
                 &p,

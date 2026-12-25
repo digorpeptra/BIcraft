@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::criteria::{Equation, RowEquation};
 use super::{
-    Builtin, arg, b, columns, conv_err, count, func, items, list, mtype, names, opt_number, record, reshape,
-    tbl, text,
+    Builtin, arg, b, columns, conv_err, count, func, items, list, mtype, name_taken, names, opt_number,
+    out_of_range, position, record, reshape, tbl, text, unfold,
 };
 use crate::m::cols::{Col, Joined, Rows};
 use crate::m::convert;
@@ -92,7 +92,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
 
 const MISSING_ERROR: f64 = 0.0;
 const MISSING_IGNORE: f64 = 1.0;
-const MISSING_NULL: f64 = 2.0;
+pub(crate) const MISSING_NULL: f64 = 2.0;
 
 pub(crate) fn missing_mode(v: &Value) -> Res<f64> {
     Ok(opt_number(v)?.unwrap_or(MISSING_ERROR))
@@ -141,7 +141,7 @@ pub(crate) fn make_rows(interp: &mut Interp, columns: Vec<Column>, rows: Rows) -
             columns.iter().take(i).any(|d| d.name == c.name)
         };
         if repeated {
-            return expr_err(format!("The column '{}' already exists in the table.", c.name));
+            return name_taken(&c.name);
         }
     }
     if columns.len() > interp.limits.max_columns {
@@ -393,6 +393,9 @@ fn from_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn from_records(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let recs = items(arg(a, 0))?;
     let missing = missing_mode(arg(a, 2))?;
+    if missing == MISSING_IGNORE {
+        return expr_err("Table.FromRecords cannot ignore a missing field.");
+    }
     let cols: Vec<Column> = match arg(a, 1) {
         Value::Null => match recs.first() {
             Some(Value::Record(r)) => any_cols(r.names.iter().cloned()),
@@ -631,7 +634,7 @@ fn column_count(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::num(tbl(arg(a, 0))?.columns.len() as f64))
 }
 
-fn row_count(_: &mut Interp, a: &[Value]) -> Res<Value> {
+pub(super) fn row_count(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::num(tbl(arg(a, 0))?.rows.len() as f64))
 }
 
@@ -750,6 +753,10 @@ fn promote(
 
 fn demote_headers(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?;
+    interp.check_room(t.rows.len().saturating_mul(t.columns.len()).saturating_mul(9))?;
+    if let Some(rows) = unfold::demote(interp, t) {
+        return make_rows(interp, any_cols(default_names(t.columns.len())), rows);
+    }
     let mut rows = Vec::with_capacity(t.rows.len() + 1);
     rows.push(t.columns.iter().map(|c| Value::Text(c.name.clone())).collect());
     rows.extend(t.rows.iter().cloned());
@@ -884,7 +891,8 @@ fn rename_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     for p in pairs(arg(a, 1))? {
         let old = text(p.first().unwrap_or(&Value::Null))?;
         let new = text(p.get(1).unwrap_or(&Value::Null))?;
-        match cols.iter_mut().find(|c| &*c.name == old) {
+        // the names are those of the table given: two columns may exchange theirs
+        match t.index(old).and_then(|i| cols.get_mut(i)) {
             Some(c) => c.name = new.into(),
             None if missing == MISSING_ERROR => return missing_column(old),
             None if missing == MISSING_NULL => add_missing(&mut added, new, MType::any()),
@@ -1188,6 +1196,10 @@ pub(crate) fn top_rows(interp: &mut Interp, t: &Table, v: &Value, n: usize) -> R
         let order = sorted(interp, t, v)?;
         return Ok(Some(Value::table(sub_table(t, &order))));
     }
+    let crit = criteria(t, v)?;
+    if let Some(rows) = columns::first_rows(interp, t, &crit, n)? {
+        return Ok(Some(Value::table(sub_table(t, &rows))));
+    }
     let Some(mut heap) = TopRows::new(t, v, n, false)? else {
         return Ok(None);
     };
@@ -1485,7 +1497,7 @@ fn remove_last_n(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn range(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
-    let off = count(arg(a, 1))?.min(t.rows.len());
+    let off = position(arg(a, 1), "offset")?.min(t.rows.len());
     let n = match arg(a, 2) {
         Value::Null => t.rows.len() - off,
         v => count(v)?.min(t.rows.len() - off),
@@ -1513,19 +1525,18 @@ fn repeat(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn insert_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
-    let off = count(arg(a, 1))?;
+    let off = position(arg(a, 1), "offset")?;
     if off > t.rows.len() {
-        return expr_err("The offset is beyond the end of the table.");
+        return out_of_range("offset", arg(a, 1));
     }
     let mut new_rows = Vec::new();
     for r in items(arg(a, 2))? {
         let r = record(&r)?;
-        new_rows.push(
-            t.columns
-                .iter()
-                .map(|c| r.get(&c.name).cloned().unwrap_or(Value::Null))
-                .collect::<Vec<_>>(),
-        );
+        let cells = t.columns.iter().map(|c| match r.get(&c.name) {
+            Some(v) => Ok(v.clone()),
+            None => expr_err(format!("The field '{}' of the record wasn't found.", c.name)),
+        });
+        new_rows.push(cells.collect::<Res<Vec<_>>>()?);
     }
     let mut rows = t.rows.to_vec();
     let tail = rows.split_off(off);
@@ -1585,7 +1596,13 @@ fn replace_error_values(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut ops = Vec::new();
     for p in pairs(arg(a, 1))? {
         let i = index_of(&t, text(p.first().unwrap_or(&Value::Null))?)?;
+        if ops.iter().any(|(j, _)| *j == i) {
+            return expr_err("A column has only one replacement for its errors.");
+        }
         ops.push((i, p.get(1).cloned().unwrap_or(Value::Null)));
+    }
+    if let Some(rows) = unfold::replace_errors(interp, &t, &ops) {
+        return make_rows(interp, t.columns.clone(), rows);
     }
     let mut rows = t.rows.to_vec();
     for row in &mut rows {
@@ -1957,11 +1974,17 @@ fn match_rows(
         }
     }
     let mut out = Vec::with_capacity(left.rows.len());
+    let mut total = 0usize;
     for r in &left.rows {
         interp.tick(1)?;
         let k: Vec<&Value> = lk.iter().map(|&c| r.get(c).unwrap_or(&Value::Null)).collect();
         let mut hits = match hash_key(&k, false) {
-            Some(h) => index.get(&h).cloned().unwrap_or_default(),
+            Some(h) => {
+                let hits = index.get(&h).map_or(&[][..], Vec::as_slice);
+                total = total.saturating_add(hits.len());
+                interp.check_rows(total)?;
+                hits.to_vec()
+            }
             None => Vec::new(),
         };
         for &i in &complex {
@@ -2231,6 +2254,9 @@ fn expand_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if let Some(rows) = columns::expand(interp, &t, c, &fields)? {
         return make_rows(interp, cols, rows);
     }
+    if let Some(rows) = unfold::expand_tables(interp, &t, c, &fields)? {
+        return make_rows(interp, cols, rows);
+    }
     let mut rows = Vec::new();
     for r in &t.rows {
         interp.tick(1)?;
@@ -2248,9 +2274,6 @@ fn expand_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             Value::Null => push(&mut rows, vec![Value::Null; fields.len()]),
             Value::Table(nt) => {
                 let idx: Vec<Option<usize>> = fields.iter().map(|f| nt.index(f)).collect();
-                if let Some((f, _)) = fields.iter().zip(idx.iter()).find(|(_, i)| i.is_none()) {
-                    return missing_column(f);
-                }
                 if nt.rows.is_empty() {
                     push(&mut rows, vec![Value::Null; fields.len()]);
                 }
@@ -2332,7 +2355,16 @@ fn expand_list_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let c = index_of(&t, text(arg(a, 1))?)?;
     let mut cols = t.columns.clone();
     if let Some(cc) = cols.get_mut(c) {
-        cc.ty = MType::any();
+        // the items' type, when the column says it (`type {date}`)
+        let item = cc.ty.ext.as_ref().and_then(|e| e.item.clone());
+        cc.ty = item.map_or_else(MType::any, |mut t| {
+            // an empty list and a null give a null row
+            t.nullable = true;
+            t
+        });
+    }
+    if let Some(rows) = unfold::expand_lists(interp, &t, c)? {
+        return make_rows(interp, cols, rows);
     }
     let mut rows = Vec::new();
     for r in &t.rows {
@@ -2551,7 +2583,7 @@ fn split_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Some(_) => return expr_err("The specified ExtraValues is invalid."),
     };
     let split = if extra == 2.0 {
-        reshape::split(interp, &t, c, arg(a, 2))?
+        reshape::split(interp, &t, c, arg(a, 2), false)?
     } else {
         None
     };

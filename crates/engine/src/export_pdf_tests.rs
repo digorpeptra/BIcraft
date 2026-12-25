@@ -393,6 +393,37 @@ fn pdf_ua_by_default_and_pdf_a_on_request() {
     assert!(e.contains("pdf_a"), "{e}");
 }
 
+/// A chart's values are a table of the structure, unless the report does not allow exporting data or
+/// `data_tables` is false.
+#[test]
+fn a_charts_values_are_given_only_where_the_report_exports_data() {
+    let mut s = session();
+    let cells = |s: &mut Session, p: Value| -> Vec<String> {
+        let mut p = p;
+        let out = tmp("values.pdf");
+        p["out"] = json!(out.display().to_string());
+        p["system_fonts"] = json!(false);
+        run(s, "report.export_pdf", p);
+        let info = bicraft_render::pdf_read::inspect(&std::fs::read(&out).unwrap()).unwrap();
+        let cells = info
+            .structure
+            .into_iter()
+            .filter(|n| matches!(n.role.as_str(), "TH" | "TD"));
+        cells.filter_map(|n| n.said).collect()
+    };
+    let page = json!({"pages": ["Overview"]});
+    let given = cells(&mut s, page.clone());
+    assert!(
+        given.iter().any(|c| c == "North") && given.iter().any(|c| c == "100"),
+        "{given:?}"
+    );
+    let off = cells(&mut s, json!({"pages": ["Overview"], "data_tables": false}));
+    assert!(off.is_empty(), "{off:?}");
+    run(&mut s, "report.settings", json!({"export_data": "None"}));
+    let none = cells(&mut s, page);
+    assert!(none.is_empty(), "{none:?}");
+}
+
 /// `high_contrast: true` reaches the PDF: the page is filled black and every text run is white
 /// or a bright colour at 7:1 or more on it; without it the page stays white. A non-boolean is
 /// refused.

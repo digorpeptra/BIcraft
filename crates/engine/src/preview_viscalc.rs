@@ -11,7 +11,8 @@
 //! "Show value as" totals). Each calculation is evaluated at every cell of every level, in the
 //! order of their references to each other, and its column is inserted where the projection
 //! stands. Hidden fields stay in the matrix and are flagged `hidden` in the data's columns (the
-//! renderer leaves them out).
+//! renderer leaves them out). The matrix holds every row of the visual, those its data does not
+//! write too ([`Every`]), eight bytes a cell (`preview_viscalc_cells.rs`).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -20,36 +21,42 @@ use std::rc::Rc;
 use bicraft_dax::ast::Expr;
 use bicraft_dax::visual_calc;
 use bicraft_locale::collation::TextOrder;
+use bicraft_model::DataType;
 use bicraft_report::query::{self, projection_meta, visual_calc as calc_of};
 use bicraft_report::{FieldRef, Visual};
-use bicraft_vertipaq::CellValue;
 use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
+use super::columns::ColumnRows;
+use super::currency::{self, Kind};
+use super::every::Every;
+use super::general::calculated::{self, Cells, Evaluator, Types};
+use super::general::{self, V};
 use super::store::Key;
-use super::{Ctx, Item, general, matrix, number_order, out_json, show, whole};
+use super::{CellValue as Stored, Ctx, Item, Out, matrix, number_order, show, whole};
+use crate::row_slots::Slots;
+use crate::visual_rows::whole_rows;
+
+#[path = "preview_viscalc_cells.rs"]
+mod cells;
+
+use cells::{Cell, Holds, Level, Members, Words};
 
 /// Most levels of the visual matrix evaluated for navigation (`COLLAPSE`, `EXPAND`…).
 const MAX_LEVELS: usize = 36;
 /// Nesting limit of an evaluated expression.
 const MAX_DEPTH: usize = 96;
-/// Most cells of a densified level of the visual matrix.
+/// Most rows a query's `DENSIFY` makes ([`shape`]); a level of a visual's matrix is densified up to
+/// the rows of a whole result ([`whole_rows`]).
 const MAX_DENSE: usize = 1_000_000;
-/// Most cells one calculation visits. Each walk's partitions are ordered once per level and
-/// running sums kept along them, so the window functions take a few visits per cell: a few
-/// dozen passes over a visual of [`MAX_MATRIX_ROWS`] rows fit; what is still per cell and
-/// window (`LOOKUP`, wide `MIN`/`MAX` windows, nested walks under variables) stops here.
-const MAX_VISITS: usize = 64 * MAX_DENSE;
+/// Most visits one calculation makes per cell of the matrix, one of [`MAX_DENSE`] cells at least.
+/// Each walk's partitions are ordered once per level and running sums kept along them, so the
+/// window functions take a few visits per cell; what is still per cell and window (`LOOKUP`, wide
+/// `MIN`/`MAX` windows, nested walks under variables) stops here.
+const MAX_PASSES: usize = 64;
 /// Widest window summed cell by cell; a wider one (`MOVINGAVERAGE`, an X function or `CALCULATE`
 /// over `WINDOW` or `RANGE`) is the difference of two running sums along its partition.
 const DIRECT_WINDOW: usize = 1024;
-/// Most rows of the visual the visual matrix holds: the rows shown and those past the visual's
-/// row limit, which calculations see too.
-pub(super) const MAX_MATRIX_ROWS: usize = MAX_DENSE;
-/// The key of the data under which the evaluator hands over the visual's rows past its row
-/// limit (removed once the visual matrix holds them).
-pub(super) const REST_ROWS: &str = "visual_calculation_rest_rows";
-
 /// One visual calculation of a visual.
 #[derive(Debug, Clone)]
 pub(super) struct Calc {
@@ -64,6 +71,9 @@ pub(super) struct Calc {
 pub(super) struct Split {
     /// The visual without its calculations (what the evaluator computes).
     pub(super) base: Visual,
+    /// The visual with a measure standing for each calculation ([`stand_in`]): what reads its sort
+    /// and its conditional formats takes them as any other value.
+    pub(super) full: Visual,
     /// Per field of the visual: its position in `base`, `None` for a calculation.
     map: Vec<Option<usize>>,
     calcs: Vec<Calc>,
@@ -75,9 +85,56 @@ pub(super) struct Split {
 }
 
 impl Split {
+    /// The calculations and their numbers, by their place among the fields.
+    fn in_order(&self) -> Vec<(usize, &Calc)> {
+        let mut order: Vec<(usize, &Calc)> = self.calcs.iter().enumerate().collect();
+        order.sort_by_key(|(_, c)| c.at);
+        order
+    }
+
     /// Whether the visual has visual calculations (not only hidden fields).
     pub(super) fn has_calculations(&self) -> bool {
         !self.calcs.is_empty()
+    }
+}
+
+/// The table of the measures that stand for calculations: no model has one of that name.
+const STAND_IN: &str = "\u{1}";
+
+/// The measure that stands for the `k`-th calculation.
+fn stand_in(k: usize) -> FieldRef {
+    FieldRef::Measure {
+        table: STAND_IN.into(),
+        measure: format!("{STAND_IN}{k}"),
+    }
+}
+
+/// Whether `f` stands for a calculation.
+pub(super) fn is_stand_in(f: &FieldRef) -> bool {
+    matches!(f, FieldRef::Measure { table, .. } if table == STAND_IN)
+}
+
+/// `j` with the measure that stands for it in the place of each calculation of `calcs`.
+fn with_stand_ins(j: &mut Value, calcs: &[Calc], depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let named = |o: &Map<String, Value>| {
+        let name = o.get("NativeVisualCalculation")?.get("Name")?.as_str()?;
+        let k = calcs.iter().position(|c| c.name == name)?;
+        crate::visual_props::field_to_json(&stand_in(k), None)
+    };
+    match j {
+        Value::Object(o) => match named(o) {
+            Some(measure) => *j = measure,
+            None => o
+                .values_mut()
+                .for_each(|x| with_stand_ins(x, calcs, depth.saturating_add(1))),
+        },
+        Value::Array(a) => a
+            .iter_mut()
+            .for_each(|x| with_stand_ins(x, calcs, depth.saturating_add(1))),
+        _ => {}
     }
 }
 
@@ -136,8 +193,21 @@ pub(super) fn split(v: &Visual) -> Option<Split> {
         })
         .collect();
     let names = crate::visual_calcs::field_names(v);
+    let mut full = v.clone();
+    if let Some(q) = q {
+        full.visual_extra.insert("query".into(), q);
+    }
+    for (k, c) in calcs.iter().enumerate() {
+        if let Some(b) = full.fields.get_mut(c.at) {
+            b.field = stand_in(k);
+        }
+    }
+    for x in full.visual_extra.values_mut() {
+        with_stand_ins(x, &calcs, 0);
+    }
     Some(Split {
         base,
+        full,
         map,
         calcs,
         names,
@@ -150,162 +220,82 @@ pub(super) fn split(v: &Visual) -> Option<Split> {
 // values
 // ---------------------------------------------------------------------------------------------
 
-/// A value of the visual matrix.
-#[derive(Debug, Clone, PartialEq)]
-enum V {
-    Blank,
-    /// A decimal number, or a whole one below [`whole::FROM`].
-    Num(f64),
-    /// A whole number a double may not hold, as the evaluator's (`general::V`).
-    Whole(i64),
-    Text(String),
-    Bool(bool),
+/// The value written as `j` of a field whose type is `ty`: a date is written as a text, a Currency
+/// value as a number.
+fn read(j: &Value, ty: Option<DataType>) -> V {
+    match j {
+        Value::Null => V::Blank,
+        Value::Bool(b) => V::Bool(*b),
+        Value::Number(n) => match n.as_i64().filter(|n| !whole::is_small(*n)) {
+            Some(n) => V::Whole(n),
+            None => n.as_f64().map_or(V::Blank, |x| number_of(x, ty)),
+        },
+        Value::String(s) => match calculated::written_date(s).filter(|_| ty == Some(DataType::DateTime)) {
+            Some(x) => V::Date(x),
+            None => V::Text(s.clone()),
+        },
+        other => V::Text(other.to_string()),
+    }
 }
 
-impl V {
-    fn of(j: &Value) -> V {
-        match j {
-            Value::Null => V::Blank,
-            Value::Bool(b) => V::Bool(*b),
-            Value::Number(n) => match n.as_i64().filter(|n| !whole::is_small(*n)) {
-                Some(n) => V::Whole(n),
-                None => n.as_f64().map_or(V::Blank, V::Num),
-            },
-            Value::String(s) => V::Text(s.clone()),
-            other => V::Text(other.to_string()),
-        }
+/// The number `x` of a field whose type is `ty`: evaluated, a Currency value is given as a number.
+fn number_of(x: f64, ty: Option<DataType>) -> V {
+    match currency::from_f64(x).filter(|_| ty == Some(DataType::Decimal)) {
+        Some(n) => V::Cur(n),
+        // (a number is written without the sign of a zero)
+        None => V::Num(x + 0.0),
     }
+}
 
-    fn json(&self) -> Value {
-        match self {
-            V::Blank => Value::Null,
-            V::Num(x) if x.is_finite() => json!(x),
-            V::Num(_) => Value::Null,
-            V::Whole(n) => json!(n),
-            V::Text(s) => json!(s),
-            V::Bool(b) => json!(b),
-        }
+/// The value of a cell evaluated, of a field whose type is `ty`.
+fn of_out(o: &Out, ty: Option<DataType>) -> V {
+    match o {
+        Out::Num(x) | Out::Cell(Stored::Real(x)) if x.is_finite() => number_of(*x, ty),
+        Out::Blank | Out::Wrong(_) | Out::Num(_) | Out::Cell(Stored::Real(_)) => V::Blank,
+        Out::Cell(c) => V::of_cell(c),
     }
+}
 
-    fn num(&self) -> Option<f64> {
-        match self {
-            V::Num(x) => Some(*x),
-            V::Whole(n) => Some(*n as f64),
-            V::Bool(b) => Some(f64::from(u8::from(*b))),
-            V::Text(s) => s.trim().parse().ok(),
-            V::Blank => None,
-        }
+/// `v`, shown: a number that is not finite is blank.
+fn shown(v: V) -> Out {
+    match v {
+        V::Num(x) if !x.is_finite() => Out::Blank,
+        v => v.out(),
     }
+}
 
-    /// The whole number it is, or may be: a small one may be a decimal number without a fraction.
-    fn as_whole(&self) -> Option<i64> {
-        match self {
-            V::Whole(n) => Some(*n),
-            V::Num(x) => whole::of_f64(*x),
-            V::Bool(b) => Some(i64::from(*b)),
-            V::Text(_) | V::Blank => None,
-        }
+/// The number `v` is, or that its text writes (a date too); `None` for a blank and for another text.
+fn double(v: &V) -> Option<f64> {
+    general::num(v).ok().flatten()
+}
+
+/// The place among numbers of a number or a date.
+fn place_of(v: &V) -> Option<whole::Place> {
+    match v {
+        V::Num(x) | V::Date(x) => Some(whole::place_f64(*x)),
+        V::Whole(n) => Some(whole::place(*n)),
+        V::Cur(n) => Some(currency::place(*n)),
+        V::Blank | V::Text(_) | V::Bool(_) => None,
     }
+}
 
-    /// The evaluator's number it is, for its rules on whole numbers.
-    fn wide(&self) -> general::V {
-        match self {
-            V::Whole(n) => general::V::Whole(*n),
-            V::Bool(b) => general::V::Bool(*b),
-            v => v.num().map_or(general::V::Blank, general::V::Num),
-        }
-    }
-
-    fn truthy(&self) -> Result<bool, Fail> {
-        match self {
-            V::Blank => Ok(false),
-            V::Bool(b) => Ok(*b),
-            V::Num(x) => Ok(*x != 0.0),
-            V::Whole(n) => Ok(*n != 0),
-            V::Text(s) => match s.to_ascii_lowercase().as_str() {
-                "true" => Ok(true),
-                "false" => Ok(false),
-                _ => Err(Fail::Error(format!("cannot convert \"{s}\" to true/false"))),
-            },
-        }
-    }
-
-    fn text(&self) -> String {
-        match self {
-            V::Blank => String::new(),
-            V::Num(x) => {
-                if x.fract() == 0.0 && x.abs() < 1e15 {
-                    format!("{x:.0}")
-                } else {
-                    x.to_string()
-                }
-            }
-            V::Whole(n) => n.to_string(),
-            V::Text(s) => s.clone(),
-            V::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        }
-    }
-
-    /// The key of a member of an axis: a text as its column stores it (en-US: ASCII case only, so
-    /// `Ωmega` and `ωmega` are two members, as `ILIK` and `ilik` are in tr-TR).
-    fn key(&self, texts: &TextStorage) -> Option<Key> {
-        match self {
-            V::Blank => None,
-            V::Num(x) => Key::of(&CellValue::Real(*x)),
-            V::Whole(n) => Key::of(&CellValue::Int(*n)),
-            V::Text(s) => Some(Key::Related(texts.equivalence_key(s))),
-            V::Bool(b) => Some(Key::Bool(*b)),
+/// The evaluator's failure in a calculation's cell.
+impl From<super::Fail> for Fail {
+    #[cold]
+    fn from(e: super::Fail) -> Fail {
+        match e {
+            super::Fail::Unsupported(why) => Fail::Unsupported(why),
+            super::Fail::Miss(super::Miss::Error(why) | super::Miss::Unavailable(why)) => Fail::Error(why),
+            super::Fail::Dax(e) => Fail::Error(e.why),
         }
     }
 }
 
-// What numbers a double may not hold need, kept out of `eval` and `call`, which call themselves.
-
-/// `f`, the evaluator's arithmetic on [`V::wide`] numbers.
-#[cold]
-#[inline(never)]
-fn large(f: impl FnOnce() -> Result<general::V, super::Fail>) -> Result<V, Fail> {
-    match f() {
-        Ok(general::V::Num(x)) => Ok(V::Num(x)),
-        Ok(general::V::Whole(n)) => Ok(V::Whole(n)),
-        Ok(general::V::Bool(b)) => Ok(V::Bool(b)),
-        Ok(general::V::Blank) => Ok(V::Blank),
-        _ => Err(Fail::Error("a number out of range".into())),
-    }
-}
-
-/// The number literal `text`, whose double is `x`.
+/// The number literal `text`.
 #[cold]
 #[inline(never)]
 fn large_literal(text: &str, x: f64) -> V {
-    match text.parse::<i64>() {
-        Ok(n) if !whole::is_small(n) => V::Whole(n),
-        _ => V::Num(x),
-    }
-}
-
-/// `MOD(a, b)` of whole numbers (`is` as in [`binary`]), of the sign of `b`; `None`: decimal ones,
-/// or `b` is 0.
-#[cold]
-#[inline(never)]
-fn large_mod(a: &V, b: &V, is: impl FnMut(bool) -> Option<bool>) -> Option<V> {
-    let (n, m) = (i128::from(a.as_whole()?), i128::from(b.as_whole()?));
-    if !general::whole_operands(&a.wide(), &b.wide(), is) {
-        return None;
-    }
-    let r = n.checked_rem(m)?;
-    let r = if r != 0 && (r < 0) != (m < 0) {
-        r.checked_add(m)?
-    } else {
-        r
-    };
-    // (less than a divisor of 64 bits)
-    let r = i64::try_from(r).ok()?;
-    Some(if whole::is_small(r) {
-        V::Num(r as f64)
-    } else {
-        V::Whole(r)
-    })
+    V::literal(text).unwrap_or(V::Num(x))
 }
 
 /// Why a calculation (or one cell of it) has no value.
@@ -330,11 +320,7 @@ fn cmp_v(lang: TextOrder, a: &V, b: &V, blanks: Blanks) -> Ordering {
             let blank_first = match blanks {
                 Blanks::First => true,
                 Blanks::Last => false,
-                Blanks::Default => match other {
-                    V::Num(x) => *x >= 0.0,
-                    V::Whole(n) => *n >= 0,
-                    _ => true,
-                },
+                Blanks::Default => place_of(other).is_none_or(|p| p.0 >= 0.0),
             };
             let o = if blank_first {
                 Ordering::Less
@@ -343,13 +329,12 @@ fn cmp_v(lang: TextOrder, a: &V, b: &V, blanks: Blanks) -> Ordering {
             };
             if matches!(a, V::Blank) { o } else { o.reverse() }
         }
-        (V::Num(x), V::Num(y)) => number_order(*x, *y),
-        (V::Whole(x), V::Whole(y)) => x.cmp(y),
-        (V::Whole(x), V::Num(y)) => order_places(whole::place(*x), whole::place_f64(*y)),
-        (V::Num(x), V::Whole(y)) => order_places(whole::place_f64(*x), whole::place(*y)),
         (V::Text(x), V::Text(y)) => lang.compare(x, y),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
-        (x, y) => rank(x).cmp(&rank(y)),
+        (x, y) => match (place_of(x), place_of(y)) {
+            (Some(p), Some(q)) => order_places(p, q),
+            _ => rank(x).cmp(&rank(y)),
+        },
     }
 }
 
@@ -360,7 +345,7 @@ fn order_places(a: whole::Place, b: whole::Place) -> Ordering {
 fn rank(v: &V) -> u8 {
     match v {
         V::Blank => 0,
-        V::Num(_) | V::Whole(_) => 1,
+        V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_) => 1,
         V::Text(_) => 2,
         V::Bool(_) => 3,
     }
@@ -371,27 +356,35 @@ fn rank(v: &V) -> u8 {
 struct Sum {
     x: f64,
     exact: i128,
-    /// How many numbers it adds, how many of them are surely decimal, and how many surely whole
-    /// ([`V::Whole`]).
+    /// How many values it has (blanks are none), how many of them are surely decimal numbers, and
+    /// how many surely whole ([`V::Whole`]).
     n: u32,
     decimal: u32,
     whole: u32,
+    /// Its Currency values: their sum in 1/10 000 units, and how many they are.
+    currency: i128,
+    currencies: u32,
     /// Its numbers add up within what a double holds: `exact` is not kept.
     held: bool,
+    /// Among its values, a text that is no number, and a truth value.
+    texts: bool,
+    truths: bool,
+    /// Its numbers are not past these two, when that is known.
+    ends: Option<(f64, f64)>,
 }
 
 impl Sum {
-    /// The sum `x` of `n` numbers, which a double holds.
-    fn held(x: f64, n: usize) -> Sum {
+    /// The sum `x` of `n` values, which a double holds.
+    fn held(x: f64, n: u32) -> Sum {
         Sum {
             x,
-            n: u32::try_from(n).unwrap_or(u32::MAX),
+            n,
             held: true,
             ..Sum::default()
         }
     }
 
-    /// Adds `v` when it is a number.
+    /// Adds `v` unless it is blank.
     #[inline]
     fn add(&mut self, v: &V) {
         let (x, n) = match v {
@@ -401,12 +394,24 @@ impl Sum {
                 (*x, (n as f64 == *x && !whole::is_past(*x)).then_some(n))
             }
             V::Blank => return,
-            v => match v.num() {
-                Some(x) => (x, v.as_whole()),
-                None => return,
+            v => match double(v) {
+                Some(x) => {
+                    self.truths |= matches!(v, V::Bool(_));
+                    if let V::Cur(n) = v {
+                        self.currency = self.currency.saturating_add(i128::from(*n));
+                        self.currencies = self.currencies.saturating_add(1);
+                    }
+                    (x, v.as_whole())
+                }
+                None => {
+                    self.texts = true;
+                    self.n = self.n.saturating_add(1);
+                    return;
+                }
             },
         };
         self.x += x;
+        self.ends = Some(ends_with(self.ends, x));
         self.n = self.n.saturating_add(1);
         match n {
             Some(n) => self.exact = self.exact.saturating_add(i128::from(n)),
@@ -425,7 +430,9 @@ impl Sum {
             n: self.n.saturating_sub(first.n),
             decimal: self.decimal.saturating_sub(first.decimal),
             whole: self.whole.saturating_sub(first.whole),
-            held: self.held,
+            currency: self.currency.saturating_sub(first.currency),
+            currencies: self.currencies.saturating_sub(first.currencies),
+            ..*self
         }
     }
 
@@ -439,27 +446,61 @@ impl Sum {
         (past && self.decimal == 0 && (self.whole > 0 || is() == Some(true))).then_some(self.exact)
     }
 
-    /// `SUM`: blank over no number.
-    fn total(&self, is: impl FnOnce() -> Option<bool>) -> V {
-        if self.n == 0 {
-            return V::Blank;
-        }
-        match self.past(is) {
-            None => V::Num(self.x),
-            Some(n) => match i64::try_from(n) {
-                Ok(n) if !whole::is_small(n) => V::Whole(n),
-                _ => V::Num(n as f64),
-            },
-        }
+    /// Whether every value is a Currency one: their sum is one too.
+    fn is_currency(&self) -> bool {
+        self.n > 0 && self.currencies == self.n
     }
 
-    /// `AVERAGE`: blank over no number.
-    fn average(&self, is: impl FnOnce() -> Option<bool>) -> V {
+    /// `SUM`: blank over no value.
+    fn total(&self, is: impl FnOnce() -> Option<bool>) -> Result<V, Fail> {
+        self.only_numbers()?;
         if self.n == 0 {
-            return V::Blank;
+            return Ok(V::Blank);
         }
-        V::Num(self.past(is).map_or(self.x, |n| n as f64) / f64::from(self.n))
+        if self.is_currency() {
+            return of_units(i64::try_from(self.currency).ok());
+        }
+        Ok(self.past(is).map_or(V::Num(self.x), V::whole_result))
     }
+
+    /// `AVERAGE`: blank over no value.
+    fn average(&self, is: impl FnOnce() -> Option<bool>) -> Result<V, Fail> {
+        self.only_numbers()?;
+        if self.n == 0 {
+            return Ok(V::Blank);
+        }
+        if self.is_currency() {
+            return of_units(currency::div_round(self.currency, i128::from(self.n)));
+        }
+        let mean = self.past(is).map_or(self.x, |n| n as f64) / f64::from(self.n);
+        // (a third of three times 0.1 is more than 0.1)
+        Ok(V::Num(match self.ends {
+            Some((least, _)) if mean.is_finite() && mean < least => least,
+            Some((_, most)) if mean.is_finite() && mean > most => most,
+            _ => mean,
+        }))
+    }
+
+    /// Refuses to add texts up.
+    fn only_numbers(&self) -> Result<(), Fail> {
+        if self.texts {
+            return Err(Fail::Error("cannot add up texts that are no numbers".into()));
+        }
+        Ok(())
+    }
+}
+
+/// The least and the most of numbers whose own are `ends`, and of `x`.
+#[inline]
+fn ends_with(ends: Option<(f64, f64)>, x: f64) -> (f64, f64) {
+    ends.map_or((x, x), |(least, most)| (least.min(x), most.max(x)))
+}
+
+/// The Currency value of `units`; `None`: past what one holds.
+fn of_units(units: Option<i64>) -> Result<V, Fail> {
+    units
+        .map(V::Cur)
+        .ok_or_else(|| Fail::Error("a Currency value out of its range".into()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -486,14 +527,8 @@ enum Blanks {
 /// `LOOKUPWITHTOTALS` reach the levels across them.
 type Lv = (usize, usize, usize);
 
-/// The [`V::key`]s of a cell's members.
+/// The [`V::stored_key`]s of a cell's members.
 type MemberKey = Vec<Option<Key>>;
-
-#[derive(Debug, Clone, Default)]
-struct Level {
-    rows: Vec<Vec<V>>,
-    index: HashMap<MemberKey, usize>,
-}
 
 /// The visual matrix: the fields' positions on each axis and the levels' cells (one row of
 /// every field per cell).
@@ -514,12 +549,14 @@ struct Matrix {
     one_row_level: bool,
     /// Per field: the names it is referred to by.
     names: Vec<Vec<String>>,
-    /// Per field: whether its values are whole numbers, by its type (`None`: not known).
-    whole: Vec<Option<bool>>,
+    /// Per field: the type of its values (`None`: not known).
+    types: Vec<Option<DataType>>,
     levels: HashMap<Lv, Level>,
+    /// The texts of the levels' cells.
+    words: Words,
     /// Per grouping field whose model column has a sort-by column: the sort-by value of each of
-    /// its values (by [`V::key`]); the axes are ordered by it.
-    sort_keys: HashMap<usize, HashMap<Option<Key>, V>>,
+    /// its members ([`Words::member`]); the axes are ordered by it.
+    sort_keys: HashMap<usize, HashMap<u64, Cell>>,
     /// The visual's own sort by its grouping fields (field, descending), in sort order: a walk
     /// without `ORDERBY` follows it (Power BI Desktop 2.160.1233.0; a sort by a measure is not
     /// here and leaves the walks in the axis order).
@@ -566,13 +603,13 @@ impl Matrix {
     }
 
     /// Field `f` of cell (`lv`, `row`) as the axis orders it: its sort-by value when it has one.
-    fn sorted(&self, lv: Lv, row: usize, f: usize) -> V {
-        let v = self.cell(lv, row, f);
+    fn sorted(&self, lv: Lv, row: usize, f: usize) -> Cell {
+        let c = self.held(lv, row, f);
         self.sort_keys
             .get(&f)
-            .and_then(|m| m.get(&v.key(&self.texts)))
-            .cloned()
-            .unwrap_or(v)
+            .and_then(|m| m.get(&self.words.member(c)))
+            .copied()
+            .unwrap_or(c)
     }
 
     fn kept(&self, lv: Lv) -> Vec<usize> {
@@ -601,43 +638,106 @@ impl Matrix {
         self.members(&self.kept(lv), row)
     }
 
-    /// The [`V::key`] of each of `fields` in `row`.
+    /// The [`V::stored_key`] of each of `fields` in `row`.
     fn members(&self, fields: &[usize], row: &[V]) -> MemberKey {
         fields
             .iter()
-            .map(|f| row.get(*f).and_then(|v| v.key(&self.texts)))
+            .map(|f| row.get(*f).and_then(|v| v.stored_key(&self.texts)))
             .collect()
     }
 
-    fn add(&mut self, lv: Lv, rows: Vec<Vec<V>>) {
+    /// Adds level `lv` of `rows`, unless it is there: the place of each row.
+    fn add(&mut self, lv: Lv, rows: Vec<Vec<V>>) -> Option<Vec<u32>> {
         if self.levels.contains_key(&lv) {
-            return;
+            return None;
         }
-        let mut level = Level::default();
-        for r in rows {
-            let k = self.key(lv, &r);
-            if !level.index.contains_key(&k) {
-                level.index.insert(k, level.rows.len());
-                level.rows.push(r);
+        self.levels.insert(lv, Level::default());
+        Some(rows.iter().map(|r| place(self.put(lv, r).0)).collect())
+    }
+
+    /// Adds `row` to level `lv` unless a row has its members there: the place of that one or of
+    /// `row`, and whether it was added.
+    fn put(&mut self, lv: Lv, row: &[V]) -> (usize, bool) {
+        let kept = self.kept(lv);
+        let row: Vec<Cell> = row.iter().map(|v| self.words.cell(v)).collect();
+        self.words.classify(&self.texts);
+        let level = self.levels.entry(lv).or_default();
+        level.add(&self.words, &kept, &row)
+    }
+
+    /// Adds level `lv` of the rows kept as columns `rows`, unless it is there: column `c` of
+    /// `columns` is the field of the matrix it gives, whose `width` fields the others leave blank.
+    /// The place of each row, when two of them are one.
+    fn add_every(
+        &mut self,
+        lv: Lv,
+        rows: &ColumnRows,
+        columns: &[(usize, usize)],
+        width: usize,
+    ) -> Option<Vec<u32>> {
+        if self.levels.contains_key(&lv) {
+            return None;
+        }
+        let mut level = Level::blank(rows.len(), width);
+        for (c, field) in columns {
+            let ty = self.types.get(*field).copied().flatten();
+            rows.each(
+                *c,
+                |o| self.words.cell(&of_out(&o, ty)),
+                |r, cell| level.set(r, *field, cell),
+            );
+        }
+        self.words.classify(&self.texts);
+        let places = level.settle(&self.words, &self.kept(lv), rows.len());
+        // (a measure whose type cannot be told, by the dates it gives)
+        for (_, field) in columns {
+            if let Some(ty @ None) = self.types.get_mut(*field)
+                && (0..level.len()).any(|r| self.words.holds(level.cell(r, *field)) == Holds::Date)
+            {
+                *ty = Some(DataType::DateTime);
             }
         }
         self.levels.insert(lv, level);
+        places
+    }
+
+    fn held(&self, lv: Lv, row: usize, field: usize) -> Cell {
+        self.levels.get(&lv).map_or(Cell::BLANK, |l| l.cell(row, field))
+    }
+
+    /// The type the data gives column `field`, by what its cells hold (blanks may be of any).
+    fn data_type(&self, field: usize) -> &'static str {
+        let mut met: Option<Holds> = None;
+        for level in self.levels.values() {
+            for r in 0..level.len() {
+                let holds = self.words.holds(level.cell(r, field));
+                match met {
+                    _ if holds == Holds::Nothing => {}
+                    None => met = Some(holds),
+                    Some(m) if m != holds => return "string",
+                    Some(_) => {}
+                }
+            }
+        }
+        match met {
+            None | Some(Holds::Nothing | Holds::Number) => "double",
+            Some(Holds::Truth) => "boolean",
+            Some(Holds::Date) => "dateTime",
+            Some(Holds::Text) => "string",
+        }
     }
 
     fn cell(&self, lv: Lv, row: usize, field: usize) -> V {
-        self.levels
-            .get(&lv)
-            .and_then(|l| l.rows.get(row))
-            .and_then(|r| r.get(field))
-            .cloned()
-            .unwrap_or(V::Blank)
+        self.words.value(self.held(lv, row, field))
     }
 
-    fn row(&self, lv: Lv, row: usize) -> &[V] {
-        self.levels
-            .get(&lv)
-            .and_then(|l| l.rows.get(row))
-            .map_or(&[], Vec::as_slice)
+    fn row(&self, lv: Lv, row: usize) -> &[Cell] {
+        self.levels.get(&lv).map_or(&[], |l| l.row(row))
+    }
+
+    /// The row of level `lv` whose members are those of `row`, whose texts are the matrix's.
+    fn locate(&self, lv: Lv, row: &[Cell]) -> Option<usize> {
+        self.levels.get(&lv)?.find(&self.words, &self.kept(lv), row)
     }
 
     /// How many levels axis `ax` has below its total.
@@ -668,6 +768,17 @@ impl Matrix {
             .position(|n| n.iter().any(|x| x.eq_ignore_ascii_case(name)))
     }
 
+    /// Every name of a field, as [`Matrix::field`] finds them, with the type of its values.
+    fn typed_names(&self) -> Vec<(String, Option<DataType>)> {
+        let typed = self
+            .names
+            .iter()
+            .zip(self.types.iter().chain(std::iter::repeat(&None)));
+        typed
+            .flat_map(|(names, ty)| names.iter().map(|n| (n.clone(), *ty)))
+            .collect()
+    }
+
     /// The axis and level (0-based) of grouping field `f` (a small multiple's on `ROWPAGES`).
     fn axis_of(&self, f: usize) -> Option<(Ax, usize)> {
         if let Some(given) = &self.given {
@@ -687,8 +798,7 @@ impl Matrix {
 
     /// The cell of level `to` that holds cell (`lv`, `row`) (`to` keeps fewer fields).
     fn ancestor(&self, lv: Lv, row: usize, to: Lv) -> Option<usize> {
-        let k = self.key(to, self.row(lv, row));
-        self.levels.get(&to)?.index.get(&k).copied()
+        self.locate(to, self.row(lv, row))
     }
 }
 
@@ -696,9 +806,9 @@ impl Matrix {
 /// `DENSIFY`): every member of the row axis (with its small multiple) meets every member of the
 /// column axis, the cells without data blank, so a walk along an axis passes them
 /// (`FIRST([x], ROWS)` in a column whose first row has no data is blank). The cells added are
-/// evaluated like the others and not shown. False when a level would exceed [`MAX_DENSE`] cells
-/// (then nothing is added).
-fn densify(m: &mut Matrix) -> bool {
+/// evaluated like the others and not shown. False when a level would exceed `most` cells (then
+/// nothing is added).
+fn densify(m: &mut Matrix, most: usize) -> bool {
     let mut lvs: Vec<Lv> = m
         .levels
         .keys()
@@ -706,10 +816,9 @@ fn densify(m: &mut Matrix) -> bool {
         .filter(|lv| lv.0 > 0 && lv.1 > 0)
         .collect();
     lvs.sort_unstable();
-    let mut added: Vec<(Lv, Vec<Vec<V>>)> = Vec::new();
+    let mut added: Vec<(Lv, Vec<Cell>)> = Vec::new();
     for lv in lvs {
         let Some(level) = m.levels.get(&lv) else { continue };
-        let width = level.rows.first().map_or(0, Vec::len);
         let row_fields: Vec<usize> = m
             .fields_at(Ax::Pages, lv.2)
             .iter()
@@ -717,49 +826,50 @@ fn densify(m: &mut Matrix) -> bool {
             .copied()
             .collect();
         let col_fields: Vec<usize> = m.fields_at(Ax::Cols, lv.1).to_vec();
-        let mut row_members: Vec<Vec<V>> = Vec::new();
-        let mut col_members: Vec<Vec<V>> = Vec::new();
-        let mut seen_r = HashSet::new();
-        let mut seen_c = HashSet::new();
-        for r in &level.rows {
-            let pick = |fs: &[usize]| -> Vec<V> {
-                fs.iter()
-                    .map(|f| r.get(*f).cloned().unwrap_or(V::Blank))
-                    .collect()
+        // the first row of each member of each axis
+        let members = |fields: &[usize]| -> Vec<usize> {
+            let of = |r: u32| Members {
+                words: &m.words,
+                row: level.row(r as usize),
+                fields,
             };
-            let (a, b) = (pick(&row_fields), pick(&col_fields));
-            if seen_r.insert(m.members(&row_fields, r)) {
-                row_members.push(a);
-            }
-            if seen_c.insert(m.members(&col_fields, r)) {
-                col_members.push(b);
-            }
-        }
-        if row_members.len().saturating_mul(col_members.len()) > MAX_DENSE {
+            let mut seen = Slots::default();
+            (0..u32::try_from(level.len()).unwrap_or(u32::MAX))
+                .filter(|r| seen.find_or_add(&of(*r), *r, of) == *r)
+                .map(|r| r as usize)
+                .collect()
+        };
+        let (row_members, col_members) = (members(&row_fields), members(&col_fields));
+        if row_members.len().saturating_mul(col_members.len()) > most {
             return false;
         }
+        let kept = m.kept(lv);
+        let width = level.row(0).len();
         let mut rows = Vec::new();
+        let mut r = vec![Cell::BLANK; width];
         for a in &row_members {
             for b in &col_members {
-                let mut r = vec![V::Blank; width];
-                for (f, x) in row_fields.iter().zip(a).chain(col_fields.iter().zip(b)) {
+                for (f, from) in row_fields
+                    .iter()
+                    .map(|f| (f, a))
+                    .chain(col_fields.iter().map(|f| (f, b)))
+                {
                     if let Some(slot) = r.get_mut(*f) {
-                        *slot = x.clone();
+                        *slot = level.cell(*from, *f);
                     }
                 }
-                if !level.index.contains_key(&m.key(lv, &r)) {
-                    rows.push(r);
+                if level.find(&m.words, &kept, &r).is_none() {
+                    rows.extend_from_slice(&r);
                 }
             }
         }
         added.push((lv, rows));
     }
     for (lv, rows) in added {
-        let keys: Vec<MemberKey> = rows.iter().map(|r| m.key(lv, r)).collect();
+        let kept = m.kept(lv);
         if let Some(level) = m.levels.get_mut(&lv) {
-            for (r, k) in rows.into_iter().zip(keys) {
-                level.index.insert(k, level.rows.len());
-                level.rows.push(r);
+            for r in rows.chunks(level.row(0).len().max(1)) {
+                level.add(&m.words, &kept, r);
             }
         }
     }
@@ -846,18 +956,18 @@ enum OrderKey<'e> {
 /// on the ordering keys and how many positions up to it start a new key (computed once).
 #[derive(Debug)]
 struct Part {
-    cells: Vec<usize>,
-    tie_first: Vec<usize>,
-    breaks: Vec<usize>,
+    cells: Vec<u32>,
+    tie_first: Vec<u32>,
+    breaks: Vec<u32>,
 }
 
 /// A walk's partitions over one level: per cell its partition and its position there, per
 /// partition its cells (in level order) and, once ordered, the [`Part`].
 #[derive(Debug, Default)]
 struct Parts {
-    of: Vec<usize>,
-    pos: Vec<usize>,
-    members: Vec<Vec<usize>>,
+    of: Vec<u32>,
+    pos: Vec<u32>,
+    members: Vec<Vec<u32>>,
     sorted: Vec<Option<Rc<Part>>>,
 }
 
@@ -871,38 +981,41 @@ struct Walked {
 }
 
 impl Walked {
-    fn cells(&self) -> &[usize] {
+    fn cells(&self) -> &[u32] {
         &self.part.cells
     }
 
     fn cell(&self, i: usize) -> Option<usize> {
-        self.part.cells.get(i).copied()
+        self.part.cells.get(i).map(|c| *c as usize)
     }
 }
 
 /// The numbers of an expression along a cached partition, as far as they were needed: each
-/// position's number, and the running sum and count of numbers through it.
+/// position's number, and the running sum and count of values (not blank) through it.
 #[derive(Debug, Default)]
 struct Running {
     vals: Vec<Option<f64>>,
     run: Vec<f64>,
-    cnt: Vec<usize>,
+    cnt: Vec<u32>,
+    /// The positions of texts that are no numbers, and of truth values, ascending.
+    texts: Vec<usize>,
+    truths: Vec<usize>,
     /// The sum of the numbers' magnitudes.
     size: f64,
-    /// The running sums with their exact value, from when a double may not hold one: most
-    /// partitions never need them.
+    /// The running sums with their exact value, from the first Currency value or from when a double
+    /// may not hold one: most partitions never need them.
     exact: Option<Vec<Sum>>,
 }
 
 impl Running {
     fn push(&mut self, v: &V) {
-        let x = v.num();
+        let x = double(v);
         let (run, cnt) = (
             self.run.last().copied().unwrap_or(0.0),
             self.cnt.last().copied().unwrap_or(0),
         );
         self.size += x.map_or(0.0, f64::abs);
-        if self.exact.is_none() && whole::is_past(self.size) {
+        if self.exact.is_none() && (whole::is_past(self.size) || matches!(v, V::Cur(_))) {
             self.exact = Some(self.sums());
         }
         if let Some(exact) = &mut self.exact {
@@ -910,22 +1023,50 @@ impl Running {
             sum.add(v);
             exact.push(sum);
         }
+        match (v, x) {
+            (V::Bool(_), _) => self.truths.push(self.vals.len()),
+            (V::Text(_), None) => self.texts.push(self.vals.len()),
+            _ => {}
+        }
         self.vals.push(x);
         self.run.push(x.map_or(run, |x| run + x));
-        self.cnt.push(cnt.saturating_add(usize::from(x.is_some())));
+        self.cnt.push(cnt.saturating_add(u32::from(*v != V::Blank)));
     }
 
-    /// The exact running sums of the numbers so far, none of them a [`V::Whole`].
+    /// The exact running sums of the numbers so far, none of them a [`V::Whole`] or a Currency value.
     #[cold]
     fn sums(&self) -> Vec<Sum> {
         let mut sum = Sum::default();
-        let with = |x: &Option<f64>| {
+        let with = |(x, n): (&Option<f64>, &u32)| {
             if let Some(x) = x {
                 sum.add(&V::Num(*x));
             }
+            sum.n = *n;
             sum
         };
-        self.vals.iter().map(with).collect()
+        self.vals.iter().zip(&self.cnt).map(with).collect()
+    }
+
+    /// The sum of positions `lo..hi` (not empty, all of them known): that through the last without
+    /// that before the first, or number by number when they are few or one is not finite.
+    fn between(&self, lo: usize, hi: usize) -> Sum {
+        let numbers = || self.vals.get(lo..hi).into_iter().flatten().flatten();
+        let few = hi.saturating_sub(lo) <= DIRECT_WINDOW;
+        let mut sum = self.at(hi.saturating_sub(1));
+        if let Some(before) = lo.checked_sub(1) {
+            let through = sum.x;
+            sum = sum.after(&self.at(before));
+            if few || !through.is_finite() {
+                sum.x = numbers().sum();
+            }
+        }
+        if few {
+            sum.ends = numbers().fold(None, |ends, x| Some(ends_with(ends, *x)));
+        }
+        let any = |at: &[usize]| at.get(at.partition_point(|i| *i < lo)).is_some_and(|i| *i < hi);
+        sum.texts = any(&self.texts);
+        sum.truths = any(&self.truths);
+        sum
     }
 
     /// The sum through position `i`.
@@ -958,27 +1099,21 @@ enum Reset {
 
 struct Eval<'m> {
     m: &'m Matrix,
+    evaluator: &'m mut dyn Evaluator,
+    types: &'m Types,
+    /// The calls the evaluator computes, by the address of their arguments ([`Asked`]).
+    asked: HashMap<usize, Rc<Asked>>,
     visits: usize,
+    /// Most of them.
+    most: usize,
     /// The walks' partitions, by (level, call site).
     walk_ids: HashMap<(Lv, (usize, usize)), usize>,
     parts: Vec<Parts>,
     /// Running sums along cached partitions, by (walk, partition, expression's address); kept
     /// only for expressions evaluated without variables.
     sums: HashMap<(usize, usize, usize), Running>,
-    /// Per (level, deeper level): the cells of the deeper level under each cell's key.
-    children: HashMap<(Lv, Lv), HashMap<MemberKey, Vec<usize>>>,
-    /// Whether each variable of the calculation (lower case) holds whole numbers, by its type; a
-    /// name defined twice with two types is not known.
-    vars: HashMap<String, Option<bool>>,
-}
-
-fn number(e: &Expr) -> Option<f64> {
-    match e {
-        Expr::Number { text, .. } => text.parse().ok(),
-        Expr::Unary { op, operand, .. } if op == "-" => number(operand).map(|x| -x),
-        Expr::Unary { op, operand, .. } if op == "+" => number(operand),
-        _ => None,
-    }
+    /// Per (level, deeper level): the cells of the deeper level under each cell.
+    children: HashMap<(Lv, Lv), HashMap<usize, Vec<usize>>>,
 }
 
 fn name_of(e: &Expr) -> Option<String> {
@@ -1011,124 +1146,22 @@ fn arg(args: &[Option<Expr>], i: usize) -> Option<&Expr> {
     args.get(i).and_then(Option::as_ref)
 }
 
-/// Whether the values of `e` over `m` are whole numbers, by its type (a condition counts as one,
-/// as in arithmetic); `None`: its type is not known.
-fn is_whole(m: &Matrix, vars: &HashMap<String, Option<bool>>, e: &Expr, depth: usize) -> Option<bool> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    let of = |e: &Expr| is_whole(m, vars, e, depth.saturating_add(1));
-    // whole when each is; one that is not decides
-    let all = |es: &mut dyn Iterator<Item = &Expr>| {
-        let mut known = None;
-        for e in es {
-            match of(e) {
-                Some(true) => known = Some(true),
-                other => return other,
-            }
-        }
-        known
-    };
-    // one of several results: of one type, or not known, as for the evaluator
-    let one = |mut es: &mut dyn Iterator<Item = &Expr>| {
-        let first = es.next().and_then(of);
-        first.filter(|_| Iterator::all(&mut es, |e| of(e) == first))
-    };
-    match e {
-        Expr::Number { text, .. } => Some(text.bytes().all(|b| b.is_ascii_digit())),
-        Expr::Bool { .. } => Some(true),
-        Expr::Str { .. } => Some(false),
-        Expr::Name { name, .. } => vars.get(&name.to_lowercase()).copied().flatten(),
-        Expr::Column {
-            table: None, name, ..
-        } => m.field(name).and_then(|f| m.whole.get(f)).copied().flatten(),
-        Expr::Unary { op, .. } if op.eq_ignore_ascii_case("NOT") => Some(true),
-        Expr::Unary { operand, .. } => of(operand),
-        Expr::Binary { op, lhs, rhs, .. } => match op.as_str() {
-            "+" | "-" | "*" => all(&mut [&**lhs, &**rhs].into_iter()),
-            "/" | "^" | "&" => Some(false),
-            _ => Some(true),
-        },
-        Expr::Chain { ops, .. } if ops.contains(&"/") => Some(false),
-        Expr::Chain { operands, .. } => all(&mut operands.iter()),
-        Expr::Var { body, .. } => of(body),
-        Expr::Call { name, args, .. } => {
-            let nth = |i: usize| arg(args, i).and_then(of);
-            match name.to_ascii_uppercase().as_str() {
-                "COUNT" | "COUNTA" | "COUNTX" | "COUNTAX" | "COUNTBLANK" | "COUNTROWS" | "DISTINCTCOUNT"
-                | "RANK" | "ROWNUMBER" | "INT" | "SIGN" | "ISBLANK" | "ISATLEVEL" | "TRUE" | "FALSE"
-                | "NOT" | "AND" | "OR" => Some(true),
-                "MIN" | "MAX" | "MOD" => all(&mut args.iter().flatten()),
-                "SUM" | "ABS" | "ROUND" | "CALCULATE" | "COALESCE" | "RUNNINGSUM" | "FIRST" | "LAST"
-                | "PREVIOUS" | "NEXT" | "COLLAPSE" | "COLLAPSEALL" | "EXPAND" | "EXPANDALL" | "LOOKUP"
-                | "LOOKUPWITHTOTALS" => nth(0),
-                "SUMX" | "MINX" | "MAXX" => nth(1),
-                "IF" | "IF.EAGER" => one(&mut args.iter().skip(1).flatten()),
-                "SWITCH" => {
-                    // a value, then pairs of a case and its result, and the last alone: the others'
-                    let n = args.len();
-                    let result = |i: usize| i > 1 && (i.is_multiple_of(2) || i.saturating_add(1) == n);
-                    one(&mut args
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| result(*i))
-                        .filter_map(|(_, a)| a.as_ref()))
-                }
-                "AVERAGE" | "AVERAGEX" | "MOVINGAVERAGE" | "DIVIDE" | "SQRT" | "EXP" | "LN" | "POWER" => {
-                    Some(false)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// [`Eval::vars`] of the calculation `e`, inner variables included.
-fn variables(m: &Matrix, e: &Expr, vars: &mut HashMap<String, Option<bool>>, depth: usize) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let d = depth.saturating_add(1);
-    match e {
-        Expr::Var { bindings, body, .. } => {
-            for b in bindings {
-                variables(m, &b.value, vars, d);
-                let is = is_whole(m, vars, &b.value, d);
-                vars.entry(b.name.to_lowercase())
-                    .and_modify(|v| *v = if *v == is { is } else { None })
-                    .or_insert(is);
-            }
-            variables(m, body, vars, d);
-        }
-        Expr::Unary { operand, .. } => variables(m, operand, vars, d),
-        Expr::Binary { lhs, rhs, .. } => {
-            variables(m, lhs, vars, d);
-            variables(m, rhs, vars, d);
-        }
-        Expr::Chain { operands, .. } => {
-            for x in operands {
-                variables(m, x, vars, d);
-            }
-        }
-        Expr::Call { args, .. } => {
-            for a in args.iter().flatten() {
-                variables(m, a, vars, d);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl<'m> Eval<'m> {
-    /// To evaluate the calculation `e` over `m`.
-    fn new(m: &'m Matrix, e: &Expr) -> Self {
-        let mut vars = HashMap::new();
-        variables(m, e, &mut vars, 0);
+    /// To evaluate over `m` a calculation whose expressions have `types`.
+    fn new(m: &'m Matrix, types: &'m Types, evaluator: &'m mut dyn Evaluator) -> Self {
         Eval {
-            vars,
             m,
+            evaluator,
+            types,
+            asked: HashMap::new(),
             visits: 0,
+            most: m
+                .levels
+                .values()
+                .map(Level::len)
+                .fold(0, usize::saturating_add)
+                .max(MAX_DENSE)
+                .saturating_mul(MAX_PASSES),
             walk_ids: HashMap::new(),
             parts: Vec::new(),
             sums: HashMap::new(),
@@ -1136,15 +1169,18 @@ impl<'m> Eval<'m> {
         }
     }
 
-    /// Whether the values of `e` are whole numbers, by its type ([`is_whole`]).
-    fn is_whole(&self, e: &Expr) -> Option<bool> {
-        is_whole(self.m, &self.vars, e, 0)
+    /// The evaluator's function `up` of the numbers `a` and `b`, the values of `args`.
+    fn of_numbers(&self, up: &str, a: &V, b: &V, args: &[Option<Expr>]) -> Result<V, Fail> {
+        let whole = general::whole_pair(a, b, |left| {
+            arg(args, usize::from(!left)).and_then(|e| self.types.is_whole(e))
+        });
+        Ok(general::of_numbers(up, a, b, whole)?)
     }
 
     fn tick(&mut self, n: usize) -> Result<(), Fail> {
         self.visits = self.visits.saturating_add(n);
-        if self.visits > MAX_VISITS {
-            return unsupported(format!("more than {MAX_VISITS} cells visited"));
+        if self.visits > self.most {
+            return unsupported(format!("more than {} cells visited", self.most));
         }
         Ok(())
     }
@@ -1174,7 +1210,7 @@ impl<'m> Eval<'m> {
                 w.axes = ax;
                 continue;
             }
-            if let Some(n) = number(a) {
+            if let Some(n) = a.constant_number() {
                 w.reset = if n > 0.0 {
                     Reset::Absolute(n as usize)
                 } else if n < 0.0 {
@@ -1286,7 +1322,7 @@ impl<'m> Eval<'m> {
     ) -> Result<Walked, Fail> {
         let alone = Walked {
             part: Rc::new(Part {
-                cells: vec![row],
+                cells: vec![place(row)],
                 tie_first: vec![0],
                 breaks: vec![0],
             }),
@@ -1303,10 +1339,10 @@ impl<'m> Eval<'m> {
         let cached = env.is_empty() || w.order.iter().all(|(k, _)| matches!(k, OrderKey::Field(_)));
         if !cached {
             let parts = self.partitions(lv, w)?;
-            let p = parts.of.get(row).copied().unwrap_or(0);
+            let p = parts.of.get(row).copied().unwrap_or(0) as usize;
             let cells = parts.members.get(p).cloned().unwrap_or_default();
             let part = self.order(lv, cells, w, env, depth)?;
-            let pos = part.cells.iter().position(|c| *c == row).unwrap_or(0);
+            let pos = part.cells.iter().position(|c| *c as usize == row).unwrap_or(0);
             return Ok(Walked {
                 part: Rc::new(part),
                 pos,
@@ -1323,9 +1359,10 @@ impl<'m> Eval<'m> {
                 id
             }
         };
-        let Some(p) = self.parts.get(id).and_then(|ps| ps.of.get(row)).copied() else {
+        let Some(p) = self.parts.get(id).and_then(|ps| ps.of.get(row)) else {
             return Ok(alone);
         };
+        let p = *p as usize;
         let done = self
             .parts
             .get(id)
@@ -1342,8 +1379,8 @@ impl<'m> Eval<'m> {
                     .unwrap_or_default();
                 let part = Rc::new(self.order(lv, cells, w, env, depth)?);
                 if let Some(ps) = self.parts.get_mut(id) {
-                    for (i, c) in part.cells.iter().enumerate() {
-                        if let Some(slot) = ps.pos.get_mut(*c) {
+                    for (i, c) in (0u32..).zip(&part.cells) {
+                        if let Some(slot) = ps.pos.get_mut(*c as usize) {
                             *slot = i;
                         }
                     }
@@ -1358,8 +1395,7 @@ impl<'m> Eval<'m> {
             .parts
             .get(id)
             .and_then(|ps| ps.pos.get(row))
-            .copied()
-            .unwrap_or(0);
+            .map_or(0, |p| *p as usize);
         Ok(Walked {
             part,
             pos,
@@ -1418,23 +1454,33 @@ impl<'m> Eval<'m> {
             part.extend(levels.get(*i).map_or(&[][..], |l| l.0).iter().copied());
         }
         part.extend(w.partition.iter().copied());
-        self.tick(level.rows.len())?;
-        let n = level.rows.len();
+        let n = level.len();
+        self.tick(n)?;
         let mut out = Parts {
             of: Vec::with_capacity(n),
             pos: vec![0; n],
             ..Parts::default()
         };
-        let mut ids: HashMap<MemberKey, usize> = HashMap::new();
-        for (i, r) in level.rows.iter().enumerate() {
-            let next = out.members.len();
-            let p = *ids.entry(m.members(&part, r)).or_insert(next);
+        // each partition is found by the members of its first cell
+        let members = |r: u32| Members {
+            words: &m.words,
+            row: level.row(r as usize),
+            fields: &part,
+        };
+        let mut ids = Slots::default();
+        let mut firsts: Vec<u32> = Vec::new();
+        for r in 0..place(n) {
+            let next = place(firsts.len());
+            let p = ids.find_or_add(&members(r), next, |p| {
+                members(firsts.get(p as usize).copied().unwrap_or(u32::MAX))
+            });
             if p == next {
+                firsts.push(r);
                 out.members.push(Vec::new());
                 out.sorted.push(None);
             }
-            if let Some(cells) = out.members.get_mut(p) {
-                cells.push(i);
+            if let Some(cells) = out.members.get_mut(p as usize) {
+                cells.push(r);
             }
             out.of.push(p);
         }
@@ -1447,7 +1493,7 @@ impl<'m> Eval<'m> {
     fn order(
         &mut self,
         lv: Lv,
-        cells: Vec<usize>,
+        cells: Vec<u32>,
         w: &Walk<'_>,
         env: &[(String, Val)],
         depth: usize,
@@ -1459,73 +1505,65 @@ impl<'m> Eval<'m> {
             axis.extend(m.fields_at(*ax, m.kept_on(lv, *ax)));
         }
         let (axis, axis_desc) = m.walk_order(axis);
-        let mut keyed: Vec<(usize, Vec<V>, Vec<V>)> = Vec::with_capacity(cells.len());
-        for r in cells {
-            let tie: Vec<V> = axis.iter().map(|f| m.sorted(lv, r, *f)).collect();
-            let primary = if w.order.is_empty() {
-                tie.clone()
-            } else {
-                let mut ks = Vec::with_capacity(w.order.len());
-                for (k, _) in &w.order {
-                    ks.push(match k {
-                        // a field by its own values, not its model sort-by column: Desktop
-                        // 2.160.1233.0 walks ORDERBY([Month]) Apr, Feb, Jan…, alphabetically
-                        OrderKey::Field(f) => m.cell(lv, r, *f),
-                        OrderKey::Expr(e) => {
-                            self.tick(1)?;
-                            self.eval(e, &Cx::Cell(lv, r), env, depth)?
-                        }
-                    });
-                }
-                ks
-            };
-            keyed.push((r, primary, tie));
-        }
-        let desc: Vec<bool> = if w.order.is_empty() {
-            axis_desc.clone()
-        } else {
-            w.order.iter().map(|(_, d)| *d).collect()
+        // each key as a rank a cell, and whether it is descending: two cells tie on it when their
+        // ranks are one
+        let ranked = |words: &Words, held: &[Cell], desc: Option<&bool>| {
+            (
+                words.ranks(held, m.lang, w.blanks),
+                desc.copied().unwrap_or(false),
+            )
         };
-        keyed.sort_by(|a, b| {
-            for (i, (x, y)) in a.1.iter().zip(&b.1).enumerate() {
-                let o = cmp_v(m.lang, x, y, w.blanks);
-                let o = if desc.get(i).copied().unwrap_or(false) {
-                    o.reverse()
-                } else {
-                    o
-                };
-                if o != Ordering::Equal {
-                    return o;
+        let mut ties = Vec::with_capacity(axis.len());
+        for (i, f) in axis.iter().enumerate() {
+            let held: Vec<Cell> = cells.iter().map(|r| m.sorted(lv, *r as usize, *f)).collect();
+            ties.push(ranked(&m.words, &held, axis_desc.get(i)));
+        }
+        let mut primary = Vec::with_capacity(w.order.len());
+        for (k, desc) in &w.order {
+            primary.push(match k {
+                // a field by its own values, not its model sort-by column: Desktop
+                // 2.160.1233.0 walks ORDERBY([Month]) Apr, Feb, Jan…, alphabetically
+                OrderKey::Field(f) => {
+                    let held: Vec<Cell> = cells.iter().map(|r| m.held(lv, *r as usize, *f)).collect();
+                    ranked(&m.words, &held, Some(desc))
                 }
-            }
-            for (i, (x, y)) in a.2.iter().zip(&b.2).enumerate() {
-                let o = cmp_v(m.lang, x, y, w.blanks);
-                let o = if axis_desc.get(i).copied().unwrap_or(false) {
-                    o.reverse()
-                } else {
-                    o
-                };
-                if o != Ordering::Equal {
-                    return o;
+                OrderKey::Expr(e) => {
+                    let mut words = Words::default();
+                    let mut held = Vec::with_capacity(cells.len());
+                    for r in &cells {
+                        self.tick(1)?;
+                        let v = self.eval(e, &Cx::Cell(lv, *r as usize), env, depth)?;
+                        held.push(words.cell(&v));
+                    }
+                    ranked(&words, &held, Some(desc))
                 }
-            }
-            a.0.cmp(&b.0)
+            });
+        }
+        let compare = |keys: &[(Vec<u32>, bool)], a: usize, b: usize| {
+            let by = |(ranks, desc): &(Vec<u32>, bool)| {
+                let o = ranks.get(a).cmp(&ranks.get(b));
+                if *desc { o.reverse() } else { o }
+            };
+            keys.iter().map(by).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+        };
+        // (without an ORDERBY, the axis is the order)
+        let first = if w.order.is_empty() { &ties } else { &primary };
+        let mut sorted: Vec<u32> = (0..place(cells.len())).collect();
+        sorted.sort_unstable_by(|a, b| {
+            let (x, y) = (*a as usize, *b as usize);
+            compare(first, x, y)
+                .then_with(|| compare(&ties, x, y))
+                .then_with(|| cells.get(x).cmp(&cells.get(y)))
         });
         // ties on the ordering keys: each position's first tied position, and the new keys
         // up to it (RANK's SKIP and DENSE)
-        let n = keyed.len();
-        let mut tie_first: Vec<usize> = Vec::with_capacity(n);
-        let mut breaks: Vec<usize> = Vec::with_capacity(n);
-        for i in 0..n {
-            let tied = i > 0
-                && match (keyed.get(i - 1), keyed.get(i)) {
-                    (Some(a), Some(b)) => {
-                        a.1.iter()
-                            .zip(&b.1)
-                            .all(|(x, y)| cmp_v(m.lang, x, y, w.blanks) == Ordering::Equal)
-                    }
-                    _ => false,
-                };
+        let n = sorted.len();
+        let mut tie_first: Vec<u32> = Vec::with_capacity(n);
+        let mut breaks: Vec<u32> = Vec::with_capacity(n);
+        let mut before: Option<usize> = None;
+        for (i, x) in (0u32..).zip(&sorted) {
+            let x = *x as usize;
+            let tied = before.is_some_and(|b| compare(first, b, x).is_eq());
             let (prev_first, prev_breaks) = (
                 tie_first.last().copied().unwrap_or(0),
                 breaks.last().copied().unwrap_or(0),
@@ -1537,9 +1575,13 @@ impl<'m> Eval<'m> {
                 tie_first.push(i);
                 breaks.push(if i > 0 { prev_breaks.saturating_add(1) } else { 0 });
             }
+            before = Some(x);
         }
         Ok(Part {
-            cells: keyed.into_iter().map(|k| k.0).collect(),
+            cells: sorted
+                .into_iter()
+                .filter_map(|x| cells.get(x as usize).copied())
+                .collect(),
             tie_first,
             breaks,
         })
@@ -1595,15 +1637,7 @@ impl<'m> Eval<'m> {
         }
         let key = self.running(wk, lv, e, hi, env, d)?;
         match key.and_then(|k| self.sums.get(&k)) {
-            Some(s) => {
-                sum = s.at(hi - 1);
-                if lo > 0 {
-                    sum = sum.after(&s.at(lo - 1));
-                    if hi - lo <= DIRECT_WINDOW {
-                        sum.x = s.vals.get(lo..hi).into_iter().flatten().flatten().sum();
-                    }
-                }
-            }
+            Some(s) => sum = s.between(lo, hi),
             None => {
                 for i in lo..hi {
                     let Some(r) = wk.cell(i) else { continue };
@@ -1635,6 +1669,7 @@ impl<'m> Eval<'m> {
                 Err(_) => Err(Fail::Error(format!("bad number {text}"))),
             },
             Expr::Str { value, .. } => Ok(V::Text(value.clone())),
+            Expr::Date { .. } => unsupported("dates"),
             Expr::Bool { value, .. } => Ok(V::Bool(*value)),
             Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
                 Some((_, Val::Scalar(v))) => Ok(v.clone()),
@@ -1654,29 +1689,28 @@ impl<'m> Eval<'m> {
             Expr::Unary { op, operand, .. } => {
                 let v = self.eval(operand, cx, env, d)?;
                 match op.to_ascii_uppercase().as_str() {
-                    "-" => Ok(match v {
-                        V::Blank => V::Blank,
-                        V::Whole(_) => return large(|| general::negate(&v.wide())),
-                        other => V::Num(-other.num().ok_or_else(|| Fail::Error("not a number".into()))?),
-                    }),
+                    "-" => Ok(general::negate(&v)?),
                     "+" => Ok(v),
-                    "NOT" => Ok(V::Bool(!v.truthy()?)),
+                    "NOT" => Ok(V::Bool(!truthy(&v)?)),
                     _ => unsupported(format!("operator {op}")),
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let up = op.to_ascii_uppercase();
                 if up == "&&" || up == "||" {
-                    let a = self.eval(lhs, cx, env, d)?.truthy()?;
+                    let a = truthy(&self.eval(lhs, cx, env, d)?)?;
                     if (up == "&&" && !a) || (up == "||" && a) {
                         return Ok(V::Bool(a));
                     }
-                    return Ok(V::Bool(self.eval(rhs, cx, env, d)?.truthy()?));
+                    return Ok(V::Bool(truthy(&self.eval(rhs, cx, env, d)?)?));
+                }
+                if up == "IN" {
+                    return self.is_in(lhs, rhs, cx, env, d);
                 }
                 let a = self.eval(lhs, cx, env, d)?;
                 let b = self.eval(rhs, cx, env, d)?;
                 binary(self.m.lang, &up, &a, &b, |left| {
-                    self.is_whole(if left { lhs } else { rhs })
+                    self.types.kind(if left { lhs } else { rhs })
                 })
             }
             Expr::Chain { operands, ops, .. } => {
@@ -1685,24 +1719,11 @@ impl<'m> Eval<'m> {
                     Some(x) => self.eval(x, cx, env, d)?,
                     None => V::Blank,
                 };
-                // whether the first `told` operands make a whole number, as [`is_whole`] tells it of
-                // the tree this stands for
-                let (mut told, mut so_far) = (0usize, Some(true));
-                for (i, (op, x)) in ops.iter().zip(rest).enumerate() {
+                for (op, x) in ops.iter().zip(rest) {
                     let b = self.eval(x, cx, env, d)?;
-                    v = binary(self.m.lang, op, &v, &b, |left| {
-                        if !left {
-                            return self.is_whole(x);
-                        }
-                        while told <= i {
-                            if told.checked_sub(1).and_then(|k| ops.get(k)) == Some(&"/") {
-                                so_far = Some(false);
-                            } else if so_far == Some(true) {
-                                so_far = operands.get(told).and_then(|e| self.is_whole(e));
-                            }
-                            told = told.saturating_add(1);
-                        }
-                        so_far
+                    v = binary(self.m.lang, op, &v, &b, |left| match left {
+                        true => self.types.before(op),
+                        false => self.types.kind(x),
                     })?;
                 }
                 Ok(v)
@@ -1726,13 +1747,16 @@ impl<'m> Eval<'m> {
     /// Field `f` in `cx`: its cell, or over several cells their one value (an error when they
     /// differ, as the engine's; blank over no cell).
     fn value(&self, f: usize, cx: &Cx) -> Result<V, Fail> {
+        if let Cx::Cell(lv, r) = cx {
+            return Ok(self.m.cell(*lv, *r, f));
+        }
         let lv = cx.lv();
         let mut it = cx.cells().into_iter().map(|r| self.m.cell(lv, r, f));
         let Some(first) = it.next() else {
             return Ok(V::Blank);
         };
-        let key = first.key(&self.m.texts);
-        if it.all(|x| x.key(&self.m.texts) == key) {
+        let key = first.stored_key(&self.m.texts);
+        if it.all(|x| x.stored_key(&self.m.texts) == key) {
             Ok(first)
         } else {
             Err(Fail::Error(
@@ -1782,7 +1806,7 @@ impl<'m> Eval<'m> {
     ) -> Result<(Lv, Walked, usize, usize), Fail> {
         let (lv, row) = Self::cell_of(cx)?;
         let step = arg(args, 0)
-            .and_then(number)
+            .and_then(Expr::constant_number)
             .ok_or_else(|| Fail::Unsupported("RANGE's step must be a number".into()))?;
         let (include, from) = match arg(args, 1) {
             Some(Expr::Bool { value, .. }) => (*value, 2),
@@ -1828,7 +1852,7 @@ impl<'m> Eval<'m> {
         Ok(None)
     }
 
-    /// `agg` (`SUM`, `AVERAGE` or `COUNT`) of the numbers of `e` over a `WINDOW` or `RANGE` table
+    /// `agg` (`SUM`, `AVERAGE` or `COUNT`, or their `X` function) of the values of `e` over a `WINDOW` or `RANGE` table
     /// `t` wider than [`DIRECT_WINDOW`] cells, from the running sums along its partition; `None`
     /// when the cells are to be visited one by one (another table, a narrow window, variables).
     fn span_aggregate(
@@ -1850,11 +1874,15 @@ impl<'m> Eval<'m> {
             return Ok(None);
         }
         let sum = self.window_sum(&wk, lv, e, (lo, hi), env, d)?;
-        Ok(Some(match agg {
-            "SUM" => sum.total(|| self.is_whole(e)),
-            "AVERAGE" => sum.average(|| self.is_whole(e)),
+        let base = agg.strip_suffix('X').unwrap_or(agg);
+        if base != agg && sum.truths {
+            return Err(of_truths(agg));
+        }
+        Ok(Some(match base {
+            "SUM" => sum.total(|| self.types.is_whole(e))?,
+            "AVERAGE" => sum.average(|| self.types.is_whole(e))?,
             "COUNT" => count(sum.n as usize),
-            _ => V::Blank,
+            _ => return Ok(None),
         }))
     }
 
@@ -1863,20 +1891,21 @@ impl<'m> Eval<'m> {
     fn descendants(&mut self, lv: Lv, row: usize, to: Lv) -> Result<Vec<usize>, Fail> {
         let m = self.m;
         if !self.children.contains_key(&(lv, to)) {
-            let mut index: HashMap<MemberKey, Vec<usize>> = HashMap::new();
+            let mut index: HashMap<usize, Vec<usize>> = HashMap::new();
             if let Some(level) = m.levels.get(&to) {
-                self.tick(level.rows.len())?;
-                for (i, r) in level.rows.iter().enumerate() {
-                    index.entry(m.key(lv, r)).or_default().push(i);
+                self.tick(level.len())?;
+                for i in 0..level.len() {
+                    if let Some(above) = m.locate(lv, level.row(i)) {
+                        index.entry(above).or_default().push(i);
+                    }
                 }
             }
             self.children.insert((lv, to), index);
         }
-        let k = m.key(lv, m.row(lv, row));
         Ok(self
             .children
             .get(&(lv, to))
-            .and_then(|index| index.get(&k))
+            .and_then(|index| index.get(&row))
             .cloned()
             .unwrap_or_default())
     }
@@ -1893,7 +1922,8 @@ impl<'m> Eval<'m> {
             // an axis that is not on the visual is ignored
             axes.retain(|a| self.m.depth(*a) > 0);
             let n = match rest.get(1) {
-                Some(e) => number(e)
+                Some(e) => e
+                    .constant_number()
                     .filter(|x| *x >= 0.0)
                     .ok_or_else(|| Fail::Unsupported(format!("{up}'s level count must be a number")))?
                     as usize,
@@ -1943,9 +1973,8 @@ impl<'m> Eval<'m> {
             return Ok(cx.clone());
         }
         if !self.m.levels.contains_key(&target) {
-            return Err(Fail::Error(format!(
-                "level {target:?} of the visual matrix is not available"
-            )));
+            return Err(Fail::Error("the visual calculation reads a level of the visual that is not shown: add the field of that level, or \
+                 expand the visual to it".into()));
         }
         let mut rows = Vec::new();
         for r in cx.cells() {
@@ -1972,9 +2001,7 @@ impl<'m> Eval<'m> {
         match self.eval(e, cx, env, d)? {
             V::Blank => Ok(None),
             v => {
-                let x = v
-                    .num()
-                    .ok_or_else(|| Fail::Error(format!("the position \"{}\" is not a number", v.text())))?;
+                let x = general::num(&v)?.unwrap_or(0.0);
                 Ok(Some(x.trunc().clamp(-1e12, 1e12) as i128))
             }
         }
@@ -2141,9 +2168,8 @@ impl<'m> Eval<'m> {
             }
         }
         let Some(level) = self.m.levels.get(&target) else {
-            return Err(Fail::Error(format!(
-                "level {target:?} of the visual matrix is not available"
-            )));
+            return Err(Fail::Error("the visual calculation reads a level of the visual that is not shown: add the field of that level, or \
+                 expand the visual to it".into()));
         };
         let mut current: Vec<usize> = if totals { Vec::new() } else { self.m.kept(lv) };
         if inferred {
@@ -2154,20 +2180,15 @@ impl<'m> Eval<'m> {
                 .iter()
                 .filter_map(|(f, _)| self.m.axis_of(*f).map(|(ax, _)| ax))
                 .collect();
-            self.tick(level.rows.len())?;
-            let matching: Vec<&Vec<V>> = level
-                .rows
-                .iter()
-                .filter(|cells| {
-                    pairs
-                        .iter()
-                        .all(|(f, v)| lookup_eq(cells.get(*f).unwrap_or(&V::Blank), v))
-                })
+            self.tick(level.len())?;
+            let mut looked = Looked::new(&self.m.words, &pairs);
+            let matching: Vec<usize> = (0..level.len())
+                .filter(|r| looked.matches(level.row(*r)))
                 .collect();
             let m = self.m;
             current.retain(|f| {
                 let on_axis = axes.iter().any(|ax| m.axis_fields(*ax).contains(f));
-                let mut values = matching.iter().map(|c| c.get(*f).and_then(|v| v.key(&m.texts)));
+                let mut values = matching.iter().map(|r| m.words.member(level.cell(*r, *f)));
                 let determined = values.next().is_some_and(|first| values.all(|x| x == first));
                 !(on_axis && determined)
             });
@@ -2180,13 +2201,11 @@ impl<'m> Eval<'m> {
                 want.push((f, self.m.cell(lv, row, f)));
             }
         }
-        self.tick(level.rows.len())?;
+        self.tick(level.len())?;
         let mut found: Option<usize> = None;
-        for (r, cells) in level.rows.iter().enumerate() {
-            let hit = want
-                .iter()
-                .all(|(f, v)| lookup_eq(cells.get(*f).unwrap_or(&V::Blank), v));
-            if hit {
+        let mut looked = Looked::new(&self.m.words, &want);
+        for r in 0..level.len() {
+            if looked.matches(level.row(r)) {
                 if found.is_some() {
                     return Err(Fail::Error(format!(
                         "several cells of the visual matrix match {up}'s filters"
@@ -2217,12 +2236,12 @@ impl<'m> Eval<'m> {
                 let e = need0()?;
                 let (lv, row) = Self::cell_of(cx)?;
                 let (steps, from) = match up {
-                    "PREVIOUS" | "NEXT" => match arg(args, 1).and_then(number) {
+                    "PREVIOUS" | "NEXT" => match arg(args, 1).and_then(Expr::constant_number) {
                         Some(n) => (n, 2),
                         None => (1.0, 1),
                     },
                     "MOVINGAVERAGE" => (
-                        arg(args, 1).and_then(number).ok_or_else(|| {
+                        arg(args, 1).and_then(Expr::constant_number).ok_or_else(|| {
                             Fail::Unsupported("MOVINGAVERAGE's window size must be a number".into())
                         })?,
                         2,
@@ -2243,7 +2262,7 @@ impl<'m> Eval<'m> {
                 match up {
                     "RUNNINGSUM" => {
                         let sum = self.window_sum(&wk, lv, e, (0, pos.saturating_add(1)), env, d)?;
-                        Ok(sum.total(|| self.is_whole(e)))
+                        sum.total(|| self.types.is_whole(e))
                     }
                     "MOVINGAVERAGE" => {
                         let size = steps.clamp(0.0, 1e9) as usize;
@@ -2253,7 +2272,7 @@ impl<'m> Eval<'m> {
                             (pos.saturating_sub(size), pos)
                         };
                         let sum = self.window_sum(&wk, lv, e, span, env, d)?;
-                        Ok(sum.average(|| self.is_whole(e)))
+                        sum.average(|| self.types.is_whole(e))
                     }
                     _ => {
                         let target = match up {
@@ -2333,13 +2352,13 @@ impl<'m> Eval<'m> {
                     .ok_or_else(|| Fail::Unsupported(format!("no field [{name}]")))?;
                 let lv = cx.lv();
                 let vals: Vec<V> = cx.cells().into_iter().map(|r| self.m.cell(lv, r, f)).collect();
-                let is = || self.m.whole.get(f).copied().flatten();
-                Ok(aggregate(self.m.lang, &self.m.texts, up, &vals, is))
+                let is = || self.m.types.get(f)?.map(calculated::is_whole);
+                aggregate(self.m.lang, &self.m.texts, up, &vals, is)
             }
             "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
                 if matches!(up, "SUMX" | "AVERAGEX" | "COUNTX")
                     && let Some(e) = arg(args, 1)
-                    && let Some(v) = self.span_aggregate(up.trim_end_matches('X'), need0()?, e, cx, env, d)?
+                    && let Some(v) = self.span_aggregate(up, need0()?, e, cx, env, d)?
                 {
                     return Ok(v);
                 }
@@ -2352,14 +2371,11 @@ impl<'m> Eval<'m> {
                     self.tick(1)?;
                     vals.push(self.eval(e, &Cx::Cell(lv, r), env, d)?);
                 }
-                let base = up.trim_end_matches('X');
-                Ok(aggregate(
-                    self.m.lang,
-                    &self.m.texts,
-                    if base == "COUNTA" { "COUNTA" } else { base },
-                    &vals,
-                    || self.is_whole(e),
-                ))
+                if up != "COUNTAX" && vals.iter().any(|v| matches!(v, V::Bool(_))) {
+                    return Err(of_truths(up));
+                }
+                let base = up.strip_suffix('X').unwrap_or(up);
+                aggregate(self.m.lang, &self.m.texts, base, &vals, || self.types.is_whole(e))
             }
             "COUNTROWS" => {
                 if let Some((_, span)) = self.span_of(need0()?, cx, env, d)? {
@@ -2368,10 +2384,10 @@ impl<'m> Eval<'m> {
                 }
                 let t = self.table(need0()?, cx, env, d)?;
                 let n = t.cells().len();
-                Ok(if n == 0 { V::Blank } else { V::Num(n as f64) })
+                Ok(count(n))
             }
             "IF" | "IF.EAGER" => {
-                let c = self.eval(need0()?, cx, env, d)?.truthy()?;
+                let c = truthy(&self.eval(need0()?, cx, env, d)?)?;
                 match arg(args, if c { 1 } else { 2 }) {
                     Some(e) => self.eval(e, cx, env, d),
                     None => Ok(V::Blank),
@@ -2382,7 +2398,12 @@ impl<'m> Eval<'m> {
                 let mut i = 1usize;
                 while let (Some(w), Some(r)) = (arg(args, i), arg(args, i.saturating_add(1))) {
                     let wv = self.eval(w, cx, env, d)?;
-                    if binary(self.m.lang, "=", &v, &wv, |_| None)? == V::Bool(true) {
+                    // (a blank is a case of its own, not 0 or an empty text)
+                    let hit = match (&v, &wv) {
+                        (V::Blank, w) | (w, V::Blank) => *w == V::Blank,
+                        _ => compared(self.m.lang, "=", &v, &wv)?,
+                    };
+                    if hit {
                         return self.eval(r, cx, env, d);
                     }
                     i = i.saturating_add(2);
@@ -2398,28 +2419,22 @@ impl<'m> Eval<'m> {
                     Some(e) => self.eval(e, cx, env, d)?,
                     None => return unsupported("DIVIDE without a denominator"),
                 };
-                match (n.num(), m.num()) {
-                    (_, Some(0.0)) => match arg(args, 2) {
-                        Some(e) => self.eval(e, cx, env, d),
-                        None => Ok(V::Blank),
-                    },
-                    (_, None) => match arg(args, 2) {
-                        Some(e) => self.eval(e, cx, env, d),
-                        None => Ok(V::Blank),
-                    },
-                    (None, _) => Ok(V::Blank),
-                    (Some(a), Some(b)) => Ok(V::Num(a / b)),
+                match (general::divide(&n, &m)?, arg(args, 2)) {
+                    (Some(v), _) => Ok(v),
+                    (None, Some(e)) => self.eval(e, cx, env, d),
+                    (None, None) => Ok(V::Blank),
                 }
             }
             "BLANK" => Ok(V::Blank),
             "TRUE" => Ok(V::Bool(true)),
             "FALSE" => Ok(V::Bool(false)),
             "ISBLANK" => Ok(V::Bool(self.eval(need0()?, cx, env, d)? == V::Blank)),
-            "NOT" => Ok(V::Bool(!self.eval(need0()?, cx, env, d)?.truthy()?)),
+            "NOT" => Ok(V::Bool(!truthy(&self.eval(need0()?, cx, env, d)?)?)),
             "AND" | "OR" => {
-                let a = self.eval(need0()?, cx, env, d)?.truthy()?;
+                let a = truthy(&self.eval(need0()?, cx, env, d)?)?;
                 let b = match arg(args, 1) {
-                    Some(e) => self.eval(e, cx, env, d)?.truthy()?,
+                    Some(_) if up == "OR" && a => true,
+                    Some(e) => truthy(&self.eval(e, cx, env, d)?)?,
                     None => return unsupported(format!("{up} with one argument")),
                 };
                 Ok(V::Bool(if up == "AND" { a && b } else { a || b }))
@@ -2427,7 +2442,7 @@ impl<'m> Eval<'m> {
             // the error's text; the engine fails the visual's query (Desktop 2.160.1233.0)
             "ERROR" => {
                 let v = self.eval(need0()?, cx, env, d)?;
-                Err(Fail::Error(format!("ERROR(\"{}\")", v.text())))
+                Err(Fail::Error(format!("ERROR(\"{}\")", general::text_of(&v))))
             }
             "COALESCE" => {
                 for e in args.iter().flatten() {
@@ -2444,23 +2459,11 @@ impl<'m> Eval<'m> {
                     Some(e) => self.eval(e, cx, env, d)?,
                     None => return unsupported(format!("{up} with one argument")),
                 };
-                let vals = [a, b];
-                Ok(aggregate(self.m.lang, &self.m.texts, up, &vals, || None))
+                self.of_numbers(up, &a, &b, args)
             }
             "ABS" | "SQRT" | "INT" | "SIGN" | "EXP" | "LN" => {
                 let v = self.eval(need0()?, cx, env, d)?;
-                let Some(x) = v.num() else { return Ok(V::Blank) };
-                if matches!(up, "ABS" | "INT" | "SIGN") && whole::is_past(x) {
-                    return large(|| general::abs_int_sign(up, &v.wide()));
-                }
-                Ok(V::Num(match up {
-                    "ABS" => x.abs(),
-                    "SQRT" => x.sqrt(),
-                    "INT" => x.floor(),
-                    "SIGN" => x.signum(),
-                    "EXP" => x.exp(),
-                    _ => x.ln(),
-                }))
+                self.of_numbers(up, &v, &V::Blank, args)
             }
             "ROUND" | "POWER" | "MOD" => {
                 let a = self.eval(need0()?, cx, env, d)?;
@@ -2468,33 +2471,7 @@ impl<'m> Eval<'m> {
                     Some(e) => self.eval(e, cx, env, d)?,
                     None => V::Num(0.0),
                 };
-                let (Some(x), Some(y)) = (a.num(), b.num().or(Some(0.0))) else {
-                    return Ok(V::Blank);
-                };
-                if up == "ROUND" && matches!(a, V::Whole(_)) {
-                    return large(|| general::round(&a.wide(), &b.wide()));
-                }
-                if up == "MOD"
-                    && (matches!(a, V::Whole(_)) || matches!(b, V::Whole(_)))
-                    && let Some(v) = large_mod(&a, &b, |left| {
-                        arg(args, usize::from(!left)).and_then(|e| self.is_whole(e))
-                    })
-                {
-                    return Ok(v);
-                }
-                Ok(V::Num(match up {
-                    "ROUND" => {
-                        let p = 10f64.powi(y.clamp(-15.0, 15.0) as i32);
-                        (x * p).round() / p
-                    }
-                    "POWER" => x.powf(y),
-                    _ => {
-                        if y == 0.0 {
-                            return Err(Fail::Error("MOD by zero".into()));
-                        }
-                        x - y * (x / y).floor()
-                    }
-                }))
+                self.of_numbers(up, &a, &b, args)
             }
             "LOOKUP" | "LOOKUPWITHTOTALS" => self.lookup(up, args, cx, env, d),
             "RANK" | "ROWNUMBER" => {
@@ -2515,9 +2492,9 @@ impl<'m> Eval<'m> {
                     return Ok(V::Num(wk.pos as f64 + 1.0));
                 }
                 // the first cell tied with this one; DENSE counts the distinct keys before it
-                let first = wk.part.tie_first.get(wk.pos).copied().unwrap_or(wk.pos);
+                let first = wk.part.tie_first.get(wk.pos).map_or(wk.pos, |p| *p as usize);
                 let rank = if dense {
-                    1 + wk.part.breaks.get(first).copied().unwrap_or(0)
+                    1 + wk.part.breaks.get(first).map_or(0, |b| *b as usize)
                 } else {
                     first + 1
                 };
@@ -2526,27 +2503,270 @@ impl<'m> Eval<'m> {
             "OFFSET" | "INDEX" | "WINDOW" => unsupported(format!(
                 "{up} returns cells: use it as the table of CALCULATE or of an X function"
             )),
-            _ => unsupported(format!(
-                "{up} in a visual calculation is not evaluated by BIcraft"
-            )),
+            // a cell's error is the function's value
+            "ISERROR" | "IFERROR" => match (self.eval(need0()?, cx, env, d), arg(args, 1)) {
+                (Err(Fail::Unsupported(why)), _) => unsupported(why),
+                (Err(Fail::Error(_)), Some(e)) => self.eval(e, cx, env, d),
+                (Ok(v), _) if up == "IFERROR" => Ok(v),
+                (v, _) => Ok(V::Bool(v.is_err())),
+            },
+            _ => self.ask(up, args, cx, env, d),
         }
+    }
+}
+
+/// A call the evaluator computes: with a variable for each argument that is a value.
+struct Asked {
+    call: Expr,
+    /// The arguments' places, with their variables.
+    values: Vec<(usize, String)>,
+    /// The arguments evaluated at each cell an iterator walks, with the columns they are.
+    walked: Vec<(usize, String)>,
+}
+
+/// The variable that holds the cells an iterator walks.
+const CELLS: &str = "\u{1}cells";
+
+/// The iterator over the cells an aggregation of one field stands for, or `up`, an iterator, itself.
+fn iterator_of(up: &str) -> Option<(&str, bool)> {
+    Some(match up {
+        "MEDIAN" => ("MEDIANX", false),
+        "PRODUCT" => ("PRODUCTX", false),
+        "GEOMEAN" => ("GEOMEANX", false),
+        "STDEV.S" => ("STDEVX.S", false),
+        "STDEV.P" => ("STDEVX.P", false),
+        "VAR.S" => ("VARX.S", false),
+        "VAR.P" => ("VARX.P", false),
+        "PERCENTILE.INC" => ("PERCENTILEX.INC", false),
+        "PERCENTILE.EXC" => ("PERCENTILEX.EXC", false),
+        "MEDIANX" | "PRODUCTX" | "GEOMEANX" | "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P"
+        | "PERCENTILEX.INC" | "PERCENTILEX.EXC" | "CONCATENATEX" => (up, true),
+        _ => return None,
+    })
+}
+
+impl Asked {
+    /// The call of `up`, a function of values or ([`iterator_of`]) an iterator, with `args`.
+    fn of(up: &str, args: &[Option<Expr>], iterates: bool) -> Asked {
+        let span = args.iter().flatten().next().map(Expr::span).unwrap_or_default();
+        let (mut values, mut walked) = (Vec::new(), Vec::new());
+        let mut made = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let Some(a) = a else {
+                made.push(None);
+                continue;
+            };
+            let name = format!("\u{1}{i}");
+            // (CONCATENATEX: the text, its separator, then what orders the texts and how, in turns)
+            let each = iterates && (i == 1 || (up == "CONCATENATEX" && i > 2 && !i.is_multiple_of(2)));
+            made.push(Some(match a {
+                _ if iterates && i == 0 => Expr::Name {
+                    name: CELLS.into(),
+                    quoted: false,
+                    span,
+                },
+                _ if each => {
+                    walked.push((i, name.clone()));
+                    Expr::Column {
+                        table: None,
+                        table_span: None,
+                        name,
+                        variation: None,
+                        span,
+                    }
+                }
+                // a keyword (`MONTH`), a constant
+                Expr::Name { quoted: false, .. }
+                | Expr::Number { .. }
+                | Expr::Str { .. }
+                | Expr::Bool { .. } => a.clone(),
+                _ => {
+                    values.push((i, name.clone()));
+                    Expr::Name {
+                        name,
+                        quoted: false,
+                        span,
+                    }
+                }
+            }));
+        }
+        Asked {
+            call: Expr::Call {
+                name: up.into(),
+                name_span: span,
+                args: made,
+                span,
+            },
+            values,
+            walked,
+        }
+    }
+}
+
+impl Eval<'_> {
+    /// Whether the value of `lhs` is one of those `rhs` lists.
+    fn is_in(&mut self, lhs: &Expr, rhs: &Expr, cx: &Cx, env: &[(String, Val)], d: usize) -> Result<V, Fail> {
+        let Expr::TableCtor { rows, .. } = rhs else {
+            return unsupported("IN something else than a list of values");
+        };
+        let v = self.eval(lhs, cx, env, d)?;
+        for x in rows {
+            let x = self.eval(x, cx, env, d)?;
+            if compared(self.m.lang, "==", &v, &x)? {
+                return Ok(V::Bool(true));
+            }
+        }
+        Ok(V::Bool(false))
+    }
+
+    /// The function `up` of `args` as the evaluator computes it: one of values alone, or an
+    /// aggregation of the cells its table or its field stands for.
+    fn ask(
+        &mut self,
+        up: &str,
+        args: &[Option<Expr>],
+        cx: &Cx,
+        env: &[(String, Val)],
+        d: usize,
+    ) -> Result<V, Fail> {
+        let iterator = iterator_of(up);
+        if iterator.is_none() && !calculated::of_values(up) {
+            return unsupported(format!(
+                "{up} in a visual calculation is not evaluated by BIcraft"
+            ));
+        }
+        // an aggregation of a field: the iterator over the current cells
+        if let Some((over, false)) = iterator {
+            let Some(Expr::Column { table: None, .. }) = arg(args, 0) else {
+                return unsupported(format!("{up} of an expression (use {over})"));
+            };
+        }
+        let key = args.as_ptr() as usize;
+        let asked = match self.asked.get(&key) {
+            Some(a) => Rc::clone(a),
+            None => {
+                let made = Rc::new(match iterator {
+                    Some((over, false)) => {
+                        let with_table: Vec<Option<Expr>> = std::iter::once(arg(args, 0).cloned())
+                            .chain(args.iter().cloned())
+                            .collect();
+                        Asked::of(over, &with_table, true)
+                    }
+                    Some((over, true)) => Asked::of(over, args, true),
+                    None => Asked::of(up, args, false),
+                });
+                // (a call without arguments has no address of its own)
+                if !args.is_empty() {
+                    self.asked.insert(key, Rc::clone(&made));
+                }
+                made
+            }
+        };
+        // an argument of the call, among those written
+        let shift = usize::from(matches!(iterator, Some((_, false))));
+        let written = |i: usize| i.checked_sub(shift).and_then(|i| arg(args, i));
+        let mut values = Vec::with_capacity(asked.values.len());
+        for (i, name) in &asked.values {
+            if let Some(e) = written(*i) {
+                values.push((name.clone(), self.types.of(e), self.eval(e, cx, env, d)?));
+            }
+        }
+        // (the variables of the calculation a constant argument names)
+        for (n, v) in env {
+            if let Val::Scalar(v) = v {
+                values.push((n.to_lowercase(), None, v.clone()));
+            }
+        }
+        let cells = match iterator {
+            None => None,
+            Some((_, table)) => {
+                let over = match (table, arg(args, 0)) {
+                    (true, Some(t)) => self.table(t, cx, env, d)?,
+                    _ => cx.clone(),
+                };
+                let mut cells = Cells::default();
+                for (i, name) in &asked.walked {
+                    let ty = written(*i).and_then(|e| self.types.of(e));
+                    cells.columns.push((name.clone(), ty));
+                }
+                for r in over.cells() {
+                    self.tick(1)?;
+                    let at = Cx::Cell(over.lv(), r);
+                    let mut row = Vec::with_capacity(asked.walked.len());
+                    for (i, _) in &asked.walked {
+                        row.push(match written(*i) {
+                            Some(e) => self.eval(e, &at, env, d)?,
+                            None => V::Blank,
+                        });
+                    }
+                    cells.rows.push(row);
+                }
+                Some((CELLS.to_string(), cells))
+            }
+        };
+        Ok(self.evaluator.function(&asked.call, values, cells)?)
     }
 }
 
 /// The cells at positions `lo..hi` of walk `wk` (of level `lv`), in level order.
 fn span_cx(lv: Lv, wk: &Walked, lo: usize, hi: usize) -> Cx {
-    let mut picked: Vec<usize> = wk.cells().get(lo..hi).map(<[usize]>::to_vec).unwrap_or_default();
+    let picked = wk.cells().get(lo..hi).unwrap_or_default();
+    let mut picked: Vec<usize> = picked.iter().map(|c| *c as usize).collect();
     picked.sort_unstable();
     Cx::Set(lv, picked)
 }
 
+/// A cell's number, in the four bytes the partitions take.
+fn place(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The rows a `LOOKUP` looks for: those whose fields hold some values ([`lookup_eq`]), each text
+/// compared once.
+struct Looked<'a> {
+    words: &'a Words,
+    want: &'a [(usize, V)],
+    told: Vec<HashMap<Cell, bool>>,
+}
+
+impl<'a> Looked<'a> {
+    fn new(words: &'a Words, want: &'a [(usize, V)]) -> Self {
+        Looked {
+            words,
+            want,
+            told: vec![HashMap::new(); want.len()],
+        }
+    }
+
+    fn matches(&mut self, row: &[Cell]) -> bool {
+        self.want.iter().zip(&mut self.told).all(|((f, v), told)| {
+            let c = row.get(*f).copied().unwrap_or(Cell::BLANK);
+            if !c.is_text() {
+                return lookup_eq(&self.words.value(c), v);
+            }
+            *told
+                .entry(c)
+                .or_insert_with(|| lookup_eq(&self.words.value(c), v))
+        })
+    }
+}
+
 /// Whether a cell's value matches a `LOOKUP` filter value: blank only matches blank, text is
-/// compared case-insensitively (a number matches its text, as `2025` and `"2025"`).
+/// compared case-insensitively (a number matches its text, as `2025` and `"2025"`, and a date one
+/// that writes it).
 fn lookup_eq(cell: &V, want: &V) -> bool {
     match (cell, want) {
         (V::Blank, V::Blank) => true,
         (V::Blank, _) | (_, V::Blank) => false,
-        _ => binary(TextOrder::default(), "=", cell, want, |_| None).is_ok_and(|v| v == V::Bool(true)),
+        (V::Text(x), V::Text(y)) => TextOrder::default().compare_without_case(x, y).is_eq(),
+        (V::Text(t), v) | (v, V::Text(t)) => {
+            TextOrder::default()
+                .compare_without_case(t, &general::text_of(v))
+                .is_eq()
+                || double(&V::Text(t.clone())).is_some_and(|x| double(v) == Some(x))
+        }
+        (V::Whole(x), V::Whole(y)) => x == y,
+        _ => double(cell) == double(want),
     }
 }
 
@@ -2557,15 +2777,15 @@ fn aggregate(
     f: &str,
     vals: &[V],
     is: impl FnOnce() -> Option<bool>,
-) -> V {
+) -> Result<V, Fail> {
     let sum = || {
         let mut sum = Sum::default();
         vals.iter().for_each(|v| sum.add(v));
         sum
     };
-    match f {
-        "SUM" => sum().total(is),
-        "AVERAGE" => sum().average(is),
+    Ok(match f {
+        "SUM" => sum().total(is)?,
+        "AVERAGE" => sum().average(is)?,
         "MIN" | "MAX" => {
             let it = vals.iter().filter(|v| **v != V::Blank);
             let best = if f == "MIN" {
@@ -2575,96 +2795,56 @@ fn aggregate(
             };
             best.cloned().unwrap_or(V::Blank)
         }
-        "COUNT" => count(vals.iter().filter(|v| v.num().is_some()).count()),
-        "COUNTA" => count(vals.iter().filter(|v| **v != V::Blank).count()),
+        "COUNT" | "COUNTA" => count(vals.iter().filter(|v| **v != V::Blank).count()),
         "COUNTBLANK" => count(vals.iter().filter(|v| **v == V::Blank).count()),
         _ => {
             // DISTINCTCOUNT
-            count(vals.iter().map(|v| v.key(texts)).collect::<HashSet<_>>().len())
+            count(
+                vals.iter()
+                    .map(|v| v.stored_key(texts))
+                    .collect::<HashSet<_>>()
+                    .len(),
+            )
         }
-    }
+    })
+}
+
+/// Why the iterator `f` refuses truth values, as the evaluator does (Desktop 2.160).
+#[cold]
+fn of_truths(f: &str) -> Fail {
+    Fail::Error(format!("{f}() cannot work with values of type Boolean"))
 }
 
 fn count(n: usize) -> V {
     if n == 0 { V::Blank } else { V::Num(n as f64) }
 }
 
-/// `a op b`; `is(left)` tells whether a side is a whole number, by its expression.
-fn binary(lang: TextOrder, op: &str, a: &V, b: &V, is: impl FnMut(bool) -> Option<bool>) -> Result<V, Fail> {
-    let num = |v: &V| -> Result<f64, Fail> {
-        match v {
-            V::Blank => Ok(0.0),
-            other => other
-                .num()
-                .ok_or_else(|| Fail::Error(format!("cannot convert \"{}\" to a number", other.text()))),
-        }
-    };
-    // a double's result, or the evaluator's when a double may not hold it
-    let held = |r: f64| {
-        if whole::is_past(r) || matches!(a, V::Whole(_)) || matches!(b, V::Whole(_)) {
-            large(|| general::arith(op, &a.wide(), &b.wide(), is))
-        } else {
-            Ok(V::Num(r))
-        }
-    };
+/// Whether `v` holds, as a condition.
+fn truthy(v: &V) -> Result<bool, Fail> {
+    Ok(general::truth(v)?)
+}
+
+/// Whether the comparison `a op b` holds, as the evaluator compares.
+fn compared(lang: TextOrder, op: &str, a: &V, b: &V) -> Result<bool, Fail> {
+    general::compares(lang, op, a, b).ok_or_else(|| {
+        Fail::Error(match (a, b) {
+            (V::Text(_), _) | (_, V::Text(_)) => "cannot compare a text value with a number".into(),
+            _ => "cannot compare True/False with a number".into(),
+        })
+    })
+}
+
+/// `a op b`; `kind(left)` tells what number a side is, by its expression.
+fn binary(
+    lang: TextOrder,
+    op: &str,
+    a: &V,
+    b: &V,
+    kind: impl FnMut(bool) -> Option<Kind>,
+) -> Result<V, Fail> {
     match op {
-        "+" | "-" => {
-            if *a == V::Blank && *b == V::Blank {
-                return Ok(V::Blank);
-            }
-            let (x, y) = (num(a)?, num(b)?);
-            held(if op == "+" { x + y } else { x - y })
-        }
-        "*" => {
-            if *a == V::Blank || *b == V::Blank {
-                return Ok(V::Blank);
-            }
-            held(num(a)? * num(b)?)
-        }
-        "/" => {
-            if *a == V::Blank {
-                return Ok(V::Blank);
-            }
-            let (x, y) = (num(a)?, num(b)?);
-            // DAX gives infinity on a zero divisor: no finite value to show
-            Ok(if y == 0.0 { V::Blank } else { V::Num(x / y) })
-        }
-        "^" => {
-            if *a == V::Blank {
-                return Ok(V::Blank);
-            }
-            Ok(V::Num(num(a)?.powf(num(b)?)))
-        }
-        "&" => Ok(V::Text(format!("{}{}", a.text(), b.text()))),
-        "=" | "==" | "<>" | "<" | ">" | "<=" | ">=" => {
-            let o = match (a, b) {
-                (V::Text(_), _) | (_, V::Text(_)) => {
-                    // `=` is the same in every language
-                    let lang = match op {
-                        "=" | "==" | "<>" => TextOrder::default(),
-                        _ => lang,
-                    };
-                    lang.compare_without_case(&a.text(), &b.text())
-                }
-                // (beside a decimal number, a whole one is compared as a double)
-                (V::Whole(x), V::Whole(y)) => x.cmp(y),
-                _ => {
-                    if op == "==" && (*a == V::Blank) != (*b == V::Blank) {
-                        return Ok(V::Bool(false));
-                    }
-                    num(a)?.partial_cmp(&num(b)?).unwrap_or(Ordering::Equal)
-                }
-            };
-            Ok(V::Bool(match op {
-                "=" | "==" => o == Ordering::Equal,
-                "<>" => o != Ordering::Equal,
-                "<" => o == Ordering::Less,
-                ">" => o == Ordering::Greater,
-                "<=" => o != Ordering::Greater,
-                _ => o != Ordering::Less,
-            }))
-        }
-        _ => unsupported(format!("operator {op}")),
+        "=" | "==" | "<>" | "<" | ">" | "<=" | ">=" => Ok(V::Bool(compared(lang, op, a, b)?)),
+        _ => Ok(general::arith(op, a, b, kind)?),
     }
 }
 
@@ -2695,16 +2875,16 @@ const COLUMN_ROLES: [&str; 3] = ["Columns", "Legend", "Series"];
 /// The small-multiples role.
 const PAGE_ROLES: [&str; 1] = ["SmallMultiple"];
 
-/// What [`evaluate`] returns per calculation: its values per level and cell, or why it has
+/// What [`evaluate`] returns per calculation: that its values are in the matrix, or why it has
 /// none.
-type Results = Vec<Result<HashMap<Lv, Vec<V>>, String>>;
+type Results = Vec<Result<(), String>>;
 
 /// The calculations `calcs` evaluated over matrix `m` (whose rows already hold a slot per
 /// field), in reference order; each calculation's values are written into `m` for the next.
 /// Beside them, per calculation, whether it failed on an error in a cell (the engine then fails
 /// the visual's query, so Desktop shows the whole visual in error), not on something BIcraft
 /// does not evaluate.
-fn evaluate(m: &mut Matrix, calcs: &[Calc]) -> (Results, Vec<bool>) {
+fn evaluate(m: &mut Matrix, calcs: &[Calc], evaluator: &mut dyn Evaluator) -> (Results, Vec<bool>) {
     let all_names: Vec<&str> = m.names.iter().flatten().map(String::as_str).collect();
     let mut out: Results = calcs.iter().map(|_| Err(String::new())).collect();
     let mut cell_errors = vec![false; calcs.len()];
@@ -2764,20 +2944,20 @@ fn evaluate(m: &mut Matrix, calcs: &[Calc]) -> (Results, Vec<bool>) {
             }
             continue;
         }
-        let mut values: HashMap<Lv, Vec<V>> = HashMap::new();
+        let mut values: Vec<(Lv, Vec<Cell>)> = Vec::new();
+        let mut words = Words::default();
         let mut why: Option<String> = None;
-        let whole;
+        let types = evaluator.types(expr, &m.typed_names());
         {
-            let mut ev = Eval::new(m, expr);
-            whole = ev.is_whole(expr);
+            let mut ev = Eval::new(m, &types, &mut *evaluator);
             'levels: for lv in &levels {
-                let n = ev.m.levels.get(lv).map_or(0, |l| l.rows.len());
+                let n = ev.m.levels.get(lv).map_or(0, Level::len);
                 let mut col = Vec::with_capacity(n);
                 for r in 0..n {
                     // an error in any cell fails the whole calculation, as the engine fails the
                     // visual's query (Desktop 2.160.1233.0)
                     match ev.eval(expr, &Cx::Cell(*lv, r), &[], 0) {
-                        Ok(v) => col.push(v),
+                        Ok(v) => col.push(words.cell(&v)),
                         Err(Fail::Error(e)) => {
                             why = Some(format!("an error in a cell of the visual matrix: {e}"));
                             if let Some(flag) = cell_errors.get_mut(k) {
@@ -2791,7 +2971,7 @@ fn evaluate(m: &mut Matrix, calcs: &[Calc]) -> (Results, Vec<bool>) {
                         }
                     }
                 }
-                values.insert(*lv, col);
+                values.push((*lv, col));
             }
         }
         if let Some(w) = why {
@@ -2800,23 +2980,39 @@ fn evaluate(m: &mut Matrix, calcs: &[Calc]) -> (Results, Vec<bool>) {
             }
             continue;
         }
-        if let Some(slot) = m.whole.get_mut(c.at) {
-            *slot = whole;
+        if let Some(slot) = m.types.get_mut(c.at) {
+            *slot = types.of(expr);
         }
-        for (lv, col) in &values {
-            if let Some(level) = m.levels.get_mut(lv) {
-                for (row, v) in level.rows.iter_mut().zip(col) {
-                    if let Some(slot) = row.get_mut(c.at) {
-                        *slot = v.clone();
-                    }
+        if types.of(expr) == Some(DataType::DateTime) {
+            all_dates(&mut words, &mut values);
+        }
+        for (lv, mut col) in values {
+            m.words.take(&words, &mut col);
+            if let Some(level) = m.levels.get_mut(&lv) {
+                for (r, cell) in col.into_iter().enumerate() {
+                    level.set(r, c.at, cell);
                 }
             }
         }
         if let Some(slot) = out.get_mut(k) {
-            *slot = Ok(values);
+            *slot = Ok(());
         }
     }
     (out, cell_errors)
+}
+
+/// Makes the numbers of a calculation of dates dates too, when some of its `values` are: a blank date
+/// plus a number is that number for the evaluator. (A sum of dates has numbers alone.)
+fn all_dates(words: &mut Words, values: &mut [(Lv, Vec<Cell>)]) {
+    let mut cells = values.iter().flat_map(|(_, col)| col);
+    if !cells.any(|c| words.holds(*c) == Holds::Date) {
+        return;
+    }
+    for c in values.iter_mut().flat_map(|(_, col)| col) {
+        if let V::Num(x) = words.value(*c) {
+            *c = words.cell(&V::Date(x));
+        }
+    }
 }
 
 /// Roles of a cartesian chart's legend and values (`clusteredColumnChart`, `lineChart`…).
@@ -2850,39 +3046,162 @@ fn visual_error(sp: &Split, results: &Results, cell_errors: &[bool]) -> Option<V
     })
 }
 
-/// A base row (the visual without its calculations) as a row of every field.
-fn full_row(sp: &Split, base: &[Value]) -> Vec<V> {
+/// A base row (the visual without its calculations) as a row of every field, whose types are
+/// `types`.
+fn full_row(sp: &Split, types: &[Option<DataType>], base: &[Value]) -> Vec<V> {
+    let cell = |b: &Option<usize>| b.and_then(|i| base.get(i));
     sp.map
         .iter()
-        .map(|b| b.and_then(|i| base.get(i)).map_or(V::Blank, V::of))
+        .zip(types)
+        .map(|(b, ty)| cell(b).map_or(V::Blank, |j| read(j, *ty)))
         .collect()
 }
 
-/// Inserts the calculations' cells into `row` (a base row of the data), from the values of
-/// level `lv` of `m`.
-fn insert_cells(row: &mut Value, sp: &Split, m: &Matrix, lv: Lv, results: &Results) {
+/// Inserts the calculations' cells into `row` (a base row of the data): those of row `at` of level
+/// `lv` of `m`.
+fn insert_cells(row: &mut Value, sp: &Split, m: &Matrix, lv: Lv, at: usize, results: &Results) {
     let Some(cells) = row.as_array_mut() else { return };
-    let full = full_row(sp, cells);
-    let key = m.key(lv, &full);
-    let at = m.levels.get(&lv).and_then(|l| l.index.get(&key)).copied();
-    let mut order: Vec<usize> = (0..sp.calcs.len()).collect();
-    order.sort_by_key(|k| sp.calcs.get(*k).map_or(usize::MAX, |c| c.at));
-    for k in order {
-        let Some(c) = sp.calcs.get(k) else { continue };
-        let v = match (results.get(k), at) {
-            (Some(Ok(values)), Some(r)) => values
-                .get(&lv)
-                .and_then(|col| col.get(r))
-                .map_or(Value::Null, V::json),
+    for (k, c) in sp.in_order() {
+        let v = match results.get(k) {
+            Some(Ok(())) => super::out_json(&shown(m.cell(lv, at, c.at))),
             _ => Value::Null,
         };
-        let pos = c.at.min(cells.len());
-        cells.insert(pos, v);
+        cells.insert(c.at.min(cells.len()), v);
+    }
+}
+
+/// Adds the calculations' columns to `rows` (the base rows of level `lv` of `m`, each at its place
+/// of `places` when they are not all their own).
+fn insert_columns(
+    rows: &mut ColumnRows,
+    sp: &Split,
+    m: &Matrix,
+    lv: Lv,
+    places: Option<&Vec<u32>>,
+    results: &Results,
+) {
+    for (k, c) in sp.in_order() {
+        let ok = matches!(results.get(k), Some(Ok(())));
+        rows.add(c.at, false, |i| match ok {
+            true => shown(m.cell(lv, placed(places, i), c.at)),
+            false => Out::Blank,
+        });
+    }
+}
+
+/// The place of row `i` in its level.
+fn placed(places: Option<&Vec<u32>>, i: usize) -> usize {
+    places.and_then(|p| p.get(i)).map_or(i, |r| *r as usize)
+}
+
+/// `row`, the grand total of `v` as its data writes it, with its times of day as they were evaluated:
+/// written, a time is cut to the second.
+fn exact_total(ctx: &mut Ctx<'_>, v: &Visual, sp: &Split, filters: &[Item], mut row: Vec<V>) -> Vec<V> {
+    let timed = |x: &V| matches!(x, V::Date(x) if x.fract() != 0.0);
+    if row.iter().any(timed)
+        && let Ok(total) = general::totals(ctx, v, filters)
+    {
+        for (x, b) in row.iter_mut().zip(&sp.map).filter(|(x, _)| timed(x)) {
+            if let Some(Out::Cell(c @ Stored::DateTime(_))) = b.and_then(|i| total.get(i)) {
+                *x = V::of_cell(c);
+            }
+        }
+    }
+    row
+}
+
+/// Whether the saved sort of the visual names a calculation.
+fn sorted_by_calculation(sp: &Split) -> bool {
+    let full = &sp.full;
+    let field = |i: usize| full.fields.get(i).map(|b| &b.field);
+    super::sort_spec(full, &super::projections(full))
+        .iter()
+        .any(|(i, _)| field(*i).is_some_and(is_stand_in))
+}
+
+/// The place of each member of a level, by its members on the level's fields.
+type Places = (Vec<usize>, HashMap<Vec<u64>, u32>);
+
+/// The order of a visual's rows when its saved sort names a calculation: that of the evaluator's sort
+/// by a measure.
+struct Sort<'a> {
+    m: &'a Matrix,
+    /// The fields it sorts by, those of the axes last, and whether each is descending.
+    spec: Vec<(usize, bool)>,
+    /// The grouping fields.
+    grouped: Vec<usize>,
+    /// Per level whose members are sorted by their whole value (`preview_axis_order.rs`), outermost
+    /// first; empty when one could not be evaluated.
+    whole: Vec<Places>,
+}
+
+impl<'a> Sort<'a> {
+    fn of(sp: &Split, m: &'a Matrix, whole: &[Lv]) -> Self {
+        let fields = 0..sp.full.fields.len();
+        let is_group: Vec<bool> = fields.clone().map(|f| m.axis_of(f).is_some()).collect();
+        let mut sort = Sort {
+            m,
+            spec: super::order_spec(&sp.full, &is_group),
+            grouped: fields.filter(|f| m.axis_of(*f).is_some()).collect(),
+            whole: Vec::new(),
+        };
+        let known: Option<Vec<Places>> = whole
+            .iter()
+            .map(|lv| {
+                let kept = m.kept(*lv);
+                let order = sort.order(*lv, m.levels.get(lv)?.len(), None);
+                let members = order.iter().map(|r| sort.members(*lv, *r as usize, &kept));
+                let places = members.zip(0u32..).collect();
+                Some((kept, places))
+            })
+            .collect();
+        sort.whole = known.unwrap_or_default();
+        sort
+    }
+
+    /// What tells apart row `row` of level `lv` on `fields`.
+    fn members(&self, lv: Lv, row: usize, fields: &[usize]) -> Vec<u64> {
+        let member = |f: &usize| self.m.words.member(self.m.held(lv, row, *f));
+        fields.iter().map(member).collect()
+    }
+
+    /// The order of the `len` rows of level `lv` (each at its place of `places` when they are not all
+    /// their own): by the places of the members above them and their own, then by the grouping fields;
+    /// without such a place, by their own values.
+    fn order(&self, lv: Lv, len: usize, places: Option<&Vec<u32>>) -> Vec<u32> {
+        let m = self.m;
+        let ranks = |f: usize| -> Vec<u32> {
+            let held: Vec<Cell> = (0..len).map(|i| m.sorted(lv, placed(places, i), f)).collect();
+            m.words.ranks(&held, m.lang, Blanks::First)
+        };
+        let kept = m.kept(lv);
+        let mut keys: Vec<(Vec<u32>, bool)> = Vec::new();
+        for (fields, place) in &self.whole {
+            if fields.iter().all(|f| kept.contains(f)) {
+                let of = |i: usize| place.get(&self.members(lv, placed(places, i), fields)).copied();
+                keys.push(((0..len).map(|i| of(i).unwrap_or(u32::MAX)).collect(), false));
+            }
+        }
+        if keys.is_empty() {
+            keys.extend(self.spec.iter().map(|(f, desc)| (ranks(*f), *desc)));
+        } else {
+            keys.extend(self.grouped.iter().map(|f| (ranks(*f), false)));
+        }
+        let mut order: Vec<u32> = (0..place(len)).collect();
+        order.sort_by(|a, b| {
+            let by = |(ranks, desc): &(Vec<u32>, bool)| {
+                let o = ranks.get(*a as usize).cmp(&ranks.get(*b as usize));
+                if *desc { o.reverse() } else { o }
+            };
+            keys.iter().map(by).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+        });
+        order
     }
 }
 
 /// Adds the visual calculations of `sp` to `d` (the data of `sp.base`, evaluated as `v`, whose
-/// grouping fields are `is_group`) and flags the hidden fields' columns.
+/// grouping fields are `is_group`) and to its rows kept in `every`, and flags the hidden fields'
+/// columns. Whether the rows of `every` are in another order than those written in `d`.
 pub(super) fn apply(
     ctx: &mut Ctx<'_>,
     v: &Visual,
@@ -2890,19 +3209,8 @@ pub(super) fn apply(
     is_group: &[bool],
     filters: &[Item],
     d: &mut Value,
-) {
-    // the visual's rows past its row limit: in the visual matrix, not shown
-    let rest = d.as_object_mut().and_then(|o| o.remove(REST_ROWS));
-    // and each subtotal level's
-    let level_rest: Vec<Option<Value>> = d
-        .get_mut("subtotals")
-        .and_then(Value::as_array_mut)
-        .map(|ls| {
-            ls.iter_mut()
-                .map(|l| l.as_object_mut().and_then(|o| o.remove(REST_ROWS)))
-                .collect()
-        })
-        .unwrap_or_default();
+    mut every: Option<&mut Every>,
+) -> bool {
     let base_width = sp.base.fields.len();
     let aligned = v.fields.len() == base_width && is_group.len() >= base_width;
     // the axes, by role
@@ -2910,6 +3218,7 @@ pub(super) fn apply(
         lang: ctx.text_order(),
         texts: crate::datasrc::relationship_keys(ctx.model),
         names: sp.names.clone(),
+        types: vec![None; sp.map.len()],
         ..Matrix::default()
     };
     for (full, b) in sp.map.iter().enumerate() {
@@ -2932,12 +3241,14 @@ pub(super) fn apply(
     // the axes follow the model's sort-by columns (a month name by its month number)
     if !sp.calcs.is_empty() {
         let fields: Vec<FieldRef> = sp.base.fields.iter().map(|b| b.field.clone()).collect();
-        let whole = general::whole_fields(ctx, &fields);
-        m.whole = sp
-            .map
-            .iter()
-            .map(|b| b.and_then(|i| whole.get(i)).copied().flatten())
-            .collect();
+        let types = general::field_types(ctx, &fields, filters);
+        // (a share of a Currency value is no Currency value)
+        let ratio = |i: usize| v.fields.get(i).is_some_and(|b| b.show_as.is_some());
+        let type_of = |i: usize| match ratio(i) {
+            true => Some(DataType::Double),
+            false => types.get(i).copied().flatten(),
+        };
+        m.types = sp.map.iter().map(|b| b.and_then(type_of)).collect();
         let axis: Vec<usize> = m.rows.iter().chain(&m.cols).chain(&m.pages).copied().collect();
         for full in axis {
             let Some(bi) = sp.map.get(full).copied().flatten() else {
@@ -2946,12 +3257,14 @@ pub(super) fn apply(
             let Some(FieldRef::Column { table, column }) = sp.base.fields.get(bi).map(|b| &b.field) else {
                 continue;
             };
-            if let Some(pairs) = super::sort_by_cells(ctx, table, column) {
-                let map: HashMap<Option<Key>, V> = pairs
+            if let Some(pairs) = super::sort_by_pairs(ctx, table, column) {
+                let pairs: Vec<(Cell, Cell)> = pairs
                     .iter()
-                    .map(|(value, by)| (V::of(value).key(&m.texts), V::of(by)))
+                    .map(|(value, by)| (m.words.cell(&V::of_cell(value)), m.words.cell(&V::of_cell(by))))
                     .collect();
-                m.sort_keys.insert(full, map);
+                m.words.classify(&m.texts);
+                let map = pairs.iter().map(|(value, by)| (m.words.member(*value), *by));
+                m.sort_keys.insert(full, map.collect());
             }
         }
     }
@@ -2961,43 +3274,82 @@ pub(super) fn apply(
     let on_axis: Vec<usize> = m.rows.iter().chain(&m.cols).chain(&m.pages).copied().collect();
     m.visual_sort = super::sort_spec(v, &super::projections(v))
         .into_iter()
+        .filter_map(|(f, desc)| Some((sp.map.iter().position(|b| *b == Some(f))?, desc)))
         .filter(|(f, _)| on_axis.contains(f))
         .collect();
     let (n, c, p) = (m.depth(Ax::Rows), m.depth(Ax::Cols), m.depth(Ax::Pages));
-    let rows_of = |x: Option<&Value>| -> Vec<Vec<V>> {
+    let rows_of = |m: &Matrix, x: Option<&Value>| -> Vec<Vec<V>> {
         x.and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_array)
-            .map(|r| full_row(sp, r))
+            .map(|r| full_row(sp, &m.types, r))
             .collect()
     };
-    // the levels the data holds; the leaves are every row of the visual, the rows shown and
-    // those past its row limit (Learn lists data limits among the features visual calculations
-    // do not support, so calculations walk the whole axis)
-    let mut leaves = rows_of(d.get("rows"));
-    leaves.extend(rows_of(rest.as_ref()));
-    let held = leaves.len();
-    m.add((n, c, p), leaves);
-    if let Some(t) = d.get("totals").and_then(Value::as_array) {
-        m.add((0, 0, p), vec![full_row(sp, t)]);
-    }
-    let subtotal_levels: Vec<(Lv, Vec<Vec<V>>)> = d
+    // the levels the data holds; the leaves are every row of the visual, those past its row limit
+    // too (Learn lists data limits among the features visual calculations do not support, so
+    // calculations walk the whole axis). The place of each row of a level kept as columns, when two
+    // of them are one
+    let columns: Vec<(usize, usize)> = sp
+        .map
+        .iter()
+        .enumerate()
+        .filter_map(|(full, b)| Some(((*b)?, full)))
+        .collect();
+    let width = sp.map.len();
+    let leaves = (n, c, p);
+    let mut held = 0usize;
+    let mut leaf_places = None;
+    let mut level_places: Vec<Option<Vec<u32>>> = Vec::new();
+    let levels: Vec<Lv> = d
         .get("subtotals")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            let r = usize::try_from(l.get("rows")?.as_u64()?).ok()?;
-            let k = usize::try_from(l.get("columns")?.as_u64()?).ok()?;
-            let mut rows = rows_of(l.get("data"));
-            rows.extend(rows_of(level_rest.get(i).and_then(Option::as_ref)));
-            Some(((r.min(n), k.min(c), p), rows))
+        .map(|l| {
+            let of = |k: &str| {
+                l.get(k)
+                    .and_then(Value::as_u64)
+                    .map_or(0, |x| usize::try_from(x).unwrap_or(usize::MAX))
+            };
+            (of("rows").min(n), of("columns").min(c), p)
         })
         .collect();
-    for (lv, rows) in subtotal_levels {
-        m.add(lv, rows);
+    if !sp.calcs.is_empty() {
+        match every.as_deref() {
+            Some(e) => {
+                held = e.main.rows.len();
+                leaf_places = m.add_every(leaves, &e.main.rows, &columns, width);
+            }
+            None => {
+                let rows = rows_of(&m, d.get("rows"));
+                held = rows.len();
+                leaf_places = m.add(leaves, rows);
+            }
+        }
+        if let Some(t) = d.get("totals").and_then(Value::as_array) {
+            let row = exact_total(ctx, v, sp, filters, full_row(sp, &m.types, t));
+            m.add((0, 0, p), vec![row]);
+        }
+        for (i, lv) in levels.iter().enumerate() {
+            let kept = every
+                .as_deref()
+                .and_then(|e| e.levels.get(i))
+                .and_then(Option::as_ref);
+            level_places.push(match kept {
+                Some(part) => m.add_every(*lv, &part.rows, &columns, width),
+                None => {
+                    let mut rows = rows_of(&m, d.pointer(&format!("/subtotals/{i}/data")));
+                    if m.kept(*lv).is_empty() {
+                        rows = rows
+                            .into_iter()
+                            .map(|r| exact_total(ctx, v, sp, filters, r))
+                            .collect();
+                    }
+                    m.add(*lv, rows)
+                }
+            });
+        }
     }
     // the levels a calculation navigates to
     let mut notes: Vec<String> = Vec::new();
@@ -3012,18 +3364,31 @@ pub(super) fn apply(
         let (e, _) = visual_calc::parse(&x.expression);
         e.as_ref().is_some_and(navigates)
     });
-    if nav && aligned {
+    // those whose members a sort by a calculation orders whole
+    let sorted = aligned && sorted_by_calculation(sp);
+    let whole: Vec<Lv> = match sorted && super::axis_order::applies(&sp.full) {
+        true if super::is_matrix(&sp.full) => (1..=n).map(|i| (i, 0, 0)).collect(),
+        true => vec![(n, 0, 0)],
+        false => Vec::new(),
+    };
+    if aligned && (nav || !whole.is_empty()) {
         // with the levels across the small multiples (COLLAPSE along ROWPAGES, LOOKUPWITHTOTALS)
-        let all: Vec<Lv> = (0..=n)
-            .flat_map(|i| (0..=c).flat_map(move |j| (0..=p).map(move |k| (i, j, k))))
-            .collect();
-        if all.len() > MAX_LEVELS {
+        let mut wanted: Vec<Lv> = match nav {
+            true => (0..=n)
+                .flat_map(|i| (0..=c).flat_map(move |j| (0..=p).map(move |k| (i, j, k))))
+                .collect(),
+            false => Vec::new(),
+        };
+        if wanted.len() > MAX_LEVELS {
             notes.push(format!(
                 "more than {MAX_LEVELS} levels: the visual matrix is not navigated"
             ));
-        } else {
+            wanted.clear();
+        }
+        wanted.extend(&whole);
+        if !wanted.is_empty() {
             let base_of = |full: usize| sp.map.get(full).copied().flatten();
-            for lv in all {
+            for lv in wanted {
                 if m.levels.contains_key(&lv) {
                     continue;
                 }
@@ -3032,11 +3397,18 @@ pub(super) fn apply(
                     Ok(rows) => {
                         let rows: Vec<Vec<V>> = rows
                             .iter()
-                            .map(|r| full_row(sp, &r.iter().map(out_json).collect::<Vec<_>>()))
+                            .map(|r| {
+                                let of = |b: &Option<usize>| b.and_then(|i| r.get(i));
+                                let fields = sp.map.iter().zip(&m.types);
+                                fields
+                                    .map(|(b, ty)| of(b).map_or(V::Blank, |o| of_out(o, *ty)))
+                                    .collect()
+                            })
                             .collect();
                         m.add(lv, rows);
                     }
-                    Err(r) => {
+                    Err(f) => {
+                        let r = f.reason();
                         notes.push(format!(
                             "level {lv:?} of the visual matrix could not be evaluated: {r}"
                         ));
@@ -3046,14 +3418,15 @@ pub(super) fn apply(
             }
         }
     }
-    if aligned && !sp.calcs.is_empty() && !densify(&mut m) {
+    if aligned && !sp.calcs.is_empty() && !densify(&mut m, whole_rows()) {
         notes.push(format!(
-            "more than {MAX_DENSE} cells: the visual matrix is not densified (calculations skip the \
-             member combinations without data)"
+            "more than {} cells: the visual matrix is not densified (calculations skip the \
+             member combinations without data)",
+            whole_rows()
         ));
     }
     let (results, cell_errors) = if aligned {
-        evaluate(&mut m, &sp.calcs)
+        calculated::with_evaluator(ctx, |e| evaluate(&mut m, &sp.calcs, e))
     } else {
         (
             sp.calcs
@@ -3066,26 +3439,74 @@ pub(super) fn apply(
     let error = visual_error(sp, &results, &cell_errors);
 
     // the data: columns, rows, total row, subtotals; then the indices that follow columns
-    let Some(o) = d.as_object_mut() else { return };
+    let Some(o) = d.as_object_mut() else { return false };
     let ok = o.get("status").and_then(Value::as_str) == Some("ok");
     if !ok {
-        return;
+        return false;
     }
-    if let Some(rows) = o.get_mut("rows").and_then(Value::as_array_mut) {
-        for r in rows {
-            insert_cells(r, sp, &m, (n, c, p), &results);
+    let mut moved = false;
+    if !sp.calcs.is_empty() {
+        for (i, r) in o
+            .get_mut("rows")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let at = placed(leaf_places.as_ref(), i);
+            insert_cells(r, sp, &m, leaves, at, &results);
         }
-    }
-    if let Some(t) = o.get_mut("totals") {
-        insert_cells(t, sp, &m, (0, 0, p), &results);
-    }
-    if let Some(levels) = o.get_mut("subtotals").and_then(Value::as_array_mut) {
-        for l in levels {
-            let r = l.get("rows").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let k = l.get("columns").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if let Some(data) = l.get_mut("data").and_then(Value::as_array_mut) {
-                for row in data {
-                    insert_cells(row, sp, &m, (r.min(n), k.min(c), p), &results);
+        if let Some(t) = o.get_mut("totals") {
+            insert_cells(t, sp, &m, (0, 0, p), 0, &results);
+        }
+        for ((l, lv), places) in o
+            .get_mut("subtotals")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .zip(&levels)
+            .zip(&level_places)
+        {
+            for (i, row) in l
+                .get_mut("data")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                insert_cells(row, sp, &m, *lv, placed(places.as_ref(), i), &results);
+            }
+        }
+        if let Some(e) = &mut every {
+            insert_columns(&mut e.main.rows, sp, &m, leaves, leaf_places.as_ref(), &results);
+            for ((part, lv), places) in e.levels.iter_mut().zip(&levels).zip(&level_places) {
+                if let Some(p) = part {
+                    insert_columns(&mut p.rows, sp, &m, *lv, places.as_ref(), &results);
+                }
+            }
+            // (what is estimated along a line of dates is written by row)
+            let estimated = ["anomalies", "forecast"].iter().any(|k| o.contains_key(*k));
+            moved = sorted && !estimated;
+            if moved {
+                let sort = Sort::of(sp, &m, &whole);
+                let order = sort.order(leaves, e.main.rows.len(), leaf_places.as_ref());
+                e.main.rows.reorder(&order);
+                let written = o.get_mut("subtotals").and_then(Value::as_array_mut);
+                let mut written = written.into_iter().flatten();
+                for (i, (lv, places)) in levels.iter().zip(&level_places).enumerate() {
+                    if let Some(Some(part)) = e.levels.get_mut(i) {
+                        let order = sort.order(*lv, part.rows.len(), places.as_ref());
+                        part.rows.reorder(&order);
+                    }
+                    if let Some(rows) = written
+                        .next()
+                        .and_then(|l| l.get_mut("data"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        let order = sort.order(*lv, rows.len(), places.as_ref());
+                        let row = |r: &u32| rows.get_mut(*r as usize).map(Value::take);
+                        *rows = order.iter().filter_map(row).collect();
+                    }
                 }
             }
         }
@@ -3110,26 +3531,10 @@ pub(super) fn apply(
     }
     let mut info: Vec<Value> = Vec::new();
     if let Some(cols) = o.get_mut("columns").and_then(Value::as_array_mut) {
-        let mut order: Vec<usize> = (0..sp.calcs.len()).collect();
-        order.sort_by_key(|k| sp.calcs.get(*k).map_or(usize::MAX, |x| x.at));
-        for k in order {
-            let Some(calc) = sp.calcs.get(k) else { continue };
-            let numeric = match results.get(k) {
-                Some(Ok(values)) => values
-                    .values()
-                    .flatten()
-                    .all(|x| matches!(x, V::Num(_) | V::Whole(_) | V::Blank)),
-                _ => true,
-            };
-            let boolean = match results.get(k) {
-                Some(Ok(values)) => {
-                    values.values().flatten().any(|x| matches!(x, V::Bool(_)))
-                        && values
-                            .values()
-                            .flatten()
-                            .all(|x| matches!(x, V::Bool(_) | V::Blank))
-                }
-                _ => false,
+        for (k, calc) in sp.in_order() {
+            let ty = match results.get(k) {
+                Some(Ok(())) => m.data_type(calc.at),
+                _ => "double",
             };
             let mut col = Map::new();
             col.insert("name".into(), json!(calc.name));
@@ -3138,16 +3543,7 @@ pub(super) fn apply(
                 json!(sp.roles.get(calc.at).cloned().unwrap_or_default()),
             );
             col.insert("kind".into(), json!("visual_calculation"));
-            col.insert(
-                "data_type".into(),
-                json!(if boolean {
-                    "boolean"
-                } else if numeric {
-                    "double"
-                } else {
-                    "string"
-                }),
-            );
+            col.insert("data_type".into(), json!(ty));
             col.insert("expression".into(), json!(calc.expression));
             let mut entry = json!({"name": calc.name});
             if let Some(Err(why)) = results.get(k) {
@@ -3173,6 +3569,7 @@ pub(super) fn apply(
     if let Some(e) = error {
         o.insert("error".into(), e);
     }
+    moved
 }
 
 #[path = "preview_viscalc_shape.rs"]
@@ -3185,3 +3582,7 @@ mod tests;
 #[cfg(test)]
 #[path = "preview_viscalc_whole_tests.rs"]
 mod whole_tests;
+
+#[cfg(test)]
+#[path = "preview_viscalc_types_tests.rs"]
+mod types_tests;

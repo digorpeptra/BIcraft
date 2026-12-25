@@ -19,6 +19,7 @@
 
 use std::path::Path;
 
+use bicraft_env::changes::{Changes, CommitError};
 use bicraft_report::Report;
 
 mod fields;
@@ -48,6 +49,8 @@ pub enum Error {
     /// A path or an object name cannot be used as a file or folder name.
     #[error("{path}: {message}")]
     InvalidPath { path: String, message: String },
+    #[error(transparent)]
+    Write(CommitError),
     #[error("{path}: {source}")]
     Io {
         path: String,
@@ -81,8 +84,13 @@ pub fn read_documents(docs: &[(String, Vec<u8>)]) -> Result<Report, Error> {
 /// Serializes a report as PBIR documents (paths relative to the report root), UTF-8 without BOM,
 /// 2-space indentation, LF, no trailing newline. Objects whose names cannot be used as folder or
 /// file names are skipped; [`check_names`] reports them.
+///
+/// A document keeps the `$schema` version it was read with, unless an edit gave it a property
+/// that version does not define: it then declares the newest published minor of the same major.
 pub fn write_documents(report: &Report) -> Vec<(String, Vec<u8>)> {
-    write::write(report)
+    let mut docs = write::write(report);
+    validate::raise_schemas(&mut docs);
+    docs
 }
 
 /// Reads `<Name>.Report/` (its `definition/`, `StaticResources/` and `CustomVisuals/`).
@@ -94,8 +102,15 @@ pub fn read_dir(report_dir: &Path) -> Result<Report, Error> {
 /// Writes `definition/` and `StaticResources/` under `<Name>.Report/`, removing page, visual and
 /// bookmark files that no longer exist. Never touches `definition.pbir`, `.platform` or `.pbi/`.
 pub fn write_dir(report: &Report, report_dir: &Path) -> Result<(), Error> {
+    let mut changes = Changes::new();
+    plan_dir(report, report_dir, &mut changes)?;
+    changes.apply_each().map_err(Error::Write)
+}
+
+/// Adds to `changes` what [`write_dir`] writes and removes.
+pub fn plan_dir(report: &Report, report_dir: &Path, changes: &mut Changes) -> Result<(), Error> {
     check_names(report)?;
-    fs::write(report_dir, &write_documents(report))
+    fs::plan(report_dir, write_documents(report), changes)
 }
 
 /// Validates PBIR documents against their declared `$schema` and checks cross-file consistency.

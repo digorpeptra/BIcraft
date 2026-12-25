@@ -130,7 +130,7 @@ pub const KINDS: &[KindSpec] = &[
         axis: None,
         object: "trend",
         en: "Trend line",
-        fr: "Ligne de tendance",
+        fr: "Courbe de tendance",
         single: true,
     },
     KindSpec {
@@ -322,7 +322,7 @@ const TRANSPARENCY: Opt = (
     "Transparence (%)",
     Ctl::Num(0.0, 100.0, 0.0, 0),
 );
-const STYLE: Opt = ("style", "Line style", "Style de trait", Ctl::Choice(STYLES));
+const STYLE: Opt = ("style", "Line style", "Style de ligne", Ctl::Choice(STYLES));
 const WIDTH: Opt = ("width", "Width", "Largeur", Ctl::Num(0.0, 100.0, 1.0, 1));
 const POSITION: Opt = ("position", "Position", "Position", Ctl::Choice(POSITIONS));
 const DATA_LABEL: Opt = (
@@ -939,7 +939,7 @@ fn item_ui(ui: &mut Ui, cx: &mut Cx<'_>, k: &KindSpec, i: usize, n: usize) {
     let on = item.get("show").and_then(Value::as_bool).unwrap_or(true);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(l.t("Show", "Afficher")).small());
-        let name = crate::tr!(l, "{head} Show", "{head} Afficher", head);
+        let name = crate::tr!(l, "{head} Show", "{head} : afficher", head);
         let r = widgets::switch(ui, on, cx.enabled.is_ok(), &name);
         let r = crate::panes::reason(r, l, &cx.enabled);
         if r.clicked() && cx.enabled.is_ok() {
@@ -1059,7 +1059,8 @@ fn option_ui(ui: &mut Ui, cx: &mut Cx<'_>, i: usize, head: &str, item: &Value, (
                     egui::DragValue::new(&mut x)
                         .range(lo..=hi)
                         .speed(speed)
-                        .max_decimals(decimals),
+                        .max_decimals(decimals)
+                        .custom_parser(crate::egui_names::typed(l)),
                 );
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, ok, &name));
                 let busy = r.dragged() || r.has_focus();

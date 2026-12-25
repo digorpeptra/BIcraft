@@ -14,7 +14,7 @@ ranking can differ from Desktop's. The answer says so in its `estimate` field.
   the command opens its form, where `kind`, `fields`, `measure`, `pairs`, `bins` and `top` can be
   set. **Add the explanation as a visual** (French: *Ajouter l'explication en visuel*), in the
   same right-click menu, adds the best explanation to the page (see below).
-- **MCP and CLI**: `run_command {id: "visual.analyze", params: {page, visual, point, kind?,
+- **MCP and CLI**: `run_command {command: "visual.analyze", params: {page, visual, point, kind?,
   fields?, measure?, pairs?, bins?, top?}}`. `point` is what the renderer's hit map gives a click,
   as `view.interact` `select` takes it (`[{c, v}]`). The command is read-only, allowed in server
   mode and to readers.
@@ -142,7 +142,7 @@ above. It does not reproduce Power BI's explanations, and its answer says so in 
   l'anomalie*). The entry shows only on a point the detection flags. The answer window lists the
   ranked fields. From the palette or the visual's More options menu, the form takes `point`,
   `compare`, `fields` and `top`.
-- **MCP and CLI**: `run_command {id: "visual.explain_anomaly", params: {page, visual, point?,
+- **MCP and CLI**: `run_command {command: "visual.explain_anomaly", params: {page, visual, point?,
   compare?, fields?, top?}}`. Without `point`, the anomaly furthest outside its range (its distance
   from the expected value over half the range's width) is explained. Read-only, allowed in server
   mode and to readers.

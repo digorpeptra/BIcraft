@@ -10,6 +10,8 @@ rust-version.workspace = true
 exclude.workspace = true
 keywords = ["power-bi", "pbix", "pbip", "tmdl", "dax"]
 categories = ["parser-implementations", "development-tools"]
+# The integration tests of `tests/` are the package `bicraft-engine-tests` (crates/engine-tests).
+autotests = false
 
 [features]
 # Tests of other crates (the UI's): Session::fake_snowflake_endpoint and fake_databricks_endpoint
@@ -37,6 +39,7 @@ bicraft-kusto.workspace = true
 bicraft-xmla.workspace = true
 bicraft-salesforce.workspace = true
 bicraft-azstorage.workspace = true
+bicraft-collation.workspace = true
 bicraft-cosmosdb.workspace = true
 bicraft-ldap.workspace = true
 bicraft-resourcegraph.workspace = true
@@ -81,6 +84,8 @@ bicraft-tmsl.workspace = true
 bicraft-vertipaq.workspace = true
 bicraft-scan.workspace = true
 bicraft-xpress9.workspace = true
+# more stack for measures nested deep (preview_eval_stack.rs)
+stacker.workspace = true
 # visual.build / visual.pack: a custom visual's TypeScript compiled and bundled with swc
 bicraft-tsbuild.workspace = true
 serde.workspace = true
@@ -101,8 +106,16 @@ yaml-rust2 = { version = "0.13", default-features = false }
 memchr = "2.8"
 
 [dev-dependencies]
+# what is really allocated, beside what the memory limit counts (examples/memory_count.rs; MIT OR Apache-2.0)
+cap = "0.1"
+# time zones by their POSIX rules (testsupport/zones.rs)
+jiff.workspace = true
 # JUnit structure checks of `project.test` (already in the tree through usvg)
 roxmltree = "0.21"
+# the rows of the DataModels the generated chains of conversions write (tests/files/chains_tests.rs)
+bicraft-metadata.workspace = true
+# the count of names read by lookups (tests/model/wide_tests.rs, examples/wide_bench.rs)
+bicraft-model = { workspace = true, features = ["count-lookups"] }
 # the scripted TDS server of the SQL Server connector tests
 bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
 # the scripted PostgreSQL server of the PostgreSQL connector tests

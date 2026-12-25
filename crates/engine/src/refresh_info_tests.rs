@@ -299,3 +299,28 @@ fn filetime_to_dax_serial() {
     assert_eq!(filetime_serial(0), None);
     assert_eq!(filetime_serial(i64::MAX), None);
 }
+
+/// The refresh times of a file whose `DataModel` is read by ranges are those of the whole one.
+#[test]
+fn the_times_of_a_large_file_are_read_where_they_are() {
+    let dir = crate::tempdir::TempDir::new("refresh-info-ranged");
+    let path = dir.join("times.pbix");
+    let mut s = Session::new();
+    s.execute("model.new", &serde_json::json!({"name": "Times"}))
+        .unwrap();
+    let m = "#table(type table [n = Int64.Type, t = text], List.Transform({1..500}, each {_, Text.From(_)}))";
+    s.execute("table.import", &serde_json::json!({"name": "T", "m": m}))
+        .unwrap();
+    s.execute("file.save_as", &serde_json::json!({"path": path}))
+        .unwrap();
+    let times = |min: usize| {
+        crate::preview::set_ranged_min(min);
+        let mut s = Session::new();
+        s.execute("file.open", &serde_json::json!({"path": path}))
+            .unwrap();
+        load(&s).unwrap()
+    };
+    let whole = times(usize::MAX);
+    assert!(whole.table("T").is_some());
+    assert_eq!(times(0), whole);
+}

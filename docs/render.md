@@ -78,7 +78,7 @@ the badges.
 culture is one parameter (`RenderOptions::culture`, en-US when empty or unknown): its decimal
 and group separators, minimum grouping (es: `1234`, `12.345`), percent layout, display-unit
 suffixes (`1,2 Mio.`), date order and separator and 12-hour clock come from `bicraft-locale`'s
-display data (64 cultures, roadmap M10.1). French groups with U+00A0, as Desktop 2.158's visuals
+display data (70 cultures, roadmap M10.1). French groups with U+00A0, as Desktop 2.158's visuals
 do (its DOM text), not CLDR's U+202F. Only the separators follow the culture: with a French
 model and a French UI Desktop 2.158 still writes display units as K, M, bn ("912K") and puts
 `%` where the format string does ("0.0%" → "38,0%", "0.0 %" → "38,0 %"), so the renderer
@@ -332,7 +332,9 @@ above 0.4, or lightness above 90 %) becomes black, a dark neutral white, and a c
 the bright colour of its hue band (yellow, cyan, green, light red, light magenta, amber, light
 blue, each at 7:1 or more on black). Text takes black where the pixels under it (sampled at three
 points of the run, or the layer's known backdrop) are light, else its mapped colour when that is
-light, else white. Images keep their pixels. Series of close hues share one bright colour
+light, else white; since 2026-12-23 what lies under a visual counts in files, PDFs and the viewer too, as it did
+on screen. Images keep their pixels, and only texts follow them: bars and lines over a light picture may
+not show ([G463](gaps-open.md#g463-the-report-templates-in-high-contrast-another-theme-and-right-to-left-2026-12-23)). Series of close hues share one bright colour
 (two blues draw the same), so since 2026-12-23 (G312) the charts also tell their data colours apart
 without colour, below; Power BI's own high-contrast rendering was not compared.
 In a PDF the vector operations record the colours as painted (fills, strokes and text runs
@@ -389,7 +391,11 @@ a vector scope (`canvas.rs` `VectorScope`) every canvas also records what it dra
 pixels: filled and stroked paths (with their transform, alpha, dash, caps and joins), text runs
 as shaped glyphs (face, glyph id, pen position), images, and the canvases composited into it
 (a visual, a table's scrolled grid, a clipped image) as clipped layers. `pdf.rs` writes that
-display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_recording`).
+display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_recording`). Nothing is
+painted meanwhile (since 2026-12-24, `canvas::RecordOnly`) but in high contrast, where a text's colour depends on the
+pixels under it, and when a canvas passes its operations: the page is then drawn again, painted, for that image. The
+bytes are the same either way (`a_pages_pixels_are_drawn_only_when_something_reads_them`). Exporting a page of four visuals,
+the whole command took about 130 ms instead of 300 (medians of five, test build, 4 cores shared with a build).
 
 - **Vectors.** Shapes, chart marks, axes, gridlines, borders and backgrounds are PDF paths;
   transparency is an `ExtGState` (`ca`/`CA`); a layer drawn at less than full opacity (the
@@ -415,7 +421,8 @@ display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_re
   the `scale` resolution (default 2, 192 px per inch). A canvas whose recording passes 200,000
   operations (a scatter of a million points, a huge table) is placed as an image of itself, one
   visual at a time (`raster_parts` in the result); SVG images are rasterized as in the PNG.
-- **File.** PDF 1.7, a classic cross-reference table, Flate-compressed streams, one shared
+- **File.** PDF 1.7, a cross-reference stream (§7.5.8), the structure tree in compressed object streams
+  (§7.5.7; every other object stays plain), Flate-compressed streams, one shared
   resource dictionary, the title (`title`, default the file's name) in the information
   dictionary, a file identifier (`ID`, a digest of the file's body); deterministic (no dates,
   no random ids): the same input gives the same bytes.
@@ -423,17 +430,24 @@ display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_re
   name (its name when it has none) and going to that page (`/Dest [page /Fit]`); with more than
   one page the file opens with the bookmarks shown (`/PageMode /UseOutlines`). ISO 32000-1
   §12.3.3.
+- **Links** (since 2026-12-24). A text box's links, the web addresses of a table's or matrix's cells, a button, image or
+  shape that opens a web address or a page, and a page navigator's buttons are link annotations (ISO 32000-1 §12.5.6.5):
+  `http`, `https` and `mailto` addresses, or a page of the document; an action that goes to a page left out, or
+  needs the report's state (Back, bookmarks, drillthrough), has none. Each is under a `Link` element that holds its
+  words (in the paragraph they are read in) and the annotation, whose `Contents` is those words. Read by pdf.js 4;
+  veraPDF 1.28.2 finds no failed rule (PDF/UA-1, and PDF/A-2b with `pdf_a`). Power BI Desktop's own PDF was not
+  looked at for links.
 - **Tagged.** The catalog says the file is tagged (`/MarkInfo << /Marked true >>`), gives its
   language (`/Lang`: the formatting culture, else the model's culture, else `en-US`) and asks
   viewers to show the title (`/DisplayDocTitle`). The structure tree (ISO 32000-1 §14.7, the
-  standard types of §14.8.4) is a `Document` with a `Sect` per page (`/T` its title), a `Sect`
-  per visual drawn (`/T` its title, else its automatic title, else its type), and in it a `P`
-  per line of text (runs that go on where the last one ended, on its baseline, join one
-  paragraph: a text box's words). A visual with alt text (General › Alt text, `altText`) is a
-  `Figure` with that `/Alt`: its marks and its labels are the figure's content, read as the alt
-  text. A picture-like visual without alt text (a chart, a map, an image: not a text box, table,
-  matrix, slicer, button, shape or card) is still a `Figure` for its graphics, its `/Alt` the
-  visual's title (else its automatic title), and its labels stay paragraphs. A table visual is
+  standard types of §14.8.4) is a `Document` with a `Sect` per page (`/T` its title) that an `H1`
+  heads with the page's name, a `Sect` per visual drawn (`/T` its title, else its automatic title,
+  else its type), and in it its title (`H2`) and subtitle (`P`), read first, then a `P` per line of
+  text (runs that go on where the last one ended, on its baseline, join one paragraph: a text box's
+  words). What a chart, a map or an image draws is a `Figure`; see "What a chart says" below. A button
+  or shape with alt text (General › Alt text, `altText`) is a `Figure` with that `/Alt`. A text box, a
+  card, a slicer, a table or a matrix keeps its text, its author's alt text read before it as a `P`; a
+  slicer also says what is selected. A table visual is
   a `Table`: a `TR` of `TH` header cells (`/A << /O /Table /Scope /Column >>`), a `TR` of `TD`
   cells per row shown and for the total row; a cell's text is its own content, and a row keeps
   its empty cells so every cell stays under its header. A matrix is a `Table` too (2026-12-01):
@@ -445,12 +459,26 @@ display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_re
   headers, a row header the row headers of the levels above it (the stepped layout puts every
   level in the first column, so `Headers` is what says a category is under its region). The visuals' sections are in reading order: the visuals' tab order (`tabOrder`)
   first, then the others top to bottom and left to right; the content streams stay in drawing
-  order. A glyph no character of its run maps to (a ligature) reads as U+FFFD in the
-  `ToUnicode` map, so every glyph drawn has text. Everything else (page and visual backgrounds,
+  order. A table that has more rows than it shows says which ones these are (`/Summary`, "Rows 1 to 24 of
+  1,200"). A cell, title or paragraph whose text was cut to fit, or reads from right to left, says its
+  whole text in its element's `ActualText`; a data bar or an icon without its value says the value. A
+  glyph no character of its run maps to (a ligature) reads as U+FFFD in the
+  `ToUnicode` map, so every glyph drawn has text. A run with a character no face has (a box), or
+  whose face is drawn as outlines, says its text in an `ActualText` (§14.9.4). Everything else (page and visual backgrounds,
   borders, cell backgrounds) is an `/Artifact`. Each piece is marked content with an `MCID`; pages carry
   `/StructParents` and `/Tabs /S`, a faded layer (a transparency group form) has its own
   `/StructParents` and its content is referenced with `/Stm`; the parent tree maps every `MCID`
   back to its element. Elements with no content are left out.
+- **What a chart says** (`crates/render/src/told.rs`, since 2026-12-24). The `Figure`'s `/Alt` is the alt text its
+  author wrote, else the visual's title, its type and what its values say: the highest and the lowest of up
+  to three measures with their categories, where a line starts and ends, or every value when there is one
+  row. After the figure comes a `Table` of its values, the first 100 rows and 12 columns, formatted as the
+  visual formats them. Its cells are `ActualText` over marked content that holds nothing, so that
+  nothing more is seen, selected, found or copied on the page; the chart's labels are then part of the
+  figure, which says them once. The words are the document's language's (English, French, German,
+  Spanish, Portuguese, Japanese, simplified Chinese), else English with its `/Lang`. `data_tables: false`
+  leaves the tables out, and so do a report whose Export data setting is None and an embed token that does
+  not allow `data`: the labels are then paragraphs again.
 - **PDF/UA and PDF/A** (`pdf_ua`, default on; `pdf_a`, default off). The structure is written
   either way; `pdf_ua` adds the identification: an uncompressed XMP metadata stream
   (`/Metadata`) with `dc:title`, `pdf:Producer`, `xmp:CreatorTool` (the information
@@ -489,7 +517,8 @@ images drawn and the text extracted through the maps (forms followed), the text 
 any marked content and whether marked content nests, the catalog's `Lang` and `MarkInfo`, the
 outline (title, depth, page) and the structure tree (type, title, alt text, page and the text of
 each element's marked content), with what does not hold together (an `MCID` the parent tree
-does not map back to its element). It reads classic cross-reference tables only and is bounded
+does not map back to its element). It reads one cross-reference table or stream, with object streams, no
+updates of a file, and is bounded
 against hostile input (`pdf_tests.rs`, its fuzz loop over truncations and flipped bytes).
 
 **Print** (`report.print`, File › Export › Print in the app): the pages picked as for Export to
@@ -510,6 +539,19 @@ extracts its titles, labels and values. The font subsets hold the glyphs used on
 reports, CFF faces subset (they are embedded whole), a print dialog of BIcraft's own (page setup,
 printer choice), the page background image's tiling options beyond the PNG's, CJK text without
 a CJK system font (drawn as boxes, as in the PNG; G43).
+
+**Read by assistive tools** (2026-12-24, G604). Four synthetic reports of four pages (English, French, Arabic from
+right to left, Japanese; charts, a card, a slicer, a gauge, a matrix, a table of 1,200 rows) before and
+after "What a chart says":
+
+| | English | French | Arabic | Japanese |
+|---|---|---|---|---|
+| File before (bytes) | 77,505 | 77,247 | 102,086 | 246,759 |
+| File after | 49,489 | 49,442 | 74,227 | 219,381 |
+
+The whole command took 142 ms before and 141 after (English; Japanese 150 and 150; medians of 15 alternated runs,
+test build, 4 cores). veraPDF 1.30.4's library finds no failed rule in the four files as PDF/UA-1, nor as PDF/A-2b with `pdf_a`. pdf.js 6.5 reads
+every element, alternative text, table and summary in order. poppler 24.02 copies the same text as before.
 
 ## Characters the bundled faces lack, in the app (2026-12-22)
 
@@ -558,6 +600,10 @@ the brackets. Any other line is shaped as before.
 - **Lines.** Text is measured, wrapped and cut with an ellipsis as it is read. A line cut from a paragraph keeps
   the paragraph's direction: it starts with an invisible direction mark when it would read the
   other way alone (`line_of`).
+- **Signs and amounts (2026-12-24).** The sign of a number stays at its left (`-1.50 ج.م.`): the algorithm alone
+  takes it for punctuation and puts it after the digits, which CLDR's patterns avoid with an invisible mark
+  (`signs`). In a visual that reads from right to left, a text of several parts without a letter (`1,234.50 ₪`,
+  `10 - 20`) is read from the right too (`in_turned`).
 - **Text boxes.** A line of several styles is ordered as one (`reordered_line`, `crates/render/src/bodies.rs`), and
   its parts are written in reading order.
 
@@ -674,11 +720,12 @@ the sea a tint of the first data colour, land near the page background, borders 
 from the theme's text and background, so light and dark both work; no tiles, a "Made with
 Natural Earth" mark. Since 2026-11-24 (the open basemap, by the maintainers' decision), a view
 under 90° of longitude takes Natural Earth's 1:50m countries and lakes
-(`crates/render/geo/ne_50m_basemap.bin`, 330 KB), and under 70° also the admin-1 boundaries and
+(`crates/render/geo/ne_50m_basemap.bin`, 286 KB), and under 70° also the admin-1 boundaries and
 city names (golden pages `maps.png` and `maps-dark.png`). The view fits the data (15 % around
 bubbles at Latitude and Longitude or at cities, 5 % around the main land of the countries and
 regions named). Since 2026-12-23 locations are countries, regions or states
-(`crates/render/geo/ne_10m_regions.bin`, 1.2 MB, `regions.rs`) or major cities, chosen by the
+(`crates/render/geo/ne_10m_regions.bin`, 1.2 MB, `regions.rs`), Natural Earth's 7,342 towns of 1:10m
+(`ne_10m_places.bin`, 236 KB, `towns.rs`) or continents (`continents.rs`), chosen by the
 column's data category, the columns beside it and the column's other names
 (`places.rs`, [the rules](formats/maps.md#which-place-a-name-means)): bubbles, or on a filled map the
 country or region filled with its Legend colour (else the first data colour). The locations not
@@ -929,7 +976,7 @@ categories of the snapshot's rows (1,000 at most), so the axis stopped there.
   categories kept stay within it (at least as many as two categories a line and bin allow): three
   value fields keep close to 3,500 categories (about 1,166 before), three legend series up to
   1,166 categories each. Columns over a continuous axis are reduced the same way.
-- *Where.* The engine reduces the whole result (up to 1,000,000 rows, kept for windows as a
+- *Where.* The engine reduces the whole result (up to 5,000,000 rows, kept for windows as a
   table's): `visual.rows` on such a chart answers its whole range whatever the offset asked
   (`data.categories`: `all` = `count` the categories kept, `sampled` the whole result's). Since
   2026-12-21 (G212) the points are chosen while the result is evaluated, from its sorted rows
@@ -1100,9 +1147,46 @@ Rules of BIcraft's own (Desktop's were not observed, G315), seen on the syntheti
   without a bar (it had one as long as a positive value's). Zeros and blanks are not counted.
 - **Funnels** read up to 1,000 stages (60 before) and scroll when a stage would be too thin for its
   value, about 11.5 px high; the rates over and under it stay those of the first and last stages.
+- **Negative bars' labels** moved inside their bar take the page's colour where the one set for them does
+  not read on the bar (`axes::moved_color`).
+- **Dates at the ends of an axis** are moved in when they would pass the visual's edge (`CatLabels::within`).
+
+BIcraft's own visuals (`cuts.rs`; in Power BI `visual_runtime/cuts.ts`; G462, G534, 2026-12-24; every limit is in
+[drawing-limits.md](drawing-limits.md)):
+
+- *Nothing to draw* is said in the middle of the visual: no value, none above zero where only those are
+  drawn (Marimekko, Sankey), or not enough room (where the words fit).
+- *What is left out* is said on one line under the drawing, and in the visual's note: items past those drawn,
+  negative values without a part of the whole, rows past those given. Under 72 px high only the note says it.
+- *Totals and shares are of all the data.* Series, groups or steps past the last place share it, named Other,
+  and the line counts them: Marimekko past 50 categories or 20 series, stacked Line / Area+ past 12, Scatter+ past 12 groups, Waterfall+
+  past 200 bars. Lines that are not stacked past 12, bullets and dumbbells past the room for a readable name
+  and calendars past the years that fit are counted.
+- *They are given as many rows as in Power BI* (their capabilities' data reduction, 30,000), not the
+  snapshot's 1,000.
+- A blank category is written "(Blank)", labels keep clear of targets, bars and one another, and a gauge's
+  scale goes below zero when its value or its target does.
 
 The HTML viewer (`crates/view/src/page.html`) follows the same rules since 2026-12-23, except what
 [G315](gaps-open.md#g315-charts-short-of-room-what-is-left-2026-12-23) lists.
+
+### The HTML viewer against the renderer (2026-12-23)
+
+`crates/engine/tests/report/viewer_templates_tests.rs` draws every page of the fourteen built-in report templates, in English
+and in French, with the renderer and with the page's own code (under node, measuring with the renderer's
+character widths), and compares each visual's words with their size, colour and weight; a difference left
+on purpose goes in its `KNOWN` list, empty today. A second test writes values with format strings in both.
+The visuals the page shows as the renderer's picture (BIcraft's own, Gantts) are only checked to have one.
+Positions and shapes are not compared there.
+
+`crates/render/src/viewer_tests.rs` compares them (2026-12-24): 400 random charts (columns, bars, lines, areas, combos,
+pies, donuts and scatters of 220 to 700 px, three looks, text, month and number axes) with random analysis lines, error
+bars, forecasts, anomalies, labels, legends and small multiples, drawn by both from one snapshot. Each mark of one (its
+outline, colour, opacity, width, dashes) and each text (its words, size, colour, weight, turn) must be in the other
+within 1.5 px, a text's height within 2. With the page as it was before, 261 of the 400 differed. The two still round
+apart: the page writes its shapes to a tenth of a pixel, the renderer puts each small multiple on a whole one; of 2,500
+charts three differed so, by a text cut a letter earlier or a label left out. Not compared: the order marks are drawn in,
+highlights, gradient legends, right-to-left visuals, other chart types.
 
 ## Dynamic format strings (2026-12-23)
 
@@ -1192,6 +1276,96 @@ Tests: `scroll_moves_ui_tests.rs` (eleven visuals over a page image held still),
 `rows_not_read_yet_are_drawn_as_lines_at_their_place` (`crates/render`),
 `a_visual_waiting_for_its_rows_says_so_without_blinking` (`visual_rows_ui_tests.rs`),
 `a_million_rows_fit_what_is_kept_for_windows` (`visual_rows_tests.rs`).
+
+## Results past a million rows (2026-12-23, G165, #35)
+
+*Before.* The whole result a visual's windows are cut from was written as JSON (a value takes
+72 bytes), then packed, so it stopped at 1,000,000 rows. Past them a chart's and a matrix's windows
+were refused, a table evaluated each window on its own, its visual calculations and "Show value as"
+stopped at the snapshot's rows, and the renderer ended every scroll bar at 1,000,000. Over
+1,500,000 rows (`large_result_bench`, dev profile, Linux, 4 cores): a window past row 1,000,000 of a
+table took 1.4 s, each time; a running sum's first window took 14.8 s and 875 MB of peak memory, and
+held two rows in three; the matrix and both charts were refused.
+
+*The rule.* **A whole result is columns; only a window's rows are written.** The evaluators
+already leave a plain table that way (`preview_columns.rs`): a code of 4 bytes per grouping column
+and row, a number of 9 bytes per value, 4 bytes for the row's place in the visual's order. Now
+every visual read in windows is left that way, with everything it needs from its rows:
+
+- *What reads every row reads the columns.* A chart's categories, small multiples and legend, a
+  waterfall's steps and a matrix's body rows are numbers of 4 bytes a row, told apart by the same
+  identity as before (the value as it is written), so the order of first appearance, and with it
+  every window, is that of a smaller result. The points of a continuous axis are chosen from them.
+- *What a value becomes after the evaluation* is another column: a percentage of a total, a visual
+  calculation. The visual matrix a calculation walks holds eight bytes a cell (a number, or the place
+  of a text in its column), found again through a table of row numbers (`row_slots.rs`) instead of a
+  map keyed by texts, and its partitions are sorted by ranks.
+- *What dresses a row* (conditional formatting, a measure's colours, error bars) is made for the rows
+  of a window, from the hidden fields' columns and each rule's lowest and highest value over every
+  row. A dynamic format is evaluated for the window's own values, subtotals included
+  (`preview_eval_formats.rs`).
+- *Subtotal levels* of a matrix are results of their own, kept the same way.
+
+*The bounds.* A whole result has as many rows as the evaluators give: 5,000,000 for one grouping
+column, or for several whose numbers of values, multiplied, stay under some 20,000,000 (a category
+and a short legend), their values computed over every combination at once
+(`MAX_COLUMN_CANDIDATES`); else 2,000,000 groups, made row by row (`MAX_FALLBACK_GROUPS`; under
+`BICRAFT_MEMORY_LIMIT` as many as it admits), as for a matrix of regions and their thousands of
+items. The results kept for windows take 256 MiB together, as before; a larger one is kept alone,
+up to 1 GiB: its evaluation held it whole anyway, so keeping the last one adds nothing to the peak.
+Under a memory limit (`BICRAFT_MEMORY_LIMIT`) what is kept is counted against it and dropped first.
+A window cut from a kept result is not kept a second time, unless its values have formats that were
+evaluated.
+
+*Drawing.* A window past the 1,000,000th item is drawn at its place, as any other. The renderer lays
+out a chart's categories, or a waterfall's steps, where the reader is and where the window is
+(`data::laid_out`, 1,000 at least from the reader's first), not every one of the whole result: the
+others are only counted, for the scroll bar (`ChartData::among`, `Bands::among`).
+
+*What is still not read* is said, never drawn as if complete:
+
+- a result past those rows. A plain table (no visual calculation nor "Show value as") is then read
+  up to its row 1,000,000, each window evaluated on its own: the data of the window says so
+  (`unread`: `from`, the first row not read, and `why`) and the scroll range ends on that row,
+  wherever the reader scrolls. A matrix, a chart or a table with calculations is refused, in the
+  snapshot too, and drawn as a visual without data, its note saying why;
+- a result that needs its rows written (sparklines, anomalies, forecasts, the groups of a DirectQuery
+  source) past 1,000,000 of them;
+- a chart whose items are not cut into windows (a waterfall over a continuous axis, or whose axis is
+  expanded several levels).
+
+A result past 1 GiB is not kept: it is read whole again at each window, slower, with the same rows.
+
+The answer of `visual.rows` carries the reason (`status` and `reason`, or `unread`). The visual says
+it itself, on the canvas and in every export, on a line under what it draws, "First rows only: 1,000 /
+6,000,000" (`first_rows_only` in `ui.strings`; the count alone where the words do not fit, nothing in
+a visual too low for a line, `parts::unread_line`), and `report.render`, so the CLI and MCP, in the
+visual's `note`: "only the first 1000 rows of 6000000 are read: …" with the reason. The HTML viewer,
+which draws the snapshot's rows, has the same line under each visual that has more; so has a report
+opened in the browser without a server.
+
+*Measured* (`cargo run --release -p bicraft-engine --example large_result_bench -- CASE ROWS`; here the
+dev profile, optimized, Linux, 4 cores, one run, the machine otherwise idle; the peak memory of the
+process, its data included, 275 MB for 3,000,000 rows and 892 MB with a text a row). The first window
+evaluates the result; every next one, the last rows included, took 0.01 s or less.
+
+| Visual | Rows | First window | Peak | Before |
+|---|---:|---:|---:|---|
+| Table, a sum per row | 1,500,000 | 0.95 s | 419 MB | 1.20 s; 1.4 s for each window past row 1,000,000 |
+| Table, a sum per row | 3,000,000 | 1.99 s | 610 MB | |
+| The same with a colour scale | 3,000,000 | 1.91 s | 609 MB | |
+| Running sum | 1,500,000 | 5.12 s | 420 MB | 14.80 s and 875 MB, then refused past the first rows |
+| Running sum | 3,000,000 | 9.42 s | 811 MB | |
+| Percent of the grand total | 1,500,000 | 1.35 s | 420 MB | 3.37 s and 617 MB, then refused past the first rows |
+| Percent of the grand total | 3,000,000 | 2.22 s | 638 MB | |
+| Matrix, regions of 100 items | 1,500,000 | 7.81 s | 400 MB | refused |
+| Matrix, regions of 100 items | 1,900,000 | 9.91 s | 471 MB | |
+| Column chart, a text category a row | 1,500,000 | 4.81 s | 740 MB | refused |
+| Column chart, a text category a row | 3,000,000 | 9.30 s | 1,190 MB | |
+| Line over a number axis | 3,000,000 | 1.07 s | 574 MB | refused at 1,500,000 |
+
+At 3,000,000 rows that matrix, and the column chart with a legend of 97 values, are refused: "more than
+2000000 groups".
 
 ## What Desktop drew of overflowing visuals (2026-12-21, #35)
 
@@ -1463,9 +1637,9 @@ visual's page, rectangle, key, type and the texts it must draw, so a comparison 
 that differs.
 
 ```text
-cargo xtask oracle-gen rendertest DIR         -> DIR/cmds.json, DIR/layout.json
-bicraft-cli run --file DIR/cmds.json          -> DIR/RenderTest.pbip and its two folders
-cargo xtask oracle-gen rendertest DIR canon   -> the project's GUIDs numbered in order
+cargo xtask oracle-gen rendertest DIR         #  DIR/cmds.json, DIR/layout.json
+bicraft-cli run --file DIR/cmds.json          #  DIR/RenderTest.pbip and its two folders
+cargo xtask oracle-gen rendertest DIR canon   #  the project's GUIDs numbered in order
 ```
 
 The same bytes on every platform: pages and visuals are named from their keys, the data is an M
@@ -2317,15 +2491,16 @@ Statuses: a visual is `drawn` only when everything it shows was evaluated. Text 
 values, button text and fill and titles bound to measures are evaluated (`docs/view-snapshot.md`,
 "Bound values"); when one of them, or a conditional format reading a measure, cannot be, the
 visual is `preview` with the reason. `TODAY()` / `NOW()` (and `UTCTODAY()` / `UTCNOW()`) return
-the system clock in UTC (Desktop uses the local time: they can differ by a day around midnight),
-or the fixed `as_of` of `report.render` / `view.set_as_of` / `bicraft-cli render --as-of` for
+the process's local time (the machine's time zone in the app and the CLI, UTC on a server unless it is
+given a zone: [data-sources.md](formats/data-sources.md), "Clock"), or the fixed `as_of` of `report.render` / `view.set_as_of` / `bicraft-cli render --as-of` for
 reproducible renders; a Desktop capture taken on another day shows other ages.
 
 All statuses: `drawn` (the renderer drew the visual from evaluated values, or a text box,
 shape, image, button), `preview` (made-up values or an unevaluated bound value, with the
 reason in `note`), `placeholder` (a type drawn as a labelled box), `blank` (a data visual with
 no field bound: Desktop's empty-visual prompt), `error` (the visual's query fails as a whole, its
-data's `error`: a visual calculation with an error in a cell, a chart with a legend and a second
+data's `error`: a measure, an aggregated column or a visual calculation with an error in a cell or in a total
+shown, a chart with a legend and a second
 value, a calculation group over whole sparklines; drawn as an error state with the reason in
 `note`, as Desktop 2.160.1233.0 shows such visuals,
 [formats/visual-calculations.md](formats/visual-calculations.md#what-desktop-shows-2026-12-13))
@@ -2435,7 +2610,8 @@ settings, not the algorithm, so the numbers can differ from Power BI's. The form
 The average, minimum, maximum, median, percentile, trend and ratio lines are drawn at the values the
 engine works out from every row of the result (`data.lines`, `crates/render/src/lines.rs`), not from the
 points drawn: a long continuous axis draws each stretch's lowest and highest point, a snapshot gives a
-visual's first 1,000 rows.
+visual's first 1,000 rows. What every visual leaves out, and how it says so, is in
+[drawing-limits.md](drawing-limits.md).
 
 - **Points.** Those the chart would draw if it drew them all: a category's rows added up, one series per
   legend value, a small multiple's rows on their own, the categories outside a continuous axis' start and

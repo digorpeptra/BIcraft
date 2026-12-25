@@ -6,14 +6,10 @@
 //! OCSP (`--tls-client-ocsp`). Certificates: `testdata/tls` (see its SOURCE.txt), and for OCSP a
 //! test PKI made at run time (testsupport/ocsp_pki.rs).
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 #[path = "../../../testsupport/ocsp_pki.rs"]
 mod ocsp_pki;
 
-#[path = "../../../testsupport/idp.rs"]
-mod idp;
+use crate::idp;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -21,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Alg, AuthConfig, Authenticator, Cidr, Grant, IssuerConfig, ProxyConfig, Secret};
 use bicraft_http::TlsAcceptor;
@@ -29,7 +26,6 @@ use bicraft_mcp::{HttpConfig, HttpServer};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::json;
-use tempdir::TempDir;
 
 const ISSUER: &str = "https://issuer.example";
 const HMAC_SECRET: &[u8] = b"tls-test-hmac-secret-0123456789abcdef";
@@ -63,6 +59,10 @@ struct Fixture {
 /// A TLS server asking for client certificates, with an API token, an HMAC OIDC issuer and a
 /// trusted proxy on loopback (whose certificate header must be ignored on TLS).
 fn fixture(name: &str) -> Fixture {
+    fixture_with(name, HttpConfig::default())
+}
+
+fn fixture_with(name: &str, base: HttpConfig) -> Fixture {
     let dir = TempDir::new(name);
     std::fs::create_dir_all(dir.path().join("a")).unwrap();
     let token = tokens::generate().unwrap();
@@ -84,7 +84,7 @@ fn fixture(name: &str) -> Fixture {
     let config = HttpConfig {
         auth: Some(Arc::new(Authenticator::new(auth).unwrap())),
         tls: Some(tls),
-        ..HttpConfig::default()
+        ..base
     };
     let server = HttpServer::start("127.0.0.1:0".parse().unwrap(), dir.path(), config).unwrap();
     Fixture {
@@ -312,6 +312,48 @@ fn a_stalled_handshake_times_out_without_holding_up_others() {
         ),
     }
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// A request in one TLS record sent a byte at a time ends at the head's deadline, as one over plain
+/// TCP does: each byte is progress to the socket, and none to the request.
+#[test]
+fn a_record_that_dribbles_in_ends_at_the_deadline() {
+    let mut config = HttpConfig::default();
+    config.head_limits.head_deadline = Duration::from_secs(2);
+    let f = fixture_with("mcptls-dribble", config);
+    let mut tcp = TcpStream::connect(f.server.addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut tls =
+        rustls::ClientConnection::new(client_config(None), ServerName::try_from("localhost").unwrap())
+            .unwrap();
+    while tls.is_handshaking() {
+        tls.complete_io(&mut tcp).unwrap();
+    }
+    tls.writer()
+        .write_all(&list_bytes(&[("X-Padding", &"a".repeat(200))]))
+        .unwrap();
+    let mut record = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut record).unwrap();
+    }
+    // the session tickets the server sends after the handshake are no answer
+    tcp.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    while tcp.read(&mut [0u8; 4096]).is_ok_and(|n| n > 0) {}
+    tcp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let started = Instant::now();
+    let mut answered = false;
+    for byte in &record {
+        // the deadline of a head is 2 s; the record would take a minute
+        let sent = tcp.write_all(std::slice::from_ref(byte)).is_ok();
+        let mut buf = [0u8; 64];
+        answered = !sent
+            || !matches!(tcp.read(&mut buf), Err(e) if matches!(e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+        if answered || started.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+    }
+    assert!(answered, "still open after {:?}", started.elapsed());
 }
 
 #[test]

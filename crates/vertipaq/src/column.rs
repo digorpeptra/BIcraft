@@ -224,6 +224,37 @@ pub fn ids_to_values(
     values_within(ids, dictionary, encoding, u64::MAX)
 }
 
+/// [`ids_to_values`] of `ids` that are all different: the texts are taken from the dictionary, not
+/// copied from it.
+pub fn distinct_ids_to_values(
+    ids: &[u32],
+    dictionary: Option<Dictionary>,
+    encoding: ColumnEncoding,
+) -> Result<Vec<CellValue>, Error> {
+    let mut dictionary = dictionary;
+    if encoding.kind == EncodingKind::Hash
+        && encoding.logical_type.is_none_or(|t| t == LogicalType::String)
+        && let Some(d) = &mut dictionary
+        && let DictionaryValues::Text(texts) = &mut d.values
+    {
+        let len = texts.len();
+        let first = usize::try_from(crate::FIRST_DATA_ID).unwrap_or(usize::MAX);
+        return ids
+            .iter()
+            .map(|&id| {
+                if id == NULL_DATA_ID {
+                    return Ok(CellValue::Null);
+                }
+                let at = usize::try_from(id).ok().and_then(|id| id.checked_sub(first));
+                at.and_then(|i| texts.get_mut(i))
+                    .map(|t| CellValue::Text(std::mem::take(t)))
+                    .ok_or(Error::DataIdOutOfRange { id, len })
+            })
+            .collect();
+    }
+    ids_to_values(ids, dictionary.as_ref(), encoding)
+}
+
 /// [`ids_to_values`] producing at most `max_bytes` (cells plus the text they own).
 fn values_within(
     ids: &[u32],
@@ -288,14 +319,15 @@ fn values_within(
 }
 
 /// Division by `Magnitude`, exact when the magnitude is 1, 10^-k or an integer.
-enum Scale {
+#[derive(Debug, Clone)]
+pub(crate) enum Scale {
     One,
     Multiply(i64),
     Divide(f64),
 }
 
 impl Scale {
-    fn new(magnitude: f64) -> Result<Scale, Error> {
+    pub(crate) fn new(magnitude: f64) -> Result<Scale, Error> {
         if !magnitude.is_finite() || magnitude <= 0.0 {
             return Err(Error::Malformed {
                 kind: FileKind::Column,
@@ -314,7 +346,16 @@ impl Scale {
         Ok(Scale::Divide(magnitude))
     }
 
-    fn apply(&self, n: i64, storage: StorageType, id: u32) -> Result<CellValue, Error> {
+    /// What whole numbers are multiplied by, when it is a whole number.
+    pub(crate) fn whole(&self) -> Option<i64> {
+        match self {
+            Scale::One => Some(1),
+            Scale::Multiply(k) => Some(*k),
+            Scale::Divide(_) => None,
+        }
+    }
+
+    pub(crate) fn apply(&self, n: i64, storage: StorageType, id: u32) -> Result<CellValue, Error> {
         let real = match self {
             Scale::One => None,
             Scale::Multiply(k) => {

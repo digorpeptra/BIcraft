@@ -8,17 +8,25 @@
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendExtra, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, parseIso, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText } from "./kit";
+import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendExtra, legendPlace, legendTitle, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { color, dim, dot, lineWidth, mix, pushCard, textW, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { cultureOf, word } from "./runtime/strings";
+import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { dateLabel } from "./runtime/format";
 
-export const MAX_ROWS = 20000;
+/** Most series; stacked, the last one past them, Other, adds up the rest, so that a stack and its shares are of all the data. */
 export const MAX_SERIES = 12;
-/** Most points of one series (distinct axis values). */
+/** Most points of one series (distinct axis values; of all of them together when stacked). */
 export const MAX_POINTS = 2000;
+/** Whether two boxes (`[x0, y0, x1, y1]`) come within 1 px of each other (scatter.ts `meets`). */
+function meets(a: number[], b: number[]): boolean {
+    return a[0] < b[2] + 1 && b[0] < a[2] + 1 && a[1] < b[3] + 1 && b[1] < a[3] + 1;
+}
+
+/** The width a category's name is given at least, in its text size: some 14 letters. */
+const LONG_NAME = 7.7;
 /** Most points with their own hit target (above it, each line is one target). */
 export const MAX_HIT_POINTS = 3000;
 /** Most labels of one series in the `all` mode (above it, none). */
@@ -210,6 +218,8 @@ interface LP {
     text: string | null;
     /** The point's own value (`v` is its top when stacked). */
     own: number | null;
+    /** The values of its rows added up, before a share of 100 % is made of it. */
+    sum: number | null;
     /** Stacked: the top of the series below at this point (0 for the first). */
     base: number;
 }
@@ -308,7 +318,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
     const lang = langOf(input);
-    const out: Out = { prims: [], hits: [] };
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], cuts };
     const p = out.prims;
     const rows = rowsOf(input, MAX_ROWS);
     // the axis: dates, numbers, else categories
@@ -336,6 +347,14 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const serIx = new Map<string, number>();
     const pts: LP[][] = [];
     const keyIx: Map<number, number>[] = [];
+    // stacked: the series past the last place are one, Other
+    const stacks = optBool(o, "stacked", false);
+    const places = placesOf(stacks ? rows.map((r) => cellText(r[1])) : [], MAX_SERIES);
+    const others: boolean[] = [];
+    const axisKeys = new Set<number>();
+    // the series and the points past the limits
+    const leftSeries = new Set<string>();
+    const leftPoints = new Set<string>();
     const lit = highlighted(input);
     for (let i = 0; i < rows.length; i++) {
         const c = rows[i][0];
@@ -357,6 +376,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             let ci = catIx.get(t);
             if (ci === undefined) {
                 if (cats.length >= MAX_POINTS) {
+                    leftPoints.add(cellText(rows[i][1]) + "\u0001" + t);
                     continue;
                 }
                 ci = cats.length;
@@ -365,26 +385,39 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             key = ci;
         }
-        const sk = cellText(rows[i][1]);
+        const name = cellText(rows[i][1]);
+        const point = name + "\u0001" + cellText(c);
+        if (stacks && !axisKeys.has(key)) {
+            if (axisKeys.size >= MAX_POINTS) {
+                leftPoints.add(point);
+                continue;
+            }
+            axisKeys.add(key);
+        }
+        const other = places.more > 0 && places.at.get(name) === MAX_SERIES - 1;
+        const sk = other ? "\u0001" : name;
         let si = serIx.get(sk);
         if (si === undefined) {
             if (series.length >= MAX_SERIES) {
+                leftSeries.add(sk);
                 continue;
             }
             si = series.length;
             serIx.set(sk, si);
-            series.push(cellLabel(input, 1, rows[i][1]));
+            others.push(other);
+            series.push(other ? word(lang, "Other") : cellLabel(input, 1, rows[i][1]));
             pts.push([]);
             keyIx.push(new Map());
         }
         let pi = keyIx[si].get(key);
         if (pi === undefined) {
             if (pts[si].length >= MAX_POINTS) {
+                leftPoints.add(point);
                 continue;
             }
             pi = pts[si].length;
             keyIx[si].set(key, pi);
-            pts[si].push({ key, v: null, v2: null, hl: null, row: i, text: null, own: null, base: 0 });
+            pts[si].push({ key, v: null, v2: null, hl: null, row: i, text: null, own: null, sum: null, base: 0 });
         }
         const q = pts[si][pi];
         const v = cellNum(rows[i][2]);
@@ -402,12 +435,18 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             q.hl = (q.hl === null ? 0 : q.hl) + hv;
         }
     }
+    cut(cuts, "Series grouped as Other: {0}", places.more);
+    cut(cuts, "Series not drawn: {0}", leftSeries.size);
+    cut(cuts, "Points not drawn: {0}", leftPoints.size);
     for (const l of pts) {
         l.sort((a, b) => a.key - b.key);
+        for (const q of l) {
+            q.sum = q.v;
+        }
     }
     // stacked: each series' values on the ones before it at the same axis value (rises on the
     // rises, falls under the falls), no second measure; labels keep each point's own value
-    const stacked = optBool(o, "stacked", false) && pts.length > 1;
+    const stacked = stacks && pts.length > 1;
     // stacked to 100 %: each value (and its second value and highlight) as its share of the
     // values' sizes at its axis value
     const percent = stacked && optBool(o, "percent", false);
@@ -473,6 +512,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         }
     }
     if (count === 0) {
+        nothing(cuts, false);
         return out;
     }
     const area = optBool(o, "area", false);
@@ -488,7 +528,9 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const endLabels = optBool(o, "endLabels", true);
     const tg = textIn(input, "legend", k.name, k.label);
     const showLegend = shownOr(tg, optBool(o, "showLegend", true));
-    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
+    const place = legendPlace(input, "Top");
+    const legendTop = place !== "Bottom";
+    const lgTitle = legendTitle(input, 1);
     const tx = textIn(input, "x", k.tick, k.text);
     const ty = textIn(input, "y", k.tick, k.text);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
@@ -522,13 +564,16 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const maxAbs = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     const named = !(series.length === 1 && series[0] === "");
     // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else the palette's
-    const colors = series.map((s, i) => optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i)));
+    const colors = series.map((s, i) => (others[i] ? otherInk(k) : optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i))));
     pushCard(p, k, w, h);
     let top = PAD;
-    // the legend's row: at the top, or at the bottom under the x labels
-    const legendRow = named && !endLabels && showLegend ? 20 + legendExtra(k, tg) : 0;
+    // the legend at the left or right takes its column from the plot
+    const side = named && !endLabels && showLegend ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "dash") : 0;
+    w -= side;
+    // else its row: at the top, or at the bottom under the x labels
+    const legendRow = named && !endLabels && showLegend && side === 0 ? 20 + legendExtra(k, tg) : 0;
     if (legendRow > 0 && legendTop) {
-        legend(out, input, k, series, colors, PAD, PAD + 4, w - PAD, tg, "dash");
+        legend(out, input, k, lgTitle, series, colors, PAD, PAD + 4, w - PAD, tg, "dash");
         top = PAD + legendRow;
     }
     top += titleAbove(p, k, yTitle, tyt, top, w);
@@ -629,23 +674,33 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     for (const t of xt) {
         widest = Math.max(widest, est(t[1], tx.set.size));
     }
+    if (kind === "category") {
+        // a long name is cut rather than the only one written
+        widest = Math.min(widest, LONG_NAME * tx.set.size);
+    }
     const room = xt.length > 1 ? (x1 - x0) / (xt.length - 1) : x1 - x0;
     const every = kind === "time" ? 1 : Math.max(1, Math.ceil((widest + 6) / Math.max(room, 1)));
+    let end = -Infinity;
     for (let i = 0; i < xt.length && showX; i++) {
         if (i % every !== 0) {
             continue;
         }
-        const s = kind === "category" ? fit(xt[i][1], tx.set.size, Math.max(room * every - 4, 0)) : xt[i][1];
-        if (s === "") {
+        const long = Math.min(Math.max(LONG_NAME * tx.set.size, room * every - 4), x1 - x0);
+        const s = kind === "category" ? fit(xt[i][1], tx.set.size, Math.max(long, 0)) : xt[i][1];
+        // (the first name, moved inside the visual, can reach the second)
+        const mid = inside(xt[i][0], s, tx.set.size, w);
+        const half = est(s, tx.set.size) / 2;
+        if (s === "" || mid - half < end) {
             continue;
         }
+        end = mid + half;
         p.push(line(xt[i][0], y1, xt[i][0], y1 + 3, axis, 1));
-        p.push(dressed(text(inside(xt[i][0], s, tx.set.size, w), y1 + 10 + (tx.set.size - k.tick) / 2, s, tx.set.size, k.text, "middle"), tx));
+        p.push(dressed(text(mid, y1 + 10 + (tx.set.size - k.tick) / 2, s, tx.set.size, k.text, "middle"), tx));
     }
     p.push(line(x0, y1, x1, y1, axis, 1));
     titleBelow(p, k, xTitle, txt, x0, x1, foot);
     if (legendRow > 0 && !legendTop) {
-        legend(out, input, k, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "dash");
+        legend(out, input, k, lgTitle, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "dash");
     }
     // the forecast cutoff (dates only, inside the data's range)
     let cutoff: number | null = null;
@@ -862,7 +917,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     for (let si = 0; si < pts.length; si++) {
         if (!hitPoints) {
             if (firstPrim[si] >= 0 && pts[si].length > 0) {
-                out.hits.push({ row: pts[si][0].row, prim: firstPrim[si], series: si, line: true });
+                out.hits.push({ row: others[si] ? -1 : pts[si][0].row, prim: firstPrim[si], series: si, line: true });
             }
             continue;
         }
@@ -879,12 +934,19 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             if (fade) {
                 hit.fade = true;
             }
+            if (others[si]) {
+                // several series' values: no row's own
+                hit.other = true;
+                hit.value = q.sum;
+            }
             out.hits.push(hit);
             p.push(fade ? dim(m) : m);
         }
     }
-    // value labels
+    // value labels: the series' own order, one that would run into a label written goes under its
+    // point, or is left out
     if (showLabels) {
+        const boxes: number[][] = [];
         for (let si = 0; si < pts.length; si++) {
             const l = pts[si];
             const at: [number, string][] = [];
@@ -928,8 +990,29 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
                 const own = l[i].own as number;
                 const s = percent ? pctText(own, pctDecimals(own), lang) : unitText(tl, own, maxAbs, lang, l[i].text !== null ? (l[i].text as string) : compact(own, null, lang));
                 const half = est(s, fontSize) / 2 + (k.pills ? 5 : 0);
-                const x = Math.max(Math.min(xs[si][i], w - half), half);
-                const at2 = valueLabel(p, k, x, sy(l[i].v as number), s, side, 6, fontSize);
+                // clear of the names at the lines' ends
+                const edge = endW > 0 ? x1 + 3 : w;
+                const x = Math.max(Math.min(xs[si][i], edge - half), half);
+                const tall = fontSize / 2 + (k.pills ? 3 : 0);
+                const away = 7 + tall - 5;
+                const top = sy(l[i].v as number);
+                const boxAt = (sd: string): number[] | null => {
+                    const y = top + (sd === "n" ? -away : away);
+                    const b = [x - half, y - tall, x + half, y + tall];
+                    return !boxes.some((q) => meets(b, q)) && (sd === "n" || b[3] <= y1) ? b : null;
+                };
+                const other = side === "n" ? "s" : "n";
+                let on = side;
+                let b = boxAt(side);
+                if (b === null) {
+                    on = other;
+                    b = boxAt(other);
+                }
+                if (b === null) {
+                    continue;
+                }
+                boxes.push(b);
+                const at2 = valueLabel(p, k, x, top, s, on, 7, fontSize);
                 p[at2] = dressed(p[at2], tl);
             }
         }

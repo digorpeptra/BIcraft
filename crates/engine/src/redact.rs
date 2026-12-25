@@ -567,18 +567,21 @@ impl Redactor {
 }
 
 /// The M texts of the model, a shared expression with its name.
-fn m_texts(m: &SemanticModel) -> Vec<(Option<&str>, &str)> {
+fn m_texts(m: &SemanticModel) -> Vec<(Option<&str>, std::borrow::Cow<'_, str>)> {
     let expressions = m
         .expressions
         .iter()
-        .map(|e| (Some(e.name.as_str()), e.expression.as_str()));
+        .map(|e| (Some(e.name.as_str()), e.expression.as_str().into()));
     let partitions = m
         .tables
         .iter()
         .flat_map(|t| &t.partitions)
         .filter(|p| crate::mquery::is_m(&p.source_type))
-        .filter_map(|p| Some((None, p.expression.as_deref()?)));
-    expressions.chain(partitions).collect()
+        .filter_map(|p| Some((None, p.expression.as_deref()?.into())));
+    // (a table whose refresh policy was applied has its query there)
+    let policies = m.tables.iter().flat_map(crate::refresh_policy::own_texts);
+    let policies = policies.map(|(_, text)| (None, text.into()));
+    expressions.chain(partitions).chain(policies).collect()
 }
 
 /// The names of the model's objects that formulas, queries and visuals refer to.
@@ -778,6 +781,12 @@ fn rewrite_m(
                 *e = new;
             }
         }
+        crate::refresh_policy::each_text(t, |_, text| {
+            if let Some(new) = f(text)? {
+                *text = new;
+            }
+            Ok::<(), String>(())
+        })?;
     }
     Ok(())
 }
@@ -1123,6 +1132,11 @@ fn redact_whole_model(
                 *e = r.placed(&format!("{base}: query {}", r.text(&t.name)), || r.m(e, None));
             }
         }
+        let place = format!("{base}: refresh policy of {}", r.text(&t.name));
+        let _ = crate::refresh_policy::each_text::<()>(t, |_, text| {
+            *text = r.placed(&place, || r.m(text, None));
+            Ok(())
+        });
     }
     if data {
         redact_literal_data(r, &mut m)?;
@@ -1346,9 +1360,10 @@ fn rename_project(rel: &str, text: &str, old: &str, new: &str) -> String {
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    bicraft_env::files::replace(path, bytes)
+        .map_err(|e| format!("{}: {}", path.display(), bicraft_env::files::explain(&e)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1605,7 +1620,7 @@ fn redact_package(
         return Ok(Vec::new());
     }
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     crate::save::replace_file_checked(out, package, None, None)?;
     Ok(vec![out.to_path_buf()])
@@ -1664,10 +1679,10 @@ fn redact_project(
             .to_string()
     };
     let old_name = stem(&model_dir);
-    let pbip = if ext(path).as_deref() == Some("pbip") {
-        path.to_path_buf()
-    } else {
-        project.root.join(format!("{old_name}.pbip"))
+    // (from the project's folder, as its other files: `sales.pbip` alone names `./sales.pbip`)
+    let pbip = match path.file_name() {
+        Some(name) if ext(path).as_deref() == Some("pbip") => project.root.join(name),
+        _ => project.root.join(format!("{old_name}.pbip")),
     };
     if !pbip.is_file() {
         return Err(format!(
@@ -1834,9 +1849,9 @@ fn redact_project(
                 }
                 (None, _) => {
                     if let Some(d) = to.parent() {
-                        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+                        bicraft_env::files::create_dirs(d).map_err(|e| format!("{}: {e}", d.display()))?;
                     }
-                    std::fs::copy(&f.from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                    bicraft_env::files::copy(&f.from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
                 }
             }
         }
@@ -2029,8 +2044,14 @@ fn write_data_model(
         stored,
         ..crate::pbix_struct::Load::files(None)
     };
-    let mut g = crate::pbix_struct::gather(&changes, model, &editor, bytes, &ld)
-        .map_err(|e| format!("the redacted model cannot be written into this PBIX: {e}"))?;
+    let mut g = crate::pbix_struct::gather(
+        &changes,
+        model,
+        &editor,
+        crate::pbix_struct::Stored::Bytes(bytes),
+        &ld,
+    )
+    .map_err(|e| format!("the redacted model cannot be written into this PBIX: {e}"))?;
     if data {
         // Each distinct text in first-occurrence order: the same values as row by row.
         let mut redact = |values: &bicraft_vertipaq::CodedColumn| {
@@ -2055,7 +2076,7 @@ fn write_data_model(
         }
     }
     let out = editor
-        .write_refreshed(&g.model, &g.data, &g.partitions, &refresh, None)
+        .into_refreshed(&g.model, g.data, &g.partitions, &refresh, None)
         .map_err(|e| e.to_string())?;
     Ok((out, r.data.len()))
 }
@@ -2270,7 +2291,7 @@ fn verify(r: &Redactor, written: &[PathBuf]) -> Result<u64, String> {
 /// at its places only.
 fn verify_places(r: &Redactor, m: &SemanticModel) -> Result<(), String> {
     for (own, e) in m_texts(m) {
-        if let Some(kind) = place_survivor(r, e, own) {
+        if let Some(kind) = place_survivor(r, &e, own) {
             return Err(format!("a redacted {kind} survives in a query"));
         }
     }

@@ -116,7 +116,7 @@ fn input(s: &Session, p: &Value, keys: &[&str]) -> Result<Input, String> {
             .tables
             .iter()
             .find(|x| x.name.eq_ignore_ascii_case(t))
-            .ok_or_else(|| format!("no table `{t}` in the model"))?;
+            .ok_or_else(|| crate::not_found::table(model, t))?;
         for c in &table.columns {
             if !columns.contains(&c.name) {
                 columns.push(c.name.clone());

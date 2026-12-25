@@ -4,6 +4,7 @@
 //! Role: convert pdf table
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use super::misc::binary;
 use super::table::{col, make};
@@ -44,69 +45,64 @@ fn page_option(name: &str, v: &Value) -> Res<Option<usize>> {
     }
 }
 
-/// The options BIcraft honours.
-struct Options {
-    start: usize,
-    end: Option<usize>,
-    /// `MultiPageTables`: join tables that continue on the next page (true by default).
-    multi: bool,
-}
+/// The options BIcraft honours: what `crate::pdf` reads, and whether tables that continue on the
+/// next page are joined (`MultiPageTables`, true by default).
+type Options = (pdf::Options, bool);
 
-/// `StartPage`, `EndPage`, `MultiPageTables`, `EnforceBorderLines = true` and
-/// `Implementation = "1.3"`; any other option
-/// that is set is refused with its reason.
+/// `StartPage`, `EndPage`, `MultiPageTables`, `EnforceBorderLines` and `Implementation = "1.3"`;
+/// any other option that is set is refused with its reason.
 fn options(v: &Value) -> Res<Options> {
-    let mut o = Options {
-        start: 1,
-        end: None,
-        multi: true,
-    };
+    let mut o = pdf::Options::default();
+    let mut multi = true;
     let r = match v {
-        Value::Null => return Ok(o),
+        Value::Null => return Ok((o, multi)),
         Value::Record(r) => r,
         other => return conv_err(other, "Record"),
     };
     for (name, value) in r.names.iter().zip(&r.values) {
         match (&**name, value) {
-            ("StartPage", _) => o.start = page_option(name, value)?.unwrap_or(1),
-            ("EndPage", _) => o.end = page_option(name, value)?,
+            ("StartPage", _) => o.first = page_option(name, value)?.unwrap_or(1),
+            ("EndPage", _) => o.last = page_option(name, value)?,
             (_, Value::Null) => {}
-            ("MultiPageTables", Value::Logical(m)) => o.multi = *m,
-            // ruled lines are always cell boundaries in BIcraft's detection
-            ("EnforceBorderLines", Value::Logical(true)) => {}
-            ("EnforceBorderLines", Value::Logical(false)) => {
-                return unsupported(
-                    "`Pdf.Tables` option `EnforceBorderLines = false`: BIcraft always uses ruled \
-                     lines as cell boundaries",
-                );
-            }
+            ("MultiPageTables", Value::Logical(m)) => multi = *m,
+            ("EnforceBorderLines", Value::Logical(e)) => o.enforce_border_lines = *e,
             // the version Desktop's navigator writes: BIcraft's own detection stands in for it
             // (its tables are not compared with Desktop's, docs/formats/pdf.md)
             ("Implementation", Value::Text(t)) if &**t == "1.3" => {}
-            ("Implementation", _) => {
-                return unsupported(
-                    "`Pdf.Tables` option `Implementation` other than \"1.3\": BIcraft has one \
-                     table detection of its own, which stands in for version 1.3",
-                );
+            ("Implementation", Value::Text(t)) if matches!(&**t, "1.1" | "1.2") => {
+                return unsupported(format!(
+                    "`Pdf.Tables` option `Implementation = \"{t}\"`: that older table detection of \
+                     Power Query is not available; BIcraft has one of its own, which stands in for \
+                     version 1.3"
+                ));
             }
+            ("Implementation", Value::Text(t)) => {
+                return expr_err(format!(
+                    "The option Implementation must be \"1.3\", \"1.2\", \"1.1\" or null, not \"{t}\"."
+                ));
+            }
+            ("Implementation", other) => return conv_err(other, "Text"),
             ("MultiPageTables" | "EnforceBorderLines", other) => return conv_err(other, "Logical"),
             _ => return unsupported(format!("`Pdf.Tables` option `{name}`")),
         }
     }
-    if o.end.is_some_and(|e| e < o.start) {
+    if o.last.is_some_and(|e| e < o.first) {
         return expr_err(format!(
             "The EndPage option is before the StartPage option ({}).",
-            o.start
+            o.first
         ));
     }
-    Ok(o)
+    Ok((o, multi))
 }
 
-fn caps(limits: &crate::Limits) -> Caps {
+fn caps(interp: &Interp) -> Caps {
+    let limits = &interp.limits;
+    let left = interp.time_left();
     Caps {
         max_stream_bytes: limits.max_bytes,
         max_total_bytes: limits.max_bytes.saturating_mul(4),
         max_glyphs: limits.max_cell_bytes,
+        deadline: left.and_then(|d| Instant::now().checked_add(d)),
         ..Caps::default()
     }
 }
@@ -118,14 +114,14 @@ fn pdf_tables(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if !matches!(arg(a, 0), Value::Binary(_)) {
         return conv_err(arg(a, 0), "Binary");
     }
-    let o = options(arg(a, 1))?;
+    let (options, multi) = options(arg(a, 1))?;
     let bytes = binary(arg(a, 0))?;
     interp.tick((bytes.len() / 64) as u64)?;
-    let pages = match pdf::pages(&bytes, &caps(&interp.limits), o.start, o.end) {
+    let pages = match pdf::pages(&bytes, &caps(interp), &options) {
         Ok(p) => p,
         Err(e) => return pdf_err(e),
     };
-    let found = pdf::tables(&pages, o.multi);
+    let found = pdf::tables(&pages, multi);
     let mut rows = Vec::with_capacity(pages.len().saturating_add(found.len()));
     for page in pages {
         let id = Value::text(format!("Page{:03}", page.number));

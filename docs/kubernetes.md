@@ -44,8 +44,8 @@ Multi-stage: `rust:1.99.1-alpine3.22` (pinned by tag and digest) builds the stat
 (amd64 or arm64); the final stage is `FROM scratch` with `/usr/local/bin/bicraft-cli`, an empty
 `/srv/bicraft` owned by UID 65532 and an empty `/tmp`. Nothing else: no shell, no package
 manager, no CA bundle. The HTTPS clients (OIDC discovery and JWKS, Databricks) use the Mozilla
-roots compiled into the binary (`webpki-roots`); **an issuer behind a private CA is not trusted**
-(no system store is read; a later lot could add a configurable CA file).
+roots compiled into the binary (`webpki-roots`) and the authorities of the file `BICRAFT_CA_FILE` names
+([auth.md](auth.md#an-organizations-own-authority)); no system store is read.
 
 - `USER 65532:65532`, `ENV TMPDIR=/tmp BICRAFT_SPILL_DIR=/tmp`, `EXPOSE 7878`.
 - `ENTRYPOINT ["/usr/local/bin/bicraft-cli", "serve"]`, `CMD ["--root", "/srv/bicraft", "--listen",
@@ -127,6 +127,8 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `server.idleTimeoutSeconds` | `0` | `--idle-timeout`; 0 = off |
 | `server.readyMemoryPercent` | `0` | `--ready-memory-percent`; 0 = off |
 | `server.maxDaxTimeoutSeconds`, `server.maxBatch` | `0` | `--max-dax-timeout`, `--max-batch`: the longest DAX `timeout_ms` a caller may ask for and the most commands of one `batch`; 0 = the server's defaults (120 s, 500) (docs/server-mode.md, "Caps") |
+| `server.maxCommandSeconds`, `server.maxRefreshSeconds` | `0` | `--max-command-time`, `--max-refresh-time`: how long a call may run, and one that refreshes the model; 0 = the server's defaults (600 s, 7200 s) (docs/server-mode.md, "The time of a call") |
+| `server.workspaceQuota` | `""` | `--workspace-quota`, e.g. `16Gi`: the disk the workspace may take, its recovery journals included; keep it below `persistence.size` by the size of the largest file. Empty = what the volume holds (docs/server-mode.md, "The storage of a workspace") |
 | `server.rateLimit`, `server.authFailureLimit` | `""` | `--rate-limit`, `--auth-failure-limit` (`PER_MINUTE[:BURST]`): requests per identity, failed sign-ins per client address (the ingress' address here); empty = off (docs/auth.md, "Rate limits") |
 | `server.localOffset` | `""` | `--local-offset`: Power Query's local clock (`+02:00`, minutes, `UTC`, `machine`); empty = UTC, as in the Power BI service (docs/formats/data-sources.md, "Clock") |
 | `recovery.enabled` | `true` | `--recovery-dir <mountPath>`: journals of unsaved edits (docs/recovery.md), one subfolder per workspace, on a claim of their own |
@@ -135,6 +137,10 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `recovery.allowAutosave` | `false` | `--allow-autosave`: the app may save PBIP projects automatically |
 | `server.allowedOrigins` | `[]` | `--allow-origin` (browsers only) |
 | `server.extraArgs`, `server.extraEnv` | `[]` | more `serve` arguments, more variables |
+| `network.proxy.url`, `noProxy` | `""`, `[.svc, .cluster.local]` | `BICRAFT_PROXY`, `BICRAFT_NO_PROXY`: the proxy web requests go through, without a user or password (the chart refuses one), and the hosts reached without it ([proxy.md](proxy.md)); the NetworkPolicy has to let the pod out to it |
+| `network.proxy.existingSecret`, `userKey`, `passwordKey` | `""`, `username`, `password` | a Secret with the sign-in on the proxy |
+| `network.proxy.resolves` | `false` | `--proxy-resolves`: the proxy finds the names; read [proxy.md](proxy.md#on-a-server) first |
+| `network.ca.configMapName` or `secretName`, `key` | `""`, `ca.crt` | `BICRAFT_CA_FILE`: the organization's own authorities (PEM), trusted besides the public ones |
 | `metrics.enabled` | `true` | `--metrics-listen <host>:<port>`: Prometheus `/metrics` on a port of its own (see "Observability") |
 | `metrics.port`, `metrics.host` | `9090`, `$(POD_IP)` | the metrics port and bind address (the pod IP from the downward API; `[$(POD_IP)]` on IPv6, `0.0.0.0` for `kubectl port-forward`) |
 | `metrics.workspaceLabel` | `false` | `--metrics-workspace-label` (per-workspace series) |
@@ -373,6 +379,7 @@ CA (`metrics.serviceMonitor.tlsConfig`).
 | `bicraft_tool_calls_queued`, `bicraft_tool_calls_running` | gauge | queued: tool calls waiting now at their workspace's session lock (behind a running call, or behind a waiting write); a call that gets the lock at once is never counted |
 | `bicraft_queue_rejections_total` | counter | 503 `busy` answers |
 | `bicraft_concurrent_reads` | gauge | read-only calls and viewer reads running now on shared sessions |
+| `bicraft_viewer_reads_waiting` | gauge | viewer reads and readers' calls waiting in line for their report's session (`--max-waiting-reads` at most on one session): above 0 most of the time, readers wait |
 | `bicraft_write_lock_wait_seconds` | histogram | how long a call that may change a session waited for the running reads |
 | `bicraft_revision_conflicts_total` | counter | calls refused because their `expected_revision` did not match (nothing ran) |
 | `bicraft_workspaces_open`, `bicraft_workspaces_max` | gauge | |
@@ -384,8 +391,8 @@ CA (`metrics.serviceMonitor.tlsConfig`).
 | `bicraft_spill_files`, `bicraft_spill_bytes` | gauge | backups moved to `BICRAFT_SPILL_DIR` under the budget |
 | `bicraft_aggregation_builds_running` | gauge | |
 | `bicraft_aggregation_builds_total` | counter | `result` (`built`, `stopped`) |
-| `bicraft_secured_states`, `bicraft_secured_state_bytes` | gauge | secured states kept for model roles and View as (one per set of roles and user, up to 8 per session) and the bytes they hold alone, summed over every session of the process (editors', read-only copies, document views; docs/auth.md "Model roles"); per workspace in `bicraft_workspace_secured_states` and `bicraft_workspace_secured_state_bytes` below |
-| `bicraft_secured_state_builds_total`, `bicraft_secured_state_evictions_total` | counter | secured states built (first use, or after a model or data change), and dropped to make room (past 8 per session or their quarter of the memory budget) |
+| `bicraft_secured_states`, `bicraft_secured_state_bytes` | gauge | secured states kept for model roles and View as (one per set of rows the roles keep, up to 32 per session) and the bytes they hold alone, summed over every session of the process (editors', read-only copies, document views; docs/auth.md "Model roles"); per workspace in `bicraft_workspace_secured_states` and `bicraft_workspace_secured_state_bytes` below |
+| `bicraft_secured_state_builds_total`, `bicraft_secured_state_evictions_total` | counter | secured states built (first use, or after a model or data change), and dropped to make room (past 32 per session or their quarter of the memory budget) |
 | `bicraft_draining`, `bicraft_build_info` (`version`), `bicraft_start_time_seconds` | gauge | |
 | `bicraft_workspace_tool_calls_total`, `bicraft_workspace_tool_call_seconds_total` | counter | `workspace`, only with `--metrics-workspace-label` (and only for workspaces an authorized tool call opened; 1024 at most) |
 | `bicraft_document_views_open` | gauge | `mode` (`edit`: an editor's session of its own; `read`: a reader's): browser tabs on their own file (docs/mcp.md, "Document views") |
@@ -393,6 +400,7 @@ CA (`metrics.serviceMonitor.tlsConfig`).
 | `bicraft_workspace_document_views_open` | gauge | `workspace`, only with `--metrics-workspace-label` |
 | `bicraft_recovery_journals`, `bicraft_recovery_journal_bytes` | gauge | journals of unsaved edits kept in `--recovery-dir`, and their bytes with the recovery copies (docs/recovery.md); read when scraped |
 | `bicraft_workspace_recovery_journals` | gauge | `workspace`, only with `--metrics-workspace-label` |
+| `bicraft_workspace_storage_bytes` | gauge | `workspace`, only with `--metrics-workspace-label` and `--workspace-quota`: what each workspace used since the start holds (docs/server-mode.md, "The storage of a workspace") |
 | `bicraft_workspace_secured_states`, `bicraft_workspace_secured_state_bytes` | gauge | `workspace`, only with `--metrics-workspace-label` (1024 workspaces at most): the secured states kept by the workspace's sessions (its editors' session, read-only copies and document views; each session counts in its workspace's gauge when the server opens it, read without locking a session) and their bytes; below the cap the workspaces add up to those totals |
 | `bicraft_control_requests_total`, `bicraft_control_request_errors_total` | counter | agents' requests to the UI control channel's relay (`--viewer-control`), and those that failed |
 
@@ -447,7 +455,8 @@ metadata:
   name: sales                          # the workspace id: a DNS label of at most 40 characters
 spec:
   sizeClass: medium                    # one of workspaces.classes (admin-defined)
-  volume: {size: 20Gi, reclaimPolicy: Retain}   # size at most the class's maxVolumeSize
+  volume: {size: 20Gi, reclaimPolicy: Retain}   # size at most the class's maxVolumeSize; quota: 16Gi,
+                                       # what the workspace may hold (docs/server-mode.md "Caps")
   idleTimeoutSeconds: 900              # 0: never stopped for idleness
   grants: ["token:agent", "group:bi-team"]   # editor access
   readers:                             # reader access (docs/auth.md "Roles")
@@ -457,6 +466,7 @@ spec:
       customData: tenant-7             # optional: what CUSTOMDATA() returns
   egress: []                           # names of workspaces.egressProfiles
   suspend: false
+  readReplicas: 0                      # read-only pods for the readers ("Read replicas of a workspace")
 status:                                # written by the controller
   phase: Idle | Starting | Running | Failed
   message: …
@@ -464,13 +474,16 @@ status:                                # written by the controller
   lastActivity: "2026-10-27T10:00:00Z"
   volumeClaim: bws-sales-data
   recoveryClaim: bws-sales-recovery
+  readyReadReplicas: 2                 # with readReplicas only
 ```
 
 An object in `readers` must name its roles: one without `modelRoles`, with an empty list or with a
 misspelt field sets `phase: Failed` and opens the workspace to none of its own grants, never a reader
 who sees everything (the message quotes no role name and no custom data). A controller older than this
-form refuses such an object the same way. The API answers a workspace's `readers` to its editors and
-admins only: a reader is not told the other readers, their roles or their custom data.
+form refuses such an object the same way. The API answers a workspace's `readers` and `grants` to its
+editors and admins only: a reader is not told who else may open it, the readers' roles or their custom
+data, nor why it failed when it did. What the cluster's API answers is quoted to admins only; the
+controller's log has it for the others.
 
 `kubectl get bws` lists the workspaces with their phase, class and last activity. For each one the
 controller applies (server-side apply, field manager `bicraft-controller`):
@@ -564,6 +577,47 @@ came through the gateway. This relies on a CNI that enforces NetworkPolicy. With
 (pod-address trust), a controller restart on a new address re-applies every workspace's Deployment,
 which restarts the awake workspaces (sessions are dropped without saving).
 
+### Two controllers
+
+```sh
+helm upgrade --install bi deploy/helm/bicraft-controller -n bi -f my-values.yaml \
+  --set controller.replicas=2 --set 'workspaces.gatewayTrustedCidrs={10.244.0.0/16}'
+```
+
+One controller leads and serves; the other holds nothing and takes over when the first stops (about
+2 s) or dies (up to 17 s, the time its lease runs out); the Service sends requests to it from its next
+readiness probe, at most 5 s later. Awake workspaces keep running through a
+take-over; the requests open at that moment are cut if the leader died, finished if it was stopped. How it
+is decided, and why the second one does not serve: [web-deployment.md](web-deployment.md#two-controllers-one-leader).
+
+- `workspaces.gatewayTrustedCidrs` is required: the addresses the controller's pods may have, usually
+  the cluster's pod range. The workspace pods take identity headers from that range, and their
+  NetworkPolicy still lets the controller's pods alone reach them: with several controllers, a network
+  plugin that enforces policies matters more.
+- The controller standing by answers `/readyz` with 503 `standby`, so it is never Ready: `kubectl
+  rollout status` does not finish, `helm --wait` does not wait for the leader, and an alert on
+  unavailable replicas fires. Who leads: `kubectl -n bi get lease <release>-bicraft-controller`.
+- An upgrade replaces both at once, as it replaces the only one today.
+- A leader the API server no longer answers goes on forwarding to workspaces that run, and wakes and
+  stops none. One that finds another leader ends with exit code 4 and is started again.
+
+### Read replicas of a workspace
+
+`spec.readReplicas: N` runs N pods of `bicraft-cli serve --read-only` (docs/server-mode.md, "Read-only
+servers") beside the workspace's own, up to `workspaces.maxReadReplicas`. Readers go to them, editors
+and embedded reports to the workspace's pod; they wake and stop with it, and each takes the resources
+of the workspace's size class. A reader stays on one replica; while none is ready the workspace's pod
+serves them, and a reader it began with stays there until they have been away for an hour.
+
+Their objects (Deployment, headless Service, NetworkPolicy) are named `bwr-<id>`. With `readReplicas`
+back at 0 the pods go; the objects are deleted with the workspace.
+
+The files are on one volume, mounted read-only by the replicas. With the default `volume.accessMode:
+ReadWriteOnce` every pod of the workspace must fit on **one node**: a replica that does not stays
+Pending. `ReadWriteMany`, on a storage class that offers it, spreads them; it cannot be changed once the
+volume exists. On a `ReadWriteOnce` volume, going from 0 to more replicas, or back, restarts the
+workspace's pod (unsaved edits stay in the recovery journal).
+
 ### The admin and agent API
 
 All routes need authentication; JSON in and out.
@@ -603,18 +657,24 @@ with the first and set `crd.install=false` on the others, all with the same `crd
 | `image.*`, `imagePullSecrets` | `bicraft`, appVersion | the image of the controller and of the workspace pods |
 | `crd.install`, `crd.group`, `crd.keep` | `true`, `bicraft.dev`, `true` | the CRD; the group is a placeholder until the project's domain is chosen |
 | `controller.admins` | `[]` | subjects allowed to create and delete workspaces (`--admin`, also `BICRAFT_CONTROLLER_ADMINS`) |
+| `controller.replicas` | 1 | above 1, one leads and the others stand by (`--lease NAME`; "Two controllers"); needs `workspaces.gatewayTrustedCidrs` |
 | `controller.port`, `intervalSeconds`, `shutdownGraceSeconds` | 7878, 5, 30 | the gateway port, the reconciliation period, the drain |
 | `controller.resources`, `extraArgs`, `extraEnv` | 100m/64Mi requests, 1 CPU/256Mi limits | |
-| `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy (with `certHeader`), `requireBoundTokens` (needs `oidc.issuers` and `trustedProxy.cidrs`: the gateway has no TLS of its own), configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`; a grant naming model roles stops the controller, which cannot pass them to the pods) |
+| `network.proxy.*` | | as in the `bicraft` chart, without `resolves` (`workspaces.pod.extraArgs` takes `--proxy-resolves`); the controller and the workspace pods go through it, the Kubernetes API is reached directly |
+| `network.ca.configMapName` or `secretName`, `key` | `""`, `ca.crt` | `BICRAFT_CA_FILE`: the organization's own authorities (PEM), for the controller's own requests; not given to the workspace pods |
+| `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy (with `certHeader`), `requireBoundTokens` (needs `oidc.issuers` and `trustedProxy.cidrs`: the gateway has no TLS of its own), configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`; a grant's model roles go to the pods with each request, "The gateway" above) |
 | `workspaces.classes`, `defaultClass` | small (448 MiB, 1 CPU), medium (1984 MiB, 2), large (8128 MiB, 8) | the size classes: `memoryLimitMiB`, `memoryBudgetMiB`, `memoryRequestMiB`, `cpu`, `cpuRequest`, `aggregations`, `spillSize`, `volumeSize`, `maxVolumeSize` |
 | `workspaces.defaultIdleTimeoutSeconds` | 900 | 0 = never stop |
 | `workspaces.defaultReclaimPolicy`, `storageClass` | `Retain`, cluster default | |
 | `workspaces.egressProfiles` | `{}` | `{name: {cidrs, ports, allowNetwork, databricksSecret: {name, key}}}` |
 | `workspaces.gatewayTrustedCidrs` | `[]` | empty: the controller pod's own address |
+| `workspaces.maxReadReplicas` | 4 | the most `spec.readReplicas` a workspace may ask for (100 at most) |
 | `workspaces.wakeTimeoutSeconds`, `networkPolicy` | 180, `true` | |
 | `workspaces.pod.*` | grace 30 s, uploads 4G | `shutdownGraceSeconds`, `maxUploadBytes`, `allowedOrigins`, `extraArgs`, `extraEnv`, `nodeSelector`, `tolerations`, `priorityClassName`, `annotations` |
 | `workspaces.pod.maxViewsPerUser`, `maxViews`, `viewIdleSeconds` | 0 (the server's 8, 32, 1800 s) | `--max-views-per-user`, `--max-views`, `--view-idle`: document views (browser tabs on their own file); each editor's is a model in memory, so size the classes for them |
+| `workspaces.pod.workspaceQuota` | `""` | `--workspace-quota` of every workspace, e.g. `8Gi`; a workspace may ask for less (`spec.volume.quota`), never for more. Empty: its own, else what its volume holds |
 | `workspaces.pod.allowAutosave` | `false` | `--allow-autosave` |
+| `workspaces.pod.viewerLogins` | `false` | `--viewer-logins-dir` on the recovery claim: logins, embed tokens issued and revoked, and what readers left in their reports outlive an idle stop; turn it on with embed tokens, or an idle stop forgets the revoked ones. Needs `workspaces.recovery.enabled` |
 | `workspaces.pod.localOffset` | `""` | `--local-offset` (empty: UTC) |
 | `workspaces.pod.viewerControl.existingSecret`, `.key` | `""`, `token` | `--viewer-control` with the token from this Secret (`BICRAFT_VIEWER_CONTROL_TOKEN`, at least 32 characters); the gateway forwards `X-Bicraft-Control` |
 | `workspaces.pod.embed.origins`, `.existingSecret`, `.key` | `[]`, `""`, `secret` | embedding (docs/embedding.md), as the `bicraft` chart's `viewer.embed`: `--embed-origin` for every workspace pod, and embed tokens on with the signing secret from this Secret, mounted read-only into each workspace pod and into the controller (`BICRAFT_EMBED_SECRET_FILE`), whose gateway forwards the embed page without credentials and an embed token once it has checked its signature and workspace; owners then reach the pods as owners (they issue and revoke the tokens) |
@@ -629,7 +689,10 @@ chart's `ConfigMap`; outside Helm, the same JSON can be written by hand
 **RBAC** (namespaced `Role`): `bicraftworkspaces` get/list/watch/create/patch/delete and their
 status get/patch; `deployments`, `services`, `persistentvolumeclaims`, `networkpolicies`
 get/list/create/patch. No delete on those (the garbage collector removes them), no pods, no secrets,
-no cluster role. `cargo xtask deploy check` refuses a wider role.
+no cluster role. With `controller.replicas` above 1, two more rules, for the lease the controllers elect
+their leader by: `create` on `leases` (a role cannot limit creating to a name: the controller could
+make other leases in its namespace, and read or change none of them) and `get` and `update` on the
+one lease named after the release. `cargo xtask deploy check` refuses a wider role.
 
 **Kubernetes API client.** Hand-written over `ureq` + rustls (no new dependency): in a pod it
 verifies the API server against the service account's `ca.crt`, sends the projected token and
@@ -638,9 +701,8 @@ another endpoint (e.g. `kubectl proxy`, for development).
 
 ### Limits of this lot
 
-- **One controller replica** (single point of failure; the gateway is also the data path, so its
-  CPU and network bound the throughput of uploads). Stage 3: leader election for the reconciler
-  (a `Lease`) and stateless gateway replicas sharing activity through the workspace status.
+- **One gateway serves** (the gateway is also the data path, so its CPU and network bound the
+  throughput of uploads); a second controller only stands by ("Two controllers").
 - Polling (every few seconds) rather than watches; fine for tens of workspaces.
 - Workspaces start at zero replicas and wake on their first request (the volume is bound then, with
   `WaitForFirstConsumer` storage classes).
@@ -674,10 +736,11 @@ agent (`auth.readerGrants` for read-only people).
 | `POST /w/<id>/view/login`, `GET /w/<id>/view/login/<code>` | the one-time browser login (bearer credential → URL → cookie) |
 | `POST …/api/logout?v=` | ends the browser login of this cookie (the app's **Sign out**); `{"all": true}` from an owner ends every login of the workspace (docs/auth.md, "Signing out") |
 
-Browser logins live in the pod's memory: a restart logs everyone out. `bicraft-cli serve
---viewer-logins-dir DIR` keeps them across restarts in an owner-only file, but the chart mounts no
-volume for it (the pod's file system is read-only), so it is not offered as a value; the
-trusted-proxy path, whose session is the proxy's, is not affected by restarts.
+Browser logins live in the pod's memory: a restart logs everyone out, forgets the embed tokens an owner
+revoked and what readers left in their reports. `viewer.logins.enabled` keeps them on a small claim of
+their own (`--viewer-logins-dir`, docs/auth.md, "Logins kept across restarts"); not with
+`replicaCount` above 1, where each pod would write its own logins over the others'. The trusted-proxy
+path, whose session is the proxy's, needs it for the last two only.
 
 There is no open-in-Desktop route on a server; the page's button becomes a download of the saved
 file through `/w/<id>/files/`. Nothing the viewer does writes the project, for editors too.
@@ -700,6 +763,7 @@ that does not fit is refused by the memory limit and the reader is told to retry
 | `viewer.documentViews.perUser` | `--max-views-per-user N` | 0 (8) | document views (a browser tab on its own file, a session of its own) one identity holds at once |
 | `viewer.documentViews.perWorkspace` | `--max-views N` | 0 (32) | document views open on the workspace; an editor's is a model in memory: size `model.memoryLimitMiB` for them |
 | `viewer.documentViews.idleSeconds` | `--view-idle SECS` | 0 (1800) | an unused document view closes (four times as long with unsaved edits, then kept in the recovery journal) |
+| `viewer.logins.enabled`, `.mountPath`, `.persistence.*` | `--viewer-logins-dir DIR` | off, `/var/lib/bicraft/logins`, 100Mi | browser logins, embed token lists and readers' states on a claim of their own (kept on uninstall unless `persistence.keep` is false) |
 | `viewer.control.enabled`, `.existingSecret`, `.key` | `--viewer-control` | off | the UI control channel relayed to editors' app pages (docs/web-deployment.md, "UI control channel"), its token from the Secret as `BICRAFT_VIEWER_CONTROL_TOKEN`; the chart refuses it without the Secret or without the viewer |
 | `viewer.embed.origins` | `BICRAFT_EMBED_ORIGINS` | `[]` | the origins allowed to frame the embed page `/w/<id>/view/embed/` (`https://host[:port]`, never `*`); every other page stays unframeable (docs/embedding.md) |
 | `viewer.embed.existingSecret`, `.key` | `BICRAFT_EMBED_SECRET_FILE` | `""`, `secret` | embed tokens on: the signing secret (at least 32 bytes) from this Secret, mounted read-only at `/etc/bicraft/embed/secret` |
@@ -746,7 +810,7 @@ never the view id, the action's values, a file name or a user id.
 | `cargo xtask deploy check` (unit test in `cargo xtask ci`) | Windows, Linux, no tools needed | every YAML parses; the Grafana dashboard parses and queries only metrics the code exposes; the metrics port differs from the MCP port and is declared; every `BICRAFT_*` variable named in `deploy/` and in this page is read by the code; every `serve` flag used by the manifests, the chart and the image exists; every `.Values` reference exists; the security and sizing invariants; the Dockerfile's pins, final stage, user and entry point |
 | `cargo xtask deploy smoke [--target T]` | Windows, Linux | the binary started with the plain manifest's arguments and variables (paths mapped to a scratch folder, listen on 127.0.0.1): probes, 401 without a token, 403 for a foreign `Host`, discovery, tool list, a generated PBIP project uploaded zipped, `open_file`, a DAX query over SSE, a sandbox refusal; `/metrics` scraped on its own port (draining 0, one open workspace, `dax.evaluate` and `file.open` series, MCP 200 and 401 counts, the manifest's memory limit, no query text or token) and 404 on the MCP port; then a half-sent upload, the shutdown (SIGTERM on Linux, `--drain-on-stdin-close` on Windows), 503 while draining, `bicraft_draining 1` while draining, the upload completed, exit 0, `TMPDIR` empty; every JSON log line parses and none carries the query, the fixture's data, a file name or the token |
 | `cargo xtask deploy kind-smoke` | where docker, kind, helm and kubectl are: GitHub's Linux runners ([ci.md](ci.md#kubernetes)) or any Linux machine | `helm lint --strict`, `helm template` (refusal without authentication, every option rendered), the image built and inspected, fixture and token made by the image, a kind cluster, `kubectl apply --dry-run=server -k deploy/manifests`, the chart installed in a `restricted` namespace, the same live checks through `kubectl port-forward`, scale to zero with a clean drain in the pod's log; the cluster, the image, dangling images and the whole BuildKit cache are always removed afterwards (use a docker host dedicated to builds, or `--keep`) |
-| `cargo xtask deploy controller-smoke` | same | `helm lint`/`template` of the controller chart (refusal without authentication, every option, a non-default CRD group), the image, four tokens and the fixture made by the image, a kind cluster, the chart in a `restricted` namespace; through a port-forward to the gateway: workspace created with the API (an agent may not), not listed for another identity, woken by its first MCP request, the live checks of `deploy smoke` through the gateway, a reader querying but refused an upload by the pod and refused a stop; a probe pod reaching the gateway but not the workspace pod (NetworkPolicy), even with a forged identity header; idle stop to zero, wake-up by the next request with the file still on the volume; a `kubectl apply`-declared workspace with `reclaimPolicy: Delete`; deletions (agent 403, admin 202), children collected, the retained volume kept and the other deleted; no panic in the controller log. On failure it prints pods, events, descriptions and logs before deleting the cluster; the cluster, the images, the probe image and the build cache are always removed |
+| `cargo xtask deploy controller-smoke` | same | `helm lint`/`template` of the controller chart (refusal without authentication, every option, a non-default CRD group), the image, four tokens and the fixture made by the image, a kind cluster, the chart in a `restricted` namespace; through a port-forward to the gateway: workspace created with the API (an agent may not), not listed for another identity, woken by its first MCP request, the live checks of `deploy smoke` through the gateway, a reader querying but refused an upload by the pod and refused a stop; a probe pod reaching the gateway but not the workspace pod (NetworkPolicy), even with a forged identity header; idle stop to zero, wake-up by the next request with the file still on the volume; a `kubectl apply`-declared workspace with `reclaimPolicy: Delete`; deletions (agent 403, admin 202), children collected, the retained volume kept and the other deleted; two controllers with one leader, a workspace with two read replicas serving its reader, the leader killed (SIGKILL) then stopped with the workspace's pods left as they were; no panic in the controller log. On failure it prints pods, events, descriptions and logs before deleting the cluster; the cluster, the images, the probe image and the build cache are always removed |
 
 Last runs (2026-10-27): `deploy smoke` passed on Windows (release build, drain via standard input)
 and in WSL Ubuntu (the static musl binary, drain via SIGTERM), each in about 1 s after the build.
@@ -781,17 +845,22 @@ through the port-forward (reader grant in the chart values); `deploy controller-
 with the viewer checks through the gateway (no one-time login there). Clusters and images removed
 afterwards.
 
+With two controllers and read replicas (2026-12-23, `claude/controller-replicas`; kind 0.30, Kubernetes 1.34):
+every step of `deploy controller-smoke` but the two NetworkPolicy ones passed, twice, in 171 and 173 s, with a development build in an
+Ubuntu image made beforehand, not the shipped image. A controller led and was Ready 17 and 19 s after the leader was killed, 2 and
+4 s after it was stopped. That machine's kernel does not let kindnet enforce policies, so those two steps only warned, in
+a local copy of the command ([G432](gaps-open.md#g432-several-controllers-and-read-replicas-away-from-a-one-node-test-cluster-2026-12-23)).
+
 `kind-smoke` fails with the list of missing tools when one is not on PATH. It compiles the
 workspace inside the image build: take a build slot on shared machines.
 
 ## Not done yet
 
-- Read replicas under the controller: a `readReplicas` field of the workspace resource that runs
-  that many read-only pods behind the workspace's Service (the Helm chart has them: "Read replicas").
-- Controller (done, section "The controller"): leader election and stateless gateway replicas, watches
+- Controller (done, section "The controller"): several serving gateways, watches
   instead of polling, the controller's own `/metrics` (stage 3).
 - Tracing (OpenTelemetry spans per tool call); alerting rules shipped with the chart.
-- Per-identity rate limits (stage 2); a private CA for OIDC issuers.
+- Per-identity rate limits (stage 2); the organization's authorities in the pods the controller makes
+  ([G636](gaps-open.md#g636-a-company-proxy-that-must-be-named-and-the-systems-certificates-2026-12-24)).
 - Signed images (they need the operator's signing key and registry), image scanning, allocator
   measurements in the container (stage 3). The bill of materials of the binaries' crates
   of the release archives is written by `cargo xtask sbom` ([ci.md](ci.md#assets-and-dependencies));

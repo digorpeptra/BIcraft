@@ -27,6 +27,119 @@ const THUMB_W: f32 = 196.0;
 const THUMB_H: f32 = 110.0;
 const GAP: f32 = 12.0;
 
+/// The templates' names, and below what each says of itself, by id: the texts of their `meta.json`
+/// once more, for the catalogue of the other languages. The reports themselves are in English or
+/// French.
+const NAMES: &[(&str, &str, &str)] = &[
+    ("care", "Hospital operations", "Activité hospitalière"),
+    ("cash-flow", "Cash and receivables", "Trésorerie et créances"),
+    ("charity", "Donations and grants", "Dons et subventions"),
+    ("energy", "Energy and utilities", "Énergie et fluides"),
+    ("finance-pnl", "Finance P&L", "Compte de résultat"),
+    (
+        "marketing-campaigns",
+        "Marketing campaigns",
+        "Campagnes marketing",
+    ),
+    ("people-analytics", "People analytics", "Analyse RH"),
+    ("plant", "Plant performance", "Performance de l'usine"),
+    (
+        "project-portfolio",
+        "Project portfolio",
+        "Portefeuille de projets",
+    ),
+    ("retail", "Retail executive", "Direction retail"),
+    ("saas-metrics", "SaaS metrics", "Indicateurs SaaS"),
+    ("sales-pipeline", "Sales pipeline", "Pipeline commercial"),
+    ("supply-chain", "Supply chain", "Chaîne d'approvisionnement"),
+    ("support", "Customer support", "Support client"),
+];
+const DESCRIPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "care",
+        "Emergency arrivals and waits against the four-hour standard, bed occupancy and discharges.",
+        "Arrivées et attentes aux urgences face à la norme de quatre heures, occupation des lits et sorties.",
+    ),
+    (
+        "cash-flow",
+        "Bank balance and its thirteen-week forecast, late invoices and who to call first.",
+        "Solde en banque et prévision à treize semaines, factures en retard et clients à relancer.",
+    ),
+    (
+        "charity",
+        "Gifts and donors by channel, grants in the pipeline and income by fund.",
+        "Dons et donateurs par canal, subventions en cours et ressources par fonds.",
+    ),
+    (
+        "energy",
+        "Electricity and gas use by site against forecast and weather, peaks, cost and carbon.",
+        "Consommation d'électricité et de gaz par site face à la prévision et à la météo, pointes, coûts et carbone.",
+    ),
+    (
+        "finance-pnl",
+        "Profit and loss by account and department, with budget against actual to date.",
+        "Compte de résultat par compte et service, avec le budget face au réalisé à date.",
+    ),
+    (
+        "marketing-campaigns",
+        "Spend, leads, pipeline and revenue by campaign and channel, year on year.",
+        "Dépenses, prospects, pipeline et revenu par campagne et canal, d'une année sur l'autre.",
+    ),
+    (
+        "people-analytics",
+        "Headcount, hires and leavers by team, attrition and why people leave.",
+        "Effectif, arrivées et départs par équipe, taux de départ et leurs raisons.",
+    ),
+    (
+        "plant",
+        "Overall equipment effectiveness by line and shift, downtime causes, scrap and yield.",
+        "Rendement des lignes par équipe, causes d'arrêt, rebuts et qualité du premier coup.",
+    ),
+    (
+        "project-portfolio",
+        "Project schedule and milestones, budget against cost, performance indices and risks.",
+        "Planning et jalons des projets, budget face aux coûts, indices de performance et risques.",
+    ),
+    (
+        "retail",
+        "Sales, margin and tickets by month, store and channel, against last year.",
+        "Ventes, marge et tickets par mois, magasin et canal, face à l'an dernier.",
+    ),
+    (
+        "saas-metrics",
+        "Recurring revenue, its movements and net retention by signup cohort.",
+        "Revenu récurrent, ses mouvements et la rétention nette par cohorte d'inscription.",
+    ),
+    (
+        "sales-pipeline",
+        "Open pipeline by stage, coverage and attainment by rep, and the quarter's forecast.",
+        "Pipeline ouvert par étape, couverture et atteinte par commercial, et prévision du trimestre.",
+    ),
+    (
+        "supply-chain",
+        "Weekly on time in full, stock cover and stock-outs, and supplier delays and scores.",
+        "Service à l'heure et complet par semaine, couverture et ruptures, retards et notes des fournisseurs.",
+    ),
+    (
+        "support",
+        "Service levels by priority and channel, the open queue and each agent's workload.",
+        "Niveaux de service par priorité et canal, la file ouverte et la charge de chaque agent.",
+    ),
+];
+/// The names of [`bicraft_templates::CATEGORIES`], for the same reason.
+const CATEGORIES: &[(&str, &str, &str)] = &[
+    ("sales", "Sales and marketing", "Ventes et marketing"),
+    ("finance", "Finance", "Finance"),
+    ("operations", "Operations", "Opérations"),
+    ("people", "People", "Ressources humaines"),
+    ("public", "Public and non-profit", "Public et associatif"),
+];
+
+/// The text of `id` in one of the lists above.
+fn said(list: &[(&'static str, &'static str, &'static str)], id: &str, l: Lang) -> Option<&'static str> {
+    list.iter().find(|x| x.0 == id).map(|(_, en, fr)| l.t(en, fr))
+}
+
 fn tlang(l: Lang) -> bicraft_templates::Lang {
     match l {
         Lang::Fr => bicraft_templates::Lang::Fr,
@@ -39,6 +152,15 @@ pub fn shown(l: Lang, category: Option<&str>) -> Vec<bicraft_templates::Template
     bicraft_templates::list(tlang(l))
         .into_iter()
         .filter(|t| category.is_none_or(|c| t.category == c))
+        .map(|mut t| {
+            if let Some(name) = said(NAMES, &t.id, l) {
+                t.name = name.to_string();
+            }
+            if let Some(text) = said(DESCRIPTIONS, &t.id, l) {
+                t.description = text.to_string();
+            }
+            t
+        })
         .collect()
 }
 
@@ -74,7 +196,7 @@ pub fn section(app: &mut App, ui: &mut Ui, category: &mut Option<&'static str>) 
         {
             *category = None;
         }
-        for (id, en, fr) in bicraft_templates::CATEGORIES {
+        for (id, en, fr) in CATEGORIES {
             let name = l.t(en, fr);
             if ui.selectable_label(*category == Some(*id), name).clicked() {
                 *category = Some(id);
@@ -258,5 +380,35 @@ pub fn create(app: &mut App, id: &str) {
         // the unsaved-changes question answers outside the File view, which then sees no flag
         app.backstage = None;
         app.close_backstage_now = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texts written here for the translators are those of the templates themselves, and a
+    /// gallery in German names each template in German.
+    #[test]
+    fn every_template_is_named_in_the_language() {
+        for (l, code) in [
+            (Lang::En, bicraft_templates::Lang::En),
+            (Lang::Fr, bicraft_templates::Lang::Fr),
+        ] {
+            for t in bicraft_templates::list(code) {
+                assert_eq!(said(NAMES, &t.id, l), Some(t.name.as_str()), "{}", t.id);
+                assert_eq!(
+                    said(DESCRIPTIONS, &t.id, l),
+                    Some(t.description.as_str()),
+                    "{}",
+                    t.id
+                );
+            }
+        }
+        assert_eq!(CATEGORIES, bicraft_templates::CATEGORIES);
+        let retail = |l| shown(l, None).into_iter().find(|t| t.id == "retail").unwrap();
+        let (en, de) = (retail(Lang::En), retail(Lang::from_tag("de")));
+        assert_ne!(en.name, de.name);
+        assert_ne!(en.description, de.description);
     }
 }

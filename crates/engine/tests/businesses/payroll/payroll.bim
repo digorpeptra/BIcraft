@@ -1,0 +1,426 @@
+{
+ "name": "payroll",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2023, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Department",
+    "columns": [
+     {
+      "name": "Department Code",
+      "dataType": "string",
+      "sourceColumn": "Department Code"
+     },
+     {
+      "name": "Department",
+      "dataType": "string",
+      "sourceColumn": "Department"
+     },
+     {
+      "name": "Town",
+      "dataType": "string",
+      "sourceColumn": "Town"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Department",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"departments.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Department Code\", Text.Trim, type text}, {\"Department\", Text.Trim, type text}, {\"Town\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Department Code\", \"Department\", \"Town\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Department Code\", type text}, {\"Department\", type text}, {\"Town\", type text}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Element",
+    "columns": [
+     {
+      "name": "Element",
+      "dataType": "string",
+      "sourceColumn": "Element"
+     },
+     {
+      "name": "Label",
+      "dataType": "string",
+      "sourceColumn": "Label"
+     },
+     {
+      "name": "Kind",
+      "dataType": "string",
+      "sourceColumn": "Kind"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Element",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"elements.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Element\", Text.Trim, type text}, {\"Label\", Text.Trim, type text}, {\"Kind\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Element\", \"Label\", \"Kind\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Element\", type text}, {\"Label\", type text}, {\"Kind\", type text}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Employee",
+    "columns": [
+     {
+      "name": "Employee",
+      "dataType": "string",
+      "sourceColumn": "Employee"
+     },
+     {
+      "name": "Name",
+      "dataType": "string",
+      "sourceColumn": "Name"
+     },
+     {
+      "name": "Sex",
+      "dataType": "string",
+      "sourceColumn": "Sex"
+     },
+     {
+      "name": "Born",
+      "dataType": "dateTime",
+      "sourceColumn": "Born"
+     },
+     {
+      "name": "Hired",
+      "dataType": "dateTime",
+      "sourceColumn": "Hired"
+     },
+     {
+      "name": "Left",
+      "dataType": "dateTime",
+      "sourceColumn": "Left"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Employee",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"people.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Employee\", Text.Trim, type text}, {\"Name\", Text.Trim, type text}, {\"Sex\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Employee\", \"Name\", \"Sex\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Employee\", type text}, {\"Name\", type text}, {\"Sex\", type text}, {\"Born\", type date}, {\"Hired\", type date}, {\"Left\", type date}}, \"en-US\"),\n    #\"One Line Each\" = Table.Distinct(#\"Changed Type\", {\"Employee\"})\nin\n    #\"One Line Each\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Position",
+    "columns": [
+     {
+      "name": "Employee",
+      "dataType": "string",
+      "sourceColumn": "Employee"
+     },
+     {
+      "name": "From",
+      "dataType": "dateTime",
+      "sourceColumn": "From"
+     },
+     {
+      "name": "To",
+      "dataType": "dateTime",
+      "sourceColumn": "To"
+     },
+     {
+      "name": "Department Code",
+      "dataType": "string",
+      "sourceColumn": "Department Code"
+     },
+     {
+      "name": "Grade",
+      "dataType": "string",
+      "sourceColumn": "Grade"
+     },
+     {
+      "name": "Hours",
+      "dataType": "double",
+      "sourceColumn": "Hours"
+     },
+     {
+      "name": "Salary",
+      "dataType": "decimal",
+      "sourceColumn": "Salary"
+     },
+     {
+      "type": "calculated",
+      "name": "Previous Department",
+      "dataType": "string",
+      "expression": "VAR Mine = Position[From] VAR Prior = TOPN(1, FILTER(CALCULATETABLE(Position,\n              ALLEXCEPT(Position, Position[Employee])), Position[From] < Mine), Position[From], DESC) RETURN MAXX(Prior, Position[Department Code])"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Position",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"posts.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Employee\", Text.Trim, type text}, {\"Department Code\", Text.Trim, type text}, {\"Grade\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Employee\", \"Department Code\", \"Grade\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Employee\", type text}, {\"From\", type date}, {\"To\", type date}, {\"Department Code\", type text}, {\"Grade\", type text}, {\"Hours\", type number}, {\"Salary\", Currency.Type}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Payslip",
+    "columns": [
+     {
+      "name": "Line",
+      "dataType": "int64",
+      "sourceColumn": "Line"
+     },
+     {
+      "name": "Employee",
+      "dataType": "string",
+      "sourceColumn": "Employee"
+     },
+     {
+      "name": "Paid",
+      "dataType": "dateTime",
+      "sourceColumn": "Paid"
+     },
+     {
+      "name": "For Month",
+      "dataType": "dateTime",
+      "sourceColumn": "For Month"
+     },
+     {
+      "name": "Department Code",
+      "dataType": "string",
+      "sourceColumn": "Department Code"
+     },
+     {
+      "name": "Element",
+      "dataType": "string",
+      "sourceColumn": "Element"
+     },
+     {
+      "name": "Amount",
+      "dataType": "decimal",
+      "sourceColumn": "Amount"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Payslip",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"payslips.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Employee\", Text.Trim, type text}, {\"Department Code\", Text.Trim, type text}, {\"Element\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Employee\", \"Department Code\", \"Element\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Line\", Int64.Type}, {\"Employee\", type text}, {\"Paid\", type date}, {\"For Month\", type date}, {\"Department Code\", type text}, {\"Element\", type text}, {\"Amount\", Currency.Type}}, \"en-US\"),\n    #\"No Line Twice\" = Table.Distinct(#\"Changed Type\", {\"Line\"})\nin\n    #\"No Line Twice\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Headcount",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(DISTINCTCOUNT(Position[Employee]), Position[From] <= Last, Position[To] >= Last || ISBLANK(Position[To]))"
+     },
+     {
+      "name": "Full-Time Equivalents",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(SUMX(Position, Position[Hours] / 35), Position[From] <= Last, Position[To] >= Last || ISBLANK(Position[To]))"
+     },
+     {
+      "name": "Average Headcount",
+      "expression": "AVERAGEX(VALUES('Date'[Month]), [Headcount])"
+     },
+     {
+      "name": "Hires",
+      "expression": "CALCULATE(COUNTROWS(Employee), USERELATIONSHIP(Employee[Hired], 'Date'[Date]), KEEPFILTERS('Date'[Date] >= DATE(2023, 1, 1)))"
+     },
+     {
+      "name": "Leavers",
+      "expression": "CALCULATE(COUNTROWS(Employee), USERELATIONSHIP(Employee[Left], 'Date'[Date]), NOT ISBLANK(Employee[Left]))"
+     },
+     {
+      "name": "Turnover",
+      "expression": "DIVIDE([Leavers], [Average Headcount])"
+     },
+     {
+      "name": "Gross Pay",
+      "expression": "CALCULATE(SUM(Payslip[Amount]), Element[Kind] = \"Gross\")"
+     },
+     {
+      "name": "Employer Cost",
+      "expression": "CALCULATE(SUM(Payslip[Amount]), Element[Kind] IN {\"Gross\", \"Employer\"})"
+     },
+     {
+      "name": "Gross per Person",
+      "expression": "DIVIDE([Gross Pay], CALCULATE(DISTINCTCOUNT(Payslip[Employee]), Element[Kind] = \"Gross\"))"
+     },
+     {
+      "name": "Median Salary",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(MEDIANX(Position, Position[Salary] * 35 / Position[Hours]), Position[From] <= Last, Position[To] >= Last || ISBLANK(Position[To]))"
+     },
+     {
+      "name": "Pay Gap",
+      "expression": "VAR W = CALCULATE([Average Salary], Employee[Sex] = \"F\") VAR M = CALCULATE([Average Salary], Employee[Sex] = \"M\") RETURN IF(NOT ISBLANK(W) && NOT ISBLANK(M), 1 - DIVIDE(W, M))"
+     },
+     {
+      "name": "Average Salary",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(AVERAGE(Position[Salary]), Position[From] <= Last, Position[To] >= Last || ISBLANK(Position[To]))"
+     },
+     {
+      "name": "Moves",
+      "expression": "CALCULATE(COUNTROWS(FILTER(Position, NOT ISBLANK(Position[Previous Department]) && Position[Previous Department] <> Position[Department Code])), USERELATIONSHIP(Position[From], 'Date'[Date]), KEEPFILTERS('Date'[Date] >= DATE(2023, 1, 1)))"
+     },
+     {
+      "name": "Cost over Twelve Months",
+      "expression": "CALCULATE([Employer Cost], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -12, MONTH))"
+     },
+     {
+      "name": "Seniority",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(AVERAGEX(Position, DATEDIFF(RELATED(Employee[Hired]), Last, DAY) / 365.25), Position[From] <= Last, Position[To] >= Last || ISBLANK(Position[To]))"
+     },
+     {
+      "name": "Paid Late",
+      "expression": "DIVIDE(SUMX(FILTER(Payslip, Payslip[For Month] < Payslip[Paid]), Payslip[Amount]), SUM(Payslip[Amount]))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Payslip_Paid",
+    "fromTable": "Payslip",
+    "fromColumn": "Paid",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Payslip_Employee",
+    "fromTable": "Payslip",
+    "fromColumn": "Employee",
+    "toTable": "Employee",
+    "toColumn": "Employee"
+   },
+   {
+    "name": "Payslip_Department Code",
+    "fromTable": "Payslip",
+    "fromColumn": "Department Code",
+    "toTable": "Department",
+    "toColumn": "Department Code"
+   },
+   {
+    "name": "Payslip_Element",
+    "fromTable": "Payslip",
+    "fromColumn": "Element",
+    "toTable": "Element",
+    "toColumn": "Element"
+   },
+   {
+    "name": "Position_Employee",
+    "fromTable": "Position",
+    "fromColumn": "Employee",
+    "toTable": "Employee",
+    "toColumn": "Employee"
+   },
+   {
+    "name": "Position_Department Code",
+    "fromTable": "Position",
+    "fromColumn": "Department Code",
+    "toTable": "Department",
+    "toColumn": "Department Code"
+   },
+   {
+    "name": "Position_From",
+    "fromTable": "Position",
+    "fromColumn": "From",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   },
+   {
+    "name": "Employee_Hired",
+    "fromTable": "Employee",
+    "fromColumn": "Hired",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   },
+   {
+    "name": "Employee_Left",
+    "fromTable": "Employee",
+    "fromColumn": "Left",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

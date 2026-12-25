@@ -17,56 +17,126 @@
 //!   it there. A row whose result is one gives up: the general path runs, and reports it or not
 //!   as before.
 //!
-//! Texts are not among the values: an expression that yields one, or anything not listed in
-//! [`Engine::lower_form`], is left to the general path. So are whole numbers a double may not hold
-//! (`V::Whole`): a column that has one, a result or a sum that may be one.
+//! Whole numbers a double may not hold (`V::Whole`) are values ([`P::Whole`]) that columns hold, that
+//! `+`, `-`, `*` and a sign give by the types of their sides, as the evaluator types them, that branches
+//! choose and iterators aggregate. Any other function that meets one, or gives one, is left to the
+//! general path, which knows more of its arguments.
+//!
+//! A measure's values by a key of the row (`preview_eval_keyed.rs`) are a column too, under a name of
+//! ours.
+//!
+//! Texts are values by their place among those the program holds (literals, a column's values) or
+//! among those a block makes ([`Work::made`]): they are chosen (`IF`, `SWITCH`), joined (`&`) and
+//! compared; any other operation on one fails here, and anything not listed in
+//! [`Engine::lower_form`] is left to the general path. Texts as a column stores them, which a
+//! constant matches in its own way, are compared by the evaluator, once per value.
 //!
 //! **Iterators** ([`Engine::iterate_blocks`], [`Engine::grouped_blocks`]). The values are computed
-//! on the pool, the sums made by one thread, in the order of the rows of each cell: a sum of
-//! doubles has the bits the evaluator's has, on any number of threads. So this only takes over
-//! from the evaluation row by row; where the evaluator weighs each combination of values by its
-//! rows ([`Engine::weighted`]) that order stays.
+//! on the pool. Those of one kind ([`Way`]) are added there too: Currency and whole numbers as they are,
+//! decimal numbers without an error but the last rounding ([`scan::RealSum`]). The others are dealt out by
+//! cell, each cell added by one thread, or, where the order does not matter (counts, extremes), each task adds
+//! its own rows and the few cells of the tasks are added together ([`Cell::merge`]). A sum has the bits the
+//! evaluator's has, on any number of threads.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
+use std::sync::{Arc, Mutex};
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::Locale;
 use bicraft_locale::collation::TextOrder;
+use bicraft_model::DataType;
 use bicraft_scan as scan;
+use bicraft_vertipaq::CellValue;
 
-use super::super::once::Bound;
+use super::super::currency::Kind;
+use super::super::once::{Bound, inside};
 use super::super::pred::{Cmp, cmp};
+use super::super::text::MAX_TEXT;
+use super::super::textof::TextOf;
 use super::super::{
-    Bind, abs_int_sign, arith, currency, divide, least_or_greatest, negate, round, timed_out, truth, whole,
+    Bind, Bounds, INTERVALS, abs_int_sign, arith, as_num, currency, date_diff, date_part, divide,
+    iterate_agg, iterator, keyword, least_or_greatest, math, negate, order_vals, round, shift_month, text,
+    text_of, timed_out, truth, whole,
 };
 use super::iterx::KPart;
+use super::keyed::{ours, own_function};
 use super::{
-    Acc, Agg, ColData, ColId, Combos, Engine, Entry, EntryKey, Env, FCtx, Fail, NONE, PredSet, Scope, Tab,
-    TabId, V, folds, internal, rel_key,
+    Acc, Agg, ColData, ColId, Combos, Engine, Entry, EntryKey, Env, FCtx, Fail, Lut, NONE, PredSet, RelKey,
+    Scope, Tab, TabId, V, folds, internal, numbered, rel_key,
 };
+use crate::preview::limit;
+
+#[path = "preview_eval_blocks_typed.rs"]
+mod typed;
+use typed::{Reg, Typed, is_blank};
 
 /// Rows of a block.
 const BLOCK: usize = 1024;
 
 /// Rows of a task.
-const CHUNK: usize = 1 << 16;
+const CHUNK: usize = limit(1 << 16, 512);
 
-/// Tasks whose values are held at once, waiting to be added in order.
-const WINDOW: usize = 32;
+/// Rows of a task whose values are held, waiting to be added in order.
+const HELD_ROWS: usize = limit(1 << 14, 1 << 6);
+
+/// Tasks whose values are held at once.
+const WINDOW: usize = limit(64, 3);
+
+/// Most lists the cells are dealt out to, each added by one thread.
+const LISTS: usize = 16;
+
+/// Most cells each task adds for itself first.
+const FEW_CELLS: usize = limit(256, 4);
 
 /// Fewest rows evaluated this way.
-#[cfg(not(test))]
-const MIN_ROWS: usize = 4096;
-#[cfg(test)]
-const MIN_ROWS: usize = 64;
+const MIN_ROWS: usize = limit(4096, 4);
 
-/// Combinations of values up to which the evaluator evaluates an iterator's body once for each.
-const MAX_COMBOS: usize = 1 << 22;
+/// Combinations of values up to which the evaluator can evaluate an iterator's body once for each,
+/// where it cannot be evaluated by blocks.
+pub(super) const MAX_COMBOS: usize = 1 << 22;
+
+/// Rows per combination of values that make evaluating a body once for each, weighed by its rows,
+/// cost less than evaluating it by blocks in every row (measured on 1 M rows: 64,000 combinations take
+/// 12 ms for one cell and 140 ms for 750, the blocks 5 and 10; 30,000 for ten cells 22 ms, the blocks 5). It
+/// changes no answer: sums are exact both ways.
+const ROWS_PER_COMBO: usize = 128;
+
+/// The same for one cell, each combination of which is weighed once.
+const ROWS_PER_COMBO_OF_A_CELL: usize = 32;
+
+/// Combinations a body is evaluated once for each of, whatever the rows.
+const FEW_COMBOS: usize = limit(2048, 64);
+
+/// Most combinations of the values a body reads, over a table of `rows` rows, evaluated once each for the cells
+/// of a grouping.
+pub(super) fn most_combos(rows: usize) -> usize {
+    (rows / ROWS_PER_COMBO).clamp(FEW_COMBOS, MAX_COMBOS)
+}
+
+/// [`most_combos`] for one cell.
+pub(super) fn most_combos_of_a_cell(rows: usize) -> usize {
+    (rows / ROWS_PER_COMBO_OF_A_CELL).clamp(FEW_COMBOS, MAX_COMBOS)
+}
+
+/// Most values of a column of texts, or texts of a part of the expression, that a program holds.
+const MAX_PART_VALUES: usize = 1 << 16;
+
+/// Values of a column up to which a part of the expression is evaluated for each, whatever the rows
+/// asked for; past them, once the rows asked for are as many ([`Engine::lower_by_value`]).
+const FEW_PART_VALUES: usize = limit(1 << 16, 16);
 
 /// Most values of a column a part of the expression is evaluated for by the evaluator.
-const MAX_PART_VALUES: usize = 1 << 16;
+const MAX_LARGE_PART: usize = 1 << 22;
+
+/// Most parts whose values the programs of an evaluation share.
+const MAX_PARTS: usize = 64;
+
+/// Most columns whose values the programs of an evaluation share, and most values of one.
+const MAX_SHARED: usize = 8;
+const MAX_SHARED_VALUES: usize = 1 << 20;
 
 /// Most operations of a program.
 const MAX_OPS: usize = 256;
@@ -79,13 +149,18 @@ const MAX_CELLS: usize = 1 << 20;
 const SMALL: u64 = 1 << 52;
 
 /// A value of an expression in a row.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum P {
+    #[default]
     Blank,
     Num(f64),
+    /// A whole number a double may not hold.
+    Whole(i64),
     Cur(i64),
     Date(f64),
     Bool(bool),
+    /// A text, by its place: among [`Program::texts`], then [`Work::made`].
+    Text(u32),
     /// Its evaluation fails.
     Err,
 }
@@ -103,7 +178,24 @@ impl P {
         })
     }
 
-    /// `None`: an error.
+    /// [`P::of`], or a whole number a double may not hold.
+    fn held(v: &V) -> Option<P> {
+        match v {
+            V::Whole(n) => Some(P::Whole(*n)),
+            v => P::of(v),
+        }
+    }
+
+    /// [`P::v`], or a whole number a double may not hold.
+    fn any(self) -> Option<V> {
+        match self {
+            P::Whole(n) => Some(V::Whole(n)),
+            p => p.v(),
+        }
+    }
+
+    /// `None`: an error, a text ([`Program::value`]), or a whole number a double may not hold, which
+    /// only what asks for it takes ([`P::any`]).
     fn v(self) -> Option<V> {
         Some(match self {
             P::Blank => V::Blank,
@@ -111,7 +203,7 @@ impl P {
             P::Cur(n) => V::Cur(n),
             P::Date(x) => V::Date(x),
             P::Bool(b) => V::Bool(b),
-            P::Err => return None,
+            P::Whole(_) | P::Text(_) | P::Err => return None,
         })
     }
 
@@ -147,17 +239,34 @@ impl P {
             P::Blank => Some(0.0),
             P::Num(x) | P::Date(x) => Some(x),
             P::Cur(n) => Some(currency::to_f64(n)),
-            P::Bool(_) | P::Err => None,
+            P::Whole(_) | P::Bool(_) | P::Text(_) | P::Err => None,
         }
     }
 }
 
-/// The result `r` of two numbers, unless it may be a whole number a double does not hold.
-fn number(x: f64, y: f64, r: f64) -> P {
-    if whole::is_past(r) && whole::of_f64(x).is_some() && whole::of_f64(y).is_some() {
+/// The types of the sides of an operator by their expressions, as the evaluator asks for them
+/// ([`Engine::kind_in`]).
+type Sides = (Option<Kind>, Option<Kind>);
+
+/// `a op b` as the evaluator computes it.
+fn arithmetic(op: &str, a: P, b: P, of: Sides) -> P {
+    let (Some(a), Some(b)) = (a.any(), b.any()) else {
         return P::Err;
+    };
+    let r = arith(op, &a, &b, |left| if left { of.0 } else { of.1 });
+    r.ok().and_then(|v| P::held(&v)).unwrap_or(P::Err)
+}
+
+/// [`currency::times`], with no call for the values and the results that are far from the largest.
+fn times(n: i64, x: f64) -> Option<i64> {
+    let y = n as f64 * x;
+    if n.unsigned_abs() < SMALL / 2 && y.abs() < (SMALL / 2) as f64 {
+        // (below 2^52 the whole part and what is left of it are exact)
+        let whole = y as i64;
+        let rest = y - whole as f64;
+        return whole.checked_add(i64::from(rest >= 0.5) - i64::from(rest <= -0.5));
     }
-    P::Num(r)
+    currency::times(n, x)
 }
 
 fn small(n: i64) -> bool {
@@ -184,43 +293,45 @@ impl Ar {
             _ => return None,
         })
     }
+
+    /// Whether the types of its sides may change its result.
+    fn typed(self) -> bool {
+        matches!(self, Ar::Add | Ar::Sub | Ar::Mul)
+    }
 }
 
-fn add(a: P, b: P) -> P {
+fn add(a: P, b: P, of: Sides) -> P {
     match (a, b) {
-        (P::Num(x), P::Num(y)) => number(x, y, x + y),
+        (P::Num(x), P::Num(y)) if !whole::is_past(x + y) => P::Num(x + y),
         (P::Cur(x), P::Cur(y)) if small(x) && small(y) => P::Cur(x.saturating_add(y)),
-        _ => a.with(b, |a, b| arith("+", a, b, |_| None)),
+        _ => arithmetic("+", a, b, of),
     }
 }
 
-fn sub(a: P, b: P) -> P {
+fn sub(a: P, b: P, of: Sides) -> P {
     match (a, b) {
-        (P::Num(x), P::Num(y)) => number(x, y, x - y),
+        (P::Num(x), P::Num(y)) if !whole::is_past(x - y) => P::Num(x - y),
         (P::Cur(x), P::Cur(y)) if small(x) && small(y) => P::Cur(x.saturating_sub(y)),
-        _ => a.with(b, |a, b| arith("-", a, b, |_| None)),
+        _ => arithmetic("-", a, b, of),
     }
 }
 
-fn mul(a: P, b: P) -> P {
+fn mul(a: P, b: P, of: Sides) -> P {
     match (a, b) {
-        (P::Num(x), P::Num(y)) => number(x, y, x * y),
-        (P::Cur(n), P::Num(y)) | (P::Num(y), P::Cur(n)) if small(n) => {
-            currency::from_scaled(n as f64 * y).map_or(P::Err, P::Cur)
-        }
-        _ => a.with(b, |a, b| arith("*", a, b, |_| None)),
+        (P::Num(x), P::Num(y)) if !whole::is_past(x * y) => P::Num(x * y),
+        (P::Cur(n), P::Num(y)) | (P::Num(y), P::Cur(n)) if small(n) => times(n, y).map_or(P::Err, P::Cur),
+        // (two Currency values make a decimal number)
+        (P::Cur(x), P::Cur(y)) => P::Num(currency::to_f64(x) * currency::to_f64(y)),
+        (P::Blank, P::Num(_) | P::Cur(_) | P::Blank) | (P::Num(_) | P::Cur(_), P::Blank) => P::Blank,
+        _ => arithmetic("*", a, b, of),
     }
 }
 
-fn div(a: P, b: P) -> P {
+fn div(a: P, b: P, of: Sides) -> P {
     match (a, b) {
         (P::Num(x), P::Num(y)) => P::Num(x / y),
-        _ => a.with(b, |a, b| arith("/", a, b, |_| None)),
+        _ => arithmetic("/", a, b, of),
     }
-}
-
-fn pow(a: P, b: P) -> P {
-    a.with(b, |a, b| arith("^", a, b, |_| None))
 }
 
 fn compare(lang: TextOrder, op: Cmp, a: P, b: P) -> P {
@@ -240,20 +351,74 @@ fn compare(lang: TextOrder, op: Cmp, a: P, b: P) -> P {
     a.with(b, |a, b| cmp(lang, op, a, b).map(V::Bool))
 }
 
+/// Most equal rows whose values are added one by one.
+const MAX_EQUAL: u32 = 64;
+
+/// Iterator `f` over `times` rows of the one value `x`, as the evaluator gives it.
+fn iterate_one(lang: TextOrder, f: &'static str, times: u32, x: P) -> P {
+    match (f, x) {
+        (_, P::Blank | P::Err) => x,
+        ("SUMX" | "AVERAGEX", P::Num(x)) if times == 1 => P::Num(0.0 + x),
+        ("SUMX" | "AVERAGEX", P::Cur(_)) if times == 1 => x,
+        ("MINX" | "MAXX", P::Num(_) | P::Cur(_) | P::Date(_)) => x,
+        // (a sum that may be a whole number a double does not hold)
+        ("SUMX" | "AVERAGEX", P::Num(x))
+            if whole::is_past(x * f64::from(times)) && whole::of_f64(x).is_some() =>
+        {
+            P::Err
+        }
+        _ if times <= MAX_EQUAL => x.map(|v| iterate_agg(lang, f, vec![v.clone(); times as usize])),
+        _ => P::Err,
+    }
+}
+
+/// A function of the evaluator of one value or two, given its name.
+type One = fn(&str, &V) -> Result<V, Fail>;
+type Two = fn(&str, &V, &V) -> Result<V, Fail>;
+
+/// The function `up` of one value.
+fn of_one(up: &str) -> Option<(&'static str, One)> {
+    let known: [(&[&'static str], One); 5] = [
+        (&["SQRT"], |_, v| text::sqrt(v)),
+        (&["HOUR", "MINUTE", "SECOND"], text::time_part),
+        (&["YEAR", "MONTH", "DAY", "QUARTER"], date_part),
+        (&["EXP"], |_, v| math::exp(v)),
+        (&["LN", "LOG10", "LOG"], math::log_of),
+    ];
+    known
+        .into_iter()
+        .find_map(|(names, f)| Some((*names.iter().find(|n| **n == up)?, f)))
+}
+
+/// The function `up` of two values.
+fn of_two(up: &str) -> Option<(&'static str, Two)> {
+    let known: [(&[&'static str], Two); 7] = [
+        (&["POWER"], |_, a, b| text::power(a, b)),
+        (&["MOD"], |_, a, b| text::modulo(a, b, None)),
+        (&["TRUNC", "ROUNDUP", "ROUNDDOWN"], text::round_towards),
+        (&["LOG"], math::log_in),
+        (&["QUOTIENT"], math::quotient),
+        (&["CEILING", "FLOOR", "ISO.CEILING", "MROUND"], math::to_multiple),
+        (&["EDATE", "EOMONTH"], shift_month),
+    ];
+    known
+        .into_iter()
+        .find_map(|(names, f)| Some((*names.iter().find(|n| **n == up)?, f)))
+}
+
 /// An operation over the results of earlier ones (their places in the program).
 #[derive(Debug, Clone, Copy)]
 enum Op {
     /// The values of a [`Leaf`].
     Leaf(usize),
     Const(P),
-    Arith(Ar, usize, usize),
+    Arith(Ar, usize, usize, Sides),
     Cmp(Cmp, usize, usize),
     /// `&&` and `||`: the right side counts in the rows that reach it.
     And(usize, usize),
     Or(usize, usize),
-    /// `AND` and `OR`: both sides count.
+    /// `AND`: both sides count (`OR` stops at the first TRUE, as `||`).
     BothAnd(usize, usize),
-    BothOr(usize, usize),
     Not(usize),
     Neg(usize),
     If(usize, usize, usize),
@@ -271,20 +436,70 @@ enum Op {
     Case(usize, usize),
     /// The second, once the first (a variable) is evaluated.
     After(usize, usize),
+    /// `SUMX`, `AVERAGEX`… over that many rows of one value.
+    Iterate(&'static str, u32, usize),
+    /// Another function of one value or two.
+    One(&'static str, One, usize),
+    Two(&'static str, Two, usize, usize),
+    /// `&`, or `CONCATENATE`.
+    Join(usize, usize),
+    /// A function of a text ([`Program::functions`]).
+    Text(usize, usize),
+}
+
+/// A function of one text, as [`Engine::text_function`] computes it, on any thread.
+#[derive(Debug)]
+enum OfText {
+    With(TextOf),
+    /// `VALUE`, in the language of the model.
+    Value(&'static Locale),
+}
+
+impl OfText {
+    fn of(&self, v: &V) -> Result<V, Fail> {
+        match self {
+            OfText::With(f) => f.of(v),
+            OfText::Value(loc) => text::value_of(v, loc),
+        }
+    }
 }
 
 /// A column read: its place in [`Program::cols`] and the value of each of its codes.
 struct Leaf {
     col: usize,
-    vals: Table,
+    vals: Arc<Table>,
+}
+
+/// The values of a column, read by the codes of another through a lookup or by its own, that the
+/// programs of an evaluation share: each cell makes one of its own.
+#[derive(Debug)]
+pub(in crate::preview::general) struct Shared {
+    of: Arc<ColData>,
+    by: Option<Arc<Lut>>,
+    vals: Arc<Table>,
+}
+
+/// A part of an expression that reads one column, in the programs of an evaluation: `HOUR(T[at])` has one
+/// value for each of `T[at]`, the same in every cell.
+#[derive(Debug)]
+pub(in crate::preview::general) struct Part {
+    /// The rows it was asked for so far.
+    asked: usize,
+    /// Its values, once evaluated.
+    vals: Option<Arc<Table>>,
+    /// They are too many texts to hold.
+    never: bool,
 }
 
 /// A value by code. A column of numbers (Currency) or blanks takes half the memory, which is read
 /// at random: its values' bits, a blank as [`BLANK_BITS`].
+#[derive(Debug)]
 enum Table {
     Nums(Vec<u64>),
     Curs(Vec<i64>),
     Any(Vec<P>),
+    /// The number of each row, for a column with nearly as many values as rows ([`Source::Rows`]).
+    Rows(Arc<scan::RealValues>),
 }
 
 /// A NaN no computation gives, and a Currency amount no column holds.
@@ -292,6 +507,51 @@ const BLANK_BITS: u64 = 0x7FF4_B1A2_0000_0001;
 const BLANK_UNITS: i64 = i64::MIN;
 
 impl Table {
+    /// The values of a column of numbers or of Currency, made on the pool; `None`: another one, or one
+    /// with a whole number a double may not hold.
+    fn of_numbers(d: &ColData) -> Option<Table> {
+        if d.values.texts() {
+            return None;
+        }
+        let other = AtomicBool::new(false);
+        let odd = || other.store(true, Atomic::Relaxed);
+        let (_, amounts, wholes) = d.kinds();
+        let table = if amounts && !wholes {
+            Table::Curs(d.values.each(|v| match v {
+                CellValue::Decimal(n) if *n != BLANK_UNITS => *n,
+                CellValue::Null => BLANK_UNITS,
+                _ => {
+                    odd();
+                    BLANK_UNITS
+                }
+            }))
+        } else {
+            Table::Nums(d.values.each(|v| match (v, P::of(&V::of_cell(v))) {
+                (_, Some(P::Num(x))) if !is_blank(x) => x.to_bits(),
+                (CellValue::Null, _) => BLANK_BITS,
+                _ => {
+                    odd();
+                    BLANK_BITS
+                }
+            }))
+        };
+        (!other.into_inner()).then_some(table)
+    }
+
+    /// The value of each entry of `map`, codes of this table.
+    fn through(&self, map: &[u32]) -> Table {
+        fn of<T: Copy + Default + Send + Sync>(vals: &[T], map: &[u32], blank: T) -> Vec<T> {
+            let at = |i: usize| map.get(i).and_then(|c| vals.get(*c as usize)).copied();
+            scan::pool::table(map.len(), |i| at(i).unwrap_or(blank))
+        }
+        match self {
+            Table::Nums(v) => Table::Nums(of(v, map, BLANK_BITS)),
+            Table::Curs(v) => Table::Curs(of(v, map, BLANK_UNITS)),
+            Table::Any(v) => Table::Any(of(v, map, P::Blank)),
+            Table::Rows(v) => Table::Rows(Arc::clone(v)),
+        }
+    }
+
     fn of(vals: Vec<P>) -> Table {
         let nums = vals.iter().map(|p| match p {
             P::Blank => Some(BLANK_BITS),
@@ -322,6 +582,11 @@ impl Table {
                 None | Some(&BLANK_UNITS) => P::Blank,
                 Some(n) => P::Cur(*n),
             })),
+            Table::Rows(v) => {
+                let v = v.by_rows();
+                let of = |r: &u32| v.get(*r as usize).copied().and_then(scan::RealValues::present);
+                out.extend(codes.iter().map(|r| of(r).map_or(P::Blank, P::Num)));
+            }
             Table::Any(v) => {
                 out.extend(
                     codes
@@ -333,14 +598,44 @@ impl Table {
     }
 }
 
+/// What the leaves of a program find their values by.
+enum Source {
+    /// The codes of a column.
+    Codes(Arc<ColData>),
+    /// The rows' own numbers ([`Table::Rows`]).
+    Rows,
+}
+
+impl Source {
+    /// Adds what finds the values of `rows` to `out`.
+    fn of_rows(&self, rows: &[u32], out: &mut Vec<u32>) {
+        match self {
+            Source::Rows => out.extend_from_slice(rows),
+            Source::Codes(d) => {
+                let col = d.codes.col();
+                out.extend(rows.iter().map(|r| col.get(*r as usize)));
+            }
+        }
+    }
+}
+
 /// A row expression as operations over blocks of rows; the last one gives its value.
 pub(in crate::preview::general) struct Program {
-    cols: Vec<Arc<ColData>>,
+    cols: Vec<Source>,
     leaves: Vec<Leaf>,
     ops: Vec<Op>,
+    /// The texts its constants and leaves hold.
+    texts: Vec<String>,
     lang: TextOrder,
+    /// Its operations when each gives values of one kind.
+    typed: Option<Typed>,
     /// It holds a value read in the filter context, not only literals, variables and columns.
     pub(in crate::preview::general) contextual: bool,
+    /// About how many rows it is made for.
+    rows: usize,
+    /// Its functions of texts, when it is the program of a part ([`Engine::values_of_part`]): each of
+    /// their rows makes a text.
+    functions: Option<Vec<OfText>>,
 }
 
 /// What a worker reuses from block to block.
@@ -351,30 +646,146 @@ struct Work {
     codes: Vec<Vec<u32>>,
     /// The results of the operations.
     regs: Vec<Vec<P>>,
+    /// The results of the operations of numbers, and whether they are those of this block.
+    numbers: Vec<Reg>,
+    typed: bool,
+    /// The texts made in the block.
+    made: Vec<String>,
+}
+
+impl Work {
+    /// The values of the block's rows.
+    fn values(&self) -> &[P] {
+        self.regs.last().map_or(&[], Vec::as_slice)
+    }
+
+    /// Those of a block of [`Program::typed`].
+    fn typed(&self) -> Option<&Reg> {
+        self.numbers.last().filter(|_| self.typed)
+    }
 }
 
 impl Program {
-    /// Its values in `k` rows whose codes `read` gives, by column.
-    fn run<'w>(
-        &self,
-        k: usize,
-        w: &'w mut Work,
-        read: impl Fn(&ColData, &mut Vec<u32>, &mut Vec<u32>),
-    ) -> &'w [P] {
+    /// Its values in `k` rows whose codes `read` gives, by column, in `w`.
+    fn run(&self, k: usize, w: &mut Work, read: impl Fn(&Source, &mut Vec<u32>, &mut Vec<u32>)) {
+        self.read(w, read);
+        self.compute(k, w);
+    }
+
+    /// The codes `read` gives, by column, in `w`.
+    fn read(&self, w: &mut Work, read: impl Fn(&Source, &mut Vec<u32>, &mut Vec<u32>)) {
         w.codes.resize_with(self.cols.len(), Vec::new);
-        w.regs.resize_with(self.ops.len(), Vec::new);
         for (d, codes) in self.cols.iter().zip(&mut w.codes) {
             codes.clear();
             read(d, &mut w.unpacked, codes);
         }
+    }
+
+    /// Its values in the `k` rows whose codes `w` holds.
+    fn compute(&self, k: usize, w: &mut Work) {
+        w.regs.resize_with(self.ops.len(), Vec::new);
+        w.made.clear();
         for (i, op) in self.ops.iter().enumerate() {
             let Some((done, [out, ..])) = w.regs.split_at_mut_checked(i) else {
-                return &[];
+                return;
             };
             out.clear();
-            self.step(*op, k, &w.codes, done, out);
+            match *op {
+                Op::Join(a, b) => self.join(a, b, done, &mut w.made, out),
+                Op::Text(f, a) => self.of_text(f, a, done, &mut w.made, out),
+                Op::Cmp(op, a, b) => {
+                    let at = |i: usize| done.get(i).map_or(&[][..], Vec::as_slice);
+                    let two = at(a).iter().zip(at(b));
+                    out.extend(two.map(|(x, y)| self.compare(op, *x, *y, &w.made)));
+                }
+                Op::Case(v, c) => {
+                    let at = |i: usize| done.get(i).map_or(&[][..], Vec::as_slice);
+                    out.extend(at(v).iter().zip(at(c)).map(|(v, c)| match (*v, *c) {
+                        (P::Err, _) | (_, P::Err) => P::Err,
+                        (P::Blank, c) => P::Bool(c == P::Blank),
+                        (_, P::Blank) => P::Bool(false),
+                        (v, c) => self.compare(Cmp::Eq, v, c, &w.made),
+                    }));
+                }
+                op => self.step(op, k, &w.codes, done, out),
+            }
         }
-        w.regs.last().map_or(&[], Vec::as_slice)
+    }
+
+    /// The text of place `i`.
+    fn text<'t>(&'t self, i: u32, made: &'t [String]) -> Option<&'t str> {
+        let i = i as usize;
+        let own = self
+            .texts
+            .get(i)
+            .or_else(|| made.get(i.checked_sub(self.texts.len())?));
+        own.map(String::as_str)
+    }
+
+    /// The value `p` of a block whose texts are `made`; `None`: an error.
+    fn value(&self, p: P, made: &[String]) -> Option<V> {
+        match p {
+            P::Text(i) => self.text(i, made).map(|t| V::Text(t.to_string())),
+            p => p.any(),
+        }
+    }
+
+    fn compare(&self, op: Cmp, a: P, b: P, made: &[String]) -> P {
+        if !matches!(a, P::Text(_)) && !matches!(b, P::Text(_)) {
+            return compare(self.lang, op, a, b);
+        }
+        if let (P::Text(x), P::Text(y)) = (a, b)
+            && self.text(x, made) == self.text(y, made)
+        {
+            return P::Bool(matches!(op, Cmp::Eq | Cmp::StrictEq | Cmp::Le | Cmp::Ge));
+        }
+        match (self.value(a, made), self.value(b, made)) {
+            (Some(a), Some(b)) => cmp(self.lang, op, &a, &b).map_or(P::Err, P::Bool),
+            _ => P::Err,
+        }
+    }
+
+    /// The texts of `a` and `b` joined, in each row.
+    fn join(&self, a: usize, b: usize, done: &[Vec<P>], made: &mut Vec<String>, out: &mut Vec<P>) {
+        let at = |i: usize| done.get(i).map_or(&[][..], Vec::as_slice);
+        for (a, b) in at(a).iter().zip(at(b)) {
+            // (a date is written in the language of the evaluation, which a worker does not know)
+            let joined = match (*a, *b) {
+                (P::Blank, P::Blank) => Some(P::Blank),
+                (P::Date(_), _) | (_, P::Date(_)) => None,
+                (a, b) => self.value(a, made).zip(self.value(b, made)).and_then(|(a, b)| {
+                    let t = text_of(&a) + &text_of(&b);
+                    let place = self.texts.len().checked_add(made.len())?;
+                    let place = u32::try_from(place).ok().filter(|_| t.len() <= MAX_TEXT)?;
+                    made.push(t);
+                    Some(P::Text(place))
+                }),
+            };
+            out.push(joined.unwrap_or(P::Err));
+        }
+    }
+
+    /// The function `f` of the text of `a`, in each row.
+    fn of_text(&self, f: usize, a: usize, done: &[Vec<P>], made: &mut Vec<String>, out: &mut Vec<P>) {
+        let f = self.functions.as_ref().and_then(|of| of.get(f));
+        for a in done.get(a).map_or(&[][..], Vec::as_slice) {
+            let v = match *a {
+                // (written in the language of the evaluation, as in [`Program::join`])
+                P::Date(_) => None,
+                a => self.value(a, made).zip(f).and_then(|(v, f)| f.of(&v).ok()),
+            };
+            out.push(match v {
+                Some(V::Text(t)) => match u32::try_from(self.texts.len().saturating_add(made.len())) {
+                    Ok(place) => {
+                        made.push(t);
+                        P::Text(place)
+                    }
+                    Err(_) => P::Err,
+                },
+                Some(v) => P::of(&v).unwrap_or(P::Err),
+                None => P::Err,
+            });
+        }
     }
 
     fn step(&self, op: Op, k: usize, codes: &[Vec<u32>], done: &[Vec<P>], out: &mut Vec<P>) {
@@ -392,17 +803,16 @@ impl Program {
                 l.vals.read(codes.get(l.col).map_or(&[][..], Vec::as_slice), out);
             }
             Op::Const(p) => out.resize(k, p),
-            Op::Arith(op, a, b) => {
+            Op::Arith(op, a, b, of) => {
                 let (a, b) = (at(a), at(b));
                 match op {
-                    Ar::Add => two(a, b, out, add),
-                    Ar::Sub => two(a, b, out, sub),
-                    Ar::Mul => two(a, b, out, mul),
-                    Ar::Div => two(a, b, out, div),
-                    Ar::Pow => two(a, b, out, pow),
+                    Ar::Add => two(a, b, out, |x, y| add(x, y, of)),
+                    Ar::Sub => two(a, b, out, |x, y| sub(x, y, of)),
+                    Ar::Mul => two(a, b, out, |x, y| mul(x, y, of)),
+                    Ar::Div => two(a, b, out, |x, y| div(x, y, of)),
+                    Ar::Pow => two(a, b, out, |x, y| arithmetic("^", x, y, of)),
                 }
             }
-            Op::Cmp(op, a, b) => two(at(a), at(b), out, |x, y| compare(self.lang, op, x, y)),
             Op::And(a, b) => two(at(a), at(b), out, |x, y| match x.truth() {
                 Some(true) => logic(y.truth()),
                 x => logic(x),
@@ -414,11 +824,11 @@ impl Program {
             Op::BothAnd(a, b) => two(at(a), at(b), out, |x, y| {
                 logic(x.truth().zip(y.truth()).map(|(x, y)| x && y))
             }),
-            Op::BothOr(a, b) => two(at(a), at(b), out, |x, y| {
-                logic(x.truth().zip(y.truth()).map(|(x, y)| x || y))
-            }),
             Op::Not(a) => one(at(a), out, |x| logic(x.truth().map(|x| !x))),
-            Op::Neg(a) => one(at(a), out, |x| x.map(negate)),
+            Op::Neg(a) => one(at(a), out, |x| {
+                let v = x.any().and_then(|v| negate(&v).ok());
+                v.and_then(|v| P::held(&v)).unwrap_or(P::Err)
+            }),
             Op::If(c, a, b) => {
                 let sides = at(a).iter().zip(at(b));
                 out.extend(at(c).iter().zip(sides).map(|(c, (a, b))| match c.truth() {
@@ -448,20 +858,25 @@ impl Program {
             Op::Extreme(least, a, b) => two(at(a), at(b), out, |x, y| {
                 x.with(y, |x, y| least_or_greatest(least, x, y, None))
             }),
-            Op::Case(v, w) => two(at(v), at(w), out, |v, w| match (v, w) {
-                (P::Err, _) | (_, P::Err) => P::Err,
-                (P::Blank, w) => P::Bool(w == P::Blank),
-                (_, P::Blank) => P::Bool(false),
-                (v, w) => compare(self.lang, Cmp::Eq, v, w),
-            }),
             Op::After(a, b) => two(at(a), at(b), out, |a, b| if a == P::Err { P::Err } else { b }),
+            Op::Iterate(f, times, a) => one(at(a), out, |x| iterate_one(self.lang, f, times, x)),
+            Op::One(name, f, a) => one(at(a), out, |x| x.map(|x| f(name, x))),
+            Op::Two(name, f, a, b) => two(at(a), at(b), out, |x, y| x.with(y, |x, y| f(name, x, y))),
+            // (they read or make texts: [`Program::run`])
+            Op::Cmp(..) | Op::Case(..) | Op::Join(..) | Op::Text(..) => {}
         }
     }
 
-    /// Its values in the rows `from + pick` of `picks`.
-    fn block<'w>(&self, from: usize, picks: &[u32], w: &'w mut Work) -> &'w [P] {
+    /// Its values in the rows `from + pick` of `picks`, in `w`; `typed`: as numbers when they can be
+    /// ([`Work::typed`]).
+    fn block(&self, from: usize, picks: &[u32], typed: bool, w: &mut Work) {
         let len = picks.last().map_or(0, |p| (*p as usize).saturating_add(1));
-        self.run(picks.len(), w, |d, unpacked, codes| {
+        self.read(w, |of, unpacked, codes| {
+            let Source::Codes(d) = of else {
+                let row = |p: &u32| u32::try_from(from).unwrap_or(u32::MAX).saturating_add(*p);
+                codes.extend(picks.iter().map(row));
+                return;
+            };
             let col = d.codes.col();
             let all = col.block(from, len, unpacked);
             if picks.len() == len {
@@ -469,13 +884,22 @@ impl Program {
             } else {
                 codes.extend(picks.iter().map(|p| all.get(*p as usize).copied().unwrap_or(0)));
             }
-        })
+        });
+        w.typed = typed
+            && self
+                .typed
+                .as_ref()
+                .is_some_and(|t| t.run(self, picks.len(), &w.codes, &mut w.numbers));
+        if !w.typed {
+            self.compute(picks.len(), w);
+        }
     }
 
     /// Whether it holds in each of `n` rows, among those of `of`; `None`: it fails in one.
     fn holds(&self, n: usize, of: Option<&[bool]>) -> Option<Vec<bool>> {
         let mut out = vec![false; n];
         let failed = AtomicBool::new(false);
+        let truths = self.typed.as_ref().is_some_and(Typed::gives_truths);
         let done = scan::pool::each(out.chunks_mut(CHUNK).collect(), |i, out: &mut [bool]| {
             let mut w = Work::default();
             let mut picks = Vec::with_capacity(BLOCK);
@@ -483,7 +907,20 @@ impl Program {
             for (j, out) in out.chunks_mut(BLOCK).enumerate() {
                 let from = first.saturating_add(j.saturating_mul(BLOCK));
                 picked(of, from, out.len(), &mut picks);
-                for (p, v) in picks.iter().zip(self.block(from, &picks, &mut w)) {
+                self.block(from, &picks, truths, &mut w);
+                if let Some(Reg::Truth(v)) = w.typed() {
+                    if picks.len() == out.len() && v.len() == out.len() {
+                        out.copy_from_slice(v);
+                        continue;
+                    }
+                    for (p, t) in picks.iter().zip(v) {
+                        if let Some(o) = out.get_mut(*p as usize) {
+                            *o = *t;
+                        }
+                    }
+                    continue;
+                }
+                for (p, v) in picks.iter().zip(w.values()) {
                     match (v.truth(), out.get_mut(*p as usize)) {
                         (Some(t), Some(o)) => *o = t,
                         _ => failed.store(true, Atomic::Relaxed),
@@ -500,23 +937,44 @@ impl Program {
             let mut w = Work::default();
             let mut out = Vec::with_capacity(rows.len());
             for rows in rows.chunks(BLOCK) {
-                let vals = self.run(rows.len(), &mut w, |d, _, codes| {
-                    let col = d.codes.col();
-                    codes.extend(rows.iter().map(|r| col.get(*r as usize)));
-                });
-                for v in vals {
-                    out.push(v.v()?);
+                self.run(rows.len(), &mut w, |of, _, codes| of.of_rows(rows, codes));
+                for v in w.values() {
+                    out.push(self.value(*v, &w.made)?);
                 }
             }
             Some(out)
         };
-        let tasks: Vec<&[u32]> = rows.chunks(CHUNK / 4).collect();
-        let parts = scan::pool::map(tasks.len(), |i| tasks.get(i).and_then(|r| of(r)))?;
-        let mut out = Vec::with_capacity(rows.len());
-        for p in parts {
-            out.append(&mut p?);
-        }
-        Some(out)
+        in_tasks(rows, of)
+    }
+
+    /// Its value in each of `rows`, `None` where it fails.
+    fn values_or_none(&self, rows: &[u32]) -> Option<Vec<Option<V>>> {
+        in_tasks(rows, |rows| {
+            let mut w = Work::default();
+            let mut out = Vec::with_capacity(rows.len());
+            for rows in rows.chunks(BLOCK) {
+                self.run(rows.len(), &mut w, |of, _, codes| of.of_rows(rows, codes));
+                out.extend(w.values().iter().map(|v| self.value(*v, &w.made)));
+            }
+            Some(out)
+        })
+    }
+
+    /// The rows of `rows` it holds in; `None`: it fails in one.
+    fn kept(&self, rows: &[u32]) -> Option<Vec<u32>> {
+        in_tasks(rows, |rows| {
+            let mut w = Work::default();
+            let mut out = Vec::new();
+            for rows in rows.chunks(BLOCK) {
+                self.run(rows.len(), &mut w, |of, _, codes| of.of_rows(rows, codes));
+                for (r, v) in rows.iter().zip(w.values()) {
+                    if v.truth()? {
+                        out.push(*r);
+                    }
+                }
+            }
+            Some(out)
+        })
     }
 
     /// Its constants, for a cache key: what a program of the same text can differ by.
@@ -526,14 +984,28 @@ impl Program {
                 match p {
                     P::Blank => 0u8.hash(h),
                     P::Num(x) => (1u8, x.to_bits()).hash(h),
+                    P::Whole(n) => (7u8, n).hash(h),
                     P::Cur(n) => (2u8, n).hash(h),
                     P::Date(x) => (3u8, x.to_bits()).hash(h),
                     P::Bool(b) => (4u8, b).hash(h),
                     P::Err => 5u8.hash(h),
+                    P::Text(i) => (6u8, self.text(*i, &[])).hash(h),
                 }
             }
         }
     }
+}
+
+/// What `of` gives for the shares of `rows`, on the pool, in their order; `None`: one gave none.
+fn in_tasks<T: Send>(rows: &[u32], of: impl Fn(&[u32]) -> Option<Vec<T>> + Sync) -> Option<Vec<T>> {
+    let tasks: Vec<&[u32]> = rows.chunks(CHUNK / 4).collect();
+    let parts = scan::pool::map(tasks.len(), |i| tasks.get(i).and_then(|r| of(r)))?;
+    let parts: Vec<Vec<T>> = parts.into_iter().collect::<Option<_>>()?;
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for mut p in parts {
+        out.append(&mut p);
+    }
+    Some(out)
 }
 
 /// The places in `from..from + len` of the rows `of` holds (all without it).
@@ -543,8 +1015,17 @@ fn picked(of: Option<&[bool]>, from: usize, len: usize, picks: &mut Vec<u32>) {
     match of {
         None => picks.extend(places),
         Some(m) => {
+            // (each place is written, and kept by moving on: a condition is no branch to foresee)
             let m = m.get(from..).unwrap_or_default();
-            picks.extend(places.zip(m).filter(|(_, k)| **k).map(|(p, _)| p));
+            picks.resize(len, 0);
+            let mut kept = 0usize;
+            for (p, k) in places.zip(m) {
+                if let Some(at) = picks.get_mut(kept) {
+                    *at = p;
+                }
+                kept = kept.saturating_add(usize::from(*k));
+            }
+            picks.truncate(kept);
         }
     }
 }
@@ -553,24 +1034,35 @@ fn picked(of: Option<&[bool]>, from: usize, len: usize, picks: &mut Vec<u32>) {
 #[derive(Clone)]
 struct Cell {
     count: u64,
-    sum: f64,
-    /// The sum of their magnitudes, and whether every value may be a whole number.
+    sum: scan::RealSum,
+    /// The sum of their magnitudes, whether every value may be a whole number, whether one surely is,
+    /// and their sum then.
     size: f64,
     whole: bool,
+    sure: bool,
+    wholes: i128,
     /// The sum of the Currency values, in units, and whether every value is one.
     units: i128,
     cur: bool,
+    /// How many are.
+    curs: u64,
+    /// Of an average: the least and the greatest value.
+    met: Bounds,
     best: P,
 }
 
 impl Cell {
     const NEW: Cell = Cell {
         count: 0,
-        sum: 0.0,
+        sum: scan::RealSum::NEW,
         size: 0.0,
         whole: true,
+        sure: false,
+        wholes: 0,
         units: 0,
         cur: true,
+        curs: 0,
+        met: Bounds::NONE,
         best: P::Blank,
     };
 
@@ -578,22 +1070,91 @@ impl Cell {
         self.count = self.count.saturating_add(1);
         match p {
             P::Cur(n) => {
-                self.sum += currency::to_f64(n);
+                self.sum.add(currency::to_f64(n));
                 self.units = self.units.saturating_add(i128::from(n));
+                self.whole = false;
+                self.curs = self.curs.saturating_add(1);
+            }
+            P::Whole(n) => {
+                self.sum.add(n as f64);
+                self.size += (n as f64).abs();
+                self.wholes = self.wholes.saturating_add(i128::from(n));
+                self.sure = true;
+                self.cur = false;
+            }
+            P::Num(x) => {
+                self.sum.add(x);
+                // (what is not whole is so for good: neither its size nor its sum is read)
+                if self.whole {
+                    self.size += x.abs();
+                    match whole::of_f64(x) {
+                        Some(n) => self.wholes = self.wholes.saturating_add(i128::from(n)),
+                        None => self.whole = false,
+                    }
+                }
+                self.cur = false;
             }
             _ => {
-                let x = p.number().unwrap_or(0.0);
-                self.sum += x;
-                self.size += x.abs();
-                self.whole &= whole::of_f64(x).is_some();
+                self.sum.add(p.number().unwrap_or(0.0));
+                self.whole = false;
                 self.cur = false;
             }
         }
     }
 
+    /// The next value of the cell under `agg`.
+    fn take(&mut self, agg: Agg, p: P, lang: TextOrder) {
+        match agg {
+            Agg::Min | Agg::Max => self.keep(p, agg == Agg::Min, lang),
+            Agg::Avg => {
+                self.met.add(match p {
+                    P::Whole(n) => n as f64,
+                    p => p.number().unwrap_or(0.0),
+                });
+                self.add(p);
+            }
+            _ => self.add(p),
+        }
+    }
+
+    /// Adds the values of `next`, in any order: every sum is exact.
+    fn merge(&mut self, agg: Agg, next: &Cell, lang: TextOrder) {
+        if next.count == 0 {
+            return;
+        }
+        if matches!(agg, Agg::Min | Agg::Max) {
+            let count = self.count;
+            self.keep(next.best, agg == Agg::Min, lang);
+            self.count = count.saturating_add(next.count);
+            return;
+        }
+        self.count = self.count.saturating_add(next.count);
+        self.sum.merge(&next.sum);
+        self.size += next.size;
+        self.whole &= next.whole;
+        self.sure |= next.sure;
+        self.wholes = self.wholes.saturating_add(next.wholes);
+        self.units = self.units.saturating_add(next.units);
+        self.cur &= next.cur;
+        self.curs = self.curs.saturating_add(next.curs);
+        self.met.add(next.met.0);
+        self.met.add(next.met.1);
+    }
+
     /// Keeps the smallest (largest) value, the first of equal ones.
-    fn keep(&mut self, p: P, least: bool) {
+    fn keep(&mut self, p: P, least: bool, lang: TextOrder) {
         self.count = self.count.saturating_add(1);
+        if let (P::Whole(_), b) | (_, b @ P::Whole(_)) = (p, self.best)
+            && b != P::Blank
+        {
+            let wanted = if least { Ordering::Less } else { Ordering::Greater };
+            let order = p.any().zip(self.best.any());
+            let order = order.and_then(|(v, b)| order_vals(lang, &v, &b).ok());
+            if order == Some(wanted) {
+                self.best = p;
+            }
+            return;
+        }
         let better = match (p.number(), self.best.number()) {
             _ if self.best == P::Blank => true,
             // (NaN comes before the other numbers)
@@ -611,19 +1172,305 @@ impl Cell {
         }
     }
 
-    /// `None`: a Currency result too large, or a sum of whole numbers a double may not hold.
-    fn value(&self, agg: Agg) -> Option<V> {
+    /// `None`: a Currency result too large. `typed`: the type of the values says that they are whole
+    /// numbers, which they do not (`iterate_typed`).
+    fn value(&self, agg: Agg, typed: bool) -> Option<V> {
         let n = self.count;
         Some(match agg {
             _ if n == 0 => V::Blank,
             Agg::Count => V::Num(n as f64),
-            Agg::Min | Agg::Max => self.best.v()?,
+            Agg::Min | Agg::Max => self.best.any()?,
             Agg::Avg if self.cur => V::Cur(currency::div_round(self.units, i128::from(n))?),
             _ if self.cur => V::Cur(i64::try_from(self.units).ok()?),
-            _ if self.whole && whole::is_past(self.size) => return None,
-            Agg::Avg => V::Num(self.sum / n as f64),
-            _ => V::Num(self.sum),
+            _ if self.whole && whole::is_past(self.size) && (self.sure || typed) => match agg {
+                Agg::Avg => V::Num(self.wholes as f64 / n as f64),
+                _ => V::whole_result(self.wholes),
+            },
+            Agg::Avg => V::Num(self.met.average(self.sum.value(), n)),
+            _ => V::Num(self.sum.value()),
         })
+    }
+}
+
+/// How the values of the cells are added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// Currency values alone: their units, in any order.
+    Units,
+    /// Whole numbers alone, of an expression whose type says so: in any order.
+    Wholes,
+    /// Decimal numbers alone: added without an error ([`scan::RealSum`]), in any order.
+    Reals,
+    /// Currency values and numbers: as `Reals`, but for the cells whose values are all Currency.
+    Amounts,
+    /// Any other values, by one thread.
+    Mixed,
+}
+
+impl Way {
+    /// `p` as this way adds it; `None`: a value of another kind.
+    fn bits(self, p: P) -> Option<u64> {
+        match (self, p) {
+            (Way::Units, P::Cur(n)) | (Way::Wholes, P::Whole(n)) => Some(n as u64),
+            (Way::Wholes, P::Num(x)) => whole::of_f64(x).map(|n| n as u64),
+            (Way::Reals | Way::Amounts, P::Num(x)) => Some(x.to_bits()),
+            (Way::Amounts, P::Cur(n)) => Some(n as u64),
+            _ => None,
+        }
+    }
+
+    /// Gives `keep` the cell and the value ([`Way::bits`]) of each row of a block that has one, the cell
+    /// marked with [`NUMBER`] where `Amounts` adds a number; `None`: a value of another kind.
+    fn each(self, cell: &[u32], w: &Work, mut keep: impl FnMut(u32, u64)) -> Option<()> {
+        match (self, w.typed()) {
+            (Way::Units | Way::Amounts, Some(Reg::Cur(vals))) => {
+                for (c, n) in cell.iter().zip(vals).filter(|(_, n)| **n != BLANK_UNITS) {
+                    keep(*c, *n as u64);
+                }
+            }
+            (Way::Reals | Way::Amounts, Some(Reg::Num(vals))) => {
+                let mark = if self == Way::Amounts { NUMBER } else { 0 };
+                for (c, x) in cell.iter().zip(vals).filter(|(_, x)| !is_blank(**x)) {
+                    keep(*c | mark, x.to_bits());
+                }
+            }
+            (Way::Wholes, Some(Reg::Num(vals))) => {
+                for (c, x) in cell.iter().zip(vals).filter(|(_, x)| !is_blank(**x)) {
+                    // (none is past what a double holds, and the cast tells a fraction)
+                    let n = *x as i64;
+                    (n as f64 == *x).then(|| keep(*c, n as u64))?;
+                }
+            }
+            (_, Some(_)) => return None,
+            (_, None) => {
+                for (c, v) in cell.iter().zip(w.values()).filter(|(_, v)| **v != P::Blank) {
+                    let number = self == Way::Amounts && matches!(v, P::Num(_));
+                    keep(if number { *c | NUMBER } else { *c }, self.bits(*v)?);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// The mark of a cell's number ([`Way::each`]).
+const NUMBER: u32 = 1 << 31;
+
+/// The sum of the values of a cell that add up exactly, and their number.
+type Exact = (i128, u64);
+
+/// The rows with a value of a task whose cells share a [`share_of`]: their cells, their values
+/// ([`Way::bits`]).
+type Share = (Vec<u32>, Vec<u64>);
+
+/// What a task gives of its rows.
+enum TaskPart {
+    /// The sums of its cells, when they are few.
+    Sums(Vec<Exact>),
+    /// The same of numbers that are not whole.
+    Reals(Reals),
+    /// Its rows by the share of the cells they are in, each in order.
+    Rows(Vec<Share>),
+}
+
+/// What is given the cells of the rows of a block and their values; `None`: it gives up.
+type Each<'e> = &'e mut dyn FnMut(&[u32], &Work) -> Option<()>;
+
+/// Reads a task block after block, as numbers where they can be ([`Program::block`]); `None`: what it calls gave up.
+type Walk<'w> = &'w (dyn Fn(usize, bool, Each<'_>) -> Option<()> + Sync);
+
+/// Most shares of the cells: as many threads add them at once.
+const MAX_SHARES: usize = 16;
+
+/// Most cells whose sums each task makes on its own: less work than its rows.
+const TASK_CELLS: usize = limit(HELD_ROWS / 16, 64);
+
+/// The bits a cell's number is shifted by to give its share, for `cells` cells.
+fn share_of(cells: usize) -> u32 {
+    let bits = usize::BITS.saturating_sub(cells.saturating_sub(1).leading_zeros());
+    bits.saturating_sub(MAX_SHARES.trailing_zeros())
+}
+
+/// The sum of the decimal numbers of a cell.
+#[derive(Clone)]
+struct Real {
+    sum: scan::RealSum,
+    count: u64,
+}
+
+/// The sums of cells whose values are not all whole numbers, with their bounds (for an average) and their
+/// amounts ([`Way::Amounts`]).
+struct Reals {
+    sums: Vec<Real>,
+    met: Vec<Bounds>,
+    amounts: Vec<Amount>,
+}
+
+impl Reals {
+    /// `count` cells without a value.
+    fn new(count: usize, bounded: bool, amounts: bool) -> Reals {
+        let sum = Real {
+            sum: scan::RealSum::NEW,
+            count: 0,
+        };
+        let none = Amount {
+            units: 0,
+            mixed: false,
+        };
+        Reals {
+            sums: vec![sum; count],
+            met: vec![Bounds::NONE; if bounded { count } else { 0 }],
+            amounts: vec![none; if amounts { count } else { 0 }],
+        }
+    }
+
+    /// Adds the same cells of other rows.
+    fn merge(&mut self, other: &Reals) {
+        for (a, b) in self.sums.iter_mut().zip(&other.sums) {
+            a.sum.merge(&b.sum);
+            a.count = a.count.saturating_add(b.count);
+        }
+        for (a, b) in self.met.iter_mut().zip(&other.met) {
+            a.merge(b);
+        }
+        for (a, b) in self.amounts.iter_mut().zip(&other.amounts) {
+            a.units = a.units.saturating_add(b.units);
+            a.mixed |= b.mixed;
+        }
+    }
+
+    fn all(&mut self) -> OfShare<'_> {
+        (&mut self.sums, &mut self.met, &mut self.amounts)
+    }
+}
+
+/// The cells of a share: their sums, their bounds and their amounts, where they are kept.
+type OfShare<'s> = (&'s mut [Real], &'s mut [Bounds], &'s mut [Amount]);
+
+/// The sum of the Currency values of a cell, and whether it has a number too ([`Way::Amounts`]).
+#[derive(Clone)]
+struct Amount {
+    units: i128,
+    mixed: bool,
+}
+
+/// Cells whose values are added a block at a time ([`scan::cut_by_cell`]): each takes sixteen rows of one or more.
+const CUT_CELLS: usize = 64;
+
+/// Adds `rows` to the cells of their share: numbers, and Currency where amounts are kept.
+fn add_reals<'r>(rows: impl Iterator<Item = &'r Share>, (reals, bounds, amounts): OfShare<'_>) {
+    let number = |c: u32, v: u64, a: Option<&mut Amount>| match a {
+        Some(a) if c & NUMBER == 0 => {
+            a.units = a.units.saturating_add(i128::from(v as i64));
+            currency::to_f64(v as i64)
+        }
+        a => {
+            if let Some(a) = a {
+                a.mixed = true;
+            }
+            f64::from_bits(v)
+        }
+    };
+    // (one cell: its values together, in lanes)
+    if let [real] = reals {
+        let (mut bound, mut amount) = (bounds.first_mut(), amounts.first_mut());
+        let mut block = Vec::with_capacity(BLOCK);
+        for (cells, vals) in rows {
+            real.count = real.count.saturating_add(vals.len() as u64);
+            for (cells, vals) in cells.chunks(BLOCK).zip(vals.chunks(BLOCK)) {
+                block.clear();
+                match &mut amount {
+                    None => block.extend(vals.iter().map(|v| f64::from_bits(*v))),
+                    Some(a) => {
+                        let of = |(c, v): (&u32, &u64)| number(*c, *v, Some(&mut **a));
+                        block.extend(cells.iter().zip(vals).map(of));
+                    }
+                }
+                if let Some(b) = &mut bound {
+                    block.iter().for_each(|x| b.add(*x));
+                }
+                real.sum.add_all(&block);
+            }
+        }
+        return;
+    }
+    // (a share has a power of two of them, but for the last)
+    let last = reals.len().next_power_of_two().wrapping_sub(1);
+    if reals.len() <= CUT_CELLS && amounts.is_empty() {
+        // (few cells: a block's values are cut in whole numbers, whose sums each cell then takes)
+        let mut block = Vec::with_capacity(BLOCK);
+        let mut words = vec![[0i64; 3]; reals.len()];
+        for (cells, vals) in rows {
+            for (cells, vals) in cells.chunks(BLOCK).zip(vals.chunks(BLOCK)) {
+                block.clear();
+                block.extend(vals.iter().map(|v| f64::from_bits(*v)));
+                words.fill([0; 3]);
+                let cut = scan::cut_by_cell(&mut words, (cells, last), &block);
+                if let Some((by, unit)) = cut {
+                    for (r, [high, low, n]) in reals.iter_mut().zip(&words) {
+                        let whole = (i128::from(*high) << by).saturating_add(i128::from(*low));
+                        r.sum.add_whole(whole, unit);
+                        r.count = r.count.saturating_add(*n as u64);
+                    }
+                }
+                if cut.is_some() && bounds.is_empty() {
+                    continue;
+                }
+                for (c, x) in cells.iter().zip(&block) {
+                    let at = *c as usize & last;
+                    if let (None, Some(r)) = (cut, reals.get_mut(at)) {
+                        r.sum.add(*x);
+                        r.count = r.count.saturating_add(1);
+                    }
+                    if let Some(b) = bounds.get_mut(at) {
+                        b.add(*x);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for (cells, vals) in rows {
+        for (c, v) in cells.iter().zip(vals) {
+            let at = (c & !NUMBER) as usize & last;
+            let x = number(*c, *v, amounts.get_mut(at));
+            if let Some(r) = reals.get_mut(at) {
+                r.sum.add(x);
+                r.count = r.count.saturating_add(1);
+            }
+            if let Some(b) = bounds.get_mut(at) {
+                b.add(x);
+            }
+        }
+    }
+}
+
+/// The least (greatest) text of each cell that has one.
+type Texts = HashMap<u32, String>;
+
+/// What a task gives: the cell and the value of each row that has one, dealt out by cell, and the
+/// least (greatest) text of each cell.
+#[derive(Default)]
+struct Dealt {
+    lists: Vec<Vec<(u32, P)>>,
+    /// The cells of its rows alone, when they are few and each may be added as one.
+    own: Vec<Cell>,
+    texts: Texts,
+}
+
+/// Keeps `text` for the cell when it comes before (after, unless `least`) the one it has: the first
+/// of those that compare equal, as [`order_vals`](super::super::order_vals) orders two texts.
+fn keep_text(texts: &mut Texts, cell: u32, text: &str, lang: TextOrder, least: bool) {
+    match texts.entry(cell) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(text.to_string());
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            let first = if least { Ordering::Less } else { Ordering::Greater };
+            if e.get() != text && lang.compare_without_case(text, e.get()) == first {
+                e.insert(text.to_string());
+            }
+        }
     }
 }
 
@@ -641,7 +1488,7 @@ fn iterator_agg(f: &str) -> Option<Agg> {
 
 /// Whether an evaluation error ends the evaluation (time, work, a cancellation) rather than being
 /// the value of an expression.
-fn stops(f: &Fail) -> bool {
+pub(in crate::preview::general) fn stops(f: &Fail) -> bool {
     matches!(f, Fail::Unsupported(r) if timed_out(r) || r.ends_with(crate::CANCELLED) || r.ends_with(super::super::WORK_CAP))
 }
 
@@ -658,6 +1505,18 @@ impl Engine<'_, '_> {
         t: TabId,
         s: &Scope,
     ) -> Result<Option<Program>, Fail> {
+        let rows = self.rows(t)?;
+        self.block_program_for(rows, e, t, s)
+    }
+
+    /// [`Engine::block_program`] for `rows` of the rows of `t`.
+    fn block_program_for(
+        &mut self,
+        rows: usize,
+        e: &Expr,
+        t: TabId,
+        s: &Scope,
+    ) -> Result<Option<Program>, Fail> {
         if off() || self.store.is_none() {
             return Ok(None);
         }
@@ -665,10 +1524,18 @@ impl Engine<'_, '_> {
             cols: Vec::new(),
             leaves: Vec::new(),
             ops: Vec::new(),
+            texts: Vec::new(),
             lang: self.lang,
             contextual: false,
+            rows,
+            functions: None,
+            typed: None,
         };
-        Ok(self.lower(e, t, s, &mut Names::new(), &mut p, 0)?.map(|_| p))
+        if self.lower(e, t, s, &mut Names::new(), &mut p, 0)?.is_none() {
+            return Ok(None);
+        }
+        p.typed = Typed::of(&p);
+        Ok(Some(p))
     }
 
     /// Adds `e` to the program `p`: the place of its value.
@@ -692,9 +1559,27 @@ impl Engine<'_, '_> {
                 return Ok(push(p, Op::After(at, at)));
             }
         }
+        if let Expr::Name { name, .. } = e
+            && ours(name)
+        {
+            let Some(Some(k)) = self.facts.by_key.get(name).cloned() else {
+                return Ok(None);
+            };
+            if k.table != t {
+                return Ok(None);
+            }
+            let of = |v: &Option<V>| v.as_ref().map_or(Some(P::Err), P::held);
+            let Some(vals) = k.vals.iter().map(of).collect::<Option<Vec<P>>>() else {
+                return Ok(None);
+            };
+            return Ok(match &k.codes {
+                Some(d) => leaf(p, Arc::clone(d), vals),
+                None => push(p, Op::Const(vals.first().copied().unwrap_or(P::Err))),
+            });
+        }
         if self.reads_no_row(e, s.env, &Bound::default(), 0) {
             let v = match self.scalar(e, s) {
-                Ok(v) => P::of(&v),
+                Ok(v) => p.hold(&v),
                 Err(f) if stops(&f) => return Err(f),
                 Err(_) => Some(P::Err),
             };
@@ -704,14 +1589,16 @@ impl Engine<'_, '_> {
         }
         if let Some(c) = self.own_column(e, t) {
             let d = self.col(c)?;
-            let vals: Option<Vec<P>> = d.values.iter().map(|v| P::of(&V::of_cell(v))).collect();
-            return Ok(vals.and_then(|vals| leaf(p, d, vals)));
+            return Ok(self.column_leaf(p, &d, None, &d));
         }
-        let before = p.ops.len();
+        let before = (p.ops.len(), p.leaves.len(), p.cols.len(), p.texts.len());
         if let Some(at) = self.lower_form(e, t, s, names, p, depth.saturating_add(1))? {
             return Ok(Some(at));
         }
-        p.ops.truncate(before);
+        p.ops.truncate(before.0);
+        p.leaves.truncate(before.1);
+        p.cols.truncate(before.2);
+        p.texts.truncate(before.3);
         self.lower_by_value(e, t, s, p)
     }
 
@@ -749,26 +1636,98 @@ impl Engine<'_, '_> {
                     "&&" => Op::And,
                     "||" => Op::Or,
                     _ => {
-                        if Ar::of(op).is_none() && Cmp::of(op).is_none() {
+                        if Ar::of(op).is_none() && Cmp::of(op).is_none() && op != "&" {
                             return Ok(None);
                         }
                         let (a, b) = (at!(lhs), at!(rhs));
                         return Ok(match (Ar::of(op), Cmp::of(op)) {
-                            (Some(op), _) => push(p, Op::Arith(op, a, b)),
-                            (_, Some(op)) => push(p, Op::Cmp(op, a, b)),
-                            _ => None,
+                            (Some(op), _) => {
+                                let of = if op.typed() {
+                                    (
+                                        self.kind_in(lhs, (s.rc, Some(s.fc)), s.env),
+                                        self.kind_in(rhs, (s.rc, Some(s.fc)), s.env),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                                push(p, Op::Arith(op, a, b, of))
+                            }
+                            (_, Some(op)) => {
+                                // (once per value: as its column stores a text, not per row)
+                                if (p.is_text(a) || p.is_text(b)) && self.reads_one(e, t, s)? {
+                                    return Ok(None);
+                                }
+                                push(p, Op::Cmp(op, a, b))
+                            }
+                            _ => push(p, Op::Join(a, b)),
                         });
                     }
                 };
                 let (a, b) = (at!(lhs), at!(rhs));
                 of(a, b)
             }
+            Expr::Chain { ops, operands, .. } => {
+                let mut rest = operands.iter();
+                let Some(first) = rest.next() else {
+                    return Ok(None);
+                };
+                let mut before = at!(first);
+                // the type of what stands before an operator, told as far as it was asked for
+                let mut types = super::super::tables::ChainType::default();
+                for (i, (op, rhs)) in ops.iter().zip(rest).enumerate() {
+                    let b = at!(rhs);
+                    let step = match (Ar::of(op), Cmp::of(op)) {
+                        (Some(op), _) => {
+                            let of = match (op.typed(), i) {
+                                (false, _) => (None, None),
+                                (true, 0) => (
+                                    self.kind_in(first, (s.rc, Some(s.fc)), s.env),
+                                    self.kind_in(rhs, (s.rc, Some(s.fc)), s.env),
+                                ),
+                                (true, _) => {
+                                    let n = i.saturating_add(1);
+                                    let before = self.kind_of_chain(
+                                        (ops, operands),
+                                        n,
+                                        &mut types,
+                                        (s.rc, Some(s.fc)),
+                                        s.env,
+                                    );
+                                    (before, self.kind_in(rhs, (s.rc, Some(s.fc)), s.env))
+                                }
+                            };
+                            push(p, Op::Arith(op, before, b, of))
+                        }
+                        (_, Some(op)) => push(p, Op::Cmp(op, before, b)),
+                        _ => None,
+                    };
+                    match step {
+                        Some(at) => before = at,
+                        None => return Ok(None),
+                    }
+                }
+                return Ok(Some(before));
+            }
             Expr::Var { bindings, body, .. } => return self.lower_var(bindings, body, t, s, names, p, d),
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 let blank = Op::Const(P::Blank);
+                if p.functions.is_some()
+                    && let Some((f, of)) = self.text_function_of(&up, args, t, s)?
+                {
+                    let a = at!(of);
+                    let Some(functions) = p.functions.as_mut() else {
+                        return Ok(None);
+                    };
+                    functions.push(f);
+                    let f = functions.len().saturating_sub(1);
+                    return Ok(push(p, Op::Text(f, a)));
+                }
                 match (up.as_str(), args.as_slice()) {
                     ("RELATED", _) => return self.lower_related(e, args, t, s, p),
+                    ("LOOKUPVALUE", [Some(result), Some(search), Some(key)]) => {
+                        return self.lower_lookup(result, search, key, t, s, p);
+                    }
                     ("IF" | "IF.EAGER", [Some(c), Some(a), rest @ ..]) => {
                         let (c, a) = (at!(c), at!(a));
                         let b = match rest {
@@ -793,8 +1752,9 @@ impl Engine<'_, '_> {
                         };
                         Op::Divide(a, b, alt)
                     }
+                    ("CONCATENATE", [Some(a), Some(b)]) => Op::Join(at!(a), at!(b)),
                     ("AND", [Some(a), Some(b)]) => Op::BothAnd(at!(a), at!(b)),
-                    ("OR", [Some(a), Some(b)]) => Op::BothOr(at!(a), at!(b)),
+                    ("OR", [Some(a), Some(b)]) => Op::Or(at!(a), at!(b)),
                     ("NOT", [Some(a)]) => Op::Not(at!(a)),
                     ("ISBLANK", [Some(a)]) => Op::IsBlank(at!(a)),
                     ("ABS", [Some(a)]) => Op::Whole("ABS", at!(a)),
@@ -803,6 +1763,14 @@ impl Engine<'_, '_> {
                     ("ROUND", [Some(a), Some(digits)]) => Op::Round(at!(a), at!(digits)),
                     ("MIN", [Some(a), Some(b)]) => Op::Extreme(true, at!(a), at!(b)),
                     ("MAX", [Some(a), Some(b)]) => Op::Extreme(false, at!(a), at!(b)),
+                    (_, [Some(a), Some(Expr::Number { text, .. })]) if ours(name) => {
+                        let f = ["SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX", "COUNTAX"];
+                        let f = f.into_iter().find(|f| own_function(f) == *name);
+                        let (Some(f), Ok(times)) = (f, text.parse()) else {
+                            return Ok(None);
+                        };
+                        Op::Iterate(iterator(f, a), times, at!(a))
+                    }
                     ("COALESCE", [Some(first), rest @ ..]) => {
                         let mut a = at!(first);
                         for b in rest {
@@ -841,6 +1809,29 @@ impl Engine<'_, '_> {
                         }
                         Op::After(v, r)
                     }
+                    ("DATEDIFF", [Some(a), Some(b), Some(unit)]) => {
+                        let unit = keyword(unit).and_then(|k| INTERVALS.into_iter().find(|u| *u == k));
+                        let Some(unit) = unit else {
+                            return Ok(None);
+                        };
+                        Op::Two(unit, date_diff, at!(a), at!(b))
+                    }
+                    (_, [Some(a)]) => match (of_one(&up), up.as_str()) {
+                        (Some((name, f)), _) => Op::One(name, f, at!(a)),
+                        // (no digits)
+                        (None, "TRUNC") => {
+                            let a = at!(a);
+                            match push(p, blank) {
+                                Some(b) => Op::Two("TRUNC", text::round_towards, a, b),
+                                None => return Ok(None),
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    (_, [Some(a), Some(b)]) => match of_two(&up) {
+                        Some((name, f)) => Op::Two(name, f, at!(a), at!(b)),
+                        None => return Ok(None),
+                    },
                     _ => return Ok(None),
                 }
             }
@@ -864,18 +1855,22 @@ impl Engine<'_, '_> {
     ) -> Result<Option<usize>, Fail> {
         let mut env: Env = s.env.clone();
         let outer = names.len();
+        let noted = self.noted_types();
         let mut evaluated = Vec::new();
         for b in bindings {
             let inner = Scope { env: &env, ..*s };
-            if self.is_table_expr(&b.value, &env) {
+            let at = if self.is_table_expr(&b.value, &env) {
+                Ok(None)
+            } else {
+                self.lower(&b.value, t, &inner, names, p, d)
+            };
+            let Ok(Some(at)) = at else {
                 names.truncate(outer);
-                return Ok(None);
-            }
-            let Some(at) = self.lower(&b.value, t, &inner, names, p, d)? else {
-                names.truncate(outer);
-                return Ok(None);
+                self.forget_types(noted);
+                return at;
             };
             evaluated.push(at);
+            self.note_type(&b.name, &b.value, (s.rc, Some(s.fc)), &env);
             let name = b.name.to_lowercase();
             // (its name in the scope holds nothing the evaluator could read instead)
             env.push((name.clone(), Bind::T(Tab::rows_of(t, Vec::new()))));
@@ -884,6 +1879,7 @@ impl Engine<'_, '_> {
         let inner = Scope { env: &env, ..*s };
         let body = self.lower(body, t, &inner, names, p, d);
         names.truncate(outer);
+        self.forget_types(noted);
         let Some(mut at) = body? else {
             return Ok(None);
         };
@@ -927,18 +1923,127 @@ impl Engine<'_, '_> {
         let Some(l) = self.group_lut(s.fc, t, g)?.filter(|l| fk == [l.col]) else {
             return Ok(None);
         };
-        let Some(map) = &l.map else {
+        if l.map.is_none() {
+            return Ok(None);
+        }
+        let (d, key) = (self.col(g)?, self.col(l.col)?);
+        Ok(self.column_leaf(p, &d, Some(&l), &key))
+    }
+
+    /// `LOOKUPVALUE(D[c], D[k], T[x])` of a column of `t`, as a column of its values by the codes of `T[x]`
+    /// (`preview_eval_lookup.rs`); `None`: left to the general path.
+    fn lower_lookup(
+        &mut self,
+        result: &Expr,
+        search: &Expr,
+        key: &Expr,
+        t: TabId,
+        s: &Scope,
+        p: &mut Program,
+    ) -> Result<Option<usize>, Fail> {
+        // (rows of other tables may be iterated outside: their columns are no column of the rows here)
+        let Some(x) = self.own_column(key, t) else {
             return Ok(None);
         };
-        let d = self.col(g)?;
-        let vals: Option<Vec<P>> = d.values.iter().map(|v| P::of(&V::of_cell(v))).collect();
-        let Some(vals) = vals else {
+        let (g, k) = (
+            self.col_arg(result, s.rc, "LOOKUPVALUE")?,
+            self.col_arg(search, s.rc, "LOOKUPVALUE")?,
+        );
+        if self.col_table(g)? != self.col_table(k)? {
+            return Ok(None);
+        }
+        let Some(map) = self.looked_up_all((x, k, g))? else {
+            return Ok(None);
+        };
+        let (d, key) = (self.col_values(g)?, self.col(x)?);
+        let Some(vals) = p.hold_all(&d) else {
             return Ok(None);
         };
         let of = |c: &u32| vals.get(*c as usize).copied().unwrap_or(P::Blank);
-        let by_key = map.iter().map(of).collect();
-        let key = self.col(l.col)?;
-        Ok(leaf(p, key, by_key))
+        let vals = Arc::new(Table::of(map.iter().map(of).collect()));
+        Ok(table_leaf(p, key, vals))
+    }
+
+    /// Adds the operation that reads the values of the column `d` by the codes of `key`, through `by`
+    /// (`None`: `key` is `d`); `None`: one is not held, or too many texts.
+    fn column_leaf(
+        &mut self,
+        p: &mut Program,
+        d: &Arc<ColData>,
+        by: Option<&Arc<Lut>>,
+        key: &Arc<ColData>,
+    ) -> Option<usize> {
+        let same = |h: &&Shared| {
+            Arc::ptr_eq(&h.of, d)
+                && match (&h.by, by) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+        };
+        if let Some(h) = self.facts.shared.iter().find(same) {
+            let vals = Arc::clone(&h.vals);
+            return table_leaf(p, Arc::clone(key), vals);
+        }
+        if by.is_none()
+            && let Some(vals) = self.numbers_by_row(d)
+        {
+            return rows_leaf(p, vals);
+        }
+        let texts = p.texts.len();
+        let map = by.and_then(|l| l.map.as_ref());
+        let vals = match Table::of_numbers(d) {
+            Some(vals) => match map {
+                Some(map) => vals.through(map),
+                None => vals,
+            },
+            None => {
+                let mut vals = p.hold_all(d)?;
+                if let Some(map) = map {
+                    let of = |c: &u32| vals.get(*c as usize).copied().unwrap_or(P::Blank);
+                    vals = map.iter().map(of).collect();
+                }
+                Table::of(vals)
+            }
+        };
+        let n = map.map_or(d.values.len(), |m| m.len());
+        let vals = Arc::new(vals);
+        // (a text is known by its place in the program)
+        if p.texts.len() == texts
+            && n <= MAX_SHARED_VALUES
+            && self.facts.shared.len() < MAX_SHARED
+            && self.keep_soft(
+                &|| format!("{n} values of a column"),
+                n.saturating_mul(std::mem::size_of::<P>()),
+            )
+        {
+            self.facts.shared.push(Shared {
+                of: Arc::clone(d),
+                by: by.map(Arc::clone),
+                vals: Arc::clone(&vals),
+            });
+        }
+        table_leaf(p, Arc::clone(key), vals)
+    }
+
+    /// The number of each row of `d`, a column of numbers with nearly as many of them as rows: read in the
+    /// order of the rows, it costs less than the table of its values, which no cache holds. `None`: another
+    /// column, or one with a whole number a double may not hold.
+    fn numbers_by_row(&mut self, d: &ColData) -> Option<Arc<scan::RealValues>> {
+        let n = d.codes.len();
+        if !scan::RealValues::by_row(n, d.values.len()) || !d.only_doubles() {
+            return None;
+        }
+        let known = d.derived.get().reals.get().cloned();
+        let vals = match known {
+            Some(v) => v,
+            None => {
+                let nums: Vec<Option<f64>> = d.values.each(as_num);
+                self.real_values(d, &nums, n).ok()?
+            }
+        }?;
+        // (a whole number under 2^52 is one a double holds)
+        (vals.keeps_every_row() && (d.only_reals() || vals.under(52))).then_some(vals)
     }
 
     /// Any part that reads one column of few values: evaluated by the evaluator on a row of each.
@@ -949,8 +2054,8 @@ impl Engine<'_, '_> {
         s: &Scope,
         p: &mut Program,
     ) -> Result<Option<usize>, Fail> {
-        // a column alone here holds texts
-        if matches!(e, Expr::Column { .. } | Expr::Name { .. }) {
+        // a column alone here holds too many texts, or numbers a double may not hold
+        if matches!(e, Expr::Column { .. } | Expr::Name { .. }) || p.functions.is_some() {
             return Ok(None);
         }
         let mut deps = Vec::new();
@@ -961,48 +2066,220 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let d = self.col(*c)?;
-        if d.values.len() > MAX_PART_VALUES {
-            return Ok(None);
+        let count = d.values.len();
+        // (a value of the filter context in it is another in the next cell)
+        let key = match self.holds_part(e, s, 0) {
+            true => None,
+            false => {
+                let around = self.around_text(&[e], s.fc)?;
+                let text = super::super::factrows::cond_text(e, s.env) + &around;
+                Some((t, text, rel_key(s.fc)))
+            }
+        };
+        let known = key.as_ref().and_then(|k| self.facts.parts.get(k));
+        if let Some(vals) = known.and_then(|k| k.vals.as_ref()) {
+            let vals = Arc::clone(vals);
+            return Ok(table_leaf(p, d, vals));
         }
-        let Some(first) = d.first_rows() else {
+        let asked = known.map_or(0, |k| k.asked).saturating_add(p.rows);
+        if count > FEW_PART_VALUES {
+            let Some(key) = &key else {
+                return Ok(None);
+            };
+            let never = known.is_some_and(|k| k.never);
+            if asked < count || count > MAX_LARGE_PART || never {
+                let vals = None;
+                self.keep_part(key.clone(), Part { asked, vals, never });
+                return Ok(None);
+            }
+        }
+        let Some(first) = d.rows_of_codes() else {
             return Ok(None);
         };
+        #[cfg(test)]
+        PARTS.with(|n| n.set(n.get().saturating_add(1)));
+        let texts = p.texts.len();
         let held: Vec<(usize, u32)> = first
             .iter()
             .copied()
             .enumerate()
             .filter(|(_, r)| *r != NONE)
             .collect();
-        let rows = Tab::rows_of(t, held.iter().map(|(_, r)| *r).collect());
-        let mut texts = false;
-        let vals = self.each_with(&rows, s, |eng, inner| {
-            if texts {
-                return Ok(P::Err);
+        let rows: Vec<u32> = held.iter().map(|(_, r)| *r).collect();
+        // those a program gives on the pool, then the others by the evaluator
+        let mut known = self.values_of_part(e, t, s, &rows)?;
+        let others = match &known {
+            Some(v) => rows
+                .iter()
+                .zip(v)
+                .filter(|(_, v)| v.is_none())
+                .map(|(r, _)| *r)
+                .collect(),
+            None => rows,
+        };
+        let mut many_texts = false;
+        let mut hold = |p: &mut Program, v: &V| {
+            many_texts |= count > MAX_PART_VALUES && matches!(v, V::Text(_));
+            match many_texts {
+                true => internal(),
+                false => Ok(p.hold(v)),
             }
-            match eng.scalar(e, inner) {
-                Ok(v) => Ok(P::of(&v).unwrap_or_else(|| {
-                    texts = true;
-                    P::Err
-                })),
-                Err(f) if stops(&f) => Err(f),
-                Err(_) => Ok(P::Err),
+        };
+        let others = Tab::rows_of(t, others);
+        let vals = self.each_with(&others, s, |eng, inner| match eng.scalar(e, inner) {
+            Ok(v) => hold(p, &v),
+            Err(f) if stops(&f) => Err(f),
+            Err(_) => Ok(Some(P::Err)),
+        });
+        let vals = vals.and_then(|others| match known.take() {
+            None => Ok(others),
+            Some(known) => {
+                let mut others = others.into_iter();
+                known
+                    .iter()
+                    .map(|v| match v {
+                        Some(v) => hold(p, v),
+                        None => Ok(others.next().flatten()),
+                    })
+                    .collect()
             }
-        })?;
-        if texts {
+        });
+        if let Some(key) = key.as_ref().filter(|_| many_texts) {
+            let (vals, never) = (None, true);
+            self.keep_part(key.clone(), Part { asked, vals, never });
             return Ok(None);
         }
+        let vals = vals?;
+        let Some(vals) = vals.into_iter().collect::<Option<Vec<P>>>() else {
+            return Ok(None);
+        };
         let mut by_code = vec![P::Blank; d.values.len()];
         for ((code, _), v) in held.iter().zip(vals) {
             if let Some(slot) = by_code.get_mut(*code) {
                 *slot = v;
             }
         }
-        Ok(leaf(p, d, by_code))
+        let vals = Arc::new(Table::of(by_code));
+        // (a text is known by its place in the program)
+        if let Some(key) = key.filter(|_| p.texts.len() == texts)
+            && self.keep_soft(
+                &|| format!("{count} values of a part of an expression"),
+                count.saturating_mul(std::mem::size_of::<P>()),
+            )
+        {
+            let part = Part {
+                asked,
+                vals: Some(Arc::clone(&vals)),
+                never: false,
+            };
+            self.keep_part(key, part);
+        }
+        Ok(table_leaf(p, d, vals))
+    }
+
+    /// The values of the part `e` in each of `rows`, many, by a program over them whose functions of texts are
+    /// evaluated too (`None` in a row: it fails there, or the evaluator alone knows); `None`: there is
+    /// none.
+    fn values_of_part(
+        &mut self,
+        e: &Expr,
+        t: TabId,
+        s: &Scope,
+        rows: &[u32],
+    ) -> Result<Option<Vec<Option<V>>>, Fail> {
+        if rows.len() < MIN_ROWS {
+            return Ok(None);
+        }
+        let mut p = Program {
+            cols: Vec::new(),
+            leaves: Vec::new(),
+            ops: Vec::new(),
+            texts: Vec::new(),
+            lang: self.lang,
+            contextual: false,
+            rows: rows.len(),
+            functions: Some(Vec::new()),
+            typed: None,
+        };
+        if self.lower(e, t, s, &mut Names::new(), &mut p, 0)?.is_none() {
+            return Ok(None);
+        }
+        self.tick(rows.len())?;
+        Ok(p.values_or_none(rows))
+    }
+
+    /// The function `up` of a text beside constants, and the argument that is the text.
+    fn text_function_of<'e>(
+        &mut self,
+        up: &str,
+        args: &'e [Option<Expr>],
+        t: TabId,
+        s: &Scope,
+    ) -> Result<Option<(OfText, &'e Expr)>, Fail> {
+        if let ("VALUE", [Some(e)]) = (up, args) {
+            let loc = self.culture(None).ok();
+            return Ok(loc.map(|loc| (OfText::Value(loc), e)));
+        }
+        let Some(at) = TextOf::text_at(up, args.len()) else {
+            return Ok(None);
+        };
+        let Some(Some(of)) = args.get(at) else {
+            return Ok(None);
+        };
+        let mut with = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            with.push(match a {
+                Some(a) if i != at => {
+                    let mut deps = Vec::new();
+                    if !self.row_deps(s.fc, a, t, s.env, &mut deps, 0)? || !deps.is_empty() {
+                        return Ok(None);
+                    }
+                    match self.scalar(a, s) {
+                        Ok(v) => Some(v),
+                        Err(f) if stops(&f) => return Err(f),
+                        Err(_) => return Ok(None),
+                    }
+                }
+                _ => None,
+            });
+        }
+        Ok(TextOf::new(up, &with).map(|f| (OfText::With(f), of)))
+    }
+
+    fn keep_part(&mut self, key: (TabId, String, RelKey), part: Part) {
+        if self.facts.parts.len() >= MAX_PARTS && !self.facts.parts.contains_key(&key) {
+            self.facts.parts.clear();
+        }
+        self.facts.parts.insert(key, part);
+    }
+
+    /// Whether `e` holds a part of the running condition that reads the filter context.
+    fn holds_part(&self, e: &Expr, s: &Scope, depth: usize) -> bool {
+        depth > 64
+            || self.is_part(e, s.fc, s.env)
+            || inside(e)
+                .into_iter()
+                .any(|x| self.holds_part(x, s, depth.saturating_add(1)))
+    }
+
+    /// Whether `e` reads one column of `t`, of few values ([`Engine::lower_by_value`]).
+    fn reads_one(&mut self, e: &Expr, t: TabId, s: &Scope) -> Result<bool, Fail> {
+        let mut deps = Vec::new();
+        let known = self.row_deps(s.fc, e, t, s.env, &mut deps, 0)?;
+        Ok(match deps.as_slice() {
+            [c] if known => self.col(*c)?.values.len() <= MAX_PART_VALUES,
+            _ => false,
+        })
     }
 
     /// `body` in each row of `rows`, rows of a model table: by blocks when it can be, else by the
     /// evaluator. The same values either way.
-    pub(super) fn each_row(&mut self, rows: &Tab, body: &Expr, s: &Scope) -> Result<Vec<V>, Fail> {
+    pub(in crate::preview::general) fn each_row(
+        &mut self,
+        rows: &Tab,
+        body: &Expr,
+        s: &Scope,
+    ) -> Result<Vec<V>, Fail> {
         if let Tab::Rows {
             table,
             rows: held,
@@ -1012,7 +2289,45 @@ impl Engine<'_, '_> {
         {
             return Ok(v);
         }
-        self.each_with(rows, s, |eng, inner| eng.scalar(body, inner))
+        self.each_scalar(rows, body, s)
+    }
+
+    /// The rows of `t` where `pred` holds, when a program can say it for every one of them.
+    pub(in crate::preview::general) fn filter_by_blocks(
+        &mut self,
+        t: &Tab,
+        pred: &Expr,
+        s: &Scope,
+    ) -> Result<Option<Tab>, Fail> {
+        let Tab::Rows {
+            table,
+            rows,
+            ext: None,
+        } = t
+        else {
+            return Ok(None);
+        };
+        let Some(p) = self.program_over(*table, rows, pred, s)? else {
+            return Ok(None);
+        };
+        let kept = p.kept(rows);
+        if kept.is_some() {
+            hit(0);
+        }
+        Ok(kept.map(|k| Tab::rows_of(*table, k)))
+    }
+
+    /// The program of `e` over the rows `rows` of `t`, when they are worth one.
+    fn program_over(&mut self, t: TabId, rows: &[u32], e: &Expr, s: &Scope) -> Result<Option<Program>, Fail> {
+        let n = self.rows(t)?;
+        if rows.len() < MIN_ROWS || rows.iter().any(|r| *r as usize >= n) {
+            return Ok(None);
+        }
+        let p = self.block_program_for(rows.len(), e, t, s)?;
+        if p.is_some() {
+            self.tick(rows.len())?;
+        }
+        Ok(p)
     }
 
     fn values_by_blocks(
@@ -1022,14 +2337,9 @@ impl Engine<'_, '_> {
         e: &Expr,
         s: &Scope,
     ) -> Result<Option<Vec<V>>, Fail> {
-        let n = self.rows(t)?;
-        if rows.len() < MIN_ROWS || rows.iter().any(|r| *r as usize >= n) {
-            return Ok(None);
-        }
-        let Some(p) = self.block_program(e, t, s)? else {
+        let Some(p) = self.program_over(t, rows, e, s)? else {
             return Ok(None);
         };
-        self.tick(rows.len())?;
         let v = p.values(rows);
         if v.is_some() {
             hit(0);
@@ -1046,7 +2356,7 @@ impl Engine<'_, '_> {
         of: Option<&[bool]>,
     ) -> Result<Option<Vec<bool>>, Fail> {
         let n = self.rows(t)?;
-        self.tick(n)?;
+        self.tick_scan(n)?;
         let m = p.holds(n, of).map(|mut m| {
             m.push(false);
             m
@@ -1058,26 +2368,33 @@ impl Engine<'_, '_> {
         Ok(m)
     }
 
-    /// Whether the evaluator adds the values of `body` over `t` row after row: it reads something
-    /// it cannot count the values of, or too many combinations of them.
-    fn row_after_row(&mut self, body: &Expr, t: TabId, s: &Scope) -> Result<bool, Fail> {
+    /// Whether the values of `body` over `t` are added row after row: it reads something whose values
+    /// are not counted, or too many combinations of them in the `cells` cells ([`most_combos`]): each
+    /// is met, numbered and added in each cell on its own, by one thread.
+    pub(super) fn row_after_row(
+        &mut self,
+        body: &Expr,
+        t: TabId,
+        cells: usize,
+        s: &Scope,
+    ) -> Result<bool, Fail> {
         let mut deps = Vec::new();
         if !self.row_deps(s.fc, body, t, s.env, &mut deps, 0)? {
             return Ok(true);
         }
-        let mut groups = 1usize;
+        let mut groups = cells.max(1);
         for (_, d, l) in self.body_parts(s.fc, t, body, s.env, &deps)? {
             groups = groups.saturating_mul(l.map_or(d.values.len(), |l| l.card).max(1));
         }
-        Ok(groups > MAX_COMBOS)
+        Ok(groups > most_combos(self.rows(t)?))
     }
 
     /// The table `src` iterates (`T`, or `FILTER(T, p)`), and what `f(src, body)` evaluates in its
-    /// rows; `None`: another path.
+    /// rows, when the evaluator adds them row after row (`each`: it does); `None`: another path.
     fn block_iterator(
         &mut self,
-        src: &Expr,
-        body: &Expr,
+        (src, body, each): (&Expr, &Expr, bool),
+        cells: usize,
         s: &Scope,
     ) -> Result<Option<(TabId, Program, Option<Program>)>, Fail> {
         if off() || self.store.is_none() {
@@ -1099,7 +2416,11 @@ impl Engine<'_, '_> {
         let Some(t) = self.table_id(name) else {
             return Ok(None);
         };
-        if self.rows(t)? < MIN_ROWS || !self.row_after_row(body, t, s)? {
+        if self.rows(t)? < MIN_ROWS {
+            return Ok(None);
+        }
+        // (many combinations in each of many cells: by blocks too)
+        if !each && !self.row_after_row(body, t, cells, s)? {
             return Ok(None);
         }
         let Some(of) = self.block_program(body, t, s)? else {
@@ -1128,7 +2449,7 @@ impl Engine<'_, '_> {
         let Some(agg) = iterator_agg(f) else {
             return Ok(None);
         };
-        let Some((t, of, kept)) = self.block_iterator(src, body, s)? else {
+        let Some((t, of, kept)) = self.block_iterator((src, body, false), 1, s)? else {
             return Ok(None);
         };
         let (keys, mut base) = self.split_filters(s.fc, t, 0)?;
@@ -1142,7 +2463,8 @@ impl Engine<'_, '_> {
                 own.push(k);
             }
         }
-        while !folds(&own)
+        let n = self.rows(t)?;
+        while !folds(&own, 1, n)
             || own
                 .iter()
                 .try_fold(1usize, |a, (_, _, l, _)| a.checked_mul(l.card.max(1)))
@@ -1154,12 +2476,13 @@ impl Engine<'_, '_> {
         }
         let sets: Vec<Vec<u32>> = own.iter().map(|(_, set, _, _)| set.clone()).collect();
         let cells: Vec<KPart> = own.into_iter().map(|(g, _, l, _)| (g, l)).collect();
-        let Some(col) = self.value_cols(t).first().copied() else {
+        let Some(col) = self.counted_col(t) else {
             return Ok(None);
         };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (f, super::super::factrows::cond_text(body, s.env)).hash(&mut h);
         super::super::factrows::cond_text(src, s.env).hash(&mut h);
+        self.around_text(&[src, body], s.fc)?.hash(&mut h);
         of.hash_constants(&mut h);
         if let Some(k) = &kept {
             k.hash_constants(&mut h);
@@ -1187,12 +2510,15 @@ impl Engine<'_, '_> {
             rels: s.fc.rels.clone(),
             applied: s.fc.applied,
             memo: Default::default(),
+            untold: Vec::new(),
         };
-        let e = self.cached_entry(key, |eng| {
+        let e = self.cached_entry(key, &cells, |eng, _| {
             let p = eng.pred(&base_fc, t)?;
-            let vals = eng.cells_by_blocks(agg, t, &of, kept.as_ref(), p, &cells)?;
+            let way = eng.way_of(agg, src, body);
+            let vals = eng.cells_by_blocks((agg, way), t, &of, kept.as_ref(), p, &cells)?;
             Ok(vals.map(|vals| Entry {
                 cards: cells.iter().map(|(_, l)| l.card).collect(),
+                by: None,
                 acc: Acc::Values(vals),
             }))
         })?;
@@ -1209,13 +2535,11 @@ impl Engine<'_, '_> {
     }
 
     /// `f(src, body)` for every combination of the grouping `groups` in `fc`, when the evaluator
-    /// would add the rows of each cell one by one; `None`: another path.
-    #[allow(clippy::too_many_arguments)]
+    /// would add the rows of each cell one by one (`each`: it does); `None`: another path.
     pub(super) fn grouped_blocks(
         &mut self,
         f: &str,
-        src: &Expr,
-        body: &Expr,
+        (src, body, each): (&Expr, &Expr, bool),
         s: &Scope,
         fc: &FCtx,
         groups: &[ColId],
@@ -1225,7 +2549,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let sc = Scope { fc, rc: &[], ..*s };
-        let Some((t, of, kept)) = self.block_iterator(src, body, &sc)? else {
+        let Some((t, of, kept)) = self.block_iterator((src, body, each), combos.len(), &sc)? else {
             return Ok(None);
         };
         // (a value read in the filter context: another in each cell)
@@ -1236,7 +2560,8 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let p = self.pred(&st.rows.context(fc), t)?;
-        let Some(vals) = self.cells_by_blocks(agg, t, &of, kept.as_ref(), p, &st.cell_parts)? else {
+        let way = self.way_of(agg, src, body);
+        let Some(vals) = self.cells_by_blocks((agg, way), t, &of, kept.as_ref(), p, &st.cell_parts)? else {
             return Ok(None);
         };
         self.tick(combos.len())?;
@@ -1244,12 +2569,25 @@ impl Engine<'_, '_> {
         Ok(Some(combos.iter().map(|c| of(c).unwrap_or(V::Blank)).collect()))
     }
 
+    /// How the values of `body` in the rows of `src` are likely to add up, by its type.
+    fn way_of(&mut self, agg: Agg, src: &Expr, body: &Expr) -> Way {
+        if !matches!(agg, Agg::Sum | Agg::Avg) {
+            return Way::Mixed;
+        }
+        match self.iterated_type(src, body) {
+            Some(DataType::Decimal) => Way::Units,
+            Some(DataType::Int64) => Way::Wholes,
+            _ => Way::Reals,
+        }
+    }
+
     /// The aggregation of the values of `of` over the rows `p` selects and `kept` keeps, for each
-    /// combination of the codes of `cells`: the values by blocks on the pool, added in the order
-    /// of the rows. `None`: an error in a row, or a boolean, which the evaluator refuses.
+    /// combination of the codes of `cells`: the values by blocks on the pool, each cell's added in
+    /// the order of the rows. `None`: an error in a row, a boolean or a sum of texts, which the evaluator
+    /// refuses, or texts and other values in one cell.
     fn cells_by_blocks(
         &mut self,
-        agg: Agg,
+        (agg, way): (Agg, Way),
         t: TabId,
         of: &Program,
         kept: Option<&Program>,
@@ -1257,16 +2595,14 @@ impl Engine<'_, '_> {
         cells: &[KPart],
     ) -> Result<Option<Vec<V>>, Fail> {
         let n = self.rows(t)?;
-        let count = cells
-            .iter()
-            .try_fold(1usize, |a, (_, l)| a.checked_mul(l.card.max(1)))
-            .filter(|c| *c <= MAX_CELLS);
+        let cards: Vec<usize> = cells.iter().map(|(_, l)| l.card).collect();
+        let count = numbered::product(&cards).filter(|c| *c <= MAX_CELLS.max(n));
         let Some(count) = count else {
             return Ok(None);
         };
         self.trace_scanned(n);
         let what = move || format!("the values of an expression over {n} rows");
-        let held = std::mem::size_of::<(u32, P)>().saturating_mul(CHUNK.saturating_mul(WINDOW).min(n));
+        let held = std::mem::size_of::<(u32, P)>().saturating_mul(HELD_ROWS.saturating_mul(WINDOW).min(n));
         let _held = self.charge_bytes(
             &what,
             held.saturating_add(n.saturating_mul(2))
@@ -1286,11 +2622,9 @@ impl Engine<'_, '_> {
         for (_, l) in cells {
             keys.push((self.col(l.col)?, Arc::clone(l)));
         }
-        // the cell and the value of each row of a task that has one
-        let values = |task: usize| -> Option<Vec<(u32, P)>> {
-            let first = task.saturating_mul(CHUNK);
-            let end = first.saturating_add(CHUNK).min(n);
-            let mut out = Vec::with_capacity(end.saturating_sub(first));
+        let walk = |task: usize, typed: bool, each: Each<'_>| -> Option<()> {
+            let first = task.saturating_mul(HELD_ROWS);
+            let end = first.saturating_add(HELD_ROWS).min(n);
             let mut w = Work::default();
             let mut unpacked = Vec::new();
             let mut picks = Vec::with_capacity(BLOCK);
@@ -1307,7 +2641,7 @@ impl Engine<'_, '_> {
                 cell.clear();
                 cell.resize(picks.len(), 0u32);
                 for (d, l) in &keys {
-                    let col = d.codes.col();
+                    let col = l.part(d).codes;
                     let codes = col.block(from, len, &mut unpacked);
                     let card = u32::try_from(l.card.max(1)).ok()?;
                     for (c, p) in cell.iter_mut().zip(&picks) {
@@ -1319,43 +2653,304 @@ impl Engine<'_, '_> {
                         *c = c.saturating_mul(card).saturating_add(code);
                     }
                 }
-                for (c, v) in cell.iter().zip(of.block(from, &picks, &mut w)) {
+                of.block(from, &picks, typed, &mut w);
+                each(&cell, &w)?;
+            }
+            Some(())
+        };
+        let ways = match way {
+            Way::Units | Way::Reals => &[way, Way::Amounts][..],
+            Way::Mixed => &[],
+            _ => &[way],
+        };
+        for way in ways {
+            if let Some(vals) = self.cells_of_one_kind((agg, *way), n, count, &walk)? {
+                hit(1);
+                return Ok(Some(vals));
+            }
+        }
+        let least = agg == Agg::Min;
+        // (a power of two: the lowest bits of a cell say its list, the others its place there)
+        let lists = count.next_power_of_two().min(LISTS);
+        let shift = lists.trailing_zeros();
+        // whether each task adds its own rows
+        let few = count <= FEW_CELLS;
+        // the tasks' lists, used again by the next ones: new memory costs more than writing it
+        let spare: Mutex<Vec<Dealt>> = Mutex::new(Vec::new());
+        let values = |task: usize| -> Option<Dealt> {
+            let mut dealt = spare.lock().ok().and_then(|mut s| s.pop()).unwrap_or_default();
+            dealt.lists.resize_with(lists, Vec::new);
+            dealt.own.resize(if few { count } else { 0 }, Cell::NEW);
+            let Dealt {
+                lists: out,
+                own: cells,
+                texts,
+            } = &mut dealt;
+            walk(task, false, &mut |cell, w| {
+                for (c, v) in cell.iter().zip(w.values()) {
                     match v {
                         P::Blank => {}
                         P::Err | P::Bool(_) => return None,
-                        v => out.push((*c, *v)),
-                    }
-                }
-            }
-            Some(out)
-        };
-        let mut sums = vec![Cell::NEW; count];
-        let tasks = n.div_ceil(CHUNK);
-        for from in (0..tasks).step_by(WINDOW) {
-            let len = WINDOW.min(tasks.saturating_sub(from));
-            self.tick(len.saturating_mul(CHUNK))?;
-            let Some(parts) = scan::pool::map(len, |i| values(from.saturating_add(i))) else {
-                return internal();
-            };
-            for part in parts {
-                let Some(part) = part else {
-                    return Ok(None);
-                };
-                for (c, v) in part {
-                    if let Some(cell) = sums.get_mut(c as usize) {
-                        match agg {
-                            Agg::Min | Agg::Max => cell.keep(v, agg == Agg::Min),
-                            _ => cell.add(v),
+                        P::Text(i) if matches!(agg, Agg::Min | Agg::Max) => {
+                            keep_text(texts, *c, of.text(*i, &w.made)?, of.lang, least);
+                        }
+                        // (only counted)
+                        P::Text(_) if agg != Agg::Count => return None,
+                        v if few => {
+                            if let Some(cell) = cells.get_mut(*c as usize) {
+                                cell.take(agg, *v, of.lang);
+                            }
+                        }
+                        v => {
+                            if let Some(l) = out.get_mut(*c as usize & (lists - 1)) {
+                                l.push((*c, *v));
+                            }
                         }
                     }
                 }
+                Some(())
+            })?;
+            Some(dealt)
+        };
+        let in_list = |l: usize| count.saturating_add(lists - 1).saturating_sub(l) >> shift;
+        let new = || -> Vec<Mutex<Vec<Cell>>> {
+            (0..lists)
+                .map(|l| Mutex::new(vec![Cell::NEW; in_list(l)]))
+                .collect()
+        };
+        let mut sums = new();
+        let mut texts = Texts::new();
+        let tasks = n.div_ceil(HELD_ROWS);
+        let mut from = 0;
+        // (few at first: how the values add up shows there)
+        let mut window = scan::configured_threads().clamp(1, WINDOW);
+        while from < tasks {
+            let len = window.min(tasks.saturating_sub(from));
+            self.tick(len.saturating_mul(HELD_ROWS))?;
+            let Some(done) = scan::pool::map(len, |i| values(from.saturating_add(i))) else {
+                return internal();
+            };
+            let Some(mut done) = done.into_iter().collect::<Option<Vec<Dealt>>>() else {
+                return Ok(None);
+            };
+            if few {
+                // the tasks' cells
+                for d in &done {
+                    for (c, next) in d.own.iter().enumerate() {
+                        let list = sums.get_mut(c & (lists - 1)).and_then(|l| l.get_mut().ok());
+                        if let Some(cell) = list.and_then(|l| l.get_mut(c >> shift)) {
+                            cell.merge(agg, next, of.lang);
+                        }
+                    }
+                }
+            } else {
+                let added = scan::pool::map(lists, |l| {
+                    let mut cells = sums.get(l)?.lock().ok()?;
+                    for (c, v) in done.iter().filter_map(|d| d.lists.get(l)).flatten() {
+                        if let Some(cell) = cells.get_mut(*c as usize >> shift) {
+                            cell.take(agg, *v, of.lang);
+                        }
+                    }
+                    Some(())
+                });
+                if !added.is_some_and(|a| a.iter().all(Option::is_some)) {
+                    return internal();
+                }
+            }
+            for d in &mut done {
+                for (c, t) in d.texts.drain() {
+                    keep_text(&mut texts, c, &t, of.lang, least);
+                }
+                d.own.clear();
+                d.lists.iter_mut().for_each(Vec::clear);
+            }
+            if let Ok(mut s) = spare.lock() {
+                s.append(&mut done);
+            }
+            from = from.saturating_add(len);
+            window = window.saturating_mul(2).min(WINDOW);
+        }
+        let sums: Option<Vec<Vec<Cell>>> = sums.into_iter().map(|l| l.into_inner().ok()).collect();
+        let Some(sums) = sums else {
+            return internal();
+        };
+        let cell = |c: usize| sums.get(c & (lists - 1)).and_then(|l| l.get(c >> shift));
+        let vals: Option<Vec<V>> = (0..count)
+            .map(|c| cell(c)?.value(agg, way == Way::Wholes))
+            .collect();
+        let Some(mut vals) = vals else {
+            return Ok(None);
+        };
+        for (c, t) in texts {
+            match vals.get_mut(c as usize) {
+                Some(v) if v.is_blank() => *v = V::Text(t),
+                _ => return Ok(None),
             }
         }
-        let vals: Option<Vec<V>> = sums.iter().map(|c| c.value(agg)).collect();
-        if vals.is_some() {
-            hit(1);
+        hit(1);
+        Ok(Some(vals))
+    }
+
+    /// The sum or average of each of `count` cells over `n` rows, their values all of the kind `way`
+    /// says, as [`Cell`] gives them: `walk` gives those of a task. `None`: one is of another kind, or a
+    /// sum is too large.
+    fn cells_of_one_kind(
+        &mut self,
+        (agg, way): (Agg, Way),
+        n: usize,
+        count: usize,
+        walk: Walk<'_>,
+    ) -> Result<Option<Vec<V>>, Fail> {
+        let shift = share_of(count);
+        let width = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
+        let shares = count.div_ceil(width).max(1);
+        let exact = matches!(way, Way::Units | Way::Wholes);
+        let few = count <= TASK_CELLS;
+        let bounded = agg == Agg::Avg && !exact;
+        if count >= NUMBER as usize {
+            return Ok(None);
         }
-        Ok(vals)
+        let other = AtomicBool::new(false);
+        let task = |i: usize| -> Option<TaskPart> {
+            let mut sums: Vec<Exact> = vec![(0, 0); if few && exact { count } else { 0 }];
+            let mut reals = Reals::new(
+                if few && !exact { count } else { 0 },
+                bounded,
+                way == Way::Amounts,
+            );
+            let mut block: Share = Default::default();
+            // (the last task may have few rows)
+            let left = n.saturating_sub(i.saturating_mul(HELD_ROWS));
+            let room = HELD_ROWS.min(left) / shares;
+            let mut rows: Vec<Share> = (0..if few { 0 } else { shares })
+                .map(|_| (Vec::with_capacity(room), Vec::with_capacity(room)))
+                .collect();
+            let done = walk(i, true, &mut |cell, w| {
+                if other.load(Atomic::Relaxed) {
+                    return None;
+                }
+                if few && !exact {
+                    block.0.clear();
+                    block.1.clear();
+                    way.each(cell, w, |c, bits| {
+                        block.0.push(c);
+                        block.1.push(bits);
+                    })?;
+                    add_reals([&block].into_iter(), reals.all());
+                    return Some(());
+                }
+                if few {
+                    return way.each(cell, w, |c, bits| {
+                        if let Some((sum, k)) = sums.get_mut(c as usize) {
+                            *sum = sum.saturating_add(i128::from(bits as i64));
+                            *k = k.saturating_add(1);
+                        }
+                    });
+                }
+                way.each(cell, w, |c, bits| {
+                    if let Some((cells, vals)) = rows.get_mut(((c & !NUMBER) >> shift) as usize) {
+                        cells.push(c);
+                        vals.push(bits);
+                    }
+                })
+            });
+            if done.is_none() {
+                other.store(true, Atomic::Relaxed);
+                return None;
+            }
+            Some(match (few, exact) {
+                (true, true) => TaskPart::Sums(sums),
+                (true, false) => TaskPart::Reals(reals),
+                _ => TaskPart::Rows(rows),
+            })
+        };
+        let mut sums: Vec<Exact> = vec![(0, 0); if exact { count } else { 0 }];
+        let mut reals = Reals::new(if exact { 0 } else { count }, bounded, way == Way::Amounts);
+        let tasks = n.div_ceil(HELD_ROWS);
+        for from in (0..tasks).step_by(WINDOW) {
+            let len = WINDOW.min(tasks.saturating_sub(from));
+            self.tick(len.saturating_mul(HELD_ROWS))?;
+            let Some(parts) = scan::pool::map(len, |i| task(from.saturating_add(i))) else {
+                return internal();
+            };
+            let Some(parts) = parts.into_iter().collect::<Option<Vec<TaskPart>>>() else {
+                return Ok(None);
+            };
+            // each share of the cells by one thread
+            let rows_of = |share: usize| {
+                parts.iter().filter_map(move |p| match p {
+                    TaskPart::Rows(rows) => rows.get(share),
+                    TaskPart::Sums(_) | TaskPart::Reals(_) => None,
+                })
+            };
+            let place = |c: u32| ((c & !NUMBER) as usize) & width.wrapping_sub(1);
+            let done = if few {
+                for part in &parts {
+                    match part {
+                        TaskPart::Reals(more) => reals.merge(more),
+                        TaskPart::Sums(more) => {
+                            for ((sum, k), (s, n)) in sums.iter_mut().zip(more) {
+                                *sum = sum.saturating_add(*s);
+                                *k = k.saturating_add(*n);
+                            }
+                        }
+                        TaskPart::Rows(_) => {}
+                    }
+                }
+                true
+            } else if exact {
+                scan::pool::each(sums.chunks_mut(width).collect(), |i, sums: &mut [Exact]| {
+                    for (cells, vals) in rows_of(i) {
+                        for (c, v) in cells.iter().zip(vals) {
+                            if let Some((sum, k)) = sums.get_mut(place(*c)) {
+                                *sum = sum.saturating_add(i128::from(*v as i64));
+                                *k = k.saturating_add(1);
+                            }
+                        }
+                    }
+                })
+            } else {
+                let mut bounds = reals.met.chunks_mut(width);
+                let mut units = reals.amounts.chunks_mut(width);
+                let shares: Vec<OfShare<'_>> = reals
+                    .sums
+                    .chunks_mut(width)
+                    .map(|r| {
+                        (
+                            r,
+                            bounds.next().unwrap_or_default(),
+                            units.next().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                scan::pool::each(shares, |i, share: OfShare<'_>| add_reals(rows_of(i), share))
+            };
+            if !done {
+                return internal();
+            }
+        }
+        if !exact {
+            let of = |(i, r): (usize, &Real)| {
+                Some(match (r.count, reals.amounts.get(i), reals.met.get(i)) {
+                    (0, ..) => V::Blank,
+                    (n, Some(a), Some(_)) if !a.mixed => V::Cur(currency::div_round(a.units, i128::from(n))?),
+                    (_, Some(a), None) if !a.mixed => V::Cur(i64::try_from(a.units).ok()?),
+                    (n, _, Some(b)) => V::Num(b.average(r.sum.value(), n)),
+                    _ => V::Num(r.sum.value()),
+                })
+            };
+            return Ok(reals.sums.iter().enumerate().map(of).collect());
+        }
+        let of = |(sum, k): &Exact| {
+            Some(match (way, agg) {
+                _ if *k == 0 => V::Blank,
+                (Way::Units, Agg::Avg) => V::Cur(currency::div_round(*sum, i128::from(*k))?),
+                (Way::Units, _) => V::Cur(i64::try_from(*sum).ok()?),
+                (_, Agg::Avg) => V::Num(*sum as f64 / *k as f64),
+                _ => V::whole_result(*sum),
+            })
+        };
+        Ok(sums.iter().map(of).collect())
     }
 }
 
@@ -1400,6 +2995,54 @@ pub(in crate::preview::general) fn rows_of_combos(
     done.then_some(out)
 }
 
+impl Program {
+    /// `v` among its values.
+    fn hold(&mut self, v: &V) -> Option<P> {
+        let V::Text(t) = v else {
+            return P::held(v);
+        };
+        let place = u32::try_from(self.texts.len()).ok()?;
+        self.texts.push(t.clone());
+        Some(P::Text(place))
+    }
+
+    /// The values of the column `d`, by code; `None`: one is not held, or too many texts.
+    fn hold_all(&mut self, d: &ColData) -> Option<Vec<P>> {
+        if d.values.texts() && d.values.len() > MAX_PART_VALUES {
+            return None;
+        }
+        if d.values.texts() {
+            return d.values.cells().map(|v| self.hold(&V::of_cell(&v))).collect();
+        }
+        let other = AtomicBool::new(false);
+        let vals = d.values.each(|v| {
+            P::held(&V::of_cell(v)).unwrap_or_else(|| {
+                other.store(true, Atomic::Relaxed);
+                P::Blank
+            })
+        });
+        (!other.into_inner()).then_some(vals)
+    }
+
+    /// Whether the value at `at` may be a text.
+    fn is_text(&self, at: usize) -> bool {
+        let text = |p: &P| matches!(p, P::Text(_));
+        match self.ops.get(at) {
+            Some(Op::Join(..)) => true,
+            Some(Op::Const(p)) => text(p),
+            Some(Op::Leaf(l)) => self.leaves.get(*l).is_some_and(|l| match &*l.vals {
+                Table::Any(v) => v.iter().any(text),
+                Table::Nums(_) | Table::Curs(_) | Table::Rows(_) => false,
+            }),
+            Some(Op::If(_, a, b) | Op::Divide(_, a, b) | Op::Coalesce(a, b)) => {
+                self.is_text(*a) || self.is_text(*b)
+            }
+            Some(Op::After(_, b)) => self.is_text(*b),
+            _ => false,
+        }
+    }
+}
+
 /// Adds an operation; `None`: too many.
 fn push(p: &mut Program, op: Op) -> Option<usize> {
     let at = p.ops.len();
@@ -1412,18 +3055,36 @@ fn push(p: &mut Program, op: Op) -> Option<usize> {
 
 /// Adds the operation that reads `vals`, one per code of the column `d`.
 fn leaf(p: &mut Program, d: Arc<ColData>, vals: Vec<P>) -> Option<usize> {
-    let col = match p.cols.iter().position(|c| Arc::ptr_eq(c, &d)) {
+    table_leaf(p, d, Arc::new(Table::of(vals)))
+}
+
+fn table_leaf(p: &mut Program, d: Arc<ColData>, vals: Arc<Table>) -> Option<usize> {
+    let known = |c: &Source| matches!(c, Source::Codes(c) if Arc::ptr_eq(c, &d));
+    let col = match p.cols.iter().position(known) {
         Some(i) => i,
         None => {
-            p.cols.push(d);
+            p.cols.push(Source::Codes(d));
             p.cols.len().saturating_sub(1)
         }
     };
+    add_leaf(p, col, vals)
+}
+
+/// Adds the operation that reads the numbers `vals` of the rows.
+fn rows_leaf(p: &mut Program, vals: Arc<scan::RealValues>) -> Option<usize> {
+    let col = match p.cols.iter().position(|c| matches!(c, Source::Rows)) {
+        Some(i) => i,
+        None => {
+            p.cols.push(Source::Rows);
+            p.cols.len().saturating_sub(1)
+        }
+    };
+    add_leaf(p, col, Arc::new(Table::Rows(vals)))
+}
+
+fn add_leaf(p: &mut Program, col: usize, vals: Arc<Table>) -> Option<usize> {
     let at = p.leaves.len();
-    p.leaves.push(Leaf {
-        col,
-        vals: Table::of(vals),
-    });
+    p.leaves.push(Leaf { col, vals });
     push(p, Op::Leaf(at))
 }
 
@@ -1472,4 +3133,16 @@ fn off() -> bool {
 #[cfg(test)]
 pub(in crate::preview::general) fn blocks_hits() -> (usize, usize) {
     HITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Parts evaluated once for each value of a column, for the tests.
+    static PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Parts of expressions evaluated once for each value of a column so far on this thread.
+#[cfg(test)]
+pub(in crate::preview::general) fn parts_made() -> usize {
+    PARTS.with(std::cell::Cell::get)
 }

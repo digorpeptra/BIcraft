@@ -676,13 +676,13 @@ pub(crate) fn column_values(s: &Session, p: &Value) -> Result<Value, String> {
             .filter(|n| (1..=MAX_VALUES).contains(n))
             .ok_or_else(|| format!("`limit` must be a whole number from 1 to {MAX_VALUES}"))?,
     };
-    let model = s.model.as_ref().ok_or("no model is open")?;
+    let model = crate::commands::model(s)?;
     let t = model
         .table(table)
-        .ok_or_else(|| format!("the model has no table `{table}`"))?;
+        .ok_or_else(|| crate::not_found::table(model, table))?;
     let c = t
         .column(column)
-        .ok_or_else(|| format!("table `{}` has no column `{column}`", t.name))?;
+        .ok_or_else(|| crate::not_found::column(t, column))?;
     let (t_name, c_name) = (t.name.clone(), c.name.clone());
     let Some(values) = crate::preview::distinct_values(s, &t_name, &c_name, MAX_ROWS)? else {
         return Ok(
@@ -690,10 +690,12 @@ pub(crate) fn column_values(s: &Session, p: &Value) -> Result<Value, String> {
                          "truncated": false, "available": false}),
         );
     };
+    // (a blank by its name in the reader's language, which lists show)
+    let blank = s.ui_language_now().blank().to_lowercase();
     let matches = |v: &Value| match &search {
         None => true,
         Some(q) => match v {
-            Value::Null => "(blank)".contains(q.as_str()),
+            Value::Null => blank.contains(q.as_str()),
             Value::String(x) => x.to_lowercase().contains(q.as_str()),
             other => other.to_string().to_lowercase().contains(q.as_str()),
         },

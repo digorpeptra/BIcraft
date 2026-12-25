@@ -9,8 +9,8 @@
 //!   `sourceColumn` `Name`) and the ordinal column (`Ordinal`);
 //! - an item applies to a **measure reference** evaluated in a filter context where the item
 //!   column is filtered directly to that single item (a filter on the ordinal column does not
-//!   select an item; several items, or none, apply nothing). Expressions that are not measure
-//!   references (`SUM(Sales[Amount])`, `COUNTROWS(Sales)`) are not transformed;
+//!   select an item; several items, or none, apply nothing by default). Expressions that are not
+//!   measure references (`SUM(Sales[Amount])`, `COUNTROWS(Sales)`) are not transformed;
 //! - with several groups, the highest precedence applies first: its `SELECTEDMEASURE()` is the
 //!   measure with the lower groups' items applied;
 //! - once an item is applied, its group is consumed for the rest of that evaluation: measure
@@ -18,22 +18,38 @@
 //!   not transformed again, until a `CALCULATE` filter (or a context transition) sets or removes a
 //!   filter on the group's table, which makes the group apply again
 //!   (`CALCULATE(SELECTEDMEASURE(), 'Time Calc'[Period] = "Double")` inside an item);
+//! - `SELECTEDMEASURE()` is a reference to the measure: over the rows of an iterator, each row
+//!   filters it (the page on calculation groups, below, replaces it with the measure);
 //! - `SELECTEDMEASURE()` outside an item (or a format string expression) is an error;
 //! - the format string of a measure is the format string expression of the first applied item
 //!   that has one, else the measure's dynamic format string (whose `SELECTEDMEASURE()` is the
 //!   measure with the items applied), else its static format string, else blank;
 //!   `SELECTEDMEASUREFORMATSTRING()` in an item is that of the measure with the remaining items.
+//!
+//! Selection expressions follow the page on calculation groups
+//! (learn.microsoft.com/analysis-services/tabular-models/calculation-groups, "Selection
+//! expressions"), not seen on the engine:
+//! - `noSelectionExpression` applies, as an item would, while the item column is not filtered;
+//! - `multipleOrEmptySelectionExpression` applies while it is filtered to several items or to
+//!   none; without one, a model whose `selectionExpressionBehavior` is `visual` gives `BLANK()`
+//!   there, any other the measure as it is;
+//! - each may have a format string expression, taken as an item's;
+//! - a `CALCULATE` that removes the filters of a group that has none changes nothing for it: a
+//!   `noSelectionExpression` being applied is not applied again;
+//! - a group with such an expression filtered on its ordinal column alone is refused (whether
+//!   that selects an item, or counts as filtered, is not documented).
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
-use bicraft_model::SemanticModel;
+use bicraft_model::{DataType, SemanticModel};
 use bicraft_vertipaq::CellValue;
 use serde_json::Value;
 
-use super::super::Fail;
 use super::super::store::ColData;
-use super::{ColId, Engine, Env, FCtx, MeasureDef, Scope, TabId, V, arg, dax_error, unsupported};
+use super::super::{Fail, Miss};
+use super::{ColId, Engine, Env, FCtx, MeasureDef, RowB, Scope, TabId, V, arg, dax_error, unsupported};
 
 /// Most calculation groups of a model the evaluator follows (one bit each in [`FCtx`]).
 const MAX_GROUPS: usize = 64;
@@ -55,6 +71,70 @@ pub(super) struct CalcGroup {
     pub ord_col: Option<ColId>,
     /// In row order (ordinal order).
     items: Vec<CalcItem>,
+    /// What applies while several items, or none that exists, are selected.
+    multiple: Option<CalcItem>,
+    /// What applies while the item column is not filtered.
+    unfiltered: Option<CalcItem>,
+}
+
+/// What a calculation group applies to a measure reference.
+#[derive(Clone, Copy)]
+enum Applies {
+    Item(usize),
+    Multiple,
+    Unfiltered,
+}
+
+impl CalcGroup {
+    fn applied(&self, a: Applies) -> Option<&CalcItem> {
+        match a {
+            Applies::Item(i) => self.items.get(i),
+            Applies::Multiple => self.multiple.as_ref(),
+            Applies::Unfiltered => self.unfiltered.as_ref(),
+        }
+    }
+}
+
+/// Whether the model gives a blank where several items are selected and the group has no
+/// expression for it.
+fn blank_when_several(model: &SemanticModel) -> bool {
+    model
+        .extra
+        .get("selectionExpressionBehavior")
+        .and_then(Value::as_str)
+        .is_some_and(|b| b.eq_ignore_ascii_case("visual"))
+}
+
+impl CalcGroup {
+    /// The expressions and format strings of the items, and of what applies without one.
+    pub(super) fn expressions(&self) -> impl Iterator<Item = Rc<Expr>> + '_ {
+        let items = self.items.iter().chain(&self.multiple).chain(&self.unfiltered);
+        items.flat_map(|i| [i.expr.clone(), i.format.clone()]).flatten()
+    }
+}
+
+/// The most combinations of items on a visual's axes the type of a measure is told under.
+const MAX_TOLD: usize = 256;
+
+/// The calculation items the measures of an expression are under, while its type is told.
+#[derive(Default)]
+pub(super) struct TypeItems {
+    /// Their expressions, the last to apply first.
+    items: Vec<Rc<Expr>>,
+    /// How many of them are left to apply.
+    pub left: usize,
+    /// The measure selected, when the expression is of an item.
+    pub selected: Option<Rc<MeasureDef>>,
+    /// The types told, by measure and items left.
+    pub told: HashMap<(String, usize), Option<DataType>>,
+}
+
+impl TypeItems {
+    /// The item that applies first, and how many are left after it.
+    pub fn next(&self) -> Option<(Rc<Expr>, usize)> {
+        let rest = self.left.checked_sub(1)?;
+        Some((self.items.get(rest)?.clone(), rest))
+    }
 }
 
 fn parse(text: Option<&str>) -> Option<Rc<Expr>> {
@@ -102,12 +182,32 @@ pub(super) fn load(model: &SemanticModel, col_id: impl Fn(&str, &str) -> Option<
             })
             .unwrap_or_default();
         items.sort_by_key(|i| i.ordinal);
+        let selection = |key: &str| {
+            g.get(key).map(|d| CalcItem {
+                name: String::new(),
+                ordinal: 0,
+                expr: d
+                    .get("expression")
+                    .and_then(expression_text)
+                    .and_then(|t| parse(Some(&crate::udf::expand_calls(model, &t)))),
+                format: format_expr(model, d.get("formatStringDefinition")),
+            })
+        };
+        let blank = || CalcItem {
+            name: String::new(),
+            ordinal: 0,
+            expr: parse(Some("BLANK()")),
+            format: None,
+        };
         out.push(CalcGroup {
             table: ti,
             precedence: g.get("precedence").and_then(Value::as_i64).unwrap_or(0),
             name_col: source("Name"),
             ord_col: source("Ordinal"),
             items,
+            multiple: selection("multipleOrEmptySelectionExpression")
+                .or_else(|| blank_when_several(model).then(blank)),
+            unfiltered: selection("noSelectionExpression"),
         });
     }
     out
@@ -137,6 +237,45 @@ fn format_expr(model: &SemanticModel, definition: Option<&Value>) -> Option<Rc<E
 /// The dynamic format string expression of a model measure.
 pub(super) fn measure_format_expr(model: &SemanticModel, m: &bicraft_model::Measure) -> Option<Expr> {
     format_expr(model, m.extra.get("formatStringDefinition")).map(|e| (*e).clone())
+}
+
+/// The items of the calculation group table `t`, in row order.
+fn rows_of(t: &bicraft_model::Table) -> Option<Vec<(i64, &str)>> {
+    let g = t.extra.get("calculationGroup")?;
+    let mut rows: Vec<(i64, &str)> = g
+        .get("calculationItems")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            let name = i.get("name").and_then(Value::as_str).unwrap_or_default();
+            (i.get("ordinal").and_then(Value::as_i64).unwrap_or(0), name)
+        })
+        .collect();
+    rows.sort_by_key(|r| r.0);
+    Some(rows)
+}
+
+/// How many rows the calculation group table `t` has; `None` for another table.
+pub(in super::super) fn item_rows(t: &bicraft_model::Table) -> Option<usize> {
+    rows_of(t).map(|r| r.len())
+}
+
+/// The item or ordinal column of the calculation group table `t`, built from its items as the
+/// evaluator does: a visual orders the items by their ordinals with it. `None` for another table
+/// or column.
+pub(in super::super) fn item_column(t: &bicraft_model::Table, column: &str) -> Option<Result<ColData, Miss>> {
+    let rows = rows_of(t)?;
+    let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+    let source = c.source_column.as_deref()?;
+    let values: Vec<CellValue> = if source.eq_ignore_ascii_case("Name") {
+        rows.iter().map(|r| CellValue::Text(r.1.to_string())).collect()
+    } else if source.eq_ignore_ascii_case("Ordinal") {
+        rows.iter().map(|r| CellValue::Int(r.0)).collect()
+    } else {
+        return None;
+    };
+    Some(ColData::from_stored(values))
 }
 
 impl Engine<'_, '_> {
@@ -181,8 +320,23 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// The items that apply to a measure reference in `fc`, highest precedence first.
-    fn applicable(&mut self, fc: &FCtx) -> Result<Vec<(usize, usize)>, Fail> {
+    /// [`reset_groups`](Self::reset_groups) of the groups a removal of the filters on `cols` (all
+    /// when `None`) takes one from.
+    pub(super) fn reset_unfiltered(&self, fc: &mut FCtx, cols: Option<&HashSet<ColId>>) {
+        if fc.applied == 0 {
+            return;
+        }
+        let taken: Vec<ColId> = fc
+            .filters
+            .iter()
+            .flat_map(|f| f.cols.iter().copied())
+            .filter(|c| cols.is_none_or(|l| l.contains(c)))
+            .collect();
+        self.reset_groups(fc, &mut taken.into_iter());
+    }
+
+    /// What applies to a measure reference in `fc`, highest precedence first.
+    fn applicable(&mut self, fc: &FCtx) -> Result<Vec<(usize, Applies)>, Fail> {
         let mut out = Vec::new();
         for gi in 0..self.groups.len().min(MAX_GROUPS) {
             if fc.applied & (1u64 << gi) != 0 {
@@ -192,10 +346,28 @@ impl Engine<'_, '_> {
                 continue;
             };
             if !fc.filters.iter().any(|f| f.cols.contains(&nc)) {
+                let Some(g) = self.groups.get(gi) else {
+                    continue;
+                };
+                let expressions = g.unfiltered.is_some() || g.multiple.is_some();
+                if expressions
+                    && let Some(oc) = g.ord_col
+                    && fc.filters.iter().any(|f| f.cols.contains(&oc))
+                {
+                    return unsupported(
+                        "a filter on the ordinal column alone of a calculation group with selection expressions",
+                    );
+                }
+                if g.unfiltered.is_some() {
+                    out.push((gi, Applies::Unfiltered));
+                }
                 continue;
             }
             let codes = self.values_codes(fc, nc, false)?;
             let [code] = codes.as_slice() else {
+                if self.groups.get(gi).is_some_and(|g| g.multiple.is_some()) {
+                    out.push((gi, Applies::Multiple));
+                }
                 continue;
             };
             let V::Text(name) = self.value_of_code(nc, *code)? else {
@@ -205,11 +377,85 @@ impl Engine<'_, '_> {
                 continue;
             };
             if let Some(ii) = g.items.iter().position(|i| i.name.eq_ignore_ascii_case(&name)) {
-                out.push((gi, ii));
+                out.push((gi, Applies::Item(ii)));
             }
         }
         out.sort_by_key(|(gi, _)| std::cmp::Reverse(self.groups.get(*gi).map_or(0, |g| g.precedence)));
         Ok(out)
+    }
+
+    /// The items the measures read in `fc`, over the rows `rc`, are under.
+    pub(super) fn type_items(&mut self, fc: &FCtx, rc: &[RowB]) -> TypeItems {
+        let applied = if rc.is_empty() {
+            self.applicable(fc)
+        } else {
+            self.transitioned(fc, rc).and_then(|fc| self.applicable(&fc))
+        };
+        // (an error is the evaluation's to report)
+        self.type_items_of(applied.unwrap_or_default())
+    }
+
+    /// The expressions of `applied`, highest precedence first.
+    fn type_items_of(&self, applied: Vec<(usize, Applies)>) -> TypeItems {
+        let items: Vec<Rc<Expr>> = applied
+            .into_iter()
+            .rev()
+            .filter_map(|(gi, what)| self.groups.get(gi)?.applied(what)?.expr.clone())
+            .collect();
+        TypeItems {
+            left: items.len(),
+            items,
+            selected: self.selected.last().cloned(),
+            told: HashMap::new(),
+        }
+    }
+
+    /// The type of the values a visual shows of the measure `m`, filtered by `fc` and grouped by the
+    /// columns `by`: that under the calculation items in force. Under each item in turn, and none, of a
+    /// group on an axis; `None` when they give several types, or are too many to tell.
+    pub(super) fn shown_type(&mut self, m: &Rc<MeasureDef>, fc: &FCtx, by: &[ColId]) -> Option<DataType> {
+        let mut all = vec![self.applicable(fc).unwrap_or_default()];
+        for (gi, g) in self.groups.iter().enumerate().take(MAX_GROUPS) {
+            if ![g.name_col, g.ord_col].iter().flatten().any(|c| by.contains(c)) {
+                continue;
+            }
+            let expressions = [
+                (&g.unfiltered, Applies::Unfiltered),
+                (&g.multiple, Applies::Multiple),
+            ];
+            let mut each: Vec<Option<Applies>> = (0..g.items.len()).map(|i| Some(Applies::Item(i))).collect();
+            each.push(None);
+            each.extend(
+                expressions
+                    .iter()
+                    .filter(|(e, _)| e.is_some())
+                    .map(|(_, a)| Some(*a)),
+            );
+            if all.len().saturating_mul(each.len()) > MAX_TOLD {
+                return None;
+            }
+            let under = |applied: &Vec<(usize, Applies)>, a: &Option<Applies>| {
+                let mut out: Vec<_> = applied.iter().filter(|(i, _)| *i != gi).copied().collect();
+                out.extend(a.map(|a| (gi, a)));
+                out
+            };
+            all = all
+                .iter()
+                .flat_map(|applied| each.iter().map(move |a| under(applied, a)))
+                .collect();
+        }
+        let mut told: Option<Option<DataType>> = None;
+        for mut applied in all {
+            applied
+                .sort_by_key(|(gi, _)| std::cmp::Reverse(self.groups.get(*gi).map_or(0, |g| g.precedence)));
+            let items = self.type_items_of(applied);
+            let t = self.typing_under(items, &Env::new(), true, |eng| eng.type_under_items(m));
+            if told.is_some_and(|x| x != t) {
+                return None;
+            }
+            told = Some(t);
+        }
+        told.flatten()
     }
 
     /// `fc` with group `gi` consumed.
@@ -252,19 +498,19 @@ impl Engine<'_, '_> {
         if self.groups.is_empty() {
             return Ok(None);
         }
-        let Some(&(gi, ii)) = self.applicable(fc)?.first() else {
+        let Some(&(gi, what)) = self.applicable(fc)?.first() else {
             return Ok(None);
         };
         let Some(expr) = self
             .groups
             .get(gi)
-            .and_then(|g| g.items.get(ii))
+            .and_then(|g| g.applied(what))
             .map(|i| i.expr.clone())
         else {
             return Ok(None);
         };
         let Some(expr) = expr else {
-            return unsupported("a calculation item that does not parse");
+            return unsupported("a calculation item, or a group's selection expression, that does not parse");
         };
         let fc2 = Self::consumed(fc, gi);
         self.with_selected(def, &expr, &fc2, s).map(Some)
@@ -273,11 +519,11 @@ impl Engine<'_, '_> {
     /// The format string of measure `def` in `fc` (see the module notes).
     pub(super) fn format_of(&mut self, def: &Rc<MeasureDef>, fc: &FCtx, s: &Scope) -> Result<V, Fail> {
         let mut cur = fc.child();
-        for (gi, ii) in self.applicable(fc)? {
+        for (gi, what) in self.applicable(fc)? {
             let f = self
                 .groups
                 .get(gi)
-                .and_then(|g| g.items.get(ii))
+                .and_then(|g| g.applied(what))
                 .and_then(|i| i.format.clone());
             match f {
                 Some(f) => {
@@ -303,12 +549,19 @@ impl Engine<'_, '_> {
             );
         };
         match up {
-            "SELECTEDMEASURE" => match self.measure_with_items(&def, s.fc, s)? {
-                Some(v) => Ok(v),
-                None => self.measure_body(&def, s.fc, s),
-            },
+            // a reference to the measure: a row context becomes filters, as for any other
+            "SELECTEDMEASURE" => self.eval_measure(&def, s),
             "SELECTEDMEASURENAME" => Ok(V::Text(def.name.clone())),
-            "SELECTEDMEASUREFORMATSTRING" => self.format_of(&def, s.fc, s),
+            "SELECTEDMEASUREFORMATSTRING" => {
+                let transitioned;
+                let fc = if s.rc.is_empty() {
+                    s.fc
+                } else {
+                    transitioned = self.transitioned(s.fc, s.rc)?;
+                    &transitioned
+                };
+                self.format_of(&def, fc, s)
+            }
             _ => {
                 let mut hit = false;
                 for i in 0..args.len() {

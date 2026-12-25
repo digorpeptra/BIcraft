@@ -1,6 +1,6 @@
 //! A page's text with its positions (ISO 32000-1 §8.4, §9.3, §9.4): content streams run for
 //! their graphics state, text state and text-showing operators, form XObjects followed, each
-//! shown glyph placed in user space; the straight horizontal and vertical lines that painted
+//! shown glyph placed in user space with the direction it runs in; the straight horizontal and vertical lines that painted
 //! paths draw (§8.5) are kept for ruled tables. Images are only noted, so a page with nothing
 //! but images can say it has no text.
 //!
@@ -12,17 +12,8 @@ use std::rc::Rc;
 use super::doc::Doc;
 use super::font::Font;
 use super::object::{Dict, Lexer, Obj, Tok, get, object};
+use super::turn::Shown;
 use super::{PdfError, R, bad};
-
-/// A glyph placed on the page, in user space (y grows upwards).
-#[derive(Debug, Clone)]
-pub(crate) struct Glyph {
-    pub(crate) x0: f64,
-    pub(crate) x1: f64,
-    pub(crate) y: f64,
-    pub(crate) size: f64,
-    pub(crate) text: String,
-}
 
 /// A straight horizontal or vertical line a painted path draws, in user space.
 #[derive(Debug, Clone, Copy)]
@@ -33,8 +24,8 @@ pub(crate) struct Rule {
     pub(crate) y1: f64,
 }
 
-/// Lines kept per page; later ones are not used.
-const MAX_RULES: usize = 4096;
+/// Lines a page may draw; the ruled tables of a page with more are not looked for.
+const MAX_RULES: usize = 1 << 16;
 /// Lines shorter than this (in user space units) are not kept: the ends of a thin filled
 /// rectangle, dots.
 const MIN_RULE: f64 = 2.0;
@@ -81,12 +72,13 @@ const MAX_SAVED: usize = 256;
 /// Form XObjects nested in one another.
 const MAX_FORMS: usize = 12;
 
-/// What a page's content gave: its glyphs, its ruled lines, whether it draws images, and why
-/// some text could not be read.
+/// What a page's content gave: its glyphs, its ruled lines, whether it draws more of these than
+/// are kept, whether it draws images, and why some text could not be read.
 #[derive(Default)]
 pub(crate) struct PageText {
-    pub(crate) glyphs: Vec<Glyph>,
+    pub(crate) glyphs: Vec<Shown>,
     pub(crate) rules: Vec<Rule>,
+    pub(crate) too_many_rules: bool,
     pub(crate) images: bool,
     pub(crate) problem: Option<String>,
 }
@@ -294,14 +286,11 @@ impl<'d, 'a> Run<'d, 'a> {
     }
 
     /// Adds the line from `a` to `b` to the path when it is straight, horizontal or vertical,
-    /// and long enough, while the page has room for it.
+    /// and long enough, while there is room for it.
     fn line(&self, path: &mut Vec<Rule>, a: (f64, f64), b: (f64, f64)) {
         let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
         let straight = (dx <= STRAIGHT && dy >= MIN_RULE) || (dy <= STRAIGHT && dx >= MIN_RULE);
-        if straight
-            && [a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite())
-            && path.len().saturating_add(self.out.rules.len()) < MAX_RULES
-        {
+        if straight && [a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) && path.len() <= MAX_RULES {
             path.push(Rule {
                 x0: a.0,
                 y0: a.1,
@@ -313,8 +302,10 @@ impl<'d, 'a> Run<'d, 'a> {
 
     /// A painting operator: the path's lines are drawn.
     fn paint(&mut self, path: &mut Vec<Rule>) {
-        let room = MAX_RULES.saturating_sub(self.out.rules.len());
-        path.truncate(room);
+        if path.len().saturating_add(self.out.rules.len()) > MAX_RULES {
+            self.out.too_many_rules = true;
+            path.clear();
+        }
         self.out.rules.append(path);
     }
 
@@ -364,10 +355,18 @@ impl<'d, 'a> Run<'d, 'a> {
             return Ok(());
         }
         for (code, len) in font.codes(s) {
+            self.doc.tick(1)?;
             let w = font.width(code);
             let m = mul(tm, &st.ctm);
-            let (x0, y) = apply(&m, 0.0, st.rise);
-            let (x1, _) = apply(&m, w * st.size * st.scale, st.rise);
+            let (x, y) = apply(&m, 0.0, st.rise);
+            // the text's direction and what one unit of width is along it
+            let (dx, dy) = (m[0] * st.size * st.scale, m[1] * st.size * st.scale);
+            let unit = dx.hypot(dy);
+            let dir = if unit > 0.0 {
+                (dx / unit, dy / unit)
+            } else {
+                (1.0, 0.0)
+            };
             let size = st.size * (m[2] * m[2] + m[3] * m[3]).sqrt();
             match font.text(code) {
                 Ok(text) => {
@@ -377,11 +376,13 @@ impl<'d, 'a> Run<'d, 'a> {
                             self.doc.caps.max_glyphs
                         )));
                     }
-                    if [x0, x1, y, size].iter().all(|v| v.is_finite()) {
-                        self.out.glyphs.push(Glyph {
-                            x0: x0.min(x1),
-                            x1: x0.max(x1),
+                    let advance = w * unit;
+                    if [x, y, dir.0, dir.1, advance, size].iter().all(|v| v.is_finite()) {
+                        self.out.glyphs.push(Shown {
+                            x,
                             y,
+                            dir,
+                            advance,
                             size: size.abs(),
                             text,
                         });

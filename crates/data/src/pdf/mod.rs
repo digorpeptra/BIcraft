@@ -11,9 +11,13 @@ mod encoding;
 mod filter;
 mod font;
 mod layout;
+mod metrics;
 mod object;
+mod ruled;
+mod symbol;
 mod tables;
 mod text;
+mod turn;
 
 #[cfg(test)]
 pub(crate) mod testpdf;
@@ -22,6 +26,7 @@ mod tests;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::Instant;
 
 use doc::Doc;
 use object::{Dict, Obj, get};
@@ -59,7 +64,8 @@ pub struct Caps {
     pub max_stream_bytes: usize,
     /// Bytes all streams decode to together.
     pub max_total_bytes: usize,
-    /// Objects fetched, cross-reference entries and content operators together.
+    /// Objects fetched, cross-reference entries, content operators, characters shown and lines
+    /// compared (by 64) together.
     pub max_ops: u64,
     /// Pages in the page tree.
     pub max_pages: usize,
@@ -67,6 +73,8 @@ pub struct Caps {
     pub max_glyphs: usize,
     /// Codes one CMap maps.
     pub max_cmap_entries: usize,
+    /// When reading stops, whatever is left to read.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for Caps {
@@ -79,6 +87,28 @@ impl Default for Caps {
             max_pages: 100_000,
             max_glyphs: 1 << 20,
             max_cmap_entries: 1 << 20,
+            deadline: None,
+        }
+    }
+}
+
+/// The pages to read, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// The first page, from 1.
+    pub first: usize,
+    /// The last page (`None`: to the end).
+    pub last: Option<usize>,
+    /// Ruled lines are a table's only cell boundaries, not one hint among others.
+    pub enforce_border_lines: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            first: 1,
+            last: None,
+            enforce_border_lines: false,
         }
     }
 }
@@ -93,46 +123,53 @@ pub struct Page {
     pub rows: Result<Vec<Vec<Option<String>>>, String>,
     /// The tables found in the page, top to bottom (none when its text is not read).
     pub tables: Vec<Table>,
+    /// A single ruled row above them, which may continue the previous page's last table.
+    lead: Option<Table>,
 }
 
 /// The tables of `pages` in order, joined across pages when `multi` (a page's first table
 /// continues the previous page's last one when their columns line up).
 pub fn tables(pages: &[Page], multi: bool) -> Vec<Table> {
-    tables::join(
-        pages.iter().flat_map(|p| p.tables.iter().cloned()).collect(),
-        multi,
-    )
+    tables::join(pages, multi)
 }
 
-/// The pages `first..=last` (from 1; `None`: to the end) of a PDF file, each as text in rows and
-/// columns.
-pub fn pages(bytes: &[u8], caps: &Caps, first: usize, last: Option<usize>) -> Result<Vec<Page>, PdfError> {
+/// The pages of a PDF file that `options` select, each as text in rows and columns, with the
+/// tables found in it.
+pub fn pages(bytes: &[u8], caps: &Caps, options: &Options) -> Result<Vec<Page>, PdfError> {
     let mut doc = Doc::open(bytes, *caps)?;
     let refs = page_list(&mut doc)?;
     let mut out = Vec::new();
     for (i, (page, resources)) in refs.into_iter().enumerate() {
         let number = i + 1;
-        if number < first || last.is_some_and(|l| number > l) {
+        if number < options.first || options.last.is_some_and(|l| number > l) {
             continue;
         }
-        let (rows, tables) = match page_text(&mut doc, &page, resources.as_ref()) {
+        let (rows, found) = match page_text(&mut doc, &page, resources.as_ref()) {
             Ok(t) => match t.problem {
-                Some(why) => (Err(format!("page {number}: {why}")), Vec::new()),
+                Some(why) => (Err(format!("page {number}: {why}")), tables::Found::default()),
                 None if t.glyphs.is_empty() && t.images => (
                     Err(format!(
                         "page {number} has no text, only images (a scanned page?); BIcraft does not read text from images"
                     )),
-                    Vec::new(),
+                    tables::Found::default(),
                 ),
-                None => (
-                    Ok(layout::grid(&t.glyphs)),
-                    tables::find(number, &t.glyphs, &t.rules),
-                ),
+                None => {
+                    let rules = if t.too_many_rules { Vec::new() } else { t.rules };
+                    let text = turn::upright(t.glyphs, rules);
+                    let mut tick = |n: usize| doc.tick(n as u64);
+                    let found = tables::find(number, &text, options.enforce_border_lines, &mut tick)?;
+                    (Ok(layout::grid(&text)), found)
+                }
             },
             Err(PdfError::Limit(m)) => return Err(PdfError::Limit(m)),
-            Err(e) => (Err(format!("page {number}: {e}")), Vec::new()),
+            Err(e) => (Err(format!("page {number}: {e}")), tables::Found::default()),
         };
-        out.push(Page { number, rows, tables });
+        out.push(Page {
+            number,
+            rows,
+            tables: found.tables,
+            lead: found.lead,
+        });
     }
     Ok(out)
 }

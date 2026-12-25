@@ -558,8 +558,6 @@ fn pbix_refuses_sources_it_cannot_reload() {
         json!({"table": table, "expression": "let Source = Sql.Database(\"srv\", \"db\") in Source"}),
     );
     assert!(e.contains("Sql.Database") && e.contains("PBIP"), "{e}");
-    let e = fails(&mut s, "expression.add", json!({"name": "P", "expression": "1"}));
-    assert!(e.contains("PBIP"), "{e}");
     // A source bicraft runs is accepted; file.save reloads the table.
     let v = run(
         &mut s,
@@ -581,8 +579,11 @@ fn pbix_refuses_sources_it_cannot_reload() {
     let mut s = reopen(&built);
     let new = "let\n    Source = #table(type table [A = Int64.Type], {{1}, {2}, {3}})\nin\n    Source";
     run(&mut s, "partition.set", json!({"table": "T", "expression": new}));
+    run(&mut s, "expression.add", json!({"name": "P", "expression": "1"}));
     run(&mut s, "file.save", json!({"backup": false}));
     let mut again = reopen(&built);
+    assert_eq!(model(&again).expressions, model(&s).expressions);
+    assert_eq!(model(&again).expressions[0].name, "P");
     let t = model(&again).table("T").unwrap();
     assert_eq!(t.partitions[0].expression.as_deref(), Some(new));
     assert_eq!(t.columns, model(&s).table("T").unwrap().columns);

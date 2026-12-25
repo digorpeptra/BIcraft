@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 /// Variables `serve` reads: removed so the developer's environment cannot change the tests.
 const SERVE_VARS: &[&str] = &[

@@ -1,0 +1,65 @@
+{
+  "recent": [
+    {
+      "path": "/srv/a.pbix",
+      "opened": 1700000000,
+      "pinned": true
+    },
+    {
+      "path": "/srv/samples/Shop.pbip",
+      "opened": 1798075749,
+      "pinned": false
+    },
+    {
+      "path": "b/c.pbip",
+      "opened": 1700000001,
+      "pinned": false,
+      "ws": "sales"
+    }
+  ],
+  "servers": [
+    {
+      "url": "https://h.example",
+      "workspace": "a"
+    }
+  ],
+  "theme": "dark",
+  "report_contrast": false,
+  "ribbon": "collapsed",
+  "tab": "model",
+  "commands": [
+    "measure.add",
+    "file.save"
+  ],
+  "autosave": {
+    "mode": "idle",
+    "secs": 45
+  },
+  "panes": {
+    "data": "collapsed",
+    "data_width": 300.0,
+    "build": "open",
+    "build_width": 280.0,
+    "filters": "collapsed",
+    "filters_width": 200.0,
+    "selection": "open",
+    "selection_width": 260.0,
+    "bookmarks": "open",
+    "bookmarks_width": 240.0,
+    "sync": "open",
+    "sync_width": 220.0
+  },
+  "snap": "grid",
+  "gridlines": true,
+  "lock": true,
+  "guides": "off",
+  "phone": "narrow",
+  "detect_types": false,
+  "privacy": [
+    {
+      "kind": "file",
+      "source": "/x",
+      "level": "private"
+    }
+  ]
+}

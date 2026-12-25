@@ -70,7 +70,7 @@ pub(super) fn try_load_into(
     }
     let wb = steps.call(interp, steps.resolve(nav), "Excel.Workbook")?;
     let content = steps.value(interp, wb.first())?;
-    let use_headers = matches!(steps.value(interp, wb.get(1))?, Value::Logical(true));
+    let use_headers = source::use_headers(&steps.value(interp, wb.get(1))?).ok()?;
     steps.value(interp, wb.get(2))?;
     let key = steps.value(interp, Some(key))?;
     if !matches!(content, Value::Binary(_)) {
@@ -85,6 +85,10 @@ pub(super) fn try_load_into(
         Ok(b) => b,
         Err(f) => return fail(f),
     };
+    // names whose first row is promoted: the evaluator reads them all for their errors
+    if use_headers && !book.names.is_empty() {
+        return None;
+    }
     let wanted = find(&book, &key)?;
     if let Err(f) = source::check_other_items(interp, &book, use_headers, wanted) {
         return fail(f);
@@ -94,16 +98,21 @@ pub(super) fn try_load_into(
         Wanted::Table(i, k) => {
             let s = book.sheets.get(i)?;
             let t = book.tables(s).into_iter().nth(k)?;
-            if t.to.0 < t.from.0 || t.to.1 < t.from.1 {
+            if t.headless.is_some() || t.to.0 < t.from.0 || t.to.1 < t.from.1 {
                 return None;
             }
             (s, Some((t.from, t.to)))
+        }
+        // (whole columns or rows: the sheet's used range is known only once it is read)
+        Wanted::Name(i) => {
+            let n = book.names.get(i)?;
+            (book.sheets.get(n.sheet)?, Some(n.area.corners()?))
         }
     };
     let w = book.walk_whole(sheet)?;
     // the rows promoted: a table's header row or a sheet's first row with `useHeaders`, then
     // the header step's
-    let first_promoted = area.is_some() || use_headers;
+    let first_promoted = matches!(wanted, Wanted::Table(..)) || use_headers;
     let item = Item {
         book: &book,
         area,
@@ -143,7 +152,7 @@ fn find(book: &Book, key: &Value) -> Option<Wanted> {
 /// The item read.
 struct Item<'b> {
     book: &'b Book,
-    /// An Excel table's corners; `None`: the sheet's used range.
+    /// An Excel table's or a defined name's corners; `None`: the sheet's used range.
     area: Option<((usize, usize), (usize, usize))>,
     /// The grid's first row is promoted (an Excel table's header row; a sheet's first row with
     /// `useHeaders`).

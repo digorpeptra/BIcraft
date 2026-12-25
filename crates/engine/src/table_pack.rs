@@ -79,7 +79,7 @@ pub fn layout_script() -> Result<String, String> {
 }
 
 /// A `fill` property.
-const fn fill(name: &'static str, display: &'static str, key: &'static str) -> Prop {
+pub(crate) const fn fill(name: &'static str, display: &'static str, key: &'static str) -> Prop {
     Prop {
         name,
         display,
@@ -124,7 +124,7 @@ const fn numeric(name: &'static str, display: &'static str, key: &'static str) -
 }
 
 /// A text's font family.
-const fn family(key: &'static str) -> Prop {
+pub(crate) const fn family(key: &'static str) -> Prop {
     Prop {
         name: "fontFamily",
         display: "Font",
@@ -134,7 +134,7 @@ const fn family(key: &'static str) -> Prop {
 }
 
 /// A text's size.
-const fn size(key: &'static str) -> Prop {
+pub(crate) const fn size(key: &'static str) -> Prop {
     Prop {
         name: "fontSize",
         display: "Text size",
@@ -143,8 +143,27 @@ const fn size(key: &'static str) -> Prop {
     }
 }
 
+/// Whether a text is bold, in italics or underlined.
+const fn bold(key: &'static str) -> Prop {
+    switch("bold", "Bold text", key)
+}
+const fn italic(key: &'static str) -> Prop {
+    switch("italic", "Italic text", key)
+}
+const fn underline(key: &'static str) -> Prop {
+    switch("underline", "Underlined text", key)
+}
+
 /// Where a text stands on its line, in the reading direction.
 const ALIGN: &[(&str, &str)] = &[("start", "Start"), ("center", "Center"), ("end", "End")];
+
+/// The same with the visual's own place, which each kind of text has, first.
+const ALIGN_AUTO: &[(&str, &str)] = &[
+    ("auto", "Automatic"),
+    ("start", "Start"),
+    ("center", "Center"),
+    ("end", "End"),
+];
 
 /// The title card of the slicer and the matrix.
 const HEADING: Object = Object {
@@ -160,6 +179,9 @@ const HEADING: Object = Object {
         },
         family("headingFamily"),
         size("headingSize"),
+        bold("headingBold"),
+        italic("headingItalic"),
+        underline("headingUnderline"),
         fill("color", "Color", "headingColor"),
     ],
 };

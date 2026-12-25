@@ -1,0 +1,1 @@
+{"TableMetadataList":[{"Name":"orders","TableType":"EXTERNAL_TABLE","Columns":[{"Name":"id","Type":"bigint"},{"Name":"day","Type":"date"}],"PartitionKeys":[{"Name":"dt","Type":"string"}]}],"NextToken":"2"}

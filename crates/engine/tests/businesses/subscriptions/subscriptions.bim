@@ -1,0 +1,264 @@
+{
+ "name": "subscriptions",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2022, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Plan",
+    "columns": [
+     {
+      "name": "Plan Code",
+      "dataType": "string",
+      "sourceColumn": "Plan Code"
+     },
+     {
+      "name": "Plan",
+      "dataType": "string",
+      "sourceColumn": "Plan"
+     },
+     {
+      "name": "List Price",
+      "dataType": "decimal",
+      "sourceColumn": "List Price"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Plan",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"plans.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Plan Code\", Text.Trim, type text}, {\"Plan\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Plan Code\", \"Plan\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Plan Code\", type text}, {\"Plan\", type text}, {\"List Price\", Currency.Type}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Subscription",
+    "columns": [
+     {
+      "name": "Subscription",
+      "dataType": "string",
+      "sourceColumn": "Subscription"
+     },
+     {
+      "name": "Customer",
+      "dataType": "string",
+      "sourceColumn": "Customer"
+     },
+     {
+      "name": "Country",
+      "dataType": "string",
+      "sourceColumn": "Country"
+     },
+     {
+      "name": "Source",
+      "dataType": "string",
+      "sourceColumn": "Source"
+     },
+     {
+      "name": "Plan Code",
+      "dataType": "string",
+      "sourceColumn": "Plan Code"
+     },
+     {
+      "name": "Start",
+      "dataType": "dateTime",
+      "sourceColumn": "Start"
+     },
+     {
+      "name": "End",
+      "dataType": "dateTime",
+      "sourceColumn": "End"
+     },
+     {
+      "name": "Monthly Price",
+      "dataType": "decimal",
+      "sourceColumn": "Monthly Price"
+     },
+     {
+      "type": "calculated",
+      "name": "Previous End",
+      "dataType": "dateTime",
+      "expression": "VAR Mine = Subscription[Start] RETURN CALCULATE(MAX(Subscription[End]), ALLEXCEPT(Subscription, Subscription[Customer]), Subscription[Start] < Mine)"
+     },
+     {
+      "type": "calculated",
+      "name": "Previous Price",
+      "dataType": "decimal",
+      "expression": "VAR Mine = Subscription[Start] RETURN MAXX(TOPN(1, CALCULATETABLE(Subscription,\n              ALLEXCEPT(Subscription, Subscription[Customer]), Subscription[Start] < Mine), Subscription[Start], DESC), Subscription[Monthly Price])"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Subscription",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"subscriptions.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Subscription\", Text.Trim, type text}, {\"Customer\", Text.Trim, type text}, {\"Country\", Text.Trim, type text}, {\"Source\", Text.Trim, type text}, {\"Plan Code\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Subscription\", \"Customer\", \"Country\", \"Source\", \"Plan Code\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Subscription\", type text}, {\"Customer\", type text}, {\"Country\", type text}, {\"Source\", type text}, {\"Plan Code\", type text}, {\"Start\", type date}, {\"End\", type date}, {\"Monthly Price\", Currency.Type}}, \"en-US\"),\n    #\"No Line Twice\" = Table.Distinct(#\"Changed Type\", {\"Subscription\"}),\n    #\"End after Start\" = Table.ReplaceValue(#\"No Line Twice\", each [End], each if [End] <> null and [End] < [Start] then null else [End], Replacer.ReplaceValue, {\"End\"})\nin\n    #\"End after Start\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Active Subscriptions",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(COUNTROWS(Subscription), REMOVEFILTERS('Date'), Subscription[Start] <= Last, Subscription[End] >= Last || ISBLANK(Subscription[End]))"
+     },
+     {
+      "name": "New Subscriptions",
+      "expression": "COUNTROWS(Subscription)"
+     },
+     {
+      "name": "Lost Subscriptions",
+      "expression": "CALCULATE(COUNTROWS(Subscription), USERELATIONSHIP(Subscription[End], 'Date'[Date]), NOT ISBLANK(Subscription[End]))"
+     },
+     {
+      "name": "Monthly Revenue",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(SUM(Subscription[Monthly Price]), REMOVEFILTERS('Date'), Subscription[Start] <= Last, Subscription[End] >= Last || ISBLANK(Subscription[End]))"
+     },
+     {
+      "name": "Churn",
+      "expression": "VAR First = MIN('Date'[Date]) VAR Began = CALCULATE(COUNTROWS(Subscription), REMOVEFILTERS('Date'), Subscription[Start] < First, Subscription[End] >= First || ISBLANK(Subscription[End])) RETURN DIVIDE(CALCULATE(COUNTROWS(Subscription), REMOVEFILTERS('Date'), Subscription[Start] < First, DATESBETWEEN(Subscription[End], First, MAX('Date'[Date]))), Began)"
+     },
+     {
+      "name": "Revenue per Customer",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE(DIVIDE(SUM(Subscription[Monthly Price]), DISTINCTCOUNT(Subscription[Customer])), REMOVEFILTERS('Date'), Subscription[Start] <= Last, Subscription[End] >= Last || ISBLANK(Subscription[End]))"
+     },
+     {
+      "name": "Net New Revenue",
+      "expression": "SUM(Subscription[Monthly Price]) - CALCULATE(SUM(Subscription[Monthly Price]), USERELATIONSHIP(Subscription[End], 'Date'[Date]), NOT ISBLANK(Subscription[End]))"
+     },
+     {
+      "name": "Came Back",
+      "expression": "COUNTROWS(FILTER(Subscription, NOT ISBLANK(Subscription[Previous End]) && Subscription[Start] > Subscription[Previous End] + 30))"
+     },
+     {
+      "name": "Upgrades",
+      "expression": "COUNTROWS(FILTER(Subscription, Subscription[Start] <= Subscription[Previous End] + 1 && NOT ISBLANK(Subscription[Previous End]) && Subscription[Monthly Price] > Subscription[Previous Price]))"
+     },
+     {
+      "name": "Lifetime",
+      "expression": "AVERAGEX(FILTER(Subscription, NOT ISBLANK(Subscription[End])), DATEDIFF(Subscription[Start], Subscription[End], DAY) + 1)"
+     },
+     {
+      "name": "Kept a Year",
+      "expression": "VAR Old = FILTER(Subscription, Subscription[Start] <= DATE(2024, 12, 31)) RETURN DIVIDE(COUNTROWS(FILTER(Old, ISBLANK(Subscription[End]) || Subscription[End] >= EDATE(Subscription[Start], 12))), COUNTROWS(Old))"
+     },
+     {
+      "name": "Revenue Earned",
+      "expression": "VAR First = MIN('Date'[Date]) VAR Last = MAX('Date'[Date]) RETURN CALCULATE(SUMX(Subscription, (DATEDIFF(MAX(Subscription[Start], First), IF(ISBLANK(Subscription[End]) || Subscription[End] > Last, Last, Subscription[End]), DAY) + 1) * CONVERT(Subscription[Monthly Price], DOUBLE) * 12 / 365), REMOVEFILTERS('Date'), Subscription[Start] <= Last, Subscription[End] >= First || ISBLANK(Subscription[End]))"
+     },
+     {
+      "name": "Quick Ratio",
+      "expression": "DIVIDE(SUM(Subscription[Monthly Price]), CALCULATE(SUM(Subscription[Monthly Price]), USERELATIONSHIP(Subscription[End], 'Date'[Date]), NOT ISBLANK(Subscription[End])))"
+     },
+     {
+      "name": "Active Growth",
+      "expression": "VAR Prior = CALCULATE([Active Subscriptions], SAMEPERIODLASTYEAR('Date'[Date])) RETURN DIVIDE([Active Subscriptions] - Prior, Prior)"
+     },
+     {
+      "name": "Discount",
+      "expression": "1 - DIVIDE(SUM(Subscription[Monthly Price]), SUMX(Subscription, RELATED(Plan[List Price])))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Subscription_Start",
+    "fromTable": "Subscription",
+    "fromColumn": "Start",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Subscription_End",
+    "fromTable": "Subscription",
+    "fromColumn": "End",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   },
+   {
+    "name": "Subscription_Plan Code",
+    "fromTable": "Subscription",
+    "fromColumn": "Plan Code",
+    "toTable": "Plan",
+    "toColumn": "Plan Code"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

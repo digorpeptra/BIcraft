@@ -4,9 +4,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 fn bicraft(args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_bicraft-cli"))

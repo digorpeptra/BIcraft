@@ -21,8 +21,8 @@
 //!
 //! A token is valid while its signature and times hold, so changing the secret invalidates every
 //! token signed with the old one. An owner can also revoke one token by its id before it expires:
-//! the server keeps the revoked ids ([`RevokedIds`], at most [`MAX_REVOKED`]) until each token's
-//! own expiry. The checks are coarse on purpose: a refusal names its class ([`EmbedDenial`]),
+//! the server keeps the revoked ids ([`RevokedIds`], at most [`MAX_REVOKED`] a workspace) until each
+//! token's own expiry. The checks are coarse on purpose: a refusal names its class ([`EmbedDenial`]),
 //! never a claim value or the secret.
 
 use std::collections::HashMap;
@@ -52,8 +52,10 @@ const MAX_ROLES: usize = 64;
 const MAX_NAME: usize = 256;
 /// The longest token id (`jti`).
 const MAX_ID: usize = 64;
-/// Revoked token ids a server keeps at most (each until its token's expiry, 24 h at most).
+/// Revoked token ids a server keeps at most for one workspace (each until its token's expiry, 24 h
+/// at most), and for all of them: an owner fills their own workspace's share, not the others'.
 pub const MAX_REVOKED: usize = 4096;
+pub const MAX_REVOKED_ALL: usize = 8 * MAX_REVOKED;
 /// Issued tokens a server lists per workspace at most, and the most bytes of their names.
 pub const MAX_ISSUED: usize = 256;
 pub const MAX_ISSUED_BYTES: usize = 256 * 1024;
@@ -464,8 +466,8 @@ pub fn verify_at(key: &EmbedKey, token: &str, workspace: &str, now: u64) -> Resu
 }
 
 /// The ids of revoked tokens, by workspace, each kept until its token's expiry (Unix seconds)
-/// and forgotten after it (an expired token is refused anyway). At most [`MAX_REVOKED`]: past
-/// that, a revocation is refused and the owner rotates the secret instead.
+/// and forgotten after it (an expired token is refused anyway). At most [`MAX_REVOKED`] a workspace
+/// and [`MAX_REVOKED_ALL`]: past that, a revocation is refused and the secret is rotated instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevokedIds {
     ids: HashMap<(String, String), u64>,
@@ -484,16 +486,18 @@ impl RevokedIds {
             *t = (*t).max(until);
             return Ok(());
         }
-        if self.ids.len() >= MAX_REVOKED {
+        let here = self.ids.keys().filter(|(ws, _)| ws == workspace).count();
+        if here >= MAX_REVOKED || self.ids.len() >= MAX_REVOKED_ALL {
             return Err(format!(
-                "{MAX_REVOKED} embed tokens are revoked already: rotate the embed secret to end them all"
+                "{here} embed tokens of this workspace are revoked already: rotate the embed secret to end \
+                 them all"
             ));
         }
         self.ids.insert(key, until);
         Ok(())
     }
 
-    /// Adds what another replica revoked, past [`MAX_REVOKED`] if it must (each list is under it):
+    /// Adds what another replica revoked, past the caps if it must (each list is under them):
     /// the workspace and id of the tokens that were not known here.
     pub fn merge(&mut self, other: &RevokedIds, now: u64) -> Vec<(String, String)> {
         self.purge(now);
@@ -543,11 +547,11 @@ impl RevokedIds {
     }
 
     /// The list [`Self::to_json`] wrote, without the entries expired at `now` or malformed, at
-    /// most [`MAX_REVOKED`]; `None` when it is not such a document.
+    /// most [`MAX_REVOKED_ALL`]; `None` when it is not such a document.
     pub fn from_json(doc: &Value, now: u64) -> Option<RevokedIds> {
         let list = doc.get("revoked")?.as_array()?;
         let mut out = RevokedIds::default();
-        for e in list.iter().take(MAX_REVOKED) {
+        for e in list.iter().take(MAX_REVOKED_ALL) {
             let entry = || -> Option<(String, String, u64)> {
                 let ws = e.get("workspace")?.as_str()?;
                 let id = e.get("id")?.as_str().filter(|i| valid_id(i))?;
@@ -960,6 +964,11 @@ mod tests {
             full.revoke("sales", &format!("id{i}"), 3_000, 1_000).unwrap();
         }
         assert!(full.revoke("sales", "one-more", 3_000, 1_000).is_err());
+        // another workspace's owner still revokes, and both lists come back from a file
+        let mut both = full.clone();
+        both.revoke("hr", "leaked", 3_000, 1_000).unwrap();
+        let back = RevokedIds::from_json(&both.to_json(), 1_000).unwrap();
+        assert_eq!(back, both);
         // revoking an id already there takes no room
         full.revoke("sales", "id0", 4_000, 1_000).unwrap();
         assert!(full.contains("sales", "id0", 3_500));

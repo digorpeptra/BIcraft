@@ -231,17 +231,18 @@ fn http_agent(t: &Target<'_>, timeout: Duration) -> ureq::Agent {
             tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
         }
     }
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .https_only(t.http_tls.is_some())
-        .max_redirects(0)
-        .proxy(None)
-        .timeout_connect(Some(t.connect_timeout))
-        .timeout_global(Some(timeout))
-        .tls_config(tls.build())
-        .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+    bicraft_data::reach::http_agent(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .https_only(t.http_tls.is_some())
+            .max_redirects(0)
+            .proxy(None)
+            .timeout_connect(Some(t.connect_timeout))
+            .timeout_global(Some(timeout))
+            .tls_config(tls.build())
+            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    )
 }
 
 /// Connects, signs in and opens a session.

@@ -222,6 +222,21 @@ fn table_queries() -> Vec<String> {
         "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], Ventes[ClientKey] = 37))",
         "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], Calendrier[Annee] = 2022, ALL(Calendrier[Mois])))",
         "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], KEEPFILTERS(Client[ClientKey] < 40)))",
+        // filters that read no row: kept beside the others, over several columns, of a period
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], KEEPFILTERS(Calendrier[Annee] = 2022)))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([Qte], KEEPFILTERS(Client[Segment] = \"S1\")))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], Ventes[Quantite] > 2 || Ventes[Montant] < 50))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], FILTER(Ventes, Ventes[Quantite] > 1)))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], FILTER(ALL(Calendrier[Date]), Calendrier[Date] < MAX(Calendrier[Date]))))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], TREATAS({2, 3}, Ventes[Quantite]), DATESYTD(Calendrier[Date])))",
+        // those that read it
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], FILTER(ALL(Ventes[Quantite]), Ventes[Quantite] > MOD(Client[ClientKey], 4))))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], FILTER(ALL(Calendrier[Annee]), [Qte] > 3)))",
+        // (the first and the last customer alike, not one between them)
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], FILTER(ALL(Ventes[Quantite]), Ventes[Quantite] > IF(Client[ClientKey] = 20, 4, 1))))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], VALUES(Client[ClientKey])))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA] + [Qte], FILTER(ALL(Calendrier[Date]), Calendrier[Date] < MAX(Ventes[Date]))))",
+        "ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA] + [Qte], FILTER(ALL(Calendrier[Date]), Calendrier[Date] < MAX(Calendrier[Date]))))",
         // ranks
         "ADDCOLUMNS(VALUES(Client[ClientKey]), \"r\", [Rang], \"d\", [Rang dense])",
         "ADDCOLUMNS(VALUES(Client[ClientKey]), \"r\", RANKX(ALL(Client[ClientKey]), [Qte], , DESC, DENSE))",
@@ -248,6 +263,20 @@ fn table_queries() -> Vec<String> {
          \"b\", SUMX(TREATAS(t, Ventes[ClientKey]), [CA]))"
             .to_string(),
     );
+    // the same `CALCULATE` in a measure: its filters are evaluated once the row is one
+    let inline = "EVALUATE ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE(";
+    let measures: Vec<String> = out
+        .iter()
+        .filter_map(|q| q.strip_prefix(inline)?.strip_suffix("))"))
+        .map(|of| {
+            format!(
+                "DEFINE MEASURE Ventes[Inside] = CALCULATE({of}) \
+                 EVALUATE ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", [Inside])"
+            )
+        })
+        .collect();
+    assert!(measures.len() > 10);
+    out.extend(measures);
     out
 }
 
@@ -339,4 +368,30 @@ fn values_held_as_codes_read_as_rows() {
         shown(&rows.with(vec![vec![V::Blank; 3]]))
     );
     assert!(t.codes_of(0, 7).is_some() && t.codes_of(0, 8).is_none() && t.codes_of(1, 7).is_none());
+}
+
+/// A `CALCULATE` for each customer is one scan for all of them when its filters read no row: a
+/// customer at a time, each would be its own.
+#[test]
+fn a_calculate_whose_filters_read_no_row_is_one_scan_for_every_customer() {
+    let mut rng = Rng(7);
+    let mut s = sales(&mut rng, 150, 700, "en-US", false);
+    let mut scans = |filters: &str| {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let q = format!("EVALUATE ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], {filters}))");
+        let r = super::query::without_time_budget(|| {
+            s.execute("dax.evaluate", &json!({"query": q, "detail": true}))
+        });
+        r.unwrap()["detail"]["requests"].as_array().map_or(0, Vec::len)
+    };
+    for filters in [
+        "KEEPFILTERS(Calendrier[Annee] = 2022)",
+        "Ventes[Quantite] > 2 || Ventes[Montant] < 50",
+        "FILTER(Ventes, Ventes[Quantite] > 1)",
+        "FILTER(ALL(Calendrier[Date]), Calendrier[Date] < MAX(Calendrier[Date]))",
+        "SAMEPERIODLASTYEAR(Calendrier[Date])",
+    ] {
+        let n = scans(filters);
+        assert!((1..20).contains(&n), "{filters}: {n} requests");
+    }
 }

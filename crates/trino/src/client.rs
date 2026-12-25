@@ -40,6 +40,10 @@ pub const SOURCE: &str = "bicraft";
 const MAX_RETRIES: usize = 50;
 /// The wait before such a retry (the protocol asks for 50–100 ms; `Retry-After` is capped so).
 const RETRY_WAIT: Duration = Duration::from_millis(100);
+/// What the client tells the coordinator it reads: dates and times of any precision. Without it
+/// Trino (484, observed on 2026-12-23) rounds them to the millisecond: `11:59:59.999999` is sent as
+/// `12:00:00.000`, and the last microsecond of 9999 as a date of the year 10000.
+const CAPABILITIES: &str = "PARAMETRIC_DATETIME";
 /// Longest wait for the coordinator to take a cancellation.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -116,17 +120,18 @@ impl Client {
                 .collect();
             tls_config = tls_config.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .https_only(tls)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_connect(Some(settings.connect_timeout))
-            .timeout_global(Some(settings.command_timeout))
-            .tls_config(tls_config.build())
-            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = bicraft_data::reach::http_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .https_only(tls)
+                .max_redirects(0)
+                .proxy(None)
+                .timeout_connect(Some(settings.connect_timeout))
+                .timeout_global(Some(settings.command_timeout))
+                .tls_config(tls_config.build())
+                .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+                .build(),
+        );
         let shown = if host.contains(':') {
             format!("[{host}]")
         } else {
@@ -285,6 +290,7 @@ impl Client {
                         .timeout_global(Some(remaining))
                         .build()
                         .header("X-Trino-Source", SOURCE)
+                        .header("X-Trino-Client-Capabilities", CAPABILITIES)
                         .header("Content-Type", "text/plain; charset=utf-8");
                     if let Some(u) = req.user {
                         r = r.header("X-Trino-User", u);

@@ -148,7 +148,7 @@ fn objects(s: &Session, p: &Value) -> Result<Vec<Obj>, String> {
                     .filter(|c| !c.is_row_number())
                     .find(|c| c.name.eq_ignore_ascii_case(n))
                     .map(|c| c.name.clone())
-                    .ok_or_else(|| format!("no column `{n}` in table `{}`", t.name))?,
+                    .ok_or_else(|| crate::not_found::column(t, n))?,
             ),
             (Kind::Measure, Some(n)) => Some(
                 t.measures
@@ -166,7 +166,7 @@ fn objects(s: &Session, p: &Value) -> Result<Vec<Obj>, String> {
                     .filter_map(|h| h.get("name").and_then(Value::as_str))
                     .find(|x| x.eq_ignore_ascii_case(n))
                     .map(str::to_string)
-                    .ok_or_else(|| format!("no hierarchy `{n}` in table `{}`", t.name))?,
+                    .ok_or_else(|| crate::not_found::hierarchy(t, n))?,
             ),
             _ => None,
         };

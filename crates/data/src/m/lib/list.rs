@@ -4,7 +4,10 @@ use crate::m::described::Meta;
 use std::rc::Rc;
 
 use super::criteria::{Comparison, Equation};
-use super::{Builtin, arg, b, conv_err, count, decimal_precision, func, items, list, number, opt_number};
+use super::{
+    Builtin, NOT_ENOUGH, TOO_MANY, arg, b, conv_err, count, decimal_precision, func, items, list, number,
+    opt_number, out_of_range, position,
+};
 use crate::m::ast::BinOp;
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MINUTE, compare_values, in_range, values_equal};
 use crate::m::value::{Func, Kind, Native, Num, Res, Value, expr_err, fatal};
@@ -85,24 +88,21 @@ fn is_empty(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::Logical(list(arg(a, 0))?.is_empty()))
 }
 
-/// Numbers or durations, nulls skipped.
+/// Numbers or durations, nulls skipped; two values that do not add are the error of adding them.
 pub(crate) fn numeric(interp: &mut Interp, v: &Value) -> Res<(Vec<f64>, bool)> {
     let xs = items(v)?;
     interp.tick(xs.len() as u64)?;
     let mut out = Vec::with_capacity(xs.len());
-    let mut durations = false;
-    for x in &xs {
-        match x {
-            Value::Null => {}
-            Value::Number(n) => out.push(n.f()),
-            Value::Duration(d) => {
-                durations = true;
-                out.push(*d as f64);
-            }
-            other => return conv_err(other, "Number"),
+    let mut first: Option<&Value> = None;
+    for x in xs.iter().filter(|x| !x.is_null()) {
+        match (x, *first.get_or_insert(x)) {
+            (Value::Number(n), Value::Number(_)) => out.push(n.f()),
+            (Value::Duration(d), Value::Duration(_)) => out.push(*d as f64),
+            (_, f @ (Value::Number(_) | Value::Duration(_))) => return interp.op_error("+", f, x),
+            _ => return conv_err(x, "Number"),
         }
     }
-    Ok((out, durations))
+    Ok((out, matches!(first, Some(Value::Duration(_)))))
 }
 
 fn wrap(n: f64, durations: bool) -> Res<Value> {
@@ -404,7 +404,7 @@ fn remove_last_n(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn range(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?;
-    let off = count(arg(a, 1))?.min(l.len());
+    let off = position(arg(a, 1), "offset")?.min(l.len());
     let n = match arg(a, 2) {
         Value::Null => l.len() - off,
         v => count(v)?.min(l.len() - off),
@@ -536,8 +536,11 @@ fn transform(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut out = Vec::with_capacity(l.len());
     for x in l.iter() {
         interp.tick(1)?;
-        let x = x.clone().check()?;
-        out.push(Value::store(interp.call_whole(&f, vec![x]))?);
+        // an item that is an error stays one, without the others
+        out.push(match x {
+            Value::Error(_) => x.clone(),
+            x => Value::store(interp.call_whole(&f, vec![x.clone()]))?,
+        });
     }
     Ok(Value::list(out))
 }
@@ -551,7 +554,7 @@ fn transform_many(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         let inner = interp.call(&coll, vec![x.clone()])?;
         for y in items(&inner)? {
             interp.tick(1)?;
-            out.push(interp.call(&res, vec![x.clone(), y])?);
+            out.push(Value::store(interp.call(&res, vec![x.clone(), y]))?);
             interp.check_rows(out.len())?;
         }
     }
@@ -589,7 +592,8 @@ fn contains_each(interp: &mut Interp, l: &Value, wanted: &[Value], by: &Value, a
     interp.tick((l.len() as u64).saturating_mul(wanted.len() as u64))?;
     let by = Equation::parse(by)?;
     let keys = by.keys(interp, &l)?;
-    for w in wanted {
+    for (i, w) in wanted.iter().enumerate() {
+        interp.check_pace(i, keys.len())?;
         let k = by.key(interp, w)?;
         if by.find(interp, &keys, &k)?.is_some() != all {
             return Ok(Value::Logical(!all));
@@ -760,11 +764,14 @@ fn remove_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = items(arg(a, 0))?;
     let r = items(arg(a, 1))?;
     interp.tick((l.len() as u64).saturating_mul(r.len() as u64))?;
-    Ok(Value::list(
-        l.into_iter()
-            .filter(|x| !r.iter().any(|y| values_equal(x, y)))
-            .collect(),
-    ))
+    let mut out = Vec::new();
+    for (i, x) in l.into_iter().enumerate() {
+        interp.check_pace(i, r.len())?;
+        if !r.iter().any(|y| values_equal(&x, y)) {
+            out.push(x);
+        }
+    }
+    Ok(Value::list(out))
 }
 
 fn difference(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -774,7 +781,8 @@ fn difference(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let by = Equation::parse(arg(a, 2))?;
     let mut r = by.keys(interp, &r)?;
     let mut out = Vec::new();
-    for x in l {
+    for (i, x) in l.into_iter().enumerate() {
+        interp.check_pace(i, r.len())?;
         let k = by.key(interp, &x)?;
         match by.find(interp, &r, &k)? {
             Some(p) => {
@@ -919,8 +927,9 @@ fn matches_all(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn single(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?;
     match l.as_slice() {
+        [] => expr_err(NOT_ENOUGH),
         [v] => v.clone().check(),
-        _ => expr_err("There were too many elements in the enumeration to complete the operation."),
+        _ => expr_err(TOO_MANY),
     }
 }
 
@@ -929,16 +938,16 @@ fn single_or_default(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match l.as_slice() {
         [] => Ok(arg(a, 1).clone()),
         [v] => v.clone().check(),
-        _ => expr_err("There were too many elements in the enumeration to complete the operation."),
+        _ => expr_err(TOO_MANY),
     }
 }
 
 fn insert_range(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?.clone();
-    let i = count(arg(a, 1))?;
+    let i = position(arg(a, 1), "index")?;
     let v = list(arg(a, 2))?.clone();
     if i > l.len() {
-        return expr_err("The index is beyond the end of the list.");
+        return out_of_range("index", arg(a, 1));
     }
     interp.check_rows(l.len().saturating_add(v.len()))?;
     let mut out: Vec<Value> = l.iter().take(i).cloned().collect();

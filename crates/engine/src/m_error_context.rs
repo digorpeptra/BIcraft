@@ -213,6 +213,21 @@ fn target_type(message: &str) -> Option<String> {
     None
 }
 
+/// Names as a sentence lists them, the first ones of a long list.
+fn named(names: &[String]) -> String {
+    const MOST: usize = 12;
+    let mut out: Vec<String> = names
+        .iter()
+        .take(MOST)
+        .map(|n| format!("`{}`", cut(n, 60)))
+        .collect();
+    let more = names.len().saturating_sub(MOST);
+    if more > 0 {
+        out.push(format!("and {more} more"));
+    }
+    out.join(", ")
+}
+
 /// The suggested fix for an M error of these reason and message, in BIcraft's own words:
 /// `{kind, text, …}` with the names it uses, or none for a cause it does not know.
 fn suggestion(
@@ -221,6 +236,7 @@ fn suggestion(
     column: Option<&str>,
     value: Option<&Value>,
     columns: &dyn Fn() -> Vec<String>,
+    step: &str,
 ) -> Option<Value> {
     if reason == "DataFormat.Error"
         && (message.starts_with("We couldn't convert to ")
@@ -245,12 +261,21 @@ fn suggestion(
     {
         let missing = quoted(message)?;
         let cols = columns();
-        let near = closest(&missing, &cols).map(str::to_string);
+        // a column the step names already is not the one that was renamed
+        let free: Vec<String> = cols
+            .iter()
+            .filter(|c| !step.contains(&m_text(c)))
+            .cloned()
+            .collect();
+        let near = closest(&missing, &free)
+            .or_else(|| closest(&missing, &cols))
+            .map(str::to_string);
         let text = match &near {
             Some(n) => format!(
                 "No column `{missing}` reaches this step: an earlier step or the source renamed or \
                  removed it. The closest column is `{n}`: use that name here, or change the step \
-                 that renamed or removed it."
+                 that renamed or removed it. The columns are {}.",
+                named(&cols)
             ),
             None => format!(
                 "No column `{missing}` reaches this step: an earlier step or the source renamed or \
@@ -293,7 +318,8 @@ fn suggestion(
         let path = quoted(message);
         let text = format!(
             "The file or folder{} cannot be read: check that it exists and that the path is \
-             right, or change the source (Data source settings).",
+             right, or change the source (Data source settings; sources.rebase {{from, to}} moves a \
+             file or a folder).",
             path.as_deref().map(|p| format!(" `{p}`")).unwrap_or_default()
         );
         return Some(json!({"kind": "missing_file", "text": text, "path": path}));
@@ -427,7 +453,15 @@ pub(crate) fn explain(
     let column = cell.as_ref().map(|(_, c)| c.as_str());
     ctx.insert(
         "suggestion".into(),
-        suggestion(&reason, &message, column, value.as_ref(), &columns).unwrap_or(Value::Null),
+        suggestion(
+            &reason,
+            &message,
+            column,
+            value.as_ref(),
+            &columns,
+            step.map_or("", |s| s.expression.as_str()),
+        )
+        .unwrap_or(Value::Null),
     );
     Some(Value::Object(ctx))
 }

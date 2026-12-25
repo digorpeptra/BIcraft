@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::builtin_visuals::Built;
-use crate::visual_project::{API_VERSION, Project};
+use crate::visual_project::{BuiltinProject, Project};
 
 mod calendar;
 mod gauge;
@@ -203,6 +203,28 @@ pub const PLOT_AREA: Object = Object {
         },
     ],
 };
+
+/// The legend's position and title rows, under the property names of Power BI's own charts.
+pub const LEGEND: [Prop; 3] = [
+    Prop {
+        name: "position",
+        display: "Position",
+        kind: PropKind::Enum(crate::bvis::PLACE_ITEMS),
+        key: "legendPosition",
+    },
+    Prop {
+        name: "showTitle",
+        display: "Title",
+        kind: PropKind::Bool,
+        key: "legendTitleShow",
+    },
+    Prop {
+        name: "titleText",
+        display: "Title text",
+        kind: PropKind::Text,
+        key: "legendTitle",
+    },
+];
 
 /// The outline card: an edge around each mark (a bar), its colour and width.
 pub const OUTLINE: Object = Object {
@@ -393,44 +415,22 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
 }
 
 fn project(d: &Def) -> Result<Project, String> {
-    let pbiviz = json!({
-        "visual": {
-            "name": d.name,
-            "displayName": d.display_name,
-            "guid": d.guid,
-            "visualClassName": "Visual",
-            "version": d.version,
-            "description": d.description,
-            "supportUrl": "",
-            "gitHubUrl": "",
-        },
-        "apiVersion": API_VERSION,
-        "author": {"name": "BIcraft", "email": ""},
-    });
-    let mut caps = capabilities(d);
     let more = if crate::table_pack::has(d.kind) {
         crate::table_pack::CSS
     } else {
         ""
     };
-    let string_resources = crate::visual_runtime::localize(&mut caps)?;
-    Ok(Project {
-        folder: std::path::PathBuf::new(),
-        pbiviz,
-        guid: d.guid.into(),
-        display_name: d.display_name.into(),
-        version: d.version.into(),
-        class_name: "Visual".into(),
-        api_version: API_VERSION.into(),
-        capabilities: caps,
+    BuiltinProject {
+        name: d.name,
+        guid: d.guid,
+        display_name: d.display_name,
+        version: d.version,
+        description: d.description,
+        capabilities: capabilities(d),
         css: format!("{CSS}{more}{}", crate::visual_runtime::CSS),
-        icon: Some(crate::builtin_visuals::icon_png(d.guid)?),
         sources: sources(d),
-        entry: "src/visual.ts".into(),
-        string_resources,
-        externals: Vec::new(),
-        warnings: Vec::new(),
-    })
+    }
+    .project()
 }
 
 fn built(d: &Def) -> Result<&'static Built, String> {
@@ -530,14 +530,7 @@ pub(crate) fn def_of_type(t: &str) -> Option<&'static Def> {
 
 /// The value of a format property: the entry without a selector of `objects.<object>`.
 fn prop_value<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> {
-    v.visual_extra
-        .get("objects")?
-        .get(object)?
-        .as_array()?
-        .iter()
-        .find(|e| e.get("selector").is_none_or(Value::is_null))?
-        .get("properties")?
-        .get(prop)
+    crate::bound_values::object_entry(v, object, None)?.get(prop)
 }
 
 /// Most node colours read from one Sankey (`nodeColors`).
@@ -827,12 +820,15 @@ pub(crate) fn cards_of_capabilities(
             }
             let (pen, pfr) = names(p);
             let mut row = json!({"name": name, "control": control, "en": pen, "fr": pfr});
-            // a colour a measure may set row by row: its "Bind to a measure" picker
+            // a colour a measure may set, row by row (true) or for the whole visual (`whole`):
+            // its "Bind to a measure" picker
             if crate::bvis::ROW_COLORS
                 .iter()
                 .any(|(k, o, q)| *k == kind && o == object && q == name)
             {
                 row["fx"] = json!(true);
+            } else if crate::bvis::is_whole_color(kind, object, name) {
+                row["fx"] = json!("whole");
             }
             if let Some(items) = ty.get("enumeration").and_then(Value::as_array) {
                 row["items"] = Value::Array(
@@ -854,9 +850,44 @@ pub(crate) fn cards_of_capabilities(
     Value::Array(cards)
 }
 
+/// Whether a grouping role of `d` has a field in `v`.
+fn grouped(d: &Def, v: &Visual) -> bool {
+    let groups = |role: &str| {
+        d.roles
+            .iter()
+            .any(|r| r.kind == "Grouping" && r.name.eq_ignore_ascii_case(role))
+    };
+    v.fields.iter().any(|b| groups(&b.role))
+}
+
+/// Marks the colours of `cards` a measure may set for the whole visual as set so.
+fn whole_rules(cards: &mut Value, kind: &str) {
+    for card in cards.as_array_mut().into_iter().flatten() {
+        let object = card
+            .get("object")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let props = card.get_mut("props").and_then(Value::as_array_mut);
+        for p in props.into_iter().flatten() {
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+            if crate::bvis::is_whole_color(kind, &object, name) {
+                p["fx"] = json!("whole");
+            }
+        }
+    }
+}
+
+/// The layout option colour `object.property` of `d` feeds.
+pub(crate) fn option_key(d: &Def, object: &str, property: &str) -> Option<&'static str> {
+    let o = d.objects.iter().find(|o| o.name == object)?;
+    let p = o.props.iter().find(|p| p.name == property)?;
+    Some(p.key)
+}
+
 /// Adds `chart_pack: {kind, visual, options, cards}` to the snapshot object of a visual of the
 /// pack.
-pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
+pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual, today: f64) {
     let Some(d) = v.visual_type.as_deref().and_then(def_of_type) else {
         return;
     };
@@ -883,12 +914,22 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
             );
         }
     }
+    for (object, property, f) in crate::bvis::whole_color_measures(d.kind, v) {
+        rules.insert(
+            format!("{object}.{property}"),
+            json!(crate::bvis::field_label(&f)),
+        );
+    }
+    // without a grouping, a gauge's colours are the one gauge's: Power BI evaluates no row's rule
+    if d.kind == "gauge" && !grouped(d, v) {
+        whole_rules(&mut cp["cards"], d.kind);
+    }
     if !rules.is_empty() {
         cp["rules"] = Value::Object(rules);
     }
     if d.kind == "linearea" {
-        // today (UTC midnight, ms since 1970) for a forecast from `today`
-        cp["today"] = json!((crate::preview::filters::today() - 25_569.0) * 86_400_000.0);
+        // today (its midnight read as UTC, ms since 1970) for a forecast from `today`
+        cp["today"] = json!((today - 25_569.0) * 86_400_000.0);
     }
     o.insert("chart_pack".into(), cp);
 }
@@ -989,7 +1030,7 @@ pub(crate) fn visual_toggle_node(s: &mut Session, p: &Value) -> Result<Value, St
         .get("id")
         .and_then(Value::as_str)
         .ok_or("`id` (the node's id, a text) is required")?;
-    let report = s.report.as_ref().ok_or("no report is open")?;
+    let report = crate::report::report_ref(s)?;
     let (page, v) = crate::interact::find_visual(report, p)?;
     let list = toggled_after(v, None, id, &crate::datasrc::member_keys(s.model.as_ref()))?;
     let (page, visual) = (page.name.clone(), v.name.clone());

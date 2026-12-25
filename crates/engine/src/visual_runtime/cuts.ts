@@ -1,0 +1,138 @@
+// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): what a visual does not draw past
+// its limits, counted by its layout and said in one line under it, and why it draws nothing. The TypeScript twin of
+// crates/render/src/cuts.rs, held equal by the engine's golden tests. Every limit is in
+// docs/drawing-limits.md.
+"use strict";
+
+import { cultureOf, word } from "./strings";
+import { Look, Prim, clipTo, estW, pushCard, r2, textW } from "./style";
+
+/** Most rows a visual reads: the most Power BI gives it in one data view. */
+export const MAX_ROWS = 30000;
+/** The height the line takes from the drawing. */
+export const ROW = 14;
+/** The least height of a visual that has room for the line and a drawing over it. */
+const LEAST = 72;
+/** From the visual's edges to the line. */
+const PAD = 8;
+
+const FIRST_ROWS = "First rows only: {0}";
+const NO_VALUE = "No values to draw.";
+const NONE_ABOVE = "No value above zero to draw.";
+const NO_ROOM = "Not enough room to draw.";
+
+/** One thing left out: its phrase and how many (of the first rows, how many are read and of how many). */
+export interface Cut {
+    key: string;
+    counts: number[];
+}
+
+/** A whole number with the culture's marks. */
+function whole(n: number, lang: string): string {
+    const c = cultureOf(lang);
+    const s = String(n);
+    return s.length <= 3 || (s.length === 4 && c.minGrouping >= 2) ? s : s.replace(/\B(?=(\d{3})+$)/g, c.group);
+}
+
+/** `n` things are left out, in the words of phrase `key`. */
+export function cut(cuts: Cut[], key: string, n: number): void {
+    if (n > 0) {
+        cuts.push({ key, counts: [n] });
+    }
+}
+
+/** There is nothing to draw: no value, or (`low`) none above zero where only those are drawn. */
+export function nothing(cuts: Cut[], low: boolean): void {
+    cuts.push({ key: low ? NONE_ABOVE : NO_VALUE, counts: [] });
+}
+
+/** Why there is nothing to draw, when the layout found so (else null). */
+export function whyEmpty(cuts: Cut[] | undefined): string | null {
+    const c = (cuts || []).filter((x) => x.key === NO_VALUE || x.key === NONE_ABOVE)[0];
+    return c ? c.key : null;
+}
+
+/** A visual that draws nothing (`prims` empty) says why in its middle: `why` (`whyEmpty`), or no room for its values (said only where the words are whole). */
+export function sayEmpty(why: string | null, prims: Prim[], k: Look, lang: string, w: number, h: number): void {
+    if (prims.length > 0 || !isFinite(w) || !isFinite(h)) {
+        return;
+    }
+    const room = w - 2 * PAD;
+    let s = word(lang, why !== null ? why : NO_ROOM);
+    if (estW(s, k.name) > room) {
+        const n = Math.floor(room / (k.name * 0.55));
+        s = n < 2 ? "" : clipTo(s, n);
+        if (why === null) {
+            return;
+        }
+    }
+    if (s === "" || h < 24) {
+        return;
+    }
+    pushCard(prims, k, w, h);
+    prims.push(textW(w / 2, h / 2, s, k.name, k.text, "middle", 0, 400));
+}
+
+/** How many rows of a layout's input are read, and of how many, when some are not (null: every row is): those past `max`, or past those the data view holds (the input's `unread`: `{all}`, null when they are not counted). */
+export function unread(input: any, max: number): number[] | null {
+    // the matrix's layout takes the rows it shows (`body`)
+    const given = input ? input.rows || input.body : null;
+    const rows = Array.isArray(given) ? given.length : 0;
+    const left = input && input.unread !== null && typeof input.unread === "object" ? input.unread : null;
+    if (left === null && rows <= max) {
+        return null;
+    }
+    const all = left === null ? rows : typeof left.all === "number" ? left.all : null;
+    return all === null ? [Math.min(rows, max)] : [Math.min(rows, max), all];
+}
+
+/** What a layout left out (`cuts`), the rows not read (`rows`, as `unread` gives them) first. */
+export function withRows(cuts: Cut[] | undefined, rows: number[] | null | undefined): Cut[] {
+    return (rows ? [{ key: FIRST_ROWS, counts: rows }] : []).concat(cuts || []);
+}
+
+/** The input's `unread` for a data view that Power BI cut (`metadata.segment`: it has more rows), undefined for a whole one. */
+export function unreadOf(dataView: any): any {
+    return dataView && dataView.metadata && dataView.metadata.segment ? { all: null } : undefined;
+}
+
+/** The height left to the drawing in a visual `h` high. */
+export function roomOver(cuts: Cut[], h: number): number {
+    return h >= LEAST && cuts.length > 0 && whyEmpty(cuts) === null ? h - ROW : h;
+}
+
+/** Says what is left out under the drawing `prims`, laid out `roomOver` high in a `w`×`h` visual, whose card it lengthens. */
+export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: number, h: number): void {
+    if (prims.length > 0 && prims[0].role === "card" && prims[0].w === r2(w - 2) && prims[0].h === r2(h - ROW - 2)) {
+        prims[0].h += ROW;
+    }
+    const counts = (c: Cut) => c.counts.map((n) => whole(n, lang)).join(" / ");
+    const room = w - 2 * PAD;
+    let s = cuts.map((c) => word(lang, c.key, counts(c))).join(" · ");
+    if (estW(s, k.tick) > room) {
+        // too narrow for the words, which would lose the numbers
+        s = cuts.map((c) => (c.key === FIRST_ROWS ? "" : "+") + counts(c)).join(" · ");
+    }
+    if (estW(s, k.tick) > room) {
+        const n = Math.max(Math.floor(room / (k.tick * 0.55)), 0);
+        s = n < 2 ? "" : clipTo(s, n);
+    }
+    if (s !== "") {
+        prims.push(textW(PAD, h - PAD - 1, s, k.tick, k.text, "start", 0, 400));
+    }
+}
+
+/**
+ * The layout `lay` of a `w`×`h` visual with what it leaves out said under it: laid out again a
+ * line lower when it leaves something out (`cuts` what one leaves out, `prims` its
+ * primitives). The line is drawn by `sayCuts` once the drawing is in place.
+ */
+export function laidOver<T>(lay: (h: number) => T, h: number, cuts: (out: T) => Cut[], prims: (out: T) => Prim[]): { out: T; cuts: Cut[] } {
+    const whole = lay(h);
+    const room = roomOver(cuts(whole), h);
+    if (room === h) {
+        return { out: whole, cuts: [] };
+    }
+    const out = lay(room);
+    return prims(out).length > 0 || prims(whole).length === 0 ? { out, cuts: cuts(out) } : { out: whole, cuts: [] };
+}

@@ -1,8 +1,8 @@
 # IBM Db2 connector (DRDA, as implemented in `crates/db2`)
 
-Status: implemented 2026-12-11 (G21), **not yet tried against a real Db2 server**: no Db2 server
-was available, so the protocol is implemented from its public specification and tested against
-a scripted server of our own (`crates/db2/src/fake.rs`) only. `DB2.Database(server, database
+Status: implemented 2026-12-11 (G21) from the protocol's public specification, tested against a
+scripted server of our own (`crates/db2/src/fake.rs`) and, since 2026-12-24, against a real Db2 11.5.8 for
+Linux (G612, *Tested*); Db2 for z/OS and for i were not reached. `DB2.Database(server, database
 [, options])` in BIcraft's Power Query evaluator, over DRDA on TCP, encrypted with TLS, signing in
 with a user id and password. Opt-in like the other database connectors
 ([data-sources.md](data-sources.md), *Connectors*): it runs only for `allow_connectors: ["db2"]`
@@ -100,7 +100,15 @@ is refused ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)
 | `CHAR`, `VARCHAR`, `LONG VARCHAR` | fixed, varying or mixed characters in the column's CCSID | `text` (`CHAR` keeps its padding) |
 | `GRAPHIC`, `VARGRAPHIC` | UTF-16 characters | `text` |
 | `… FOR BIT DATA`, `BINARY`, `VARBINARY` | bytes | `binary` |
-| `BOOLEAN` | one byte | `logical` |
+| `BOOLEAN` | one byte, or the `SMALLINT` Db2 for Linux, UNIX and Windows describes and sends it as to a client of SQL application manager level 7 | `logical` |
+
+What the real server showed (2026-12-24, Db2 11.5.8, `QTDSQLX86`), which the specification had not told us:
+
+- The 2-byte count before varying-length data (the names of the descriptor, the message tokens, a `VARCHAR`'s value) is
+  big-endian while the numbers are little-endian. Read as the numbers are, no statement could be prepared.
+- A `BOOLEAN` column is described as a `SMALLINT`. A table with such columns has one more statement read from
+  `SYSCAT.COLUMNS`, whose `TYPENAME` tells the `BOOLEAN`s; a user who may not read it sees them as numbers.
+  A native query's stay numbers.
 
 CCSIDs read: 1208 (UTF-8), 1200, 13488 and 17584 (UTF-16), 367 (ASCII), 819 (Latin-1), 1252,
 and EBCDIC 37 and 500 for printable ASCII characters. Large objects (`BLOB`, `CLOB`, `DBCLOB`),
@@ -140,6 +148,12 @@ certificates and connections; SQL errors as catchable M errors; hostile answers,
 its own check), the fuzz smoke test `db2_replies` (and the cargo-fuzz target of the same name),
 3 engine tests (credentials, Navigator, preview, load, refresh, folding indicators, native query,
 privacy, refusals) and one Get data UI test.
+
+Against a real server (2026-12-24, Db2 Community Edition 11.5.8 in the public container image
+`ibmcom/db2`, TLS 1.2 on `SSL_SVCENAME`), when `BICRAFT_DB2_TEST_SERVER`, `_USER` and `_PASSWORD` are set: random
+folded queries over difficult tables (`crates/db2/tests/fake_db2/real_server.rs`) and random DirectQuery
+models, queries and visuals (`crates/engine/src/preview_eval_dq_same_tests.rs`) give what they give over
+the rows imported. The tables are written by Db2's own client, or by the command `BICRAFT_DB2_TEST_CLIENT` names.
 
 ## IBM Informix (the same DRDA client)
 
@@ -204,11 +218,9 @@ navigation shape and type mapping for Informix.
 
 ## Not done
 
-A test against a real Db2 server (none was available: the layouts of the SQL communications area
-and descriptor groups follow the specification and have not met a server); connections without
+Db2 for z/OS and for i, and Db2 12 (the newest image was not reachable); connections without
 TLS and the encrypted user id and password mechanisms (`EUSRIDPWD`, which need the
 Diffie-Hellman exchange of DRDA's security volume); Kerberos; a connection pool; large objects,
 `XML` and `DECFLOAT`; EBCDIC characters outside printable ASCII; `HierarchicalNavigation`; text
-folding; a test of DirectQuery over Db2 (`view.set_direct_query` accepts the family, but no
-test covers it); the error texts, the navigation shape and the type mapping
+folding; the error texts, the navigation shape and the type mapping
 against Desktop's connector.

@@ -382,7 +382,11 @@ fn the_rules_are_selected_like_the_others() {
         "Overview",
         vec![visual("flat", at(0.0, 0.0, 0.0, 0.0))],
     )]);
-    let v = run(&mut s, "model.analyze", json!({"default_rules": false}));
+    let v = run(
+        &mut s,
+        "model.analyze",
+        json!({"default_rules": false, "all_rules": true}),
+    );
     let rules: Vec<&str> = v["rules"]
         .as_array()
         .unwrap()
@@ -397,14 +401,14 @@ fn the_rules_are_selected_like_the_others() {
     let v = run(
         &mut s,
         "model.analyze",
-        json!({"default_rules": false, "model_rules": false}),
+        json!({"default_rules": false, "model_rules": false, "all_rules": true}),
     );
     assert!(v["rules"].to_string().contains("REPORT_VISUAL_NO_SIZE"));
     assert!(!v["rules"].to_string().contains("MODEL_SORT_BY_CYCLE"));
     let v = run(
         &mut s,
         "model.analyze",
-        json!({"default_rules": false, "report_rules": false}),
+        json!({"default_rules": false, "report_rules": false, "all_rules": true}),
     );
     assert!(!v["rules"].to_string().contains("REPORT_VISUAL_NO_SIZE"));
     assert!(v["rules"].to_string().contains("MODEL_SORT_BY_CYCLE"));
@@ -419,7 +423,7 @@ fn the_rules_are_selected_like_the_others() {
     let v = run(
         &mut s,
         "model.analyze",
-        json!({"default_rules": false, "severity_min": "error"}),
+        json!({"default_rules": false, "severity_min": "error", "all_rules": true}),
     );
     assert!(!v["rules"].to_string().contains("REPORT_VISUAL_NO_SIZE"));
     assert_eq!(v["summary"]["findings"], 0, "{:#}", v["findings"]);

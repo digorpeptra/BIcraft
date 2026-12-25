@@ -14,7 +14,8 @@
 //! which draw four of them as ellipses (G109, [`FOUR_SETS`]); and French cases whose numbers
 //! now take French marks ([`FRENCH_MARKS`]); and the bullets, whose bands are one translucent
 //! colour instead of grey shades (G146, [`BULLET_BANDS`]); and the cases whose last x tick label
-//! now stays 1 px inside the edge (R49, [`EDGE_TICKS`]).
+//! now stays 1 px inside the edge (R49, [`EDGE_TICKS`]); and the empty visuals, which say why, with
+//! the blank category, which has a name (G534, [`SAID`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,19 @@ const BULLET_BANDS: &[&str] = &[
     "bvis/look_bullet_theme",
 ];
 
+/// Cases without a value to draw, which say so instead of drawing nothing or an axis of nothing,
+/// the blank category written "(Blank)" and the negative values counted under the drawing, under
+/// every preset (G462, G534, 2026-12-24).
+const SAID: &[&str] = &[
+    "bvis/dumbbell_empty",
+    "chart_pack/empty_calendar",
+    "chart_pack/empty_org",
+    "chart_pack/empty_sankey",
+    "chart_pack/mekko_one_series",
+    "chart_pack/mekko_zero",
+    "spec/empty_data",
+];
+
 /// FNV-1a, 64 bits, of the layout's JSON text.
 fn fnv(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -151,7 +165,7 @@ fn minimal_hashes() -> BTreeMap<String, String> {
 }
 
 fn hashes_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/report/look_minimal.json")
+    Path::new(crate::ENGINE).join("tests/report/look_minimal.json")
 }
 
 #[test]
@@ -181,6 +195,7 @@ fn minimal_draws_what_it_drew_before() {
                     || FOUR_SETS.contains(&name.as_str())
                     || FRENCH_MARKS.contains(&name.as_str())
                     || BULLET_BANDS.contains(&name.as_str())
+                    || SAID.contains(&name.as_str())
                     || EDGE_TICKS.contains(&name.as_str()) =>
             {
                 assert_ne!(

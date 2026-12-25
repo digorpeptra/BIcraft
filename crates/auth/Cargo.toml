@@ -15,7 +15,7 @@ exclude.workspace = true
 fake-provider = []
 
 [dependencies]
-bicraft-env.workspace = true
+bicraft-env = { workspace = true, features = ["authority"] }
 serde_json.workspace = true
 # Signature checks (RSA PKCS#1 v1.5 and PSS, ECDSA P-256/P-384, Ed25519, HMAC), SHA-256 and the
 # OS random generator. Already in the build through rustls (Apache-2.0 AND ISC): no new crate.
@@ -33,6 +33,9 @@ windows-native-keyring-store = { version = "1.1", default-features = false }
 
 [dev-dependencies]
 bicraft-auth = { path = ".", features = ["fake-provider"] }
+# an issuer over TLS on loopback, its certificate signed by the tests' own authority
+# (tests/private_ca.rs); the rustls ureq already uses
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [lints]
 workspace = true

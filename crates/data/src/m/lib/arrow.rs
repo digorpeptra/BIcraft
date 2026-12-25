@@ -33,7 +33,7 @@ fn arrow_err<T>(e: ArrowError) -> Res<T> {
 }
 
 /// The options record: none is read.
-fn check_options(name: &str, v: &Value) -> Res<()> {
+pub(super) fn check_options(name: &str, v: &Value) -> Res<()> {
     match v {
         Value::Null => Ok(()),
         Value::Record(r) => match r.names.first() {

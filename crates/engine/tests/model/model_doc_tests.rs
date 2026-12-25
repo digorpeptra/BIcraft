@@ -141,7 +141,7 @@ fn shop() -> Session {
         }],
         bookmarks: vec![NamedDocument {
             name: "B1".into(),
-            document: json!({"explorationState": {"sections": {"p1": {"filters": {"byExpr": [{"expression": col("Product", "SortOrder")}]}}}}}),
+            document: json!({"explorationState": {"sections": {"p1": {"filters": {"byExpr": [{"expression": col("Product", "SortOrder")}]}}}}}).into(),
         }],
         ..Default::default()
     });

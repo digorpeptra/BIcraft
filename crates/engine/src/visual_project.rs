@@ -847,12 +847,18 @@ fn package_files_in(p: &Project, js: &str, style: Style) -> Result<Vec<(String, 
 
 pub(crate) fn write_out(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is a folder", path.display()));
     }
-    fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    bicraft_env::files::replace(path, bytes).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            path.display(),
+            bicraft_env::files::explain(&e)
+        )
+    })
 }
 
 /// `out`, else `default` (a path under the project folder, its parts checked for links).
@@ -1333,6 +1339,57 @@ export class Visual implements IVisual {
 
 const VISUAL_CSS: &str = ".bicraft-visual {\n    font-family: \"Segoe UI\", sans-serif;\n    overflow: auto;\n    height: 100%;\n}\n\n.bicraft-visual p {\n    margin: 4px 8px;\n}\n";
 
+/// What BIcraft's own visuals say of themselves; the rest of their projects is the same.
+pub(crate) struct BuiltinProject {
+    pub name: &'static str,
+    pub guid: &'static str,
+    pub display_name: &'static str,
+    pub version: &'static str,
+    pub description: &'static str,
+    pub capabilities: Value,
+    pub css: String,
+    pub sources: BTreeMap<String, String>,
+}
+
+impl BuiltinProject {
+    /// The visual as a project in memory.
+    pub(crate) fn project(self) -> Result<Project, String> {
+        let pbiviz = json!({
+            "visual": {
+                "name": self.name,
+                "displayName": self.display_name,
+                "guid": self.guid,
+                "visualClassName": "Visual",
+                "version": self.version,
+                "description": self.description,
+                "supportUrl": "",
+                "gitHubUrl": "",
+            },
+            "apiVersion": API_VERSION,
+            "author": {"name": "BIcraft", "email": ""},
+        });
+        let mut capabilities = self.capabilities;
+        let string_resources = crate::visual_runtime::localize(&mut capabilities)?;
+        Ok(Project {
+            folder: PathBuf::new(),
+            pbiviz,
+            guid: self.guid.into(),
+            display_name: self.display_name.into(),
+            version: self.version.into(),
+            class_name: "Visual".into(),
+            api_version: API_VERSION.into(),
+            capabilities,
+            css: self.css,
+            icon: Some(crate::builtin_visuals::icon_png(self.guid)?),
+            sources: self.sources,
+            entry: "src/visual.ts".into(),
+            string_resources,
+            externals: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
+}
+
 /// The scaffold's 20×20 icon: three rising bars on a rounded tile (drawn here, our own).
 pub(crate) fn icon_png() -> Result<Vec<u8>, String> {
     tile_icon(&[
@@ -1342,28 +1399,30 @@ pub(crate) fn icon_png() -> Result<Vec<u8>, String> {
     ])
 }
 
+/// The outline of the rectangle between two corners, its own corners rounded by `r`.
+fn round_rect((x0, y0): (f32, f32), (x1, y1): (f32, f32), r: f32) -> Option<tiny_skia::Path> {
+    let mut b = tiny_skia::PathBuilder::new();
+    b.move_to(x0 + r, y0);
+    b.line_to(x1 - r, y0);
+    b.quad_to(x1, y0, x1, y0 + r);
+    b.line_to(x1, y1 - r);
+    b.quad_to(x1, y1, x1 - r, y1);
+    b.line_to(x0 + r, y1);
+    b.quad_to(x0, y1, x0, y1 - r);
+    b.line_to(x0, y0 + r);
+    b.quad_to(x0, y0, x0 + r, y0);
+    b.close();
+    b.finish()
+}
+
 /// A 20×20 icon of our own: white `(x, y, w, h)` bars on a rounded tile.
 pub(crate) fn tile_icon(bars: &[(f32, f32, f32, f32)]) -> Result<Vec<u8>, String> {
-    use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
+    use tiny_skia::{Color, FillRule, Paint, Pixmap, Rect, Transform};
     let mut pm = Pixmap::new(20, 20).ok_or("cannot draw the icon")?;
     // tiny-skia's paint is anti-aliased by default
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(0x1F, 0x6F, 0x8B, 0xFF));
-    let tile = {
-        let mut b = PathBuilder::new();
-        let (x0, y0, x1, y1, r) = (1.0f32, 1.0f32, 19.0f32, 19.0f32, 4.0f32);
-        b.move_to(x0 + r, y0);
-        b.line_to(x1 - r, y0);
-        b.quad_to(x1, y0, x1, y0 + r);
-        b.line_to(x1, y1 - r);
-        b.quad_to(x1, y1, x1 - r, y1);
-        b.line_to(x0 + r, y1);
-        b.quad_to(x0, y1, x0, y1 - r);
-        b.line_to(x0, y0 + r);
-        b.quad_to(x0, y0, x0 + r, y0);
-        b.close();
-        b.finish().ok_or("cannot draw the icon")?
-    };
+    let tile = { round_rect((1.0, 1.0), (19.0, 19.0), 4.0).ok_or("cannot draw the icon")? };
     pm.fill_path(&tile, &paint, FillRule::Winding, Transform::identity(), None);
     paint.set_color(Color::from_rgba8(0xFF, 0xFF, 0xFF, 0xFF));
     for (x, y, w, h) in bars.iter().copied() {
@@ -1459,18 +1518,7 @@ pub(crate) fn marks_png(marks: &[bicraft_visuals::icons::Mark], side: u32) -> Re
             } => {
                 let (x0, y0, x1, y1) = (min.0 * k, min.1 * k, max.0 * k, max.1 * k);
                 let r = (radius * k).min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
-                let mut b = PathBuilder::new();
-                b.move_to(x0 + r, y0);
-                b.line_to(x1 - r, y0);
-                b.quad_to(x1, y0, x1, y0 + r);
-                b.line_to(x1, y1 - r);
-                b.quad_to(x1, y1, x1 - r, y1);
-                b.line_to(x0 + r, y1);
-                b.quad_to(x0, y1, x0, y1 - r);
-                b.line_to(x0, y0 + r);
-                b.quad_to(x0, y0, x0 + r, y0);
-                b.close();
-                if let Some(path) = b.finish() {
+                if let Some(path) = round_rect((x0, y0), (x1, y1), r) {
                     if let Some(f) = fill {
                         pm.fill_path(&path, &paint(*f), FillRule::Winding, id, None);
                     }

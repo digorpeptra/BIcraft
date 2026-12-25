@@ -3,19 +3,16 @@
 //! `Origin`, body caps, malformed input, the per-workspace queue, cancellation by closing the
 //! stream, and workspace concurrency.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_mcp::http::{
     HEADER_MISMATCH, HTTP_PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION, WORKSPACE_BUSY,
 };
 use bicraft_mcp::{HttpConfig, HttpServer};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 /// Minutes of evaluation without a budget (1e10 row visits): only a cancel or a timeout ends it.
@@ -536,8 +533,9 @@ fn closing_the_stream_cancels_a_long_query() {
             sse,
         ))
         .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        let started = Instant::now();
+        wait_until("the long query to run", || {
+            f.server.metrics_text().contains("\nbicraft_concurrent_reads 1\n")
+        });
         drop(s);
         let r = call(
             f.addr(),
@@ -548,11 +546,9 @@ fn closing_the_stream_cancels_a_long_query() {
         );
         assert_eq!(r.status, 200, "{r:?}");
         assert_eq!(r.json()["result"]["isError"], false, "{}", r.body);
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "sse {sse}: the long query kept the workspace for {:?}",
-            started.elapsed()
-        );
+        wait_until(&format!("sse {sse}: the long query to stop"), || {
+            f.server.metrics_text().contains("\nbicraft_concurrent_reads 0\n")
+        });
     }
 }
 
@@ -596,37 +592,37 @@ fn workspaces_run_in_parallel_and_reads_of_one_workspace_too() {
     f.open("a");
     f.open("b");
     let addr = f.addr();
-    let budgeted = |ws: &'static str| {
-        std::thread::spawn(move || {
-            let r = call(
-                addr,
-                ws,
-                "evaluate_dax_query",
-                json!({"query": LONG, "timeout_ms": 1500}),
-                false,
-            );
-            assert_eq!(r.status, 200, "{r:?}");
-            // ends on its budget
-            assert_eq!(r.json()["result"]["isError"], true, "{}", r.body);
-            Instant::now()
-        })
+    let args = json!({"query": LONG, "timeout_ms": 600_000});
+    // runs until its stream closes
+    let long = |ws: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&call_bytes(ws, "evaluate_dax_query", args.clone(), true))
+            .unwrap();
+        s
+    };
+    let reads = |n: usize| {
+        wait_until(&format!("{n} reads to run"), || {
+            f.server
+                .metrics_text()
+                .contains(&format!("\nbicraft_concurrent_reads {n}\n"))
+        });
     };
     // a long call in `a` does not hold up `b`
-    let started = Instant::now();
-    let a = budgeted("a");
-    std::thread::sleep(Duration::from_millis(200));
+    let x = long("a");
+    reads(1);
     let r = call(addr, "b", "evaluate_dax_query", json!({"query": SMALL}), false);
     assert_eq!(r.json()["result"]["isError"], false, "{}", r.body);
-    let b_done = started.elapsed();
-    let a_done = a.join().unwrap().duration_since(started);
-    assert!(b_done < a_done, "b {b_done:?} waited for a {a_done:?}");
+    reads(1);
     // two long reads in `a` run side by side (`--max-concurrent-reads`)
-    let (x, y) = (budgeted("a"), budgeted("a"));
-    wait_until("both reads to run", || {
-        f.server.metrics_text().contains("\nbicraft_concurrent_reads 2\n")
-    });
-    x.join().unwrap();
-    y.join().unwrap();
+    let y = long("a");
+    reads(2);
+    drop((x, y));
+    reads(0);
+    // a long read ends on its budget
+    let args = json!({"query": LONG, "timeout_ms": 300});
+    let r = call(addr, "a", "evaluate_dax_query", args, false);
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.json()["result"]["isError"], true, "{}", r.body);
 }
 
 #[test]

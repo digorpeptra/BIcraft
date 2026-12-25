@@ -8,6 +8,7 @@ use serde_json::json;
 use bicraft_vertipaq::CellValue;
 
 use super::factrows::{facts_hits, set_facts_off};
+use super::storage::cells::cellrows::cell_rows_hits;
 use super::storage_fuzz::{DAY0, Rng, Spec, col, model, packed, spec};
 use super::storage_tests::{evaluate, same};
 
@@ -62,7 +63,34 @@ fn condition(r: &mut Rng) -> String {
 /// A condition that holds a measure, or an aggregation in `CALCULATE`: of the row alone.
 fn per_row(r: &mut Rng) -> String {
     let n = r.below(20_000);
-    match r.below(9) {
+    match r.below(16) {
+        9 => format!(
+            "CALCULATE({}, ALLEXCEPT(Ventes, {})) > {}",
+            r.pick(&["[CA]", "[Qte]", "[CA] / [Qte]", "MAX(Ventes[Date])"]),
+            r.pick(&[
+                "Ventes[ClientKey]",
+                "Ventes[MagasinKey], Ventes[Quantite]",
+                "Produit[Categorie]",
+                "Ventes[ProduitKey], Calendrier[Mois]",
+                "Magasin",
+            ]),
+            n * 4
+        ),
+        10 => {
+            format!("VAR a = [CA] VAR q = [Qte] VAR m = MAX(Calendrier[Mois]) RETURN DIVIDE(a, q) > {n} / m")
+        }
+        11 => format!(
+            "CALCULATE({}(Ventes, Ventes[Quantite] * RELATED(Produit[Prix]))) >= {}",
+            r.pick(&["SUMX", "AVERAGEX", "MINX", "MAXX"]),
+            r.below(900)
+        ),
+        12 => format!(
+            "CALCULATE(COUNTROWS(FILTER(Ventes, [CA] > {n}))) = {}",
+            r.below(3)
+        ),
+        13 => "CALCULATE([CA], ALL(Produit), REMOVEFILTERS(Magasin)) = [CA]".into(),
+        14 => format!("[CA] > {} * CALCULATE([CA], ALL(Ventes)) / 1000", r.below(9)),
+        15 => format!("[CA] > {} * CALCULATE(SELECTEDVALUE(Produit[Prix]))", r.below(6)),
         0..=2 => format!("[CA] > {n}"),
         3 => format!("CALCULATE(SUM(Ventes[Quantite])) >= {}", r.below(8)),
         4 => format!("[CA] / [Qte] < {n}"),
@@ -329,18 +357,22 @@ fn a_condition_sees_the_equal_rows_and_the_blank_row() {
         repeat_rows(&s, &sp, &mut r);
         for _ in 0..12 {
             let kept = match r.below(4) {
-                // (the calendar's blank row passes this)
+                // (the calendar's blank row passes these, over few values and over many)
                 0 => format!(
-                    "FILTER({}, Calendrier[Mois] < {})",
+                    "FILTER({}, {})",
                     r.pick(&["Calendrier", "ALL(Calendrier)"]),
-                    r.below(12)
+                    match r.chance(50) {
+                        true => format!("Calendrier[Mois] < {}", r.below(12)),
+                        false => format!("Calendrier[Date] < DATE(2021, {}, 1)", 1 + r.below(18)),
+                    }
                 ),
                 1 => format!("FILTER(ALL(Ventes), {})", per_row(&mut r)),
                 _ => format!("FILTER(Ventes, {})", per_row(&mut r)),
             };
             let q = format!(
-                "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", CALCULATE([CA], {kept})) \
-                 ORDER BY Magasin[Region]"
+                "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", CALCULATE({}, {kept})) \
+                 ORDER BY Magasin[Region]",
+                r.pick(&["[CA]", "[CA]", "COUNTROWS(VALUES(Calendrier[Date]))"])
             );
             if let Some(d) = differs(&mut s, &q, &mut counts) {
                 failures.push(format!("seed {seed} {sp:?}\n  {d}"));
@@ -355,4 +387,160 @@ fn a_condition_sees_the_equal_rows_and_the_blank_row() {
         failures.join("\n")
     );
     assert!(counts.1 * 2 >= counts.0, "{counts:?}");
+}
+
+/// The conditions made of measures the path takes: through variables, iterators over the table, and
+/// `CALCULATE` that leaves the row some of its filters, or none.
+#[test]
+fn conditions_made_of_measures_take_the_path() {
+    let sp = Spec {
+        rows: 240,
+        products: 9,
+        stores: 5,
+        customers: 30,
+        days: 520,
+        seg: 257,
+        both: false,
+        orphans: true,
+        blanks: true,
+    };
+    let mut s = model(&sp, 11);
+    let mut wrong = Vec::new();
+    for test in [
+        "CALCULATE([CA], ALLEXCEPT(Ventes, Ventes[ClientKey])) > 60000",
+        "CALCULATE([CA] / [Qte], ALLEXCEPT(Ventes, Ventes[ProduitKey], Ventes[MagasinKey])) > 4000",
+        "CALCULATE(MAX(Ventes[Date]), ALLEXCEPT(Ventes, Produit[Categorie])) = Ventes[Date]",
+        "Ventes[Montant] > CALCULATE(AVERAGE(Ventes[Montant]), ALLEXCEPT(Ventes, Produit))",
+        "[CA] > CALCULATE(AVERAGE(Ventes[Montant]), ALL(Ventes)) * 1.5",
+        "CALCULATE([CA], ALL(Ventes)) > 5",
+        "CALCULATE([CA], ALL(Produit)) > 9000",
+        "VAR a = [CA] RETURN a > 9000",
+        "VAR m = MAX(Calendrier[Mois]) VAR a = [CA] RETURN a > m * 1000 && Ventes[Quantite] <= m",
+        "CALCULATE(SUMX(Ventes, Ventes[Quantite] * RELATED(Produit[Prix]))) > 900",
+        "CALCULATE(AVERAGEX(FILTER(Ventes, Ventes[Quantite] > 1), Ventes[Montant] - Ventes[Quantite])) > 500",
+        "CALCULATE(COUNTROWS(FILTER(Ventes, Ventes[Quantite] > 2))) = 1",
+        "[CA] > 40 * CALCULATE(SELECTEDVALUE(Produit[Prix]))",
+        "DATEDIFF(Ventes[Date], Ventes[Livraison], DAY) > 3",
+        "MOD(Ventes[ClientKey], ABS(Ventes[Quantite]) + 2) = 1",
+    ] {
+        // (the rows kept as a filter, counted, and iterated)
+        for m in [
+            "CALCULATE([CA], $)",
+            "COUNTROWS($)",
+            "SUMX($, Ventes[Quantite] * Ventes[Poids])",
+        ] {
+            let m = m.replace('$', &format!("FILTER(Ventes, {test})"));
+            let q =
+                format!("EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", {m}) ORDER BY Magasin[Region]");
+            let mut counts = (0, 0);
+            if let Some(d) = differs(&mut s, &q, &mut counts) {
+                wrong.push(d);
+            } else if counts != (1, 1) {
+                wrong.push(format!("{q}\n  (answered, by the path) {counts:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The rows each cell keeps by a value of its own are found for every cell in one pass, when what is
+/// evaluated over them reads these rows alone; the others are the evaluator's, cell by cell.
+#[test]
+fn a_condition_with_a_value_of_each_cell_is_one_pass() {
+    let sp = Spec {
+        rows: 400,
+        products: 9,
+        stores: 6,
+        customers: 30,
+        days: 520,
+        seg: 0,
+        both: false,
+        orphans: true,
+        blanks: true,
+    };
+    let mut s = model(&sp, 12);
+    let above = "FILTER(Ventes, Ventes[Montant] > AVERAGE(Ventes[Montant]))";
+    let taken = [
+        "CALCULATE([CA], #)",
+        "CALCULATE(DIVIDE([CA], [Qte]) + COUNTROWS(Ventes), #)",
+        "COUNTROWS(#)",
+        "SUMX(#, Ventes[Quantite] * Ventes[Montant])",
+        "VAR a = DIVIDE([CA], [Qte]) VAR b = a * 2 RETURN CALCULATE([CA], FILTER(Ventes, Ventes[Montant] > b))",
+        "VAR q = MAX(Ventes[Quantite]) RETURN CALCULATE(DISTINCTCOUNT(Ventes[ClientKey]), \
+         FILTER(FILTER(Ventes, Ventes[Montant] > 100), VAR m = q - 1 RETURN Ventes[Quantite] >= m))",
+        "CALCULATE([CA], FILTER(Ventes, Ventes[Quantite] * Ventes[Montant] > 2 * MAX(Ventes[Montant])))",
+        // (a value that is another context in each cell)
+        "VAR a = CALCULATE([CA], FILTER(ALL(Ventes[Quantite]), Ventes[Quantite] <= MAX(Ventes[Quantite]))) \
+         RETURN CALCULATE([Qte], FILTER(Ventes, Ventes[Montant] * 9 > a))",
+    ];
+    let left = [
+        // the filter argument shows other rows of `Produit`, and removes the cell's own filter
+        "CALCULATE([CA] + COUNTROWS(Produit), #)",
+        "CALCULATE(CALCULATE([CA], ALL(Magasin), ALL(Calendrier)), #)",
+        // a measure of the row, and a variable of cells that share rows
+        "CALCULATE([CA], FILTER(Ventes, [CA] > AVERAGE(Ventes[Montant])))",
+        "VAR a = [CA] RETURN CALCULATE(CALCULATE([CA], FILTER(Ventes, Ventes[Montant] * 9 > a)), \
+         ALL(Magasin), ALL(Calendrier), ALL(Ventes[Quantite]))",
+        // a variable of the row of a table iterated
+        "SUMX(VALUES(Ventes[ClientKey]), VAR c = Ventes[ClientKey] \
+         RETURN CALCULATE([CA], FILTER(Ventes, Ventes[Quantite] > MOD(c, 3))))",
+        "SUMX(VALUES(Ventes[ClientKey]), VAR c = [Qte] RETURN CALCULATE([CA], FILTER(Ventes, Ventes[Quantite] * 2 > c)))",
+    ];
+    let mut wrong = Vec::new();
+    for by in [
+        "Magasin[Region]",
+        "Calendrier[Mois], Magasin[Region]",
+        "Ventes[Quantite]",
+    ] {
+        let shapes = taken.iter().map(|m| (m, true));
+        for (m, take) in shapes.chain(left.iter().map(|m| (m, false))) {
+            let m = m.replace('#', above);
+            let q = format!("EVALUATE SUMMARIZECOLUMNS({by}, \"v\", {m}) ORDER BY {by}");
+            let want = evaluate(&mut s, &q, false);
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            let before = cell_rows_hits();
+            let got = evaluate(&mut s, &q, true);
+            let hit = cell_rows_hits() > before;
+            let equal = matches!((&want, &got), (Ok(a), Ok(b)) if same(a, b));
+            if !equal || hit != take {
+                wrong.push(format!("{q}\n  taken {hit}\n  {want:?}\n  {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A value each of whose measures reads two others is looked at once per measure, not once per path to it: over the
+/// rows a value of the cell keeps, forty levels never ended.
+#[test]
+fn nested_measures_over_the_rows_a_cell_keeps_are_looked_at_once() {
+    let sp = Spec {
+        rows: 400,
+        products: 9,
+        stores: 6,
+        customers: 30,
+        days: 520,
+        seg: 0,
+        both: false,
+        orphans: true,
+        blanks: true,
+    };
+    let mut s = model(&sp, 12);
+    let mut define =
+        "DEFINE MEASURE Ventes[N0] = SUM(Ventes[Quantite]) MEASURE Ventes[N1] = COUNTROWS(Ventes)"
+            .to_string();
+    for i in 2..=40 {
+        define += &format!(" MEASURE Ventes[N{i}] = [N{}] - [N{}] + 1", i - 1, i - 2);
+    }
+    let q = format!(
+        "{define} EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", CALCULATE([N40], \
+         FILTER(Ventes, Ventes[Montant] > AVERAGE(Ventes[Montant])))) ORDER BY Magasin[Region]"
+    );
+    let want = evaluate(&mut s, &q, false);
+    assert!(want.is_ok(), "{want:?}");
+    let got = evaluate(&mut s, &q, true);
+    assert!(
+        same(want.as_ref().unwrap(), got.as_ref().unwrap()),
+        "{want:?}\n{got:?}"
+    );
 }

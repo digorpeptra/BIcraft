@@ -1,0 +1,1 @@
+{"ResultSet":{"Rows":[{"Data":[{"VarCharValue":"id"},{"VarCharValue":"at"}]},{"Data":[{"VarCharValue":"-12.50"},{"VarCharValue":"2026-12-16 10:20:30.123"}]},{"Data":[{},{"VarCharValue":"NaN"}]}],"ResultSetMetadata":{"ColumnInfo":[{"Name":"id","Type":"decimal","Precision":10,"Scale":2},{"Name":"at","Type":"timestamp"}]}},"NextToken":"t"}

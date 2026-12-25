@@ -1,0 +1,296 @@
+{
+ "name": "parts",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Part",
+    "columns": [
+     {
+      "name": "Part",
+      "dataType": "string",
+      "sourceColumn": "Part"
+     },
+     {
+      "name": "Parent",
+      "dataType": "string",
+      "sourceColumn": "Parent"
+     },
+     {
+      "name": "Name",
+      "dataType": "string",
+      "sourceColumn": "Name"
+     },
+     {
+      "name": "Quantity",
+      "dataType": "double",
+      "sourceColumn": "Quantity"
+     },
+     {
+      "name": "Unit Cost",
+      "dataType": "double",
+      "sourceColumn": "Unit Cost"
+     },
+     {
+      "name": "Kind",
+      "dataType": "string",
+      "sourceColumn": "Kind"
+     },
+     {
+      "name": "Supplier",
+      "dataType": "string",
+      "sourceColumn": "Supplier"
+     },
+     {
+      "type": "calculated",
+      "name": "Path",
+      "dataType": "string",
+      "expression": "PATH(Part[Part], Part[Parent])"
+     },
+     {
+      "type": "calculated",
+      "name": "Depth",
+      "dataType": "int64",
+      "expression": "PATHLENGTH(Part[Path])"
+     },
+     {
+      "type": "calculated",
+      "name": "Level 1",
+      "dataType": "string",
+      "expression": "LOOKUPVALUE(Part[Name], Part[Part], PATHITEM(Part[Path], 1))"
+     },
+     {
+      "type": "calculated",
+      "name": "Level 2",
+      "dataType": "string",
+      "expression": "LOOKUPVALUE(Part[Name], Part[Part], PATHITEM(Part[Path], 2))"
+     },
+     {
+      "type": "calculated",
+      "name": "Level 3",
+      "dataType": "string",
+      "expression": "LOOKUPVALUE(Part[Name], Part[Part], PATHITEM(Part[Path], 3))"
+     },
+     {
+      "type": "calculated",
+      "name": "Quantity in Machine",
+      "dataType": "double",
+      "expression": "PRODUCTX(GENERATESERIES(1, Part[Depth]),\n              LOOKUPVALUE(Part[Quantity], Part[Part], PATHITEM(Part[Path], [Value])))"
+     },
+     {
+      "type": "calculated",
+      "name": "Is Leaf",
+      "dataType": "boolean",
+      "expression": "VAR Me = Part[Part] RETURN ISEMPTY(FILTER(ALL(Part), Part[Parent] = Me))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Part",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"parts.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Part\", Text.Trim, type text}, {\"Parent\", Text.Trim, type text}, {\"Name\", Text.Trim, type text}, {\"Kind\", Text.Trim, type text}, {\"Supplier\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Part\", \"Parent\", \"Name\", \"Kind\", \"Supplier\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Part\", type text}, {\"Parent\", type text}, {\"Name\", type text}, {\"Quantity\", type number}, {\"Unit Cost\", type number}, {\"Kind\", type text}, {\"Supplier\", type text}}, \"en-US\"),\n    #\"Known Parents\" = let Known = List.Buffer(#\"Changed Type\"[Part]) in Table.TransformColumns(#\"Changed Type\", {{\"Parent\", each if List.Contains(Known, _) then _ else null, type text}})\nin\n    #\"Known Parents\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Usage",
+    "columns": [
+     {
+      "name": "Use",
+      "dataType": "int64",
+      "sourceColumn": "Use"
+     },
+     {
+      "name": "Work Order",
+      "dataType": "string",
+      "sourceColumn": "Work Order"
+     },
+     {
+      "name": "Part",
+      "dataType": "string",
+      "sourceColumn": "Part"
+     },
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Quantity",
+      "dataType": "int64",
+      "sourceColumn": "Quantity"
+     },
+     {
+      "name": "Scrapped",
+      "dataType": "int64",
+      "sourceColumn": "Scrapped"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Usage",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"uses.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Work Order\", Text.Trim, type text}, {\"Part\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Work Order\", \"Part\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Use\", Int64.Type}, {\"Work Order\", type text}, {\"Part\", type text}, {\"Day\", type date}, {\"Quantity\", Int64.Type}, {\"Scrapped\", Int64.Type}}, \"en-US\"),\n    #\"No Use Twice\" = Table.Distinct(#\"Changed Type\", {\"Use\"})\nin\n    #\"No Use Twice\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Quantity Used",
+      "expression": "SUM(Usage[Quantity])"
+     },
+     {
+      "name": "Value Used",
+      "expression": "SUMX(Usage, Usage[Quantity] * RELATED(Part[Unit Cost]))"
+     },
+     {
+      "name": "Parts Listed",
+      "expression": "COUNTROWS(Part)"
+     },
+     {
+      "name": "Parts Bought",
+      "expression": "CALCULATE(COUNTROWS(Part), Part[Is Leaf] = TRUE())"
+     },
+     {
+      "name": "Deepest Level",
+      "expression": "MAX(Part[Depth])"
+     },
+     {
+      "name": "Rolled-Up Cost",
+      "expression": "SUMX(FILTER(Part, Part[Is Leaf]), Part[Unit Cost] * Part[Quantity in Machine])"
+     },
+     {
+      "name": "Scrap Rate",
+      "expression": "DIVIDE(SUM(Usage[Scrapped]), SUM(Usage[Quantity]))"
+     },
+     {
+      "name": "Parts Never Used",
+      "expression": "COUNTROWS(FILTER(Part, Part[Kind] = \"Buy\" && ISEMPTY(RELATEDTABLE(Usage))))"
+     },
+     {
+      "name": "Class A Parts",
+      "expression": "VAR Parts = ADDCOLUMNS(FILTER(ALLSELECTED(Part[Part]), [Value Used] > 0), \"@Value\", [Value Used]) VAR Whole = SUMX(Parts, [@Value]) VAR Mine = VALUES(Part[Part]) RETURN COUNTROWS(FILTER(Parts, VAR V = [@Value] RETURN SUMX(FILTER(Parts, [@Value] >= V), [@Value]) <= 0.8 * Whole && Part[Part] IN Mine))"
+     },
+     {
+      "name": "Share of Machine",
+      "expression": "DIVIDE([Value Used], CALCULATE([Value Used], REMOVEFILTERS(Part[Level 2])))"
+     },
+     {
+      "name": "Parts per Order",
+      "expression": "AVERAGEX(VALUES(Usage[Work Order]), CALCULATE(DISTINCTCOUNT(Usage[Part])))"
+     },
+     {
+      "name": "Value Down to Its Level",
+      "expression": "VAR Browsed = ISINSCOPE(Part[Level 1]) + ISINSCOPE(Part[Level 2]) + ISINSCOPE(Part[Level 3]) RETURN IF(MAX(Part[Depth]) >= Browsed, [Value Used])"
+     },
+     {
+      "name": "Last Use",
+      "expression": "MAX(Usage[Day])"
+     },
+     {
+      "name": "Growth of Use",
+      "expression": "VAR Prior = CALCULATE([Quantity Used], DATEADD('Date'[Date], -1, YEAR)) RETURN IF(NOT ISBLANK([Quantity Used]), DIVIDE([Quantity Used] - Prior, Prior))"
+     },
+     {
+      "name": "Machines Served",
+      "expression": "CALCULATE(DISTINCTCOUNT(Part[Level 1]), NOT ISBLANK(Part[Level 1]))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Usage_Day",
+    "fromTable": "Usage",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Usage_Part",
+    "fromTable": "Usage",
+    "fromColumn": "Part",
+    "toTable": "Part",
+    "toColumn": "Part"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

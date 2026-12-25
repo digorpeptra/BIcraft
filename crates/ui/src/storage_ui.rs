@@ -193,7 +193,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -40.0))
         .show(ctx, |ui| {
             let t = Tokens::get(ui.ctx());
-            ui.set_width(440.0);
+            widgets::dialog_width(ui, 440.0);
             widgets::dialog_body(ui, "bicraft-storage-mode-body", |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());

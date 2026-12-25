@@ -86,6 +86,41 @@ impl SourceRequest {
     }
 }
 
+/// Most requests a [`RequestLog`] keeps.
+const MAX_LOGGED: usize = 1_000;
+
+/// Where evaluations record the requests they send to their sources
+/// ([`crate::SourceOptions::requests`]), beside giving their rows: unlike [`diagnose`], it changes
+/// nothing in how the query is evaluated. Clones share the same record.
+#[derive(Debug, Clone, Default)]
+pub struct RequestLog(std::sync::Arc<std::sync::Mutex<(Vec<SourceRequest>, usize)>>);
+
+impl PartialEq for RequestLog {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl RequestLog {
+    fn with<R>(&self, f: impl FnOnce(&mut (Vec<SourceRequest>, usize)) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    pub(crate) fn push(&self, r: SourceRequest) {
+        self.with(|(list, total)| {
+            *total = total.saturating_add(1);
+            if list.len() < MAX_LOGGED {
+                list.push(r);
+            }
+        });
+    }
+
+    /// The requests recorded, in order (the first [`MAX_LOGGED`]), and how many there were.
+    pub fn take(&self) -> (Vec<SourceRequest>, usize) {
+        self.with(std::mem::take)
+    }
+}
+
 fn checked(expression: &str, opts: &SourceOptions) -> Result<(), Error> {
     opts.limits.check_bytes(expression.len(), "M expression")?;
     for (name, e) in &opts.shared {
@@ -100,7 +135,7 @@ fn error(f: Flow) -> Error {
         Flow::Fatal(e) => e,
         Flow::Err(e) => Error::Evaluation {
             reason: e.reason.clone(),
-            message: e.message.clone(),
+            message: e.told(),
         },
     }
 }
@@ -165,11 +200,13 @@ pub fn diagnose_chunks(
 ) -> Result<ChunkedDiagnosis, Error> {
     checked(expression, opts)?;
     let opts = opts.clone();
+    let until = bicraft_env::deadline::until();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(super::EVAL_STACK)
             .spawn_scoped(scope, move || {
+                let _until = bicraft_env::deadline::set(until);
                 let (main, shared) = parsed(expression, &opts)?;
                 let mut interp = Interp::new(&opts, shared);
                 interp.requests = Some(Vec::new());

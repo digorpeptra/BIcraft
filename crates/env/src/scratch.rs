@@ -134,10 +134,6 @@ fn remove_left(base: &Path, kind: &str, now: SystemTime) {
 }
 
 #[cfg(test)]
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -169,7 +165,7 @@ mod tests {
 
     #[test]
     fn only_old_folders_of_the_same_kind_are_removed() {
-        let base = tempdir::TempDir::new("env-left");
+        let base = crate::tempdir::TempDir::new("env-left");
         let dirs = [
             "bicraft-script-12-345-6",
             "bicraft-script-12-345",

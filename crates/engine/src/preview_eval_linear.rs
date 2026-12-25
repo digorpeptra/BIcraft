@@ -17,12 +17,15 @@
 //! - every row's value, and every value on the way to it, stays below 2^52 units, so the
 //!   evaluator's doubles and Currency units hold it exactly and no row overflows; the sums of
 //!   Currency are exact integers there too, and those of whole numbers stay below 2^52 as a
-//!   whole. A total too large for Currency is the same error;
+//!   whole. A total too large for Currency is the same error. Where every term is a whole number by its
+//!   type, the evaluator goes on in whole numbers past what a double holds: the rows' values only have to
+//!   fit 64 bits;
 //! - a product is blank when a factor is, a sum when both sides are, so a row has a value when
 //!   one of its terms does, and a blank term adds nothing;
 //! - a row's value is Currency when one of its Currency terms has a value. Rows of both types in
 //!   one cell are added as doubles by the evaluator: a cell is given only when a Currency term
-//!   has a value in every row, or no whole-number term has one.
+//!   has a value in every row, or no whole-number term has one. A Currency term beside a decimal
+//!   constant (`T[a] + 2.0`) makes a decimal number: left to the general path.
 //!
 //! An average (or a count) needs the number of rows with a value: known when a term has one in
 //! every row of the cell, or when one term alone has any. Anything else gives `None`, and the
@@ -33,13 +36,14 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::DataType;
 use bicraft_scan as scan;
 
 use super::super::Bind;
-use super::iterx::{Fused, KPart, Kept, MAX_CELLS, decode, hit, off};
+use super::super::currency::Kind;
+use super::iterx::{Fused, KPart, Kept, MAX_CELLS, hit, off};
 use super::{
-    Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, Fail, MAX_ENTRY_BYTES, PredSet, Scope, TabId, V, folds,
-    rel_key, trace,
+    Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, Fail, PredSet, Scope, TabId, V, folds, rel_key, trace,
 };
 
 /// Most terms of an expression.
@@ -63,6 +67,8 @@ const UNITS: u16 = 10_000;
 struct Factor {
     col: ColId,
     vals: Arc<Vec<Option<i64>>>,
+    /// The largest magnitude of `vals`.
+    largest: u64,
     part: KPart,
     card: usize,
     /// A column of the scanned table (not a `RELATED` one).
@@ -78,6 +84,11 @@ pub(super) struct Term {
     size: u128,
     /// One of its factors is Currency.
     cur: bool,
+    /// Its value is a decimal number, whatever it holds: a constant (`2.0`) or a column is, and no factor is
+    /// Currency (Currency × decimal is Currency).
+    real: bool,
+    /// Its constants and columns are whole numbers by their types.
+    whole: bool,
     factors: Vec<Factor>,
 }
 
@@ -94,6 +105,8 @@ impl Term {
             coef,
             size: u128::from(coef.unsigned_abs().max(1)),
             cur,
+            real: false,
+            whole: false,
             factors: Vec::new(),
         }
     }
@@ -107,6 +120,8 @@ impl Term {
             coef: self.coef.checked_mul(other.coef)?,
             size: self.size.saturating_mul(other.size),
             cur: self.cur || other.cur,
+            real: (self.real || other.real) && !self.cur && !other.cur,
+            whole: self.whole && other.whole,
             factors: self.factors.iter().chain(&other.factors).cloned().collect(),
         })
     }
@@ -118,10 +133,9 @@ impl Term {
 
     /// The largest magnitude of its value in a row, or on the way to it.
     fn largest(&self) -> u128 {
-        self.factors.iter().fold(self.size, |b, x| {
-            let m = x.vals.iter().flatten().map(|v| v.unsigned_abs()).max();
-            b.saturating_mul(u128::from(m.unwrap_or(0).max(1)))
-        })
+        self.factors
+            .iter()
+            .fold(self.size, |b, x| b.saturating_mul(u128::from(x.largest.max(1))))
     }
 
     fn key(&self) -> TermKey {
@@ -133,10 +147,14 @@ impl Term {
 /// notes).
 fn exact(terms: &[Term], n: usize) -> bool {
     let cur = terms.iter().any(|x| x.cur);
+    let whole = terms.iter().all(|x| x.whole);
     let row = terms.iter().fold(0u128, |sum, x| {
         let units = if cur && !x.cur { u128::from(UNITS) } else { 1 };
         sum.saturating_add(x.largest().saturating_mul(units))
     });
+    if whole {
+        return row < i64::MAX.unsigned_abs().into();
+    }
     let bound = if cur { row } else { row.saturating_mul(n as u128) };
     bound < EXACT
 }
@@ -171,7 +189,14 @@ impl Engine<'_, '_> {
         }
         let d = depth.saturating_add(1);
         match e {
-            Expr::Number { .. } | Expr::Name { .. } => Ok(constant(e, s).map(|x| vec![x])),
+            Expr::Number { .. } | Expr::Name { .. } => Ok(constant(e, s).map(|x| {
+                let kind = self.kind_in(e, (s.rc, Some(s.fc)), s.env);
+                vec![Term {
+                    real: !x.cur && kind == Some(Kind::Real),
+                    whole: !x.cur && kind == Some(Kind::Int),
+                    ..x
+                }]
+            })),
             Expr::Unary { op, operand, .. } if op == "-" || op == "+" => {
                 let terms = self.linear_terms(operand, t, s, fc, d)?;
                 Ok(match terms {
@@ -201,7 +226,9 @@ impl Engine<'_, '_> {
                         Some(a)
                     }
                 };
-                Ok(terms.filter(|v| v.len() <= MAX_TERMS))
+                // (a Currency and a decimal number make a decimal number: not a sum of Currency)
+                let decimal = |v: &[Term]| v.iter().any(|x| x.cur) && v.iter().any(|x| x.real);
+                Ok(terms.filter(|v| v.len() <= MAX_TERMS && !decimal(v)))
             }
             _ => Ok(self.column_term(e, t, s, fc)?.map(|x| vec![x])),
         }
@@ -254,20 +281,39 @@ impl Engine<'_, '_> {
         };
         let d = self.col(col)?;
         let (_, all_cur, all_int) = d.kinds();
+        // (a column of blanks: its type is the model's)
+        if all_cur && all_int && !matches!(self.col_type(col), None | Some(DataType::Int64)) {
+            return Ok(None);
+        }
         let cur = all_cur && !all_int;
         let vals = if cur {
             self.cur_codes(&d)
         } else if all_int {
-            self.int_codes(col, &d)?
+            match self.int_codes(col, &d)? {
+                None => Some(self.whole_codes(&d)?),
+                v => v,
+            }
         } else {
             None
         };
+        // (one whose rows are blank here has no value to say so)
+        let ty = self.col_type(col);
+        let real = !cur && ty == Some(DataType::Double);
+        let whole = !cur && ty == Some(DataType::Int64);
+        let largest = |vals: &[Option<i64>]| vals.iter().flatten().map(|v| v.unsigned_abs()).max();
         Ok(vals.map(|vals| Term {
             coef: 1,
             size: 1,
             cur,
+            real,
+            whole,
             factors: vec![Factor {
                 col,
+                largest: *d
+                    .derived
+                    .get()
+                    .largest
+                    .get_or_init(|| largest(&vals).unwrap_or(0)),
                 vals,
                 part,
                 card: d.values.len(),
@@ -304,21 +350,17 @@ impl Engine<'_, '_> {
             },
         };
         let (mut keys, mut base) = self.split_filters(s.fc, t, 0)?;
+        let n = self.rows(t)?;
         let cells = loop {
             let cells: Vec<KPart> = keys.iter().map(|(g, _, l, _)| (*g, Arc::clone(l))).collect();
-            if folds(&keys) && self.terms_fit(&terms, t, s.fc, &cells)? {
+            if folds(&keys, 1, n) && self.terms_fit(&terms, t, s.fc, &cells)? {
                 break cells;
             }
             if !self.drop_largest(&mut keys, &mut base) {
                 return Ok(None);
             }
         };
-        let rows = Kept {
-            t,
-            n: self.rows(t)?,
-            base,
-            keep,
-        };
+        let rows = Kept { t, n, base, keep };
         let Some(e) = self.terms_entry(agg, &terms, &rows, s.fc, &cells)? else {
             return Ok(None);
         };
@@ -330,9 +372,27 @@ impl Engine<'_, '_> {
         self.fold(agg, c, &d, &e, &groups).map(Some)
     }
 
+    /// Whether no term's scan has more groups than there are rows: past it, most rows meet a group of
+    /// their own, and reading them by blocks costs less.
+    pub(super) fn terms_are_few(
+        &mut self,
+        terms: &[Term],
+        rows: &Kept,
+        fc: &FCtx,
+        cells: &[KPart],
+    ) -> Result<bool, Fail> {
+        for x in terms {
+            let groups = self.term_key(x, rows.t, fc, cells)?.and_then(|(_, f)| f.groups());
+            if groups.is_none_or(|g| g > rows.n) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether the cells and every term's groups are few enough to share.
     fn terms_fit(&mut self, terms: &[Term], t: TabId, fc: &FCtx, cells: &[KPart]) -> Result<bool, Fail> {
-        if cell_count(cells).is_none() {
+        if cell_count(cells, 0).is_none() {
             return Ok(false);
         }
         for x in terms {
@@ -358,7 +418,7 @@ impl Engine<'_, '_> {
         fc: &FCtx,
         cells: &[KPart],
     ) -> Result<Option<Arc<Entry>>, Fail> {
-        let Some(col) = self.value_cols(rows.t).first().copied() else {
+        let Some(col) = self.counted_col(rows.t) else {
             return Ok(None);
         };
         let mut base = Vec::with_capacity(rows.base.len().saturating_add(1));
@@ -385,7 +445,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         if !self.tracing() {
-            return self.cached_entry(key, |eng| eng.terms_scan(agg, terms, rows, fc, cells));
+            return self.cached_entry(key, cells, |eng, _| eng.terms_scan(agg, terms, rows, fc, cells));
         }
         let mut cols: Vec<ColId> = Vec::new();
         for c in terms.iter().flat_map(|x| &x.factors).map(|x| x.col) {
@@ -394,9 +454,9 @@ impl Engine<'_, '_> {
             }
         }
         self.trace_begin(trace::Kind::Terms, rows.t, &cols, &key.groups, &rows.filters());
-        let r = self.cached_entry(key, |eng| eng.terms_scan(agg, terms, rows, fc, cells));
+        let r = self.cached_entry(key, cells, |eng, _| eng.terms_scan(agg, terms, rows, fc, cells));
         let returned = match &r {
-            Ok(Some(_)) => cell_count(cells),
+            Ok(Some(_)) => cell_count(cells, rows.n),
             _ => None,
         };
         self.trace_end(returned.is_some(), returned);
@@ -411,7 +471,7 @@ impl Engine<'_, '_> {
         fc: &FCtx,
         cells: &[KPart],
     ) -> Result<Option<Entry>, Fail> {
-        let Some(n) = cell_count(cells).filter(|_| exact(terms, rows.n)) else {
+        let Some(n) = cell_count(cells, rows.n).filter(|_| exact(terms, rows.n)) else {
             return Ok(None);
         };
         let held = terms.len().saturating_add(2);
@@ -463,11 +523,12 @@ impl Engine<'_, '_> {
         }
         let acc = match (count, cur) {
             (true, _) => Acc::Rows(counts),
-            (_, true) => Acc::Cur { sums, counts },
-            _ => Acc::Int { sums, counts },
+            (_, true) => Acc::Cur(scan::Sums::new(sums, counts)),
+            _ => Acc::Int(scan::Sums::new(sums, counts)),
         };
         Ok(Some(Entry {
             cards: cells.iter().map(|(_, l)| l.card).collect(),
+            by: None,
             acc,
         }))
     }
@@ -512,17 +573,11 @@ impl Engine<'_, '_> {
         let Some((summed, fused)) = self.term_key(x, t, fc, cells)? else {
             return Ok(None);
         };
-        if !fused
-            .groups()
-            .is_some_and(|g| g <= scan::MAX_GROUPS && g.saturating_mul(24) <= MAX_ENTRY_BYTES)
-        {
-            return Ok(None);
-        }
         let (agg, c) = match summed.and_then(|i| x.factors.get(i)) {
             Some(f) if count => (Agg::Count, f.col),
             Some(f) => (Agg::Sum, f.col),
-            None => match self.value_cols(t).first() {
-                Some(c) => (Agg::CountRows, *c),
+            None => match self.counted_col(t) {
+                Some(c) => (Agg::CountRows, c),
                 None => return Ok(None),
             },
         };
@@ -546,8 +601,8 @@ impl Engine<'_, '_> {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        let (of_group, counts): (Option<&Vec<i128>>, &[u64]) = match &entry.acc {
-            Acc::Cur { sums, counts } | Acc::Int { sums, counts } => (Some(sums), counts.as_slice()),
+        let (of_group, counts): (Option<&scan::Sums>, &[u64]) = match &entry.acc {
+            Acc::Cur(sums) | Acc::Int(sums) => (Some(sums), &[]),
             Acc::Rows(v) => (None, v.as_slice()),
             Acc::Blanks(b) => (None, b.nonblank.as_slice()),
             _ => return Ok(None),
@@ -555,7 +610,8 @@ impl Engine<'_, '_> {
         if agg == Agg::Sum && of_group.is_none() {
             return Ok(None);
         }
-        self.tick(counts.len())?;
+        let held = of_group.map_or(counts.len(), scan::Sums::len);
+        self.tick(held)?;
         let keyed: Vec<&Factor> = x
             .factors
             .iter()
@@ -565,12 +621,18 @@ impl Engine<'_, '_> {
             .collect();
         let mut sums = vec![0i128; n];
         let mut with_value = vec![0u64; n];
-        let mut codes = vec![0u32; entry.cards.len()];
-        for (g, k) in counts.iter().enumerate() {
-            if *k == 0 {
+        let mut codes = vec![0u32; entry.columns()];
+        let mut w = super::numbered::Work::default();
+        for g in 0..held {
+            // (without a summed column, the rows)
+            let (sum, k) = of_group.map_or_else(
+                || counts.get(g).map_or((0, 0), |k| (i128::from(*k), *k)),
+                |s| s.get(g),
+            );
+            if k == 0 {
                 continue;
             }
-            decode(&entry.cards, g, &mut codes);
+            entry.codes(g, &mut w, &mut codes);
             // the constant times the keyed factors (a blank one: a blank product)
             let mut product = Some(i128::from(x.coef));
             for (i, f) in keyed.iter().enumerate() {
@@ -588,25 +650,21 @@ impl Engine<'_, '_> {
                 let code = fused.code(i, &codes) as usize;
                 cell = cell.saturating_mul(l.card.max(1)).saturating_add(code);
             }
-            let sum = match of_group {
-                Some(v) => v.get(g).copied().unwrap_or(0),
-                None => i128::from(*k),
-            };
             if let (Some(s), Some(r)) = (sums.get_mut(cell), with_value.get_mut(cell)) {
                 *s = s.saturating_add(sum.saturating_mul(product));
-                *r = r.saturating_add(*k);
+                *r = r.saturating_add(k);
             }
         }
         Ok(Some((sums, with_value)))
     }
 }
 
-/// The combinations of the codes of `cells`, when few enough.
-fn cell_count(cells: &[KPart]) -> Option<usize> {
+/// The combinations of the codes of `cells`, when few enough over a table of `rows` rows.
+fn cell_count(cells: &[KPart], rows: usize) -> Option<usize> {
     cells
         .iter()
         .try_fold(1usize, |a, (_, l)| a.checked_mul(l.card.max(1)))
-        .filter(|n| *n <= MAX_CELLS)
+        .filter(|n| *n <= MAX_CELLS.max(rows))
 }
 
 /// The term of a whole number, or of a variable holding one or a Currency value.
@@ -618,7 +676,7 @@ fn constant(e: &Expr, s: &Scope) -> Option<Term> {
         Expr::Name { name, .. } => {
             let lower = name.to_lowercase();
             match s.env.iter().rev().find(|(n, _)| *n == lower) {
-                Some((_, Bind::S(V::Num(x)) | Bind::C(V::Num(x)))) => whole(*x),
+                Some((_, Bind::S(V::Num(x)) | Bind::C(V::Num(x)) | Bind::D(V::Num(x)))) => whole(*x),
                 Some((_, Bind::S(V::Cur(x)) | Bind::C(V::Cur(x)))) => Some(Term::constant(*x, true)),
                 _ => None,
             }

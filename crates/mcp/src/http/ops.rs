@@ -58,22 +58,64 @@ impl Drop for Active<'_> {
     }
 }
 
+/// A tool call running now ([`State::running`]).
+pub(super) struct RunningCall {
+    flag: Arc<AtomicBool>,
+    /// A reader's query: whose it is (workspace, identity), and whether they stopped it.
+    query: Option<(String, String)>,
+    stopped: Arc<AtomicBool>,
+}
+
 /// A running tool call's cancel flag in [`State::running`]; removed on drop.
 pub(super) struct Running<'a> {
     state: &'a State,
     key: u64,
+    stopped: Arc<AtomicBool>,
 }
 
 impl<'a> Running<'a> {
     pub(super) fn register(state: &'a State, flag: Arc<AtomicBool>) -> Self {
+        Self::enter(state, flag, None)
+    }
+
+    /// A query of reader `who` on workspace `id`, which [`stop_queries`] finds.
+    pub(super) fn query(state: &'a State, flag: Arc<AtomicBool>, id: &str, who: &str) -> Self {
+        Self::enter(state, flag, Some((id.to_string(), who.to_string())))
+    }
+
+    fn enter(state: &'a State, flag: Arc<AtomicBool>, query: Option<(String, String)>) -> Self {
         let key = state.next_call.fetch_add(1, Ordering::SeqCst);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let call = RunningCall {
+            flag,
+            query,
+            stopped: Arc::clone(&stopped),
+        };
         state
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, flag);
-        Self { state, key }
+            .insert(key, call);
+        Self { state, key, stopped }
     }
+
+    /// Its caller stopped it ([`stop_queries`]): it is still told so.
+    pub(super) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// Stops the queries reader `who` runs on workspace `id` now, and nobody else's; says how many.
+pub(super) fn stop_queries(state: &State, id: &str, who: &str) -> usize {
+    let running = state.running.lock().unwrap_or_else(|e| e.into_inner());
+    running
+        .values()
+        .filter(|c| c.query.as_ref().is_some_and(|(w, i)| w == id && i == who))
+        .map(|c| {
+            c.stopped.store(true, Ordering::SeqCst);
+            c.flag.store(true, Ordering::SeqCst);
+        })
+        .count()
 }
 
 impl Drop for Running<'_> {
@@ -529,7 +571,7 @@ impl HttpServer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
-                .cloned()
+                .map(|c| Arc::clone(&c.flag))
                 .collect();
             for f in &flags {
                 f.store(true, Ordering::SeqCst);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::data::{Ctx, arr, clip, dataset, get, sk};
+use crate::data::{Ctx, Dataset, arr, clip, dataset, get, sk};
 use crate::fmt::fmt_cell;
 use crate::fonts::FontBook;
 
@@ -59,6 +59,24 @@ pub struct Window {
     pub data: Option<(usize, Arc<Value>)>,
 }
 
+/// The rows of `ds` as texts, at most `max` of them after the first `skip`. An image or a sparkline
+/// is an empty text.
+pub(crate) fn cells(ds: &Dataset, ctx: &Ctx<'_>, skip: usize, max: usize) -> Vec<Vec<String>> {
+    let cell = |x: &Value, r: usize, i: usize| match ds.cols.get(i) {
+        Some(c) if !c.image && c.spark.is_none() => {
+            clip(&fmt_cell(x, ds.cf(r, i).as_ref(), &ctx.loc, false), MAX_CELL)
+        }
+        _ => String::new(),
+    };
+    ds.rows
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .take(max)
+        .map(|(k, r)| r.iter().enumerate().map(|(i, x)| cell(x, k, i)).collect())
+        .collect()
+}
+
 /// The values of the visuals of page `page` of `snap` that have some, by visual name, at most
 /// `max_rows` rows each, from the first or from their `windows` (`culture` as `RenderOptions::culture`). An image column or a sparkline
 /// has a name and empty cells.
@@ -94,20 +112,7 @@ pub fn text_tables(
         if ds.fake || ds.cols.is_empty() {
             continue;
         }
-        let cell = |x: &Value, r: usize, i: usize| match ds.cols.get(i) {
-            Some(c) if !c.image && c.spark.is_none() => {
-                clip(&fmt_cell(x, ds.cf(r, i).as_ref(), &ctx.loc, false), MAX_CELL)
-            }
-            _ => String::new(),
-        };
-        let rows: Vec<Vec<String>> = ds
-            .rows
-            .iter()
-            .skip(skip.unwrap_or(usize::MAX))
-            .take(max_rows)
-            .enumerate()
-            .map(|(k, r)| r.iter().enumerate().map(|(i, x)| cell(x, k, i)).collect())
-            .collect();
+        let rows = cells(&ds, &ctx, skip.unwrap_or(usize::MAX), max_rows);
         out.insert(
             sk(v, "name").to_string(),
             TextTable {

@@ -7,11 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use bicraft_scan::lazy::{Lazy, SegCache, SegSource};
 use bicraft_scan::{Ids, Packed, SegData, Segment};
-use bicraft_vertipaq::{EncodingKind, parse_dictionary, parse_idfmeta};
+use bicraft_vertipaq::parse_idfmeta;
 
 use super::{
-    Backing, Codes, ColData, Derived, Miss, VertipaqStore, codes_of, first_seen_ids, parse_segment,
-    read_backing,
+    Backing, Codes, ColData, Derived, Miss, VertipaqStore, first_seen_ids, parse_segment, read_backing,
 };
 
 /// One segment's place in the backup: its `.idfmeta` entry, its primary block and its
@@ -85,11 +84,22 @@ impl VertipaqStore {
         cache: &Arc<SegCache>,
         limits: LazyLimits,
     ) -> Result<ColData, Miss> {
+        self.settled(self.lazy_column(table, column, cache, limits))
+    }
+
+    fn lazy_column(
+        &self,
+        table: &str,
+        column: &str,
+        cache: &Arc<SegCache>,
+        limits: LazyLimits,
+    ) -> Result<ColData, Miss> {
         let key = (table.to_lowercase(), column.to_lowercase());
-        let loc = self
-            .columns
-            .get(&key)
-            .ok_or_else(|| Miss::Unavailable(format!("no stored data for column '{table}'[{column}]")))?;
+        let loc = self.columns.get(&key).ok_or_else(|| {
+            Miss::Unavailable(format!(
+                "no stored data for column '{table}'[{column}]: refresh the table to load it"
+            ))
+        })?;
         let max_rows = u64::try_from(limits.max_rows).unwrap_or(u64::MAX);
         let mut places: Vec<SegPlace> = Vec::new();
         let mut rows_total = 0u64;
@@ -150,7 +160,17 @@ impl VertipaqStore {
         let mut placeholders: Vec<Segment> = Vec::with_capacity(n);
         let mut stats = Vec::with_capacity(n);
         let mut distinct: Vec<u32> = Vec::new();
-        let mut seen: Vec<u64> = Vec::new();
+        // (a segment of consecutive ids says the first and its rows)
+        let last = |s: &bicraft_vertipaq::SegmentMeta| {
+            let rows = u32::try_from(s.records).unwrap_or(u32::MAX);
+            s.stats.min_data_id.saturating_add(rows).max(s.stats.max_data_id)
+        };
+        let most = files.segs.iter().map(|(s, ..)| last(s)).max().unwrap_or(0);
+        let mut seen = bicraft_scan::IdSet::new(
+            most.min(super::MAX_DATA_ID),
+            usize::try_from(rows_total).unwrap_or(usize::MAX),
+        );
+        let mut fresh = Vec::new();
         let mut i = 0usize;
         while i < n {
             let mut j = i;
@@ -179,18 +199,8 @@ impl VertipaqStore {
                      segments' statistics)"
                 )));
             };
-            for id in ids {
-                let (w, bit) = (id as usize / 64, id % 64);
-                if seen.len() <= w {
-                    seen.resize(w.saturating_add(1), 0);
-                }
-                if let Some(x) = seen.get_mut(w)
-                    && *x & (1u64 << bit) == 0
-                {
-                    *x |= 1u64 << bit;
-                    distinct.push(id);
-                }
-            }
+            fresh.resize(fresh.len().max(ids.len()), 0);
+            seen.note_new(&ids, &mut fresh, &mut distinct);
             for (k, s) in segs.into_iter().enumerate() {
                 stats.push(Packed::segment_stats(&s));
                 placeholders.push(Segment {
@@ -204,32 +214,26 @@ impl VertipaqStore {
             i = j;
         }
         drop(seen);
-        let dictionary = match (loc.encoding.kind, &loc.dictionary) {
-            (EncodingKind::Hash, Some(r)) => {
-                Some(self.read(r, |b| parse_dictionary(b).map_err(|e| Miss::Error(e.to_string())))?)
-            }
-            _ => None,
-        };
-        let (values, lut, blank, affine) = codes_of(&distinct, dictionary.as_ref(), loc.encoding)?;
-        drop(dictionary);
+        let (values, lut, blank, affine) = self.codes(loc, distinct)?;
         let packed = Packed::new_lazy(placeholders, lut, stats, lazy)
             .ok_or_else(|| Miss::Error("a column reader failed".into()))?;
         Ok(ColData {
             codes: Codes::Packed {
-                packed,
+                packed: Box::new(packed),
                 plain: OnceLock::new(),
                 blank,
                 affine,
+                origin: Some(loc.id),
             },
             values,
             derived: Derived::default(),
         })
     }
 
-    /// Bytes of a column's dictionary file in the backup (0: none): a lower bound of what a column
-    /// read segment by segment keeps.
+    /// Bytes of the dictionary file read with a column (0: none, or its values are read when a query
+    /// needs them): a lower bound of what a column read segment by segment keeps.
     pub fn dictionary_file_bytes(&self, table: &str, column: &str) -> Option<usize> {
         let loc = self.columns.get(&(table.to_lowercase(), column.to_lowercase()))?;
-        Some(loc.dictionary.as_ref().map_or(0, Range::len))
+        Some(self.read_with(loc).map_or(0, Range::len))
     }
 }

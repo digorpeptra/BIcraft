@@ -6,7 +6,7 @@
 //! values Desktop would.
 //!
 //! The data root is never inferred: it is `None` (no file access) until a command is given
-//! `data_root` (`file.open`, `file.save`, `file.save_as`, `table.import`, `table.set_data`, or
+//! `data_root` (`file.open`, `file.save`, `file.save_as`, `table.import`, `table.set_data`, `model.refresh`, or
 //! `bicraft-cli view --data-root`).
 
 use std::collections::HashSet;
@@ -41,14 +41,7 @@ pub(crate) fn data_root_param(p: &Value) -> Result<Option<Option<PathBuf>>, Stri
 
 /// The parameters without `data_root` (for code that checks its own allowed keys).
 pub(crate) fn without_data_root(p: &Value) -> Value {
-    match p {
-        Value::Object(o) if o.contains_key("data_root") => {
-            let mut o = o.clone();
-            o.remove("data_root");
-            Value::Object(o)
-        }
-        other => other.clone(),
-    }
+    crate::params::without(p, "data_root")
 }
 
 /// The root a command uses: its own `data_root` when given, else the session's.
@@ -79,8 +72,7 @@ pub(crate) fn mentions(expr: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let quoted = format!("#\"{}\"", name.replace('"', "\"\""));
-    if expr.contains(&quoted) {
+    if expr.contains(&bicraft_mlang::quoted_identifier(name)) {
         return true;
     }
     if !name.chars().all(ident_char) {
@@ -121,17 +113,18 @@ pub(crate) fn shared_with_drafts(
     drafts: &[(String, String)],
 ) -> Vec<(String, String)> {
     let drafted = |n: &str| drafts.iter().any(|(d, _)| d.eq_ignore_ascii_case(n));
-    let mut candidates: Vec<(String, String)> = drafts
+    let mut candidates: Vec<(&str, &str)> = drafts
         .iter()
         .filter(|(n, _)| !n.eq_ignore_ascii_case(table))
-        .cloned()
+        .map(|(n, e)| (n.as_str(), e.as_str()))
         .collect();
     candidates.extend(
         m.expressions
             .iter()
             .filter(|e| (e.kind.is_empty() || e.kind.eq_ignore_ascii_case("m")) && !drafted(&e.name))
-            .map(|e| (e.name.clone(), e.expression.clone())),
+            .map(|e| (e.name.as_str(), e.expression.as_str())),
     );
+    let mut names: HashSet<&str> = candidates.iter().map(|(n, _)| *n).collect();
     // where the table's own query stands among the model's queries (`#sections` lists it there)
     let mut own_at = None;
     for t in &m.tables {
@@ -139,14 +132,15 @@ pub(crate) fn shared_with_drafts(
             own_at = Some(candidates.len());
             continue;
         }
-        if drafted(&t.name) || candidates.iter().any(|(n, _)| n == &t.name) {
+        if drafted(&t.name) || names.contains(t.name.as_str()) {
             continue;
         }
         if let [p] = t.partitions.as_slice()
             && p.source_type.eq_ignore_ascii_case("m")
             && let Some(e) = &p.expression
         {
-            candidates.push((t.name.clone(), e.clone()));
+            names.insert(&t.name);
+            candidates.push((&t.name, e));
         }
     }
     candidates.truncate(MAX_SHARED);
@@ -160,6 +154,7 @@ pub(crate) fn shared_with_drafts(
             }
         }
     }
+    let owned = |(n, e): (&str, &str)| (n.to_string(), e.to_string());
     // `#shared` and `#sections` reach any query by a name computed at run time (G108): every
     // query is given, the table's own one too (reading itself there is a cyclic reference), in
     // the model's order: the shared expressions, then the tables, as Power BI Desktop
@@ -172,15 +167,15 @@ pub(crate) fn shared_with_drafts(
     {
         if !table.is_empty() && !candidates.iter().any(|(n, _)| n.eq_ignore_ascii_case(table)) {
             let at = own_at.unwrap_or(candidates.len()).min(candidates.len());
-            candidates.insert(at, (table.to_string(), expr.to_string()));
+            candidates.insert(at, (table, expr));
         }
-        return candidates;
+        return candidates.into_iter().map(owned).collect();
     }
     candidates
         .into_iter()
         .enumerate()
         .filter(|(i, _)| used.contains(i))
-        .map(|(_, c)| c)
+        .map(|(_, c)| owned(c))
         .collect()
 }
 
@@ -207,6 +202,7 @@ pub(crate) fn source_options(
         // BI service, the machine's time zone in the desktop app and the CLI (crate::clock)
         clock_utc_ms: Some(now),
         clock_local_offset_minutes: Some(crate::clock::offset_at_serial_ms(now)),
+        local_zone: crate::clock::local_clock().zone(),
         stored_text: false,
         // the privacy firewall, with the user's levels; the file's option to ignore them only
         // once the user confirmed it
@@ -214,7 +210,21 @@ pub(crate) fn source_options(
         trace: None,
         reuse: None,
         cancel: None,
+        requests: None,
         by_rows: false,
+    }
+}
+
+/// What to add when the file a refused query reads has a Windows path and this machine has none:
+/// allowing it would not find it.
+fn moved_drive(text: &str) -> &'static str {
+    let mut chars = text.split_once("(\"").map_or("", |(_, p)| p).chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':');
+    if drive && !cfg!(windows) {
+        "; a Windows path is not found on this machine: sources.rebase {from, to} moves the queries to \
+         the folder the files are in now"
+    } else {
+        ""
     }
 }
 
@@ -224,7 +234,8 @@ pub(crate) fn describe(e: &bicraft_data::Error, root: Option<&Path>) -> String {
     if root.is_none() && text.contains("file access is disabled") {
         format!(
             "{text}; this query reads local files: pass `data_root` (the folder they are in, or a parent) \
-             to allow it"
+             to allow it (`--data-root DIR` on the command line){}",
+            moved_drive(&text)
         )
     } else {
         text

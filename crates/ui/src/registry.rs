@@ -14,6 +14,9 @@
 //! `Session::command_enabled` where the session runs (the desktop's engine, the server), and the
 //! UI adds the read-only role on top ([`enabled`]).
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use serde_json::Value;
 
 use crate::i18n::Lang;
@@ -206,6 +209,8 @@ pub struct Cmd {
     pub needs: &'static [Need],
     pub form: &'static [Param],
     pub effect: Effect,
+    /// The engine's sentence on what Undo does not take back ([`Cmd::undo_note`]).
+    pub not_undone: Option<&'static str>,
 }
 
 impl Cmd {
@@ -217,6 +222,49 @@ impl Cmd {
     /// The drawing of its icon (a generic one for a name the UI does not draw).
     pub fn icon(&self) -> Icon {
         Icon::from_name(self.icon).unwrap_or(Icon::More)
+    }
+
+    /// What to know before running it, when Undo does not take it back.
+    pub fn undo_note(&self, l: Lang) -> Option<&'static str> {
+        Some(match self.not_undone? {
+            "Undo does not bring back the document it replaces" => l.t(
+                "Undo does not bring back the document it replaces",
+                "Annuler ne ramène pas le document remplacé",
+            ),
+            "Undo does not take back the file it writes" => l.t(
+                "Undo does not take back the file it writes",
+                "Annuler ne défait pas le fichier écrit",
+            ),
+            "Undo does not bring back the rows it replaces" => l.t(
+                "Undo does not bring back the rows it replaces",
+                "Annuler ne ramène pas les lignes remplacées",
+            ),
+            "Undo does not bring back the rows it removes" => l.t(
+                "Undo does not bring back the rows it removes",
+                "Annuler ne ramène pas les lignes supprimées",
+            ),
+            "Undo takes back your own edits, not what the other program changed" => l.t(
+                "Undo takes back your own edits, not what the other program changed",
+                "Annuler revient sur vos propres modifications, pas sur celles de l'autre programme",
+            ),
+            "Undo does not bring back the recovery file it removes" => l.t(
+                "Undo does not bring back the recovery file it removes",
+                "Annuler ne ramène pas le fichier de récupération supprimé",
+            ),
+            "Undo takes back the edits it runs again, not this command" => l.t(
+                "Undo takes back the edits it runs again, not this command",
+                "Annuler défait les modifications rejouées, pas cette commande",
+            ),
+            "It sets the tabs' text: Undo does not take it back" => l.t(
+                "It sets the tabs' text: Undo does not take it back",
+                "Elle remplace le texte des onglets : Annuler ne le ramène pas",
+            ),
+            "It sets this session, not the file: Undo does not take it back" => l.t(
+                "It sets this session, not the file: Undo does not take it back",
+                "Elle règle cette session, pas le fichier : Annuler ne la défait pas",
+            ),
+            other => other,
+        })
     }
 
     /// Whether running it needs values the caller has not given: a required parameter missing
@@ -252,7 +300,7 @@ impl Cmd {
             .unwrap_or_else(|| self.text(l))
             .to_string();
         if let Some(k) = self.shortcut_for(browser) {
-            s.push_str(&format!(" ({})", crate::chord_label::label(k, os)));
+            s.push_str(&format!(" ({})", crate::chord_label::keys(k, l, os)));
         }
         if developer {
             s.push_str(&format!("\n{}", self.id));
@@ -260,6 +308,9 @@ impl Cmd {
         if let Err(why) = state {
             let why = reason_text(why, l);
             s.push_str(&format!("\n{} {why}", l.t("Unavailable:", "Indisponible :")));
+        }
+        if let Some(note) = self.undo_note(l) {
+            s.push_str(&format!("\n{note}"));
         }
         s
     }
@@ -272,7 +323,9 @@ pub const BROWSER_CHORDS: &[(&str, &str)] = &[("Ctrl+N", "Alt+N")];
 
 /// The command `id`.
 pub fn find(id: &str) -> Option<&'static Cmd> {
-    COMMANDS.iter().find(|c| c.id == id)
+    static BY_ID: LazyLock<HashMap<&str, &Cmd>> =
+        LazyLock::new(|| COMMANDS.iter().map(|c| (c.id, c)).collect());
+    BY_ID.get(id).copied()
 }
 
 /// The commands of ribbon tab `tab`, grouped in table order: (group, commands).
@@ -471,6 +524,7 @@ pub fn group_fr(group: &str) -> Option<&'static str> {
         "Transform" => "Transformer",
         "Data preview" => "Aperçu des données",
         "Step" => "Étape",
+        "Session" => "Session",
         "Step changes" => "Modifications de l'étape",
         "Dependencies" => "Dépendances",
         "Advanced" => "Avancé",
@@ -502,11 +556,12 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "template.list" => "Modèles de rapport",
         "template.new" => "Nouveau à partir d'un modèle",
         "file.inspect" => "Infos du fichier",
+        "file.take_changes" => "Intégrer les modifications",
         "file.convert" => "Convertir un fichier",
         "file.redact" => "Copie anonymisée",
         "model.document" => "Documenter le modèle",
         "report.render" => "Exporter en PNG",
-        "report.export_pdf" => "Exporter au format PDF",
+        "report.export_pdf" => "Exporter en PDF",
         "report.print" => "Imprimer",
         "visual.export_data" => "Exporter les données",
         "file.diff" => "Comparer des fichiers",
@@ -516,12 +571,13 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "file.open_in_desktop" => "Ouvrir dans Desktop",
         "source.navigate" => "Obtenir des données",
         "source.load" => "Charger les éléments du navigateur",
-        "source.credentials" => "Identifiants de la source de données",
+        "source.credentials" => "Informations d'identification de la source",
         "source.privacy" => "Niveau de confidentialité de la source",
         "source.firewall" => "Niveaux de confidentialité de ce fichier",
         "source.settings" => "Paramètres de source de données",
         "source.sign_in" => "Se connecter à une source de données",
         "source.sign_out" => "Se déconnecter d'une source de données",
+        "source.proxy" => "Proxy du réseau",
         "table.enter_data" => "Entrer des données",
         "table.entered_data" => "Modifier les données",
         "table.import" => "Importer une table",
@@ -531,6 +587,8 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "model.replace_dax" => "Rechercher et remplacer dans le DAX",
         "model.refresh" => "Actualiser",
         "model.refresh_schema" => "Actualiser le schéma",
+        "model.data_state" => "Données gardées",
+        "model.forget_data" => "Supprimer les données gardées",
         "edit.undo" => "Annuler",
         "edit.redo" => "Rétablir",
         "edit.history" => "Historique",
@@ -554,7 +612,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "report.check" => "Comparer à la spécification",
         "report.extract" => "Extraire la spécification",
         "page.add" => "Nouvelle page",
-        "page.arrange" => "Disposer les visuels",
+        "page.arrange" => "Organiser les visuels",
         "model.set" => "Propriétés du modèle",
         "relationship.list" => "Gérer les relations",
         "relationship.add" => "Nouvelle relation",
@@ -677,7 +735,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "visual.set_hidden" => "Afficher ou masquer",
         "visual.rename_group" => "Renommer le groupe",
         "visual.tab_order" => "Ordre de tabulation",
-        "visual.mobile" => "Placer sur la disposition téléphone",
+        "visual.mobile" => "Placer sur la disposition mobile",
         "visual.mobile_format" => "Mise en forme mobile",
         "visual.mobile_auto" => "Création automatique",
         "visual.mobile_remove_all" => "Tout retirer",
@@ -715,6 +773,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "image.add" => "Image",
         "image.set" => "Changer l'image",
         "shape_map.set_map" => "Ajouter un type de carte",
+        "shape_map.properties" => "Propriétés d'une carte",
         "button.add" => "Boutons",
         "shape.add" => "Formes",
         "icon.add" => "Icônes",
@@ -791,9 +850,10 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "table.rows" => "Lignes de la table",
         "query.preview" => "Aperçu de la requête",
         "query.profile" => "Profil de colonne",
-        "query.step_diff" => "Changements de l'étape",
+        "query.step_diff" => "Modifications de l'étape",
         "query.check" => "Vérifier la sortie de la requête (Power Query)",
         "query.expand_columns" => "Colonnes imbriquées à développer (Power Query)",
+        "query.detect_types" => "Détecter le type de données",
         "query.export_template" => "Exporter un modèle Power Query",
         "source.export_pbids" => "Exporter une source de données",
         "query.export" => "Exporter les résultats de la requête",
@@ -808,6 +868,11 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "query.extract_previous" => "Extraire les étapes précédentes",
         "query.convert_parameter" => "Convertir en paramètre",
         "query.create_function" => "Créer une fonction",
+        "query.functions" => "Appeler une fonction personnalisée",
+        "query.column_from_examples" => "Colonne à partir d'exemples",
+        "query.start_diagnostics" => "Démarrer les diagnostics",
+        "query.stop_diagnostics" => "Arrêter les diagnostics",
+        "query.diagnostics" => "Diagnostics enregistrés",
         "query.rename" => "Renommer la requête (brouillon)",
         "query.apply" => "Fermer et appliquer (Power Query)",
         "query_group.add" => "Nouveau groupe de requêtes",

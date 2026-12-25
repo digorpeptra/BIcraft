@@ -153,75 +153,73 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut select: Option<((String, String), bool)> = None;
 
     // The group name, the options and the buttons at the pane's foot.
-    egui::Panel::bottom("bicraft-sync-actions")
-        .frame(egui::Frame::NONE)
-        .show(ui, |ui| {
-            // above the field, which keeps its width in a language with a longer word
-            ui.label(l.t("Group", "Groupe"));
-            ui.horizontal(|ui| {
-                let group = ui.add(
-                    crate::text_box::TextEdit::singleline(&mut app.sync.group)
-                        .desired_width((ui.available_width() - 40.0).max(60.0))
-                        .hint_text(l.t("Group name", "Nom du groupe")),
-                );
-                group.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::TextInput,
-                        true,
-                        l.t("Sync group name", "Nom du groupe de synchronisation"),
-                    )
-                });
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut app.sync.field_changes, l.t("Fields", "Champs"))
-                    .on_hover_text(l.t(
-                        "Synchronize the slicers' fields",
-                        "Synchroniser les champs des segments",
-                    ));
-                ui.checkbox(&mut app.sync.filter_changes, l.t("Filters", "Filtres"))
-                    .on_hover_text(l.t(
-                        "Synchronize the slicers' selections",
-                        "Synchroniser les sélections des segments",
-                    ));
-            });
-            ui.horizontal_wrapped(|ui| {
-                let group = app.sync.group.trim().to_string();
-                let segments: Vec<Value> = selected
-                    .iter()
-                    .map(|(page, visual)| json!({"page": page, "visual": visual}))
-                    .collect();
-                let named = need(
-                    picked.clone(),
-                    !group.is_empty(),
-                    l.t("type a group name", "saisissez un nom de groupe"),
-                );
-                let r = widgets::small_button(
-                    ui,
-                    Icon::Link,
-                    l.t("Synchronize", "Synchroniser"),
-                    named.is_ok(),
-                    false,
-                );
-                if reason(r, l, &named).clicked() {
-                    act = Some((
-                        "slicer.set_sync",
-                        json!({"segments": segments, "group": group,
-                               "field_changes": app.sync.field_changes,
-                               "filter_changes": app.sync.filter_changes}),
-                    ));
-                }
-                let r = widgets::small_button(
-                    ui,
-                    Icon::Ungroup,
-                    l.t("Unsync", "Dissocier"),
-                    picked.is_ok(),
-                    false,
-                );
-                if reason(r, l, &picked).clicked() {
-                    act = Some(("slicer.set_sync", json!({"segments": segments, "group": null})));
-                }
+    widgets::pane_foot(ui, "bicraft-sync-actions", |ui| {
+        // above the field, which keeps its width in a language with a longer word
+        ui.label(l.t("Group", "Groupe"));
+        ui.horizontal(|ui| {
+            let group = ui.add(
+                crate::text_box::TextEdit::singleline(&mut app.sync.group)
+                    .desired_width((ui.available_width() - 40.0).max(60.0))
+                    .hint_text(l.t("Group name", "Nom du groupe")),
+            );
+            group.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::TextInput,
+                    true,
+                    l.t("Sync group name", "Nom du groupe de synchronisation"),
+                )
             });
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut app.sync.field_changes, l.t("Fields", "Champs"))
+                .on_hover_text(l.t(
+                    "Synchronize the slicers' fields",
+                    "Synchroniser les champs des segments",
+                ));
+            ui.checkbox(&mut app.sync.filter_changes, l.t("Filters", "Filtres"))
+                .on_hover_text(l.t(
+                    "Synchronize the slicers' selections",
+                    "Synchroniser les sélections des segments",
+                ));
+        });
+        ui.horizontal_wrapped(|ui| {
+            let group = app.sync.group.trim().to_string();
+            let segments: Vec<Value> = selected
+                .iter()
+                .map(|(page, visual)| json!({"page": page, "visual": visual}))
+                .collect();
+            let named = need(
+                picked.clone(),
+                !group.is_empty(),
+                l.t("type a group name", "saisissez un nom de groupe"),
+            );
+            let r = widgets::small_button(
+                ui,
+                Icon::Link,
+                l.t("Synchronize", "Synchroniser"),
+                named.is_ok(),
+                false,
+            );
+            if reason(r, l, &named).clicked() {
+                act = Some((
+                    "slicer.set_sync",
+                    json!({"segments": segments, "group": group,
+                               "field_changes": app.sync.field_changes,
+                               "filter_changes": app.sync.filter_changes}),
+                ));
+            }
+            let r = widgets::small_button(
+                ui,
+                Icon::Ungroup,
+                l.t("Unsync", "Dissocier"),
+                picked.is_ok(),
+                false,
+            );
+            if reason(r, l, &picked).clicked() {
+                act = Some(("slicer.set_sync", json!({"segments": segments, "group": null})));
+            }
+        });
+    });
 
     egui::ScrollArea::vertical()
         .id_salt("bicraft-sync-rows")

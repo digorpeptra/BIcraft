@@ -1,5 +1,6 @@
-//! Nested columns (groups, repeated fields) read as trees: the checkpoints of a Delta table's log
-//! (`docs/formats/parquet.md`, *Nested columns*). Only the leaves the caller selects are decoded.
+//! Nested columns (groups, repeated fields) read as trees: those of `Parquet.Document`'s files and of the
+//! checkpoints of a Delta table's log (`docs/formats/parquet.md`, *Nested columns*). Only the leaves the
+//! caller selects are decoded.
 //!
 //! Role: decode column
 //!
@@ -13,8 +14,8 @@ use std::sync::Arc;
 
 use crate::column::{self, Leaf};
 use crate::encoding::{self as enc, Cur};
-use crate::meta::{self, ChunkMeta, FileMeta, SchemaElement};
-use crate::{Budget, Caps, Error, Result, Source, Value, codec, footer, malformed};
+use crate::meta::{self, ChunkMeta, FileMeta, Logical, SchemaElement};
+use crate::{Budget, Caps, ColumnType, Error, Result, Source, Value, codec, footer, malformed};
 
 /// Deepest nesting of groups read.
 const MAX_DEPTH: usize = 32;
@@ -49,15 +50,64 @@ enum Shape {
     Group(Vec<Node>),
 }
 
-/// A field with at least one selected leaf.
+/// What a field holds, each time it occurs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Value(ColumnType),
+    Group,
+    /// A group annotated `LIST`: its one field repeats, an item each time.
+    List,
+    /// A group annotated `MAP`: its one field repeats, a key and a value each time.
+    Map,
+}
+
+/// A field with at least one selected leaf ([`Reader::fields`]).
 #[derive(Debug)]
-struct Node {
+pub struct Node {
     name: Arc<str>,
+    kind: Kind,
     /// The definition level from which the field is present.
     def: u32,
     /// A repeated field's own repetition level.
     repeated: Option<u32>,
     shape: Shape,
+}
+
+impl Node {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The selected fields of a group.
+    pub fn fields(&self) -> &[Node] {
+        match &self.shape {
+            Shape::Group(fields) => fields,
+            Shape::Leaf(_) => &[],
+        }
+    }
+
+    /// Whether the field repeats: its trees are [`Nested::List`]s.
+    pub fn is_repeated(&self) -> bool {
+        self.repeated.is_some()
+    }
+}
+
+/// What a group's annotation says it is: the logical type, else the converted one.
+fn group_kind(e: &SchemaElement, fields: &[Node]) -> Kind {
+    let kind = match (e.logical, e.converted) {
+        (Some(Logical::List), _) | (None, Some(3)) => Kind::List,
+        // `MAP_KEY_VALUE` too, which older writers put there
+        (Some(Logical::Map), _) | (None, Some(1 | 2)) => Kind::Map,
+        _ => Kind::Group,
+    };
+    match fields {
+        [only] if only.is_repeated() => kind,
+        _ => Kind::Group,
+    }
 }
 
 /// A selected leaf.
@@ -113,9 +163,10 @@ impl Schema<'_> {
             Some(2) => (def + 1, rep + 1),
             _ => (def, rep),
         };
-        let node = |shape| {
+        let node = |kind, shape| {
             Some(Node {
                 name: Arc::from(e.name.as_str()),
+                kind,
                 def,
                 repeated: (e.repetition == Some(2)).then_some(rep),
                 shape,
@@ -126,7 +177,7 @@ impl Schema<'_> {
             return Ok(if fields.is_empty() {
                 None
             } else {
-                node(Shape::Group(fields))
+                node(group_kind(e, &fields), Shape::Group(fields))
             });
         }
         let column = self.columns;
@@ -150,7 +201,7 @@ impl Schema<'_> {
             max_def: def,
             max_rep: rep,
         });
-        Ok(node(Shape::Leaf(self.leaves.len() - 1)))
+        Ok(node(Kind::Value(ty), Shape::Leaf(self.leaves.len() - 1)))
     }
 }
 
@@ -210,6 +261,11 @@ impl<S: Source> Reader<S> {
         })
     }
 
+    /// The selected columns, in schema order.
+    pub fn fields(&self) -> &[Node] {
+        &self.fields
+    }
+
     /// The number of row groups.
     pub fn groups(&self) -> usize {
         self.meta.row_groups.len()
@@ -217,18 +273,24 @@ impl<S: Source> Reader<S> {
 
     /// The rows of row group `i`, each a [`Nested::Group`] of the selected columns.
     pub fn read_group(&mut self, i: usize) -> Result<Vec<Nested>> {
+        self.read_first(i, usize::MAX)
+    }
+
+    /// The first `max` rows of row group `i`: of each column, only the pages they need are decoded.
+    pub fn read_first(&mut self, i: usize, max: usize) -> Result<Vec<Nested>> {
         let g = self
             .meta
             .row_groups
             .get(i)
             .ok_or_else(|| malformed("no such row group"))?;
         let rows = usize::try_from(g.num_rows).map_err(|_| malformed("a negative row count"))?;
-        if rows > self.caps.max_rows {
+        if rows.min(max) > self.caps.max_rows {
             return Err(Error::Limit(format!("more than {} rows", self.caps.max_rows)));
         }
         if self.leaves.is_empty() {
             return Ok(Vec::new());
         }
+        let whole = max >= rows;
         let mut columns: Vec<Vec<Entry>> = Vec::with_capacity(self.leaves.len());
         for s in &self.leaves {
             let named = |e| column::name_error(e, &s.leaf.name);
@@ -243,29 +305,33 @@ impl<S: Source> Reader<S> {
                     self.caps.max_chunk_bytes
                 )));
             }
+            let over = || Error::Limit(format!("more than {} cells", self.caps.max_cells));
             let n = u64::try_from(chunk.num_values).map_err(|_| malformed("a negative value count"))?;
-            self.entries = self
-                .entries
-                .checked_sub(n)
-                .ok_or_else(|| Error::Limit(format!("more than {} cells", self.caps.max_cells)))?;
+            if whole {
+                self.entries = self.entries.checked_sub(n).ok_or_else(over)?;
+            }
             let data = self
                 .src
                 .read_at(start, len)
                 .map_err(|_| named(malformed("a column chunk lies outside the file")))?;
-            columns.push(entries(&data, chunk, s, &self.caps, &mut self.budget).map_err(named)?);
+            let read = entries(&data, chunk, s, (&self.caps, max), &mut self.budget).map_err(named)?;
+            if !whole {
+                self.entries = self.entries.checked_sub(read.len() as u64).ok_or_else(over)?;
+            }
+            columns.push(read);
         }
         let mut walk = Walk {
             at: vec![0; columns.len()],
             columns,
         };
         let mut out = Vec::with_capacity(rows.min(walk.columns.first().map_or(0, Vec::len)));
-        for _ in 0..rows {
+        for _ in 0..rows.min(max) {
             if (0..walk.columns.len()).any(|leaf| walk.peek(leaf).is_none_or(|e| e.rep != 0)) {
                 return Err(malformed("a column holds fewer rows than its row group"));
             }
             out.push(walk.group(&self.fields)?);
         }
-        if (0..walk.columns.len()).any(|leaf| walk.peek(leaf).is_some()) {
+        if whole && (0..walk.columns.len()).any(|leaf| walk.peek(leaf).is_some()) {
             return Err(malformed("a column holds more rows than its row group"));
         }
         Ok(out)
@@ -376,12 +442,12 @@ fn levels_v1<'a>(cur: &mut Cur<'a>, max: u32, encoding: i32) -> Result<&'a [u8]>
     cur.take(len)
 }
 
-/// A column chunk's entries.
+/// A column chunk's entries: of its first rows, at least as many as asked, with the caps.
 fn entries(
     data: &[u8],
     chunk: &ChunkMeta,
     s: &Selected,
-    caps: &Caps,
+    (caps, rows): (&Caps, usize),
     budget: &mut Budget,
 ) -> Result<Vec<Entry>> {
     column::check_type(chunk, &s.leaf)?;
@@ -389,7 +455,9 @@ fn entries(
     let mut out: Vec<Entry> = Vec::new();
     let mut dict: Option<Vec<Value>> = None;
     let mut pos = 0usize;
-    while out.len() < total {
+    // the entries that start a row: the last row wanted ends where the next one starts
+    let mut started = 0usize;
+    while out.len() < total && started <= rows {
         let rest = data
             .get(pos..)
             .filter(|r| !r.is_empty())
@@ -474,6 +542,7 @@ fn entries(
             } else {
                 Value::Null
             };
+            started = started.saturating_add(usize::from(rep == 0));
             out.push(Entry { def, rep, value });
         }
     }

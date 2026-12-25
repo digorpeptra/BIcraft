@@ -233,7 +233,7 @@ impl<'m> Renamer<'m> {
         let mut out: Vec<ObjectRef> = hits
             .into_iter()
             .map(|h| h.object)
-            .filter(|o| seen.insert(key(o)))
+            .filter(|o| seen.insert(o.key()))
             .collect();
         out.sort();
         Some(out)
@@ -248,7 +248,7 @@ impl<'m> Renamer<'m> {
             .into_iter()
             .filter(|h| !matches!(h.what, HitKind::Table { qualifier: true, .. }))
             .map(|h| h.object)
-            .filter(|o| seen.insert(key(o)))
+            .filter(|o| seen.insert(o.key()))
             .collect();
         out.sort();
         Some(out)
@@ -398,16 +398,6 @@ fn splice(text: &str, mut edits: Vec<(Span, String)>, captured: usize) -> Rewrit
     }
 }
 
-fn key(o: &ObjectRef) -> (u8, String, String) {
-    let up = |s: &str| s.to_ascii_uppercase();
-    match o {
-        ObjectRef::Measure { name, .. } => (0, String::new(), up(name)),
-        ObjectRef::Column { table, name } => (1, up(table), up(name)),
-        ObjectRef::Table { name } => (2, up(name), String::new()),
-        ObjectRef::RowFilter { role, table } => (3, up(role), up(table)),
-    }
-}
-
 /// `[name]` with `]` escaped.
 pub(crate) fn bracket(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
@@ -483,7 +473,7 @@ impl<'m> Walker<'_, 'm> {
         }
         let d = depth.saturating_add(1);
         match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => {}
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => {}
             Expr::Unary { operand, .. } => self.visit(operand, d),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs, d);
@@ -691,7 +681,7 @@ impl<'m> Walker<'_, 'm> {
 /// Maps argument `i` (of `argc`) to its parameter: `params[..repeat_from]` is a fixed prefix,
 /// then a repeating unit, then an optional tail. Units of several optional params (matched by
 /// shape in the engine) and counts that fit no layout map to `None`.
-fn param_index(sig: &Signature, i: usize, argc: usize) -> Option<usize> {
+pub(crate) fn param_index(sig: &Signature, i: usize, argc: usize) -> Option<usize> {
     let params = sig.params;
     let Some(r) = sig.repeat_from.map(usize::from) else {
         return (i < params.len()).then_some(i);

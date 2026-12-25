@@ -626,6 +626,33 @@ mod tests {
         assert_eq!(crate::source_settings::command_kind("folder"), "file");
     }
 
+    /// The settings files the released versions wrote, each option away from its default: all that
+    /// is in them is read, and written back as it was.
+    #[test]
+    fn settings_of_older_versions_are_kept() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/vectors/older-versions");
+        let mut read = 0;
+        for e in std::fs::read_dir(root).unwrap().flatten() {
+            let Ok(bytes) = std::fs::read(e.path().join("desktop.json")) else {
+                continue;
+            };
+            let then: Value = serde_json::from_slice(&bytes).unwrap();
+            let now = Prefs::from_json(&then).to_json();
+            for (k, v) in then.as_object().unwrap() {
+                match (v.as_object(), &now[k]) {
+                    (Some(o), now) => {
+                        for (part, v) in o {
+                            assert_eq!(&now[part], v, "{} {k}.{part}", e.path().display());
+                        }
+                    }
+                    (None, now) => assert_eq!(now, v, "{} {k}", e.path().display()),
+                }
+            }
+            read += 1;
+        }
+        assert!(read > 0);
+    }
+
     #[test]
     fn round_trip_and_damaged_values() {
         let mut p = Prefs::default();

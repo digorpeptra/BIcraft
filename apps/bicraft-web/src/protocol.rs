@@ -671,16 +671,58 @@ pub fn backoff_ms(failures: u32) -> u32 {
     500u32.saturating_mul(1u32 << failures.min(5)).min(15_000)
 }
 
+/// How often a document in a tab behind the one shown says that it is still open, for a server that
+/// closes a document view left unused for `idle_secs` (`view.limits.view_idle_secs` of a
+/// snapshot): well before that, and before the minute after which a full workspace gives the
+/// place of an unused view to somebody else.
+pub fn touch_ms(idle_secs: u64) -> u32 {
+    let third = idle_secs.saturating_mul(1000) / 3;
+    u32::try_from(third).unwrap_or(u32::MAX).clamp(1_000, 45_000)
+}
+
+/// Whether the snapshot's document has edits that are not saved.
+pub fn unsaved(snap: &Value) -> bool {
+    let kinds = ["/dirty/model", "/dirty/report", "/dirty/queries"];
+    kinds
+        .iter()
+        .any(|k| snap.pointer(k).and_then(Value::as_bool) == Some(true))
+}
+
+/// The server's time before it closes an unused document view (`view.limits.view_idle_secs`).
+pub fn view_idle_secs(snap: &Value) -> Option<u64> {
+    snap.pointer("/view/limits/view_idle_secs")?.as_u64()
+}
+
+/// How long a PDF to print may take to load in its frame before it is saved instead: what is
+/// loaded is in the page's memory already.
+pub const PRINT_WAIT_MS: i32 = 10_000;
+
+/// The file's own name in a workspace path.
+pub fn file_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
 /// Whether the page stops the browser's own action for a key press (`code` is the physical key,
 /// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/webui.md "Keyboard
 /// in the browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
-/// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page.
+/// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page. F6, Ctrl+F6 and with Shift too are the
+/// window's sections (Firefox moves the focus out of the page), Ctrl+M a new page (Firefox mutes the
+/// tab) and Alt+Q the palette.
 pub fn stops_browser_key(key: &str, code: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> bool {
     let none = !ctrl && !shift && !alt && !meta;
     (key == "F5" && none)
         || (code == "KeyN" && alt && !ctrl && !shift && !meta)
+        || (code == "KeyQ" && alt && !ctrl && !shift && !meta)
         // Ctrl+D is Duplicate (the browser's bookmark dialog otherwise)
-        || (code == "KeyD" && (ctrl || meta) && !shift && !alt)
+        || (matches!(code, "KeyD" | "KeyM") && ctrl && !shift && !alt)
+        || (code == "KeyD" && meta && !shift && !alt)
+        || (key == "F6" && !alt && !meta)
+}
+
+/// Whether the press is Ctrl+F or Ctrl+H (Find, Replace), the app's where it has a text to search
+/// ([`bicraft_ui::keyboard::finds`]) and the browser's elsewhere.
+pub fn is_find_key(key: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> bool {
+    matches!(key, "f" | "F" | "h" | "H") && (ctrl || meta) && !shift && !alt
 }
 
 #[cfg(test)]
@@ -1062,6 +1104,12 @@ mod tests {
             Some(3)
         );
         assert_eq!(views_per_user(&json!({"view": {}})), None);
+        // a tab behind the one shown is used well before its view is closed or given away
+        let idle = view_idle_secs(&json!({"view": {"limits": {"view_idle_secs": 90}}})).unwrap();
+        assert!(u64::from(touch_ms(idle)) < idle * 1000 / 2);
+        assert!(touch_ms(1800) < 60_000 && touch_ms(u64::MAX) < 60_000 && touch_ms(0) > 0);
+        assert!(unsaved(&json!({"dirty": {"model": false, "report": true}})));
+        assert!(!unsaved(&json!({"dirty": {"model": false}})) && !unsaved(&Value::Null));
     }
 
     #[test]
@@ -1137,6 +1185,20 @@ mod tests {
         assert!(
             !stops_browser_key("n", "KeyN", false, false, false, false),
             "typing n"
+        );
+        // Firefox takes these from the page otherwise
+        for (ctrl, shift) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(stops_browser_key("F6", "F6", ctrl, shift, false, false));
+        }
+        assert!(stops_browser_key("q", "KeyQ", false, false, true, false));
+        assert!(
+            !stops_browser_key("q", "KeyQ", true, false, false, false),
+            "Ctrl+Q quits"
+        );
+        assert!(stops_browser_key("m", "KeyM", true, false, false, false));
+        assert!(
+            !stops_browser_key("m", "KeyM", false, false, false, true),
+            "Cmd+M minimizes on a Mac"
         );
     }
 

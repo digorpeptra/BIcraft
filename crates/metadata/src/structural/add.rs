@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::Error;
 use crate::codes::{self, column_type as ct, object_type as ot};
 use crate::input::MetaValue;
+use crate::nested::ole_days;
 use crate::structural::data::{
     ColumnStorageData, EncodedRelationship, EncodedTable, PartitionSegments, SegmentMap, SystemTableData,
 };
@@ -155,6 +156,75 @@ pub(crate) struct NewColumn<'a> {
     pub partitions: &'a [PartitionSegments],
 }
 
+impl NewColumn<'_> {
+    /// `Column.Type`.
+    fn kind(&self) -> i64 {
+        match self.model {
+            None => ct::ROW_NUMBER,
+            Some(m) => match extra_str(&m.extra, "type") {
+                Some("calculatedTableColumn") => ct::CALCULATED_TABLE_COLUMN,
+                Some("calculated") => ct::CALCULATED,
+                Some("rowNumber") => ct::ROW_NUMBER,
+                _ if m.expression.is_some() => ct::CALCULATED,
+                _ => ct::DATA,
+            },
+        }
+    }
+
+    /// `ExplicitDataType` and `InferredDataType`: observed 19 (unknown) as the inferred type of
+    /// row-number columns, the data type elsewhere.
+    fn type_codes(&self) -> Result<(i64, i64), Error> {
+        let Some(m) = self.model else {
+            return Ok((6, 19));
+        };
+        let code = data_type_code(m.data_type)
+            .ok_or_else(|| Error::Invalid(format!("column `{}` has no storable data type", m.name)))?;
+        let explicit = if extra_bool(&m.extra, "isDataTypeInferred", false) {
+            codes::DATA_TYPE_AUTOMATIC
+        } else {
+            code
+        };
+        Ok((explicit, code))
+    }
+
+    /// `IsUnique` and `IsKey`.
+    fn unique_and_key(&self) -> (bool, bool) {
+        match self.model {
+            None => (true, self.row_number_is_key),
+            Some(m) => (
+                extra_bool(&m.extra, "isUnique", false),
+                extra_bool(&m.extra, "isKey", false),
+            ),
+        }
+    }
+}
+
+/// The IDs of a column's storage rows (of its first partition), and the version of its data: its
+/// files are named after it.
+struct StorageIds {
+    storage: i64,
+    dictionary: i64,
+    partition: i64,
+    segments: i64,
+    hierarchy: i64,
+    hierarchy_storage: i64,
+    version: i64,
+}
+
+impl StorageIds {
+    fn new(st: &mut Store, version: i64) -> Result<Self, Error> {
+        Ok(Self {
+            storage: st.alloc()?,
+            dictionary: st.alloc()?,
+            partition: st.alloc()?,
+            segments: st.alloc()?,
+            hierarchy: st.alloc()?,
+            hierarchy_storage: st.alloc()?,
+            version,
+        })
+    }
+}
+
 impl Store {
     /// Adds a table with its partitions (one, or several with `enc.partitions`), its row-number
     /// column and every model column. Returns the new table's ID.
@@ -177,6 +247,8 @@ impl Store {
             "query" => Ok(1),
             // Its rows are the calculation items (engine-observed: stored like an import table).
             "calculationGroup" => Ok(7),
+            // A range of a refresh policy: stored like an `m` partition (vertipaq-large.md §5).
+            "policyRange" => Ok(codes::partition_type::POLICY_RANGE),
             other => Err(Error::Invalid(format!(
                 "partition source type `{other}` is not supported for new tables"
             ))),
@@ -240,7 +312,16 @@ impl Store {
                     "ExcludeFromAutomaticAggregations",
                     extra_bool(x, "excludeFromAutomaticAggregations", false).into(),
                 ),
-                ("DirectLakeIndexingBehavior", 3.into()),
+                (
+                    "DirectLakeIndexingBehavior",
+                    extra_code(
+                        x,
+                        "directLakeIndexingBehavior",
+                        codes::direct_lake_indexing_behavior,
+                        3,
+                    )
+                    .into(),
+                ),
             ],
         );
         self.insert(
@@ -260,6 +341,25 @@ impl Store {
         let mut home_partitions = Vec::with_capacity(maps.len());
         for (position, (partition, map)) in t.partitions.iter().zip(&maps).enumerate() {
             let part_type = part_type(partition)?;
+            let refreshed = enc
+                .partitions
+                .get(position)
+                .map_or(enc.refreshed, |p| p.refreshed);
+            let sx = &partition.source_extra;
+            let bound = |key: &str| extra_str(sx, key).and_then(ole_days).unwrap_or(0.0);
+            let granularity = extra_str(sx, "granularity")
+                .and_then(|g| codes::code_of(codes::refresh_granularity, g))
+                .unwrap_or(-1);
+            if part_type == codes::partition_type::POLICY_RANGE
+                && ["start", "end"]
+                    .iter()
+                    .any(|k| extra_str(sx, k).and_then(ole_days).is_none())
+            {
+                return Err(Error::Invalid(format!(
+                    "partition `{}` has no readable `start` and `end`",
+                    partition.name
+                )));
+            }
             let part_id = self.alloc()?;
             let ps_id = self.alloc()?;
             let map_id = self.alloc()?;
@@ -297,17 +397,17 @@ impl Store {
                     ("Mode", mode.into()),
                     ("DataView", extra_code(px, "dataView", codes::data_view, 3).into()),
                     ("ModifiedTime", now.into()),
-                    ("RefreshedTime", now.into()),
+                    ("RefreshedTime", refreshed.unwrap_or(now).into()),
                     ("SystemFlags", system_flags.into()),
                     ("ErrorMessage", MetaValue::Null),
                     (
                         "RetainDataTillForceCalculate",
                         extra_bool(px, "retainDataTillForceCalculate", false).into(),
                     ),
-                    ("RangeStart", 0.0.into()),
-                    ("RangeEnd", 0.0.into()),
-                    ("RangeGranularity", (-1).into()),
-                    ("RefreshBookmark", MetaValue::Null),
+                    ("RangeStart", bound("start").into()),
+                    ("RangeEnd", bound("end").into()),
+                    ("RangeGranularity", granularity.into()),
+                    ("RefreshBookmark", text(extra_str(sx, "refreshBookmark"))),
                     ("QueryGroupID", query_group.into()),
                     ("ExpressionSourceID", 0.into()),
                     ("MAttributes", MetaValue::Null),
@@ -422,58 +522,18 @@ impl Store {
     pub(crate) fn add_column(&mut self, home: &ColumnHome, c: &NewColumn<'_>) -> Result<i64, Error> {
         let now = self.now;
         let column_id = self.alloc()?;
-        let cs_id = self.alloc()?;
-        let dict_id = self.alloc()?;
-        let cps_id = self.alloc()?;
-        let seg_id = self.alloc()?;
-        let ah_id = self.alloc()?;
-        let ahs_id = self.alloc()?;
+        let ids = StorageIds::new(self, 1)?;
         let empty = serde_json::Map::new();
         let (name, x) = match c.model {
             Some(m) => (m.name.as_str(), &m.extra),
             None => (ROW_NUMBER_NAME, &empty),
         };
         let row_number = c.model.is_none();
-        let kind = match c.model {
-            None => ct::ROW_NUMBER,
-            Some(m) => match extra_str(&m.extra, "type") {
-                Some("calculatedTableColumn") => ct::CALCULATED_TABLE_COLUMN,
-                Some("calculated") => ct::CALCULATED,
-                Some("rowNumber") => ct::ROW_NUMBER,
-                _ if m.expression.is_some() => ct::CALCULATED,
-                _ => ct::DATA,
-            },
-        };
-        let type_code = match c.model {
-            None => 6,
-            Some(m) => data_type_code(m.data_type)
-                .ok_or_else(|| Error::Invalid(format!("column `{name}` has no storable data type")))?,
-        };
-        let explicit_type = if extra_bool(x, "isDataTypeInferred", false) {
-            codes::DATA_TYPE_AUTOMATIC
-        } else {
-            type_code
-        };
-        // Observed: 19 (unknown) on row-number columns, the data type elsewhere.
-        let inferred_type = if row_number { 19 } else { type_code };
+        let kind = c.kind();
+        let (explicit_type, inferred_type) = c.type_codes()?;
         let name_inferred = extra_bool(x, "isNameInferred", false);
-        let is_unique = extra_bool(x, "isUnique", row_number);
-        let is_key = if row_number {
-            c.row_number_is_key
-        } else {
-            extra_bool(x, "isKey", false)
-        };
-        let has_hierarchy = c.data.hierarchy.is_some();
+        let (is_unique, is_key) = c.unique_and_key();
         let available_in_mdx = crate::column_available_in_mdx(x);
-        if available_in_mdx != has_hierarchy && !row_number {
-            return Err(Error::Invalid(format!(
-                "column `{name}`: isAvailableInMdx and the encoded attribute hierarchy disagree"
-            )));
-        }
-        let column_flags = if row_number { flags::ROW_NUMBER } else { 0 }
-            | if has_hierarchy { flags::HIERARCHY } else { 0 }
-            | if is_key { flags::KEY } else { 0 }
-            | if is_unique || c.to_end { flags::UNIQUE } else { 0 };
         let summarize = c
             .model
             .and_then(|m| m.summarize_by.as_deref())
@@ -525,7 +585,7 @@ impl Store {
                 ("IsDefaultLabel", extra_bool(x, "isDefaultLabel", false).into()),
                 ("IsDefaultImage", extra_bool(x, "isDefaultImage", false).into()),
                 ("SummarizeBy", summarize.into()),
-                ("ColumnStorageID", cs_id.into()),
+                ("ColumnStorageID", ids.storage.into()),
                 ("Type", kind.into()),
                 ("SourceColumn", text(m.and_then(|m| m.source_column.as_deref()))),
                 ("ColumnOriginID", 0.into()),
@@ -533,7 +593,7 @@ impl Store {
                 ("FormatString", text(m.and_then(|m| m.format_string.as_deref()))),
                 ("IsAvailableInMDX", available_in_mdx.into()),
                 ("SortByColumnID", 0.into()),
-                ("AttributeHierarchyID", ah_id.into()),
+                ("AttributeHierarchyID", ids.hierarchy.into()),
                 ("ModifiedTime", now.into()),
                 ("StructureModifiedTime", now.into()),
                 ("RefreshedTime", NEVER.into()),
@@ -557,6 +617,82 @@ impl Store {
             ],
         );
 
+        self.add_column_storage(home, c, column_id, &ids)?;
+        Ok(column_id)
+    }
+
+    /// Gives the column `column_id` the data of `c`: its storage rows, files, attribute hierarchy
+    /// and `H$` table are replaced by new ones, at the next data version, and its row takes the
+    /// definition they were computed from. The row keeps its `ID`, so what names the column (levels,
+    /// sort-by, perspectives, variations, permissions) still does.
+    pub(crate) fn replace_column(
+        &mut self,
+        home: &ColumnHome,
+        c: &NewColumn<'_>,
+        column_id: i64,
+    ) -> Result<(), Error> {
+        let version = self.drop_column_data(column_id)?;
+        let ids = StorageIds::new(self, version.saturating_add(1))?;
+        let empty = serde_json::Map::new();
+        let x = c.model.map_or(&empty, |m| &m.extra);
+        let (explicit_type, inferred_type) = c.type_codes()?;
+        let cells = [
+            ("Type", c.kind().into()),
+            ("ExplicitDataType", explicit_type.into()),
+            ("InferredDataType", inferred_type.into()),
+            ("State", 1.into()),
+            ("ErrorMessage", MetaValue::Null),
+            ("ColumnStorageID", ids.storage.into()),
+            ("AttributeHierarchyID", ids.hierarchy.into()),
+            (
+                "SourceColumn",
+                text(c.model.and_then(|m| m.source_column.as_deref())),
+            ),
+            ("Expression", text(c.model.and_then(|m| m.expression.as_deref()))),
+            ("IsAvailableInMDX", crate::column_available_in_mdx(x).into()),
+            ("ModifiedTime", self.now.into()),
+            ("StructureModifiedTime", self.now.into()),
+        ];
+        for (col, v) in cells {
+            self.set("Column", column_id, col, v);
+        }
+        self.add_column_storage(home, c, column_id, &ids)
+    }
+
+    /// The storage rows, files, attribute hierarchy and `H$` table of a column.
+    fn add_column_storage(
+        &mut self,
+        home: &ColumnHome,
+        c: &NewColumn<'_>,
+        column_id: i64,
+        ids: &StorageIds,
+    ) -> Result<(), Error> {
+        let now = self.now;
+        let StorageIds {
+            storage: cs_id,
+            dictionary: dict_id,
+            partition: cps_id,
+            segments: seg_id,
+            hierarchy: ah_id,
+            hierarchy_storage: ahs_id,
+            version,
+        } = *ids;
+        let name = c.model.map_or(ROW_NUMBER_NAME, |m| m.name.as_str());
+        let row_number = c.model.is_none();
+        let kind = c.kind();
+        let (is_unique, is_key) = c.unique_and_key();
+        let has_hierarchy = c.data.hierarchy.is_some();
+        if c.model
+            .is_some_and(|m| crate::column_available_in_mdx(&m.extra) != has_hierarchy)
+        {
+            return Err(Error::Invalid(format!(
+                "column `{name}`: isAvailableInMdx and the encoded attribute hierarchy disagree"
+            )));
+        }
+        let column_flags = if row_number { flags::ROW_NUMBER } else { 0 }
+            | if has_hierarchy { flags::HIERARCHY } else { 0 }
+            | if is_key { flags::KEY } else { 0 }
+            | if is_unique || c.to_end { flags::UNIQUE } else { 0 };
         let cs_name = names::object_storage_name(name, column_id);
         let ts = home.table_storage_name.as_str();
         let s = &c.data.statistics;
@@ -616,7 +752,7 @@ impl Store {
                 dict_id,
                 owner::DICTIONARY_STORAGE,
                 home.table_folder,
-                &names::dictionary(1, ts, &cs_name),
+                &names::dictionary(version, ts, &cs_name),
                 bytes.clone(),
             )?,
             None => 0,
@@ -628,7 +764,7 @@ impl Store {
                 ("ColumnStorageID", cs_id.into()),
                 ("Type", d.kind.into()),
                 ("DataType", d.data_type.into()),
-                ("DataVersion", 1.into()),
+                ("DataVersion", version.into()),
                 ("BaseId", d.base_id.into()),
                 ("Magnitude", d.magnitude.into()),
                 ("LastId", d.last_id.into()),
@@ -674,9 +810,10 @@ impl Store {
             self.write_column_partition(
                 (cps_id, seg_id, cs_id),
                 (partition_storage, partition_folder),
-                &names::idf(1, ts, &cs_name, k),
-                &names::idfmeta(1, ts, &cs_name, k),
+                &names::idf(version, ts, &cs_name, k),
+                &names::idfmeta(version, ts, &cs_name, k),
                 seg,
+                version,
             )?;
         }
 
@@ -697,7 +834,7 @@ impl Store {
             ("AttributeHierarchyID", ah_id.into()),
             ("SortOrder", 0.into()),
             ("OptimizationLevel", 0.into()),
-            ("DataVersion", 1.into()),
+            ("DataVersion", version.into()),
         ];
         match &c.data.hierarchy {
             None => ahs.extend([
@@ -718,7 +855,7 @@ impl Store {
                         ahs_id,
                         owner::ATTRIBUTE_HIERARCHY_STORAGE,
                         home.table_folder,
-                        &names::hidx(1, ts, &cs_name),
+                        &names::hidx(version, ts, &cs_name),
                         bytes.clone(),
                     )?,
                     None => 0,
@@ -760,12 +897,13 @@ impl Store {
             self.write_column_partition(
                 ids,
                 (partition_storage, partition_folder),
-                &names::idf(1, ts, &cs_name, k),
-                &names::idfmeta(1, ts, &cs_name, k),
+                &names::idf(version, ts, &cs_name, k),
+                &names::idfmeta(version, ts, &cs_name, k),
                 seg,
+                version,
             )?;
         }
-        Ok(column_id)
+        Ok(())
     }
 
     /// `ColumnPartitionStorage` + `SegmentStorage` rows and the `.idf`/`.idfmeta` files of one
@@ -778,6 +916,7 @@ impl Store {
         idf_name: &str,
         idfmeta_name: &str,
         seg: &PartitionSegments,
+        version: i64,
     ) -> Result<(), Error> {
         let (cps_id, seg_id, cs_id) = ids;
         let (partition_storage, partition_folder) = partition;
@@ -794,7 +933,7 @@ impl Store {
                 ("ID", cps_id.into()),
                 ("ColumnStorageID", cs_id.into()),
                 ("PartitionStorageID", partition_storage.into()),
-                ("DataVersion", 1.into()),
+                ("DataVersion", version.into()),
                 ("State", 1.into()),
                 ("SegmentStorageID", seg_id.into()),
                 ("StorageFileID", idf_file.into()),

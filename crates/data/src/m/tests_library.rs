@@ -488,7 +488,7 @@ fn hostile_inputs_are_capped() {
 fn the_language_services_catalogue_matches_the_evaluator() {
     let table = super::lib::table();
     let mut missing = Vec::new();
-    for (name, b) in &table {
+    for (name, b) in table {
         match bicraft_mlang::function(name) {
             None => missing.push(*name),
             Some(f) => assert_eq!(

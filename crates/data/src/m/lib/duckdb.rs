@@ -30,7 +30,7 @@ use crate::m::eval::{Interp, TICKS_PER_DAY};
 use crate::m::local_sql::ast::TableRef;
 use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
-    Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query, run_view, to_table,
+    Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, view_table,
 };
 use crate::m::local_sql::val::{IntTy, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view, view_path};
@@ -415,7 +415,7 @@ fn view_data(db: &Rc<Database>, path: &str, v: &ViewInfo) -> Value {
     let (db, path) = (Rc::clone(db), path.to_string());
     Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
         let cat = DuckCatalog::new(&db, &path);
-        as_data_error(run_view(interp, &cat, &def).and_then(|rel| to_table(interp, rel)))
+        as_data_error(view_table(interp, &cat, &def))
     }))))
 }
 
@@ -504,27 +504,22 @@ fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
     })
 }
 
-/// A table's rows and columns for the SQL evaluator; a column BIcraft does not read keeps its
-/// place, each cell an error value.
-fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
+/// A table's rows for the SQL evaluator, in order; a column BIcraft does not read keeps its place,
+/// each cell an error value.
+fn sql_rows<'d>(db: &'d Database, t: &'d TableInfo) -> Res<impl Iterator<Item = Res<Vec<Val>>> + 'd> {
     let shown = format!("{}.{}", t.schema, t.name);
     let readable: Vec<usize> = (0..t.columns.len())
         .filter(|&i| t.columns.get(i).is_some_and(|c| c.unsupported.is_none()))
         .collect();
-    let rows_iter = match db.rows(t, &readable) {
+    let rows = match db.rows(t, &readable) {
         Ok(r) => r,
         Err(e) => return read_err(&shown, e),
     };
-    let width = t.columns.len() as u64;
-    let mut rows = Vec::new();
-    for row in rows_iter {
-        let row = match row {
-            Ok(r) => r,
+    Ok(rows.map(move |row| {
+        let mut cells = match row {
+            Ok(r) => r.into_iter(),
             Err(e) => return read_err(&shown, e),
         };
-        interp.check_rows(rows.len().saturating_add(1))?;
-        interp.tick(width.max(1))?;
-        let mut cells = row.into_iter();
         let mut values = Vec::with_capacity(t.columns.len());
         for c in &t.columns {
             values.push(match &c.unsupported {
@@ -535,10 +530,26 @@ fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
                 None => sql_value(cells.next().unwrap_or_default(), &c.ty)?,
             });
         }
-        rows.push(values);
+        Ok(values)
+    }))
+}
+
+/// A table's rows and columns for the SQL evaluator.
+fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
+    let width = t.columns.len() as u64;
+    let mut rows = Vec::new();
+    for row in sql_rows(db, t)? {
+        let row = row?;
+        interp.check_rows(rows.len().saturating_add(1))?;
+        interp.tick(width.max(1))?;
+        rows.push(row);
     }
-    let cols = t
-        .columns
+    Ok(Rel { cols: metas(t), rows })
+}
+
+/// A table's columns for the SQL evaluator.
+fn metas(t: &TableInfo) -> Vec<ColMeta> {
+    t.columns
         .iter()
         .map(|c| ColMeta {
             name: Rc::from(c.name.as_str()),
@@ -556,8 +567,7 @@ fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
             coll: c.collation.as_ref().map(|_| Coll::Unknown),
             merged: false,
         })
-        .collect();
-    Ok(Rel { cols, rows })
+        .collect()
 }
 
 /// The tables and views of a DuckDB file, as the SQL evaluator reads them: an unqualified name
@@ -662,6 +672,15 @@ impl Catalog for DuckCatalog {
             Err(e) => err("DataSource.Error", format!("{e}.")),
         }
     }
+
+    fn columns(&self, key: &TableKey) -> Option<Vec<ColMeta>> {
+        self.db.table(&key.schema, &key.name).ok().map(metas)
+    }
+
+    fn rows(&self, key: &TableKey) -> Option<RowsOf<'_>> {
+        let t = self.db.table(&key.schema, &key.name).ok()?;
+        Some(Box::new(sql_rows(&self.db, t).ok()?))
+    }
 }
 
 /// The name DuckDB gives the database of a file: the file name without its extension.
@@ -750,18 +769,32 @@ pub(super) fn query(interp: &mut Interp, function: &str, path: &str, sql: &str, 
         Err(e) => return unsupported(format!("`{function}` over a DuckDB file: {e}")),
     };
     let db = Rc::new(open(interp, path)?);
-    let rel = run_query(interp, &DuckCatalog::new(&db, path), &q)?;
-    Ok(Value::Table(to_table(interp, rel)?))
+    Ok(Value::Table(query_table(
+        interp,
+        &DuckCatalog::new(&db, path),
+        &q,
+    )?))
 }
 
 /// A statement over a DuckDB file, as the SQL evaluator's rows (the tests compare them with
 /// DuckDB's recorded answers).
 #[cfg(test)]
 pub(crate) fn sql_rel(interp: &mut Interp, path: &str, sql: &str) -> Res<Rel> {
+    use crate::m::local_sql::exec::run_query;
     let q = match parse(sql, Dialect::Duckdb) {
         Ok(q) => q,
         Err(e) => return unsupported(e.to_string()),
     };
     let db = Rc::new(open(interp, path)?);
     run_query(interp, &DuckCatalog::new(&db, path), &q)
+}
+
+/// Whether a statement over a DuckDB file is run row by row into columns.
+#[cfg(test)]
+pub(crate) fn sql_streams(interp: &mut Interp, path: &str, sql: &str) -> bool {
+    let (Ok(q), Ok(db)) = (parse(sql, Dialect::Duckdb), open(interp, path)) else {
+        return false;
+    };
+    let cat = DuckCatalog::new(&Rc::new(db), path);
+    crate::m::local_sql::exec::streamed(interp, &cat, &q, None, &[]).is_some()
 }

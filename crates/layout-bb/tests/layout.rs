@@ -440,7 +440,7 @@ fn edits_round_trip() {
             r.pages[0].visuals[0].extra.shift_remove(MOBILE_STATE_KEY);
         }),
         ("bookmark edited", |r| {
-            r.bookmarks[1].document["displayName"] = json!("Deux");
+            std::sync::Arc::make_mut(&mut r.bookmarks[1].document)["displayName"] = json!("Deux");
         }),
         ("report measures", |r| {
             r.extra[UNMAPPED_KEY]["config.modelExtensions"][0]["entities"][0]["measures"][0]["expression"] =
@@ -798,4 +798,72 @@ fn group_members_are_read_at_page_positions_and_written_relative_to_their_group(
     r.pages[0].visuals[0].parent_group = None;
     let ungrouped = write_layout(&text, &r).unwrap();
     assert_eq!(written_x(&ungrouped, "card1"), (210.0, 210.0));
+}
+
+/// Found by the generated layouts (`generated.rs`): a desktop layout with a property BIcraft does not
+/// know was kept whole, so its old numbers came back over a visual that moved; one in its position
+/// was lost.
+#[test]
+fn a_moved_visual_keeps_what_its_layout_says_besides() {
+    let mut doc: Value = serde_json::from_str(&grouped()).unwrap();
+    let slot = &mut doc["sections"][0]["visualContainers"][1]["config"];
+    let mut config: Value = serde_json::from_str(slot.as_str().unwrap()).unwrap();
+    config["layouts"][0]["future"] = json!({"a": 1});
+    config["layouts"][0]["position"]["angle"] = json!(90);
+    *slot = config.to_string().into();
+    let text = doc.to_string();
+    let mut r = read_layout(&text).unwrap();
+    assert_eq!(write_layout(&text, &r).unwrap(), text);
+    let card = r.pages[0].visual_mut("card1").unwrap();
+    card.position.x += 100.0;
+    let moved = write_layout(&text, &r).unwrap();
+    assert_eq!(written_x(&moved, "card1"), (110.0, 110.0));
+    assert_eq!(read_layout(&moved).unwrap(), r);
+    let doc: Value = serde_json::from_str(&moved).unwrap();
+    let config = doc["sections"][0]["visualContainers"][1]["config"]
+        .as_str()
+        .unwrap();
+    let config: Value = serde_json::from_str(config).unwrap();
+    assert_eq!(config["layouts"][0]["future"], json!({"a": 1}));
+    assert_eq!(config["layouts"][0]["position"]["angle"], 90);
+}
+
+/// Found by the generated layouts: a query's source kept as it is (here for a property BIcraft does
+/// not know) keeps its alias, which the writer gave to another table too: the query then read both
+/// columns from one table.
+#[test]
+fn a_kept_query_source_shares_its_alias_with_no_other_table() {
+    let column = |alias: &str, name: &str| json!({"Column": {"Expression": {"SourceRef": {"Source": alias}}, "Property": "C"}, "Name": name});
+    let visual = json!({"visualType": "tableEx",
+        "projections": {"Values": [{"queryRef": "Sales.C"}, {"queryRef": "Stock.C"}]},
+        "prototypeQuery": {"Version": 2,
+            "From": [{"Name": "s", "Entity": "Sales", "Type": 0, "future": 1}, {"Name": "s1", "Entity": "Stock", "Type": 0}],
+            "Select": [column("s", "Sales.C"), column("s1", "Stock.C")]}});
+    let text = encode(
+        json!({"sections": [{"name": "p", "displayName": "P", "width": 1280.0, "height": 720.0,
+        "visualContainers": [container("t", 0.0, 0.0, visual, json!({}))]}]}),
+    );
+    let mut r = read_layout(&text).unwrap();
+    r.pages[0].visuals[0].position.x = 5.0;
+    let moved = write_layout(&text, &r).unwrap();
+    let doc: Value = serde_json::from_str(&moved).unwrap();
+    let config = doc["sections"][0]["visualContainers"][0]["config"]
+        .as_str()
+        .unwrap();
+    let config: Value = serde_json::from_str(config).unwrap();
+    let query = &config["singleVisual"]["prototypeQuery"];
+    let entity = |select: usize| {
+        let alias = &query["Select"][select]["Column"]["Expression"]["SourceRef"]["Source"];
+        let from = query["From"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["Name"] == *alias);
+        from.map(|f| f["Entity"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (entity(0), entity(1)),
+        (vec![json!("Sales")], vec![json!("Stock")]),
+        "{query}"
+    );
 }

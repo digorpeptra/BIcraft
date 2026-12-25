@@ -1025,7 +1025,9 @@ fn desktop_r10_csv1252() {
             ("Column4", "string"),
             ("Idx", "int64"),
         ],
-        &["!ERROR column `Column4` (source `Column4`) not found in the source data"],
+        &[
+            "!ERROR column `Column4` (source `Column4`) not found in the source data: it was renamed or removed there, so correct the query or its source column, or remove it from the table",
+        ],
         "fr-FR",
         true,
         &[],

@@ -10,11 +10,11 @@ rust-version.workspace = true
 exclude.workspace = true
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-http.workspace = true
 # `GET /api/contrast/<page>`: a page drawn in high contrast by the renderer (docs/view-snapshot.md).
 bicraft-render.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 # The browser app (`/app/`, docs/webui.md) is embedded gzip-compressed; a client that does not
 # accept gzip gets it inflated on the fly.
 flate2.workspace = true

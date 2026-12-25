@@ -32,10 +32,14 @@ mod write;
 
 use std::path::{Path, PathBuf};
 
+use bicraft_env::changes::{Changes, CommitError};
 use bicraft_model::SemanticModel;
 
 pub use format::format_document;
-pub use merge::{Conflict as MergeConflict, MARKER_OURS, MARKER_SPLIT, MARKER_THEIRS, Merged, merge};
+pub use merge::{
+    Conflict as MergeConflict, Declared, JsonMerge, MARKER_OURS, MARKER_SPLIT, MARKER_THEIRS, Merged,
+    Rules as MergeRules, declared, merge, merge_with, same_document,
+};
 pub use parse::{Document, Node, ValueKind, parse};
 pub use script::{
     CREATE_OR_REPLACE, Script, ScriptEntry, ScriptMember, Scripted, format_script, read_script, script,
@@ -67,6 +71,8 @@ pub enum Error {
         line: usize,
         message: String,
     },
+    #[error(transparent)]
+    Write(CommitError),
     #[error("refusing to write the unsafe path `{0}`")]
     UnsafePath(String),
     #[error("{0} is a symbolic link; refusing to write through it")]
@@ -76,6 +82,15 @@ pub enum Error {
          (Power BI Desktop refuses it); rename the object or save the model as TMSL (model.bim)"
     )]
     UnwritableName(String),
+    #[error(
+        "the {what} {first:?} and {second:?} have the same name but for letter case, which TMDL and \
+         Power BI take for one name; rename one of them or save the model as TMSL (model.bim)"
+    )]
+    SameName {
+        what: &'static str,
+        first: String,
+        second: String,
+    },
 }
 
 /// Reads a TMDL `definition/` folder: every `*.tmdl` file below it, in sorted path order.
@@ -184,18 +199,29 @@ pub fn write_documents(model: &SemanticModel) -> Vec<(String, String)> {
     write::documents(model)
 }
 
-/// Writes a model into a `definition/` folder: each file is written to a temporary name and
-/// renamed into place (unchanged files are not touched), then `.tmdl` files the model no longer
-/// produces are deleted. Other files are never touched, and nothing is written through a
-/// symbolic link.
+/// Writes a model into a `definition/` folder ([`plan_folder`]), each file whole.
+pub fn write_folder(model: &SemanticModel, definition_dir: &Path) -> Result<(), Error> {
+    let mut changes = Changes::new();
+    plan_folder(model, definition_dir, &mut changes)?;
+    changes.apply_each().map_err(Error::Write)
+}
+
+/// Adds to `changes` what writes a model into a `definition/` folder: its files, and the removal
+/// of the `.tmdl` files the model no longer produces. Unchanged files are not touched, nor are
+/// other files, and nothing is written through a symbolic link.
 ///
 /// Fails without writing anything when an object name contains a control character or a line
-/// break: TMDL has no escape for them and Desktop's reader refuses them (see [`unwritable_name`]).
-pub fn write_folder(model: &SemanticModel, definition_dir: &Path) -> Result<(), Error> {
+/// break: TMDL has no escape for them and Desktop's reader refuses them (see [`unwritable_name`]);
+/// also when two tables, or two columns or measures of a table, have the same name but for letter
+/// case: read back, they would be one.
+pub fn plan_folder(model: &SemanticModel, definition_dir: &Path, changes: &mut Changes) -> Result<(), Error> {
     if let Some(name) = unwritable_name(model) {
         return Err(Error::UnwritableName(name));
     }
-    folder::write(&write_documents(model), definition_dir)
+    if let Some((what, first, second)) = write::same_names(model) {
+        return Err(Error::SameName { what, first, second });
+    }
+    folder::plan(write_documents(model), definition_dir, changes)
 }
 
 /// The first object name (table, column, measure, annotation, role member, ...) that TMDL cannot

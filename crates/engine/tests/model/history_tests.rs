@@ -598,7 +598,7 @@ fn history_works_with_the_session_changed_outside_commands() {
 
 /// Clone, compare and size costs of history snapshots on a 10 000-measure model and, with
 /// `BICRAFT_TESTDATA`, on the local real files. Run with
-/// `cargo test -p bicraft-engine --release history_costs -- --ignored --nocapture`.
+/// `cargo test -p bicraft-engine-tests --release history_costs -- --ignored --nocapture`.
 #[test]
 #[ignore = "measurement, prints timings"]
 fn history_costs() {

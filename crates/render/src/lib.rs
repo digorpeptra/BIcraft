@@ -25,6 +25,8 @@ pub mod bvis;
 mod canvas;
 pub mod chart_pack;
 mod charts;
+pub mod continents;
+pub mod cuts;
 mod data;
 pub mod decomp;
 pub mod direction;
@@ -32,6 +34,7 @@ mod error_text;
 pub mod face_server;
 pub mod fallback;
 mod fmt;
+pub mod font_mend;
 mod fonts;
 pub mod forecast;
 pub mod further;
@@ -59,12 +62,15 @@ pub mod regions;
 mod ribbon;
 mod sampling;
 mod shapes;
+mod side_legend;
 mod slicers;
 pub mod spec;
 mod state;
 pub mod states;
 mod tables;
 mod timeaxis;
+mod told;
+pub mod towns;
 mod ttf_subset;
 pub mod visual_words;
 pub mod words;
@@ -84,13 +90,11 @@ use crate::canvas::{Anchor, Base, Canvas, Rgb, Text};
 pub use crate::chart_pack::gauge::scale_commas;
 pub use crate::charts::waterfall_steps;
 use crate::charts::{BarOpts, Bx, LineOpts};
+use crate::data::{Ctx, Fmt, PT, arr, auto_title, clampf, fit_of, get, img_of, key_of, nk, opacity_of, sk};
 /// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`); a value's
 /// text as a cell or a slicer's item shows it.
-pub use crate::data::mark_texts;
-use crate::data::{
-    Ctx, Fmt, PT, arr, auto_title, clampf, cmp_raw, fit_of, get, img_of, key_of, nk, opacity_of, sk,
-};
-pub use crate::fmt::{date_label, value_text, visual_date_format};
+pub use crate::data::{mark_texts, sort_keys_of};
+pub use crate::fmt::{date_label, number_text_ungrouped, value_text, visual_date_format};
 pub use crate::fonts::{
     BUNDLED_FALLBACKS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR, Font, FontBook,
     NOTO_EMOJI, NOTO_SANS_BOLD, NOTO_SANS_MATH, NOTO_SANS_MONO, NOTO_SANS_REGULAR, NOTO_SANS_SYMBOLS,
@@ -188,6 +192,9 @@ pub struct RenderOptions {
     pub culture: Option<String>,
     /// Return every drawn text run in [`PageImage::texts`] (render oracle text check).
     pub text_dump: bool,
+    /// Give a chart's values as a table that is read, not seen, in a PDF ([`render_pdf`]); off
+    /// where its reader may not have them as data.
+    pub data_tables: bool,
     /// Record the hit map in [`PageImage::hits`]: where clicks land and the `view.interact`
     /// action each sends (a native front end, `apps/bicraft-desktop`).
     pub hits: bool,
@@ -226,6 +233,10 @@ pub struct RenderOptions {
     /// `visual.rows`, its `offset` the window's first row in the whole result), by visual name:
     /// drawn instead of the snapshot's `data`. The app's view state; empty for files and exports.
     pub windows: HashMap<String, std::sync::Arc<Value>>,
+    /// The visuals whose rows past those the snapshot gives could not be read, by visual name, each
+    /// with why (`visual.rows`'s refusal): drawn from the snapshot's rows, over a line that says so
+    /// ([`further::Unread`]).
+    pub unread: HashMap<String, String>,
     /// The reader's today (an OLE serial day, local date): the Gantts draw a today line where it
     /// falls on their time line. The app's view option; `None` (files, exports, goldens): no line.
     pub today: Option<f64>,
@@ -235,6 +246,9 @@ pub struct RenderOptions {
     /// The picture is not drawn again as the reader scrolls (BIcraft's visuals in the HTML viewer): with
     /// `hits`, a legend out of room then has its "+7" but no scroll bar.
     pub still: bool,
+    /// Leave the page's wallpaper, colour and image out: the picture is transparent where no visual
+    /// draws (a visual's picture laid over a page drawn by others, the HTML viewer's).
+    pub clear: bool,
 }
 
 /// The dots of the author's grid ([`RenderOptions::grid`]), in report pixels.
@@ -261,6 +275,7 @@ impl Default for RenderOptions {
             badges: true,
             culture: None,
             text_dump: false,
+            data_tables: true,
             hits: false,
             raw: false,
             lcd_text: false,
@@ -271,9 +286,11 @@ impl Default for RenderOptions {
             whole_trees: false,
             read_further: std::collections::HashSet::new(),
             windows: HashMap::new(),
+            unread: HashMap::new(),
             today: None,
             grid: None,
             still: false,
+            clear: false,
         }
     }
 }
@@ -374,6 +391,8 @@ pub enum RenderError {
     TooLarge,
     Encode(String),
     Internal,
+    /// The time a server gives a command is over (`bicraft_env::deadline`).
+    OutOfTime,
 }
 
 impl std::fmt::Display for RenderError {
@@ -387,6 +406,7 @@ impl std::fmt::Display for RenderError {
             RenderError::TooLarge => write!(f, "the page is too large to render"),
             RenderError::Encode(e) => write!(f, "cannot encode the PNG: {e}"),
             RenderError::Internal => write!(f, "internal error while rendering"),
+            RenderError::OutOfTime => write!(f, "the time this server gives a command is over"),
         }
     }
 }
@@ -529,6 +549,30 @@ struct PdfJob<'a> {
     conf: PdfConformance,
 }
 
+/// A page's drawing and its operations. Its pixels are painted only when something reads them:
+/// a part with more operations than a canvas records, which the PDF holds as an image (known once
+/// it is recorded, so the page is drawn again), and a high-contrast text, whose colour is chosen by
+/// what lies under it.
+fn record_page(
+    snap: &Value,
+    index: usize,
+    assets: &dyn Assets,
+    fonts: &FontBook,
+    opts: &RenderOptions,
+) -> Result<(Drawn, Option<(canvas::LayerBody, usize)>), RenderError> {
+    if !opts.high_contrast {
+        let unread = canvas::RecordOnly::new();
+        let d = draw_page(snap, index, assets, fonts, opts)?;
+        let body = d.cv.take_ops();
+        if !unread.missed() {
+            return Ok((d, body));
+        }
+    }
+    let d = draw_page(snap, index, assets, fonts, opts)?;
+    let body = d.cv.take_ops();
+    Ok((d, body))
+}
+
 /// [`render_pdf`] as `job` says.
 fn pdf_with_cap(
     snap: &Value,
@@ -571,7 +615,11 @@ fn pdf_inner(
         lcd_text: false,
         ..opts.clone()
     };
-    let mut w = pdf::Writer::new(fonts);
+    let name = |i: &usize| {
+        let page = arr(get(get(snap, "report"), "pages")).get(*i);
+        page.map(|p| sk(p, "name").to_string()).unwrap_or_default()
+    };
+    let mut w = pdf::Writer::new(fonts, pages.iter().map(name).collect());
     let mut notes = Vec::new();
     for &i in pages {
         // a canvas side stays under the raster's limit (the page is still drawn in full)
@@ -587,9 +635,9 @@ fn pdf_inner(
             scale: po.scale.min(16_000.0 / side),
             ..po.clone()
         };
-        let d = draw_page(snap, i, assets, fonts, &po)?;
+        let (d, body) = record_page(snap, i, assets, fonts, &po)?;
         let (lw, lh) = (d.cv.w, d.cv.h);
-        let (ops, raster_parts) = match d.cv.take_ops() {
+        let (ops, raster_parts) = match body {
             Some((canvas::LayerBody::Vector(ops), _)) => {
                 let n = ops
                     .iter()
@@ -840,6 +888,36 @@ struct Drawn {
     grids: Vec<hits::GridRows>,
 }
 
+/// The page's wallpaper, background colour and image, under its visuals.
+fn page_ground(cv: &mut Canvas, page: &Value, ctx: &Ctx<'_>, images: &mut Images<'_>, (pw, ph): (f32, f32)) {
+    cv.fill(Rgb::WHITE, 1.0);
+    let wp = get(page, "wallpaper");
+    let wp_alpha = opacity_of(get(wp, "transparency"));
+    if let Some(c) = Rgb::from_value(get(wp, "color")) {
+        cv.fill(c.mix(Rgb::WHITE, 1.0 - wp_alpha), 1.0);
+    }
+    let mut layer = |cv: &mut Canvas, v: &Value, alpha: f32| {
+        if let Some(r) = img_of(get(v, "image"))
+            && let Some(img) = images.get(&r.id)
+        {
+            let fit = fit_of(sk(v, "fit"));
+            image_layer(cv, &img, (r.w, r.h), fit, 0.0, 0.0, pw, ph, alpha);
+        }
+    };
+    layer(cv, wp, wp_alpha);
+    let page_bg = Rgb::from_value(get(page, "background")).unwrap_or(ctx.bg);
+    cv.rect(
+        0.0,
+        0.0,
+        pw,
+        ph,
+        page_bg,
+        opacity_of(get(page, "background_transparency")),
+    );
+    let bi = get(page, "background_image");
+    layer(cv, bi, opacity_of(get(bi, "transparency")));
+}
+
 fn render_inner(
     snap: &Value,
     index: usize,
@@ -968,6 +1046,7 @@ fn draw_page(
     ctx.whole_trees = opts.whole_trees;
     ctx.read_further = opts.read_further.clone();
     ctx.still = opts.still;
+    ctx.unread = opts.unread.clone();
     ctx.today = opts.today.filter(|t| t.is_finite());
     let ctx = ctx;
     ctx.ix.scope.borrow_mut().on = opts.hits;
@@ -976,46 +1055,8 @@ fn draw_page(
         cache: HashMap::new(),
     };
 
-    // wallpaper, page background colour and image
-    cv.fill(Rgb::WHITE, 1.0);
-    let wp = get(page, "wallpaper");
-    let wp_alpha = opacity_of(get(wp, "transparency"));
-    if let Some(c) = Rgb::from_value(get(wp, "color")) {
-        cv.fill(c.mix(Rgb::WHITE, 1.0 - wp_alpha), 1.0);
-    }
-    if let Some(r) = img_of(get(wp, "image"))
-        && let Some(img) = images.get(&r.id)
-    {
-        image_layer(
-            &mut cv,
-            &img,
-            (r.w, r.h),
-            fit_of(sk(wp, "fit")),
-            0.0,
-            0.0,
-            pw,
-            ph,
-            wp_alpha,
-        );
-    }
-    let page_bg = Rgb::from_value(get(page, "background")).unwrap_or(ctx.bg);
-    let bg_alpha = opacity_of(get(page, "background_transparency"));
-    cv.rect(0.0, 0.0, pw, ph, page_bg, bg_alpha);
-    let bi = get(page, "background_image");
-    if let Some(r) = img_of(get(bi, "image"))
-        && let Some(img) = images.get(&r.id)
-    {
-        image_layer(
-            &mut cv,
-            &img,
-            (r.w, r.h),
-            fit_of(sk(bi, "fit")),
-            0.0,
-            0.0,
-            pw,
-            ph,
-            opacity_of(get(bi, "transparency")),
-        );
+    if !opts.clear {
+        page_ground(&mut cv, page, &ctx, &mut images, (pw, ph));
     }
     if let Some(g) = &opts.grid {
         grid_dots(&mut cv, g, pw, ph);
@@ -1075,6 +1116,9 @@ fn draw_page(
         .filter(|name| visuals.iter().any(|v| sk(v, "name") == *name && shown(v)));
     let mut notes = Vec::new();
     for (_, v) in order.into_iter().skip(skip) {
+        if bicraft_env::deadline::passed() {
+            return Err(RenderError::OutOfTime);
+        }
         if !shown(v) {
             continue;
         }
@@ -1092,32 +1136,39 @@ fn draw_page(
             .into_iter()
             .find(|t| !t.trim().is_empty())
             .unwrap_or("");
-        let alt = Some(sk(v, "alt_text")).filter(|a| !a.trim().is_empty());
-        // a picture-like visual without alt text is still a figure, labelled with its title
-        // (text boxes, tables, slicers, buttons and cards are read as their text)
-        let textual = matches!(
-            render_kind(sk(v, "type")),
-            Some(
-                "text"
-                    | "table"
-                    | "matrix"
-                    | "slicer"
-                    | "slicerList"
-                    | "slicerTiles"
-                    | "slicerText"
-                    | "nav"
-                    | "bmnav"
-                    | "button"
-                    | "shape"
-                    | "card"
-                    | "cardNew"
-                    | "multiRow"
-            )
+        let author = Some(sk(v, "alt_text")).filter(|a| !a.trim().is_empty());
+        let kind = render_kind(sk(v, "type")).unwrap_or("other");
+        // text boxes, tables, slicers and cards are read as their text, after the alt text their
+        // author wrote; for buttons and shapes that text stands for all they draw
+        let read = matches!(
+            kind,
+            "text"
+                | "table"
+                | "matrix"
+                | "slicer"
+                | "slicerList"
+                | "slicerTiles"
+                | "slicerText"
+                | "card"
+                | "cardNew"
+                | "multiRow"
         );
+        let textual = read || matches!(kind, "nav" | "bmnav" | "button" | "shape");
         let label = [sk(v, "title"), sk(v, "auto_title")]
             .into_iter()
             .find(|t| !t.trim().is_empty())
-            .filter(|_| !textual);
+            .unwrap_or("");
+        // a chart or another picture says what it shows, and gives its values as a table: its
+        // labels are then part of the figure
+        let told = (cv.recording() && !textual)
+            .then(|| told::tell(v, kind, label, &ctx, opts.data_tables))
+            .flatten()
+            .unwrap_or_default();
+        let (alt, label, lang) = match author {
+            Some(a) => ((!read).then(|| a.to_string()), None, None),
+            None if told.whole => (Some(told.alt), None, told.lang),
+            None => (None, Some(told.alt).filter(|t| !t.is_empty()), told.lang),
+        };
         // the reading order: the visuals' tab order (the keyboard's), else top to bottom
         // and left to right (right to left on a page that reads so)
         let across = nk(v, "x", 0.0) as f32;
@@ -1128,12 +1179,22 @@ fn draw_page(
         };
         cv.begin_part(canvas::Part::Visual {
             title: title.to_string(),
-            alt: alt.map(str::to_string),
-            label: label.map(str::to_string),
+            alt,
+            label,
+            lang,
             order,
         });
+        if read && cv.recording() {
+            cv.say(author.unwrap_or(""), None);
+            if let Some((t, lang)) = told::selected(v, &ctx) {
+                cv.say(&t, lang);
+            }
+        }
         let first_text = cv.texts.len();
         let mut note = draw_visual(&mut cv, v, &ctx, &mut images, opts, sk(page, "name"), opacity);
+        if let Some(values) = told.values {
+            cv.values(values);
+        }
         cv.end_part();
         note.texts = first_text..cv.texts.len();
         note.render_ms = Some(clock::elapsed_ms(start));
@@ -1207,15 +1268,21 @@ fn draw_header_line(
         data::Align::Center => ((left + right) / 2.0, Anchor::Middle),
         data::Align::Right => (right, Anchor::End),
     };
+    // the title is the heavier of the two
+    cv.begin_part(canvas::Part::Header {
+        title: default_weight >= 600,
+    });
     cv.text(
         ctx.fonts,
         &Text::new(&s, f, t.color)
             .anchor(a)
             .base(Base::Central)
-            .underline(t.font.underline),
+            .underline(t.font.underline)
+            .cut_from(text),
         x,
         y + h / 2.0,
     );
+    cv.end_part();
 }
 
 fn draw_visual(
@@ -1482,13 +1549,12 @@ fn draw_visual(
             body.set_mirrored(false);
         }
         match kind {
-            // a visual whose query fails as a whole (a visual calculation with an error in a
-            // cell, a legend with a second value, a calculation group over whole sparklines): its
+            // a visual whose query fails as a whole (a measure or a visual calculation with an error
+            // in a cell, a legend with a second value, a calculation group over whole sparklines): its
             // error state, as Power BI Desktop 2.160.1233.0 shows the whole visual in error
             // (docs/formats/visual-calculations.md, docs/formats/sparklines.md)
             _ if visual_error(v).is_some() => {
-                let (error, name) = visual_error(v).unwrap_or_default();
-                visual_error_state(&mut body, ctx, b, &error, &name);
+                visual_error_state(&mut body, ctx, b, &visual_error(v).unwrap_or_default());
                 note.status = "error";
                 note.note = Some(data::clip(sk(get(get(v, "data"), "error"), "reason"), 600));
             }
@@ -1497,12 +1563,13 @@ fn draw_visual(
             None if get(v, "spec").is_object() => {
                 let ds = data::dataset(v, "spec", ctx);
                 match spec::spec_body(&mut body, v, &ds, b, ctx) {
-                    Ok(()) if ds.fake => {
+                    Ok(_) if ds.fake => {
                         note.status = "preview";
                         note.note = ds.reason.clone();
                         body_alpha = 0.5;
                     }
-                    Ok(()) => {}
+                    // what it leaves out past its limits, as it says itself
+                    Ok(left) => note.note = left,
                     Err(e) => {
                         bodies::placeholder(&mut body, v, b, ctx);
                         note.status = "placeholder";
@@ -1515,12 +1582,13 @@ fn draw_visual(
             None if get(v, "chart_pack").is_object() => {
                 let ds = data::dataset(v, "chart_pack", ctx);
                 match chart_pack::body(&mut body, v, &ds, b, ctx) {
-                    Ok(()) if ds.fake => {
+                    Ok(_) if ds.fake => {
                         note.status = "preview";
                         note.note = ds.reason.clone();
                         body_alpha = 0.5;
                     }
-                    Ok(()) => {}
+                    // what it leaves out past its limits, as it says itself
+                    Ok(left) => note.note = left,
                     Err(e) => {
                         bodies::placeholder(&mut body, v, b, ctx);
                         note.status = "placeholder";
@@ -1533,12 +1601,13 @@ fn draw_visual(
             None if get(v, "bicraft_visual").is_object() => {
                 let ds = data::dataset(v, "bicraft_visual", ctx);
                 match bvis::body(&mut body, v, &ds, b, ctx) {
-                    Ok(()) if ds.fake => {
+                    Ok(_) if ds.fake => {
                         note.status = "preview";
                         note.note = ds.reason.clone();
                         body_alpha = 0.5;
                     }
-                    Ok(()) => {}
+                    // what it leaves out past its limits, as it says itself
+                    Ok(left) => note.note = left,
                     Err(e) => {
                         bodies::placeholder(&mut body, v, b, ctx);
                         note.status = "placeholder";
@@ -1613,6 +1682,7 @@ fn draw_visual(
                     } else if ds.note.is_some() {
                         note.note = ds.note.clone().map(|n| format!("filters ignored: {n}"));
                     }
+                    let b = say_unread(&mut body, v, &ds, b, ctx, &mut note.note);
                     match gantt::gantt_body(&mut body, v, &ds, b, ctx) {
                         None => {
                             bodies::placeholder(&mut body, v, b, ctx);
@@ -1632,6 +1702,8 @@ fn draw_visual(
             // longitude, a shape map's custom areas, else a placeholder saying why
             Some(k) if maps::MAP_KINDS.contains(&k) => {
                 let ds = data::dataset(v, k, ctx);
+                let mut unread = None;
+                let b = say_unread(&mut body, v, &ds, b, ctx, &mut unread);
                 let out = if k == "mapShape" {
                     maps::shape_map(&mut body, v, &ds, b, &f, ctx)
                 } else {
@@ -1639,6 +1711,7 @@ fn draw_visual(
                 };
                 note.status = out.status;
                 note.note = out.note;
+                add_note(&mut note.note, unread);
                 if ds.fake && out.status == "drawn" {
                     note.status = "preview";
                     note.note = ds.reason.clone();
@@ -1685,6 +1758,38 @@ fn draw_visual(
                             note.note = Some(format!("negative values not drawn: {n}"));
                         }
                     }
+                    // what its visual calculations do not take into account
+                    for n in data::arr(get(get(v, "data"), "visual_calculations_notes"))
+                        .iter()
+                        .take(8)
+                    {
+                        let n = data::clip(n.as_str().unwrap_or_default(), 600);
+                        note.note = Some(match note.note.take() {
+                            Some(before) => format!("{before}; {n}"),
+                            None => n,
+                        });
+                    }
+                    // the rows the engine does not read: never a part shown as the whole
+                    let shown = !k.starts_with("slicer") || slicers::lists(v, k, &ds, ctx, b);
+                    if shown {
+                        b = say_unread(&mut body, v, &ds, b, ctx, &mut note.note);
+                    }
+                    // the series and the columns past the limits
+                    if !ds.fake && SERIES_KINDS.contains(&k) {
+                        let n = data::series_left(&ds);
+                        b = parts::series_line(&mut body, ctx, b, n);
+                        add_note(&mut note.note, (n > 0).then(|| format!("series not drawn: {n}")));
+                    }
+                    if !ds.fake && matches!(k, "table" | "matrix") {
+                        let members = if k == "matrix" {
+                            tables::columns_left(&ds)
+                        } else {
+                            0
+                        };
+                        let n = members.saturating_add(data::fields_left(v));
+                        b = parts::columns_line(&mut body, ctx, b, n);
+                        add_note(&mut note.note, (n > 0).then(|| format!("columns not drawn: {n}")));
+                    }
                     match f.sm {
                         Some(_) if !ds.fake && SM_KINDS.contains(&k) => {
                             small_multiples(&mut body, &ds, b, &f, ctx, k);
@@ -1726,7 +1831,19 @@ fn draw_visual(
                 ));
             }
         }
-        cv.draw(&body, pl, ly, body_alpha);
+        // where a click on it goes, for a file, which has no reader's state: a web address, a page
+        let to = Some(ib)
+            .filter(|b| get(b, "enabled") != &Value::Bool(false))
+            .filter(|_| matches!(kind, Some("button" | "image" | "shape")))
+            .and_then(|b| match sk(b, "kind") {
+                "WebUrl" => canvas::LinkTo::web(sk(b, "url")),
+                "PageNavigation" => Some(sk(b, "page"))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| canvas::LinkTo::Page(p.to_string())),
+                _ => None,
+            });
+        let (bw, bh) = (body.w, body.h);
+        cv.link(to, (pl, ly, bw, bh), |cv| cv.draw(&body, pl, ly, body_alpha));
     }
     if empty_prompt {
         empty_visual_prompt(&mut cv, ctx, w);
@@ -1768,6 +1885,42 @@ fn draw_visual(
     page.draw(&cv, x, y, opacity);
     note.faint_labels = std::mem::take(&mut cv.faint);
     note
+}
+
+/// The kinds of the charts whose series the renderer caps ([`data::series_left`]).
+const SERIES_KINDS: &[&str] = &[
+    "col", "colS", "colP", "bar", "barS", "barP", "line", "area", "areaS", "areaP", "combo", "comboS",
+    "ribbon",
+];
+
+/// Adds `more` to what `note` says.
+fn add_note(note: &mut Option<String>, more: Option<String>) {
+    let Some(more) = more else { return };
+    *note = Some(match note.take() {
+        Some(n) => format!("{n}; {more}"),
+        None => more,
+    });
+}
+
+/// Says under visual `v`, and in its `note`, which rows of its result are not read, when some are
+/// not; returns the box left to it.
+fn say_unread(
+    body: &mut Canvas,
+    v: &Value,
+    ds: &data::Dataset,
+    b: Bx,
+    ctx: &Ctx<'_>,
+    note: &mut Option<String>,
+) -> Bx {
+    if ds.fake {
+        return b;
+    }
+    let why = ctx.unread_of().or_else(|| further::first_only(v, ds.truncated));
+    let Some(u) = further::Unread::of(get(v, "data"), why) else {
+        return b;
+    };
+    add_note(note, Some(u.note()));
+    parts::unread_line(body, ctx, b, &u)
 }
 
 /// The visual's own area in the hit map: it catches clicks like the viewer's visual box (a
@@ -2013,11 +2166,13 @@ const SM_FLUENT2_TITLE: (f32, f32) = (12.0, 5.0);
 const SM_MAX_PANELS: usize = 36;
 
 /// The small multiple of each of `values` (the rows' split values) as the grid orders them: its
-/// rank among the distinct values (`key_of`), in their values' order (`cmp_raw`, then their
-/// keys), and how many distinct values there are. The engine numbers the multiples of its
-/// windows (`visual.rows`, #35) with it too, so a window's multiples take their place in the grid.
+/// rank among the distinct values (`key_of`), and how many distinct values there are. They are in
+/// the order of the column's model sort-by `keys` ([`sort_keys_of`]), then of the values
+/// (`cmp_raw`), then of their keys. The engine numbers the multiples of its windows
+/// (`visual.rows`, #35) with it too, so a window's multiples take their place in the grid.
 pub fn multiple_ranks<'a>(
     lang: TextOrder,
+    keys: Option<&HashMap<String, Value>>,
     values: impl IntoIterator<Item = &'a Value>,
 ) -> (Vec<usize>, usize) {
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -2035,7 +2190,7 @@ pub fn multiple_ranks<'a>(
         .collect();
     let mut order: Vec<usize> = (0..firsts.len()).collect();
     order.sort_by(|a, b| match (firsts.get(*a), firsts.get(*b)) {
-        (Some(x), Some(y)) => cmp_raw(lang, x.0, y.0).then_with(|| x.1.cmp(&y.1)),
+        (Some(x), Some(y)) => data::cmp_by(lang, keys, x.0, y.0).then_with(|| x.1.cmp(&y.1)),
         _ => std::cmp::Ordering::Equal,
     });
     let mut rank = vec![0usize; firsts.len()];
@@ -2181,6 +2336,7 @@ fn multiples_grid(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx
     // from multiple `base` of the `all` the whole result has
     let (ranks, held) = multiple_ranks(
         ctx.order,
+        ds.cols.get(ci).and_then(|c| c.sort_keys.as_deref()),
         ds.rows.iter().map(|r| r.get(ci).unwrap_or(&Value::Null)),
     );
     let mut groups: Vec<(Value, Vec<Vec<Value>>, Vec<usize>)> =
@@ -2453,11 +2609,15 @@ mod analytics_tests;
 #[cfg(test)]
 mod bar_label_tests;
 #[cfg(test)]
+mod cuts_tests;
+#[cfg(test)]
 mod maps_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod numaxis_tests;
+#[cfg(test)]
+mod own_data_tests;
 #[cfg(test)]
 mod pdf_tests;
 #[cfg(test)]
@@ -2471,24 +2631,60 @@ mod tempdir;
 mod tests;
 #[cfg(test)]
 mod timeaxis_tests;
+#[cfg(test)]
+mod viewer_tests;
 
-/// The kind and name of a visual whose query fails as a whole (`data.error`: `kind`, `name`; the
-/// data the preview kept beside it is not drawn).
-fn visual_error(v: &Value) -> Option<(String, String)> {
+/// What a visual whose query fails as a whole says of it (`data.error`; the data the preview kept
+/// beside it is not drawn).
+#[derive(Default)]
+struct VisualError {
+    kind: String,
+    /// The calculation, measure or value that fails.
+    name: String,
+    /// DAX's error, of a measure or a value.
+    why: String,
+    /// The error, when the UI strings word it.
+    cause: String,
+}
+
+/// The error of a visual whose query fails as a whole.
+fn visual_error(v: &Value) -> Option<VisualError> {
     let e = get(get(v, "data"), "error");
     let kind = sk(e, "kind");
     if kind.is_empty() {
         return None;
     }
-    Some((kind.to_string(), data::clip(sk(e, "name"), 200)))
+    Some(VisualError {
+        kind: kind.to_string(),
+        name: data::clip(sk(e, "name"), 200),
+        why: data::clip(sk(e, "why"), 400),
+        cause: sk(e, "cause").to_string(),
+    })
 }
 
 /// A visual's error state: a crossed circle and the headline over the detail, centred, in the
-/// theme's foreground and muted inks; nothing of the visual's data. `kind` and `name` come from
-/// [`visual_error`].
-fn visual_error_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, kind: &str, name: &str) {
+/// theme's foreground and muted inks; nothing of the visual's data.
+fn visual_error_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, error: &VisualError) {
+    let name = error.name.as_str();
     let headline = ctx.t("visual_error", "This visual can't show its data");
-    let detail = match kind {
+    let why = || match error.cause.as_str() {
+        "too_large" => ctx.t(
+            "visual_error_too_large",
+            "a Currency result is too large or too small.",
+        ),
+        "by_zero" => ctx.t("visual_error_by_zero", "a Currency is divided by zero."),
+        _ => error.why.clone(),
+    };
+    let detail = match error.kind.as_str() {
+        "measure" => ctx
+            .t("visual_error_measure", "The measure {0} has an error: {1}")
+            .replacen("{1}", &why(), 1)
+            .replacen("{0}", name, 1),
+        "value" if name.is_empty() => why(),
+        "value" => ctx
+            .t("visual_error_value", "{0} has an error: {1}")
+            .replacen("{1}", &why(), 1)
+            .replacen("{0}", name, 1),
         "visual_calculation" => ctx
             .t(
                 "visual_error_calculation",

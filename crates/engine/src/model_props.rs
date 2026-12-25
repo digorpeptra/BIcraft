@@ -31,11 +31,12 @@ use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::commands::model;
+use crate::date_table::is_key;
 use crate::edit::{
     self, Edit, apply, check_name, dax_column, dax_measure, dax_table, measure_position, summarize,
     table_index,
 };
-use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
+use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param, unless_changed};
 use crate::preview::Key;
 
 const MEASURE_KEYS: &[&str] = &["format_string_definition", "data_category"];
@@ -227,6 +228,12 @@ pub(crate) fn measure_add(s: &mut Session, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn measure_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*unless_changed(p, "the measure's formula", || {
+        let name = p.get("name")?.as_str()?;
+        let mut all = s.model.as_ref()?.tables.iter().flat_map(|t| &t.measures);
+        all.find(|m| m.name.eq_ignore_ascii_case(name))
+            .map(|m| m.expression.clone())
+    })?;
     let (base, own) = split(p, MEASURE_KEYS)?;
     let static_given = p.get("format_string").is_some();
     if own.is_empty() && !static_given {
@@ -497,10 +504,6 @@ pub(crate) fn available_in_mdx(c: &Column) -> bool {
         .unwrap_or(true)
 }
 
-fn is_key(c: &Column) -> bool {
-    c.extra.get("isKey").and_then(Value::as_bool) == Some(true)
-}
-
 pub(crate) fn column_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let (base, own) = split(p, COLUMN_KEYS)?;
     if own.is_empty() {
@@ -521,6 +524,13 @@ pub(crate) fn column_add(s: &mut Session, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn column_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*unless_changed(p, "the column's formula", || {
+        let (table, name) = (p.get("table")?.as_str()?, p.get("name")?.as_str()?);
+        let mut tables = s.model.as_ref()?.tables.iter();
+        let t = tables.find(|t| t.name.eq_ignore_ascii_case(table))?;
+        let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+        c.expression.clone()
+    })?;
     let (base, own) = split(p, COLUMN_KEYS)?;
     if own.is_empty() {
         return edit::column_set(s, p);
@@ -568,7 +578,10 @@ fn shown(v: &CellValue) -> String {
 fn values(s: &Session, table: &str, column: &str) -> Result<Vec<CellValue>, String> {
     match crate::preview::column_values(s, table, column, MAX_CHECK_ROWS) {
         Ok(Some(v)) => Ok(v),
-        Ok(None) => Err(format!("no data is available for {}", dax_column(table, column))),
+        Ok(None) => Err(format!(
+            "the values of {} are not loaded, so they cannot be checked: refresh the table first (model.refresh)",
+            dax_column(table, column)
+        )),
         Err(e) => Err(e),
     }
 }
@@ -817,11 +830,12 @@ fn set_column_props(
             Some(None) => Some(None),
             None => None,
         };
+        let missing = crate::not_found::column(t, column);
         let c = t
             .columns
             .iter_mut()
             .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
-            .ok_or_else(|| format!("no column `{column}` in table `{table_name}`"))?;
+            .ok_or(missing)?;
         if let Some(v) = sort_target {
             c.sort_by_column = v;
         }
@@ -863,12 +877,10 @@ fn check_column_props(
     column: &str,
     props: &ColumnProps,
 ) -> Result<Vec<String>, String> {
-    let t = m
-        .table(table)
-        .ok_or_else(|| format!("no table named `{table}`"))?;
+    let t = m.table(table).ok_or_else(|| crate::not_found::table(m, table))?;
     let c = t
         .column(column)
-        .ok_or_else(|| format!("no column `{column}` in table `{}`", t.name))?;
+        .ok_or_else(|| crate::not_found::column(t, column))?;
     let me = dax_column(&t.name, &c.name);
     if let Some(Some(target)) = &props.sort_by {
         let b = t.column(target).ok_or_else(|| {
@@ -1017,11 +1029,12 @@ fn set_annotation(s: &mut Session, p: &Value, target: Target) -> Result<Value, S
                     .get_mut(ti)
                     .ok_or_else(|| "internal: table index out of range".to_string())?;
                 let tn = t.name.clone();
+                let missing = crate::not_found::column(t, column);
                 let c = t
                     .columns
                     .iter_mut()
                     .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
-                    .ok_or_else(|| format!("no column `{column}` in table `{tn}`"))?;
+                    .ok_or(missing)?;
                 let mut r = Map::new();
                 r.insert("table".into(), json!(tn));
                 r.insert("column".into(), json!(c.name));
@@ -1454,12 +1467,10 @@ pub(crate) fn column_remove_variation(s: &mut Session, p: &Value) -> Result<Valu
     let force = force(p)?;
     let (gone, tables) = {
         let m = model(s)?;
-        let t = m
-            .table(table)
-            .ok_or_else(|| format!("no table named `{table}`"))?;
+        let t = m.table(table).ok_or_else(|| crate::not_found::table(m, table))?;
         let c = t
             .column(column)
-            .ok_or_else(|| format!("no column `{column}` in table `{}`", t.name))?;
+            .ok_or_else(|| crate::not_found::column(t, column))?;
         let all = all_variations(m);
         let mine: Vec<VarRef> = all
             .iter()

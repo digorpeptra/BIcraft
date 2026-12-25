@@ -139,60 +139,70 @@ fn what_is_not_a_request_closes_the_connection() {
     assert!(c.closed());
 }
 
+/// Each bound on a server of its own, the others left wide: a busy machine meets none by accident.
 #[test]
 fn the_bounds_hold() {
-    let limits = Limits {
-        connections: 2,
-        per_second: 3,
-        line_bytes: 256,
-        idle: Duration::from_millis(400),
-        write: Duration::from_secs(5),
-        reply: Duration::from_millis(300),
-    };
-    let (srv, rx) = server(limits);
-    let token = srv.token().to_string();
     // a line too long: one error, closed
+    let (srv, _rx) = server(Limits {
+        line_bytes: 256,
+        ..Limits::default()
+    });
     let mut c = Client::new(srv.addr());
     c.raw(&[b'x'; 300]);
     let r = c.line().unwrap();
     assert!(r["error"].as_str().unwrap().contains("longer than 256"), "{r}");
     assert!(c.closed());
     // the window does not answer: a timeout, and the request will never run
+    let (srv, rx) = server(Limits {
+        reply: Duration::from_millis(300),
+        ..Limits::default()
+    });
     let mut c = Client::new(srv.addr());
-    let r = c.call(json!({"id": 1, "method": "ui.inspect", "token": token}));
+    let r = c.call(json!({"id": 1, "method": "ui.inspect", "token": srv.token()}));
     assert!(r["error"].as_str().unwrap().contains("will not run"), "{r}");
     let job = rx.try_recv().unwrap();
     assert!(!job.answer(json!(null)), "an abandoned job ran");
     // idle: a notice, then closed
+    let (srv, _rx) = server(Limits {
+        idle: Duration::from_millis(100),
+        ..Limits::default()
+    });
+    let mut c = Client::new(srv.addr());
     let r = c.line().unwrap();
     assert_eq!(r["closed"], "idle");
     assert!(c.closed());
-    // requests per second
+    // requests per second, sent at once: three are served, and the server says when it is too many
+    let (srv, rx) = server(Limits {
+        per_second: 3,
+        ..Limits::default()
+    });
     echo(rx);
     let mut c = Client::new(srv.addr());
-    let replies: Vec<Value> = (0..5)
-        .map(|i| c.call(json!({"id": i, "method": "m", "token": token})))
+    let burst: String = (0..60)
+        .map(|i| format!("{}\n", json!({"id": i, "method": "m", "token": srv.token()})))
         .collect();
+    c.raw(burst.as_bytes());
+    let replies: Vec<Value> = (0..60).map(|_| c.line().expect("a reply")).collect();
     assert!(replies.iter().take(3).all(|r| r["ok"] == true));
+    let refused: Vec<&Value> = replies.iter().filter(|r| r["ok"] != true).collect();
+    assert!(!refused.is_empty(), "60 requests at 3 a second were all served");
     assert!(
-        replies
+        refused
             .iter()
-            .skip(3)
             .all(|r| r["error"].as_str().unwrap().contains("busy"))
     );
     // connections at once: the third is refused
-    drop(c);
-    std::thread::sleep(Duration::from_millis(100));
+    let (srv, rx) = server(Limits {
+        connections: 2,
+        ..Limits::default()
+    });
+    echo(rx);
     let mut a = Client::new(srv.addr());
     let mut b = Client::new(srv.addr());
-    assert_eq!(
-        a.call(json!({"id": 1, "method": "m", "token": token}))["ok"],
-        true
-    );
-    assert_eq!(
-        b.call(json!({"id": 1, "method": "m", "token": token}))["ok"],
-        true
-    );
+    for c in [&mut a, &mut b] {
+        let r = c.call(json!({"id": 1, "method": "m", "token": srv.token()}));
+        assert_eq!(r["ok"], true);
+    }
     let mut d = Client::new(srv.addr());
     let r = d.line().unwrap();
     assert!(

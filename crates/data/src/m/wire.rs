@@ -12,13 +12,15 @@
 //! by its bytes so a repeated one is never copied. The first value of a chunk that does not load
 //! that way (an error value, a value the conversion refuses, any other kind) turns its column
 //! into one value per row for the general path, for that chunk. Full chunks go to the receiver
-//! as the rows arrive.
+//! as the rows arrive. A column of no type is packed too, in the type of its values so far
+//! ([`Filled`]): its own is known once every row is read.
 
-use bicraft_vertipaq::CodedColumn;
+use bicraft_vertipaq::{CodedColumn, TextRows};
 
 use super::fastremote;
+use super::packed::Filled;
 use super::remote;
-use crate::connect::{CHUNK_ROWS, ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue};
+use crate::connect::{CHUNK_ROWS, ConnectError, ConnectErrorKind, RemoteColumn, RemoteType, RemoteValue};
 use crate::value::{self as cv, Coercion};
 use crate::{CellValue, DataType, Values};
 
@@ -107,6 +109,8 @@ impl ColumnChunk {
 pub(crate) enum Built {
     /// Converted and coerced to the column's declared type.
     Packed(Values),
+    /// Converted, of a column of no type.
+    Untyped(Box<Filled>),
     /// One value per row for the general path.
     Mixed(Vec<Pending>),
 }
@@ -119,9 +123,80 @@ pub(crate) enum Pending {
     Raw(RemoteValue),
 }
 
+/// The columns M gives no type but the one a step writes (the aggregates of a group, the values of
+/// an unpivot): a load takes that one, or the one their values have. One entry for each column,
+/// `None` for one of the source's type.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Untyped(pub(super) Vec<Option<Made>>);
+
+/// One of them.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Made {
+    /// A sum, a double in M ([`as_sum`]).
+    pub(super) sum: bool,
+    /// The type a load gives the column; `None`: its values'.
+    pub(super) given: Option<DataType>,
+}
+
+impl Untyped {
+    fn made(&self, i: usize) -> Option<&Made> {
+        self.0.get(i).and_then(Option::as_ref)
+    }
+
+    /// Whether column `i` is one of them.
+    fn holds(&self, i: usize) -> bool {
+        self.made(i).is_some()
+    }
+
+    fn sum(&self, i: usize) -> bool {
+        self.made(i).is_some_and(|m| m.sum)
+    }
+
+    /// The type a load gives column `i`, one of them.
+    fn declared(&self, i: usize) -> Option<DataType> {
+        self.made(i).and_then(|m| m.given)
+    }
+
+    fn types(&self, columns: &mut [RemoteColumn]) {
+        for (i, c) in columns.iter_mut().enumerate() {
+            if self.holds(i) {
+                c.ty = RemoteType::Any;
+            }
+        }
+    }
+
+    /// Rows read as values, their columns and sums as [`ColumnChunks`] hands them over.
+    pub(super) fn rows(&self, rows: &mut crate::connect::RemoteRows) {
+        self.types(&mut rows.columns);
+        if self.0.iter().flatten().any(|m| m.sum) {
+            for row in &mut rows.rows {
+                for (i, v) in row.iter_mut().enumerate() {
+                    if self.sum(i) {
+                        *v = as_sum(std::mem::replace(v, RemoteValue::Null));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A sum the source made exactly as M's `List.Sum` gives it, a double.
+fn as_sum(v: RemoteValue) -> RemoteValue {
+    match v {
+        RemoteValue::Int(i) => RemoteValue::Double(i as f64),
+        RemoteValue::Decimal(t) => match t.trim().parse::<f64>() {
+            Ok(x) => RemoteValue::Double(x),
+            Err(_) => RemoteValue::Decimal(t),
+        },
+        v => v,
+    }
+}
+
 /// A column being written: its declared type and rows.
 struct Col {
     declared: Option<DataType>,
+    /// A sum of a group ([`Untyped`]).
+    sum: bool,
     built: Built,
 }
 
@@ -150,15 +225,16 @@ impl Col {
                 values: Vec::with_capacity(rows),
                 blank: Vec::new(),
             }),
-            Some(DataType::String | DataType::Boolean) => {
-                Some(Values::Coded(CodedColumn::with_capacity(rows)))
-            }
+            Some(DataType::String) => Some(Values::Texts(TextRows::with_capacity(rows))),
+            Some(DataType::Boolean) => Some(Values::Coded(CodedColumn::with_capacity(rows))),
             _ => None,
         };
         Col {
             declared,
+            sum: false,
             built: match packed {
                 Some(p) => Built::Packed(p),
+                None if declared.is_none() => Built::Untyped(Box::new(Filled::new(None, true))),
                 None => Built::Mixed(Vec::new()),
             },
         }
@@ -167,14 +243,19 @@ impl Col {
     fn len(&self) -> usize {
         match &self.built {
             Built::Packed(p) => p.len(),
+            Built::Untyped(f) => f.len(),
             Built::Mixed(m) => m.len(),
         }
     }
 
     /// Appends a value for the general path; the column holds one value per row from now on.
     fn push_pending(&mut self, v: Pending) {
-        if let Built::Packed(p) = &mut self.built {
-            let cells = std::mem::replace(p, Values::Cells(Vec::new())).into_cells();
+        let cells = match &mut self.built {
+            Built::Packed(p) => Some(std::mem::replace(p, Values::Cells(Vec::new())).into_cells()),
+            Built::Untyped(f) => Some(std::mem::replace(&mut **f, Filled::new(None, true)).into_cells()),
+            Built::Mixed(_) => None,
+        };
+        if let Some(cells) = cells {
             let mut m = Vec::with_capacity(CHUNK_ROWS.max(cells.len()));
             m.extend(cells.into_iter().map(Pending::Cell));
             self.built = Built::Mixed(m);
@@ -200,6 +281,7 @@ impl Col {
                     Ok(Err(c)) | Err(c) => c,
                 }
             }
+            (Built::Untyped(f), _) => return f.push(c),
             _ => c,
         };
         self.push_pending(Pending::Cell(c));
@@ -207,6 +289,7 @@ impl Col {
 
     /// A source's value, a text of at most `max_text` bytes taken as it is.
     fn value(&mut self, v: RemoteValue, max_text: usize) {
+        let v = if self.sum { as_sum(v) } else { v };
         // a whole number of at most 15 digits into a whole-number column: the number its
         // conversion (an M double) and the column's coercion give back, without them
         if let RemoteValue::Int(i) = v
@@ -259,7 +342,14 @@ fn pack(p: &mut Values, v: CellValue) -> Result<(), CellValue> {
         (Values::Real { values, blank }, CellValue::Null) => num(values, blank, None),
         (Values::DateTime { values, blank }, CellValue::DateTime(x)) => num(values, blank, Some(x)),
         (Values::DateTime { values, blank }, CellValue::Null) => num(values, blank, None),
-        (Values::Coded(c), CellValue::Text(t)) => return c.push_str(&t).map_err(|_| CellValue::Text(t)),
+        (Values::Texts(rows), CellValue::Text(t)) => {
+            return if rows.push(&t) {
+                Ok(())
+            } else {
+                Err(CellValue::Text(t))
+            };
+        }
+        (Values::Texts(rows), CellValue::Null) => rows.push_blank(),
         (Values::Coded(c), v @ (CellValue::Bool(_) | CellValue::Null)) => {
             return c.push(v.clone()).map_err(|_| v);
         }
@@ -275,7 +365,11 @@ fn pack(p: &mut Values, v: CellValue) -> Result<(), CellValue> {
 /// [`ColumnChunks::finish`] with the columns it read.
 pub struct ColumnChunks<'a> {
     max_text: usize,
+    /// The rows a chunk is given room for.
+    room: usize,
     out: &'a mut dyn FnMut(Handed) -> Result<(), ConnectError>,
+    /// The columns M gives no type ([`ColumnChunks::untyped`]).
+    untyped: Untyped,
     columns: Vec<RemoteColumn>,
     started: bool,
     cols: Vec<Col>,
@@ -287,13 +381,69 @@ pub struct ColumnChunks<'a> {
     failed: bool,
 }
 
+/// Makes the chunks of some rows of an answer on any thread ([`ColumnChunks::maker`]).
+#[derive(Clone)]
+pub struct ChunkMaker {
+    max_text: usize,
+    untyped: Untyped,
+    columns: Vec<RemoteColumn>,
+}
+
+/// Chunks made by a [`ChunkMaker`], for [`ColumnChunks::hand_made`].
+pub struct MadeChunks(Vec<Handed>);
+
+impl ChunkMaker {
+    /// The chunks of the `count` rows `write` writes, each ended ([`ColumnChunks::end_row`]).
+    pub fn make(
+        &self,
+        count: usize,
+        write: impl FnOnce(&mut ColumnChunks<'_>) -> Result<(), ConnectError>,
+    ) -> Result<MadeChunks, ConnectError> {
+        let mut made = Vec::new();
+        let mut keep = |h: Handed| {
+            made.push(h);
+            Ok(())
+        };
+        let mut rows = ColumnChunks::new(self.max_text, &mut keep).untyped(self.untyped.clone());
+        rows.room = count.min(CHUNK_ROWS);
+        rows.begin(&self.columns)?;
+        write(&mut rows)?;
+        rows.finish(Vec::new())?;
+        Ok(MadeChunks(made))
+    }
+}
+
 impl<'a> ColumnChunks<'a> {
+    /// What makes the chunks of the rows that follow on other threads, once [`ColumnChunks::begin`] was
+    /// called: they are handed over by [`ColumnChunks::hand_made`], in the rows' order.
+    pub fn maker(&self) -> ChunkMaker {
+        ChunkMaker {
+            max_text: self.max_text,
+            untyped: self.untyped.clone(),
+            columns: self.columns.clone(),
+        }
+    }
+
+    /// Hands `made` over after the rows written so far.
+    pub fn hand_made(&mut self, made: MadeChunks) -> Result<(), ConnectError> {
+        self.hand_over()?;
+        for h in made.0 {
+            self.sent = true;
+            let r = (self.out)(h);
+            self.failed |= r.is_err();
+            r?;
+        }
+        Ok(())
+    }
+
     /// Writes texts of at most `max_text` bytes as they are (a longer one takes the general
     /// path, which refuses it as the evaluator does).
     pub fn new(max_text: usize, out: &'a mut dyn FnMut(Handed) -> Result<(), ConnectError>) -> Self {
         Self {
             max_text,
+            room: CHUNK_ROWS,
             out,
+            untyped: Untyped::default(),
             columns: Vec::new(),
             started: false,
             cols: Vec::new(),
@@ -302,6 +452,13 @@ impl<'a> ColumnChunks<'a> {
             sent: false,
             failed: false,
         }
+    }
+
+    /// The columns `of` names are handed over as of no type, their values as an M column of the
+    /// type the grouping gives them, or of type `any`, holds them.
+    pub(super) fn untyped(mut self, of: Untyped) -> Self {
+        self.untyped = of;
+        self
     }
 
     /// The answer's columns, before its first value. Other columns than before start a new
@@ -324,9 +481,17 @@ impl<'a> ColumnChunks<'a> {
     fn fresh(&self) -> Vec<Col> {
         self.columns
             .iter()
-            .map(|c| {
-                let declared = super::column_type(&remote::column_of(c).ty).ok().flatten();
-                Col::new(declared, CHUNK_ROWS)
+            .enumerate()
+            .map(|(i, c)| {
+                let declared = if self.untyped.holds(i) {
+                    self.untyped.declared(i)
+                } else {
+                    super::column_type(&remote::column_of(c).ty).ok().flatten()
+                };
+                Col {
+                    sum: self.untyped.sum(i),
+                    ..Col::new(declared, self.room)
+                }
             })
             .collect()
     }
@@ -383,8 +548,10 @@ impl<'a> ColumnChunks<'a> {
             ));
         }
         self.sent = true;
+        let mut columns = self.columns.clone();
+        self.untyped.types(&mut columns);
         let chunk = ColumnChunk {
-            columns: self.columns.clone(),
+            columns,
             values: cols.into_iter().map(|c| c.built).collect(),
             rows,
         };
@@ -437,8 +604,8 @@ impl ValueWriter for ColumnChunks<'_> {
         };
         if t.len() <= max_text
             && col.declared == Some(DataType::String)
-            && let Built::Packed(Values::Coded(c)) = &mut col.built
-            && c.push_str(t).is_ok()
+            && let Built::Packed(Values::Texts(rows)) = &mut col.built
+            && rows.push(t)
         {
             return;
         }
@@ -449,9 +616,13 @@ impl ValueWriter for ColumnChunks<'_> {
     }
 
     fn decimal(&mut self, t: &str) {
+        let max_text = self.max_text;
         let Some(col) = self.col() else {
             return;
         };
+        if col.sum {
+            return col.value(RemoteValue::Decimal(t.to_string()), max_text);
+        }
         match fastremote::decimal_cell(t, col.declared) {
             Some(c) => col.cell(c),
             None => col.raw(RemoteValue::Decimal(t.to_string())),
@@ -462,11 +633,11 @@ impl ValueWriter for ColumnChunks<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::RemoteType;
 
     fn describe(b: &Built) -> String {
         match b {
             Built::Packed(p) => format!("packed {p:?}"),
+            Built::Untyped(_) => "untyped".into(),
             Built::Mixed(m) => m
                 .iter()
                 .map(|p| match p {

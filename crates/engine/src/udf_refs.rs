@@ -47,7 +47,10 @@ fn push(out: &mut Vec<Value>, of: &Value, text: &str, spans: &[Span]) {
 
 /// The function `name`: its name and definition as stored.
 fn stored(m: &bicraft_model::SemanticModel, name: &str) -> Result<(String, String), String> {
-    udf::model_function(m, name).ok_or_else(|| format!("the model has no user-defined function `{name}`"))
+    udf::model_function(m, name).ok_or_else(|| {
+        let names = udf::model_function_names(m);
+        crate::not_found::function(names.iter().map(String::as_str), name)
+    })
 }
 
 /// `function.references {name, parameter?}`.

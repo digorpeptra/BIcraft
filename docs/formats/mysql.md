@@ -133,7 +133,7 @@ flags, the collation id (63 is binary) and the length. Values come as text, `BIT
 | `BIT(1)` | `logical` | none |
 | `BIT(2)`–`BIT(63)` | `Int64.Type` | none |
 | `BIT(64)` | `Decimal.Type` | none |
-| `DATE` | `date`; a zero date (`0000-00-00`, a zero month or day) is null | all (`DATE 'YYYY-MM-DD'`) |
+| `DATE` | `date`; a zero date (`0000-00-00`, a zero month or day) is null, and `0000-00-00` counts, groups and compares as one in folded queries (`CASE WHEN c >= DATE '0001-01-01' THEN c END`, `AND c >= …`; 2026-12-24, G612) | all (`DATE 'YYYY-MM-DD'`) |
 | `DATETIME`, `TIMESTAMP` | `datetime` (milliseconds; `TIMESTAMP` in the session's time zone); a zero date is null | none |
 | `TIME` | `time`; a value outside 00:00:00–23:59:59 (MySQL's `TIME` spans ±838 hours) is an error naming the column | none |
 | `CHAR`, `VARCHAR`, `TEXT` types, `ENUM`, `SET`, `JSON` | `text` | none (see below) |
@@ -163,14 +163,18 @@ its collation, is compared converted to utf8mb4, the text the connection receive
 gets `COLLATE utf8mb4_bin` (MySQL Reference Manual, *CONVERT*; `COLLATE utf8mb4_bin` on the
 column itself is an error, and a `latin1_bin` comparison would convert the utf8mb4 literal to
 latin1, a character it lacks becoming `?`). The binary character set is bytes, not text.
-Tried against the fake server only. The mapping follows the protocol and
+A `UNION ALL` (`Table.Combine`, a table of several partitions) gives a `TINYINT(1)` column the
+width 4 in its answer, on MySQL 8.4 and MariaDB 10.11 alike (observed on 2026-12-23): the
+connector reads there as `logical` the columns that are so in their table. The mapping follows the protocol and
 the values; it was **not compared with Desktop's MySQL connector**, whose own mapping Learn does
 not document.
 
 ## SQL and folding
 
 Selection, removal, filters, lists (`IN`), `Table.FirstN` (`LIMIT n`), sorts, groups (integer
-sums as `CAST(SUM(x) AS SIGNED)`, MySQL summing integers as `DECIMAL`; `COUNT`; without keys
+sums as `CAST(SUM(x) AS SIGNED)`, MySQL summing integers as `DECIMAL`, but M's own sums of a `BIGINT`
+column, left as that `DECIMAL`: the cast cuts a sum past 64 bits to the largest without an error,
+observed on 2026-12-23; `COUNT`; without keys
 `HAVING COUNT(*) > 0`) and left joins fold into one `SELECT`, with the rules of *Query
 folding* ([data-sources.md](data-sources.md)). MySQL sorts nulls first ascending and last
 descending, M's order, so sorts carry no null clause. Identifiers are in backticks (doubled
@@ -282,7 +286,8 @@ refused): `mariadb_contents_runs_over_the_mysql_client` (`tests/fake_mysql.rs`: 
 shapes, `server;database`, folding, the sign-in without a database), the engine test
 `mariadb_from_get_data_to_refresh`, the DirectQuery fold test
 `mariadb_iterators_and_text_conditions_are_sent_in_the_group_by` and the Get data UI test
-`the_mariadb_entry_lists_every_database_and_loads_rows`. **No real MariaDB server was tried.**
+`the_mariadb_entry_lists_every_database_and_loads_rows`. `MariaDB.Contents` was
+not tried on a real server; MariaDB 10.11.14 was read through `MySQL.Database` (2026-12-23).
 
 ## SingleStore (2026-12-15, G21)
 

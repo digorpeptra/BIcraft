@@ -153,7 +153,7 @@ window asked for                            the file is already being read
 file.open done                              the model and the report are read
 snapshot N ready                            1: the pages; then the shown page's data; then the rest
 window and graphics device ready
-frame N starts, frame N laid out            the first 12 frames
+frame N starts, frame N laid out            the first 12 frames, or BICRAFT_TIMINGS_FRAMES=N of them
 page render starts, page rendered           the page's picture
 page shown, 4 of 4 visuals with their data
 ```
@@ -556,11 +556,116 @@ no difference shown between the three builds.
 **On Linux** (Ubuntu under WSL on the same laptop, 0.12.0 and main, five runs each; the change was not
 measured there), one frame while the column chart waits for rows can take 30–68 ms: in 2 runs of 5 with
 0.12.0, 4 of 5 with main. The window's thread waits for a lock of the C library's allocator then
-([G267](gaps-open.md#g267-a-frame-can-wait-for-the-allocator-on-linux-2026-12-23)).
+([G267](history/gaps-done.md#g267-a-frame-can-wait-for-the-allocator-on-linux-2026-12-23-closed-2026-12-23)).
+
+## Long runs of the running app (2026-12-23, Linux)
+
+**Measured** on a Linux container (4 cores of an Intel Xeon at 2.1 GHz, 15 GB, glibc 2.39), the desktop
+app itself under Xvfb with OpenGL in software, driven through its [control channel](desktop.md#control-channel-agents-drive-the-running-app);
+a release build without link-time optimization, 16 units. BIcraft's own numbers only. A frame is what the app does in it, from
+`frame N starts` to `frame N laid out` ([Timing the start](#timing-the-start), `BICRAFT_TIMINGS_FRAMES`):
+neither the tessellation nor the drawing. "Before" is the same tree without the changes below. The two
+builds took turns, nothing else running. Milliseconds: the median of the runs, their range in brackets.
+
+| Frames | | Before | After |
+|---|---|---:|---:|
+| Everything below, 200,000 rows (3 runs of 40 s) | median | 3.1 (2.7–3.4) | 2.0 (1.8–2.1) |
+| | 99th percentile | 10.9 (10.4–13.3) | 6.1 (5.1–6.4) |
+| | slowest | 17.3 (14.0–23.2) | 15.4 (15.0–17.8) |
+| Pages with a large column chart and a line, 200,000 rows (5 runs of 20 s) | median | 2.5 (2.3–2.8) | 1.7 (1.5–1.8) |
+| | 99th percentile | 8.2 (7.8–8.8) | 3.6 (3.1–3.9) |
+| | slowest | 12.5 (11.6–13.3) | 9.7 (8.6–13.4) |
+| The same, 1,000,000 rows (3 runs of 30 s) | median | 2.2 (2.1–2.2) | 1.9 (1.8–2.1) |
+| | slowest | **509 (476–513)** | **11.2 (9.1–13.6)** |
+| Model view, 300 tables, a table selected and the theme changed each time (3 runs of 15 s) | median | 6.5 (6.3–7.2) | 4.3 (4.3–4.3) |
+| | 95th percentile | 17.5 (17.3–22.2) | 12.9 (12.7–12.9) |
+
+"Everything": pages of ten visuals and of one large table, matrix, chart, list slicer and line; a visual moved
+and undone, slicer items picked and cleared, a measure added and undone, every view, both themes, a
+refresh every other round, a second file opened and closed.
+
+**What the window waited for** (G267). Its calls of `malloc`, `realloc` and `free` were timed one by one,
+with their call stacks and the heap each piece belonged to (a library of our own put before the C
+library's, not kept). Every slow `realloc` was of a piece from another thread's heap. The window freed
+3.2 million pieces that the source's and the render thread had made, in 25 s: replaced snapshots, page
+pictures, answers. The C library keeps some of those for the window's next small values; a list begun in
+one then grows in the other thread's heap, and waits for its lock, or tidies that heap itself, after a
+large result was freed there: up to 355 ms in one call at 1,000,000 rows.
+
+**What changed.** The window frees none of them any more (`crates/ui/src/discard.rs`): it holds snapshots,
+pictures and rows until nothing else uses them, then hands them to a thread that only frees; it takes
+apart copies of the answers and hands the originals over too. Some 270 such pieces were freed in 15 s after it, and no
+call waited on another thread's heap. The page shown was copied twice in every frame, its visuals' data included, by the
+canvas and the Filters pane: half of the window's 12,000 allocations a frame. The Model pane's tree lays
+out its rows in view. What is left in the slowest frames is mostly the window's thread losing its
+processor to the evaluation's threads: four cores were all busy.
+
+**What grows.** Nothing, in 20 minutes: 122 rounds of the changed build and 112 of the other, each on its own
+display. After the first rounds the memory of its own (`RssAnon`) went from 404 MiB (round 18) to 411 (round
+51), 411 (round 97) and 414 at the end; before the changes 406, 413, 414 and 426. File handles stayed at 17, threads
+between 22 and 24. Longer runs were not made.
+
+To do it again: start `bicraft FILE --control 0 --control-file F` with `BICRAFT_TIMINGS` and
+`BICRAFT_TIMINGS_FRAMES=4000000000`, send `ui.set {"page"}`, `command`, `app.open`, `ui.close {"what":
+"document"}` and `ui.wait` in a loop, and read `/proc/PID/status` after each round. One window a display: a
+covered one draws nothing ([G426](gaps-open.md#g426-a-covered-window-never-tells-an-agent-it-is-idle-2026-12-23)).
+
+## A window left open for days (2026-12-24, Linux)
+
+`apps/bicraft-desktop/tests/long_day.rs` plays days of use from a seed: the desktop app with its sources, its render
+thread, its settings and its recovery folder, drawn without a graphics card. Files are opened and closed, pages turned, measures
+added, undone and saved, a table read again from a web server that goes and comes back, the theme, the language and the
+window's size changed, the clock moved on eight hours, a save refused by the disk, the file written by another program.
+After each act the document's measures are those the test gave it; after each round every file is closed, no message is
+left, and threads, open files and textures are those of the first rounds. With files open and without, the
+window asks for no frame but the caret's.
+
+```text
+BICRAFT_DAY_ROUNDS=60 cargo test -p bicraft-desktop --test long_day -- --nocapture   # 6 rounds in the gate
+```
+
+**Measured**, BIcraft's own numbers, on a Linux container of 4 cores, test profile: 240 rounds (6,000 acts, 10 minutes), every
+file closed at the end of each. Threads 5 and open files 5 from the first round to the last; the font's texture and
+the pictures of the report templates, kept once in each language shown; the
+process's resident memory 130 MiB after the first round, 156 after 50, 168 after 110 and 170 at the end; the median
+frame of one same page 2.8 ms, within its noise. The rise of the first hundred rounds is the C library's (125 MiB at first and 135 to
+138 from round 50 on with `MALLOC_ARENA_MAX=1`).
+
+The app itself, under Xvfb with OpenGL in software, was driven through its control channel as well (test profile): 12,000
+acts in 45 minutes, 630 of them a save on a disk that was full and 638 a refresh whose server was gone. With every file closed, its
+memory of its own (`RssAnon`) was 128 MiB after the first round, 136 after 15, between 145 and 171 from then on and 146 at the end; its
+handles stayed at 16 and its threads at 22, no edit was lost and no message stayed.
+
+**At rest** the window draws nothing. What woke the processor was the look at each open file and its folders, every 150 ms:
+six files open, the process woke 109 times a second, and 75 since they are looked at once a second after a quiet minute
+([desktop.md](desktop.md#live-reload)); 69 of those are the control channel's, which is off unless asked for.
+
+The browser app has the same day in a real browser (`browser_control/day.rs`, [ci.md](ci.md#the-browser-tests)): in Chromium,
+over six rounds, the module's memory stayed at 20 to 21 MiB and the scripts' at 4 to 5, with one event stream open.
+
+## Where the time of a frame goes
+
+`crates/ui/src/tests/frame_cost_tests.rs` (since 2026-12-24) times the two parts of a frame, the pass and the tessellation,
+on six documents unlike each other, and counts the frames a window left alone asks for; the figures are in
+[benchmarks.md](benchmarks.md#where-the-time-of-a-frame-goes-2026-12-24). A change that makes frames cheaper is kept when it
+holds on three of them and no other gets slower.
+
+```text
+cargo test --release -p bicraft-ui --lib frames_of_six -- --nocapture --test-threads 1
+```
+
+- `BICRAFT_FRAME_FULL=1`: the documents at the sizes of benchmarks.md (the gate's are smaller);
+- `BICRAFT_FRAME_DOCS=sixty,rtl`: these documents only (`sixty`, `rows`, `tables`, `dax`, `rtl`, `refreshing`);
+- `BICRAFT_FRAME_SHOTS=DIR`: each document drawn in software as PNG, still and at work. Two runs of one build give the
+  same bytes, so two builds that do draw the same;
+- `BICRAFT_FRAME_SECS=5`: each document at work for five seconds, for a sampling profiler. Keep the symbols and the frame
+  pointers in the release build (`CARGO_PROFILE_RELEASE_STRIP=none`, `RUSTFLAGS="-C force-frame-pointers=yes"`).
+
+The page in Arabic is drawn with the bundled fonts, which lack its letters: they are laid out as boxes, so the cost of
+shaping real Arabic letters is not in the figures.
 
 ## Not covered
 
 See [gaps.md](gaps.md) G70: the GPU and the OS event loop (kittest has neither), the browser
-shell (wasm32), the soak driven through the running desktop app's control channel (the soak runs
-in kittest), Linux numbers, the row-by-row fallback's groups without a memory limit and View as's
+shell (wasm32), the row-by-row fallback's groups without a memory limit and View as's
 2,000,000-row cap.

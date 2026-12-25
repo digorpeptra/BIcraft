@@ -97,7 +97,7 @@ fn new_date_table_runs_the_command_and_says_what_it_made() {
     type_into(&mut h, "Last day", "2024-12-31");
     click(&mut h, "Fiscal year, quarter and month");
     click(&mut h, "Name the columns in that culture's language");
-    click(&mut h, "Sales[Order Date]");
+    // the fact's date column is ticked already
     click(&mut h, "Create");
     steps(&mut h, 8);
     let p = last_sent(&h, "model.add_date_table").expect("model.add_date_table was not sent");

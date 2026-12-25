@@ -17,6 +17,21 @@ use serde_json::{Value, json};
 
 use super::{Failure, INVALID, OK, USAGE_ERROR, print_json, usage};
 
+fn scale(text: &str) -> Result<f64, Failure> {
+    text.parse()
+        .ok()
+        .filter(|x: &f64| x.is_finite())
+        .ok_or_else(|| usage(format!("--scale: `{text}` is not a number")))
+}
+
+/// A folder that is not there gives no font: said, and the others are used.
+fn font_dir(dir: &str) -> &str {
+    if !Path::new(dir).is_dir() {
+        errln!("bicraft: warning: --font-dir {dir}: no such folder");
+    }
+    dir
+}
+
 pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
     let mut path: Option<&String> = None;
     let mut params = serde_json::Map::new();
@@ -36,12 +51,10 @@ pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
             }
             "--scale" => {
                 let s = val("--scale")?;
-                let x: f64 = s
-                    .parse()
-                    .map_err(|_| usage(format!("--scale: `{s}` is not a number")))?;
+                let x = scale(s)?;
                 params.insert("scale".into(), json!(x));
             }
-            "--font-dir" => dirs.push(json!(val("--font-dir")?)),
+            "--font-dir" => dirs.push(json!(font_dir(val("--font-dir")?))),
             "--data-root" => data_root = Some(val("--data-root")?),
             "--cache-abf" => cache_abf = Some(val("--cache-abf")?),
             "--lang" => {
@@ -106,16 +119,19 @@ pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
     if let Some(c) = cache_abf {
         open["cache_abf"] = json!(c);
     }
-    session
-        .execute("file.open", &open)
-        .map_err(|e| (USAGE_ERROR, e))?;
+    super::execute_open(&mut session, &open)?;
     if session.report.is_none() {
         let why = session.report_error.as_deref().unwrap_or("no report found");
         return Err((USAGE_ERROR, format!("{path}: cannot read the report: {why}")));
     }
+    let page = params
+        .get("page")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let v = session
         .execute("report.render", &Value::Object(params))
-        .map_err(|e| (USAGE_ERROR, e))?;
+        .map_err(|e| (USAGE_ERROR, crate::hints::closest_name(&session, &page, e)))?;
     print_json(&v);
     // --fail-on-empty: the JSON and PNGs are still written; the exit code says a visual had
     // no data (no_rows, blank_values or not_evaluated, `docs/render.md`, "Data states")
@@ -128,7 +144,7 @@ pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
         })
         .unwrap_or(0);
     if fail_on_empty && empty > 0 {
-        eprintln!("bicraft render: {empty} visual(s) without data (--fail-on-empty)");
+        errln!("bicraft render: {empty} visual(s) without data (--fail-on-empty)");
         return Ok(INVALID);
     }
     Ok(OK)
@@ -173,12 +189,10 @@ pub(crate) fn export_pdf(args: &[String]) -> Result<u8, Failure> {
             }
             "--scale" => {
                 let s = val("--scale")?;
-                let x: f64 = s
-                    .parse()
-                    .map_err(|_| usage(format!("--scale: `{s}` is not a number")))?;
+                let x = scale(s)?;
                 params.insert("scale".into(), json!(x));
             }
-            "--font-dir" => dirs.push(json!(val("--font-dir")?)),
+            "--font-dir" => dirs.push(json!(font_dir(val("--font-dir")?))),
             "--data-root" => data_root = Some(val("--data-root")?),
             "--lang" => {
                 params.insert("ui_language".into(), json!(val("--lang")?));
@@ -218,16 +232,19 @@ pub(crate) fn export_pdf(args: &[String]) -> Result<u8, Failure> {
     if let Some(d) = data_root {
         open["data_root"] = json!(d);
     }
-    session
-        .execute("file.open", &open)
-        .map_err(|e| (USAGE_ERROR, e))?;
+    super::execute_open(&mut session, &open)?;
     if session.report.is_none() {
         let why = session.report_error.as_deref().unwrap_or("no report found");
         return Err((USAGE_ERROR, format!("{path}: cannot read the report: {why}")));
     }
+    let page = params
+        .get("pages")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let v = session
         .execute("report.export_pdf", &Value::Object(params))
-        .map_err(|e| (USAGE_ERROR, e))?;
+        .map_err(|e| (USAGE_ERROR, crate::hints::closest_name(&session, &page, e)))?;
     print_json(&v);
     Ok(OK)
 }

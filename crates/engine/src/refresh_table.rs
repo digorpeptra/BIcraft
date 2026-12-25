@@ -11,6 +11,7 @@
 //! In the service, `DateTime.LocalNow()` is the service's clock (UTC); the UTC column is the one
 //! that means the same everywhere, and the measure reads it.
 
+use bicraft_daxlang::quote_table;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -30,11 +31,6 @@ pub(crate) fn m_expression() -> String {
         "let\n    Source = #table(\n        type table [#\"{UTC_COLUMN}\" = datetime, #\"{LOCAL_COLUMN}\" = datetime],\n        \
          {{{{DateTimeZone.RemoveZone(DateTimeZone.UtcNow()), DateTime.LocalNow()}}}}\n    )\nin\n    Source"
     )
-}
-
-/// A table name as a quoted DAX table reference.
-fn quoted(table: &str) -> String {
-    format!("'{}'", table.replace('\'', "''"))
 }
 
 /// `table.add_refresh_info {name?, measure?, measure_name?, hidden?}`.
@@ -82,7 +78,7 @@ pub(crate) fn add_refresh_info(s: &mut Session, p: &Value) -> Result<Value, Stri
         "m": m,
     });
     if with_measure {
-        let expression = format!("MAX({}[{UTC_COLUMN}])", quoted(&name));
+        let expression = format!("MAX({}[{UTC_COLUMN}])", quote_table(&name));
         crate::model_props::measure_add(
             s,
             &json!({

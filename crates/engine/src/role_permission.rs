@@ -62,7 +62,7 @@ pub(crate) fn role_set_permission(s: &mut Session, p: &Value) -> Result<Value, S
                     .filter(|x| !x.is_row_number())
                     .find(|x| x.name.eq_ignore_ascii_case(c))
                     .map(|x| x.name.clone())
-                    .ok_or_else(|| format!("no column `{c}` in table {}", dax_table(&table_name)))?,
+                    .ok_or_else(|| crate::not_found::column(t, c))?,
             ),
         };
         if column_name.is_none() && value == Some("none") {

@@ -25,6 +25,7 @@ mod linq;
 mod names;
 mod objects;
 mod pairs;
+mod sense;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -47,8 +48,11 @@ pub const DEFAULT_RULES_JSON: &str = include_str!("../rules/BPARules.json");
 pub const DEFAULT_SOURCE: &str = "default";
 
 /// The rule on hidden measures no DAX expression references: it asks to delete them, so it is held
-/// back for the measures a report uses ([`Options::report_measures`]).
+/// back for the measures a report uses ([`Options::report_fields`]).
 pub const UNNECESSARY_MEASURES: &str = "UNNECESSARY_MEASURES";
+
+/// The same rule on hidden columns, held back for the columns a report uses.
+pub const UNNECESSARY_COLUMNS: &str = "UNNECESSARY_COLUMNS";
 
 /// Most rules read from one rule file.
 pub const MAX_RULES: usize = 10_000;
@@ -208,19 +212,21 @@ pub struct Options {
     pub severity_min: u8,
     /// Most findings returned; the rest are counted in [`Analysis::findings_omitted`].
     pub max_findings: usize,
-    /// The measures the open report uses, as lower-cased (table, measure) names: a visual, a title
-    /// or any other formatting taken from a field, a filter, a report-level measure. A model alone
-    /// does not show these uses, so [`UNNECESSARY_MEASURES`] finds none of these measures.
-    pub report_measures: HashSet<(String, String)>,
+    /// The measures and columns the open report uses, as lower-cased (table, name) pairs: a visual, a
+    /// title or any other formatting taken from a field, a filter, a report-level measure. A model
+    /// alone does not show these uses, so [`UNNECESSARY_MEASURES`] and [`UNNECESSARY_COLUMNS`] find
+    /// none of them.
+    pub report_fields: HashSet<(String, String)>,
 }
 
 impl Options {
-    /// Whether `rule` leaves the measure `table`[`name`] alone because the report uses it.
+    /// Whether `rule` leaves `table`[`name`] alone because the report uses it.
     fn kept_for_report(&self, rule: &str, table: &str, name: &str) -> bool {
-        !self.report_measures.is_empty()
-            && rule.eq_ignore_ascii_case(UNNECESSARY_MEASURES)
+        !self.report_fields.is_empty()
+            && (rule.eq_ignore_ascii_case(UNNECESSARY_MEASURES)
+                || rule.eq_ignore_ascii_case(UNNECESSARY_COLUMNS))
             && self
-                .report_measures
+                .report_fields
                 .contains(&(table.to_lowercase(), name.to_lowercase()))
     }
 }
@@ -231,7 +237,7 @@ impl Default for Options {
             rule_ids: None,
             severity_min: 1,
             max_findings: DEFAULT_MAX_FINDINGS,
-            report_measures: HashSet::new(),
+            report_fields: HashSet::new(),
         }
     }
 }
@@ -253,6 +259,10 @@ pub struct Finding {
     pub table: Option<String>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// How one rule went.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleOutcome {
@@ -269,6 +279,10 @@ pub struct RuleOutcome {
     /// Objects the rule was evaluated on.
     pub objects: usize,
     pub findings: usize,
+    /// Findings of a default rule left out because they are wrong or useless in Power BI
+    /// (`docs/formats/bpa.md`, "Findings left out").
+    #[serde(skip_serializing_if = "is_zero")]
+    pub left_out: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The rule's `FixExpression`, reported as is (never applied).

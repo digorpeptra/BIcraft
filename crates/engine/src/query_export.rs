@@ -5,10 +5,12 @@
 //! evaluator's; nothing in the model changes.
 //!
 //! The CSV is written as `visual.export_data` writes it: UTF-8 with a byte order mark, a header
-//! row, CRLF line ends, text that starts with `=`, `+`, `-` or `@` prefixed with `'`.
+//! row, CRLF line ends, an empty text quoted, a text or a column's name that starts with `=`, `+`,
+//! `-` or `@` prefixed with `'`.
 
 use std::path::PathBuf;
 
+use bicraft_locale::cellformat::unrun;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -51,7 +53,7 @@ pub(crate) fn query_export(s: &Session, p: &Value) -> Result<Value, String> {
         if i > 0 {
             text.push(',');
         }
-        csv_field(&mut text, &c.name);
+        csv_field(&mut text, &unrun(&c.name));
     }
     text.push_str("\r\n");
     for r in 0..rows {
@@ -60,7 +62,12 @@ pub(crate) fn query_export(s: &Session, p: &Value) -> Result<Value, String> {
                 text.push(',');
             }
             let v = c.values.get(r).map_or(Value::Null, crate::preview::cell_json);
-            csv_field(&mut text, &csv_text(&v, h));
+            if v.as_str() == Some("") {
+                // an empty text, unlike a blank, is written quoted
+                text.push_str("\"\"");
+            } else {
+                csv_field(&mut text, &csv_text(&v, h));
+            }
         }
         text.push_str("\r\n");
         if text.len() > MAX_BYTES {
@@ -113,6 +120,12 @@ mod tests {
         assert_eq!(v["rows"], 3);
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(text.contains("\r\n\"'=Car, red\",1\r\n"), "{text}");
+        // a column's name is guarded too, and an empty text is not a blank
+        let m = "#table(type table [#\"=A\" = text], {{\"\"}, {null}})";
+        let params = json!({"expression": m, "out": out.display().to_string()});
+        s.execute("query.export", &params).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text, "\u{feff}'=A\r\n\"\"\r\n\r\n");
         for bad in [
             json!({"name": "Sales"}),
             json!({"name": "Sales", "out": "a.txt"}),

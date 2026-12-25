@@ -1,0 +1,6 @@
+cases.json: three synthetic models and 330 pages of visuals, ours, drawn from a seed by
+oracles/page-sql/pages.py, and their expected values, which the same program computes with SQLite
+(Python's sqlite3) from what each visual means. No Microsoft software or file took part. The rules are in
+docs/page-sql.md. Made with:
+
+    python3 oracles/page-sql/pages.py --seed 1 --most 30 --out crates/engine/tests/page_sql/cases.json

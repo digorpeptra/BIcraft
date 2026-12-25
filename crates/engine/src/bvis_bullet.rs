@@ -16,7 +16,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBullet9A3D6F1C8E2B5A7D4F0E",
     name: "bicraftBullet",
     display_name: "BIcraft Bullet",
-    version: "1.11.0.0",
+    version: "1.12.0.0",
     description: "A value against its target over qualitative bands (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -199,7 +199,7 @@ fn mappings() -> Value {
     json!([{
         "conditions": [{"category": {"max": 1}, "value": {"max": 1}, "target": {"max": 1}, "bands": {"max": 4}, "maximum": {"max": 1}, "tooltips": {"max": 5}}],
         "categorical": {
-            "categories": {"for": {"in": "category"}, "dataReductionAlgorithm": {"top": {"count": 100}}},
+            "categories": {"for": {"in": "category"}, "dataReductionAlgorithm": {"top": {"count": bicraft_render::cuts::MAX_ROWS}}},
             "values": {"select": [
                 {"bind": {"to": "value"}}, {"bind": {"to": "target"}}, {"bind": {"to": "bands"}}, {"bind": {"to": "maximum"}},
                 {"bind": {"to": "tooltips"}}

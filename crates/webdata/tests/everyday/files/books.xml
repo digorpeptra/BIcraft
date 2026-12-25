@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<library>
+  <book id="b1">
+    <title>Rain</title>
+    <author>Ann</author>
+    <price>12.5</price>
+    <year>2019</year>
+  </book>
+  <book id="b2">
+    <title>Snow &amp; ice</title>
+    <author>Bo</author>
+    <price>8.0</price>
+    <year>2021</year>
+  </book>
+  <book id="b3">
+    <title>Fog</title>
+    <author>Ann</author>
+    <price>15.25</price>
+    <year>2024</year>
+  </book>
+</library>

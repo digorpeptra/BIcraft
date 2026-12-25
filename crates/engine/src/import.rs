@@ -15,6 +15,7 @@
 //! it), M queries of renamed tables that other imported queries reference by name.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use bicraft_data::Limits;
 use bicraft_data::m::analyze_all;
@@ -31,6 +32,8 @@ use crate::edit::{dax_column, dax_measure, new_guid, newly_broken};
 use crate::mquery::is_m;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::{ModelChange, SiteKind, apply_change, check_field, check_site, find_refs};
+use crate::translations::name_of;
+use crate::udf::functions;
 
 /// Longest selector pattern accepted.
 const MAX_PATTERN: usize = 1024;
@@ -117,17 +120,6 @@ enum Reason {
     Dependency(String),
 }
 
-fn functions(m: &SemanticModel) -> &[Value] {
-    m.extra
-        .get("functions")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-fn function_name(f: &Value) -> &str {
-    f.get("name").and_then(Value::as_str).unwrap_or_default()
-}
-
 fn is_calc_group(t: &Table) -> bool {
     t.extra.get("calculationGroup").is_some()
 }
@@ -154,7 +146,7 @@ fn expression_pos(m: &SemanticModel, name: &str) -> Option<usize> {
 }
 
 fn function_pos(m: &SemanticModel, name: &str) -> Option<usize> {
-    functions(m).iter().position(|f| eq(function_name(f), name))
+    functions(m).iter().position(|f| eq(name_of(f), name))
 }
 
 fn role_pos(m: &SemanticModel, name: &str) -> Option<usize> {
@@ -184,7 +176,7 @@ fn describe(m: &SemanticModel, o: Obj) -> Value {
             "name": m.tables.get(ti).and_then(|t| t.measures.get(mi)).map(|x| x.name.clone())}),
         Obj::Column(ti, ci) => json!({"kind": "calculated column", "table": table(ti),
             "name": m.tables.get(ti).and_then(|t| t.columns.get(ci)).map(|c| c.name.clone())}),
-        Obj::Function(i) => json!({"kind": "function", "name": functions(m).get(i).map(function_name)}),
+        Obj::Function(i) => json!({"kind": "function", "name": functions(m).get(i).map(name_of)}),
         Obj::Expression(i) => {
             json!({"kind": "expression", "name": m.expressions.get(i).map(|e| e.name.clone())})
         }
@@ -213,6 +205,19 @@ fn object_name(m: &SemanticModel, o: Obj) -> String {
 // ---------------------------------------------------------------------------------------------
 // Parameters and selectors
 // ---------------------------------------------------------------------------------------------
+
+/// The parameters [`list`] reads (`visuals` has its own form: [`visual_selectors`]).
+const LISTS: &[&str] = &[
+    "measures",
+    "tables",
+    "calculation_groups",
+    "columns",
+    "functions",
+    "expressions",
+    "roles",
+    "pages",
+    "bookmarks",
+];
 
 /// A list parameter: an array of strings, or one string.
 fn list(p: &Value, key: &str) -> Result<Vec<String>, String> {
@@ -373,7 +378,7 @@ fn select_model(src: &SemanticModel, p: &Value) -> Result<Vec<Obj>, String> {
             functions(src)
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| matches(&sel, function_name(f)))
+                .filter(|(_, f)| matches(&sel, name_of(f)))
                 .map(|(i, _)| Obj::Function(i)),
         );
         if out.len() == before {
@@ -836,7 +841,7 @@ fn in_target(src: &SemanticModel, tgt: &SemanticModel, need: Need) -> bool {
             .is_some_and(|e| expression_pos(tgt, &e.name).is_some() || tgt.table(&e.name).is_some()),
         Need::Obj(Obj::Function(i)) => functions(src)
             .get(i)
-            .is_some_and(|f| function_pos(tgt, function_name(f)).is_some()),
+            .is_some_and(|f| function_pos(tgt, name_of(f)).is_some()),
         Need::Obj(Obj::Role(i)) => src.roles.get(i).is_some_and(|r| role_pos(tgt, &r.name).is_some()),
     }
 }
@@ -1054,13 +1059,18 @@ pub(crate) fn objects_import(s: &mut Session, p: &Value) -> Result<Value, String
     let theme = opt_bool(p, "theme")?.unwrap_or(false);
     let into_table = opt_str(p, "into_table")?.map(str::to_string);
     let target_page = opt_str(p, "target_page")?.map(str::to_string);
+    // the selection's shape before the source is opened, which takes longer than all the rest
+    for key in LISTS {
+        list(p, key)?;
+    }
+    visual_selectors(p)?;
     let tgt = crate::commands::model(s)?.clone();
 
     // the source, in a private session (server mode: it resolves `source` itself)
     let mut private = s.private();
     private
         .execute("file.open", &json!({"path": source}))
-        .map_err(|e| format!("cannot open the source {source}: {e}"))?;
+        .map_err(|e| crate::refusal::not_opened("the source ", &source, &e))?;
     // edits on the private copy must not be refused because of the source's container
     private.source = None;
     let src0 = private
@@ -1133,12 +1143,6 @@ pub(crate) fn objects_import(s: &mut Session, p: &Value) -> Result<Value, String
         .model
         .clone()
         .ok_or("internal: the private model went away")?;
-
-    if !decided.expressions_added.is_empty()
-        && let Err(e) = crate::partition::refuse_on_pbix(s, "importing a shared expression")
-    {
-        return Err(e);
-    }
 
     // the new target model
     let mut next = tgt.clone();
@@ -1653,11 +1657,7 @@ fn decide(
     for (o, reason) in plan {
         let (name, clash) = match *o {
             Obj::Function(i) => {
-                let n = functions(src)
-                    .get(i)
-                    .map(function_name)
-                    .unwrap_or_default()
-                    .to_string();
+                let n = functions(src).get(i).map(name_of).unwrap_or_default().to_string();
                 let c = function_pos(tgt, &n).map(|_| format!("function `{n}` of the target"));
                 (n, c)
             }
@@ -1691,12 +1691,9 @@ fn decide(
             }
             Mode::Rename => {
                 let names: HashSet<String> = match *o {
-                    Obj::Function(_) => names_of(
-                        functions(src)
-                            .iter()
-                            .chain(functions(tgt).iter())
-                            .map(function_name),
-                    ),
+                    Obj::Function(_) => {
+                        names_of(functions(src).iter().chain(functions(tgt).iter()).map(name_of))
+                    }
                     _ => names_of(src.roles.iter().chain(tgt.roles.iter()).map(|r| r.name.as_str())),
                 };
                 let new = renamed(
@@ -1953,7 +1950,7 @@ fn build_model(
         });
     }
     if let Some(Value::Array(f)) = next.extra.get_mut("functions") {
-        f.retain(|f| !r.functions.iter().any(|n| eq(n, function_name(f))));
+        f.retain(|f| !r.functions.iter().any(|n| eq(n, name_of(f))));
     }
     next.roles.retain(|x| !r.roles.iter().any(|n| eq(n, &x.name)));
     let replaced: Vec<String> = r.tables.clone();
@@ -2693,7 +2690,7 @@ fn build_report(
                         .map(|x| bookmark_display(&x.document).to_lowercase())
                         .collect();
                     let new = free_name(&display, &suffix, &|n| names.contains(&n.to_lowercase()))?;
-                    if let Some(o) = b.document.as_object_mut() {
+                    if let Some(o) = Arc::make_mut(&mut b.document).as_object_mut() {
                         o.insert("displayName".into(), json!(new));
                     }
                     let mut v = desc;
@@ -2708,12 +2705,12 @@ fn build_report(
             v["action"] = json!("added");
             ctx.objects.push(v);
         }
-        rewrite_ids(&mut b.document, &page_ids, 0);
+        rewrite_ids(Arc::make_mut(&mut b.document), &page_ids, 0);
         if next.bookmarks.iter().any(|x| eq(&x.name, &b.name)) {
             let taken: HashSet<String> = next.bookmarks.iter().map(|x| x.name.to_lowercase()).collect();
             let fresh = crate::report::new_object_name(|n| taken.contains(&n.to_lowercase()));
             b.name.clone_from(&fresh);
-            if let Some(o) = b.document.as_object_mut()
+            if let Some(o) = Arc::make_mut(&mut b.document).as_object_mut()
                 && o.contains_key("name")
             {
                 o.insert("name".into(), json!(fresh));

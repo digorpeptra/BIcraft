@@ -1377,7 +1377,7 @@ fn preview_ui(ui: &mut Ui, d: &CfDialog, l: Lang) {
                 (Kind::Color, _) => s.color.map_or(t.text, color32),
                 _ => t.text,
             };
-            let text = sample_text(s.value).replace('.', &l.separators().1.to_string());
+            let text = l.decimals(sample_text(s.value));
             let icon_w = if s.icon.is_some() { 18.0 } else { 0.0 };
             if let Some(name) = &s.icon {
                 let left = match d.layout {
@@ -1414,7 +1414,7 @@ fn preview_ui(ui: &mut Ui, d: &CfDialog, l: Lang) {
     let summary = samples
         .iter()
         .map(|s| {
-            let mut x = sample_text(s.value);
+            let mut x = l.decimals(sample_text(s.value));
             if let Some(c) = s.color {
                 x.push_str(&format!(" #{:02X}{:02X}{:02X}", c[0], c[1], c[2]));
             }
@@ -1587,7 +1587,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, sel: &VisualSel, v: &Value, swat
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(660.0);
+            widgets::dialog_width(ui, 660.0);
             widgets::dialog_body(ui, "bicraft-conditional-format-body", |ui| {
                 body(ui, &mut d, v, props.as_ref(), &fields, swatches, l)
             });
@@ -2006,21 +2006,21 @@ fn gradient_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) 
                     (Some(_), false) => "number",
                     (Some(_), true) => "percent",
                 };
-                let name = crate::tr!(l, "{what} type", "{what} type", what = l.t(cap.0, cap.1));
+                let name = crate::tr!(l, "{what} type", "{what} : type", what = l.t(cap.0, cap.1));
                 if let Some(k) = choice(ui, &format!("{key}-kind"), now, &list, 150.0, &name, l) {
                     stop.number = (k != "auto").then(|| stop.number.clone().unwrap_or_default());
                     stop.percent = k == "percent";
                 }
                 match &mut stop.number {
                     Some(n) => {
-                        let name = crate::tr!(l, "{what} value", "{what} valeur", what = l.t(cap.0, cap.1));
+                        let name = crate::tr!(l, "{what} value", "{what} : valeur", what = l.t(cap.0, cap.1));
                         number_box(ui, n, 70.0, &name);
                     }
                     None => {
                         ui.label("");
                     }
                 }
-                let name = crate::tr!(l, "{what} colour", "{what} couleur", what = l.t(auto.0, auto.1));
+                let name = crate::tr!(l, "{what} colour", "{what} : couleur", what = l.t(auto.0, auto.1));
                 if let Some(c) = swatch(ui, key, &stop.color.clone(), &name) {
                     stop.color = c;
                 }
@@ -2323,13 +2323,13 @@ fn bars_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) {
                 let list: [(&'static str, &'static str, &'static str); 2] =
                     [("auto", auto.0, auto.1), ("number", "Number", "Nombre")];
                 let now = if slot.is_some() { "number" } else { "auto" };
-                let name = crate::tr!(l, "{what} type", "{what} type", what = l.t(cap.0, cap.1));
+                let name = crate::tr!(l, "{what} type", "{what} : type", what = l.t(cap.0, cap.1));
                 if let Some(k) = choice(ui, &format!("bar-{key}"), now, &list, 150.0, &name, l) {
                     *slot = (k == "number").then(|| slot.clone().unwrap_or_default());
                 }
                 match slot {
                     Some(n) => {
-                        let name = crate::tr!(l, "{what} value", "{what} valeur", what = l.t(cap.0, cap.1));
+                        let name = crate::tr!(l, "{what} value", "{what} : valeur", what = l.t(cap.0, cap.1));
                         number_box(ui, n, 70.0, &name);
                     }
                     None => {
@@ -2356,7 +2356,7 @@ fn bars_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) {
                     "negative" => d.bars.negative.clone(),
                     _ => d.bars.axis.clone(),
                 };
-                let name = crate::tr!(l, "{what} colour", "{what} couleur", what = l.t(en, fr));
+                let name = crate::tr!(l, "{what} colour", "{what} : couleur", what = l.t(en, fr));
                 if let Some(c) = swatch(ui, &format!("bar-{key}"), &cur, &name) {
                     match key {
                         "positive" => d.bars.positive = c,

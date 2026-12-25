@@ -77,27 +77,7 @@ impl ToolResult {
             return None;
         }
         let compact = serde_json::to_vec(&self.structured).ok()?;
-        // the escaped text is at least as long as the compact form
-        let mut out: Vec<u8> = Vec::with_capacity(compact.len().saturating_mul(2).saturating_add(128));
-        out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
-        serde_json::to_writer(&mut out, id).ok()?;
-        out.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
-        match self.plain_error() {
-            Some(m) => serde_json::to_writer(&mut out, m).ok()?,
-            None => {
-                out.push(b'"');
-                std::io::Write::write_all(&mut Escaped(&mut out), &compact).ok()?;
-                out.push(b'"');
-            }
-        }
-        out.extend_from_slice(br#"}],"structuredContent":"#);
-        out.extend_from_slice(&compact);
-        out.extend_from_slice(if self.is_error {
-            br#","isError":true}}"#
-        } else {
-            br#","isError":false}}"#
-        });
-        String::from_utf8(out).ok()
+        line_of(id, &compact, self.plain_error(), self.is_error)
     }
 
     /// The message of a plain error (`{"error": "…"}` only), shown as the text as it is.
@@ -130,43 +110,83 @@ impl ToolResult {
     }
 }
 
-/// Writes the bytes it is given as the inside of a JSON string, escaped as `serde_json` escapes
-/// strings: `"` and `\` with a backslash, `\b \t \n \f \r` by name, other control bytes as
-/// `\u00XX` (lower-case hex), everything else (UTF-8 included) as it is.
-struct Escaped<'a>(&'a mut Vec<u8>);
-
-impl std::io::Write for Escaped<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut start = 0;
-        for (i, &b) in buf.iter().enumerate() {
-            let short: &[u8] = match b {
-                b'"' => b"\\\"",
-                b'\\' => b"\\\\",
-                b'\n' => b"\\n",
-                b'\r' => b"\\r",
-                b'\t' => b"\\t",
-                0x08 => b"\\b",
-                0x0c => b"\\f",
-                0x00..=0x1f => b"",
-                _ => continue,
-            };
-            self.0.extend_from_slice(buf.get(start..i).unwrap_or_default());
-            if short.is_empty() {
-                let hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
-                let lo = HEX.get(usize::from(b & 0xf)).copied().unwrap_or(b'0');
-                self.0.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
-            } else {
-                self.0.extend_from_slice(short);
-            }
-            start = i.saturating_add(1);
+/// The JSON-RPC response line of a result given as its compact JSON ([`ToolResult::response_line`]);
+/// `plain`: its text, when it is not the JSON itself.
+pub(crate) fn line_of(id: &Value, compact: &[u8], plain: Option<&str>, is_error: bool) -> Option<String> {
+    // (the escaped copy is a little longer: a backslash per quote)
+    let room = compact.len().saturating_mul(5) / 2;
+    let mut out: Vec<u8> = Vec::with_capacity(room.saturating_add(128));
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    serde_json::to_writer(&mut out, id).ok()?;
+    out.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
+    match plain {
+        Some(m) => serde_json::to_writer(&mut out, m).ok()?,
+        None => {
+            out.push(b'"');
+            escape(compact, &mut out);
+            out.push(b'"');
         }
-        self.0.extend_from_slice(buf.get(start..).unwrap_or_default());
-        Ok(buf.len())
     }
+    out.extend_from_slice(br#"}],"structuredContent":"#);
+    out.extend_from_slice(compact);
+    out.extend_from_slice(if is_error {
+        br#","isError":true}}"#
+    } else {
+        br#","isError":false}}"#
+    });
+    String::from_utf8(out).ok()
+}
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+/// Per byte, what follows the backslash that replaces it inside a JSON string, as `serde_json`
+/// escapes strings (`u`: `\u00XX`, lower-case hex); 0: the byte stays as it is (UTF-8 included).
+const ESCAPES: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = b'u';
+        i += 1;
+    }
+    t[0x08] = b'b';
+    t[b'\t' as usize] = b't';
+    t[b'\n' as usize] = b'n';
+    t[0x0c] = b'f';
+    t[b'\r' as usize] = b'r';
+    t[b'"' as usize] = b'"';
+    t[b'\\' as usize] = b'\\';
+    t
+};
+
+/// Appends `text` as the inside of a JSON string.
+fn escape(text: &[u8], out: &mut Vec<u8>) {
+    // (JSON has a quote every few bytes: a byte at a time into room for the longest escape)
+    const LONGEST: usize = 6;
+    let hex = |x: u8| if x < 10 { b'0' + x } else { b'a' + x - 10 };
+    for part in text.chunks(1 << 10) {
+        let start = out.len();
+        out.resize(start.saturating_add(part.len().saturating_mul(LONGEST)), 0);
+        let room = out.get_mut(start..).unwrap_or_default();
+        let mut n = 0usize;
+        for b in part {
+            let after = ESCAPES.get(usize::from(*b)).copied().unwrap_or(0);
+            let Some(to) = room.get_mut(n..).and_then(|r| r.first_chunk_mut::<LONGEST>()) else {
+                break;
+            };
+            match after {
+                0 => {
+                    to[0] = *b;
+                    n += 1;
+                }
+                b'u' => {
+                    *to = [b'\\', b'u', b'0', b'0', hex(b >> 4), hex(b & 0xf)];
+                    n += LONGEST;
+                }
+                c => {
+                    [to[0], to[1]] = [b'\\', c];
+                    n += 2;
+                }
+            }
+        }
+        out.truncate(start.saturating_add(n));
     }
 }
 
@@ -209,17 +229,21 @@ const CONVENIENCE: &[(&str, &str)] = &[
     ("model_unused", "model.unused"),
     ("remove_unused", "model.remove_unused"),
     ("new_model", "model.new"),
+    ("import_table", "table.import"),
+    ("add_date_table", "model.add_date_table"),
     ("add_table", "table.add"),
     ("add_column", "column.add"),
     ("add_measure", "measure.add"),
     ("set_measure", "measure.set"),
     ("add_relationship", "relationship.add"),
+    ("set_relationship", "relationship.set"),
     ("save", "file.save"),
     ("save_as", "file.save_as"),
     ("convert", "file.convert"),
     ("diff_files", "file.diff"),
     ("import_objects", "objects.import"),
     ("new_project", "project.new"),
+    ("new_report", "report.new"),
     ("report_summary", "report.summary"),
     ("add_page", "page.add"),
     ("add_visual", "visual.add"),
@@ -315,9 +339,10 @@ fn integer(desc: &str) -> Value {
 const PAGE: &str = "Page name or display name (report_summary lists them)";
 const FIELD: &str = "Table[Column], [Measure], or an aggregated column such as Sum(Sales[Amount]) \
                      (Sum, Avg, Count = distinct count, Min, Max, CountNonNull, Median, StandardDeviation, Variance)";
-const ROLE: &str = "Data role of the visual, e.g. Values (card, table), Category / Y / Series (legend) / \
+const ROLE: &str = "Data role of the visual: Values (card, table, slicer), Category / Y / Series (legend) / \
                     Tooltips (charts), Rows, Columns, Values (matrix); visual.options lists each type's roles";
-const UPDATE_REPORT: &str = "Also rewrite the report's visual bindings and filters that use the old name";
+const UPDATE_REPORT: &str = "On a rename, also rewrite the report's visual bindings and filters that use the old name (default false: \
+     they break); pass true when a report is open";
 
 const UPDATE_DAX: &str =
     "Rewrite the DAX expressions that reference the old name (default true; false leaves them broken)";
@@ -356,8 +381,11 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_commands",
             "title": "List commands",
-            "description": "Every engine command (id, label, params doc; its button: place, shortcut, needs, form; whether it is enabled now and why not), optionally filtered by a substring of the id or label. On a server (bicraft-cli serve), commands the server refuses are not listed.",
-            "inputSchema": schema(json!({"filter": string("Case-insensitive substring of the id or label")}), &[]),
+            "description": "Find engine commands. With `filter`: the commands whose id or label holds its words, with the parameters of the closest ones (those named by their id first); an id gives that command's. Without: every id with its button label. On a server (bicraft-cli serve), commands the server refuses are not listed.",
+            "inputSchema": schema(json!({
+                "filter": string("Words of the id or label in any order and case, e.g. \"date table\", \"page.\" or \"visual.format\""),
+                "detail": boolean("Whole entries of every match: parameters, button, form, whether it can run now (default false; long)"),
+            }), &[]),
             "annotations": {"readOnlyHint": true},
         }),
         json!({
@@ -404,8 +432,10 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "model_summary",
             "title": "Summarise the model",
-            "description": "List the tables, columns, measures and relationships of the open model.",
-            "inputSchema": schema(json!({}), &[]),
+            "description": "List the tables, columns, measures and relationships of the open model; with expressions: true, the DAX of every measure and calculated column too.",
+            "inputSchema": schema(json!({
+                "expressions": boolean("Give each measure's and calculated column's DAX (default false: names only)"),
+            }), &[]),
             "annotations": {"readOnlyHint": true},
         }),
         json!({
@@ -421,7 +451,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "validate_model",
             "title": "Validate the model",
-            "description": "Validate every measure and calculated column of the open model. Returns {valid, invalid_count, objects_with_diagnostics}.",
+            "description": "Validate every measure and calculated column of the open model. Returns {valid, invalid_count, objects_with_diagnostics}, `warnings` for what is valid but gives wrong totals (many-to-many relationships, time intelligence without a date table) and `next`, how to repair broken references. Best practices: model.analyze through run_command.",
             "inputSchema": schema(json!({}), &[]),
             "annotations": {"readOnlyHint": true},
         }),
@@ -470,6 +500,35 @@ pub fn tool_definitions() -> Vec<Value> {
                 "name": string("Model (database) name"),
                 "culture": string("Culture, e.g. en-US (the default)"),
             }), &["name"]),
+        }),
+        json!({
+            "name": "import_table",
+            "title": "Import a table with data",
+            "description": "Add a table with its rows: from a CSV file (types inferred), a Power Query (M) query, or a DAX table expression; give exactly one of csv, m, dax. The CSV rows are kept in the model, so visuals and queries read them at once. Returns the columns with their types and the row count. replace: true gives an existing table new data.",
+            "inputSchema": schema(json!({
+                "name": string("Table name"),
+                "csv": string("Path of a CSV file, or the CSV text itself"),
+                "m": string("Power Query expression; it reads files under data_root only"),
+                "dax": string("DAX table expression: makes a calculated table"),
+                "culture": string("CSV: how its numbers and dates are written, e.g. fr-FR (default invariant)"),
+                "delimiter": string("CSV: the delimiter (default: detected)"),
+                "types": json!({"type": "object", "description": "CSV: {column: string|int64|double|decimal|dateTime|boolean} for columns whose inferred type is wrong"}),
+                "replace": boolean("Give the existing table of that name these rows (its measures and matching columns stay)"),
+                "data_root": string("Folder an M query may read files from; kept for the session"),
+            }), &["name"]),
+        }),
+        json!({
+            "name": "add_date_table",
+            "title": "Add a date table",
+            "description": "Add a marked date table (Date, Year, Quarter, Month, Month Year, Week, Day of Week; names sorted by their numbers) covering whole years of the model's dates, related to the date columns in relate_to. Time intelligence (TOTALYTD, SAMEPERIODLASTYEAR) needs one.",
+            "inputSchema": schema(json!({
+                "name": string("Table name (default Date)"),
+                "relate_to": json!({"type": "array", "items": {"type": "string"}, "description": "Date columns to relate to it, e.g. [\"Sales[OrderDate]\"]"}),
+                "start": string("First day, YYYY-MM-DD (with end; default from the model's dates)"),
+                "end": string("Last day, YYYY-MM-DD"),
+                "fiscal_year_start_month": integer("1 to 12: adds fiscal columns"),
+                "culture": string("Language of month and day names (default the model's culture)"),
+            }), &[]),
         }),
         json!({
             "name": "add_table",
@@ -551,10 +610,27 @@ pub fn tool_definitions() -> Vec<Value> {
             }), &["from", "to"]),
         }),
         json!({
+            "name": "set_relationship",
+            "title": "Correct a relationship",
+            "description": "Change a relationship in place, named by from and to (or name) as it is now: other columns with new_from and new_to, its direction, cardinality or activity. relationship.remove removes one.",
+            "inputSchema": schema(json!({
+                "name": string("The relationship's name (model_summary lists them), instead of from and to"),
+                "from": string("Its many-side column now, e.g. Sales[CustomerKey]"),
+                "to": string("Its one-side column now"),
+                "new_from": string("The many-side column it should have"),
+                "new_to": string("The one-side column it should have"),
+                "active": boolean("Active relationship"),
+                "cross_filter": one_of(&["single", "both"], "Cross-filter direction"),
+                "from_cardinality": one_of(&["one", "many"], "Cardinality of the from side"),
+                "to_cardinality": one_of(&["one", "many"], "Cardinality of the to side"),
+            }), &[]),
+        }),
+        json!({
             "name": "save",
             "title": "Save",
-            "description": "Save the model, and the report if it was edited, back to the open PBIP project (reports are written as PBIR) or the model to a model.bim. PBIX/PBIT cannot be written yet: use save_as with a .pbip path.",
+            "description": "Save the model, and the report if it was edited, back to the open PBIP project (reports are written as PBIR) or the model to a model.bim; a PBIX/PBIT is written back in place. Every file changes or none. Refused when another program changed the file since it was opened.",
             "inputSchema": schema(json!({
+                "overwrite": boolean("Write over a file another program changed since it was opened (default false)"),
                 "data_root": string("Optional: the only folder Power Query sources (File.Contents) may read when a PBIX save runs a table's query; kept for the session"),
             }), &[]),
         }),
@@ -642,6 +718,14 @@ pub fn tool_definitions() -> Vec<Value> {
             }), &["dir", "name"]),
         }),
         json!({
+            "name": "new_report",
+            "title": "Start a report",
+            "description": "Start a blank report for a model that has none (after new_model or a model.bim), with the pages named in `pages`.",
+            "inputSchema": schema(json!({
+                "pages": json!({"type": "array", "items": {"type": "string"}, "description": "Display names of the pages, in order (default one page, Page 1)"}),
+            }), &[]),
+        }),
+        json!({
             "name": "report_summary",
             "title": "Summarise the report",
             "description": "List the report's pages (name, display name, size, active) and their visuals (name, type, position, bound fields), with counts of visual types and the distinct fields used.",
@@ -669,12 +753,13 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Add a visual to a page at a position, optionally binding fields. Fields are resolved against the model: an unknown table, column or measure is rejected unless force is true. Returns the generated visual name.",
             "inputSchema": schema(json!({
                 "page": string(PAGE),
-                "visual_type": string("Visual type, e.g. card, clusteredColumnChart, clusteredBarChart, lineChart, pieChart, tableEx, pivotTable, slicer, textbox"),
+                "visual_type": string("Visual type, e.g. card, clusteredColumnChart, clusteredBarChart, lineChart, donutChart, table, matrix, slicer (textbox.add adds a text box with its text)"),
                 "x": number("Left edge in pixels"),
                 "y": number("Top edge in pixels"),
                 "width": number("Width in pixels"),
                 "height": number("Height in pixels"),
                 "z": number("Stacking order (default: above every visual of the page)"),
+                "title": string("Title shown above the visual (default: one made from its fields)"),
                 "fields": {
                     "type": "array",
                     "description": "Fields to bind, in order",
@@ -699,8 +784,10 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "validate_report",
             "title": "Validate the report",
-            "description": "Check the report: PBIR schemas, structure (pages, names, active page), and every field used by visuals and filters against the model. Returns {valid, error_count, warning_count, checked_against_model, schema_issues, issues}.",
-            "inputSchema": schema(json!({}), &[]),
+            "description": "Check the report: PBIR schemas, structure (pages, names, active page), and every field used by visuals and filters against the model. Warns of overlapping visuals, visuals off the page, texts too small to read, and buttons, pictures and themes that lead nowhere. With `values`, also evaluates the visuals: those that give an error, show nothing or repeat one total. Returns {valid, error_count, warning_count, checked_against_model, schema_issues, issues} and `next`, the commands that repair what was found.",
+            "inputSchema": schema(json!({
+                "values": boolean("Evaluate every visual to say which give an error or show nothing (default false: only those evaluated already)"),
+            }), &[]),
             "annotations": {"readOnlyHint": true},
         }),
         json!({
@@ -736,6 +823,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "external_links": boolean("Databricks: fetch large results through presigned cloud-storage links (default false: inline results, network only to the workspace host)"),
                 "data_root": string("The only folder File.Contents / Folder.* may read"),
                 "full": boolean("Run every query again (default false: a query whose M, parameters and local files did not change keeps its rows)"),
+                "apply_refresh_policy": boolean("Apply the tables' incremental refresh policies, as the Power BI service does: partitions by period, only the refresh period read again (default: those a refresh applied before; false: partitions unchanged, all read)"),
+                "effective_date": string("The policies' current date, yyyy-MM-dd (default the refresh's local date)"),
+                "partitions": {"type": "array", "items": {"type": "string"}, "description": "With one table in `tables`: only these partitions of its refresh policy, read again whole (e.g. 2026Q3 for late rows)"},
             }), &[]),
         }),
         json!({
@@ -899,35 +989,76 @@ pub(crate) fn call_tool_role(
     let map = args.as_object().unwrap_or(&empty);
     let refusal = match name {
         "list_commands" => {
-            let filter = match map.get("filter") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return (ToolResult::error("`filter` must be a string"), false),
-            };
-            return (
-                match serde_json::to_value(session.reader_commands(filter)) {
-                    Ok(list) => ToolResult::ok(json!({"commands": list})),
-                    Err(e) => ToolResult::error(format!("cannot list commands: {e}")),
-                },
-                false,
-            );
+            return (list_commands(session, map, role), false);
         }
         // a malformed step is reported by call_tool, before anything runs
         "run_command" => step(map)
             .ok()
-            .and_then(|(id, params)| session.reader_check(&id, &params).err())
+            .and_then(|(id, params)| reader_check(session, &id, &params).err())
             .map(ToolResult::error),
         "batch" => batch_refusal(session, map),
         _ => CONVENIENCE
             .iter()
             .find(|(t, _)| *t == name)
-            .and_then(|(_, command)| session.reader_check(command, args).err())
+            .and_then(|(_, command)| reader_check(session, command, args).err())
             .map(ToolResult::error),
     };
     match refusal {
         Some(r) => (r, true),
         None => (call_tool(session, name, args), false),
     }
+}
+
+/// The read-only commands that tell of the session's editors, not of the open file: the steps they
+/// can take back, the edits recovery keeps for them, what their viewer has selected. A reader reads
+/// a clean session the editors work in, so none of these is served to it (docs/auth.md, "Roles").
+const EDITORS_COMMANDS: &[&str] = &["edit.history", "recovery.list", "view.interactions"];
+/// Stops every query of the session: a reader's stops its own only, where the calls are known
+/// apart ([`cancels_queries`]).
+const CANCEL_COMMAND: &str = "dax.cancel";
+
+/// Why a reader may not run command `id` with `params` now ([`Session::reader_check`], and the
+/// commands about the session's other callers).
+fn reader_check(session: &Session, id: &str, params: &Value) -> Result<(), String> {
+    if EDITORS_COMMANDS.contains(&id) {
+        return Err(format!(
+            "`{id}` is not available to a reader of this workspace: it tells what the workspace's \
+             editors do, not what the open file holds"
+        ));
+    }
+    if id == CANCEL_COMMAND {
+        return Err(format!(
+            "`{id}` is not available to a reader of this workspace here: it would stop the queries of \
+             the session's other callers (call it alone on the server to stop your own)"
+        ));
+    }
+    session.reader_check(id, params)
+}
+
+/// The commands `list_commands` shows a caller with `role`.
+fn commands_for(session: &Session, filter: Option<&str>, role: Role) -> Vec<bicraft_engine::CommandInfo> {
+    if role == Role::Editor {
+        return session.available_commands(filter);
+    }
+    let mut list = session.reader_commands(filter);
+    list.retain(|c| !EDITORS_COMMANDS.contains(&c.id));
+    list
+}
+
+/// Whether tool call `name` with `args` is `dax.cancel` and nothing else.
+pub(crate) fn cancels_queries(name: &str, args: &Value) -> bool {
+    single_command(name, args)
+        .is_some_and(|(id, p)| id == CANCEL_COMMAND && p.as_object().is_none_or(Map::is_empty))
+}
+
+/// Whether tool call `name` with `args` is a query `dax.cancel` stops.
+pub(crate) fn runs_query(name: &str, args: &Value) -> bool {
+    single_command(name, args).is_some_and(|(id, _)| id == "dax.evaluate")
+}
+
+/// Whether tool call `name` with `args` is See records.
+pub(crate) fn reads_records(name: &str, args: &Value) -> bool {
+    single_command(name, args).is_some_and(|(id, _)| id == "visual.records")
 }
 
 /// The refusal of a reader's batch: the first step a reader may not run, in the shape of a
@@ -937,7 +1068,7 @@ fn batch_refusal(session: &Session, args: &Map<String, Value>) -> Option<ToolRes
     let commands = args.get("commands").and_then(Value::as_array)?;
     for (i, c) in commands.iter().enumerate() {
         let (id, params) = step(c.as_object()?).ok()?;
-        if let Err(e) = session.reader_check(&id, &params) {
+        if let Err(e) = reader_check(session, &id, &params) {
             return Some(ToolResult::error_with(json!({
                 "error": format!("commands[{i}] (`{id}`) refused: {e}; no command ran"),
                 "failed_index": i,
@@ -958,17 +1089,7 @@ pub fn call_tool(session: &mut Session, name: &str, args: &Value) -> ToolResult 
     let empty = Map::new();
     let args = args.as_object().unwrap_or(&empty);
     match name {
-        "list_commands" => {
-            let filter = match args.get("filter") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return ToolResult::error("`filter` must be a string"),
-            };
-            match serde_json::to_value(session.available_commands(filter)) {
-                Ok(list) => ToolResult::ok(json!({"commands": list})),
-                Err(e) => ToolResult::error(format!("cannot list commands: {e}")),
-            }
-        }
+        "list_commands" => list_commands(session, args, Role::Editor),
         "run_command" => match step(args) {
             Ok((id, params)) => run(session, &id, &params),
             Err(e) => ToolResult::error(e),
@@ -979,6 +1100,22 @@ pub fn call_tool(session: &mut Session, name: &str, args: &Value) -> ToolResult 
             None => ToolResult::error(format!("unknown tool `{name}` (see tools/list)")),
         },
     }
+}
+
+/// `list_commands {filter?, detail?}`: the commands `role` sees, as `bicraft-cli commands` lists them.
+fn list_commands(session: &Session, args: &Map<String, Value>, role: Role) -> ToolResult {
+    let filter = match args.get("filter") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return ToolResult::error("`filter` must be a string"),
+    };
+    let detail = match args.get("detail") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return ToolResult::error("`detail` must be true or false"),
+    };
+    let found = commands_for(session, filter, role);
+    ToolResult::ok(bicraft_engine::command_listing(found, filter, detail))
 }
 
 fn run(session: &mut Session, id: &str, params: &Value) -> ToolResult {
@@ -1136,12 +1273,24 @@ pub(crate) fn saves_in_place(name: &str, args: &Value) -> bool {
     named_commands(name, args).iter().any(|c| c == "file.save")
 }
 
+/// Whether the call runs `model.refresh`, alone or in a batch.
+pub(crate) fn refreshes(name: &str, args: &Value) -> bool {
+    named_commands(name, args).iter().any(|c| c == "model.refresh")
+}
+
+/// Whether the call may change the rows kept with the open file, alone or in a batch.
+pub(crate) fn changes_rows(name: &str, args: &Value) -> bool {
+    refreshes(name, args)
+        || named_commands(name, args)
+            .iter()
+            .any(|c| c == "model.forget_data")
+}
+
 /// Whether the call refreshes the open PBIX (`model.refresh` on a package, alone or in a batch):
 /// the new data is written into the file in place, so the per-file revision check applies as for
 /// [`saves_in_place`], and a successful one is a new revision of the file.
 pub(crate) fn refreshes_in_place(name: &str, args: &Value, session: &Session) -> bool {
-    matches!(session.source, Some(bicraft_engine::Source::Package { .. }))
-        && named_commands(name, args).iter().any(|c| c == "model.refresh")
+    matches!(session.source, Some(bicraft_engine::Source::Package { .. })) && refreshes(name, args)
 }
 
 /// Whether the call writes the session's file (`file.save` or `file.save_as`, alone or in a
@@ -1175,6 +1324,16 @@ fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
     }
 }
 
+/// [`call_tool`] of a query (`dax.evaluate`), its result as compact JSON text: no value per row is
+/// built to be written and dropped. `None`: another call, or a precondition that refuses this one.
+pub(crate) fn query_text(session: &mut Session, name: &str, args: &Value) -> Option<Result<String, String>> {
+    let (id, params) = single_command(name, args)?;
+    if id != "dax.evaluate" || precondition(session.revision, name, args).is_err() {
+        return None;
+    }
+    Some(session.execute_text(&id, &params))
+}
+
 /// The commands a reader under model roles may run (docs/auth.md, "Model roles"): those that
 /// read the data only through the roles (and the private `file.open`). Every other command could
 /// read rows, counts or the model's metadata outside them, so it is refused.
@@ -1200,10 +1359,24 @@ pub(crate) fn model_roles_check(name: &str, args: &Value) -> Result<(), String> 
         )
     };
     match single_command(name, args) {
-        Some((id, _)) if MODEL_ROLES_COMMANDS.contains(&id.as_str()) => Ok(()),
+        // the roles filter the open file's own data: a reader held by them does not put another
+        // data under the model
+        Some((id, p)) if MODEL_ROLES_COMMANDS.contains(&id.as_str()) => match other_data(&p) {
+            Some(param) => Err(format!(
+                "model roles apply to this identity: `{id}` reads the file with its own data, without `{param}`"
+            )),
+            None => Ok(()),
+        },
         Some((id, _)) => Err(why(&id)),
         None => Err(why(name)),
     }
+}
+
+/// The parameter of `params` that puts other data under a file's model than its own, if any.
+pub(crate) fn other_data(params: &Value) -> Option<&'static str> {
+    ["cache_abf", "data_root"]
+        .into_iter()
+        .find(|k| params.get(k).is_some_and(|v| !v.is_null()))
 }
 
 /// Whether tool call `name` with `args` may run on a shared session ([`call_tool_shared`]):
@@ -1227,21 +1400,9 @@ pub(crate) fn call_tool_shared(
         return (r, false);
     }
     if name == "list_commands" {
-        let filter = match args.get("filter") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(_) => return (ToolResult::error("`filter` must be a string"), false),
-        };
-        let list = if role == Role::Editor {
-            session.available_commands(filter)
-        } else {
-            session.reader_commands(filter)
-        };
+        let empty = Map::new();
         return (
-            match serde_json::to_value(list) {
-                Ok(list) => ToolResult::ok(json!({"commands": list})),
-                Err(e) => ToolResult::error(format!("cannot list commands: {e}")),
-            },
+            list_commands(session, args.as_object().unwrap_or(&empty), role),
             false,
         );
     }
@@ -1255,7 +1416,7 @@ pub(crate) fn call_tool_shared(
         if let Some(r) = reader_precondition(args) {
             return (r, true);
         }
-        if let Err(e) = session.reader_check(&id, &params) {
+        if let Err(e) = reader_check(session, &id, &params) {
             return (ToolResult::error(e), true);
         }
     }

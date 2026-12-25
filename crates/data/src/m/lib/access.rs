@@ -26,7 +26,7 @@ fn access_err<T>(e: AccessError) -> Res<T> {
 }
 
 /// An error kept in a cell (reading it raises it).
-fn error_cell(reason: &str, message: impl Into<String>) -> Res<Value> {
+pub(super) fn error_cell(reason: &str, message: impl Into<String>) -> Res<Value> {
     match err::<Value>(reason, message) {
         Err(Flow::Err(e)) => Ok(Value::Error(e)),
         other => other,

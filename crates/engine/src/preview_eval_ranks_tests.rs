@@ -294,16 +294,49 @@ fn the_first_keys_are_those_of_a_whole_sort_with_their_ties() {
             .collect();
         let as_codes: Vec<u32> = order.iter().map(|i| *i as u32).collect();
         assert_eq!(sort::ordered(n, key, u64::cmp), as_codes, "case {case}");
-        assert_eq!(sort::ties(&as_codes, key, u64::cmp), ties, "case {case}");
-        let Some(got) = sort::first(n, take, key, u64::cmp) else {
+        assert_eq!(
+            sort::ties(&as_codes, |i, _| key(i), u64::cmp),
+            ties,
+            "case {case}"
+        );
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let counted = |i: usize| {
+            made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            key(i)
+        };
+        let Some(got) = sort::first(n, take, counted, u64::cmp) else {
             continue;
         };
         cut += 1;
+        // (only the part with all the first keys may have left out one tied with the last)
+        let made = made.into_inner();
+        assert!(
+            keys < u64::MAX || n < 500 || made < 2 * n,
+            "case {case}: {made} keys made for {n}"
+        );
         let end = key(order[take - 1]);
         let want: Vec<usize> = (0..n).filter(|i| key(*i) <= end).collect();
         assert_eq!(got, want, "case {case}: the first {take} of {n}");
     }
     assert!(cut > 50, "{cut} cases cut short");
+}
+
+/// Keys few beside the threads are read by fewer of them: the first ones are found on any number of
+/// threads as on one, never left to a sort of all.
+#[test]
+fn the_first_of_few_keys_are_found_on_any_number_of_threads() {
+    for n in [100, 400, 1_500] {
+        let found = |threads: usize| {
+            bicraft_scan::set_threads(Some(threads));
+            let got = sort::first(n, n / 5, |i| splitmix(i as u64), u64::cmp);
+            bicraft_scan::set_threads(None);
+            got.expect("no whole sort")
+        };
+        let alone = found(1);
+        for threads in [2, 4, 16, 64] {
+            assert_eq!(found(threads), alone, "{n} keys, {threads} threads");
+        }
+    }
 }
 
 /// The ends of a column found once stay with it when the caches are cleared, as its ranks do, and

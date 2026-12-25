@@ -1,0 +1,11 @@
+The files of the user guide (docs/guide/), written for this repository on 2026-12-23. The shop, its
+products, stores, prices and orders are invented.
+
+orders.csv          306 orders from 2025-01-02 to 2026-06-30: a product and a store drawn at random
+                    (fixed seed), 1 to 8 units, more in November, December and 2026.
+shop.xlsx           the same orders in three sheets, products and stores given by a key.
+first-report.json   the steps of first-report.md, for `bicraft-cli run --file`.
+workbook.json       the steps of workbook.md, dates.md and measures.md.
+
+`cargo xtask doc-commands` puts these files beside the examples of each page and runs them.
+Licence: MIT OR Apache-2.0.

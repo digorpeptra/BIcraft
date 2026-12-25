@@ -248,6 +248,15 @@ pub fn columns(table: &str) -> String {
     format!("SELECT * FROM {table}")
 }
 
+/// The names of the `BOOLEAN` columns of the table `schema`.`item` of Db2 for Linux, UNIX and Windows.
+pub fn booleans(schema: &str, item: &str) -> Result<String, String> {
+    Ok(format!(
+        "SELECT COLNAME FROM SYSCAT.COLUMNS WHERE TYPENAME = 'BOOLEAN' AND TABSCHEMA = {} AND TABNAME = {}",
+        text_literal(schema)?,
+        text_literal(item)?
+    ))
+}
+
 /// Db2 for Linux, UNIX and Windows (product id `SQL…`): the tables, views and materialized
 /// query tables outside the system schemas.
 pub const OBJECTS_LUW: &str = "SELECT RTRIM(TABSCHEMA), TABNAME, TYPE FROM SYSCAT.TABLES \

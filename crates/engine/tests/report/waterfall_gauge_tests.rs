@@ -279,6 +279,15 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             360.0,
         ),
         (
+            "gauge_fx_value",
+            "gauge",
+            json!({"rows": multiples(), "options": {"gaugeStyle": "bullet", "valueFill": "#00FF00"}, "fills": {
+                "colors.value": [null, "#0000AB", null, "#00AA0B", null, null, null]
+            }}),
+            640.0,
+            360.0,
+        ),
+        (
             "gauge_fx_hostile",
             "gauge",
             json!({"rows": trend(), "fills": [1, 2, 3], "options": {"gaugeStyle": "bullet"}}),
@@ -804,7 +813,7 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
 }
 
 fn golden_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/report/waterfall_gauge_golden.json")
+    Path::new(crate::ENGINE).join("tests/report/waterfall_gauge_golden.json")
 }
 
 /// The golden file's text: one primitive or hit per line, so a change shows as a short diff.
@@ -895,7 +904,11 @@ fn the_rust_layouts_match_the_golden_file() {
     same(&Value::Object(got.clone()), &want, "golden").unwrap();
     for (name, v) in &got {
         let n = v["prims"].as_array().unwrap().len();
-        assert_eq!(n == 0, name.starts_with("empty"), "{name}: {n} primitives");
+        assert_eq!(
+            crate::chart_pack_tests::draws_nothing(&v["prims"]),
+            name.starts_with("empty"),
+            "{name}: {n} primitives"
+        );
         for h in v["hits"].as_array().unwrap() {
             assert!(h["prim"].as_u64().unwrap() < n as u64, "{name}: {h}");
         }
@@ -1316,9 +1329,9 @@ var CASES = {
     missing: [col("Month", "category", ["Jan"])], target: 4 },
   // a date trend Power BI hands as ISO text (seen with small multiples in Desktop 2.160.1151.0,
   // 2026-12-02): the tooltip writes it as a date with its format (G118)
-  gauge_iso_dates: { plugin: "gauge", cats: [dated(col("Day", "trend", ["2024-01-01T12:00:00.000Z", "2024-01-02T12:00:00.000Z", "2024-01-03T12:00:00.000Z"], "yyyy-MM-dd"))],
+  gauge_iso_dates: { plugin: "gauge", cats: [dated(col("Day", "trend", [iso(1), iso(2), iso(3)], "yyyy-MM-dd"))],
     vals: [col("Sales", "value", [50, 60, 72], "#,0")],
-    missing: [col("Day", "trend", ["2024-01-01T12:00:00.000Z"])], target: 0 },
+    missing: [col("Day", "trend", [iso(1)])], target: 0 },
   // measures without a format string on a French host: the tooltips group and mark the
   // numbers as the canvas does (`1 490`; Desktop 2.160.1151.0 showed `Cumul 1490`, 2026-12-02)
   waterfall_unformatted_fr: { plugin: "waterfall", locale: "fr-FR", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
@@ -1328,6 +1341,8 @@ var CASES = {
     vals: [col("Sales", "value", [1490.25, 1500, 1510])],
     missing: [col("Day", "trend", [new Date(2024, 0, 1)])], target: 0 }
 };
+// a day of January 2024 as text, whatever the time zone
+function iso(day) { return new Date(2024, 0, day).toISOString(); }
 function dated(c) { c.source.type = { dateTime: true }; return c; }
 var out = {};
 Object.keys(CASES).forEach(function (kind) {
@@ -1848,6 +1863,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
     let o = bicraft_render::RenderOptions {
         system_fonts: false,
         hits: true,
+        raw: true,
         ..bicraft_render::RenderOptions::default()
     };
     let hits = bicraft_render::render_page(
@@ -1935,7 +1951,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.18.0"), ("gauge", "1.0.18.0")] {
+    for (kind, version) in [("waterfall", "1.0.19.0"), ("gauge", "1.0.19.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));
@@ -1962,6 +1978,7 @@ fn a_multiples_field_draws_a_gauge_per_value() {
     let o = bicraft_render::RenderOptions {
         system_fonts: false,
         hits: true,
+        raw: true,
         ..bicraft_render::RenderOptions::default()
     };
     let hits = bicraft_render::render_page(
@@ -2025,6 +2042,7 @@ fn french_tooltips_group_measures_without_a_format() {
     let o = bicraft_render::RenderOptions {
         system_fonts: false,
         hits: true,
+        raw: true,
         culture: Some("fr-FR".into()),
         ..bicraft_render::RenderOptions::default()
     };
@@ -2066,6 +2084,76 @@ fn french_tooltips_group_measures_without_a_format() {
             .any(|t| t.contains(&("Big".to_string(), "1\u{a0}400,50".to_string()))),
         "{g_tips:?}"
     );
+}
+
+/// A colour of a mark that is no row of the data, bound to a measure (G151): the Waterfall+'s
+/// total and the value of a gauge without rows take the measure's colour over the whole visual,
+/// evaluated under its filters; a gauge with rows takes one for each.
+#[test]
+fn a_total_and_a_gauges_value_take_a_measures_colour() {
+    let mut s = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "F", "name": "Colour", "expression": "IF(HASONEVALUE(F[Month]), \"#2B6A94\", \"#B4540A\")"}),
+    );
+    let p = page(&s);
+    let colour = json!({"solid": {"color": {"expr": {"Measure": {
+        "Expression": {"SourceRef": {"Entity": "F"}}, "Property": "Colour"}}}}});
+    let mut add = |kind: &str, fields: Value, property: &str, selector: Value| {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": p, "visual_type": kind, "x": 10, "y": 0, "width": 600, "height": 300, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut edit = json!({"object": "colors", "property": property, "value": colour});
+        if !selector.is_null() {
+            edit["selector"] = selector;
+        }
+        run(
+            &mut s,
+            "visual.format",
+            json!({"page": p, "visual": v, "objects": [edit]}),
+        );
+        snap_visual(&s, &v)
+    };
+    let fx = |sv: &Value, property: &str| -> Value {
+        let cards = sv["chart_pack"]["cards"].as_array().unwrap();
+        let colors = cards.iter().find(|c| c["object"] == "colors").unwrap();
+        let props = colors["props"].as_array().unwrap();
+        props.iter().find(|p| p["name"] == property).unwrap()["fx"].clone()
+    };
+    let steps = json!([{"role": "category", "field": "F[Month]"}, {"role": "values", "field": "[Profit]"}]);
+    let sv = add("bicraftWaterfallPlus", steps, "total", Value::Null);
+    assert_eq!(
+        sv["chart_pack"]["options"]["totalFill"], "#B4540A",
+        "{}",
+        sv["chart_pack"]["options"]
+    );
+    assert_eq!(sv["chart_pack"]["rules"], json!({"colors.total": "[Colour]"}));
+    assert_eq!(
+        (fx(&sv, "total"), fx(&sv, "increase")),
+        (json!("whole"), json!(true))
+    );
+    let one = json!([{"role": "value", "field": "[Profit]"}]);
+    let sv = add("bicraftGaugeKpi", one, "value", Value::Null);
+    assert_eq!(
+        sv["chart_pack"]["options"]["valueFill"], "#B4540A",
+        "{}",
+        sv["chart_pack"]["options"]
+    );
+    assert_eq!(fx(&sv, "value"), "whole");
+    // by month: each gauge its own colour
+    let many = json!([{"role": "multiples", "field": "F[Month]"}, {"role": "value", "field": "[Profit]"}]);
+    let wildcard = json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]});
+    let sv = add("bicraftGaugeKpi", many, "value", wildcard);
+    let rows = sv["data"]["row_colors"]["colors.value"].as_array().unwrap();
+    assert!(rows.len() > 1 && rows.iter().all(|c| c == "#2B6A94"), "{rows:?}");
+    assert!(sv["chart_pack"]["options"]["valueFill"].is_null());
+    assert_eq!(fx(&sv, "value"), true);
 }
 
 /// Colours bound to a measure (the format pane's fx, G151): the Waterfall+'s rise and fall and

@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftHistogram4C8E1A7D3F9B2E6A0D5C",
     name: "bicraftHistogram",
     display_name: "BIcraft Histogram",
-    version: "1.10.0.0",
+    version: "1.11.0.0",
     description: "Counts the values of a numeric column in bins (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -143,7 +143,7 @@ fn mappings() -> Value {
     json!([{
         "conditions": [{"values": {"max": 1}, "frequency": {"max": 1}}],
         "categorical": {
-            "categories": {"for": {"in": "values"}, "dataReductionAlgorithm": {"top": {"count": 30000}}},
+            "categories": {"for": {"in": "values"}, "dataReductionAlgorithm": {"top": {"count": bicraft_render::cuts::MAX_ROWS}}},
             "values": {"select": [{"bind": {"to": "frequency"}}]}
         }
     }])

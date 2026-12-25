@@ -1,0 +1,67 @@
+# The processor's instructions for each question of counts.txt, by cargo xtask work-counts
+# --instructions --accept (docs/ci.md, "The engine's work, counted").
+by rustc 1.99.1 (58cf8f9c3 2026-10-13) x86_64
+
+star, Q01 Total ROW(SUM): 621142
+star, Q02 Three totals and COUNTROWS: 3566489
+star, Q03 SUMMARIZECOLUMNS by category: 8209050
+star, Q04 SUMMARIZECOLUMNS by month (60 months): 16806506
+star, Q05 Store × category (2,000 cells): 40710134
+star, Q06 DISTINCTCOUNT of the customer: 660413
+star, Q07 DISTINCTCOUNT of the customer by region: 8666502
+star, Q08 CALCULATE with a dimension filter: 8219650
+star, Q09 TREATAS (Desktop's slicer form): 17940927
+star, Q10 Year to date (TOTALYTD) by month of 2024: 16241623
+star, Q11 Last year (SAMEPERIODLASTYEAR) by year: 17929466
+star, Q12 Share of total (DIVIDE, ALL) by category: 8528583
+star, Q13 RANKX over the 1,000 products: 18488500
+star, Q14 TOPN 10 products: 8856041
+star, Q15 FILTER over the fact (SUMX): 8170613
+star, Q16 Row-by-row SUMX with RELATED: 9413186
+star, Q17 Table by customer (high cardinality, Desktop's TOPN 501): 28386158
+star, Q18 Active customers in 2024 (COUNTROWS of a grouping): 14945172
+star, Q19 Region × year with subtotals (ROLLUPADDISSUBTOTAL): 17480099
+star, Q20 AVERAGEX of sales by store: 7995414
+star, Q21 Filter on a fact column (KEEPFILTERS) by subcategory: 14585356
+star, Q22 MIN / MAX of the fact's date: 726856
+star, A rank by a condition on the outer row: 228300062
+star, A text of the stores of each region: 29573802
+survey, members through both directions: 31201534
+survey, many to many: 35517367
+survey, filter on a measure: 93037475
+survey, average per member: 65344885
+survey, rank: 76003772
+survey, text that contains: 18227437
+survey, distinct count by a column: 14252799
+survey, median, percentile: 160258096
+survey, standard deviation: 14265668
+survey, blanks counted: 40114113
+survey, table of columns of many values: 725651097
+survey, table of columns of many values: 266666098
+survey, a measure for a few rows of a large table: 185400127
+survey, combinations counted, with blanks: 21048281
+orders, two facts: 23826375
+orders, detail rows: 1025504
+orders, SUMX of an IF: 17172169
+orders, filter on a measure: 51644299
+orders, not blank: 14712281
+orders, last year: 15906532
+orders, by three columns: 219020327
+orders, SUMX of a product: 17090795
+orders, table by many values, largest first: 62884812
+orders, average per member: 108536159
+orders, by four columns: 626552346
+orders, SUMX with RELATED: 17833812
+orders, last value of the month: 19190430
+orders, table of columns of many values: 483305652
+staff, under a parent: 76826991
+staff, last value of the month: 37355952
+staff, filter on a measure: 59589547
+staff, table by many values, largest first: 90068055
+staff, by three columns: 46097158
+staff, distinct count by month: 14928156
+staff, matrix with its totals: 44904441
+staff, top 10 filter: 65092850
+staff, year to date: 76333331
+staff, SUMX of an IF: 94118457
+staff, table of columns of many values: 92734913

@@ -281,7 +281,9 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                         (Tab::Report, Icon::Page, l.t("Report", "Rapport")),
                         (Tab::Model, Icon::Model, l.t("Model", "Modèle")),
                     ] {
-                        if tool(ui, small, icon, label, true, app.tab == tab).clicked() {
+                        let r = tool(ui, small, icon, label, true, app.tab == tab);
+                        widgets::switches(&r, app.tab == tab);
+                        if r.clicked() {
                             act = Some(Act::Tab(tab));
                         }
                     }
@@ -294,6 +296,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                     let on = crate::panes::shown(app, Pane::Filters);
                     let r = tool(ui, small, Icon::Filter, l.t("Filters", "Filtres"), true, on)
                         .on_hover_text(l.t("Show or hide the Filters pane", "Afficher ou masquer le volet Filtres"));
+                    widgets::switches(&r, on);
                     if r.clicked() {
                         act = Some(Act::Filters);
                     }
@@ -301,6 +304,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                 let on = crate::panes::shown(app, Pane::Bookmarks);
                 let r = tool(ui, small, Icon::Pin, l.t("Bookmarks", "Signets"), true, on)
                     .on_hover_text(l.t("Show or hide the Bookmarks pane", "Afficher ou masquer le volet Signets"));
+                widgets::switches(&r, on);
                 if r.clicked() {
                     act = Some(Act::Bookmarks);
                 }
@@ -510,6 +514,8 @@ fn page_choice(l: crate::i18n::Lang, ui: &mut Ui, choice: &mut FramePages, n: us
         "Choisir les pages à exporter ou à imprimer",
     ));
     egui::Popup::menu(&r)
+        // several settings in one visit: Enter does not close it (crate::keyboard)
+        .id(r.id.with("pages"))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.radio_value(
@@ -749,7 +755,7 @@ pub fn keys(app: &mut App, ui: &Ui) {
     }
 }
 
-/// The live region of the report-only view, which has no status bar to be one: the window's
+/// The live region of the report-only view and of the File view, which have no status bar to be one: the window's
 /// message, for a screen reader only.
 pub fn said(app: &App, ui: &Ui) {
     let at = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(1.0, 1.0));

@@ -6,7 +6,8 @@
 use super::decimal::Dec;
 use super::eval::{TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_MS, TICKS_PER_SECOND};
 use super::hijri;
-use super::value::{Facet, Kind, MType, Num, Res, Value, err};
+use super::value::{Facet, Kind, MType, Num, Res, Value, err, err_about};
+use super::written::{Forms, Written};
 use crate::value::{self as cv, DateOrder};
 use bicraft_locale::Locale;
 use bicraft_locale::datefmt::{self, DateParts};
@@ -29,9 +30,13 @@ pub(crate) struct CultureInfo {
     /// (`SourceOptions::clock_local_offset_minutes`): not the culture's, but what the conversions
     /// that take a culture also need.
     pub local_offset: Option<i32>,
+    /// The time zone that offset is the present one of (`SourceOptions::local_zone`).
+    pub zone: Option<crate::LocalZone>,
     /// Whether a date format is in the Hijri calendar (`hijri`): `ar-SA`, as the examples of
     /// `Date.FromText` and `Date.ToText` show.
     pub hijri: bool,
+    /// How plain numbers and dates are written.
+    pub(super) forms: Forms,
 }
 
 const EN_MONTHS: [&str; 12] = [
@@ -72,7 +77,9 @@ impl CultureInfo {
             days: loc.days,
             first_day: loc.first_day,
             local_offset: None,
+            zone: None,
             hijri: name.trim().eq_ignore_ascii_case("ar-SA"),
+            forms: Forms::of(loc, order),
         }
     }
 
@@ -80,6 +87,7 @@ impl CultureInfo {
     pub fn named(&self, name: &str) -> Self {
         Self {
             local_offset: self.local_offset,
+            zone: self.zone.clone(),
             ..Self::from_name(name)
         }
     }
@@ -87,18 +95,44 @@ impl CultureInfo {
     /// The local clock at the instant of a datetimezone (its page's "local datetime
     /// equivalent"); `None` when the caller gave no time zone.
     pub fn local_ticks(&self, t: i64, offset: i32) -> Option<i64> {
-        let local = i64::from(self.local_offset?).saturating_mul(TICKS_PER_MINUTE);
-        Some(utc_ticks(t, offset).saturating_add(local))
+        let utc = utc_ticks(t, offset);
+        let local = i64::from(self.offset_at(utc)?).saturating_mul(TICKS_PER_MINUTE);
+        Some(utc.saturating_add(local))
     }
 
-    fn parse_culture(&self) -> crate::Culture {
+    /// The local offset at an instant (UTC ticks since 1899-12-30): the zone's then, or the
+    /// present one without a zone.
+    pub fn offset_at(&self, utc: i64) -> Option<i32> {
+        let now = self.local_offset?;
+        let zone = self.zone.as_ref();
+        Some(zone.and_then(|z| z.at(unix_ms(utc))).unwrap_or(now))
+    }
+
+    /// The offset of a local time without one (ticks since 1899-12-30).
+    pub fn offset_of_local(&self, local: i64) -> Option<i32> {
+        let now = self.local_offset?;
+        let zone = self.zone.as_ref();
+        Some(zone.and_then(|z| z.of_local(unix_ms(local))).unwrap_or(now))
+    }
+
+    pub(super) fn parse_culture(&self) -> crate::Culture {
         crate::Culture {
             decimal_separator: self.decimal,
             date_order: self.order,
             currency_symbol: self.loc.pq.currency.symbol,
             year_offset: self.loc.year_offset(),
+            // the evaluator reads its groups itself
+            groups: "",
+            indian_groups: false,
         }
     }
+}
+
+/// Ticks since 1899-12-30 as Unix milliseconds.
+fn unix_ms(ticks: i64) -> i64 {
+    ticks
+        .div_euclid(TICKS_PER_MS)
+        .saturating_add(bicraft_locale::calendar::SERIAL_EPOCH.saturating_mul(86_400_000))
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +272,9 @@ pub(crate) fn number_to_text(n: Num, culture: &CultureInfo) -> String {
     if n.is_finite() && n.fract() == 0.0 && n.abs() < 79_228_162_514_264_337_593_543_950_336.0 {
         return format!("{n:.0}");
     }
+    if let Some(s) = short_text(n, culture.decimal) {
+        return s;
+    }
     let dot = CultureInfo::from_name("");
     let g15 = format_general(n, 15, &dot);
     let s = if g15.parse::<f64>().ok() == Some(n) {
@@ -250,6 +287,25 @@ pub(crate) fn number_to_text(n: Num, culture: &CultureInfo) -> String {
     } else {
         s.replace('.', &culture.decimal.to_string())
     }
+}
+
+/// [`number_to_text`] of a number of a few decimals: those of at most 15 digits in all that divide
+/// back to it are the ones it is written with.
+fn short_text(n: f64, decimal: char) -> Option<String> {
+    let x = n.abs();
+    if !(1e-3..1e12).contains(&x) {
+        return None;
+    }
+    [(1usize, 10u64), (2, 100), (3, 1000), (4, 10_000)]
+        .into_iter()
+        .find_map(|(places, unit)| {
+            let m = (x * unit as f64).round();
+            if m >= 1e15 || m / unit as f64 != x {
+                return None;
+            }
+            let (m, sign) = (m as u64, if n < 0.0 { "-" } else { "" });
+            Some(format!("{sign}{}{decimal}{:0places$}", m / unit, m % unit))
+        })
 }
 
 /// The significant digits of `|n|` (no leading zeros) and the number of digits before the
@@ -847,13 +903,19 @@ pub(crate) fn format_datetime(v: &Value, fmt: &str, c: &CultureInfo) -> Option<S
 /// after the number (`$2.675`, `1 234,50 €`); a trailing `%` divides by 100. The result is a
 /// decimal when the value fits one (see [`Num::parse`]).
 pub(crate) fn number_from_text(s: &str, c: &CultureInfo) -> Option<Num> {
+    let plain = c.forms.number(s).and_then(Written::num);
+    plain.or_else(|| any_number(s, c))
+}
+
+/// [`number_from_text`] of a text of any form.
+pub(super) fn any_number(s: &str, c: &CultureInfo) -> Option<Num> {
     let t = s.trim().trim_matches('\u{a0}');
     let sym = c.loc.pq.currency.symbol;
     let t = bicraft_locale::parse::strip_symbol(t, sym).unwrap_or(t);
     if let Some(r) = t.strip_prefix('-')
         && let Some(inner) = bicraft_locale::parse::strip_symbol(r, sym)
     {
-        return number_from_text(inner, c).map(Num::neg);
+        return any_number(inner, c).map(Num::neg);
     }
     let (t, pct) = match t.strip_suffix('%') {
         Some(r) => (r.trim_end(), true),
@@ -864,7 +926,7 @@ pub(crate) fn number_from_text(s: &str, c: &CultureInfo) -> Option<Num> {
     }
     // `(2.5)` is negative.
     if let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        return number_from_text(inner, c).map(Num::neg);
+        return any_number(inner, c).map(Num::neg);
     }
     let mut norm = String::with_capacity(t.len());
     let mut seen_dec = false;
@@ -912,19 +974,24 @@ pub(crate) fn number_from_text(s: &str, c: &CultureInfo) -> Option<Num> {
 }
 
 fn month_from_name(word: &str, c: &CultureInfo) -> Option<i64> {
-    let w = word.trim_end_matches('.').to_lowercase();
+    let w = word.trim_end_matches('.');
     if w.chars().count() < 3 {
         return None;
     }
-    for names in [&c.months, &c.loc.months_genitive, &c.loc.months_abbr, &EN_MONTHS] {
-        for (i, m) in names.iter().enumerate() {
-            let m = m.trim_end_matches('.').to_lowercase();
-            if m == w || (m.starts_with(&w) && w.chars().count() >= 3) {
-                return Some(i as i64 + 1);
-            }
-        }
-    }
-    None
+    // the lower case of a word beyond ASCII depends on its letters' places
+    let lower = (!w.is_ascii()).then(|| w.to_lowercase());
+    let starts = |m: &str| match &lower {
+        None => m
+            .as_bytes()
+            .get(..w.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(w.as_bytes())),
+        Some(w) => m.trim_end_matches('.').to_lowercase().starts_with(w),
+    };
+    let names = [&c.months, &c.loc.months_genitive, &c.loc.months_abbr, &EN_MONTHS];
+    let place = names
+        .iter()
+        .find_map(|names| names.iter().position(|m| starts(m)))?;
+    i64::try_from(place).ok()?.checked_add(1)
 }
 
 /// Dates with a month name: `5 January 2026`, `January 5, 2026`, `05-Jan-2026`, and with the words
@@ -998,6 +1065,17 @@ pub(crate) fn time_ticks(h: i64, mi: i64, s: i64, fraction: i64) -> Result<i64, 
 /// (with optional time and AM/PM), or a date with a month name, and an offset after the time.
 /// Returns ticks since OLE day 0, plus the offset when one was written.
 pub(crate) fn datetime_from_text(s: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
+    match c.forms.moment(s) {
+        Some(m) => {
+            let day = m.day.checked_mul(TICKS_PER_DAY)?;
+            Some((day.checked_add(m.time.unwrap_or(0))?, m.offset))
+        }
+        None => any_datetime(s, c),
+    }
+}
+
+/// [`datetime_from_text`] of a text of any form.
+pub(super) fn any_datetime(s: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
     let t = s.trim();
     if let Some(read) = iso_datetime(t).or_else(|| culture_datetime(t, c)) {
         return Some(read);
@@ -1013,6 +1091,9 @@ pub(crate) fn datetime_from_text(s: &str, c: &CultureInfo) -> Option<(i64, Optio
 
 /// [`datetime_from_text`] of a text that is not ISO 8601 and has no offset.
 fn culture_datetime(t: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
+    if let Some(longer) = cv::with_century(t, &c.parse_culture()) {
+        return culture_datetime(&longer, c);
+    }
     if let Some(v) = cv::parse_datetime(t, c.parse_culture()) {
         return Some((ole_to_ticks(v, t)?, None));
     }
@@ -1050,9 +1131,14 @@ fn culture_datetime(t: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
     Some((day.checked_add(time_from_text(time)?)?, None))
 }
 
-/// ISO 8601 `yyyy-MM-dd[(T| )HH:mm[:ss[.fff]]][Z|±hh:mm]`, keeping the offset.
+/// ISO 8601 `yyyy-MM-dd[(T| )HH:mm[:ss[.fff]]][Z|±hh:mm]`, keeping the offset, or `yyyyMMdd` alone.
 fn iso_datetime(s: &str) -> Option<(i64, Option<i32>)> {
     let b = s.as_bytes();
+    if b.len() == 8 && b.iter().all(u8::is_ascii_digit) {
+        let v: i64 = s.parse().ok()?;
+        let day = cv::ole_date(v / 10_000, v / 100 % 100, v % 100).ok()?;
+        return Some((day.checked_mul(TICKS_PER_DAY)?, None));
+    }
     if b.len() < 10 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
         return None;
     }
@@ -1120,6 +1206,11 @@ fn time_from_text_24(t: &str) -> Option<i64> {
 /// `Time.FromText`: `13:45`, `13:45:30.5`, `1:45 PM`, and digits alone, the hour (`13`) or the hour
 /// and the minutes (`1345`).
 pub(crate) fn time_from_text(s: &str) -> Option<i64> {
+    super::written::time(s).or_else(|| any_time(s))
+}
+
+/// [`time_from_text`] of a text of any form.
+pub(super) fn any_time(s: &str) -> Option<i64> {
     let t = s.trim();
     let upper = t.to_ascii_uppercase();
     let (body, pm) = if let Some(b) = upper.strip_suffix("PM") {
@@ -1186,20 +1277,21 @@ pub(crate) fn duration_from_text(s: &str) -> Option<i64> {
 // ---------------------------------------------------------------------------
 // Type conversion.
 
-fn format_err(what: &str, v: &Value, c: &CultureInfo) -> super::value::Flow {
-    let shown = match v {
-        Value::Text(t) => format!("\"{}\"", cv::truncate(t)),
-        other => to_text(other, c).unwrap_or_else(|| other.type_name().into()),
+/// The error of a value that does not convert to `kind`: one of a type that does, a text most
+/// often, is not of the format (`DataFormat.Error`, the value its detail); any other type never does.
+fn no_conversion<T>(kind: Kind, v: &Value) -> Res<T> {
+    let to = super::lib::kind_title(kind);
+    let numbers = !matches!(kind, Kind::Binary);
+    if !matches!(v, Value::Text(_)) && !(numbers && matches!(v, Value::Number(_))) {
+        return super::lib::conv_err(v, to);
+    }
+    let message = match kind {
+        Kind::Date | Kind::DateTime | Kind::DateTimeZone | Kind::Time => {
+            format!("We couldn't parse the input provided as a {to} value.")
+        }
+        _ => format!("We couldn't convert to {to}."),
     };
-    super::value::Flow::Err(std::rc::Rc::new(super::value::MError {
-        reason: "DataFormat.Error".into(),
-        message: format!("We couldn't convert to {what}. Details: {shown}"),
-        detail: Value::Null,
-        parameters: Value::Null,
-        code: Value::Null,
-        view: false,
-        described: false,
-    }))
+    err_about("DataFormat.Error", message, v.clone())
 }
 
 /// Converts a value to a number (`Number.From`).
@@ -1208,19 +1300,20 @@ pub(crate) fn to_number(v: &Value, c: &CultureInfo) -> Res<Value> {
         Value::Null => Value::Null,
         Value::Number(_) => v.clone(),
         Value::Logical(b) => Value::num(if *b { 1.0 } else { 0.0 }),
+        Value::Text(t) if t.is_empty() => Value::Null,
         Value::Text(t) => match number_from_text(t, c) {
             Some(n) => Value::Number(n),
-            None => return Err(format_err("Number", v, c)),
+            None => return no_conversion(Kind::Number, v),
         },
         Value::Date(d) => Value::num(*d as f64),
         // an OLE Automation date, which holds milliseconds
-        Value::DateTime(t) => Value::num(ticks_to_days(t - t.rem_euclid(TICKS_PER_MS))),
+        Value::DateTime(t) => Value::num(ole_date(*t)),
         Value::DateTimeZone(t, o) => {
             let t = c.local_ticks(*t, *o).unwrap_or_else(|| utc_ticks(*t, *o));
-            Value::num(ticks_to_days(t - t.rem_euclid(TICKS_PER_MS)))
+            Value::num(ole_date(t))
         }
         Value::Time(t) | Value::Duration(t) => Value::num(ticks_to_days(*t)),
-        _ => return Err(format_err("Number", v, c)),
+        _ => return no_conversion(Kind::Number, v),
     })
 }
 
@@ -1274,18 +1367,70 @@ pub(crate) fn apply_facet(n: Num, facet: Facet) -> Res<Num> {
                 }
             }
         }
+        // four digits after the point in a 64-bit integer
         Facet::Currency => match n.dec().and_then(|d| dec_round_even(d, 4)) {
-            Some(d) => Num::D(d),
-            None => return decimal_range_err(),
+            Some(d) if d.to_f64().abs() <= i64::MAX as f64 / 1e4 => Num::D(d),
+            _ => {
+                return err(
+                    "Expression.Error",
+                    "The number is out of the range of a currency.",
+                );
+            }
         },
         Facet::Decimal => match n.dec() {
             Some(d) => Num::D(d),
             None => return decimal_range_err(),
         },
         Facet::Double => Num::F(n.f()),
-        Facet::Single => Num::F(n.f() as f32 as f64),
+        Facet::Single => match n.f() as f32 {
+            x if x.is_infinite() && n.f().is_finite() => {
+                return err("Expression.Error", "The number is out of the range of a single.");
+            }
+            x => Num::F(f64::from(x)),
+        },
         _ => n,
     })
+}
+
+/// Whether an empty text is a null once converted to `kind`, not an error: an empty cell of a CSV file
+/// (docs/formats/data-sources.md, *Everyday queries*).
+pub(super) fn empty_is_null(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Number
+            | Kind::Logical
+            | Kind::Date
+            | Kind::DateTime
+            | Kind::DateTimeZone
+            | Kind::Time
+            | Kind::Duration
+    )
+}
+
+/// What [`convert_to`] makes of a text, `Some(Ok(None))` when it is not one of `t`; `None` for a type
+/// whose texts are read there.
+pub(super) fn text_to(s: &str, t: &MType, c: &CultureInfo) -> Option<Res<Option<Value>>> {
+    if s.is_empty() && empty_is_null(t.kind) {
+        return Some(Ok(Some(Value::Null)));
+    }
+    let date = |time: fn(i64) -> Value| datetime_from_text(s, c).map(|(ticks, _)| time(ticks));
+    Some(Ok(match t.kind {
+        Kind::Number => match number_from_text(s, c).map(|n| apply_facet(n, t.facet)) {
+            Some(Err(e)) => return Some(Err(e)),
+            read => read.and_then(Result::ok).map(Value::Number),
+        },
+        Kind::Logical => cv::parse_bool(s.trim()).map(Value::Logical),
+        // A time part makes the text a datetime, not a date.
+        Kind::Date if s.contains(':') => None,
+        Kind::Date => date(|ticks| Value::Date(split_ticks(ticks).0)),
+        Kind::DateTime => date(Value::DateTime),
+        Kind::Time => match time_from_text(s) {
+            Some(ticks) => Some(Value::Time(ticks)),
+            None => date(|ticks| Value::Time(split_ticks(ticks).1)),
+        },
+        Kind::Duration => duration_from_text(s).map(Value::Duration),
+        _ => return None,
+    }))
 }
 
 /// Converts a value to `t` the way `Table.TransformColumnTypes` does.
@@ -1294,7 +1439,12 @@ pub(crate) fn convert_to(v: &Value, t: &MType, c: &CultureInfo) -> Res<Value> {
     if v.is_null() {
         return Ok(Value::Null);
     }
-    let bad = || Err(format_err(super::eval::title(t.name()).as_str(), v, c));
+    let bad = || no_conversion(t.kind, v);
+    if let Value::Text(s) = v
+        && let Some(read) = text_to(s, t, c)
+    {
+        return read?.map_or_else(bad, Ok);
+    }
     Ok(match t.kind {
         Kind::Any | Kind::AnyNonNull => v.clone(),
         Kind::Text => match v {
@@ -1315,40 +1465,28 @@ pub(crate) fn convert_to(v: &Value, t: &MType, c: &CultureInfo) -> Res<Value> {
         Kind::Logical => match v {
             Value::Logical(_) => v.clone(),
             Value::Number(n) => Value::Logical(n.f() != 0.0),
-            Value::Text(s) => match cv::parse_bool(s.trim()) {
-                Some(b) => Value::Logical(b),
-                None => return bad(),
-            },
             _ => return bad(),
         },
         Kind::Date => match v {
             Value::Date(_) => v.clone(),
             Value::DateTime(t) => Value::Date(split_ticks(*t).0),
             Value::DateTimeZone(t, o) => Value::Date(split_ticks(c.local_ticks(*t, *o).unwrap_or(*t)).0),
-            Value::Number(n) => match super::eval::whole(n.f().floor()) {
+            Value::Number(n) => match super::eval::whole(n.f().trunc()) {
                 Some(d) if (-657_434..=2_958_465).contains(&d) => Value::Date(d),
                 _ => return bad(),
-            },
-            // A time part makes the text a datetime, not a date.
-            Value::Text(s) if s.contains(':') => return bad(),
-            Value::Text(s) => match datetime_from_text(s, c) {
-                Some((ticks, _)) => Value::Date(split_ticks(ticks).0),
-                None => return bad(),
             },
             _ => return bad(),
         },
         Kind::DateTime => match v {
             Value::DateTime(_) => v.clone(),
             Value::Date(d) => Value::DateTime(super::eval::date_ticks(*d)?),
+            // a time is on the day 0 of OLE Automation dates, which ticks count from
+            Value::Time(t) => Value::DateTime(*t),
             Value::DateTimeZone(t, o) => {
                 super::eval::in_range(Value::DateTime(c.local_ticks(*t, *o).unwrap_or(*t)))?
             }
-            Value::Number(n) => match ole_ticks(n.f()) {
+            Value::Number(n) => match ole_date_ticks(n.f()) {
                 Some(ticks) => super::eval::in_range(Value::DateTime(ticks))?,
-                None => return bad(),
-            },
-            Value::Text(s) => match datetime_from_text(s, c) {
-                Some((ticks, _)) => Value::DateTime(ticks),
                 None => return bad(),
             },
             _ => return bad(),
@@ -1366,13 +1504,13 @@ pub(crate) fn convert_to(v: &Value, t: &MType, c: &CultureInfo) -> Res<Value> {
                     Value::DateTime(t) => (*t, None),
                     // a time is on the day 0 of OLE Automation dates, which ticks count from
                     Value::Time(t) => (*t, None),
-                    Value::Number(n) => match ole_ticks(n.f()) {
+                    Value::Number(n) => match ole_date_ticks(n.f()) {
                         Some(ticks) => (ticks, None),
                         None => return bad(),
                     },
                     _ => return bad(),
                 };
-                let Some(offset) = offset.or(c.local_offset) else {
+                let Some(offset) = offset.or_else(|| c.offset_of_local(ticks)) else {
                     return super::value::unsupported(
                         "a conversion to datetimezone without an explicit offset (depends on the machine's time zone)",
                     );
@@ -1388,22 +1526,11 @@ pub(crate) fn convert_to(v: &Value, t: &MType, c: &CultureInfo) -> Res<Value> {
                 Some(ticks) => Value::Time(ticks),
                 None => return bad(),
             },
-            Value::Text(s) => match time_from_text(s) {
-                Some(ticks) => Value::Time(ticks),
-                None => match datetime_from_text(s, c) {
-                    Some((ticks, _)) => Value::Time(split_ticks(ticks).1),
-                    None => return bad(),
-                },
-            },
             _ => return bad(),
         },
         Kind::Duration => match v {
             Value::Duration(_) => v.clone(),
             Value::Number(n) => match ole_ticks(n.f()) {
-                Some(ticks) => Value::Duration(ticks),
-                None => return bad(),
-            },
-            Value::Text(s) => match duration_from_text(s) {
                 Some(ticks) => Value::Duration(ticks),
                 None => return bad(),
             },
@@ -1430,7 +1557,67 @@ pub(crate) fn ole_ticks(n: f64) -> Option<i64> {
     (ms.is_finite() && ms.abs() < 9.0e14).then(|| ms as i64 * TICKS_PER_MS)
 }
 
+/// The ticks of an OLE Automation date: before its day 0 the days count down and the time of a day
+/// still counts up, so -1.25 is 06:00 on 1899-12-29 (learn.microsoft.com/powerquery-m/date-from).
+fn ole_date_ticks(n: f64) -> Option<i64> {
+    let time = ole_ticks(n.fract().abs())?;
+    ole_ticks(n.trunc())?.checked_add(time)
+}
+
+/// The OLE Automation date of `ticks`, which holds milliseconds ([`ole_date_ticks`]).
+fn ole_date(ticks: i64) -> f64 {
+    let ticks = ticks - ticks.rem_euclid(TICKS_PER_MS);
+    let (day, time) = split_ticks(ticks);
+    if day < 0 && time > 0 {
+        day as f64 - ticks_to_days(time)
+    } else {
+        ticks_to_days(ticks)
+    }
+}
+
 /// The UTC clock of a datetimezone `offset` minutes ahead of it.
 pub(crate) fn utc_ticks(t: i64, offset: i32) -> i64 {
     t.saturating_sub(i64::from(offset).saturating_mul(TICKS_PER_MINUTE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A number of a few decimals is written as the general form writes it.
+    #[test]
+    fn short_numbers_are_written_as_the_others_are() {
+        let dot = CultureInfo::from_name("");
+        let general = |n: f64| {
+            let s = format_general(n, 15, &dot);
+            if s.parse::<f64>().ok() == Some(n) {
+                s
+            } else {
+                format_general(n, 17, &dot)
+            }
+        };
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut short = 0;
+        for i in 0..60_000u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let whole = (state >> (i % 50 + 14)) as f64;
+            let n = whole / 10f64.powi((i % 7) as i32) * if i % 2 == 0 { 1.0 } else { -1.0 };
+            // and the doubles beside it, which take more digits
+            for n in [
+                n,
+                f64::from_bits(n.to_bits() + 1),
+                f64::from_bits(n.to_bits().saturating_sub(1)),
+            ] {
+                if n.fract() != 0.0
+                    && let Some(s) = short_text(n, '.')
+                {
+                    short += 1;
+                    assert_eq!(s, general(n), "{n:?}");
+                }
+            }
+        }
+        assert!(short > 20_000, "{short}");
+    }
 }

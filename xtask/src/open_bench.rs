@@ -5,23 +5,34 @@
 //! `all` does everything in `--work DIR`: a Python virtual environment with the pinned rivals
 //! (`oracles/open-bench/requirements.txt`), the release `bicraft-cli`, the data of each size, the
 //! measures (`DIR/r<N>/results.json`) and the tables (`DIR/report.md`); `report` writes the tables
-//! again from the measures. What it measures:
+//! again from the measures. `--threads N` keeps every system on N processors (`taskset`) and
+//! writes `results-tN.json`; `--base DIR` measures the `bicraft-cli` and `xtask` of an earlier
+//! version (built there by hand) as one more column, compared with no rival. The systems take
+//! turns, one run each per round, so that a slow moment of the machine falls on all of them, and
+//! those whose runs spread more than [`SPREAD`] run again ([`turns`]). What it measures:
 //!
 //! - **load**: `Ventes` from CSV and from Parquet into columns in memory, a fresh process per run,
 //!   the file out of the page cache (cold) or in it (warm); a row count and sums of every column
 //!   are compared. BIcraft's `build` row does more: CSV to a compressed `.pbix` on disk;
-//! - **query**: the data in memory, one process per system, each query once untimed, then
-//!   `--runs` timed runs. BIcraft's caches of answers are emptied before each run
-//!   (`dax.clear_cache`); its repeats answered by them are a row of their own;
+//! - **query**: the data in memory, `--runs` rounds of one process per system; in each process
+//!   every query runs once untimed, then [`REPEATS`] times, whose median is the round's time.
+//!   BIcraft's caches of answers are emptied before each run (`dax.clear_cache`); its repeats
+//!   answered by them are a row of their own;
 //! - **start**: a fresh process, the data file out of the page cache, to the first answer: BIcraft
-//!   opens the `.pbix`, the rivals query the Parquet file;
-//! - **pbix**: `Ventes` read out of the `.pbix` into columns, by BIcraft and by PBIXRay.
+//!   opens the `.pbix`, the rivals query the Parquet file, and DuckDB its own database file too;
+//! - **pbix**: `Ventes` read out of the `.pbix` into columns, by BIcraft and by PBIXRay;
+//! - **unseen** (only when named in `--parts`): the drawn models and questions of
+//!   `engine-bench unseen` ([`unseen`]).
 //!
 //! A time counts only when the system's answer is the one most systems gave ([`agreeing`]).
 //! Linux only: the page cache is emptied with `dd` and peak memory is read from `/proc`.
 //!
 //! Role: measure query table (cli)
 
+#[path = "open_bench/unseen.rs"]
+mod unseen;
+
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,14 +41,26 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::engine_bench::{Mcp, eval_params, median, num, opt, peak_rss, read_json, result_sets, str_of};
+use crate::engine_unseen::sql::Dialect;
 
 const USAGE: &str = "\
 usage: cargo xtask open-bench <step>   (Linux; oracles/open-bench/RESULTS.md)
-  all --work DIR [--rows 1000000,10000000] [--runs 5] [--parts load,build,query,start,pbix]
-      [--quiet-wait MINUTES]      sets the rivals up in DIR/venv, builds bicraft-cli, makes the
+  all --work DIR [--rows 1000000,10000000] [--runs 7] [--parts load,build,query,start,pbix]
+      [--threads N] [--base DIR] [--quiet-wait MINUTES]
+                                  sets the rivals up in DIR/venv, builds bicraft-cli, makes the
                                   data, measures and writes DIR/report.md; --parts measures
-                                  again only these and keeps the other results
-  report --work DIR               DIR/report.md again from DIR/r*/results.json";
+                                  again only these and keeps the other results; --threads:
+                                  processors every system may use; --base: the bicraft-cli and
+                                  xtask (--features bench) of an earlier version, one more column
+  all --work DIR --parts unseen --seed S [--rows N,N] [--runs 5] [--threads N] [--only K1,K2]
+      [--timeout-ms 30000] [--memory-mb 3000] [--keep] [--dates] [--base DIR]
+      [--bin EXE] [--rivals duckdb,datafusion,polars]
+                                  the drawn models of engine-bench unseen and their questions, asked
+                                  of every engine, or of DuckDB and those of --rivals; goes on where it
+                                  stopped; alone in --parts;
+                                  --dates: questions of measures over other days instead;
+                                  --bin: a release bicraft-cli built already
+  report --work DIR               DIR/report.md again from DIR/r*/results*.json";
 
 /// The queries (`xtask/engine-bench/queries.json`) every side expresses, with a short name.
 const QUERIES: &[(&str, &str)] = &[
@@ -68,18 +91,34 @@ const START: &[&str] = &["Q03", "Q05", "Q06", "Q10", "Q15", "Q17"];
 const BICRAFT: &str = "bicraft";
 /// BIcraft's repeated queries, answered from its caches: shown, never compared.
 const CACHED: &str = "bicraft-cached";
+/// The earlier BIcraft of `--base`: shown, never compared with the rivals.
+const BASE: &str = "bicraft-base";
+/// The widest spread, (longest − shortest) / median, that is not run again.
+const SPREAD: f64 = 0.1;
+/// How many times a system with a wide spread is measured in all; the last measure is the one
+/// kept, whatever it says.
+const ATTEMPTS: usize = 3;
+/// Timed runs of a query in one process.
+const REPEATS: usize = 3;
 /// The rivals of `load` and `query`; `start` leaves out `duckdb-plain`, whose tables stay in the
 /// file as `duckdb`'s do.
 const RIVALS: &[&str] = &["duckdb", "duckdb-plain", "polars", "datafusion", "pandas"];
 
+/// DuckDB over its own database file: in the part `start` only.
+const DUCKDB_FILE: &str = "duckdb-file";
+
 const PARTS: &[&str] = &["load", "build", "query", "start", "pbix"];
+/// The part with models and questions of its own.
+const UNSEEN: &str = "unseen";
 
 fn label(system: &str) -> &str {
     match system {
         BICRAFT => "BIcraft",
         CACHED => "BIcraft, repeated (cached)",
+        BASE => "BIcraft, base",
         "duckdb" => "DuckDB",
         "duckdb-plain" => "DuckDB, uncompressed",
+        DUCKDB_FILE => "DuckDB, its own file",
         "polars" => "Polars",
         "datafusion" => "DataFusion",
         "pandas" => "pandas",
@@ -91,10 +130,11 @@ fn label(system: &str) -> &str {
 pub fn cmd(args: &[String]) -> Result<(), String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.first().copied() {
-        Some("all" | "one") if !cfg!(target_os = "linux") => {
+        Some("all" | "one" | "loads") if !cfg!(target_os = "linux") => {
             Err("open-bench measures on Linux only (page cache, /proc)".into())
         }
-        Some("all" | "one") if !cfg!(feature = "bench") => {
+        // (the drawn questions of a binary built already need no crate of the workspace)
+        Some("all" | "one" | "loads") if !cfg!(feature = "bench") && opt(&a, "--bin").is_none() => {
             let mut c = crate::cargo();
             c.args([
                 "run",
@@ -110,6 +150,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         }
         Some("all") => all(&a),
         Some("one") => one(a.get(1..).unwrap_or(&[])),
+        Some("loads") => loads(a.get(1..).unwrap_or(&[])),
         Some("report") => write_report(&work_dir(&a)?),
         _ => Err(USAGE.into()),
     }
@@ -127,11 +168,20 @@ fn work_dir(a: &[&str]) -> Result<PathBuf, String> {
 
 struct Bench {
     work: PathBuf,
+    /// BIcraft, then the one of `--base`.
+    own: Vec<Own>,
+    runs: usize,
+}
+
+/// One version of BIcraft.
+struct Own {
+    name: &'static str,
     /// The release `bicraft-cli`.
     bin: PathBuf,
-    /// This program, for BIcraft's in-process readers.
+    /// Its `xtask` with the bench feature, for the in-process readers.
     xtask: PathBuf,
-    runs: usize,
+    /// The file it writes and reads, in the data's folder.
+    pbix: &'static str,
 }
 
 fn all(a: &[&str]) -> Result<(), String> {
@@ -142,36 +192,77 @@ fn all(a: &[&str]) -> Result<(), String> {
         .map(|n| n.parse().map_err(|e| format!("--rows {n}: {e}")))
         .collect::<Result<_, _>>()?;
     let parts: Vec<&str> = opt(a, "--parts").map_or_else(|| PARTS.to_vec(), |p| p.split(',').collect());
-    if let Some(p) = parts.iter().find(|p| !PARTS.contains(p)) {
-        return Err(format!("unknown part `{p}` ({})", PARTS.join(", ")));
+    let drawn = parts == [UNSEEN];
+    if let Some(p) = parts.iter().find(|p| !PARTS.contains(p) && !drawn) {
+        return Err(format!(
+            "unknown part `{p}` ({}, or {UNSEEN} alone)",
+            PARTS.join(", ")
+        ));
     }
-    let runs = num(a, "--runs")?.unwrap_or(5).clamp(1, 100);
+    let runs = num(a, "--runs")?
+        .unwrap_or(if drawn { 5 } else { 7 })
+        .clamp(1, 100);
     let quiet = Duration::from_secs(num(a, "--quiet-wait")?.unwrap_or(30).saturating_mul(60));
 
     let xtask = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bench = Bench {
+    let mut own = vec![Own {
+        name: BICRAFT,
         bin: xtask.with_file_name("bicraft-cli"),
         xtask,
+        pbix: PBIX,
+    }];
+    if let Some(dir) = opt(a, "--base") {
+        let dir = crate::engine_bench::plain_dir(Path::new(dir))?;
+        own.push(Own {
+            name: BASE,
+            bin: dir.join("bicraft-cli"),
+            xtask: dir.join("xtask"),
+            pbix: "bench-base.pbix",
+        });
+    }
+    let bench = Bench {
+        own,
         work,
         runs: usize::try_from(runs).map_err(|e| e.to_string())?,
     };
-    crate::run_cargo(&["build", "--release", "-p", "bicraft-cli"])?;
+    let mut bench = bench;
+    match (opt(a, "--bin"), bench.own.first_mut()) {
+        (Some(bin), Some(own)) if drawn => own.bin = PathBuf::from(bin),
+        (Some(_), _) => return Err(format!("--bin goes with --parts {UNSEEN}")),
+        _ => crate::run_cargo(&["build", "--release", "-p", "bicraft-cli"])?,
+    }
     bench.setup_rivals()?;
+    let pinned = num(a, "--threads")?;
+    if let Some(n) = pinned {
+        pin(usize::try_from(n).map_err(|e| e.to_string())?)?;
+    }
+    if drawn {
+        let plan = bench.unseen(a)?;
+        for rows in sizes {
+            let state = crate::bench::wait_quiet(quiet).unwrap_or_else(|why| format!("BUSY MACHINE: {why}"));
+            eprintln!("{rows} rows, {UNSEEN}, seed {} ({state})", plan.seed);
+            plan.run(rows)?;
+        }
+        return write_report(&bench.work);
+    }
     for rows in sizes {
         let dir = bench.work.join(format!("r{rows}"));
         bench.data(&dir, rows)?;
-        let file = dir.join("results.json");
+        let file = dir.join(pinned.map_or("results.json".into(), |n| format!("results-t{n}.json")));
         let mut results = read_json(&file).unwrap_or_else(|_| json!({}));
         results["rows"] = json!(rows);
         results["runs"] = json!(bench.runs);
         results["machine"] = machine();
         results["versions"] = bench.driver(&["versions"])?;
-        results["versions"]["bicraft"] = json!(command_text(&bench.bin, &["--version"]));
+        for own in &bench.own {
+            results["versions"][own.name] = json!(command_text(&own.bin, &["--version"]));
+        }
         results["files"] = file_sizes(&dir);
         for part in &parts {
             // the build part makes the `.pbix` the later ones read
             let state = crate::bench::wait_quiet(quiet).unwrap_or_else(|why| format!("BUSY MACHINE: {why}"));
             eprintln!("{rows} rows, {part} ({state})");
+            let before = stolen();
             let mut measured = match *part {
                 "load" => bench.loads(&dir)?,
                 "build" => bench.builds(&dir)?,
@@ -180,6 +271,7 @@ fn all(a: &[&str]) -> Result<(), String> {
                 _ => bench.pbix(&dir)?,
             };
             measured["machine_state"] = json!(state);
+            measured["stolen_percent"] = json!(stolen_percent(before, stolen()));
             results[*part] = measured;
             let text = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
             crate::engine_bench::write(&file, &text)?;
@@ -195,6 +287,39 @@ fn command_text(program: &Path, args: &[&str]) -> Option<String> {
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// Keeps this process, and every process it starts, on the last `n` processors.
+fn pin(n: usize) -> Result<(), String> {
+    let all = threads();
+    let first = all
+        .checked_sub(n)
+        .filter(|_| n > 0)
+        .ok_or_else(|| format!("--threads {n}: this machine has {all}"))?;
+    let mut c = Command::new("taskset");
+    c.args(["-a", "-c", "-p", &format!("{first}-{}", all.saturating_sub(1))]);
+    c.arg(std::process::id().to_string()).stdout(Stdio::null());
+    crate::run(c, "taskset")
+}
+
+/// Processor time so far, in ticks: all of it, and what the host gave to other guests.
+fn stolen() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let cpu: Vec<u64> = stat
+        .lines()
+        .next()?
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    Some((cpu.iter().sum(), *cpu.get(7)?))
+}
+
+fn stolen_percent(before: Option<(u64, u64)>, after: Option<(u64, u64)>) -> Option<f64> {
+    let ((t0, s0), (t1, s1)) = (before?, after?);
+    let total = t1.checked_sub(t0).filter(|t| *t > 0)?;
+    Some(100.0 * s1.saturating_sub(s0) as f64 / total as f64)
 }
 
 fn machine() -> Value {
@@ -261,6 +386,66 @@ fn json_of(mut c: Command, what: &str) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("{what}: {e}"))
 }
 
+/// One measured run of a system: a JSON value with `load_s`.
+type Run<'a> = Box<dyn Fn() -> Result<Value, String> + 'a>;
+
+/// `runs` rounds in which every system runs once, each round starting with the next one; then the
+/// systems whose runs spread more than [`SPREAD`] take turns again, [`ATTEMPTS`] times in all.
+fn turns(runs: usize, systems: &[(&str, Run)]) -> Value {
+    let mut out = json!({});
+    let mut left: Vec<&(&str, Run)> = systems.iter().collect();
+    for attempt in 1..=ATTEMPTS {
+        let mut measured: Vec<Result<Vec<Value>, String>> = left.iter().map(|_| Ok(Vec::new())).collect();
+        for round in 0..runs {
+            for turn in 0..left.len() {
+                let i = (turn + round) % left.len();
+                let (Some((name, run)), Some(slot)) = (left.get(i), measured.get_mut(i)) else {
+                    continue;
+                };
+                if let Ok(done) = slot {
+                    match run() {
+                        Ok(v) => done.push(v),
+                        Err(e) => {
+                            eprintln!("  {name}: {e}");
+                            *slot = Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        for ((name, _), runs) in left.iter().zip(measured) {
+            out[*name] = runs.map_or_else(|e| json!({"error": e}), |r| summary(&r));
+            out[*name]["attempts"] = json!(attempt);
+        }
+        left.retain(|(name, _)| wide(&out[*name]));
+        if left.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// (longest − shortest) / median of a measure's runs.
+fn spread(measure: &Value) -> Option<f64> {
+    let runs = seconds(&measure["runs_s"]);
+    let median = median(&runs).filter(|m| *m > 0.0)?;
+    let low = runs.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = runs.iter().copied().fold(0.0, f64::max);
+    Some((high - low) / median)
+}
+
+fn wide(measure: &Value) -> bool {
+    spread(measure).is_some_and(|s| s > SPREAD)
+}
+
+fn seconds(runs: &Value) -> Vec<f64> {
+    runs.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_f64)
+        .collect()
+}
+
 impl Bench {
     fn python(&self) -> PathBuf {
         self.work.join("venv").join("bin").join("python")
@@ -289,6 +474,31 @@ impl Bench {
         crate::run(c, "pip install -r oracles/open-bench/requirements.txt")
     }
 
+    /// The part [`UNSEEN`], from its own options.
+    fn unseen(&self, a: &[&str]) -> Result<unseen::Plan, String> {
+        let only = opt(a, "--only").map(|s| s.split(',').map(str::to_string).collect());
+        let rivals = match opt(a, "--rivals") {
+            Some(names) => unseen::rivals(names)?,
+            None => Dialect::ALL.to_vec(),
+        };
+        Ok(unseen::Plan {
+            rivals,
+            bin: self.own.first().ok_or("no bicraft-cli")?.bin.clone(),
+            python: self.python(),
+            scripts: crate::root().join("oracles").join("open-bench"),
+            work: self.work.clone(),
+            seed: num(a, "--seed")?.ok_or("--parts unseen: --seed is required")?,
+            runs: self.runs,
+            threads: threads(),
+            only: only.unwrap_or_default(),
+            timeout: Duration::from_millis(num(a, "--timeout-ms")?.unwrap_or(30_000)),
+            keep: a.contains(&"--keep"),
+            dates: a.contains(&"--dates"),
+            base: self.own.get(1).map(|o| o.bin.clone()),
+            memory: num(a, "--memory-mb")?.unwrap_or(3_000).saturating_mul(1 << 20),
+        })
+    }
+
     fn driver_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.python());
         c.arg(crate::root().join("oracles").join("open-bench").join("driver.py"));
@@ -301,8 +511,8 @@ impl Bench {
     }
 
     /// BIcraft's in-process readers (`open-bench one`).
-    fn own(&self, args: &[&str]) -> Result<Value, String> {
-        let mut c = Command::new(&self.xtask);
+    fn own(own: &Own, args: &[&str]) -> Result<Value, String> {
+        let mut c = Command::new(&own.xtask);
         c.args(["open-bench", "one"]).args(args);
         json_of(c, &args.join(" "))
     }
@@ -324,21 +534,30 @@ impl Bench {
             let path = |n: &str| dir.join(n).display().to_string();
             self.driver(&["rewrite", &path(CSV), &path(PARQUET)])?;
         }
-        if !dir.join(PBIX).is_file() {
-            self.build(dir)?;
+        for own in &self.own {
+            if !dir.join(own.pbix).is_file() {
+                Self::build(own, dir)?;
+            }
         }
         Ok(())
     }
 
-    /// `bicraft-cli run --file build.json`: seconds and peak memory.
-    fn build(&self, dir: &Path) -> Result<Value, String> {
+    /// `bicraft-cli run --file build.json`: seconds and peak memory. Each version writes a file of
+    /// its own.
+    fn build(own: &Own, dir: &Path) -> Result<Value, String> {
+        let mut commands = dir.join("build.json");
+        if own.pbix != PBIX {
+            let text = std::fs::read_to_string(&commands).map_err(|e| format!("build.json: {e}"))?;
+            commands = dir.join(format!("{}.json", own.pbix));
+            crate::engine_bench::write(&commands, &text.replace(PBIX, own.pbix))?;
+        }
         let t = Instant::now();
-        let mut child = Command::new(&self.bin)
+        let mut child = Command::new(&own.bin)
             .args(["run", "--file"])
-            .arg(dir.join("build.json"))
+            .arg(&commands)
             .stdout(Stdio::null())
             .spawn()
-            .map_err(|e| format!("{}: {e}", self.bin.display()))?;
+            .map_err(|e| format!("{}: {e}", own.bin.display()))?;
         let mut peak = 0u64;
         let status = loop {
             // the kernel keeps the peak: the last reading before the end is enough
@@ -355,29 +574,27 @@ impl Bench {
     }
 
     fn builds(&self, dir: &Path) -> Result<Value, String> {
-        let runs: Vec<Value> = (0..self.runs)
-            .map(|_| {
-                warm(&dir.join(CSV))?;
-                self.build(dir)
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(json!({BICRAFT: summary(&runs)}))
+        let file = dir.join(CSV);
+        let systems: Vec<(&str, Run)> = self
+            .own
+            .iter()
+            .map(|own| Self::reader(own.name, &file, false, move || Self::build(own, dir)))
+            .collect();
+        Ok(turns(self.runs, &systems))
     }
 
-    /// `--runs` runs of one reader, each in a process of its own, on a cold or a warm file.
-    fn reads(&self, file: &Path, cold: bool, read: &dyn Fn() -> Result<Value, String>) -> Value {
-        let mut runs = Vec::new();
-        for _ in 0..self.runs {
-            let ready = if cold { evict(file) } else { warm(file) };
-            match ready.and_then(|()| read()) {
-                Ok(v) => runs.push(v),
-                Err(e) => {
-                    eprintln!("  {e}");
-                    return json!({"error": e});
-                }
-            }
-        }
-        summary(&runs)
+    /// One system's reader of a file, the file out of the page cache (`cold`) or in it.
+    fn reader<'a>(
+        name: &'a str,
+        file: &'a Path,
+        cold: bool,
+        read: impl Fn() -> Result<Value, String> + 'a,
+    ) -> (&'a str, Run<'a>) {
+        let run = move || {
+            if cold { evict(file) } else { warm(file) }?;
+            read()
+        };
+        (name, Box::new(run))
     }
 
     fn loads(&self, dir: &Path) -> Result<Value, String> {
@@ -385,12 +602,17 @@ impl Bench {
         for (format, name) in [("csv", CSV), ("parquet", PARQUET)] {
             let file = dir.join(name);
             let path = file.display().to_string();
+            let path = path.as_str();
             for (state, cold) in [("cold", true), ("warm", false)] {
-                let mut systems = json!({});
-                systems[BICRAFT] = self.reads(&file, cold, &|| self.own(&[format, &path]));
-                for s in RIVALS {
-                    systems[*s] = self.reads(&file, cold, &|| self.driver(&["load", s, format, &path]));
-                }
+                eprintln!("  {format} {state}");
+                let own = self
+                    .own
+                    .iter()
+                    .map(|own| Self::reader(own.name, &file, cold, move || Self::own(own, &[format, path])));
+                let rivals = RIVALS
+                    .iter()
+                    .map(|s| Self::reader(s, &file, cold, move || self.driver(&["load", s, format, path])));
+                let mut systems = turns(self.runs, &own.chain(rivals).collect::<Vec<_>>());
                 mark(&mut systems, "checksum");
                 out[format!("{format}-{state}")] = systems;
             }
@@ -401,110 +623,146 @@ impl Bench {
     fn pbix(&self, dir: &Path) -> Result<Value, String> {
         let file = dir.join(PBIX);
         let path = file.display().to_string();
+        let path = path.as_str();
         let mut out = json!({});
         for (state, cold) in [("cold", true), ("warm", false)] {
-            let mut systems = json!({});
-            systems[BICRAFT] = self.reads(&file, cold, &|| self.own(&["pbix", &path]));
-            systems["pbixray"] = self.reads(&file, cold, &|| self.driver(&["pbix", &path]));
+            let mut readers: Vec<(&str, Run)> = self
+                .own
+                .iter()
+                .map(|own| Self::reader(own.name, &file, cold, move || Self::own(own, &["pbix", path])))
+                .collect();
+            readers.push(Self::reader("pbixray", &file, cold, || {
+                self.driver(&["pbix", path])
+            }));
+            let mut systems = turns(self.runs, &readers);
             mark(&mut systems, "checksum");
             out[state] = systems;
         }
         Ok(out)
     }
 
+    /// Rounds of one process per system, which runs every query; the systems with a wide spread
+    /// take turns again, and only their wide cases are replaced.
     fn queries(&self, dir: &Path) -> Result<Value, String> {
-        let mut by_query: Vec<Value> = QUERIES.iter().map(|_| json!({})).collect();
-        let mut memory = json!({});
-        memory[BICRAFT] = self.own_queries(&dir.join(PBIX), &mut by_query)?;
-        for s in RIVALS {
-            eprintln!("  {s}");
-            let folder = dir.display().to_string();
-            let r = self.driver(&["query", s, &folder, &self.runs.to_string()])?;
-            memory[*s] = json!({"peak_mb": r["peak_mb"], "load_peak_mb": r["load_peak_mb"]});
-            let answers = r["queries"].as_array().cloned().unwrap_or_default();
-            for ((id, _), slot) in QUERIES.iter().zip(&mut by_query) {
-                let answer = answers.iter().find(|q| str_of(q, "id") == *id);
-                slot[*s] = answer.map_or_else(|| json!({"error": "not run"}), timed);
+        let folder = dir.display().to_string();
+        let mut names: Vec<&str> = self.own.iter().map(|o| o.name).collect();
+        names.extend(RIVALS);
+        let mut out = json!({"memory": {}});
+        for attempt in 1..=ATTEMPTS {
+            let mut rounds: Vec<Vec<Value>> = names.iter().map(|_| Vec::new()).collect();
+            for round in 0..self.runs {
+                eprintln!("  attempt {attempt}, round {}: {}", round + 1, names.join(", "));
+                for turn in 0..names.len() {
+                    let i = (turn + round) % names.len();
+                    let (Some(name), Some(slot)) = (names.get(i), rounds.get_mut(i)) else {
+                        continue;
+                    };
+                    slot.push(match self.own.iter().find(|o| o.name == *name) {
+                        Some(own) => Self::own_queries(own, dir)?,
+                        None => self.driver(&["query", name, &folder, &REPEATS.to_string()])?,
+                    });
+                }
+            }
+            for (name, rounds) in names.iter().zip(&rounds) {
+                keep_rounds(&mut out, name, rounds, attempt);
+            }
+            names.retain(|n| QUERIES.iter().any(|(id, _)| wide(&out[*id][*n])));
+            if names.is_empty() {
+                break;
             }
         }
-        let mut out = json!({"memory": memory});
-        for ((id, _), mut systems) in QUERIES.iter().zip(by_query) {
-            mark(&mut systems, "rows");
-            out[*id] = systems;
+        for (id, _) in QUERIES {
+            mark(&mut out[*id], "rows");
         }
         Ok(out)
     }
 
-    /// BIcraft's queries over one MCP session, aggregations derived from a report off; returns
-    /// the session's memory.
-    fn own_queries(&self, pbix: &Path, by_query: &mut [Value]) -> Result<Value, String> {
-        let mut m = Mcp::start(&self.bin, false)?;
-        let (_, opened) = m.command("file.open", json!({"path": pbix.display().to_string()}))?;
+    /// Every query over one MCP session, aggregations derived from a report off, in the shape of
+    /// the driver's `query`; the repeats answered by the caches are in `repeated_s`.
+    fn own_queries(own: &Own, dir: &Path) -> Result<Value, String> {
+        let mut m = Mcp::start(&own.bin, false)?;
+        let pbix = dir.join(own.pbix).display().to_string();
+        let (_, opened) = m.command("file.open", json!({"path": pbix}))?;
         opened.map_err(|e| format!("file.open: {e}"))?;
-        for ((id, _), slot) in QUERIES.iter().zip(by_query) {
+        let mut queries = Vec::new();
+        for (id, _) in QUERIES {
             let params = eval_params(&dax(id)?, 600_000);
             let (first, answer) = m.command("dax.evaluate", params.clone())?;
             let rows = match answer {
                 Ok(v) => rows_of(&v),
                 Err(e) => {
-                    slot[BICRAFT] = json!({"error": e});
+                    queries.push(json!({"id": id, "error": e}));
                     continue;
                 }
             };
-            let mut runs = Vec::new();
-            for _ in 0..self.runs {
+            let (mut runs, mut repeated) = (Vec::new(), Vec::new());
+            for _ in 0..REPEATS {
                 m.command("dax.clear_cache", json!({}))?.1?;
                 let (s, r) = m.command("dax.evaluate", params.clone())?;
                 r?;
                 runs.push(s);
             }
-            let mut repeated = Vec::new();
-            for _ in 0..self.runs {
+            for _ in 0..REPEATS {
                 let (s, r) = m.command("dax.evaluate", params.clone())?;
                 r?;
                 repeated.push(s);
             }
-            slot[BICRAFT] = timed(&json!({"first_s": first, "runs_s": runs, "rows": rows}));
-            slot[CACHED] = timed(&json!({"runs_s": repeated, "rows": rows}));
+            queries.push(
+                json!({"id": id, "first_s": first, "runs_s": runs, "repeated_s": repeated, "rows": rows}),
+            );
         }
         let peak = m.peak_memory()["peak_working_set"].as_u64();
         m.close();
-        Ok(json!({"peak_mb": peak.map(mb)}))
+        Ok(json!({"queries": queries, "peak_mb": peak.map(mb)}))
     }
 
     fn starts(&self, dir: &Path) -> Result<Value, String> {
-        let (pbix, parquet) = (dir.join(PBIX), dir.join(PARQUET));
+        let parquet = dir.join(PARQUET);
         let folder = dir.display().to_string();
+        let database = dir.join("bench.duckdb");
+        self.driver(&["duckdb-file", &folder])?;
         let mut out = json!({});
         for id in START {
             eprintln!("  {id}");
-            let mut systems = json!({});
-            systems[BICRAFT] = self.reads(&pbix, true, &|| self.own_start(&pbix, id));
-            for s in RIVALS.iter().filter(|s| **s != "duckdb-plain") {
-                systems[*s] = self.reads(&parquet, true, &|| {
+            let files: Vec<PathBuf> = self.own.iter().map(|own| dir.join(own.pbix)).collect();
+            let own = self.own.iter().zip(&files).map(|(own, pbix)| {
+                Self::reader(own.name, pbix, true, move || Self::own_start(own, pbix, id))
+            });
+            let folder = folder.as_str();
+            let rivals = started().map(|s| {
+                let file = if s == DUCKDB_FILE { &database } else { &parquet };
+                Self::reader(s, file, true, move || {
                     let t = Instant::now();
-                    let mut v = self.driver(&["start", s, id, &folder])?;
+                    let mut v = self.driver(&["start", s, id, folder])?;
                     v["load_s"] = json!(t.elapsed().as_secs_f64());
                     Ok(v)
-                });
-            }
+                })
+            });
+            let mut systems = turns(self.runs, &own.chain(rivals).collect::<Vec<_>>());
             mark(&mut systems, "rows");
             out[*id] = systems;
         }
         Ok(out)
     }
 
-    fn own_start(&self, pbix: &Path, id: &str) -> Result<Value, String> {
+    fn own_start(own: &Own, pbix: &Path, id: &str) -> Result<Value, String> {
         let t = Instant::now();
-        let mut m = Mcp::start(&self.bin, false)?;
+        let mut m = Mcp::start(&own.bin, false)?;
+        let work = Instant::now();
         m.command("file.open", json!({"path": pbix.display().to_string()}))?
             .1?;
         let v = m.command("dax.evaluate", eval_params(&dax(id)?, 600_000))?.1?;
-        let seconds = t.elapsed().as_secs_f64();
+        let (seconds, work) = (t.elapsed().as_secs_f64(), work.elapsed().as_secs_f64());
         let peak = m.peak_memory()["peak_working_set"].as_u64();
         m.close();
-        Ok(json!({"load_s": seconds, "peak_mb": peak.map(mb), "rows": rows_of(&v)}))
+        Ok(json!({"load_s": seconds, "work_s": work, "peak_mb": peak.map(mb), "rows": rows_of(&v)}))
     }
+}
+
+/// The rivals of the part `start`.
+fn started() -> impl Iterator<Item = &'static str> {
+    let from_parquet = RIVALS.iter().copied().filter(|s| *s != "duckdb-plain");
+    std::iter::once(DUCKDB_FILE).chain(from_parquet)
 }
 
 fn mb(bytes: u64) -> f64 {
@@ -551,17 +809,42 @@ fn summary(runs: &[Value]) -> Value {
     out
 }
 
-/// A query's measure with its median.
-fn timed(q: &Value) -> Value {
-    let times: Vec<f64> = q["runs_s"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_f64)
-        .collect();
-    let mut out = q.clone();
-    out["median_s"] = json!(median(&times));
-    out
+/// Puts one system's rounds of the `query` part in the results: a query's runs are the rounds'
+/// medians. After the first attempt, only the cases with a wide spread are replaced.
+fn keep_rounds(out: &mut Value, name: &str, rounds: &[Value], attempt: usize) {
+    let peak = rounds
+        .iter()
+        .filter_map(|r| r["peak_mb"].as_f64())
+        .fold(0.0, f64::max);
+    let known = out["memory"][name]["peak_mb"].as_f64().unwrap_or(0.0);
+    out["memory"][name] = json!({"peak_mb": peak.max(known)});
+    for (id, _) in QUERIES {
+        if attempt > 1 && !wide(&out[*id][name]) {
+            continue;
+        }
+        let answers: Vec<&Value> = rounds
+            .iter()
+            .filter_map(|r| r["queries"].as_array()?.iter().find(|q| str_of(q, "id") == *id))
+            .collect();
+        let failed = answers.iter().find_map(|q| q.get("error"));
+        let measure = |key: &str| {
+            let runs: Vec<Value> = answers
+                .iter()
+                .map(|q| json!({"load_s": median(&seconds(&q[key])), "rows": q["rows"]}))
+                .collect();
+            let mut m = match failed {
+                Some(e) => json!({"error": e}),
+                None if runs.is_empty() => json!({"error": "not run"}),
+                None => summary(&runs),
+            };
+            m["attempts"] = json!(attempt);
+            m
+        };
+        out[*id][name] = measure("runs_s");
+        if name == BICRAFT {
+            out[*id][CACHED] = measure("repeated_s");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -604,17 +887,23 @@ fn mark(systems: &mut Value, key: &str) {
     let Some(map) = systems.as_object_mut() else {
         return;
     };
-    // the cached repeats are not one more voice
+    // the cached repeats and the earlier BIcraft are not one more voice
     let names: Vec<String> = map
         .iter()
-        .filter(|(n, v)| n.as_str() != CACHED && v.get(key).is_some())
+        .filter(|(n, v)| ![CACHED, BASE].contains(&n.as_str()) && v.get(key).is_some())
         .map(|(n, _)| n.clone())
         .collect();
     let answers: Vec<&Value> = names
         .iter()
         .filter_map(|n| map.get(n).and_then(|v| v.get(key)))
         .collect();
-    let verdicts = agreeing(&answers);
+    let mut verdicts = agreeing(&answers);
+    let mut names = names.clone();
+    if let Some(base) = map.get(BASE).and_then(|v| v.get(key)) {
+        let right = answers.iter().zip(&verdicts).find(|(_, ok)| **ok);
+        verdicts.push(right.is_some_and(|(a, _)| same(a, base)));
+        names.push(BASE.into());
+    }
     for (name, ok) in names.iter().zip(verdicts) {
         if !ok && let Some(v) = map.get_mut(name) {
             eprintln!("  {name}: different answer");
@@ -638,7 +927,7 @@ fn counted(measure: &Value) -> Option<f64> {
     measure["median_s"].as_f64()
 }
 
-/// A cell: the median and the range, or why no time counts.
+/// A cell: the median and the range, or why no time counts; `~` marks a spread that stayed wide.
 fn cell(measure: &Value) -> String {
     if measure.is_null() {
         return "–".into();
@@ -649,12 +938,8 @@ fn cell(measure: &Value) -> String {
     let Some(m) = counted(measure) else {
         return "different answer".into();
     };
-    let runs: Vec<f64> = measure["runs_s"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_f64)
-        .collect();
+    let runs = seconds(&measure["runs_s"]);
+    let mark = if wide(measure) { " ~" } else { "" };
     let low = runs.iter().copied().fold(f64::INFINITY, f64::min);
     let high = runs.iter().copied().fold(0.0, f64::max);
     let (unit, scale, digits) = if m < 0.01 {
@@ -665,7 +950,7 @@ fn cell(measure: &Value) -> String {
         ("s", 1.0, 2)
     };
     format!(
-        "{:.digits$} {unit} ({:.digits$}–{:.digits$})",
+        "{:.digits$} {unit} ({:.digits$}–{:.digits$}){mark}",
         m * scale,
         low * scale,
         high * scale
@@ -706,7 +991,7 @@ fn table(md: &mut String, first: &str, columns: &[&str], cases: &[(String, &Valu
     let others: Vec<&str> = columns
         .iter()
         .copied()
-        .filter(|c| *c != BICRAFT && *c != CACHED)
+        .filter(|c| ![BICRAFT, CACHED, BASE].contains(c))
         .collect();
     for (name, systems) in cases {
         let cells: Vec<String> = columns.iter().map(|c| cell(&systems[*c])).collect();
@@ -737,18 +1022,12 @@ fn without_precomputed(table: &str) -> String {
     out
 }
 
-/// The `start` measures with the rivals' own work alone (`work_s`).
+/// The `start` measures with each system's own work alone (`work_s`).
 fn work_only(systems: &Value) -> Value {
     let mut out = systems.clone();
     for v in out.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
         if let Some(work) = v.get("work_s").cloned() {
-            let times: Vec<f64> = work
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_f64)
-                .collect();
-            v["median_s"] = json!(median(&times));
+            v["median_s"] = json!(median(&seconds(&work)));
             v["runs_s"] = work;
         }
     }
@@ -764,11 +1043,14 @@ fn megabytes(measure: &Value) -> String {
 fn report(r: &Value) -> String {
     let mut md = String::new();
     let rows = r["rows"].as_u64().unwrap_or(0);
-    let _ = writeln!(md, "## {} M rows\n", rows / 1_000_000);
+    let threads = r["machine"]["threads"].as_u64().unwrap_or(0);
+    let _ = writeln!(md, "## {} M rows, threads: {threads}\n", rows / 1_000_000);
     let _ = writeln!(md, "Machine: `{}`. Versions: `{}`.", r["machine"], r["versions"]);
     let _ = writeln!(md, "Files (bytes): `{}`.\n", r["files"]);
 
-    let everyone: Vec<&str> = std::iter::once(BICRAFT).chain(RIVALS.iter().copied()).collect();
+    let base = r["versions"].get(BASE).map(|_| BASE);
+    let own: Vec<&str> = std::iter::once(BICRAFT).chain(base).collect();
+    let everyone: Vec<&str> = own.iter().chain(RIVALS).copied().collect();
     let _ = writeln!(md, "### Queries, data in memory, no cached answer\n");
     let cases: Vec<(String, &Value)> = QUERIES
         .iter()
@@ -781,11 +1063,7 @@ fn report(r: &Value) -> String {
     md.push_str(&without_precomputed(&queries));
 
     let _ = writeln!(md, "### From a file to the first answer (cold)\n");
-    let started: Vec<&str> = everyone
-        .iter()
-        .copied()
-        .filter(|s| *s != "duckdb-plain")
-        .collect();
+    let started: Vec<&str> = own.iter().copied().chain(started()).collect();
     let cases: Vec<(String, &Value)> = QUERIES
         .iter()
         .filter(|(id, _)| START.contains(id))
@@ -794,8 +1072,8 @@ fn report(r: &Value) -> String {
     table(&mut md, "Query", &started, &cases);
     let _ = writeln!(
         md,
-        "The same runs with the start of Python and the libraries' imports left out of the rivals' \
-         times (BIcraft's are whole):\n"
+        "The same runs, each system's own work: Python's start and the libraries' imports left out of \
+         the rivals' times, the start of the process out of BIcraft's:\n"
     );
     let without: Vec<(String, Value)> = cases.iter().map(|(n, v)| (n.clone(), work_only(v))).collect();
     let cases: Vec<(String, &Value)> = without.iter().map(|(n, v)| (n.clone(), v)).collect();
@@ -807,19 +1085,24 @@ fn report(r: &Value) -> String {
         .map(|k| ((*k).to_string(), &r["load"][*k]))
         .collect();
     table(&mut md, "File", &everyone, &cases);
-    let _ = writeln!(
-        md,
-        "BIcraft, CSV files to a compressed `.pbix` on disk: {}, peak {}.\n",
-        cell(&r["build"][BICRAFT]),
-        megabytes(&r["build"][BICRAFT])
-    );
+    for own in &own {
+        let _ = writeln!(
+            md,
+            "{}, CSV files to a compressed `.pbix` on disk: {}, peak {}.\n",
+            label(own),
+            cell(&r["build"][*own]),
+            megabytes(&r["build"][*own])
+        );
+    }
 
     let _ = writeln!(md, "### The fact out of a `.pbix`\n");
     let cases: Vec<(String, &Value)> = ["cold", "warm"]
         .iter()
         .map(|k| ((*k).to_string(), &r["pbix"][*k]))
         .collect();
-    table(&mut md, "File", &[BICRAFT, "pbixray"], &cases);
+    let mut columns = own.clone();
+    columns.push("pbixray");
+    table(&mut md, "File", &columns, &cases);
 
     let _ = writeln!(md, "### Peak memory of the process\n");
     let names: Vec<&str> = everyone.iter().map(|s| label(s)).collect();
@@ -841,13 +1124,22 @@ fn report(r: &Value) -> String {
 }
 
 fn write_report(work: &Path) -> Result<(), String> {
-    let mut sizes: Vec<(u64, Value)> = std::fs::read_dir(work)
-        .map_err(|e| format!("{}: {e}", work.display()))?
-        .filter_map(|e| read_json(&e.ok()?.path().join("results.json")).ok())
-        .map(|r| (r["rows"].as_u64().unwrap_or(0), r))
+    let folder = |dir: &Path| std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()));
+    let mut sizes: Vec<((u64, Reverse<u64>), Value)> = folder(work)?
+        .filter_map(|e| folder(&e.ok()?.path()).ok())
+        .flatten()
+        .filter_map(|e| {
+            let file = e.ok()?;
+            let name = file.file_name();
+            let results = name.to_str().is_some_and(|n| n.starts_with("results"));
+            let r = results.then(|| read_json(&file.path()).ok())??;
+            let threads = r["machine"]["threads"].as_u64().unwrap_or(0);
+            Some(((r["rows"].as_u64().unwrap_or(0), Reverse(threads)), r))
+        })
         .collect();
-    sizes.sort_by_key(|(rows, _)| *rows);
-    let md: Vec<String> = sizes.iter().map(|(_, r)| report(r)).collect();
+    sizes.sort_by_key(|(order, _)| *order);
+    let mut md: Vec<String> = sizes.iter().map(|(_, r)| report(r)).collect();
+    md.extend(unseen::report(work)?);
     let path = work.join("report.md");
     crate::engine_bench::write(&path, &md.join("\n"))?;
     eprintln!("{}", path.display());
@@ -925,6 +1217,88 @@ fn one(args: &[&str]) -> Result<(), String> {
     println!(
         "{}",
         json!({"load_s": load_s, "peak_mb": peak, "checksum": checksum})
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "bench"))]
+fn loads(_args: &[&str]) -> Result<(), String> {
+    Err("open-bench loads needs the bench feature".into())
+}
+
+/// `loads {"files": […], "types": [[column, M type], …], "columns": […]}`: one load of files by
+/// `oracles/open-bench/loading.py`, as it is written in Power Query: seconds, peak memory, checksum.
+#[cfg(feature = "bench")]
+fn loads(args: &[&str]) -> Result<(), String> {
+    use bicraft_data::CellValue;
+    let asked: Value =
+        serde_json::from_str(args.first().copied().unwrap_or_default()).map_err(|e| format!("loads: {e}"))?;
+    let texts = |v: &Value| -> Vec<String> {
+        let all = v.as_array().into_iter().flatten();
+        all.filter_map(Value::as_str).map(String::from).collect()
+    };
+    let pairs: Vec<Vec<String>> = asked["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(texts)
+        .collect();
+    let types: Vec<(&str, &str)> = pairs
+        .iter()
+        .filter_map(|p| Some((p.first()?.as_str(), p.get(1)?.as_str())))
+        .collect();
+    let (files, columns) = (texts(&asked["files"]), texts(&asked["columns"]));
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let one = |file: &String| {
+        if file.ends_with(".csv") {
+            crate::engine_bench::m_csv(Path::new(file), &types).replace("QuoteStyle.None", "QuoteStyle.Csv")
+        } else {
+            format!("Parquet.Document(File.Contents({}))", quoted(file))
+        }
+    };
+    let read: Vec<String> = files.iter().map(one).collect();
+    let mut m = match read.as_slice() {
+        [one] => one.clone(),
+        all => format!("Table.Combine({{{}}})", all.join(", ")),
+    };
+    if columns.len() < types.len() {
+        let names: Vec<String> = columns.iter().map(|c| quoted(c)).collect();
+        let kept = format!("{{{}}}", names.join(", "));
+        // the step the editor adds after the others
+        m = match m.rsplit_once("\nin\n    ") {
+            Some((steps, last)) if files.len() == 1 => {
+                format!("{steps},\n    Kept = Table.SelectColumns({last}, {kept})\nin\n    Kept")
+            }
+            _ => format!("Table.SelectColumns({m}, {kept})"),
+        };
+    }
+    let t = Instant::now();
+    let chunks = import(&m, Path::new(files.first().ok_or("loads: no file")?))?;
+    let (seconds, peak) = (t.elapsed().as_secs_f64(), crate::csv_bench::peak_mb());
+    let mut sums = vec![0f64; columns.len() + 1];
+    for chunk in &chunks {
+        let rows = chunk.row_count();
+        sums[0] += rows as f64;
+        for (c, sum) in chunk.columns().iter().zip(sums.iter_mut().skip(1)) {
+            let timed = types.contains(&(c.name.as_str(), "type datetime"));
+            for v in (0..rows).filter_map(|i| c.values.get(i)) {
+                *sum += match v {
+                    CellValue::Int(i) => i as f64,
+                    CellValue::Real(x) => x,
+                    CellValue::Decimal(d) => d as f64 / 1e4,
+                    CellValue::Bool(b) => f64::from(u8::from(b)),
+                    CellValue::Text(t) => t.len() as f64,
+                    // days, or milliseconds for a date with its time, since 1970-01-01
+                    CellValue::DateTime(d) if timed => ((d - 25_569.0) * 86_400_000.0).round(),
+                    CellValue::DateTime(d) => d - 25_569.0,
+                    _ => 0.0,
+                };
+            }
+        }
+    }
+    println!(
+        "{}",
+        json!({"s": seconds, "mb": peak, "chunks": chunks.len(), "sum": sums})
     );
     Ok(())
 }
@@ -1014,6 +1388,47 @@ mod tests {
         });
         mark(&mut two, "rows");
         assert_eq!(verdict(&two, &["duckdb"]), "–");
+    }
+
+    #[test]
+    fn systems_take_turns_and_only_the_unsteady_run_again() {
+        let order = std::cell::RefCell::new(String::new());
+        let system = |name: &'static str, unsteady: usize| {
+            let (order, calls) = (&order, std::cell::Cell::new(0));
+            let run = move || {
+                order.borrow_mut().push_str(name);
+                calls.set(calls.get() + 1);
+                let late = calls.get() <= unsteady && calls.get() % 2 == 0;
+                Ok(json!({"load_s": if late { 2.0 } else { 1.0 }}))
+            };
+            (name, Box::new(run) as Run)
+        };
+        let out = turns(3, &[system("a", 0), system("b", 3), system("c", 0)]);
+        assert_eq!(*order.borrow(), "abcbcacabbbb");
+        assert!(!wide(&out["b"]), "{out}");
+        assert_eq!(out["b"]["attempts"], 2);
+        assert_eq!(out["a"]["attempts"], 1);
+    }
+
+    #[test]
+    fn the_earlier_bicraft_has_no_vote_and_is_no_rival() {
+        let mut systems = json!({
+            "bicraft": {"median_s": 1.0, "rows": [[1]]},
+            "bicraft-base": {"median_s": 0.1, "rows": [[1]]},
+            "duckdb": {"median_s": 2.0, "rows": [[2]]},
+            "polars": {"median_s": 3.0, "rows": [[2]]},
+            "pandas": {"median_s": 4.0, "rows": [[3]]},
+        });
+        mark(&mut systems, "rows");
+        assert_eq!(counted(&systems["bicraft"]), None);
+        assert_eq!(counted(&systems["bicraft-base"]), None);
+        assert!(counted(&systems["duckdb"]).is_some());
+
+        let mut md = String::new();
+        let fast = json!({"bicraft": {"median_s": 1.0}, "bicraft-base": {"median_s": 0.1},
+            "duckdb": {"median_s": 2.0}});
+        table(&mut md, "Q", &[BICRAFT, BASE, "duckdb"], &[("Q03".into(), &fast)]);
+        assert!(md.contains("faster than DuckDB"), "{md}");
     }
 
     #[test]

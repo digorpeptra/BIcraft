@@ -34,11 +34,17 @@ pub mod dump;
 pub mod json;
 pub mod lines;
 pub mod merge;
+mod merge_write;
 mod model;
 pub mod norm;
 mod pair;
 pub mod render;
 mod report;
+mod tree;
+
+#[cfg(test)]
+#[path = "../../../testsupport/pace.rs"]
+mod pace;
 
 #[cfg(test)]
 mod tests;

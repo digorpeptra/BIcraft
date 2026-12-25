@@ -32,6 +32,7 @@ use bicraft_report::{Report, Resource};
 use serde_json::{Map, Value, json};
 
 use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::write_memory::WriteMemory;
 use crate::{Session, Source};
 
 /// What `file.save_as` should do with a request.
@@ -298,7 +299,7 @@ pub(crate) fn file_convert(s: &mut Session, p: &Value) -> Result<Value, String> 
     }
     private
         .execute("file.open", &Value::Object(open))
-        .map_err(|e| format!("cannot open {from}: {e}"))?;
+        .map_err(|e| crate::refusal::not_opened("", from, &e))?;
     let mut params = Map::new();
     params.insert("path".into(), json!(to));
     for key in [
@@ -366,6 +367,14 @@ pub(crate) fn convert_on(s: &Session, p: &Value) -> Result<crate::export_data::V
             "file.save_as",
             &json!({"path": to.display().to_string(), "format": format}),
         )?;
+        // a download holds the rows kept beside a project no more than before (G644)
+        let mut newer = false;
+        if let Some(Source::Project { project, .. }) = &private.source
+            && let Some(rows) = crate::refresh::readable_snapshot_path(project)
+        {
+            std::fs::remove_file(&rows).map_err(|e| e.to_string())?;
+            newer = done.get("cache") == Some(&json!(true));
+        }
         let (name, bytes) = if ext == "pbip" {
             (format!("{stem}.zip"), zip_folder(&dir)?)
         } else {
@@ -378,6 +387,15 @@ pub(crate) fn convert_on(s: &Session, p: &Value) -> Result<crate::export_data::V
                 .map(|x| json!(hide(x.as_str().map_or_else(|| x.to_string(), str::to_string))))
                 .collect();
             result["warnings"] = json!(w);
+        }
+        if newer && let Some(o) = result.as_object_mut() {
+            let list = o.entry("warnings").or_insert_with(|| json!([]));
+            if let Some(list) = list.as_array_mut() {
+                list.push(json!(
+                    "the download holds the rows of .pbi/cache.abf, older than those the last refresh read: \
+                     convert to pbix for the newest"
+                ));
+            }
         }
         Ok(crate::export_data::ViewExport { result, name, bytes })
     };
@@ -529,7 +547,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 );
                 bicraft_pbixwriter::write_pbit_with(export, parts, &extras)
             } else {
-                let bytes = match source_data(s, model)? {
+                let bytes = match source_data(s, model, true, &mut warnings)? {
                     Some(data) => {
                         if plan.empty_tables {
                             return Err(
@@ -538,12 +556,20 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                                     .into(),
                             );
                         }
+                        warnings.extend(data.left);
                         data.bytes
                     }
                     None => {
-                        let (bytes, emptied) =
-                            crate::pbix_new::data_model(model, s.data_root.as_deref(), plan.empty_tables)
-                                .map_err(|e| from_scratch_error(plan.origin, &e))?;
+                        let kept = kept_rows(s, model, true, &mut warnings);
+                        let shaped = kept.as_ref().map(|k| k.shaped(model));
+                        let (bytes, emptied) = crate::pbix_new::data_model(
+                            shaped.as_ref().unwrap_or(model),
+                            s.data_root.as_deref(),
+                            kept.clone(),
+                            plan.empty_tables,
+                        )
+                        .map_err(|e| from_scratch_error(plan.origin, &e))?;
+                        warnings.extend(kept.iter().flat_map(|k| k.said()));
                         if !emptied.is_empty() {
                             warnings.push(format!(
                                 "written without rows (bicraft cannot run their source; Power BI Desktop \
@@ -561,7 +587,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
             if let Some(Source::Package { package: src, .. }) = &s.source {
                 dropped_parts(src, &mut warnings);
             }
-            write_package(&plan.path, &package)?
+            write_package(&plan.path, package)?
         }
         Target::Pbip(format) => {
             let (dir, name) = project_target(&plan.path)?;
@@ -570,7 +596,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
             }
             let data = match plan.cache {
                 Some(false) => None,
-                _ => match source_data(s, model) {
+                _ => match source_data(s, model, false, &mut warnings) {
                     Ok(d) => d,
                     Err(e) if plan.cache.is_none() => {
                         warnings.push(format!("no .pbi/cache.abf was written: {e}"));
@@ -579,6 +605,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                     Err(e) => return Err(e),
                 },
             };
+            warnings.extend(data.iter().flat_map(|d| d.left.iter().cloned()));
             if plan.cache == Some(true) && data.is_none() {
                 return Err(format!(
                     "`cache`: the open {} has no table data to put in .pbi/cache.abf",
@@ -630,6 +657,10 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
         }
         Target::Bim => return Err("internal error: a model.bim is not a conversion".into()),
     };
+    let mut written = written;
+    if plan.target == Target::Pbip(ModelFormat::Tmdl) {
+        warnings.extend(tmdl_form(&mut written.model));
+    }
     let (report_format, converted) = match &report {
         ReportOut::Pbir { converted, .. } => ("pbir", *converted),
         ReportOut::Legacy { .. } => ("legacy", false),
@@ -690,7 +721,48 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
         }
     }
     s.report_dirty = false;
+    if plan.target == Target::Pbix {
+        s.refresh = Default::default();
+        if let Some(read) = crate::refresh_info::load(s)
+            && let Some(o) = out.as_object_mut()
+        {
+            o.insert("read_at".into(), read.read_at());
+        }
+    }
     Ok(out)
+}
+
+/// Takes out of `model` what TMDL has no syntax for (`docs/formats/tmdl.md`, "TMSL only"), as the
+/// written files lack it, with the warning naming it, if there is any.
+pub(crate) fn tmdl_form(model: &mut SemanticModel) -> Option<String> {
+    let mut ids = 0usize;
+    for r in &mut model.roles {
+        let members = r.extra.get_mut("members").and_then(Value::as_array_mut);
+        for m in members.into_iter().flatten().filter_map(Value::as_object_mut) {
+            if m.shift_remove("memberId").is_some() {
+                ids = ids.saturating_add(1);
+            }
+        }
+    }
+    let mut sets = 0usize;
+    for t in &mut model.tables {
+        if let Some(Value::Array(list)) = t.extra.shift_remove("sets") {
+            sets = sets.saturating_add(list.len());
+        }
+    }
+    let mut left = Vec::new();
+    if ids > 0 {
+        left.push(format!("the memberId of {ids} role member(s)"));
+    }
+    if sets > 0 {
+        left.push(format!("{sets} set(s)"));
+    }
+    (!left.is_empty()).then(|| {
+        format!(
+            "TMDL has no place for {}: not written (save as pbip-tmsl to keep it)",
+            left.join(" and ")
+        )
+    })
 }
 
 /// The error of a `DataModel` built from scratch, with where the model came from.
@@ -700,8 +772,14 @@ fn from_scratch_error(origin: Origin, e: &str) -> String {
         Origin::Project => "the project has no .pbi/cache.abf, so the PBIX data is computed by bicraft",
         _ => "the model has no table data yet, so the PBIX data is computed by bicraft",
     };
+    // (writing the tables without rows is no answer to a table that is too large)
+    if e.contains("memory limit") {
+        return format!("{what}, and {e}");
+    }
+    // a database or a web source: its rows are written once a refresh has read them
+    let first = if e.contains(EXTERNAL) { REFRESH_FIRST } else { "" };
     format!(
-        "{what}, and {e}. Pass `empty_tables: true` to write tables whose source bicraft cannot run \
+        "{first}{what}, and {e}. Pass `empty_tables: true` to write tables whose source bicraft cannot run \
          without rows (Power BI Desktop loads them on refresh), or save as .pbit or .pbip instead"
     )
 }
@@ -740,14 +818,12 @@ fn report_out(s: &Session, mode: ReportMode, warnings: &mut Vec<String>) -> Resu
     };
     let mut report = report.clone();
     let converted = source_is_legacy(s);
-    let dropped = legacy_to_pbir(&mut report);
-    if let Some(w) = dropped_warning(&dropped) {
-        warnings.push(w);
-    }
-    if matches!(s.source, Some(Source::Package { .. })) {
-        for r in &mut report.resources {
-            r.path = percent_decode(&r.path);
-        }
+    // what Desktop does of a legacy report (its groups flattened, …) is not for a PBIR one
+    let converted = converted || has_legacy_keys(&report);
+    if converted {
+        let before = report.clone();
+        let dropped = legacy_to_pbir(&mut report);
+        warnings.extend(pbir_warnings(&before, &report, &dropped));
     }
     add_missing_resources(&mut report, raw);
     let report = crate::turn::for_file(&report, s.model.as_ref()).into_owned();
@@ -829,8 +905,25 @@ pub(crate) fn pbir_form(report: &Report) -> (std::borrow::Cow<'_, Report>, Vec<S
     (std::borrow::Cow::Owned(owned), dropped)
 }
 
+/// What a report's PBIR form (`after`, [`pbir_form`]) does not keep of it, said.
+pub(crate) fn pbir_warnings(before: &Report, after: &Report, dropped: &[String]) -> Vec<String> {
+    let groups = |r: &Report| {
+        let visuals = r.pages.iter().flat_map(|p| &p.visuals);
+        visuals.filter(|v| v.extra.contains_key("visualGroup")).count()
+    };
+    let mut warnings: Vec<String> = dropped_warning(dropped).into_iter().collect();
+    let gone = groups(before).saturating_sub(groups(after));
+    if gone > 0 {
+        warnings.push(format!(
+            "{gone} visual group(s) of the legacy report were undone, their visuals left in place, as Power BI \
+             Desktop does when it converts one without the modern visual header"
+        ));
+    }
+    warnings
+}
+
 /// The warning listing what [`pbir_form`] dropped, if anything.
-pub(crate) fn dropped_warning(dropped: &[String]) -> Option<String> {
+fn dropped_warning(dropped: &[String]) -> Option<String> {
     if dropped.is_empty() {
         return None;
     }
@@ -846,7 +939,7 @@ pub(crate) fn dropped_warning(dropped: &[String]) -> Option<String> {
         String::new()
     };
     Some(format!(
-        "the report was written as PBIR: {} legacy-only properties have no PBIR form and were dropped          (cached query data, internal ids, …): {}{tail}",
+        "the report was written as PBIR: {} legacy-only properties have no PBIR form and were dropped (cached query data, internal ids, …): {}{tail}",
         dropped.len(),
         listed.join("; ")
     ))
@@ -1003,9 +1096,35 @@ fn diagram_layout(s: &Session, warnings: &mut Vec<String>) -> Option<String> {
 /// edits written in.
 struct Data {
     bytes: Vec<u8>,
+    /// What the edits make stale and could not be computed again, one sentence each.
+    left: Vec<String>,
 }
 
-fn source_data(s: &Session, model: &SemanticModel) -> Result<Option<Data>, String> {
+/// The rows the open project keeps ([`crate::kept_rows::Kept::of`]). A file of them that cannot be read
+/// is said and left aside, as the evaluator leaves it.
+fn kept_rows(
+    s: &Session,
+    model: &SemanticModel,
+    newest: bool,
+    warnings: &mut Vec<String>,
+) -> Option<std::sync::Arc<crate::kept_rows::Kept>> {
+    crate::kept_rows::Kept::of(s, model, newest).unwrap_or_else(|_| {
+        // (its path is not for a reader who downloads the file)
+        warnings.push(
+            "the rows of the last refresh (.pbi/bicraft-data.bin) cannot be read and were not used".into(),
+        );
+        None
+    })
+}
+
+/// `newest`: the rows a project keeps from a refresh newer than its `cache.abf` replace the cache's
+/// (G638); else they stand only for what the cache does not hold.
+fn source_data(
+    s: &Session,
+    model: &SemanticModel,
+    newest: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Data>, String> {
     match &s.source {
         Some(Source::Package { package, .. }) => {
             let Some(part) = package.get(bicraft_pbix::DATA_MODEL) else {
@@ -1019,14 +1138,19 @@ fn source_data(s: &Session, model: &SemanticModel) -> Result<Option<Data>, Strin
                 ));
             }
             // a part left in the file by choice (memory budget) is read now
+            let memory = WriteMemory::new(s.preview.memory_pool(), part.len())?;
             let bytes = part.bytes().map_err(|e| e.to_string())?;
             if !s.dirty {
                 return Ok(Some(Data {
                     bytes: bytes.into_owned(),
+                    left: Vec::new(),
                 }));
             }
-            bicraft_pbix::write_data_model(&bytes, model)
-                .map(|bytes| Some(Data { bytes }))
+            // the write counts its own memory
+            drop(memory);
+            drop(bytes);
+            with_edits(s, part, model, None, warnings)
+                .map(Some)
                 .map_err(|e| format!("the model edits cannot be written into the data: {e}"))
         }
         Some(Source::Project { project, .. }) => {
@@ -1037,30 +1161,99 @@ fn source_data(s: &Session, model: &SemanticModel) -> Result<Option<Data>, Strin
             let Some(cache) = cache else {
                 return Ok(None);
             };
-            let cached = bicraft_pbix::read_data_model(&cache)
-                .map_err(|e| format!(".pbi/cache.abf cannot be read: {e}"))?;
-            let model = align_with_cache(model, &cached);
-            if cached == model {
-                return Ok(Some(Data { bytes: cache }));
+            let newer = newest && crate::refresh::active_snapshot(s).is_some();
+            let cached = match bicraft_pbix::read_data_model(&cache) {
+                Ok(m) => m,
+                Err(e) if newer => {
+                    warnings.push(format!(
+                        ".pbi/cache.abf cannot be read ({e}): the last refresh's rows are written without it"
+                    ));
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!(".pbi/cache.abf cannot be read: {e}")),
+            };
+            let same = align_with_cache(model, &cached) == cached;
+            if same && !newer {
+                return Ok(Some(Data {
+                    bytes: cache,
+                    left: Vec::new(),
+                }));
             }
-            bicraft_pbix::write_data_model(&cache, &model)
-                .map(|bytes| Some(Data { bytes }))
-                .map_err(|e| {
-                    format!(
-                        "the project's model differs from the one in its .pbi/cache.abf in ways the data \
+            let kept = kept_rows(s, model, newest, warnings);
+            let shaped = kept.as_ref().map(|k| k.shaped(model));
+            let model = align_with_cache(shaped.as_ref().unwrap_or(model), &cached);
+            let mut package = bicraft_opc::Package::default();
+            package.put(bicraft_pbix::DATA_MODEL, cache, true);
+            let part = package
+                .get(bicraft_pbix::DATA_MODEL)
+                .ok_or("internal error: the package has no DataModel")?;
+            with_edits(s, part, &model, kept, warnings).map(Some).map_err(|e| {
+                if e.contains(EXTERNAL) {
+                    return format!("{REFRESH_FIRST}neither the last refresh's rows nor .pbi/cache.abf hold a table as it is defined now, and {e}");
+                }
+                format!(
+                    "the project's model differs from the one in its .pbi/cache.abf in ways the data \
                          cannot follow ({e}); open the project in Power BI Desktop, refresh and save it so \
                          the cache matches, then convert again"
-                    )
-                })
+                )
+            })
         }
         _ => Ok(None),
     }
 }
 
+/// What the error of a table over a database or a web source says.
+const EXTERNAL: &str = "external source, not evaluated";
+/// What to do then: its rows are written once a refresh has read them.
+const REFRESH_FIRST: &str = "refresh the report first, so that its data is read, then save again: ";
+
+/// The `DataModel` `part` with the edits of `model` written in: the rows the edits need (a table
+/// added, a calculated column) are those `kept` or computed as the save of an open PBIX computes them,
+/// within the session's memory limit.
+fn with_edits(
+    s: &Session,
+    part: &bicraft_opc::Part,
+    model: &SemanticModel,
+    kept: Option<std::sync::Arc<crate::kept_rows::Kept>>,
+    warnings: &mut Vec<String>,
+) -> Result<Data, String> {
+    let left = std::sync::Mutex::new(Vec::new());
+    let ld = crate::pbix_struct::Load {
+        pool: Some(s.preview.memory_pool()),
+        kept: kept.clone(),
+        left: Some(&left),
+        ..crate::pbix_struct::Load::files(s.data_root.as_deref())
+    };
+    let bytes = crate::pbix_struct::written_part(part, model, &ld).map_err(|e| {
+        let said = e.strip_prefix(crate::pbix_struct::REFUSED);
+        said.map_or_else(|| e.clone(), str::to_string)
+    })?;
+    let left = left.into_inner();
+    let left = left.unwrap_or_else(std::sync::PoisonError::into_inner);
+    warnings.extend(kept.iter().flat_map(|k| k.said()));
+    let left = if kept.is_some() && !left.is_empty() {
+        let names = left.iter().map(|l| match &l.column {
+            None => l.table.clone(),
+            Some(c) => format!("'{}'[{c}]", l.table),
+        });
+        let names: Vec<String> = names.collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        vec![format!(
+            "bicraft cannot compute what {} hold(s) over the rows written: the values are those computed before, \
+             refresh the file in Power BI Desktop",
+            crate::kept_rows::named(&names)
+        )]
+    } else {
+        left.iter().map(crate::pbix_struct::Left::said).collect()
+    };
+    Ok(Data { bytes, left })
+}
+
 /// The project's model with what a project file does not record taken from the cache's model:
 /// the database and model object names (a project names them after itself), the
 /// engine-internal `RowNumber-…` columns (TMDL leaves them out) and the spelling of property
-/// names that differ only by letter case between serializations. None of it is user metadata.
+/// names that differ only by letter case between serializations, and the columns of a calculated table
+/// that lists none. None of it is user metadata.
 pub(crate) fn align_with_cache(model: &SemanticModel, cached: &SemanticModel) -> SemanticModel {
     let mut out = model.clone();
     out.name.clone_from(&cached.name);
@@ -1074,10 +1267,22 @@ pub(crate) fn align_with_cache(model: &SemanticModel, cached: &SemanticModel) ->
     }
     align_keys(&mut out.extra, &cached.extra);
     for table in &mut out.tables {
-        let Some(c) = cached.tables.iter().find(|t| t.name == table.name) else {
+        // a table renamed since is told by its lineage tag
+        let tagged =
+            |t: &&bicraft_model::Table| t.lineage_tag.is_some() && t.lineage_tag == table.lineage_tag;
+        let named = |t: &&bicraft_model::Table| t.name == table.name;
+        let stored = cached.tables.iter().find(tagged);
+        let Some(c) = stored.or_else(|| cached.tables.iter().find(named)) else {
             continue;
         };
         align_keys(&mut table.extra, &c.extra);
+        // a calculated table whose columns were never written: its expression defines them
+        if table.columns.is_empty()
+            && crate::preview::is_calculated(table)
+            && table.partitions == c.partitions
+        {
+            table.columns.clone_from(&c.columns);
+        }
         for column in &mut table.columns {
             if let Some(cc) = c.columns.iter().find(|x| x.name == column.name) {
                 align_keys(&mut column.extra, &cc.extra);
@@ -1178,42 +1383,79 @@ fn check_file_target(path: &Path, overwrite: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the package (temporary sibling, then rename) and reads it back.
-fn write_package(path: &Path, package: &bicraft_opc::Package) -> Result<Written, String> {
-    let bytes = package.to_bytes().map_err(|e| e.to_string())?;
-    let back = bicraft_opc::Package::read_bytes(&bytes)
-        .map_err(|e| format!("internal check failed: the written package does not read back: {e}"))?;
-    let model = bicraft_pbix::read_model(&back)
-        .map_err(|e| format!("internal check failed: the written model does not read back: {e}"))?;
-    let report = crate::turn::read_package(&back).map_err(|e| e.to_string());
-    if let Err(e) = &report {
-        return Err(format!(
-            "internal check failed: the written report does not read back: {e}"
-        ));
-    }
+/// Writes the package to a temporary sibling, reads that file back as `file.open` does, then gives it its
+/// name: the package is let go of once it is written, and a large `DataModel` stays in the file, so that it
+/// is held once, until it is written.
+fn write_package(path: &Path, package: bicraft_opc::Package) -> Result<Written, String> {
+    let unsaved = |e: &std::io::Error| {
+        format!(
+            "{}: {}; nothing was saved",
+            path.display(),
+            bicraft_env::files::explain(e)
+        )
+    };
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{}: not a file path", path.display()))?;
-    let tmp = path.with_file_name(format!("{file_name}.bicraft-tmp"));
-    std::fs::write(&tmp, &bytes).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", tmp.display())
-    })?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })?;
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        // (a device or a pipe is written to, not replaced)
+        let bytes = package.to_bytes().map_err(|e| e.to_string())?;
+        drop(package);
+        let written = read_written(path, bicraft_opc::Package::read_bytes(&bytes))?;
+        bicraft_env::files::replace(path, &bytes).map_err(|e| unsaved(&e))?;
+        return Ok(written);
+    }
+    let r = bicraft_env::files::Replacement::begin(path).map_err(|e| unsaved(&e))?;
+    let file = r.file().map_err(|e| unsaved(&e))?;
+    package
+        .write(std::io::BufWriter::new(file))
+        .map_err(|e| match e {
+            bicraft_opc::Error::Io(e) => unsaved(&e),
+            e => e.to_string(),
+        })
+        .and_then(|out| out.into_inner().map(drop).map_err(|e| unsaved(&e.into_error())))?;
+    drop(package);
+    let mut written = read_written(path, open_written(r.temp_path()))?;
+    r.commit(None).map_err(|e| unsaved(&e))?;
+    if let Source::Package { package, .. } = &mut written.source
+        && package.has_deferred()
+    {
+        let source = bicraft_opc::FileSource::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        package
+            .rebind_deferred(std::sync::Arc::new(source))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(written)
+}
+
+/// The package at `path`, a large `DataModel` left in the file.
+fn open_written(path: &Path) -> Result<bicraft_opc::Package, bicraft_opc::Error> {
+    bicraft_opc::Package::open_deferring_large(
+        path,
+        &crate::sandbox::package_limits(),
+        bicraft_pbix::DATA_MODEL,
+        crate::preview::left_in_file_from(),
+    )
+}
+
+/// The package `back`, just written for `path`, with its model and its report as they read back.
+fn read_written(
+    path: &Path,
+    back: Result<bicraft_opc::Package, bicraft_opc::Error>,
+) -> Result<Written, String> {
+    let back =
+        back.map_err(|e| format!("internal check failed: the written package does not read back: {e}"))?;
+    let model = crate::save::read_model(&back)
+        .map_err(|e| format!("internal check failed: the written model does not read back: {e}"))?;
+    let report = crate::turn::read_package(&back)
+        .map_err(|e| format!("internal check failed: the written report does not read back: {e}"))?;
     Ok(Written {
         source: Source::Package {
             path: path.to_path_buf(),
             package: back,
         },
         model,
-        report,
+        report: Ok(report),
     })
 }
 
@@ -1222,7 +1464,7 @@ pub(crate) fn project_target(path: &Path) -> Result<(PathBuf, String), String> {
     let name = path
         .file_stem()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{}: no project name in this path", path.display()))?
+        .ok_or("`path` names no file: give the project to write, e.g. folder/Sales.pbip")?
         .to_string();
     bicraft_pbip::validate_project_name(&name).map_err(|e| e.to_string())?;
     let dir = match path.parent() {
@@ -1275,7 +1517,7 @@ struct ProjectExtras<'a> {
     copilot: &'a [(String, Vec<u8>)],
 }
 
-/// Creates the project; on any failure after the scaffold, the new items are removed again.
+/// Creates the project, whole or not at all.
 fn write_project(
     dir: &Path,
     name: &str,
@@ -1290,9 +1532,8 @@ fn write_project(
         editor,
         copilot,
     } = *extras;
-    let project = bicraft_pbip::create_project(dir, name, model, format).map_err(|e| e.to_string())?;
-    let fill = || -> Result<bicraft_pbip::Project, String> {
-        let mut project = project.clone();
+    let project = bicraft_pbip::create_whole(dir, name, |d| {
+        let mut project = bicraft_pbip::create_project(d, name, model, format).map_err(|e| e.to_string())?;
         match report {
             ReportOut::Pbir { report, .. } => {
                 bicraft_pbip::save_report(&project, report).map_err(|e| e.to_string())?;
@@ -1314,20 +1555,9 @@ fn write_project(
         if !copilot.is_empty() {
             bicraft_pbip::write_copilot_files(&project, copilot).map_err(|e| e.to_string())?;
         }
-        bicraft_pbip::locate(&dir.join(format!("{name}.pbip"))).map_err(|e| e.to_string())
-    };
-    let project = match fill() {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_file(dir.join(format!("{name}.pbip")));
-            for item in [".SemanticModel", ".Report"] {
-                let _ = std::fs::remove_dir_all(dir.join(format!("{name}{item}")));
-            }
-            return Err(format!(
-                "the project could not be written (nothing was kept): {e}"
-            ));
-        }
-    };
+        Ok(())
+    })
+    .map_err(|e| format!("the project could not be written (nothing was kept): {e}"))?;
     let report = crate::turn::read_project(&project).map_err(|e| e.to_string());
     Ok(Written {
         source: Source::Project {

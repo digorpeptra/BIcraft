@@ -79,8 +79,14 @@ fn literal(v: &Literal) -> Result<String, String> {
     })
 }
 
-/// The dialect of [`sql_text`].
-struct Trino;
+/// The dialect of [`sql_text`]. Trino sorts `NaN` first both ways and `max` passes it over (observed on
+/// Trino 484 on 2026-12-23), where M puts it after every number: a sort by a column that may hold
+/// it sorts first by whether it does.
+#[derive(Default)]
+struct Trino {
+    /// The columns in scope that may hold `NaN` (`double`).
+    may_be_nan: Vec<String>,
+}
 
 impl Dialect for Trino {
     fn ident(&self, name: &str) -> String {
@@ -94,6 +100,20 @@ impl Dialect for Trino {
     fn never(&self) -> &'static str {
         "1 = 0"
     }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
+        let c = ident(column);
+        if self.may_be_nan.iter().any(|x| x == column) {
+            format!("is_nan({c}) {word}, {c} {word}")
+        } else {
+            format!("{c} {word}")
+        }
+    }
 }
 
 /// `SELECT … FROM table [LEFT JOIN …] [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted
@@ -106,7 +126,7 @@ pub fn select(
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
     sql_text::select_limit(
-        &mut Trino,
+        &mut Trino::default(),
         q,
         table,
         columns,
@@ -133,15 +153,37 @@ fn grouped(
     }
     for a in &g.aggregates {
         let e = match &a.function {
-            AggFn::Sum(c) => format!("SUM({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Sum(c) => {
+                let c = find_column(columns, c)?;
+                if q.wide_sums && c.ty == RemoteType::Int64 {
+                    // a sum of `bigint` past one is an error
+                    format!("SUM(CAST({} AS decimal(38, 0)))", ident(&c.name))
+                } else {
+                    format!("SUM({})", ident(&c.name))
+                }
+            }
             AggFn::Min(c) => format!("MIN({})", ident(&find_column(columns, c)?.name)),
-            AggFn::Max(c) => format!("MAX({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Max(c) => {
+                let c = find_column(columns, c)?;
+                let x = ident(&c.name);
+                if c.ty == RemoteType::Double {
+                    format!("CASE WHEN bool_or(is_nan({x})) THEN nan() ELSE MAX({x}) END")
+                } else {
+                    format!("MAX({x})")
+                }
+            }
             AggFn::Count(c) => format!("COUNT({})", ident(&find_column(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
             AggFn::Row(f, e) => {
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which overflow nothing
+                let kind = if q.wide_sums && kind == RowKind::Whole {
+                    RowKind::Double
+                } else {
+                    kind
+                };
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
                     (RowKind::Double, _) => format!("CAST({} AS double)", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
@@ -302,6 +344,53 @@ mod tests {
         assert_eq!(path(&["a\"", "b"]), "\"a\"\"\".\"b\"");
         assert!(tables("c", "x'y").unwrap().contains("table_schema = 'x''y'"));
         assert!(is_view("VIEW") && !is_view("BASE TABLE"));
+    }
+
+    /// What a real server (484) answered otherwise than M over the same rows: `NaN` before every
+    /// number in a sort and passed over by `max`, a sum of `bigint` past 64 bits an error.
+    #[test]
+    fn nan_and_wide_sums_are_m_s() {
+        let agg = |name: &str, function: AggFn| Aggregate {
+            name: name.into(),
+            function,
+        };
+        let key = |c: &str, descending| SortKey {
+            column: c.into(),
+            descending,
+        };
+        let sorted = RemoteQuery {
+            columns: Some(vec!["id".into()]),
+            sort: vec![key("price", false), key("id", true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&sorted, "t", &cols(), &[]).unwrap(),
+            "SELECT \"id\" FROM t ORDER BY is_nan(\"price\") ASC NULLS FIRST, \"price\" ASC NULLS FIRST, \
+             \"id\" DESC NULLS LAST"
+        );
+        let columns = vec![col("n", RemoteType::Int64), col("price", RemoteType::Double)];
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["n".into()],
+                aggregates: vec![
+                    agg("hi", AggFn::Max("price".into())),
+                    agg("s", AggFn::Sum("n".into())),
+                ],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            "SELECT \"n\", CASE WHEN bool_or(is_nan(\"price\")) THEN nan() ELSE MAX(\"price\") END AS \"hi\", \
+             SUM(CAST(\"n\" AS decimal(38, 0))) AS \"s\" FROM t GROUP BY \"n\""
+        );
+        q.wide_sums = false;
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            "SELECT \"n\", CASE WHEN bool_or(is_nan(\"price\")) THEN nan() ELSE MAX(\"price\") END AS \"hi\", \
+             SUM(\"n\") AS \"s\" FROM t GROUP BY \"n\""
+        );
     }
 
     #[test]

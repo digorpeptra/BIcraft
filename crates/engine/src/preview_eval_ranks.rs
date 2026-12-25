@@ -5,25 +5,34 @@
 //! (`preview_sort.rs`), and the ends are found without holding more keys than the values kept.
 //! Role: rank value
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use bicraft_locale::collation::TextOrder;
 use bicraft_scan::pool;
 use bicraft_vertipaq::CellValue;
 
 use super::super::sort::{self, BLOCK};
-use super::super::store::ColData;
-use super::super::{SortKey, cell_sort_key, compare_keys};
+use super::super::store::{ColData, Head};
+use super::super::{SortKey, cell_sort_key_in, compare_keys};
+use super::mem::Charge;
 use super::tables::sort_cmp;
 use super::{Engine, V};
+use crate::preview::limit;
 
 /// Values `FIRSTNONBLANK` tries before it sorts all of them (few in tests, so that they go on).
-#[cfg(not(test))]
-const FIRST_TRIED: usize = 64;
-#[cfg(test)]
-const FIRST_TRIED: usize = 4;
+const FIRST_TRIED: usize = limit(64, 4);
+
+/// Keys [`in_order`] holds at once.
+const HELD_KEYS: usize = limit(1 << 16, 16);
+
+/// Keys [`TextKeys`] has room for.
+const COMPARED_KEYS: usize = limit(1 << 16, 1 << 8);
+
+/// Keys a task makes.
+const KEYS: usize = 256;
 
 /// A value and, for a text, its key in the order of DAX's `<`: ordered by [`compare_ordered`] as
 /// [`sort_cmp`] orders the values.
@@ -41,6 +50,44 @@ fn compare_ordered(lang: TextOrder, a: &Ordered<'_>, b: &Ordered<'_>) -> Orderin
     match (a.0.as_ref(), b.0.as_ref()) {
         (V::Text(_), V::Text(_)) => a.1.cmp(&b.1),
         (x, y) => sort_cmp(lang, x, y),
+    }
+}
+
+/// The sort keys of the texts a selection compares, each made when it is first compared and kept:
+/// comparing two texts costs about as much as making a key, and a row is compared many times.
+pub(super) struct TextKeys {
+    lang: TextOrder,
+    /// Order keys of a row.
+    width: usize,
+    /// The sort key of each order key of each row; none past [`COMPARED_KEYS`] of them.
+    made: Vec<OnceCell<Vec<u8>>>,
+    _held: Option<Charge>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sort keys [`TextKeys`] made on this thread (tests).
+    pub(super) static TEXTS_KEYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes a kept sort key takes, about.
+const KEY_BYTES: usize = 128;
+
+impl TextKeys {
+    /// The order [`sort_cmp`] gives `x` and `y`, the `k`-th order keys of rows `a` and `b`.
+    pub(super) fn compare(&self, k: usize, (a, x): (usize, &V), (b, y): (usize, &V)) -> Ordering {
+        let slot = |row: usize| self.made.get(row.saturating_mul(self.width).saturating_add(k));
+        match (x, y, slot(a), slot(b)) {
+            (V::Text(x), V::Text(y), Some(a), Some(b)) => {
+                let key = |of: &str| {
+                    #[cfg(test)]
+                    TEXTS_KEYED.with(|n| n.set(n.get().saturating_add(1)));
+                    self.lang.sort_key_without_case(of)
+                };
+                a.get_or_init(|| key(x)).cmp(b.get_or_init(|| key(y)))
+            }
+            _ => sort_cmp(self.lang, x, y),
+        }
     }
 }
 
@@ -66,6 +113,143 @@ pub(super) fn first_texts<'v>(
             if desc { o.reverse() } else { o }
         },
     )
+}
+
+/// Most codes a [`Head`] holds, but for values equal to its last, and how many it starts from.
+const MOST_FIRST: usize = 1 << 16;
+const SOME_FIRST: usize = limit(1 << 12, 16);
+
+/// Values of a column that are all ordered at once: a category, a town, a product of a small model.
+const ALL_ORDERED: usize = limit(1 << 14, 24);
+
+/// The first codes of the texts of `d` in the order [`sort_cmp`] gives its values (`desc`: from the last
+/// one), more of them than `take`, or all of them when they are few ([`ALL_ORDERED`]), kept with the column:
+/// what they are does not depend on the rows a query reads. `None`: other values than texts, or few groups
+/// (`met`) beside them, whose own values cost less to order, until what was ordered so costs as much.
+pub(super) fn first_codes(
+    lang: TextOrder,
+    d: &ColData,
+    take: usize,
+    met: usize,
+    desc: bool,
+) -> Option<Arc<Head>> {
+    let card = d.values.len();
+    let dv = d.derived.get();
+    let kept = if desc { dv.heads.1.get() } else { dv.heads.0.get() };
+    if let Some(h) = kept
+        && h.lang == lang
+        && (h.asked >= take.min(card) || h.asked >= MOST_FIRST)
+    {
+        return Some(Arc::clone(h));
+    }
+    let all = card <= ALL_ORDERED;
+    let asked = match all {
+        true => card,
+        false => take
+            .saturating_mul(8)
+            .clamp(SOME_FIRST, MOST_FIRST)
+            .min(card / 4)
+            .max(take),
+    };
+    if asked > MOST_FIRST || !d.values.texts() {
+        return None;
+    }
+    let ordered = dv.headless.fetch_add(met, Relaxed).saturating_add(met);
+    if ordered < card && met < card / 4 || !d.values.ready() {
+        return None;
+    }
+    // (a blank comes before any text)
+    let others = AtomicBool::new(false);
+    let key = |code: usize| {
+        d.values.with(code, |v| match v {
+            CellValue::Text(t) => Some(lang.sort_key_without_case(t)),
+            CellValue::Null => None,
+            _ => {
+                others.store(true, Relaxed);
+                None
+            }
+        })
+    };
+    let by = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| match desc {
+        true => b.cmp(a),
+        false => a.cmp(b),
+    };
+    let first = match all {
+        true => (0..card).collect(),
+        // (made once: worth the threads there are, though each keeps most of what it reads)
+        false => sort::first_by(card, asked, asked, key, by)?,
+    };
+    let mut keyed: Vec<(Option<Vec<u8>>, usize)> = first.into_iter().map(|c| (key(c), c)).collect();
+    if others.load(Relaxed) {
+        return None;
+    }
+    keyed.sort_by(|a, b| by(&a.0, &b.0));
+    let mut codes = Vec::with_capacity(keyed.len());
+    let mut before = None;
+    for (k, c) in &keyed {
+        codes.push((u32::try_from(*c).ok()?, before != Some(k)));
+        before = Some(k);
+    }
+    let head = Arc::new(Head { lang, asked, codes });
+    d.derived.set_head(desc, Arc::clone(&head));
+    Some(head)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Columns' first codes read (tests).
+    static HEADS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn read_head() {
+    HEADS_READ.with(|n| n.set(n.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(super) fn heads_read() -> usize {
+    HEADS_READ.with(std::cell::Cell::get)
+}
+
+/// The positions `of` in the order [`sort_cmp`] gives the values `at` them (`desc`: that order
+/// backwards), ties by place in `of`, each with whether its value is another than the one before
+/// it. A text's key is made once, on the scan pool, or twice when they are too many to be held.
+pub(super) fn in_order<'v>(
+    lang: TextOrder,
+    of: &[usize],
+    desc: bool,
+    at: impl Fn(usize) -> &'v V + Sync,
+) -> Vec<(usize, bool)> {
+    let place = |i: usize| of.get(i).copied().unwrap_or(0);
+    let key = |i: usize| ordered(lang, std::borrow::Cow::Borrowed(at(place(i))));
+    let by = |a: &Ordered<'_>, b: &Ordered<'_>| {
+        let o = compare_ordered(lang, a, b);
+        if desc { o.reverse() } else { o }
+    };
+    if of.len() > HELD_KEYS {
+        let order = sort::ordered(of.len(), key, by);
+        let ties = sort::ties(&order, |i, _| key(i), by);
+        let places = order.iter().map(|i| place(*i as usize));
+        return places.zip(ties.iter().map(|t| !t)).collect();
+    }
+    let part = |b: usize| {
+        let from = b.saturating_mul(KEYS);
+        let to = from.saturating_add(KEYS).min(of.len());
+        (from..to).map(|i| (key(i), i)).collect::<Vec<_>>()
+    };
+    let parts = of.len().div_ceil(KEYS);
+    let made = pool::map(parts, part).unwrap_or_else(|| (0..parts).map(part).collect());
+    let mut keyed = Vec::with_capacity(of.len());
+    keyed.extend(made.into_iter().flatten());
+    // (ties by position: a stable sort would take as much memory again)
+    keyed.sort_unstable_by(|a, b| by(&a.0, &b.0).then(a.1.cmp(&b.1)));
+    let mut before: Option<&Ordered<'_>> = None;
+    let mut out = Vec::with_capacity(keyed.len());
+    for (k, i) in &keyed {
+        out.push((place(*i), before.is_none_or(|x| by(x, k) != Ordering::Equal)));
+        before = Some(k);
+    }
+    out
 }
 
 /// The values `at(0..n)` by turns in the order [`sort_cmp`] gives them, ties by position (`last`:
@@ -117,6 +301,33 @@ impl<F: Fn(usize) -> V + Sync> InOrder<F> {
 }
 
 impl Engine<'_, '_> {
+    /// Room for `keys` sort keys of texts of `rows` rows; `None`: the query's memory leaves none.
+    pub(super) fn sort_keys_room(&mut self, rows: usize, keys: usize) -> Option<Charge> {
+        let refused = self.mem.refused;
+        let what = move || format!("the sort keys of {rows} rows");
+        let held = self.charge_bytes(&what, keys.saturating_mul(KEY_BYTES)).ok();
+        self.mem.refused = refused;
+        held
+    }
+
+    /// Room for the sort keys of the texts among the `width` order keys of `rows` rows; when they
+    /// are too many, or the query's memory leaves none, texts are compared as they are.
+    pub(super) fn texts_compared(&mut self, rows: usize, width: usize) -> TextKeys {
+        let keys = rows.saturating_mul(width);
+        let held = match keys <= COMPARED_KEYS {
+            true => self.sort_keys_room(rows, keys),
+            false => None,
+        };
+        let mut made = Vec::new();
+        made.resize_with(if held.is_some() { keys } else { 0 }, OnceCell::new);
+        TextKeys {
+            lang: self.lang,
+            width,
+            made,
+            _held: held,
+        }
+    }
+
     /// (rank per code, code per rank) of a column, computed once per decoded column: `compare`'s
     /// order (blank, numbers, text in a stored column's own order,
     /// [`TextOrder::sort_key`], which `MIN`, `MAX` and `TOPN` of the column follow
@@ -159,7 +370,11 @@ impl Engine<'_, '_> {
         d.derived.get().compared.fetch_add(held.len(), Relaxed);
         let lang = self.lang;
         let code = |i: usize| held.get(i).copied().unwrap_or(0);
-        sort::ordered(held.len(), |i| key_of(lang, d, code(i) as usize), compare_keys)
+        let key = |i: usize, spare| {
+            let read = |v: &CellValue| cell_sort_key_in(lang, v, spare);
+            d.values.with(code(i) as usize, read)
+        };
+        sort::ordered_reusing(held.len(), key, compare_keys)
             .into_iter()
             .map(|i| code(i as usize))
             .collect()
@@ -185,35 +400,35 @@ impl Engine<'_, '_> {
 /// The code of the first value (`last`: the last) of the codes `held` in the order of a column's
 /// ranks, blanks aside; `None` without any. Each value's key is made once.
 fn end_among(lang: TextOrder, d: &ColData, last: bool, held: impl Fn(u32) -> bool + Sync) -> Option<u32> {
+    if !d.values.ready() {
+        return None;
+    }
     // (code 0 is the blank's)
-    let held = |code: &u32| {
-        *code != 0
-            && held(*code)
-            && d.values
-                .get(*code as usize)
-                .is_some_and(|v| !matches!(v, CellValue::Null))
-    };
+    let held = |code: &u32| *code != 0 && held(*code) && !d.values.is_blank(*code as usize);
     // ties go by code, as in the ranks
     let better = |a: &(SortKey, u32), b: &(SortKey, u32)| {
         let o = compare_keys(&a.0, &b.0).then(a.1.cmp(&b.1));
         o == if last { Ordering::Greater } else { Ordering::Less }
     };
-    let best =
-        |all: &mut dyn Iterator<Item = (SortKey, u32)>| all.reduce(|a, b| if better(&b, &a) { b } else { a });
     let block = |b: usize| {
         let from = b.saturating_mul(BLOCK);
-        best(
-            &mut (from..from.saturating_add(BLOCK).min(d.values.len()))
-                .filter_map(|i| u32::try_from(i).ok().filter(held))
-                .map(|code| (key_of(lang, d, code as usize), code)),
-        )
+        let (mut best, mut spare): (Option<(SortKey, u32)>, sort::Spare<SortKey>) = (None, None);
+        for code in from..from.saturating_add(BLOCK).min(d.values.len()) {
+            let Some(code) = u32::try_from(code).ok().filter(held) else {
+                continue;
+            };
+            let key = |v: &CellValue| cell_sort_key_in(lang, v, spare.take());
+            let one = (d.values.with(code as usize, key), code);
+            spare = match &best {
+                Some(b) if !better(&one, b) => Some(one.0),
+                _ => best.replace(one).map(|(k, _)| k),
+            };
+        }
+        best
     };
     let blocks = d.values.len().div_ceil(BLOCK);
     let ends = pool::map(blocks, block).unwrap_or_else(|| (0..blocks).map(block).collect());
-    best(&mut ends.into_iter().flatten()).map(|(_, code)| code)
-}
-
-/// The sort key of code `i`'s value.
-fn key_of(lang: TextOrder, d: &ColData, i: usize) -> SortKey {
-    cell_sort_key(lang, d.values.get(i).unwrap_or(&CellValue::Null))
+    let best = ends.into_iter().flatten();
+    best.reduce(|a, b| if better(&b, &a) { b } else { a })
+        .map(|(_, code)| code)
 }

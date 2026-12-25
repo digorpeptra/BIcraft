@@ -5,13 +5,16 @@
 //! Field names follow the `metadata.sqlitedb` columns they end up in (see
 //! `docs/formats/metadata-sqlitedb.md`, "Structural writing").
 
+/// The bytes of a storage file, held once from their encoding to the backup they are written in.
+pub type FileBytes = std::sync::Arc<Vec<u8>>;
+
 /// A file the structural writer wants stored in the ABF backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileToWrite {
     /// Logical path, `/`-separated, relative to the database folder (what
     /// `bicraft_abf::AbfWriter::add` takes), e.g. `Sales (12).tbl/13.prt/1.Sales (12).Qty (14).0.idf`.
     pub path: String,
-    pub bytes: Vec<u8>,
+    pub bytes: FileBytes,
 }
 
 /// The container side of a structural edit: ABF files to remove (logical paths, `/`-separated)
@@ -38,6 +41,10 @@ pub struct EncodedData {
     pub tables: Vec<EncodedTable>,
     /// New columns of tables that already exist.
     pub columns: Vec<EncodedNewColumn>,
+    /// New data of columns that already exist, in tables that keep their rows: the columns take
+    /// their definition from the edited model. The relationships and user hierarchies over them are
+    /// written again and need their data here too.
+    pub replaced_columns: Vec<EncodedNewColumn>,
     /// New relationships: their `R$` index.
     pub relationships: Vec<EncodedRelationship>,
     /// New user hierarchies (of new or existing tables): their `U$` node table.
@@ -70,12 +77,17 @@ pub struct EncodedTable {
     /// (statistics summed, one dictionary, `.hidx` and `H$` per column) and their own
     /// `idf`/`idfmeta` are not written.
     pub partitions: Vec<EncodedPartition>,
+    /// `Partition.RefreshedTime` (FILETIME ticks) of a table of one partition whose rows were read
+    /// before this write; `None`: now.
+    pub refreshed: Option<i64>,
 }
 
 /// One partition of a new table of several partitions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedPartition {
     pub segment_map: SegmentMap,
+    /// `Partition.RefreshedTime` (FILETIME ticks) of rows read before this write; `None`: now.
+    pub refreshed: Option<i64>,
     /// The row-number column's segments (ids continue across partitions).
     pub row_number: PartitionSegments,
     /// The other columns' segments, by name.
@@ -99,8 +111,8 @@ pub struct EncodedNewColumn {
 /// The segments of one column in one partition (`ColumnPartitionStorage` + `SegmentStorage`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartitionSegments {
-    pub idf: Vec<u8>,
-    pub idfmeta: Vec<u8>,
+    pub idf: FileBytes,
+    pub idfmeta: FileBytes,
     /// `SegmentStorage.SegmentCount`.
     pub segment_count: i64,
     /// Rows of the partition (must match its `SegmentMapStorage.RecordCount`).
@@ -174,9 +186,9 @@ impl SegmentMap {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnStorageData {
     /// Segment data (`.idf`).
-    pub idf: Vec<u8>,
+    pub idf: FileBytes,
     /// Segment statistics (`.idfmeta`).
-    pub idfmeta: Vec<u8>,
+    pub idfmeta: FileBytes,
     /// `SegmentStorage.SegmentCount`: segments inside the `.idf`.
     pub segment_count: i64,
     pub dictionary: DictionaryData,
@@ -190,7 +202,7 @@ pub struct ColumnStorageData {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DictionaryData {
     /// The `.dictionary` file. `None` for value-encoded columns (no file, `StorageFileID` 0).
-    pub file: Option<Vec<u8>>,
+    pub file: Option<FileBytes>,
     /// `Type`: 1 hash, 2 value (observed).
     pub kind: i64,
     /// `DataType`: the storage type (observed 2 string, 6 integer, 8 date/time).
@@ -239,7 +251,7 @@ pub struct AttributeHierarchyData {
     pub max_value: Option<String>,
     pub string_value_max_length: i64,
     /// The `.hidx` hash index (value-encoded columns).
-    pub hidx: Option<Vec<u8>>,
+    pub hidx: Option<FileBytes>,
     /// The `H$` system table. `ColumnPositionToData` / `ColumnDataToPosition` are the storage
     /// positions of its `POS_TO_ID` / `ID_TO_POS` columns (−1 when absent).
     pub system_table: Option<SystemTableData>,
@@ -256,8 +268,8 @@ pub struct SystemTableData {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemColumnData {
     pub name: String,
-    pub idf: Vec<u8>,
-    pub idfmeta: Vec<u8>,
+    pub idf: FileBytes,
+    pub idfmeta: FileBytes,
     /// `SegmentStorage.SegmentCount`.
     pub segment_count: i64,
     /// `ColumnStorage.Settings`; `None` takes the value observed for the column name

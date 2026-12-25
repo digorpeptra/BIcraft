@@ -1,0 +1,5 @@
+{"protocol":{"minReaderVersion":1}}
+{"metaData":{"id":"f8d5","format":{"provider":"parquet"},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"eventTime\",\"type\":\"timestamp\",\"nullable\":true,\"metadata\":{}},{\"name\":\"amount\",\"type\":\"decimal(10,2)\",\"nullable\":true,\"metadata\":{}},{\"name\":\"date\",\"type\":\"date\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":["date"],"numFiles":2}}
+{"file":{"url":"https://bucket.s3.example/part-0.parquet?sig=1","id":"8b04","partitionValues":{"date":"2021-04-28"},"size":573,"stats":"{\"numRecords\":1}"}}
+{"file":{"url":"https://bucket.s3.example/part-1.parquet?sig=2","id":"591d","partitionValues":{"date":null},"size":1001}}
+{"refreshToken":"r","minUrlExpirationTimestamp":1652140800000}

@@ -239,7 +239,11 @@ fn dax_scalars(out: &mut String) {
             .collect();
         let _ = writeln!(out, "dax.week {tag} = {}", dax(&mut s, &row(&wk)));
         for f in ["EOMONTH", "EDATE"] {
-            let c: Vec<String> = shifts.iter().map(|k| format!("{f}({lit}, {k})")).collect();
+            // (`-`: no such date, past the year 9999 or before the year 0)
+            let c: Vec<String> = shifts
+                .iter()
+                .map(|k| format!("IFERROR({f}({lit}, {k}), \"-\")"))
+                .collect();
             let _ = writeln!(out, "dax.{f} {tag} = {}", dax(&mut s, &row(&c)));
         }
         for dl in deltas {
@@ -657,7 +661,7 @@ fn calendar_answers_match_the_golden_file() {
     dax_time_intelligence(&mut out);
     m_functions(&mut out);
     locale(&mut out);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(crate::ENGINE)
         .join("tests")
         .join("calendar")
         .join("golden.txt");

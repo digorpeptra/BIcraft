@@ -418,6 +418,12 @@ the one side of a relationship is not sent: the rows it drops would leave the di
 fact rows would join its blank row, which the condition keeps. Until 2026-12-23 it was sent, and
 the totals counted them.
 
+*Filters the source does not take.* A text condition is sent as a list of the values the source holds, one
+of each set its collation finds equal (`East` for `East ` too under MySQL's `utf8mb4_bin`), so only the
+source may apply it. Where the conditions of a table do not all fold (a `TINYINT(1)` column of MySQL
+beside a text), only those that do are sent, and DAX applies every one to the rows that come back
+(2026-12-24, G482; before, the list was applied here and lost `East `).
+
 *DirectQuery and imported texts.* A DirectQuery column is compared with a constant by DAX's `=` (`é`
 equal to `É`), an imported one by how the model stores texts (`é` apart from `É`), so the two can
 differ on such values; and a value spelt several ways shows the first spelling the source sends.
@@ -470,13 +476,67 @@ is not there (`[Units] + 0` by month, in a model with returns, had a row without
 relationship is left out where the measures have no value outside the groups, or where a filter on the
 dimension is sent; else the distinct keys of both columns are grouped at the source, kept for the
 session, and its rows replaced by one of blanks when a key is unmatched. A dimension of the fact that
-nothing reads or filters is not read either.
+nothing reads or filters is not read either. Since 2026-12-24 (G687) an inactive relationship is treated
+alike, as it gives a blank row too; between two tables of the groups, it is kept where a key is unmatched,
+and the rows are read when the source does not tell the keys.
 
 Tests: `<source>_filters_on_values_are_applied_to_the_groups_at_the_source` and
 `<source>_measures_of_two_facts_are_answered_from_the_groups_of_each` over the fake PostgreSQL and MySQL
 servers (`sql_server_filters_on_values_are_answered_from_groups`: nothing sent), and against real servers
 `live_filters_on_values_and_two_facts_are_those_of_the_data_imported`: random visuals under random
 bounds, top N and column filters, compared with the same tables imported.
+
+#### The same rows imported (G285, 2026-12-24)
+
+`preview_eval_dq_same_tests.rs` writes the random models of G285's comparison
+([storage-engine.md](../storage-engine.md#every-fast-path-against-the-general-evaluator-preview_eval_same_testsrs-2026-12-23-g285))
+into a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse, Trino or Db2 and asks random queries and visuals twice: of the tables in DirectQuery, some of them
+Dual or imported, and of the same tables imported. Texts come under four collations of each server, whole numbers in 32 or
+64 bits, days as `date` or with a time, NaN on PostgreSQL, dates from 1800 to 9999, and now and then a `max_rows` below the tables' rows, whose
+answers must be refused and never cut. A difference is printed with its query and its rows shrunk.
+
+```sh
+export BICRAFT_POSTGRESQL_TEST_SERVER=host:port BICRAFT_POSTGRESQL_USER=… BICRAFT_POSTGRESQL_PASSWORD=…
+export BICRAFT_MYSQL_TEST_SERVER=host:port BICRAFT_MYSQL_USER=… BICRAFT_MYSQL_PASSWORD=…
+# also BICRAFT_SQLSERVER_…, BICRAFT_CLICKHOUSE_…, BICRAFT_STARBURST_… and BICRAFT_DB2_… (SQL Server's as host,port)
+export BICRAFT_CLICKHOUSE_TEST_CLIENT="docker exec -i -e CLICKHOUSE_PASSWORD NAME clickhouse-client --user …"
+cargo test -p bicraft-engine --lib of_a_source_answer    # BICRAFT_FUZZ_CASES, _SEED, _FAILURES
+```
+
+The rows are written by the servers' own clients (`psql`, `mysql`, `sqlcmd`, `clickhouse-client`, `trino`, `db2`), or by the
+command `BICRAFT_…_TEST_CLIENT` names (one inside a container), which reads the statements on its input and finds
+the password in the client's usual variable; in a schema or a database the test makes and drops, so the user must be allowed to
+create one. Without these variables the tests print a note; `a_fake_source_answers_as_its_rows_imported` runs a few
+seconds of the same against the fake PostgreSQL server on every run.
+
+What is read as rows since: a visual under row-level security reads every column (the roles keep rows by their place in what
+was read); a minimum or maximum of a double column that holds NaN, and an iterator's condition on one, where NaN is the
+source's greatest number (PostgreSQL, Snowflake, Databricks: the column's maximum is asked with the groups); a sum at a bound of 64
+bits; a Currency past its range in a condition or a counted value. The dimensions are read whole, as for a measure with a value
+everywhere, for a filter on a value that a blank passes, "Show items with no data" and a column of a dimension alone. A filter
+on a table whose keys give a related table its blank row is not sent where a value may show that row, nor is
+any filter beside "Show items with no data".
+
+*The other sources* (G612, 2026-12-24). The same on SQL Server 2022, ClickHouse 26.12, Trino 484, MySQL 8.0 and 8.4 and
+Db2 11.5.8, now with infinities beside NaN (PostgreSQL, ClickHouse, Trino), reserved words, spaces and every quote in
+the source's names, `money`, `datetime`, `datetimeoffset`, `timestamp with time zone` and `LowCardinality` columns, zero dates
+of MySQL. Corrected: a minimum, a maximum or a condition over a NaN on ClickHouse and Trino; sums past 64 bits that ClickHouse wraps;
+a NaN of a joined dimension under a condition or in a `MAXX`, on every source that holds one; and, on every source, the
+"(Blank)" item of a slicer whose table is related to a DirectQuery one: its keys are grouped at the source
+(`preview_dq_others.rs`, `distinct_keys`, `unmatched`), or that column of its rows read where the source does not group it as DAX does (a moment).
+Keys past 2^53 that share a double are two keys there.
+
+#### Lists of columns alone (G593, 2026-12-24)
+
+A slicer lists what `VALUES` of its column holds, the blank member of a related table's unmatched rows among it
+([interaction-oracle.md](../interaction-oracle.md), rule 3). Over DirectQuery the related rows are not read for this: the source groups the
+distinct keys of the relationship's two columns (kept for the session), and they are compared as the model relates them, along the
+snowflake and through one-to-one relationships. A column the source does not group (a date with a time) is read alone. An imported table
+beside a DirectQuery one gives its own keys. `data.blank_item_reason` says why when the keys cannot be had.
+
+The combinations of columns of several tables, without a value, are those of the rows of one table: one of them that reaches the others by many-to-one
+relationships, else the first of the model that reaches them all. A top N filter by a measure of another table does not change which: such a
+visual reads the rows (`rows_because`), and one answered from aggregation tables keeps its detail table related.
 
 #### Iterators sent to the source (G141)
 
@@ -829,14 +889,53 @@ The rules BIcraft checks, each named in the error with what to do:
 
 Warnings: a refresh period longer than the archive period, a change detection column the range
 filter also uses, real time needing a Premium, Premium Per User or Fabric capacity. The
-compatibility level is raised to 1550 (1565 for real time) when lower. The policy applies when the
-service refreshes the published model: Desktop and BIcraft keep the table's partition as it is.
+compatibility level is raised to 1550 (1565 for real time) when lower. The service applies the policy
+when it refreshes the published model, Desktop never, BIcraft when a refresh is asked to (below).
 The snapshot's `model.tables[].refresh_policy` and `range_filtered`, and
 `model.incremental_refresh`, feed the dialog (a table's menu › Incremental refresh). TMDL, TMSL and
 PBIX round trips are in `crates/engine/tests/model/refresh_policy_tests.rs`.
 
-**Unchecked**: the files were not opened in Power BI Desktop nor published; Desktop's own
-`pollingExpression` text was not compared; the dialog's exact wording in Desktop was not compared.
+### The policy applied
+
+`model.refresh {apply_refresh_policy: true}` does what those pages and "Refresh command (TMSL)" say of the
+service (`crates/engine/src/refresh_ranges.rs`). Asked for once: a table whose policy was applied
+follows it at each later refresh. A table it was never applied to is loaded from `RangeStart` to `RangeEnd`, as
+in Desktop, and the refresh's `warnings` say so.
+
+| What | How |
+|---|---|
+| The current date | the refresh's local date: UTC on a server unless `--local-offset` or `TZ`, `utc_offset_minutes`, or `effective_date` itself |
+| The refresh period | the last `incrementalPeriods` periods, the current one included; ending with the last complete one with `incrementalPeriodsOffset: -1`. Each is a partition, read whole at every refresh |
+| Detect data changes | the `pollingExpression` is evaluated over each of them; one that gives what it gave when its rows were read is not read (`refreshBookmark`). Rows deleted without another change are not seen, as the maximum does not move |
+| The archive | starts `rollingWindowPeriods` whole periods before the current one, up to the refresh period; each partition the largest whole period (year, quarter, month, day) that fits, never larger than the archive's unit. Not read again: a closed period's partitions are merged from the rows held |
+| Names | `2026`, `2027Q1`, `2027Q204`, `2027Q20415` |
+| Out of the archive | the partition is removed |
+| One partition | `{tables: ["Sales"], partitions: ["2026Q3"]}` reads it again whole (late rows), the others kept |
+| `apply_refresh_policy: false` | no partition changes, all are read |
+
+Not said by Learn, and BIcraft's choice: a stretch of the archive that was never read (refreshes missed for
+weeks, a longer archive, periods finer than the partitions held after a change of policy) is read once,
+by itself, beside the rows held for the rest of its partition. A period read before it ended and archived since keeps
+what it had then, as Learn's description has it; the refresh says so in `warnings`.
+
+Every query of a range has `RangeStart` and `RangeEnd` bound to its bounds, in the queries it reads too.
+Either every range loads and the file is replaced, or nothing changes. Where the ranges are kept:
+
+- **PBIX**: `policyRange` partitions of the model (`Type` 6, `RangeStart`, `RangeEnd`, `RangeGranularity`,
+  `RefreshBookmark`), each with its segments and its own `RefreshedTime`; the query stays in `sourceExpression`.
+  Whatever reads or rewrites the model's queries (validation, unused objects, `sources.*`, renames, `redact`)
+  reads that one too, and while a partition holds the query, the policy's copy follows it. Undo does not
+  bring the old partitions back: the steps made before the refresh, and edits left unsaved over it (`force`),
+  take the new ones, with which the rows are stored.
+- **PBIP**: a `ranges` note beside the rows in `.pbi/bicraft-data.bin`, so that rows and ranges are replaced
+  together and a daily refresh changes no file under source control. The TMDL keeps its M partition;
+  `INFO.PARTITIONS()` gives the ranges. A project whose TMDL has `policyRange` partitions is read
+  the same way.
+
+Real time (`mode: hybrid`) is not applied: the table is listed in `skipped` with the reason.
+
+**Unchecked**: the files were not opened in Power BI Desktop nor published; a PBIX whose partitions are
+ranges was read back by BIcraft only; Desktop's own `pollingExpression` text was not compared; the dialog's exact wording in Desktop was not compared.
 
 ## User-defined aggregations (2026-12-19)
 
@@ -923,37 +1022,62 @@ BIcraft (`crates/engine/src/preview_user_aggs.rs`) answers a visual's values so,
 detail table is read:
 
 - each value (a field that is a measure or an implicit aggregation, and the measures and
-  aggregations its filters and top N filters test) is matched with the aggregation tables in
+  aggregations its filters and top N filters test) is taken apart into the aggregates of detail
+  tables it is made of, through the measures it refers to (2026-12-23,
+  `preview_user_aggs_parts.rs`), and each part is matched with the aggregation tables in
   precedence order (BIcraft's choice on ties: model order);
-- an aggregation table answers at the visual's grain when every column the visual groups,
-  sorts (sort-by columns) or filters by is a column of a table it reaches through active
-  many-to-one regular relationships (and the value's detail table reaches it too), or a detail
-  column one of its Group by columns maps. A filter on any other column (a slicer, a page,
-  report or visual filter) means that table does not answer: Learn states no filter rule, and
-  BIcraft treats a filtered column like a grouped one;
-- a measure is covered when its expression is one call: `SUM`, `MIN`, `MAX`, `COUNT` or `COUNTA`
-  of a detail column, `COUNTROWS` of the detail table, `AVERAGE` (Sum and Count needed) or
-  `DISTINCTCOUNT` (a Group by entry needed); a visual's implicit Sum, Min, Max, Count, Average
-  and Count (Distinct) likewise. A count of 0 is blank, as DAX's `COUNT` gives no value. A
-  measure another value of the visual reads from the detail table refers to keeps its detail
-  expression (its context might filter detail columns);
-- following Learn's subqueries, values that hit and values that miss mix in one visual. A
-  GroupBy-based answer reads the group columns from the aggregation table, which then no longer
-  filter the detail table, so BIcraft takes it only when that table answers every value
-  (BIcraft's choice);
+- a part is `SUM`, `MIN`, `MAX`, `COUNT` or `COUNTA` of a detail column, `COUNTROWS` of the detail
+  table, `AVERAGE` (Sum and Count needed) or `DISTINCTCOUNT` (a Group by entry needed); a visual's
+  implicit Sum, Min, Max, Count, Average and Count (Distinct) likewise. A count of 0 is blank, as
+  DAX's `COUNT` gives no value;
+- an aggregation table answers a part when every column the visual groups, sorts (sort-by columns)
+  or filters by, and every column or table read by what may change the filters around the part in its
+  measure (the other arguments of its `CALCULATE`, the table of an iterator, the `VAR`s of its
+  block), is of a table it reaches through active many-to-one regular relationships (and the part's
+  detail table reaches it too), or a detail column one of its Group by columns maps. Any other column
+  (a slicer, a page, report or visual filter, `ALL` of the detail table) means that table does not
+  answer: Learn states no filter rule, and BIcraft treats a filtered column like a grouped one. What
+  stands beside a part under an operator, `DIVIDE`, `IF` and the like sets no filter and does not
+  matter. `USERELATIONSHIP` and `CROSSFILTER` around a part miss. The aggregation table's own columns,
+  grouped or filtered by, miss too: they do not filter the detail table;
+- following Learn's subqueries, parts that hit and parts that miss mix in one visual and in one
+  measure: with only Sales summarized, `[Sales] - [Cost]` reads its Sales from the aggregation table
+  and its Cost from the detail table. A measure also read where the detail table must answer (inside
+  an iterator over it, say) keeps its detail expression everywhere in the visual. A GroupBy-based
+  answer reads the group columns from the aggregation table, which then no longer filter the detail
+  table, so BIcraft takes it only when that table answers every part and nothing else reads the
+  detail table (BIcraft's choice);
+- a `dax.evaluate` query (2026-12-23) is answered from the aggregation tables when they answer every
+  part of it, in its own text and in the measures it names (its `DEFINE MEASURE`s included), and
+  nothing else in it reads a detail table; else the whole query reads the detail table (BIcraft's
+  choice: Learn's subqueries could mix). Group columns read from the aggregation table keep the names
+  the query gives them; a query where the other names could show (`UNION`, `NATURALINNERJOIN`,
+  `NAMEOF`, a `DEFINE TABLE`, `[Column]` without its table) misses when it needs them;
+- a relationship of the aggregation table whose column maps a detail column must be the detail
+  table's own: when that column (the order date) relates the detail table to nothing active there
+  (it is related by its ship date), the detail table answers (2026-12-24, BIcraft's choice; a
+  column that maps nothing cannot be checked, G670);
+- the aggregations a visual's conditional formats, error bars and sort read are matched like its
+  values, and each field the visual names is read where its value is (2026-12-24);
 - under View as roles the visual reads the detail table (BIcraft does not check that the roles
-  filter both tables yet).
+  filter both tables yet);
+- while a calculation group has a `noSelectionExpression`, which changes every measure, everything
+  reads the detail table (G592).
 
-A hit evaluates a copy of the model whose covered measures read the aggregation table and whose
+A hit evaluates a copy of the model whose covered parts read the aggregation table and whose
 covered implicit aggregations read hidden measures of it; the values left to the detail table
 still go through the DirectQuery path (filters and groups sent to the source). A miss evaluates
-the visual as without aggregations. The visual's data then carries an `aggregations` note,
-`{hit, tables, values: [{value, table} | {value, missed}], reasons}`: the aggregation tables that
-answered, each value's table or why it missed, and why each table could not answer; the
+the visual as without aggregations, and so does a hit the evaluator cannot answer (a limit it meets over the
+aggregation tables and not over the detail table), whose note then says why. The visual's data then carries an `aggregations` note,
+`{hit, tables, values: [{value, table} | {value, missed} | {value, parts: [{value, table} |
+{value, missed}]}], reasons}`: the aggregation tables that answered, each value's table or why it
+missed (part by part when they differ), and why each table could not answer; the
 Performance analyzer's query detail (`perf.refresh`, `perf.results`, G149) carries the same
-note. Visuals whose values read no detail table get none. `dax.evaluate` queries are not
-answered from aggregation tables. Tests on the fake Snowflake source and an aggregation table
-built to hold the detail's sums (`crates/engine/src/preview_user_aggs_tests.rs`).
+note. Visuals whose values read no detail table get none. A `dax.evaluate` result carries it in
+`aggregations`, and in its `detail`. Tests on the fake Snowflake source and an aggregation table
+built to hold the detail's sums (`crates/engine/src/preview_user_aggs_tests.rs`), and random models,
+queries and visuals over three aggregation tables, compared with the detail table's answers
+(`user_defined_aggregations_answer_as_the_detail_table` in `preview_eval_same_tests.rs`).
 
 **Unchecked**: whether Desktop accepts a Dual detail table, and Desktop's answers on these
 models, were not observed.

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{
-    Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, RemoteQuery, RemoteValue,
+    Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, Literal, Pred, RemoteQuery, RemoteValue,
 };
+use bicraft_data::m::folding::{Folding, probe};
 use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_postgres::fake::{self, FakeServer, Method, Reply, Script};
@@ -19,6 +20,9 @@ use bicraft_postgres::{Credential, Password, Pool, PostgresConnector, Settings, 
 mod data_virtuality;
 #[path = "fake_pg/netezza.rs"]
 mod netezza;
+
+#[path = "../../../testsupport/folding.rs"]
+mod folding;
 
 const USER: &str = "reader";
 const PASSWORD: &str = "s3cret!";
@@ -1050,7 +1054,7 @@ fn rows_stream_in_chunks() {
 /// The columns and rows of the fake table `public.g139`: every type the connector reads straight
 /// and a few it does not, blanks, repeated and new text, decimals within and past currency.
 fn g139() -> Reply {
-    const N: usize = bicraft_data::connect::CHUNK_ROWS + 7;
+    const N: usize = bicraft_data::connect::CHUNK_ROWS * 3 + 7;
     let columns = vec![
         ("id".to_string(), oid::INT4),
         ("big".into(), oid::INT8),
@@ -1159,7 +1163,7 @@ fn rows_decoded_into_columns_load_as_the_general_path() {
     ] {
         let direct = load_m_with(&format!("let t = {source} in t"), &opts).unwrap();
         let general = load_m_with(&format!("let t = {source} in Table.Buffer(t)"), &opts).unwrap();
-        assert_eq!(direct.row_count(), bicraft_data::connect::CHUNK_ROWS + 7);
+        assert_eq!(direct.row_count(), bicraft_data::connect::CHUNK_ROWS * 3 + 7);
         assert_eq!(show(&direct), show(&general), "{source}");
     }
     // the folded query's values arrive by column, packed where they load straight
@@ -1179,7 +1183,15 @@ fn rows_decoded_into_columns_load_as_the_general_path() {
     };
     let mut out = ColumnChunks::new(1 << 20, &mut take);
     s.fetch_columns(&q, 1 << 20, &mut out).unwrap();
-    assert_eq!(sizes, [bicraft_data::connect::CHUNK_ROWS, 7]);
+    assert_eq!(
+        sizes.iter().sum::<usize>(),
+        bicraft_data::connect::CHUNK_ROWS * 3 + 7
+    );
+    assert!(
+        sizes
+            .iter()
+            .all(|n| *n > 0 && *n <= bicraft_data::connect::CHUNK_ROWS)
+    );
     // all but the timestamp with a zone (the general path)
     assert_eq!(
         packed,
@@ -1210,6 +1222,94 @@ fn rows_decoded_into_columns_load_as_the_general_path() {
     }
 }
 
+/// An answer of many rows, which several threads decode, ends as one decoded in turn: with the error of
+/// a row far into it, at the cap, or when the receiver refuses a chunk; the connection is used again
+/// where it was.
+#[test]
+fn many_rows_end_as_those_read_in_turn() {
+    const CHUNK: usize = bicraft_data::connect::CHUNK_ROWS;
+    const N: usize = CHUNK * 3;
+    let srv = fake::start(Script {
+        method: Method::Scram,
+        tls: true,
+        ..Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(|q: &str| {
+                if q == sql::OBJECTS {
+                    return Reply::rows(
+                        &[
+                            ("nspname", oid::NAME),
+                            ("relname", oid::NAME),
+                            ("relkind", oid::TEXT),
+                        ],
+                        &[
+                            &[Some("public"), Some("late"), Some("r")],
+                            &[Some("public"), Some("many"), Some("r")],
+                        ],
+                    );
+                }
+                let bad = q.contains("\"late\"");
+                if !bad && !q.contains("\"many\"") {
+                    return answer(q);
+                }
+                let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+                Reply::Rows {
+                    columns: vec![("n".into(), oid::INT4), ("id".into(), oid::UUID)],
+                    rows: (0..N)
+                        .map(|i| {
+                            let id = if bad && i > CHUNK * 2 { "a0" } else { id };
+                            vec![Some(i.to_string()), Some(id.to_string())]
+                        })
+                        .collect(),
+                }
+            }),
+        )
+    })
+    .unwrap();
+    let table = |name: &str| RemoteQuery {
+        table: vec![format!("public.{name}")],
+        ..RemoteQuery::default()
+    };
+    for (name, cap, kind) in [
+        ("late", N, ConnectErrorKind::DataSource),
+        ("many", N - 1, ConnectErrorKind::Limit),
+    ] {
+        let mut s = source(&srv, None);
+        let rows = s.fetch_chunked(&table(name), cap, &mut |_| Ok(())).unwrap_err();
+        let mut s = source(&srv, None);
+        let mut ignore = |_: Handed| Ok(());
+        let mut out = ColumnChunks::new(1 << 20, &mut ignore);
+        let columns = s.fetch_columns(&table(name), cap, &mut out).unwrap_err();
+        assert_eq!(
+            (columns.kind, &columns.message),
+            (rows.kind, &rows.message),
+            "{name}"
+        );
+        assert_eq!(columns.kind, kind, "{name}");
+        assert!(kind != ConnectErrorKind::DataSource || columns.message.contains("`id`"));
+        assert_eq!(s.fetch(&table("many"), N).unwrap().rows.len(), N);
+    }
+    // every row once and in order, up to the chunk refused
+    let mut s = source(&srv, None);
+    let mut next = 0usize;
+    let mut take = |h: Handed| {
+        let Handed::Columns(c) = h else { return Ok(()) };
+        next += c.row_count();
+        if next > CHUNK * 2 {
+            return Err(bicraft_data::connect::ConnectError::new(
+                ConnectErrorKind::Network,
+                "no",
+            ));
+        }
+        Ok(())
+    };
+    let mut out = ColumnChunks::new(1 << 20, &mut take);
+    let refused = s.fetch_columns(&table("many"), N, &mut out).unwrap_err();
+    assert_eq!(refused.message, "no");
+    assert!(out.failed());
+}
+
 /// A value with a zone as the UTC instant it stands for (text answers use the session's time
 /// zone, binary ones UTC).
 fn utc(v: &RemoteValue) -> RemoteValue {
@@ -1230,6 +1330,77 @@ fn utc(v: &RemoteValue) -> RemoteValue {
             RemoteValue::Int(ms)
         }
         other => other.clone(),
+    }
+}
+
+/// No PostgreSQL text holds a NUL character: a comparison with one is the evaluator's, not a
+/// statement the connector cannot write.
+#[test]
+fn a_comparison_with_a_nul_character_is_not_folded() {
+    let args = [Arg::Text("pg.example.com".into()), Arg::Text("sales".into())];
+    let source = connector(USER, PASSWORD)
+        .open("PostgreSQL.Database", &args)
+        .unwrap();
+    let list = |texts: &[&str]| Pred::In {
+        column: "city".into(),
+        values: texts.iter().map(|t| Literal::Text((*t).into())).collect(),
+    };
+    assert!(source.folds_filter(&list(&["Paris", "\\"])));
+    assert!(!source.folds_filter(&Pred::And(vec![list(&["Paris"]), list(&["Paris", "a\0"])])));
+}
+
+/// G482: texts a nondeterministic collation finds equal (`word`, the second column) are told apart:
+/// M groups and filters them itself, a DirectQuery visual under `COLLATE "C"`. A server that
+/// refuses the listing that says so is asked the plain one.
+#[test]
+fn texts_equal_under_their_collation_are_told_apart() {
+    for refused in [false, true] {
+        let srv = fake::start(Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(move |q: &str| match q {
+                s if s == sql::OBJECTS && refused => {
+                    Reply::Error("42883".into(), "function to_jsonb(record) does not exist".into())
+                }
+                s if s == sql::OBJECTS || s == sql::PLAIN_OBJECTS => {
+                    let loose = (s == sql::OBJECTS).then_some("2");
+                    let columns = ["nspname", "relname", "relkind", "loose"].map(|n| (n, oid::TEXT));
+                    Reply::rows(&columns, &[&[Some("public"), Some("words"), Some("r"), loose]])
+                }
+                _ => Reply::rows(&[("id", oid::INT8), ("word", oid::TEXT), ("tag", oid::TEXT)], &[]),
+            }),
+        ))
+        .unwrap();
+        let c = connector(USER, PASSWORD);
+        let sent = |body: &str, stored_text: bool| {
+            let words = format!(
+                "PostgreSQL.Database(\"{}\", \"sales\"){{[Schema=\"public\",Item=\"words\"]}}[Data]",
+                srv.server()
+            );
+            let opts = SourceOptions {
+                stored_text,
+                ..options(&c)
+            };
+            let p = probe(&body.replace('@', &words), &opts).unwrap();
+            (p.folding == Folding::Folded).then(|| p.native.unwrap())
+        };
+        let groups =
+            |key: &str| format!("Table.Group(@, {{\"{key}\"}}, {{{{\"n\", each Table.RowCount(_)}}}})");
+        let filter = "Table.SelectRows(@, each [word] = \"a\")";
+        assert!(sent(&groups("tag"), false).is_some());
+        assert_eq!(sent(&groups("word"), false).is_some(), refused);
+        assert_eq!(sent(filter, false).is_some(), refused);
+        let grouped = sent(&groups("word"), true).unwrap();
+        assert_eq!(
+            grouped.contains("GROUP BY \"word\" COLLATE \"C\""),
+            !refused,
+            "{grouped}"
+        );
+        assert!(
+            sent(filter, true)
+                .unwrap()
+                .contains("\"word\" COLLATE \"C\" = 'a'")
+        );
     }
 }
 
@@ -1316,6 +1487,44 @@ fn real_server_opt_in() {
     open(Some("DROP TABLE public.bicraft_live_types; SELECT 1 AS ok"))
         .fetch(&RemoteQuery::default(), 1)
         .unwrap();
+}
+
+/// G482: random queries over difficult tables give, folded, what they give over the rows imported,
+/// on the server and database of [`real_server_opt_in`], where it makes and drops the tables
+/// `public.bicraft_fold_a`, `_b` and `_c` and the collation `public.bicraft_fold_ci`.
+#[test]
+fn folded_queries_of_a_real_server_are_those_of_its_rows_imported() {
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(server), Some(user), Some(password)) = (
+        var("BICRAFT_POSTGRESQL_TEST_SERVER"),
+        var(bicraft_postgres::USER_ENV),
+        var(bicraft_postgres::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_POSTGRESQL_TEST_SERVER, _USER or _PASSWORD is unset; skipped");
+        return;
+    };
+    let db = var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|| "postgres".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let run = |statement: &str| {
+        let query = Arg::Text(format!("{statement}; SELECT 1 AS ok"));
+        let args = [
+            Arg::Text(server.clone()),
+            Arg::Text(db.clone()),
+            Arg::Record(vec![("Query".into(), query)]),
+        ];
+        let mut source = c.open("PostgreSQL.Database", &args).unwrap();
+        if let Err(e) = source.fetch(&RemoteQuery::default(), 1) {
+            panic!("{statement}: {}", e.message);
+        }
+    };
+    folding::check(&folding::Server {
+        dialect: folding::Dialect::Postgres,
+        options: options(&c),
+        source: format!("PostgreSQL.Database(\"{server}\", \"{db}\")"),
+        table: &|t| format!("Source{{[Schema=\"public\",Item=\"{t}\"]}}[Data]"),
+        name: &|t| format!("public.{t}"),
+        run: &run,
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

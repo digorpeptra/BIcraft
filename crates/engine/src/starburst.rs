@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bicraft_data::{Limits, SourceOptions};
 use bicraft_trino::{Credential, Password, Settings, StarburstConnector, Token};
 use serde_json::{Value, json};
 
@@ -228,13 +227,7 @@ pub(crate) fn navigate(s: &Session, p: &Value, entra: bool) -> Result<Value, Str
             .ok_or("`port` must be a whole number from 1 to 65535")?,
     };
     let catalog = opt_str(p, "catalog")?.map(str::trim).filter(|d| !d.is_empty());
-    let (connectors, _) = crate::refresh::connectors(s, &["starburst".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "starburst")?;
     let navigator = if entra {
         bicraft_data::m::navigate::starburst_aad
     } else {
@@ -243,10 +236,7 @@ pub(crate) fn navigate(s: &Session, p: &Value, entra: bool) -> Result<Value, Str
     let (items, stopped) =
         navigator(&server, port, catalog, &opts).map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     let mut out = json!({
         "kind": if entra { "starburst_entra" } else { "starburst" },
         "server": server,

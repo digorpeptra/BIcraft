@@ -1,0 +1,13 @@
+[
+  {"command": "model.new", "params": {"name": "Shop"}},
+  {"command": "source.navigate", "name": "file", "params": {"path": "orders.csv"}},
+  {"command": "source.load", "params": {"tables": [{"name": "orders", "m": {"$ref": "file.items.0.m"}}], "data_root": {"$ref": "file.data_root"}}},
+  {"command": "measure.add", "params": {"table": "orders", "name": "Sales", "expression": "SUM(orders[Amount])", "format_string": "#,0"}},
+  {"command": "report.new"},
+  {"command": "report.summary", "name": "report"},
+  {"command": "visual.add", "params": {"page": {"$ref": "report.pages.0.name"}, "visual_type": "card", "x": 20, "y": 20, "width": 300, "height": 180, "fields": [{"role": "Values", "field": "[Sales]"}]}},
+  {"command": "visual.add", "params": {"page": {"$ref": "report.pages.0.name"}, "visual_type": "clusteredColumnChart", "x": 340, "y": 20, "width": 920, "height": 680, "fields": [{"role": "Category", "field": "orders[Product]"}, {"role": "Y", "field": "[Sales]"}]}},
+  {"command": "visual.add", "params": {"page": {"$ref": "report.pages.0.name"}, "visual_type": "slicer", "x": 20, "y": 220, "width": 300, "height": 480, "fields": [{"role": "Values", "field": "orders[Store]"}]}},
+  {"command": "file.save_as", "params": {"path": "Shop.pbip"}},
+  {"command": "file.save_as", "params": {"path": "Shop.pbix"}}
+]

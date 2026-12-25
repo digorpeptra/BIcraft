@@ -5,15 +5,17 @@
 // crates/render/src/chart_pack/card.rs.
 "use strict";
 
-import { PAD, dressed, fit, lookOfInput, optBool, optEnum, optionsOf, ownFormat, rowsOf, shownOr, text, textIn } from "./kit";
-import { card, cardOf, mix, textW, widthUnits } from "./runtime/style";
+import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
+import { PAD, dressed, fit, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, ownFormat, rowsOf, shownOr, text, textIn } from "./kit";
+import { accent, card, cardOf, color, mix, textW, widthUnits } from "./runtime/style";
 import { BAR, Drawn, anchored, clear, firstOf, heading, namesIn, optsOf, scrollBar, valueText, whole } from "./parts";
 
 /** Most cards and most fields read. */
-export const MAX_ROWS = 1000;
 export const MAX_FIELDS = 12;
-/** The space between two cards, and between two fields of one. */
+/** The space between two fields of a card, and between two cards by default. */
 const GAP = 8;
+/** An accent bar's width. */
+const BAR_W = 4;
 /** The narrowest card and field drawn, and a card's width once they scroll. */
 const CARD_W = 96;
 const FIELD_W = 72;
@@ -21,16 +23,21 @@ const SCROLLED_W = 160;
 
 /** Lays out `{rows: [[category, value…]…], names, categoryName, formats, options, text, first}` in a `w`×`h` visual. */
 export function layoutCard(input: any, w: number, h: number): Drawn {
-    const out: Drawn = { prims: [], hits: [], scroll: [] };
+    const cuts: Cut[] = [];
+    const out: Drawn = { prims: [], hits: [], scroll: [], cuts };
     const k = lookOfInput(input);
     const o = optionsOf(input);
     const names = namesIn(input, MAX_FIELDS);
     const all = rowsOf(input, MAX_ROWS);
-    if (!(w >= 24 && h >= 24) || names.length === 0) {
+    if (!(w >= 24 && h >= 24)) {
         return out;
     }
     const cats = !!input && typeof input.categoryName === "string" && input.categoryName !== "";
     const rows = cats ? all : all.slice(0, 1);
+    if (rows.length === 0 || names.length === 0) {
+        nothing(cuts, false);
+        return out;
+    }
     const n = cats ? rows.length : rows.length * names.length;
     const nf = cats ? names.length : 1;
     const align = optEnum(o, "cardAlign", ["start", "center", "end"], cats ? "start" : "center");
@@ -41,11 +48,15 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     let labels = optBool(o, "labelShow", true);
     const above = optEnum(o, "labelPosition", ["below", "above"], "below") === "above";
     const ct = optsOf(o, "cardTitle", k.name + 1, k.label);
-    if (n <= 1) {
-        const back = cardOf(k, w, h);
-        if (back) {
-            out.prims.push(back);
-        }
+    // the cards: their colour when set, the space between them and inside them, their accent bar
+    const tint = optColor(o, "cardFill", "");
+    const gap = optNum(o, "cardGap", 0, 40, GAP);
+    const margin = optNum(o, "cardPadding", 0, 60, PAD);
+    const strip = optBool(o, "accentShow", false) ? optColor(o, "accentColor", color(k, 0)) : "";
+    const back = n <= 1 ? cardOf(k, w, h) : null;
+    if (back) {
+        back.fill = tint !== "" ? tint : back.fill;
+        out.prims.push(outlined(back, o, k));
     }
     const top = heading(out, k, o, align, w);
     // the cards' shadow stays inside the visual
@@ -56,21 +67,21 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     const ls = lt.set.size;
     const own = tl.set.size > 0 ? tl.set.size : 0;
     const titleH = cats ? ct.set.size + 6 : 0;
-    const perLine = (cw: number) => Math.min(Math.max(Math.floor((cw - 2 * PAD + GAP) / (FIELD_W + GAP)), 1), nf);
+    const perLine = (cw: number) => Math.min(Math.max(Math.floor((cw - 2 * margin + GAP) / (FIELD_W + GAP)), 1), nf);
     // the least height of a card `cw` wide
     const need = (cw: number) => {
         const lines = Math.ceil(nf / perLine(cw));
-        return 2 * PAD + titleH + lines * ((values ? own || 16 : 0) + (labels ? ls + 4 : 0)) + (lines - 1) * GAP;
+        return 2 * margin + titleH + lines * ((values ? own || 16 : 0) + (labels ? ls + 4 : 0)) + (lines - 1) * GAP;
     };
-    const wide = (c: number, width: number) => (width - GAP * (c - 1)) / c;
-    const most = Math.min(n, Math.max(Math.floor((w + GAP) / (CARD_W + GAP)), 1));
+    const wide = (c: number, width: number) => (width - gap * (c - 1)) / c;
+    const most = Math.min(n, Math.max(Math.floor((w + gap) / (CARD_W + gap)), 1));
     let c = Math.min(whole(o.cardColumns, 50, 0), n);
     if (c === 0) {
         let score = -Infinity;
         for (let i = 1; i <= most; i++) {
             const r = Math.ceil(n / i);
             const cw = wide(i, w);
-            const ch = (room - GAP * (r - 1)) / r;
+            const ch = (room - gap * (r - 1)) / r;
             const v = Math.min(cw, ch * 2);
             if (ch >= need(cw) && v > score) {
                 c = i;
@@ -78,17 +89,17 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
             }
         }
         if (c === 0) {
-            c = n === 1 ? 1 : Math.min(Math.max(Math.floor((w - BAR + GAP) / (SCROLLED_W + GAP)), 1), most);
+            c = n === 1 ? 1 : Math.min(Math.max(Math.floor((w - BAR + gap) / (SCROLLED_W + gap)), 1), most);
         }
     }
     const total = Math.ceil(n / c);
     let cw = wide(c, w);
     let vis = total;
-    if (total > 1 && (room - GAP * (total - 1)) / total < need(cw)) {
+    if (total > 1 && (room - gap * (total - 1)) / total < need(cw)) {
         cw = wide(c, w - BAR);
-        vis = Math.min(Math.max(Math.floor((room + GAP) / (need(cw) + GAP)), 1), total - 1);
+        vis = Math.min(Math.max(Math.floor((room + gap) / (need(cw) + gap)), 1), total - 1);
     }
-    const ch = (room - GAP * (vis - 1)) / vis;
+    const ch = (room - gap * (vis - 1)) / vis;
     if (!(cw >= 8 && ch >= 8)) {
         return out;
     }
@@ -107,8 +118,10 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     // one size for every value: what the cards' height and the longest text leave
     const per = perLine(cw);
     const lines = Math.ceil(nf / per);
-    const pad = ch < 48 ? 3 : PAD;
-    const fw = (cw - 2 * pad - GAP * (per - 1)) / per;
+    const pad = ch < 48 ? Math.min(margin, 3) : margin;
+    // the texts keep clear of the accent bar
+    const side = strip !== "" ? Math.max(pad, BAR_W + 4) : pad;
+    const fw = (cw - side - pad - GAP * (per - 1)) / per;
     const lineH = (ch - 2 * pad - titleH - GAP * (lines - 1)) / lines;
     labels = labels && (!values || lineH >= (own || 10) + ls + 4);
     let vs = own;
@@ -122,29 +135,38 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     const edge = k.night ? mix(k.surface, "#FFFFFF", 0.08) : "#E9E8E3";
     for (let i = 0; i < drawn.length; i++) {
         const d = drawn[i];
-        const ox = (i % c) * (cw + GAP);
-        const oy = top + Math.floor(i / c) * (ch + GAP);
+        const ox = (i % c) * (cw + gap);
+        const oy = top + Math.floor(i / c) * (ch + gap);
         const mark = out.prims.length;
         const more: number[] = [];
         // a line that would leave a card too small for it is not drawn
         const inside = (y: number, size: number) => y + size <= oy + ch + 0.5;
         if (n > 1 && k.card && cw >= 4) {
-            const p = card(k, ox + 1, oy + 1, cw - 2, ch - 2, k.surface, edge);
+            const p = card(k, ox + 1, oy + 1, cw - 2, ch - 2, tint !== "" ? tint : k.surface, edge);
             p.role = "card";
-            out.prims.push(p);
+            out.prims.push(outlined(p, o, k));
         } else {
-            out.prims.push(clear(k, ox, oy, cw, ch));
+            const p = clear(k, ox, oy, cw, ch);
+            if (!back && tint !== "") {
+                p.fill = tint;
+                p.opacity = 1;
+            }
+            out.prims.push(back ? p : outlined(p, o, k));
+        }
+        if (strip !== "") {
+            more.push(out.prims.length);
+            out.prims.push(accent(k, ox + 1, oy + 1, BAR_W, ch - 2, strip));
         }
         let y = oy + Math.max((ch - block) / 2, pad);
-        const name = fit(d.title, ct.set.size, cw - 2 * pad);
+        const name = fit(d.title, ct.set.size, cw - side - pad);
         if (name !== "" && inside(y, ct.set.size)) {
-            const [x, a] = anchored(align, ox + pad, ox + cw - pad);
+            const [x, a] = anchored(align, ox + side, ox + cw - pad);
             more.push(out.prims.length);
             out.prims.push(dressed(textW(x, y + ct.set.size / 2, name, ct.set.size, k.label, a, 0, 600), ct));
         }
         y += titleH;
         for (let f = 0; f < d.fields.length; f++) {
-            const x0 = ox + pad + (f % per) * (fw + GAP);
+            const x0 = ox + side + (f % per) * (fw + GAP);
             const y0 = y + Math.floor(f / per) * (one + GAP);
             const [x, a] = anchored(align, x0, x0 + fw);
             const v = values ? fit(d.texts[f], vs, fw) : "";
@@ -163,7 +185,7 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
         out.hits.push({ row: d.row, prim: mark, with: more, part: "card", field: cats ? -1 : d.fields[0], item: from * c + i });
     }
     if (vis < total) {
-        scrollBar(out, k, { unit: "cards", across: false, first: from * c, shown: vis * c, count: total * c, per: c, step: (ch + GAP) / c, area: [0, top, w, room], bar: [w - BAR, top, BAR, room] });
+        scrollBar(out, k, { unit: "cards", across: false, first: from * c, shown: vis * c, count: total * c, per: c, step: (ch + gap) / c, area: [0, top, w, room], bar: [w - BAR, top, BAR, room] });
     }
     return out;
 }

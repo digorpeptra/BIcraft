@@ -31,7 +31,8 @@ clippy passed with no change to the code (measured, Windows host).
 What the gate leaves out to stay near ten minutes runs nightly (`cargo xtask heavy`,
 `.github/workflows/nightly.yml`). Neither runs `cargo xtask webcheck`, the web viewer's
 screenshot regression check with Craft Anything: a local development aid, run on demand and
-skipped without the tool ([webcheck.md](webcheck.md)). The corpus test (`bicraft-engine`,
+skipped without the tool ([webcheck.md](webcheck.md)), nor `cargo xtask idp-check`, the sign-in against
+real identity providers ([auth.md](auth.md#checked-against-real-providers)). The corpus test (`bicraft-engine`,
 `corpus`) runs in the gate but checks files only when `BICRAFT_CORPUS` names the pinned corpus
 folder; `cargo xtask corpus verify|fetch` checks or downloads it ([corpus.md](corpus.md)).
 
@@ -89,7 +90,7 @@ cargo xtask ci [lint] [test] [webui] [--no-nextest]
 
 | Group | Steps |
 |---|---|
-| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `module-docs`, `temp-dirs`, `assets`, `lang`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
+| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `module-docs`, `temp-dirs`, `messages`, `assets`, `lang`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
 | `test` | the workspace tests except the heavy ones, then the doctests |
 | `webui` | `cargo check` of the browser app for wasm32 (skipped with a note without the target) |
 
@@ -101,7 +102,10 @@ line or no valid `//! Role: <verb> <noun> […] [(<qualifier>)]` line (words fro
 `xtask/vocabulary.toml`, synonyms allowed), unless `xtask/map-undocumented.txt` lists it (the
 modules without one when the step came, 2026-12-03); it also fails on an entry that no longer
 applies, and on an item's `/// Role:` line with a word outside the vocabulary (it names the
-closest allowed word). It reads the source text only (no build). `temp-dirs` fails on a direct call
+closest allowed word). It reads the source text only (no build). `messages`
+fails on an error's text with a run of spaces inside, a value shown as the program writes it (`{x:?}`) or a
+path of the source, and on a message the window translates that the engine no longer writes
+([translating.md](translating.md#the-engines-messages)); `cargo xtask messages --list` prints them all, to be read. `temp-dirs` fails on a direct call
 of `std::env`'s `temp_dir` in any source file: a test or an example takes its folder from
 `testsupport/tempdir.rs` (`TempDir`, or `TempPath` for one file) and the shipped code from
 `bicraft_env::scratch`, whose guards remove it; the few exceptions, each with its reason, are in
@@ -162,6 +166,13 @@ are not compute-bound (`bicraft-ui`, `-cli`, `-mcp`, `-lsp`, `-view`, `-controll
 and so does `bicraft-tsbuild`, whose build is swc's generic code. `bicraft-ui` went from 1 to 0 on
 2026-12-23 ([Timings](#where-the-build-and-test-time-goes-2026-12-23)); a hand-run dev build of the
 app draws its interface more slowly for it (`--release` for a session of real use).
+Thin local LTO is off (`lto = "off"`) and a crate is cut into 8 parts instead of 16
+(`codegen-units = 8`) since 2026-12-23: a third less processor time for the engine's library
+([What the build spends](#what-the-build-spends-2026-12-23)). With incremental builds, which cargo cuts
+into 256 parts, a small edit then compiles a larger part again: set
+`CARGO_PROFILE_DEV_CODEGEN_UNITS=256` to work that way. Procedural macros and `syn` build at
+`opt-level = 0`: only the compiler runs them. The release profiles have their own settings and are
+unchanged.
 Optimising only the compute crates (engine, scan, DAX, codecs) is not enough: the reference
 evaluator's hot code also runs in the model and data crates, and those tests then took over five
 minutes. `opt-level = 2` for the engine as well brought its tests from 100 s to 62 s, for a
@@ -175,6 +186,69 @@ their package overrides, sets `overflow-checks` or `debug-assertions` to anythin
 makes them inherit another profile; a unit test of xtask checks at run time that an overflow
 panics in a test build.
 
+## Tests on a busy machine
+
+The gate shares its machines, so a test must not take a busy machine for a fault (gap G600):
+
+- **Wait for the event**, never for a time: the server's own gauges say that a query runs
+  (`bicraft_concurrent_reads`) or that a call waits (`bicraft_tool_calls_queued`); a file in
+  `.bicraft-tmp` that an upload has arrived. The limit on such a wait only catches a hang: give it a minute.
+- **Move the clock**: what a server closes after a while without use is measured by
+  `HttpConfig::idle_clock` when a test gives one, which moves only when told to.
+- **Nothing of the user's**: `cargo xtask ci` turns off the caches kept from one session to the next
+  (`BICRAFT_TABLE_CACHE`, `BICRAFT_AGG_CACHE`), which a slow load fills; a test run by hand that counts loads
+  names a folder of its own (`Session::set_table_cache`).
+- **A minute for each visual**: a visual evaluated for more than five seconds shows its refusal instead of its
+  data, which a test then compares. `cargo xtask ci` sets `BICRAFT_VISUAL_SECONDS=60`; a run by hand on a busy
+  machine does the same.
+- **One limit per server** in a test of several limits, the others left wide.
+- **A limit on a computation's time** goes through `testsupport/pace.rs`: over its budget, the
+  computation is done again beside a fixed piece of work, which says how many times slower than a quiet machine
+  this one is just then, and the budget is that much longer. The time that follows the square of an
+  input's size is over it all the same (30 times the budget was refused on a machine 33 times slower).
+
+## The engine's work, counted
+
+A machine that builds and tests other things at the same time says nothing true of a query's time, so no
+time is a gate. What the DAX evaluator does for a query does not depend on the machine: the test `work_counts`
+of `bicraft-engine-tests` (`crates/engine/tests/work_counts/`), a part of the ordinary suite, counts it for
+63 questions and compares it with a reviewed file, `counts.txt`.
+
+- **The questions**: the 22 of the engine bench and two more on its sales star, and those of three models drawn from
+  a seed ([benchmarks.md](benchmarks.md#data-nobody-tuned-for-2026-12-23)): a survey with a many-to-many
+  relationship and many blanks, orders with three tables of facts, timesheets with a parent-child table. 200,000 rows each,
+  loaded from CSV files, saved and opened again. Each is asked from cold caches.
+- **The counts**: `scans` started, `passes` over a column, `blocks` of 2,048 rows and `values` read from columns (the
+  scan kernels, `crates/scan/src/count.rs`), `rows` scanned for the evaluator, its `steps`, the rows it took
+  `one_by_one` (`dax.evaluate {detail: true}`: [mcp.md](mcp.md)) and the `bytes` allocated. `fast` or `general` before
+  them says whether a fast path answered or the evaluator row by row (over 512 rows one by one).
+- **Red**: over a tenth more than the file for any count (and over a few blocks, 4,096 rows or 32 KiB, which say
+  nothing), or `general` where the file says `fast`. The message has the question, each count before and after, and the
+  command that accepts them. A question that costs less is only told: accept it too, so that the gain is kept.
+- **Accept**: `cargo xtask work-counts --accept` writes the file; the commit says why a count grew. A new question is
+  its two lines in the file, name and DAX, then that command.
+- **The same everywhere**: the scans run on the thread that asks (`bicraft_scan::set_threads(Some(1))`), so
+  neither the machine's processors nor the other tests change a count. What only happens on several threads is thus not
+  counted: a loop cut into worse parts, a lock waited for.
+- **Nothing in a release**: the kernels count under the feature `count-work` of `bicraft-scan`, which only this
+  package turns on; without it the hooks are empty functions. The evaluator's counts are kept by the query detail, one
+  test of an option when nobody asks for it.
+
+The test takes 3 s on 4 cores and 11 s on one (development build, Linux, 2026-12-24, one run each).
+
+What counts do not see, the same work done by slower code, the processor's instructions show: `cargo xtask work-counts
+--instructions` builds the same test optimised, runs it under valgrind's callgrind and compares each question's
+instructions with `instructions.txt`, with the same tenth. `cargo xtask heavy` ends with it. It takes some six minutes
+beyond the optimised build (Linux, 4 cores, one run). It needs Linux and
+valgrind, and says so and passes without them; the file names the compiler and the processor family it was counted
+with, and instructions of others are not compared: accept it again (`--instructions --accept`) when the
+toolchain of CI moves.
+
+It was seen red on three commits of 2026-12-24 taken back one at a time: 748d80a8 (a grouping through a many-to-many
+relationship is one scan: 1 scan became 18, on 4 questions), 7c7b35bc (one row of a large table is a grouping: 17
+scans became 31) and c2775f18 (a blank in an imported column: 1 scan became 104, and a rank took 32 times the
+steps). The last two no longer revert alone: their condition was put back by hand.
+
 ## The nightly path
 
 ```text
@@ -184,11 +258,17 @@ cargo xtask heavy [--list | --filter-out]
 `cargo xtask heavy` needs cargo-nextest. It runs:
 
 1. **The heavy tests**, left out of the gate (`xtask/src/heavy.rs`, `HEAVY`). A test goes there
-   only when it is a bigger variant of a behaviour that a gate test still covers. One today:
+   only when it is a bigger variant of a behaviour that a gate test still covers. Four today:
    `tests::speed_ui_tests::a_million_row_report_stays_responsive` (`bicraft-ui`), the UI speed
    scenarios over a 1,000,000-row report, about 20 s; the gate runs the same scenarios over
    100,000 rows (`a_large_report_stays_responsive`, about 5 s). Both run alone under nextest
    (`threads-required = "num-cpus"`); [ui-perf.md](ui-perf.md) has their budgets and numbers.
+   The three others open about 500 dialogs, views, panes and menus of the app in the seven languages
+   and the three themes ([design.md](design.md#every-surface)):
+   `tests::every_surface_ui_tests::every_surface_in_every_language_and_theme_in_the_smallest_window`,
+   `tests::every_surface_ui_tests::every_surface_in_every_language_and_theme_in_a_large_window` and
+   `tests::every_surface_ui_tests::every_surface_in_every_language_and_theme_at_150_percent`, three to four
+   minutes each on 4 cores; the gate opens each once, in about 35 s a size.
    Measured on 2026-11-04, only five tests were genuinely heavy: the engine's differential
    tests on 3,000- and 30,000-row models (`storage_tests::storage_engine_matches_the_reference_*`,
    `mem_tests::topn_over_a_grouping_{by_ranges,under_small_caps}_gives_the_same_rows`), over 20
@@ -220,18 +300,31 @@ cargo xtask heavy [--list | --filter-out]
 | `bicraft-bpa` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=60000` (6000) |
 | `bicraft-controller` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=100000` (10000) |
 | `bicraft-data` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=30000` (1500 to 20000) |
-| `bicraft-engine` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=6000` (600 to 3000) |
+| `bicraft-engine-tests` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=6000` (600 to 3000) |
 | `bicraft-locale` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=400000` (40000) |
 | `bicraft-render` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=15000` (3000 and 1500) |
 | `bicraft-scripts` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=300000` (30000) |
 | `bicraft-tsbuild` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=15000` (1500) |
 | `bicraft-web` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=200000` (20000) |
-| `bicraft-engine` | `storage_fuzz::storage_fuzz_matches_the_reference_evaluator`, `aggs_tests::aggregations_fuzz_matches_the_fact` | `BICRAFT_FUZZ_CASES=2400` (240 and 120) |
-| `bicraft-engine` | `same_tests` (every fast path, a saved and reopened model, a visual's rows made every way, a continuous axis' points) | `BICRAFT_FUZZ_CASES=2400` (240, 96, 60 and 48) |
+| `bicraft-engine` | `storage_fuzz::storage_fuzz_matches_the_reference_evaluator`, `aggs_tests::aggregations_fuzz_matches_the_fact`, `percentiles_tests` (percentiles, deviations, sums of doubles and running totals, to the bit) | `BICRAFT_FUZZ_CASES=2400` (240, 120 and 240) |
+| `bicraft-engine` | `same_tests` (every fast path, a saved and reopened model, a visual's rows made every way, a continuous axis' points, DirectQuery over the fake server) | `BICRAFT_FUZZ_CASES=2400` (240, 96, 60, 48 and 72) |
+| `bicraft-engine` | `same_tests::every_fast_path_answers_as_the_general_evaluator` over the seven random models the gate leaves out | `BICRAFT_FUZZ_SEED=1514012673` `BICRAFT_FUZZ_CASES=84` |
+| `bicraft-engine` | `cells_tests::composite_cells_agree_with_the_cells_one_by_one` | `BICRAFT_FUZZ_CASES=800` (160) |
+| `bicraft-engine` | `unseen_tests::unseen_answers_match_the_general_evaluator` and `unseen_blank_members_match_the_rows` (the answers of the [unseen-data bench](benchmarks.md#data-nobody-tuned-for-2026-12-23), never its times) | `BICRAFT_UNSEEN_MODELS=14`, `BICRAFT_UNSEEN_ROWS=2000` (2 models of 300 rows) |
+| `bicraft-engine-tests` | `undo::tests` (random sequences of every command, undone and redone) | `BICRAFT_FUZZ_CASES=1095` (56; 219 give each command that changes the session a sequence) |
 | `bicraft-data` | `m::tests_same` (CSV, Parquet, JSON and Excel files read packed and value by value) | `BICRAFT_FUZZ_CASES=6000` (200, and 150 each for the others) |
-| `bicraft-engine` | `storage_tests::storage_engine_matches_the_reference_*`, `mem_tests::topn_over_a_grouping_*`, `export_data::tests::an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows` | `BICRAFT_RANK_PRODUCTS=1000` (300), `BICRAFT_TOPN_ROWS=30000` (10000), `BICRAFT_EXPORT_ROWS=30000` (6000) |
+| `bicraft-engine-tests` | `merge::pairs` (random pairs of changes to one project, merged both ways round) | `BICRAFT_FUZZ_CASES=1200` (120) |
+| `bicraft-engine` | `rls_large_tests` (readers held to roles on three large models, against the same models without the hidden rows) | `BICRAFT_RLS_ROWS=30000000` (2100000) |
+| `bicraft-engine` | `chains_tests::generated_files_survive_chains_of_conversions` (generated models and reports through every file kind and back, edited in between) | `BICRAFT_GENERATED_CASES=3000` (200) |
+| `bicraft-engine` | `storage_tests::storage_engine_matches_the_reference_*`, `mem_tests::topn_over_a_grouping_*`, `export_data::tests::an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows` | `BICRAFT_RANK_PRODUCTS=1000` (300), `BICRAFT_TOPN_ROWS=30000` (10000), `BICRAFT_EXPORT_ROWS=30000` (3000) |
+| `bicraft-engine-tests` | `schemas_tests` (every file the commands, the formatting catalogue and the templates write, against the published JSON schemas) | `BICRAFT_SCHEMA_RUN=all` (unset: a sample) |
+| `bicraft-engine` | `odd_calendars_tests` (every time function over six models, against rows made from the reference) | `BICRAFT_CALENDARS=all` (unset: one question of five, two of the five ways to answer) |
 | `bicraft-scan` | `kernel_tests::kernel_matches_a_naive_loop_on_random_shapes` | `BICRAFT_KERNEL_CASES=640` (64) |
 | `bicraft-ui` | `speed_ui_tests::random_input_keeps_the_window_responsive` | `BICRAFT_UI_SOAK_ACTIONS=1500` (150) |
+| `bicraft-desktop` | `a_window_open_for_days_holds_no_more_than_on_the_first` (`tests/long_day.rs`: files, edits, a source and a disk that fail, the clock, from a seed) | `BICRAFT_DAY_ROUNDS=60` (6) |
+
+`BICRAFT_FUZZ_SEED=N` runs other cases of each comparison above that draws them (`BICRAFT_UNSEEN_SEED` for
+`unseen_tests`). On 2026-12-24 each ran whole with its default seeds and three others.
 
 `--list` prints both lists; `--filter-out` prints the nextest filter of the gate's tests (every
 test but the heavy ones), which the MSRV job uses. A failing long run prints its seed or saves
@@ -240,7 +333,8 @@ The long runs share the gate's build (`--workspace` with a package filter), so a
 gate only the runs themselves take time: about four minutes on Linux (205 s of tests plus a few
 seconds per run). The ten
 `fuzz_smoke` rows added on 2026-12-23 take about five minutes more, `data` (138 s) and `engine` (72 s) most
-of it (measured on 4 cores shared with two fuzzers).
+of it (measured on 4 cores shared with two fuzzers). `undo::tests` takes about four minutes (256 s on 4
+cores, 2026-12-24), and 12 s in the gate.
 
 3. **The desktop app's screenshot tests** (`gpu-tests`, gap G202 in
    [history/gaps-done.md](history/gaps-done.md)): about 130 tests of `bicraft-desktop` that draw
@@ -270,31 +364,40 @@ demand (Actions > Nightly > Run workflow).
 
 ## The browser tests
 
-`apps/bicraft-cli/tests/browser_control.rs` runs the browser app in a real headless browser, with no
-display, GPU, driver or Node: `bicraft-cli view` and `bicraft-cli serve` driven through the UI control
-channel, and a report framed by a page of another origin that renews its token
-([embedding.md](embedding.md#renewal-in-the-frame)). The tests of `browser_control/embedding.rs` try an
-embedded report whole, from the guide's own page (Chromium only: they read the frame and press keys
-through its DevTools protocol). All are ignored by default, because they need
-a `bicraft-cli` built with the app embedded and a browser:
+`apps/bicraft-cli/tests/browser_control.rs` runs the browser app in real browsers, Chromium, Firefox and
+WebKit, with no GPU and no Node, and no display but for WebKit: `bicraft-cli view` and `bicraft-cli serve` driven
+through the UI control channel; real key presses and the page's elements ([webui.md](webui.md#screen-readers)); the
+keys a browser has a use for too; the clipboard both ways; a report framed by a page of another origin that renews
+its token ([embedding.md](embedding.md#renewal-in-the-frame)), and an embedded report whole, from the guide's own
+page (`browser_control/embedding.rs`); two editors and five readers of one report for a day, each in a browser of
+their own behind a proxy that signs them in and can lose the network (`browser_control/editors.rs`;
+`BICRAFT_EDITOR_ROUNDS`, 150 by default); one page left open for days, its files opened, edited and closed, its
+network cut (`browser_control/day.rs`; `BICRAFT_DAY_ROUNDS`, 6 by default). Each test is there once per browser (`chromium::…`, `firefox::…`,
+`webkit::…`). All are ignored by default, because they need a `bicraft-cli` built with the app embedded and the
+browsers:
 
 ```sh
 cargo install wasm-bindgen-cli --version <the one in Cargo.lock> --locked --root "$TOOLS"
 BICRAFT_WEBUI_TOOLS="$TOOLS" cargo xtask webui              # <target>/webui
 export BICRAFT_WEBUI_DIR="$PWD/target/webui"                # embedded at build time (absolute)
-export BICRAFT_CHROMIUM=/usr/bin/google-chrome              # or BICRAFT_FIREFOX=/usr/bin/firefox
-export BICRAFT_BROWSER_REQUIRED=1                           # a missing part fails, never skips
-cargo test -p bicraft-cli --test browser_control -- --ignored --test-threads 1
+export BICRAFT_CHROMIUM=/usr/bin/google-chrome
+export BICRAFT_FIREFOX=/usr/bin/firefox BICRAFT_GECKODRIVER=/usr/bin/geckodriver
+export BICRAFT_WEBKIT_DRIVER=/usr/bin/WebKitWebDriver       # needs a display: xvfb-run -a before cargo
+export BICRAFT_BROWSER_REQUIRED=chromium,firefox            # a missing one fails, never skips (1: all three)
+cargo test -p bicraft-cli --test browser_control -- --ignored --test-threads 1 [firefox::]
 ```
 
-Three more press real keys and read the page's elements through Chromium's DevTools
-(`apps/bicraft-cli/tests/devtools/mod.rs`, on a loopback port the browser chooses), so they need `BICRAFT_CHROMIUM`:
-Shift+F10 opens a visual's menu twenty times out of twenty, the page's live region says what the focus reached, and the
-full app's panes are headings, lists and buttons ([webui.md](webui.md#screen-readers)).
+A test whose browser is not named by its variable prints a note and passes. Chromium is driven through its
+DevTools protocol (`browser_control/cdp.rs`), the others through WebDriver (`browser_control/webdriver.rs`), which
+`geckodriver`, WebKitGTK's `WebKitWebDriver` (Ubuntu's package `webkit2gtk-driver`) and macOS's `safaridriver`
+answer. Firefox without `geckodriver` runs the three tests of the control channel alone. The builds of Firefox and
+WebKit that Playwright distributes speak protocols of their own, not WebDriver: use the browsers' releases.
 
 Chromium draws WebGL on the CPU (`--use-angle=swiftshader`) and runs without its sandbox, which a
-container does not allow. `BICRAFT_BROWSER_SHOTS=<DIR>` keeps the screenshots. Measured on 2026-12-23
-on 4 cores (Linux): the bundle 8 min, `bicraft-cli` with it 5 min, the three tests 14 s in Chromium 159; the seven of the embedding 3 min, half of it one token's life.
+container does not allow. `BICRAFT_BROWSER_SHOTS=<DIR>` keeps the screenshots. Measured on 2026-12-24 on 4 cores
+(Linux): the bundle 7 min the first time and 4 to 5 min after, the fifteen tests about 4 min a browser, the three
+browsers side by side (Chromium 159, Firefox 162.0, WebKitGTK 2.52.6), of which one token's life is more than 2 min; the two
+editors' day, added since, 1 min 40 s in Chromium.
 
 No workflow runs them yet: the bundle is a release build of the app, which the `webui` job's check
 does not make, so a job of its own, after `webui` and on pushes to main or nightly, suits them better
@@ -367,6 +470,43 @@ and the `plan-check` workflow runs it on pull requests and pushes. It checks tha
 - when `docs/gaps.md` differs from the merge base with `main` (or with `--base REF`),
   `docs/history/roadmap-log.md` has a new top line dated today (UTC) or later, or no earlier
   than the last commit's day when the check reruns on an older commit.
+
+## The documented commands
+
+```text
+cargo xtask doc-commands [--bin PATH] [--only TEXT] [--list]
+```
+
+Not part of the gate: about half a minute with a debug `bicraft-cli` already built (measured
+2026-12-23, 4 cores, Linux). It needs `git`, no network and no server, and reads the README, `docs/` (without the gaps
+and the history) and `skills/`:
+
+- each `bicraft-cli` line of a fenced block, and each JSON block that calls a command
+  (`{"command", "params"}` or `{"commands": […]}`), is **run** on small synthetic files in a temporary
+  folder (`xtask/src/doc_commands/fixture.rs`: `Sales.pbip`, `old.pbix`, `model.bim`, a git
+  repository…), the examples of one document one after another. An output shown under
+  `$ bicraft-cli …` is compared by its member names, or by the first word of its lines;
+- a form (`[--open]`, `PATH`, `…`), a command in the text and `command {parameters}` are **checked**:
+  the subcommand, each option and each parameter must be one the program accepts;
+- the same for `bicraft-cli help` and for each command's own documentation (`bicraft-cli describe`),
+  which must also name every parameter accepted;
+- every command must be explained in some document.
+
+The pages of the [user guide](guide/README.md) work on their own files, `docs/guide/data/`, copied beside the
+fixture's. A name a page has in bold is a button, a tab, a pane or a field: each must be a phrase of the
+interface (`crates/ui/lang/template.json`), so a page fails when its button is renamed. Names of the data go in code
+spans.
+
+What a document may say, unseen by its readers:
+
+- an example that needs more than files says so in the fence's info string, which GitHub does not
+  show: ` ```sh needs-server `, `needs-database` or `needs-app`. Its commands and options are
+  still checked, it is not run, and the last line counts them;
+- `<!-- output of: bicraft-cli … -->` on the line before a block says which command prints it.
+
+A new example should use the files of the fixture, or add its own there. `KNOWN`
+(`xtask/src/doc_commands/mod.rs`) holds the defects of the program it found, each in a gap; an entry
+fails once it no longer applies.
 
 ## Assets and dependencies
 
@@ -469,8 +609,7 @@ include the wait for the cores it shares.
 - **Tests on less data.** The table below; each keeps its full size in the
   [nightly path](#the-nightly-path).
 - **Tried without gain.** `codegen-units` 6 and 64 for `bicraft-data` (60 and 53 s against 52).
-- **What is left** is the size of the crates: `bicraft-engine`'s generated code (5.9 million lines of LLVM IR) is
-  spread over 150,000 functions, the largest group (`Vec` built from iterators) 3 % of it.
+- **What is left** is the size of the crates ([below](#what-the-build-spends-2026-12-23)).
 
 | Test (in the gate's run, other tests beside it) | Before | After |
 |---|---|---|
@@ -480,7 +619,252 @@ include the wait for the cores it shares.
 | `storage_engine_matches_the_reference_evaluator` | 66 s | 6 s (alone) |
 | `storage_engine_matches_the_reference_on_dirty_data` | 65 s | 6 s (alone) |
 | `storage_engine_matches_the_reference_on_sorted_runs` | 65 s | 6 s (alone) |
-| `every_command_survives_empty_and_hostile_params` (four threads) | 70 s | unchanged (54 to 78 s) |
+| `every_command_survives_empty_and_hostile_params` (four threads) | 70 s | [below](#shorter-tests-2026-12-23) |
+
+### What the build spends (2026-12-23)
+
+Measured on the same kind of machine (4 virtual cores, 16 GB, Linux) with the pinned Rust 1.99.1,
+`CARGO_INCREMENTAL=0` and no debug info: `cargo build --tests -p bicraft-engine -p bicraft-data`.
+
+| | Time | Processor time |
+|---|---|---|
+| Nothing built yet, before | 17:00 (a small build beside it for 8 minutes) | 54:08 |
+| no thin local LTO | 13:52 | 45:42 |
+| and 8 parts a crate, macros unoptimised, six engine test binaries | 9:48 | 35:31 |
+| and dependencies in one part: what is kept | **8:58** | **32:54** |
+| Dependencies built, every BIcraft crate below the engine changed, before | 10:22 | 38:54 |
+| the same, after | **6:29** | **24:31** |
+
+The library of the engine alone (its `rustc` run again with other settings, nothing else running):
+
+| | Time | Processor time |
+|---|---|---|
+| before (16 parts, thin local LTO) | 186 s | 454 s |
+| no thin local LTO | 172 s | 375 s |
+| and 8 parts | 120 to 134 s | 284 to 313 s |
+
+- **Where a compilation goes** (`-Ztime-passes`, before). Reading, types and borrows take 50 s of the engine's
+  library on one thread, the metadata and the inlining it holds 20 s, listing the functions to generate 16 s.
+  LLVM takes the rest: 40 s of optimisation on four threads, then nearly a minute of thin local LTO, which
+  optimises each part again with the others in sight.
+- **The tests pay a little of it back.** Without local LTO, the 1,333 tests inside the engine took 797 s of
+  processor time instead of 729, the 608 of `bicraft-data` 76 instead of 78. Dependencies built in one part,
+  where the compiler sees the whole crate at once, make up for part of it. Eight parts a crate and one for a
+  dependency also generate fewer copies of the same function, hence the shorter build.
+- **What the generated code is made of** (`cargo llvm-lines`): 5.7 million lines of LLVM IR for the engine's
+  library, in 159,000 functions. No function is over 7,515 lines (`theme::fluent2::doc`, 0.1 %); 40 % are the
+  crate's own, 48 % the iterators, options and vectors of the standard library made for its types: `Vec` from
+  an iterator 3.3 % in 2,165 copies, `drop` 2.4 % in 15,041, the stable sorts about 4 % in 143. Nothing left
+  there is worth a change of its own.
+- **Dependencies' features** were read one by one (`cargo tree -e features`): none unused that costs a build.
+- **Procedural macros** were built at `opt-level = 2` as any dependency (`[profile.dev.package."*"]` wins over
+  `build-override`): 358 s of the units' times in one build. The seventeen longest, `syn` included, are at 0.
+- **One link less each.** An engine test binary holds the whole engine, 130 MB, and links in 2 to 4 s on Linux
+  with `lld` (longer with Windows' linker, not measured). There were twelve, six remain, and `cargo xtask ci`
+  no longer builds the nine examples of the workspace (`--lib --bins --tests`): clippy checks that they
+  compile.
+
+### Shorter tests (2026-12-23)
+
+Same machine, one nextest run of the two crates before and one after, the tests beside each other unless said.
+Every earlier test is still there, and what the gate no longer runs of three of them the nightly run does.
+
+| Test | Before | After |
+|---|---|---|
+| all tests of `bicraft-engine` and `bicraft-data` (3,169, then 3,174) | 454 s | **273 s** |
+| the same, processor time | 25:26 | **13:56** |
+| `every_command_survives_empty_and_hostile_params` | 71 s | 28 s |
+| the same, alone, four threads | 43 to 56 s | **17 to 19 s** |
+| `every_fast_path_answers_as_the_general_evaluator` | 149 s | 10 s |
+| `an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows` (3,000 rows instead of 6,000) | 43 s | 18 s |
+| `no_template_example_or_recipe_is_flagged` | 41 s | 12 s |
+| `composite_cells_agree_with_the_cells_one_by_one` (160 queries instead of 260) | 33 s | 4 s |
+| `*_measures_of_two_facts_*`, two connectors | 24 s each | 6 s |
+| `*_measures_made_of_several_aggregates_*`, five connectors | 12 to 13 s each | 4 s |
+| the four tests that build every visual of BIcraft | 5 to 12 s each | 1 to 3 s |
+
+- **The hostile parameters.** The same 367 commands, the same values, the same check after each command. Its
+  cost was in what the successful runs do. The sample's pages are 240 × 180 instead of 1280 × 720 (a PDF, a
+  print and a picture cost by the pixel); only the commands that may touch files get a copy of the sample's
+  folder, and the test checks that the shared one is left as it was; `template.new` stops at its first success
+  but in the empty session, since every session then holds the same new document; the parameters are written
+  out for a failure only. The rest is the engine's:
+  - the steps of an atomic batch no longer compare and copy the model and the report one by one
+    (`history.rs`): `template.new` takes 580 million instructions instead of 921;
+  - a visual's catalogue of phrases is found in one reading of its sources (`visual_runtime.rs`): 93 % of the
+    4,371 million instructions of one export;
+  - `objects.import`, `model.unused` and `model.remove_unused` read their lists before the files and the
+    analysis; a command is found by its name in a table; an entered table is compressed at level 6 instead of
+    9 (a third of the time, 3 % larger).
+- **One snapshot for all.** `compare_paths` (the DirectQuery tests) took a snapshot of the whole page for each
+  visual it compared, 42 visuals in one test: one snapshot holds them all.
+- **The longest first.** Nextest starts the tests that take 20 to 40 s before the others (`priority` in
+  `.config/nextest.toml`): the report templates' came last, in the order of the names, one core busy and the
+  others idle.
+- **One model of twenty.** In `every_fast_path_answers_as_the_general_evaluator`, the queries over one random
+  model, the seventh, took 85 of the 128 s the test took alone. The gate starts at the model after it, still
+  240 queries; the nightly run has the first seven.
+
+### Tests under load, and shorter (2026-12-24)
+
+Gap G600. The same machine (4 cores, 16 GB, Linux), Rust 1.97; each binary run by itself with four test threads,
+nothing else running, once before and once after.
+
+| Test | Before | After |
+|---|---|---|
+| the 1,251 tests of `bicraft-ui` in the gate, times added up | 647 s | **505 s** |
+| the same, wall time | 162 s | 127 s |
+| `every_surface_is_readable_and_reached_in_a_large_window` | 37 s | 19 s |
+| `every_surface_is_readable_and_reached_in_the_smallest_window` | 36 s | 18 s |
+| `every_dialog_works_from_the_keyboard` | 33 s | 29 s |
+| `every_dialog_ends_in_the_footer` | 29 s | 28 s |
+| the 85 tests of `http_viewer.rs`, wall time | 52 s | 43 s |
+| `both_ways_role_over_a_pbix` | 27 s (26.4 alone) | 17 s (11.8 alone) |
+| the seven other `*_role_over_*` | 17 to 19 s | 16 to 17 s |
+| `odata_nested_expand_reads_every_level_inline` with the 31 others of `http_server.rs` (four test threads) | 16 s | 2.2 s |
+| `a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives` (alone) | 20.9 s | 17.5 s |
+| `a_record_that_dribbles_in_ends_at_the_deadline` | 10 s | about 2 s, the deadline it sets |
+
+- **Every frame of every UI test is read** for controls without a name or a reason (`tests/named.rs`,
+  `tests/greyed.rs`): they now look inside the open dialogs only, and list a frame's nodes only when something
+  has to be looked up. The surfaces are looked at in several languages at a time.
+- **Two worlds at a time.** The tests of what a reader under a role may see ask two servers the same questions,
+  side by side now; and the engine no longer folds a subtotal from a grouping with far more places than
+  the table has rows.
+- **Not shorter.** The calendars, the random comparisons and the exports past the caps spend their time in the reference
+  evaluator, which is what they compare with.
+
+### The release binaries (2026-12-23)
+
+The release profiles are unchanged. `bicraft-cli` built before and after the changes to the engine, run in turn
+on the same machine:
+
+| | Runs of each | Before | After |
+|---|---|---|---|
+| edit loop ×100, one `bicraft-cli run` batch (300 commands) | 3 × 3 | 5.9 s | 5.6 s |
+| 100 tool calls on the 10-page project, over MCP | 60 | 94 ms | 95 ms |
+| one edit of that project in its own process (`measure.add`, `file.save`, `report.validate`) | 120 | 155 ms | 154 ms |
+| `measure.add` and save, a PBIX with 8 MB of storage | 50 | 291 ms | 292 ms |
+| 200 `measure.add` in one batch, a model of 1,000 measures | 12 | 166 ms | **85 ms** |
+| `visual.export_bicraft_visual`, one visual, then the seventeen (same bytes) | 7 | 172 ms, 2.8 s | **85 ms, 1.3 s** |
+| `template.new`, the retail template | 7 | 324 ms | 312 ms |
+
+The first two are cases of [benchmarks.md](benchmarks.md). The sixteen command-line cases of `cargo xtask bench`
+ran three times each: the small differences they showed were gone over 50 to 200 runs in turn.
+
+### The next Rust (2026-12-24)
+
+The gate's steps ran one by one with the pinned Rust 1.99.1 and with 1.100.1, the latest stable (4 cores, 16 GB, Linux,
+`CARGO_INCREMENTAL=0`, no debug info, the two builds side by side with two jobs each).
+
+| | 1.99.1 | 1.100.1 |
+|---|---|---|
+| format, clippy (`--workspace --all-targets --all-features`) | pass | pass, after one line |
+| the same clippy for `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, the browser app's check for wasm32 | pass | pass |
+| the workspace's tests, built from nothing | 31:41 (60:24 of processor time) | 32:14 (61:33) |
+| the gate's 8,688 tests | 15:43, one failed (a golden file, since corrected) | 16:37, all pass |
+| doctests, fuzz targets | pass | pass |
+
+- **New in 1.100.1.** clippy reads `#[cfg(test)] if … { return false } true` as a needless `bool`
+  (`preview_columns.rs`), and cargo names the dependencies a crate does not use, for each target: `thiserror` in
+  `bicraft-view`, `bicraft-env` in `bicraft-auth` on Windows. Two it does not name were found by reading the sources,
+  in `bicraft-salesforce` and `bicraft-rdl`.
+- **From Linux, the targets of the other systems** need no compiler of theirs: `CC_<target>`, `CXX_<target>` and `AR_<target>` name a script that
+  writes empty files, as for [macOS](#macos), Windows included.
+- **`Cargo.lock`.** `ahash` 0.8.17 removes four crates (`getrandom` 0.3, `r-efi` 5, `wasip2`, `wit-bindgen`). It is the
+  only update that removes a second version of a crate that is built and brings no other: a whole `cargo update` adds more than it removes.
+- **Where the longest crates' time goes** (`rustc -Zself-profile`, each library alone, profile dev, times of all threads added up):
+
+| | `bicraft-engine` | `bicraft-data` | `bicraft-render` |
+|---|---|---|---|
+| LLVM: optimisation, then machine code | 167 s + 149 s | 56 s + 44 s | 47 s + 38 s |
+| types and borrows | 31 s | 8 s | 5 s |
+| the function that takes longest there | 0.4 s (`commands::COMMANDS`) | 0.1 s | 0.1 s |
+
+  Nothing in our code is slow to compile by itself: the time follows the amount of code, spread evenly over the eight parts of
+  each crate. No change came of it.
+
+### Fewer test binaries (2026-12-24)
+
+Gap G666. A file of `tests/` is a binary of its own unless `Cargo.toml` says otherwise, and each links the crate and all
+below it: 157 MB for each of the sixteen of `bicraft-mcp`. `bicraft-mcp`, `bicraft-cli` and `bicraft-webdata` had
+forty-two, ten remain: the files are modules of `tests/it/main.rs`, and a test's name starts with its file's
+(`http_tls::…`; run one file with `cargo test -p bicraft-mcp --test it http_tls`).
+
+- A file that changes something of the whole process stays a binary of its own, since `cargo test` runs a binary's
+  tests in one process: `http_weeks` and `http_policy_years` move the clock, `http_attack` and `http_docviews` set the memory
+  limit. So do `fuzz_smoke`, a name the nightly run looks for, and `browser_control`, which the guides name.
+- A test that runs itself again in a child process names itself with `module_path!()`: a name written out matches
+  nothing once its file is a module, and a run of no test passes. `http_reach.rs` also checks that one test passed.
+- Helpers of `testsupport/` are mounted once, in `main.rs`; clippy refuses a file mounted twice in one binary.
+- `every_test_file_is_in_a_binary` (`testsupport/binaries.rs`) fails for a file no binary holds.
+
+### The engine's tests, a package of their own (2026-12-24)
+
+Gap G666. A profile gives one optimisation level to a whole package. The engine needs one, its tests' own code does
+not, and `rustc` spent three times as long on it: hence `bicraft-engine-tests`, at `opt-level = 0`
+([Where engine tests go](#where-engine-tests-go)).
+
+The integration tests of the four crates compiled again after a touch, everything below them built (4 cores, 16 GB,
+Linux, Rust 1.97, no debug info), old tree and new in turn, three times:
+
+| | Before | After |
+|---|---|---|
+| the engine's six binaries, and the 42, then 10, of the server, the command line and the web connectors: wall time | 61, 53, 51 s | **25, 20, 24 s** |
+| the same, processor time | 210, 182, 179 s | **74, 67, 76 s** |
+| `model` alone, its `rustc` run again: processor time | 46 s | **15 s** |
+| `report` alone | 73 s | **20 s** |
+| the 628 tests of `model`, run in one process: processor time | 102 s | 109 s |
+
+Both trees compile the same libraries. Built from nothing, the seven crates took 543 and 493 s before (35 and 31 min of
+processor time) and 548 s after (34): two runs of one tree differ by more than the two minutes of processor time won,
+so the gain shows only where the tests are what is compiled.
+
+- **It works above the engine only.** At `opt-level` 0 and 1 a crate uses the copies of generic code (`Vec`, `HashMap`
+  and the like) that the crates below it already hold instead of making its own. The twenty-seven connector crates
+  build in 67 to 72 s of processor time at 0 instead of 232 to 237, and their own 805 tests take 10 s more, but the engine then
+  ran the connectors' unoptimised copies in its own loops: its storage tests went from 6 s to between 17 and 24. So a crate
+  below the engine stays at 1.
+- **Tried without gain.** The dependencies at 1 instead of 2, so that the crates above use their generic code: 542 s from nothing
+  instead of 548, the same 34 min of processor time, and a storage test of 5.4 s takes 7.7.
+
+### Shorter tests, again (2026-12-24)
+
+Gap G666. No test was removed, ignored, moved to the nightly run or given fewer cases.
+
+Each test alone, old tree and new in turn, three times, the median; processor time in brackets. The totals of whole runs
+an hour apart say nothing here: the seven crates' tests took 641 s before (one run, one test killed at its limit), 563 and
+649 s after, and the engine's unchanged tests, added up, 568, 671 and 745 s, on a machine shared with others; run in turn, they take the same time
+in both trees.
+
+| Test | Before | After |
+|---|---|---|
+| `measures_in_one_context_nest_a_thousand_deep` (once) | killed at 300 s | **2 s** |
+| `a_project_every_day_with_years_then_months` | 32 s (32) | **19 s** (18) |
+| `three_years_of_refreshes_follow_the_policy` | 29 s (45) | **21 s** (35) |
+| `both_ways_role_over_a_pbix`, one of the eight `*_role_over_*` | 9.5 s (12.9) | **5.8 s** (9.2) |
+| `a_source_that_never_answers_holds_nothing` | 12.5 s (0.1) | **4.2 s** (0.1) |
+| `a_saved_and_reopened_model_answers_as_before` | 34 s (34) | **28 s** (29) |
+| `the_first_rows_are_those_of_the_whole_evaluation` (`bicraft-data`) | 11.1 s (19.8) | **8.8 s** (13.0) |
+| `the_reading_direction_turns_the_hit_zones` | 11.3 s (11.3) | **8.9 s** (8.9) |
+| `plain_tcp_fingerprints_and_host_lists` (`bicraft-exasol`) | 15 s, waiting | about 2 s, the time it sets |
+| `readers_read_the_rows_of_their_own_view`, one of the tests that start a server | 0.19 s | **0.09 s** |
+| `show_panes_toggles_the_five_panes`, one of the tests that open the app | 0.24 s | 0.22 s |
+| `every_command_survives_empty_and_hostile_params`, `every_template_replays_validates_and_saves_in_both_languages`, `edges_of_groupings_give_the_general_answer` | 32, 21, 19 s | the same |
+
+- **Paths, not measures.** `Engine::empty` (`preview_eval_held.rs`), which tells whether a value is blank where its tables
+  have no row, followed a measure once for each path to it. Measures that each read the two before them have as many paths as
+  the Fibonacci numbers: `measures_in_one_context_nest_a_thousand_deep` was killed after five minutes, one
+  core busy to the end of the run.
+- **Once for all.** Each interpreter of M made the table of the library's functions again, one interpreter for each thread of
+  a step evaluated by blocks; a visual's type was looked up in a copy of the 1.3 MB theme schema, text by text;
+  `EARLIER` wrote the label of its error message for every row. Users gain what the tests do.
+- **A server stops at once.** Its threads that look at something now and then slept to the end of their wait, 0.1 to
+  0.2 s, before the server could be dropped: they are parked, and `Drop` wakes them.
+- **In the tests themselves.** The reference of the refresh policies wrote two names to compare two days, and found the period
+  of each day of the archive instead of each period; the numbers of an answer were looked for at each of its
+  characters; hit zones were read from a page also compressed as a PNG; three sources that never answer are asked side by
+  side; a connection that fails by waiting has two seconds instead of fifteen.
 
 ### The engine's critical path
 
@@ -540,17 +924,25 @@ it drives the engine only through its public API (`Session::execute`, the public
 
 | Binary | Area |
 |---|---|
-| `tests/model/` | model edits, history, import, model readers and properties, partitions, perspectives, translations, Power Query, data sources, storage statistics, DAX queries |
+| `tests/model/` | model edits, history, import, model readers and properties, partitions, perspectives, translations, Power Query, data sources, storage statistics, DAX queries; the calendar's golden answers and timings (`calendar_golden.rs`, `calendar_bench.rs`) |
 | `tests/report/` | report commands, checks and repairs, bound values, usage, themes, interactions, filters, the snapshot |
-| `tests/files/` | saving, converting, diffing, new packages, the PBIP data cache, opening in Desktop, auto-recovery |
-| `tests/commands/` | the command table, its UI placement, the server-mode roles |
-| `tests/<name>.rs` | a test that needs a process of its own (`hostile_params.rs` installs a panic hook) or local data (`real_reports.rs`) |
+| `tests/files/` | saving, converting, diffing, new packages, the PBIP data cache, opening in Desktop, auto-recovery; the pinned corpus, the layout oracle and real reports (`corpus.rs`, `layout_oracle.rs`, `real_reports.rs`) |
+| `tests/commands/` | the command table, its UI placement, the server-mode roles; the process's clock (`local_clock.rs`) |
+| `tests/hostile_params.rs`, `tests/fuzz_smoke.rs` | a process of its own (a panic hook), a name the nightly run looks for |
+
+The package `bicraft-engine-tests` holds these files (`crates/engine-tests/Cargo.toml` names the seven binaries;
+the files stay in `crates/engine/tests/`): `cargo test -p bicraft-engine` runs the tests inside the crate only,
+`cargo test -p bicraft-engine-tests` these. The six small files beside
+the folders are modules of a binary (`#[path = "../corpus.rs"] mod corpus;`), run as
+`cargo test -p bicraft-engine-tests --test files corpus`. A new file of `tests/` that no binary holds
+fails `every_test_file_is_in_a_binary`.
 
 Each binary's `main.rs` mounts the files under the module path they had inside the crate
 (`#[path = "."] mod snapshot { #[path = "snapshot_tests.rs"] mod tests; }`; the `#[path = "."]`
 keeps the files next to `main.rs`, as a path through a missing directory does not resolve on
 Linux), so a test keeps its name when it moves, and the nextest filters (`.config/nextest.toml`,
-`xtask/src/heavy.rs`) match by name within `package(bicraft-engine)` whatever the binary. Add a
+`xtask/src/heavy.rs`) match by name within `package(bicraft-engine-tests)` whatever the binary. A test names the
+engine's folder `crate::ENGINE`, not `CARGO_MANIFEST_DIR`, which is the package's. Add a
 file to an existing binary rather than a new binary: each binary links the library again.
 Helpers stay in each file; `testsupport/tempdir.rs` is shared through `#[path]`.
 

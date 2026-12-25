@@ -49,7 +49,9 @@ pub struct Extract {
 
 /// Tables of pairs that are not phrases of the interface, by file and constant.
 const NOT_PHRASES: &[(&str, &str)] = &[
+    ("engine_words.rs", "ANSWERED"),
     ("control.rs", "METHODS"),
+    ("get_data.rs", "ENCODINGS"),
     ("registry.rs", "BROWSER_CHORDS"),
     ("remote.rs", "COMMAND_HEADERS"),
 ];

@@ -5,12 +5,18 @@ use std::collections::HashMap;
 use super::{EncodeOptions, EncodingRequest, ValueParams};
 use crate::coded::CodedColumn;
 use crate::column::{CellValue, EncodingKind, LogicalType, StorageType};
-use crate::dictionary::DictionaryValues;
 use crate::idf::{FIRST_DATA_ID, NULL_DATA_ID};
 use crate::{Error, FileKind};
 
+/// The entries of a dictionary in id order, its texts those of the column or of the seed.
+pub(super) enum Entries<'a> {
+    Long(Vec<i64>),
+    Real(Vec<f64>),
+    Text(Vec<&'a str>),
+}
+
 /// A column after id assignment.
-pub(super) struct Assigned {
+pub(super) struct Assigned<'a> {
     /// The data id of each distinct value, by its code ([`CodedColumn::codes`]).
     pub by_code: Vec<u32>,
     /// Value encoding: the distinct ids of the non-blank values, ascending.
@@ -22,7 +28,7 @@ pub(super) struct Assigned {
     /// Distinct non-blank values present in the rows.
     pub distinct: u64,
     /// Hash encoding: the dictionary in id order (index `i` = id `i + 3`).
-    pub dictionary: Option<DictionaryValues>,
+    pub dictionary: Option<Entries<'a>>,
 }
 
 /// A value in its physical (storage) form.
@@ -97,7 +103,7 @@ fn physical_of<'a>(
 /// The distinct non-blank ids among `ids`, ascending.
 fn sorted_distinct(ids: &[u32]) -> Vec<u32> {
     let mut sorted: Vec<u32> = ids.iter().copied().filter(|&i| i != NULL_DATA_ID).collect();
-    sorted.sort_unstable();
+    crate::system::sorting::sort_on_threads(&mut sorted);
     sorted.dedup();
     sorted
 }
@@ -115,11 +121,11 @@ fn variant_name(v: &CellValue) -> &'static str {
 }
 
 /// Assigns data ids according to the options.
-pub(super) fn assign(
-    values: &CodedColumn,
+pub(super) fn assign<'a>(
+    values: &'a CodedColumn,
     logical: LogicalType,
-    options: &EncodeOptions,
-) -> Result<Assigned, Error> {
+    options: &'a EncodeOptions,
+) -> Result<Assigned<'a>, Error> {
     let storage = storage_of(logical)?;
     let numeric_long = matches!(logical, LogicalType::Int64 | LogicalType::Decimal);
     match options.encoding {
@@ -135,8 +141,14 @@ pub(super) fn assign(
             assigned.ok_or_else(|| Error::LimitExceeded("value-encoded ids do not fit in 32 bits".into()))
         }
         EncodingRequest::Auto => {
+            // the ids of a relationship's many side number an index as long as the largest of them
+            let near = |a: &Assigned<'_>| {
+                let last = a.sorted.last().copied().unwrap_or(NULL_DATA_ID);
+                !options.indexes_ids || !super::far_apart(last, a.distinct)
+            };
             if logical == LogicalType::Decimal
                 && let Some(a) = value(values, logical, None)?
+                && near(&a)
             {
                 return Ok(a);
             }
@@ -149,6 +161,7 @@ pub(super) fn assign(
                 && a.distinct > 0
                 && (values.len() as u64) <= a.distinct.saturating_mul(INT64_VALUE_ROWS_PER_VALUE)
                 && a.sorted.last().is_none_or(|&id| id < 1 << 31)
+                && near(&a)
             {
                 return Ok(a);
             }
@@ -215,12 +228,17 @@ impl<'a> HashBuilder<'a> {
     }
 }
 
-fn hash(
-    values: &CodedColumn,
+fn hash<'a>(
+    values: &'a CodedColumn,
     logical: LogicalType,
     storage: StorageType,
-    options: &EncodeOptions,
-) -> Result<Assigned, Error> {
+    options: &'a EncodeOptions,
+) -> Result<Assigned<'a>, Error> {
+    if options.dictionary_seed.is_empty()
+        && let Some(assigned) = hash_as_coded(values, logical, storage)?
+    {
+        return Ok(assigned);
+    }
     let mut b = HashBuilder {
         map: HashMap::new(),
         longs: Vec::new(),
@@ -238,11 +256,15 @@ fn hash(
     // ids used by the rows (every distinct value but the blank occurs in a row)
     let distinct = sorted_distinct(by_code.get(1..).unwrap_or_default()).len() as u64;
     let dictionary = match storage {
-        StorageType::String => DictionaryValues::Text(b.texts.into_iter().map(str::to_owned).collect()),
-        StorageType::Real => DictionaryValues::Real(b.reals),
-        _ => DictionaryValues::Long(b.longs),
+        StorageType::String => Entries::Text(b.texts),
+        StorageType::Real => Entries::Real(b.reals),
+        _ => Entries::Long(b.longs),
     };
-    Ok(Assigned {
+    Ok(hashed(by_code, storage, distinct, dictionary))
+}
+
+fn hashed(by_code: Vec<u32>, storage: StorageType, distinct: u64, dictionary: Entries<'_>) -> Assigned<'_> {
+    Assigned {
         by_code,
         sorted: Vec::new(),
         kind: EncodingKind::Hash,
@@ -251,7 +273,48 @@ fn hash(
         magnitude: 0.0,
         distinct,
         dictionary: Some(dictionary),
-    })
+    }
+}
+
+/// [`hash`] of a column whose distinct values are stored as distinct ones: the ids follow the codes,
+/// no value is looked up. `None` for values of two kinds (a truth value and the number it is stored
+/// as), a −0 or a NaN, which another value may be stored as, and more values than a dictionary holds.
+fn hash_as_coded(
+    values: &CodedColumn,
+    logical: LogicalType,
+    storage: StorageType,
+) -> Result<Option<Assigned<'_>>, Error> {
+    let Some((_, distinct)) = values.distinct().split_first() else {
+        return Ok(None);
+    };
+    let kind = distinct.first().map(std::mem::discriminant);
+    if distinct.len() > MAX_DICTIONARY || distinct.iter().any(|v| Some(std::mem::discriminant(v)) != kind) {
+        return Ok(None);
+    }
+    let (mut longs, mut reals, mut texts) = (Vec::new(), Vec::new(), Vec::new());
+    match storage {
+        StorageType::String => texts.reserve_exact(distinct.len()),
+        StorageType::Real => reals.reserve_exact(distinct.len()),
+        _ => longs.reserve_exact(distinct.len()),
+    }
+    for (i, v) in distinct.iter().enumerate() {
+        match physical_of(values, i.saturating_add(1), v, logical)? {
+            Physical::Long(n) => longs.push(n),
+            Physical::Real(r) if r.is_nan() || (r == 0.0 && r.is_sign_negative()) => return Ok(None),
+            Physical::Real(r) => reals.push(r),
+            Physical::Text(s) => texts.push(s),
+            Physical::Null => return Ok(None),
+        }
+    }
+    let count = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
+    let ids = (FIRST_DATA_ID..=u32::MAX).take(count as usize);
+    let by_code = std::iter::once(NULL_DATA_ID).chain(ids).collect();
+    let dictionary = match storage {
+        StorageType::String => Entries::Text(texts),
+        StorageType::Real => Entries::Real(reals),
+        _ => Entries::Long(longs),
+    };
+    Ok(Some(hashed(by_code, storage, u64::from(count), dictionary)))
 }
 
 /// Value encoding; `Ok(None)` when the ids would not fit in 32 bits.
@@ -259,7 +322,7 @@ fn value(
     values: &CodedColumn,
     logical: LogicalType,
     params: Option<ValueParams>,
-) -> Result<Option<Assigned>, Error> {
+) -> Result<Option<Assigned<'static>>, Error> {
     let col = values;
     let mut longs: Vec<Option<i64>> = Vec::with_capacity(col.distinct().len());
     for (code, v) in col.distinct().iter().enumerate() {
@@ -339,7 +402,7 @@ fn value_real(
     values: &CodedColumn,
     logical: LogicalType,
     params: Option<ValueParams>,
-) -> Result<Option<Assigned>, Error> {
+) -> Result<Option<Assigned<'static>>, Error> {
     let col = values;
     let mut reals: Vec<Option<f64>> = Vec::with_capacity(col.distinct().len());
     for (code, v) in col.distinct().iter().enumerate() {
@@ -475,6 +538,60 @@ mod tests {
         CodedColumn::from_slice(v).unwrap()
     }
 
+    /// A column whose ids follow its codes is encoded as one whose values are looked up (a seed that
+    /// holds no value asks for that), those whose values are stored as others' included.
+    #[test]
+    fn ids_that_follow_the_codes_are_those_looked_up() {
+        use CellValue::{Bool, DateTime, Decimal, Int, Null, Real};
+        let text = |s: &str| CellValue::Text(s.to_string());
+        let columns = [
+            (
+                LogicalType::String,
+                vec![text("b"), Null, text("a"), text("B"), text("b"), text("")],
+            ),
+            (
+                LogicalType::Int64,
+                vec![Int(4), Int(-1), Int(4), Int(i64::MAX), Null],
+            ),
+            (LogicalType::Decimal, vec![Decimal(15_000), Null, Decimal(-3)]),
+            (LogicalType::Boolean, vec![Bool(true), Bool(false), Null]),
+            (
+                LogicalType::Boolean,
+                vec![Int(1), Bool(false), Bool(true), Int(0)],
+            ),
+            (
+                LogicalType::Double,
+                vec![Real(1.5), Real(-2.5), Null, Real(1e300)],
+            ),
+            (LogicalType::Double, vec![Real(1.0), Int(1), Real(2.0)]),
+            (LogicalType::Double, vec![Real(0.0), Real(-0.0), Real(1.0)]),
+            (LogicalType::Double, vec![Real(-0.0), Real(1.0)]),
+            (
+                LogicalType::Double,
+                vec![Real(f64::NAN), Real(-f64::NAN), Real(1.0)],
+            ),
+            (
+                LogicalType::DateTime,
+                vec![DateTime(2.0), Real(2.0), DateTime(1.25)],
+            ),
+            (LogicalType::DateTime, vec![DateTime(2.0), DateTime(1.25), Null]),
+            (LogicalType::String, vec![Null, Null]),
+            (LogicalType::String, Vec::new()),
+            (LogicalType::String, vec![text("a"), Int(1)]),
+            (LogicalType::String, vec![text("a"), text("\0")]),
+        ];
+        let options = |seed: Vec<CellValue>| EncodeOptions {
+            encoding: EncodingRequest::Hash,
+            dictionary_seed: seed,
+            ..EncodeOptions::default()
+        };
+        for (logical, values) in columns {
+            let column = coded(&values);
+            let encode = |seed| super::super::encode_coded(&column, logical, &options(seed));
+            assert_eq!(encode(Vec::new()), encode(vec![Null]), "{values:?}");
+        }
+    }
+
     #[test]
     fn powers_of_ten() {
         assert_eq!(common_power_of_ten([90000, 3990000].into_iter()), 10000);
@@ -549,5 +666,75 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The segments of a partition from the ids its column has are those of its rows encoded with the
+    /// column's dictionary, or its parameters.
+    #[test]
+    fn rows_encoded_with_the_columns_ids_are_those_of_its_dictionary() {
+        use super::super::{EncodingRequest, ValueParams, encode_coded, encode_rows};
+        let mut seed = 0xA5A5_1234_u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E);
+            (seed >> 33) % n
+        };
+        for round in 0..200 {
+            let (rows, distinct) = (below(900), 1 + below(400));
+            let runs = 1 + below(90);
+            let mut last = CellValue::Null;
+            let column: Vec<CellValue> = (0..rows)
+                .map(|_| {
+                    if below(runs) == 0 {
+                        let n = below(distinct);
+                        last = match (n % 7, round % 2) {
+                            (0, _) => CellValue::Null,
+                            (_, 0) => CellValue::Text(format!("t{n}")),
+                            _ => CellValue::Int(n as i64 * 3),
+                        };
+                    }
+                    last.clone()
+                })
+                .collect();
+            let column = CodedColumn::from_values(column).unwrap();
+            let logical = [LogicalType::String, LogicalType::Int64][round % 2];
+            let options = EncodeOptions {
+                segment_rows: 1 + below(300),
+                build_hidx: false,
+                ..EncodeOptions::default()
+            };
+            let whole = encode_coded(&column, logical, &options).unwrap();
+            let mut values: Vec<_> = whole.ids.iter().zip(column.distinct()).skip(1).collect();
+            values.sort_by_key(|(id, _)| **id);
+            let encoding = match whole.stats.kind {
+                EncodingKind::Hash => EncodingRequest::Hash,
+                _ => EncodingRequest::Value {
+                    params: Some(ValueParams {
+                        base_id: whole.stats.base_id,
+                        magnitude: whole.stats.magnitude,
+                    }),
+                },
+            };
+            let as_whole = EncodeOptions {
+                encoding,
+                dictionary_seed: values.into_iter().map(|(_, v)| v.clone()).collect(),
+                ..options.clone()
+            };
+            let from = below(rows + 1) as usize;
+            let n = below(rows - from as u64 + 1) as usize;
+            let slice = column.range(from, from + n).unwrap();
+            let want = encode_coded(&slice, logical, &as_whole).unwrap();
+            let got = encode_rows(&column, (from, n), &whole.ids, whole.stats.kind, &options);
+            let got = got.unwrap().unwrap();
+            assert_eq!((got.idf, got.idfmeta), (want.idf, want.idfmeta), "round {round}");
+            assert_eq!(got.segments, want.stats.segments);
+            let past = encode_rows(
+                &column,
+                (from, rows as usize + 1),
+                &whole.ids,
+                whole.stats.kind,
+                &options,
+            );
+            assert_eq!(past, Ok(None));
+        }
     }
 }

@@ -370,7 +370,7 @@ impl Connector for KustoConnector {
             // database's Kusto endpoint takes
             None | Some(Arg::Null) if function == KQL_DATABASE => {
                 return Err(unsupported(format!(
-                    "{function}: give the KQL database's Query URI and its database name; bicraft does                      not run the discovery mode that lists the KQL databases of your Fabric workspaces"
+                    "{function}: give the KQL database's Query URI and its database name; bicraft does not run the discovery mode that lists the KQL databases of your Fabric workspaces"
                 )));
             }
             _ => return Err(unsupported(format!("{function}: the cluster must be text"))),

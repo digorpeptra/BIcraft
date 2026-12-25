@@ -10,6 +10,872 @@ files.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-25
+
+### Added
+
+- An agent builds a report in fewer calls: the MCP tools `import_table`, `add_date_table`,
+  `set_relationship` and `new_report`; `report.new {pages}` names the pages; `visual.add {title}`
+  titles the visual (G46).
+- `visual.add`, `visual.set_type` and `report.apply` understand everyday names of visual types (`matrix`,
+  `table`, `column chart`); `visual.add` and `visual.bind` understand a role by its caption (`Values`, `Axis`,
+  `Legend`) and a measure without its brackets (G46).
+- An agent that drives the app can close a document (`ui.close {"what": "document"}`); one with unsaved
+  edits asks first.
+- Maps place 7,342 towns instead of 1,251, by their names in the interface's languages, and continents.
+- The HTML viewer (`bicraft-cli view`) draws the maps, with their tooltips, clicks and keyboard, and the
+  round marks of BIcraft's own visuals answer clicks there.
+- The form that adds a shape map lists its properties, and how many locations each matches, before the map is added.
+- On Kubernetes, a second controller can stand by and take over when the first stops or dies
+  (`controller.replicas`), and a workspace can have read-only pods for its readers
+  (`spec.readReplicas`). Off by default; tried in a one-node test cluster (G432).
+- The Helm charts can keep the viewer's logins, the embed tokens' lists and what readers left in their
+  reports across restarts (`viewer.logins.enabled`, `workspaces.pod.viewerLogins`).
+- On a server, `"jwt": true` in an issuer's `introspection` asks the provider about its JWTs too, so a
+  person signed out there loses access at once instead of when the token expires; Keycloak's
+  lightweight access tokens work this way. The Keycloak, Dex and oauth2-proxy setups in
+  [docs/auth.md](docs/auth.md) were run against the real programs.
+- The Power Query editor makes a column from examples: type what one or two rows should hold and
+  BIcraft looks for the formula, shows it with the values it gives, and says when none fits. It also
+  calls a function query for each row (Invoke custom function), computes between several columns
+  picked (Standard) and records what the queries read (Start and Stop diagnostics) (G67).
+- A report can be made with the keyboard alone (G84): the start screen and the File view are reached by Tab, Ctrl+O and
+  the arrows; the focus is never lost when a control goes away, a list closes or a file opens;
+  Ctrl+Shift and the arrows size a visual, Left and Right a pane; Ctrl+Z and the other shortcuts work
+  with the focus on any control; the commands and the suggestions under a text box are said to a
+  screen reader, and so is where a visual moved to.
+- DAX queries are answered from user-defined aggregation tables when they hold all the query asks, and
+  a measure of several aggregations (`[Sales] - [Cost]`) part by part in a visual; the result says which
+  tables answered (G190).
+- 131 more DAX functions are evaluated, 437 of 472: every financial function but one (`PMT`, `XIRR`, `PRICE`…), the
+  statistical distributions, `LINEST`, `EARLIER`, `ISONORAFTER`, `PATH`, `RAND`, `DETAILROWS`, `TOCSV`, `TOJSON` and 36
+  more `INFO` functions (roles, hierarchies, calculation groups, translations…). A form Microsoft's reference leaves
+  open is refused with the reason (G442).
+- In the Power Query editor: Count rows, Detect data type (`query.detect_types`), Convert to list, Split
+  column by number of characters, Group by with several aggregations, Go to column, and on a column
+  header Drill down, Add as new query, Move and Replace errors (G67). A list previews as its values.
+- The Data view clears every column's filter at once, and a TMDL script tab closes those at its right
+  (G128).
+- The HTML viewer writes the built-in report templates as the app does: numbers with their whole format string,
+  also for a field renamed in a visual (`94%`, not `0.94`), axis steps, the look of a theme without a base
+  theme, titles that follow a measure, the styles of tables, slicers and page navigators, a scatter's
+  colours, and Gantt charts, as a picture (G315).
+- The legends of BIcraft Marimekko, Venn, Calendar Heatmap, Scatter+, Line / Area+ and Dumbbell can have a
+  title and stand at the left or right. A measure can colour the total and subtotals of BIcraft Waterfall+
+  and the value of BIcraft Gauge / KPI+. Not opened in Power BI Desktop yet (G151).
+- BIcraft Card, List slicer and Matrix have more format options: bold, italic and underlined texts; the
+  cards' background, border, accent bar and spacing; the items' background, border and spacing; the matrix's
+  alignment, indent, vertical gridlines and the colours of its row headers, values, shaded rows and totals
+  (G151).
+- A report page used as a tooltip follows BIcraft's own visuals in the HTML viewer too.
+- A [user guide](docs/guide/README.md): twelve short pages, one task each, from a first report to sharing it on a
+  server, with the files to follow them.
+- **Refresh** asks before it reads files of the computer: a report opened again shows the folder of its CSV files
+  or workbooks and refreshes once you allow it. It was refused, with no way on (G510).
+- A reader who connects the desktop app to a BIcraft server sees the workspace's reports and opens one; the window
+  said "Nothing open" until an editor had opened a report (G510).
+- `bicraft-cli merge` merges two people's changes to a whole PBIP project, given as three folders or
+  as two branches (`--git main feature Shop.pbip`, which only reads the repository). It follows a
+  renamed table to its new file, takes a page or a visual as one object, then checks the
+  result: a measure left without its column, two active relationships between two tables, a field a
+  visual can no longer find (`file.merge`).
+- `--on-conflict ours` or `theirs` writes one side's value where both changed one, so the merge opens
+  at once.
+- Arabic (Saudi Arabia, Egypt, United Arab Emirates, Morocco, Jordan) and Hebrew models have their own dates,
+  month names, separators and currencies, from CLDR; before, they used English ones, and dates written day first
+  were read as texts. Not compared with Power BI Desktop yet (G516).
+- A CSV file whose numbers and dates are written with Arabic or Persian digits (`١٬٦٣٤٫٣٢`) is read as numbers and
+  dates by `table.import`.
+- `bicraft-cli serve --max-waiting-reads N` (64): past that many reads waiting for one report, the next is
+  refused at once and told when to come back. `/metrics` counts those waiting
+  (`bicraft_viewer_reads_waiting`), and `dax.memory` says what the answers kept for readers hold.
+- Text files of other countries: `source.navigate` and Get data take the culture and the encoding a file is
+  written in; numbers with separators between thousands, per cent signs, currencies or brackets and years of two
+  digits are detected; Polish, Japanese and other files that are not Unicode are read in their code page; and a
+  value that reads otherwise in another culture (`05/01/2026`, `1.234`), or not at all, is remarked before the
+  file is loaded (G530).
+- A project over a database or the web says when its data was read and why it is out of date (its query
+  changed, another sign-in read it), offers to load it when it opens without, and names the sources before
+  asking them. `model.data_state` tells the same to scripts; `model.forget_data` removes the rows kept (G270).
+- The rows a refresh keeps in a project's folder are readable by their owner only, and never written before a
+  `.gitignore` covers them (G270).
+- A sign-in provider whose certificate a private authority signed can be used on a server: `ca_file` in its
+  entry, `auth.config.ca` in the Helm charts. Web, OData, SharePoint, HDFS and SDMX sources take
+  `BICRAFT_WEB_CA_FILE`. The certificate is always checked (G434).
+- The named ranges of an Excel workbook are listed and loaded, print areas included; a text that a
+  sheet's detected type does not read, such as a `Total` under dates, is remarked in Get data (G582).
+- A refresh by BIcraft can apply a table's incremental refresh policy, as the Power BI service does:
+  partitions by year, quarter, month and day, only the refresh period read again, detect data changes,
+  an effective date, one partition alone (`model.refresh {apply_refresh_policy: true}`, `bicraft-cli refresh
+  --apply-refresh-policy`), on projects, PBIX files and a server's workspaces (G590).
+- An agent repairs a report in fewer calls (G602): `model.validate` warns of many-to-many relationships and of time
+  intelligence without a date table, `report.validate` of texts too small to read, each naming the commands that
+  repair it; `report.rebind {replace: true}` shows another field in a field's place everywhere in the report;
+  `model.summary {expressions: true}` gives the DAX of the whole model.
+- A PDF says what its charts show to a reader who does not see them: a chart without alternative text gives its
+  title, its type and its highest and lowest values, and every chart gives its values as a table (`data_tables:
+  false` leaves it out). Titles are headings, a text cut to fit is read whole, a table with alternative text is still
+  a table, a slicer says what is selected; the files are smaller than before. The HTML viewer page does the same and names each
+  visual (G604).
+- `bicraft-cli SUBCOMMAND --help` for every subcommand, with an example, and shell completions for bash,
+  zsh, fish and PowerShell (`bicraft-cli completions`). [A page](docs/cli.md) lists the exit codes.
+- A command that Undo does not take back says so before it runs: in its button's tooltip, in its form, and to
+  programs in `list_commands` (`not_undone`) (G478).
+- Get data and `Excel.Workbook` read Excel's binary workbooks (`.xlsb`), those of Excel 5 to 2003 (`.xls`) and
+  OpenDocument sheets (`.ods`) as they read `.xlsx`: sheets, tables, named ranges, dates (G583).
+- `BICRAFT_VISUAL_SECONDS` (1 to 3600) sets how long the evaluation of one visual may take, five seconds otherwise:
+  on a slow machine a heavy visual is shown instead of refused (G600).
+- DAX date literals: `dt"2024-02-29"`, `dt"2024-02-29T10:30:00"` and `dt"2024-02-29 10:30:00"` are read in every formula and
+  query, coloured, completed and formatted, over imported tables and DirectQuery ones; they were a syntax error (G585).
+- The HTML viewer draws error bars, forecasts, anomalies, constant lines on a number axis, the names at the lines'
+  ends, a pie's labels and the titles and rules of small multiples where the app does; its charts are read point by
+  point from the keyboard (Ctrl+Right, then the arrows), and a screen reader is told their lines, forecasts and
+  anomalies (G315).
+- `BICRAFT_CA_FILE` names a company's own certificate authority once, for every data source, sign-in and
+  server BIcraft connects to; the error of a refused certificate names it, and `bicraft-cli serve` says why
+  it cannot fetch a sign-in provider's keys (G434).
+- A sign-out at the identity provider ends the viewer's browser logins of that session, and its access
+  tokens, when the provider tells the server (OpenID Connect Back-Channel Logout,
+  `backchannel_logout_clients`; G435).
+- DAX: `ALLEXCEPT` as a table (`COUNTROWS(ALLEXCEPT(Sales, Sales[Region]))`, `RANKX`, `FILTER`), `COUNTROWS()` for the measure's own
+  table, `FIRSTNONBLANK` and `LASTNONBLANK` of a table of one column, and `USERCULTURE()`, the language chosen for the report (G442).
+- What another program saves in a file that is open here (another window, an agent, the command line, Git, a
+  synchronised folder) comes in beside the unsaved changes instead of replacing them, and the status bar says
+  so; the window asks only when both changed the same thing. For agents and the command line:
+  `file.take_changes`, and `changed_on_disk` in `file.inspect` ([docs/several-programs.md](docs/several-programs.md), G684).
+- Opening a project says which files in it are the copies a synchronised folder kept of a conflict (G684).
+- The checks say more of what is broken: a relationship, a sort order, a hierarchy or a role on something that
+  is gone, two objects of one name, keys that repeat, relationships that match nothing, a filter in DAX on a value
+  the data lack, queries that read one another in a circle, a library function given a wrong number of
+  arguments, buttons, pictures and themes that lead nowhere. `report.validate {values: true}`
+  (`bicraft-cli validate-report --values`) evaluates the visuals and says which give an error, show nothing or
+  repeat one total (G681).
+- The window says the engine's messages in its language: opening, saving, refreshing, a name that does not
+  exist, a formula or a query refused, a sign-in. Names stay as they are and numbers follow the language; a
+  message without a translation shows in English. The command line and MCP stay in English (G678).
+- Get data opens a ZIP archive: the items of each file in it, and its CSV files appended when they have the same
+  headers. The query uses Power Query's own functions only, and finds the file by its name at each refresh (G714).
+- BIcraft goes through the proxy a company's network needs: the variables curl reads (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
+  `NO_PROXY`), File › Options › Network in the app (`source.proxy`), `--proxy` on a server and `network.proxy` in the Helm
+  charts, with a user name and a password. It trusts the certificates of the system's own store, besides the bundled ones and
+  `BICRAFT_CA_FILE` (`network.ca` in the charts). On a server, a proxy opens nothing its rules close
+  ([docs/proxy.md](docs/proxy.md), G636).
+- A server that signed its certificate itself is refused with what to do about it, and accepted once that very certificate is
+  named, also when it is marked as an authority's; a database that cannot be reached says that the proxy does not carry its
+  protocol (G618, G636).
+- The query detail (`dax.evaluate {detail: true}`) says the evaluator's steps (`work_units`) and the rows it took one by
+  one (`rows_one_by_one`), which show a query no scan answered (G738).
+- ZIP archives of any size open, those of more than 4 GB or 65,534 files (Zip64) too, and a CSV file in one loads as fast
+  as a file of its own without being held in memory. An archive behind a web address, in a folder or in a SharePoint
+  folder lists its files as well, and a web address may give a file compressed with gzip (G714).
+- A PBIX is saved after edits it refused: a table replaced by a TMDL script, columns and tables that exchange
+  their names, a calculated column of another expression, a column of another type, a new DirectQuery table, a
+  column removed from a perspective, lineage tags and more (G479).
+- Shared expressions, query groups and a query's Enable load can be changed in a PBIX with data (G479).
+
+### Changed
+
+- Tables and matrices of many rows show their first rows sooner: a table of product and customer names over a
+  million sales was made whole, then sorted, to show 500 rows; only the rows of the first names
+  are read now. Sums by several columns, or of several columns
+  at once, are computed faster, rows that repeat a few names are put in order faster, and a product's rank in its
+  family reads the facts once instead of once for each family (G722).
+- Year to date, last year, moving averages, opening and closing balances and the last day with data, by day, week or
+  month, are computed for the whole visual from one reading of the table: two to three times faster for the
+  median question of our bench at 1 M rows, up to 200 times where a balance or a moving year is shown by day and by another column (G760).
+- The first visual or DAX answer after opening a large PBIX comes in about a third less time (10 million rows, 4
+  threads), often in half. The file is still checked whole before an answer is given (G776).
+- A sum or an average of decimal numbers is the exact one, rounded once: it no longer changes in its last digit with
+  the visual or the grouping it is read from. Totals, averages and deviations of columns with nearly as many
+  different numbers as rows are computed many times faster, `SUMX` over an `IF`, a `FILTER` or a product of such columns two to five times (G772).
+- Measures asked for each row of a large table (the value of each lot, the last report of each task, the next call of the same
+  caller, a pupil's average of averages) are computed for all the rows and cells at once: visuals that were refused, or took
+  seconds, on a million rows now show (G643). The answers are the same.
+- A visual that reads many rows quickly is no longer refused as too much work: rows read by whole columns count for less (G643).
+- Queries share more of their work among the processor's cores: groupings by texts, histograms, sums of fractions and
+  row expressions gain most. A short query no longer waits for the tasks of a long one (G734).
+- Visuals grouped through a relationship that filters both ways, or by a table with as many rows as the
+  facts, are computed faster on large models, and so are distinct counts by many groups (G728).
+- Sums and counts through a bridge table whose keys nearly all have their own members are computed 1.5 to 5 times as
+  fast on models of 1 to 10 million rows, by member alone or with another column (G728).
+- A report's page is answered faster: averages for each customer, new customers, moving averages, ranks
+  inside a group and matrix subtotals read the data once or twice whatever the number of cells, and the
+  visuals of a page apply their slicers once (G730).
+- The first rows of a table by columns of many values, in the order of its columns, come several times
+  faster from large data, most of all with a grand total, a ratio or a condition on a value: only the
+  groups of the first values are made. The rows are the same (G686, G746).
+- Importing a CSV file of 100,000 rows into the model takes 0.3 s instead of 2.3 s (4 threads, Linux), a view of a SQLite
+  or DuckDB file loads three to four times faster in a quarter of the memory or less, and a refresh that
+  recomputes the calculated columns of a large table takes about a third of the time. Linking a table
+  not saved yet no longer loads all its columns (G236, G261).
+- `list_commands` (MCP) and `bicraft-cli commands` answer briefly: ids and names without a filter, the
+  parameters of the closest commands with one. `detail: true` / `--detail` gives the whole entries as
+  before; `bicraft-cli commands` now prints `{"commands": [...]}` instead of a bare list (G46).
+- On a server with `--allow-network`, a query no longer connects to the machine that serves, its link or
+  its cloud's metadata service. A database on the same machine is named with `--connect-near IP:PORT`
+  (repeatable), without which its queries are now refused (G436).
+- On a server, a reader is no longer shown DAX query and TMDL script tabs an editor has not saved, is
+  refused `edit.history`, `recovery.list` and `view.interactions` over MCP, and stops their own queries
+  only with `dax.cancel`. A frame no longer offers a drillthrough to another report (G436).
+- A page left open on a server closes its event stream within a second or so of its login or API token
+  ending; an owner who ends every login ends the login links not opened yet too. One identity can no
+  longer use up the logins, page views or exports a workspace has for everyone (G436).
+- Totals by group over large tables are computed faster the first time, in 20 to 25 % less memory: on 10
+  and 100 million rows the engine bench's queries take a quarter less time on average, a table with one row
+  per customer half as long. A DAX query's answer sent to an AI agent (`bicraft-cli mcp`) is written faster:
+  219,000 rows in 0.40 s instead of 0.73 s. Every result is the same (G31).
+- Tables, matrices and charts of up to 5,000,000 rows (2,000,000 when several columns of many values
+  group them) scroll to their last one, with the same subtotals, percentages, visual calculations and
+  formats as smaller ones; a table with calculations, a matrix or a chart past 1,000,000 rows kept
+  its first 1,000. A visual that shows its first rows only now says so, with how many there are, in
+  the app, the HTML viewer and the exports; `report.render` and `report.export_pdf` say why in the
+  visual's `note`, `visual.rows` in `unread` or `reason` (G165).
+- A merge marks every conflict between git's markers, in JSON files too; before, a property both sides
+  changed kept ours' value with a line on the terminal only.
+- A merge also joins two fields added to one visual, two formatting entries, two queries or two
+  calculation items, and the changes two people made to one visual of a legacy `report.json`. It keeps a
+  new order of pages, columns or hierarchy levels, and the exact digits of every number.
+- A batch of edits (`bicraft-cli run`, an MCP `batch`) copies the model once instead of after each edit: 200
+  measures added to a model of 1,000 take 85 ms instead of 166. BIcraft's visuals for Power BI are exported
+  twice as fast, the seventeen in 1.3 s instead of 2.8 (4 threads, Linux; G319).
+- The window draws each frame with less work: on a page of 60 visuals, a quarter of the time it took; and
+  it draws nothing while a visual is held still in the middle of a move or a resize.
+- Many readers of one report on a server: a visual is evaluated once for all those who see the same rows,
+  with the same roles or through a role that keeps the same rows for them, and an answer already known no
+  longer waits for a slow query. The page shown comes first, the others after it. Fifty
+  readers on a synthetic report of 1,900,000 rows: a step in 12 ms instead of 1.4 s (median), 1.1 GB instead of 2.0
+  ([figures](docs/web-deployment.md#many-readers)).
+- One reader's slow requests no longer take every place on the server, and what a reader who left asked for
+  is no longer computed.
+- `bicraft-cli serve` holds its limits more strictly: what queries build and what files hold once read
+  counts against `--memory-limit`, on Windows and macOS too, clients that read answers too slowly are let go, and names with
+  control characters are refused. Texts that a spreadsheet would run stay texts in exported CSV headers
+  too. [docs/server-attacks.md](docs/server-attacks.md) lists what an exposed server is tried against (G568).
+- BIcraft's own visuals read 30,000 rows instead of 1,000 (the Spec visual still 1,000), and each says on a line under
+  its drawing what it leaves out: "Years not drawn: 3", "First rows only: 30,000 / 45,000". `report.render` repeats it
+  in the visual's `note`. The built-in charts say their series past the 60th and a matrix its columns past the limit, in the HTML
+  viewer too, whose matrices show 2,000 rows instead of 301. [docs/drawing-limits.md](docs/drawing-limits.md) lists
+  every limit (G462, G110).
+- Two editors of one workspace on a server each undo and redo their own changes. Where the other changed or
+  uses the same thing since, the undo is refused and says why (`edit.undo {anyone}` takes back the last change
+  whoever made it) (G542).
+- `perf.results` and `perf.refresh` give each visual's totals and its five slowest storage requests (`requests: true`: all
+  of them), and `model.analyze` the ids of the rules that found nothing (`all_rules: true`: whole) (G602).
+- Files with much text load faster: a million rows of a CSV file with four text columns in 0.05 s instead of
+  0.09 s, a Parquet file with texts, times and truth values three times faster in 40 % less memory, five times
+  faster when Power Query names its columns' types (4 threads, Linux; G248, G262).
+- `bicraft-cli` answers a wrong command line with what is wrong and what to write, instead of the whole
+  help: the closest name for a mistyped subcommand, option, command, file, table, measure or page. An
+  option given twice with two values, or two that exclude each other, is an error (the last one counted
+  before; it still does in `serve` and `controller`).
+- `validate-dax --table` and `analyze --rule-id` refuse a table or a rule that does not exist; both
+  passed before.
+- On Linux, `bicraft-cli` and the app follow the memory of the machine or of its container: what
+  does not fit in three quarters of it is refused with the table or the column named, instead of the
+  process being killed. `BICRAFT_MEMORY_LIMIT` sets another limit, `unlimited` none (G506).
+- Saving, refreshing and loading a large PBIX take less memory: the stored data is held once instead of
+  up to five times, and long texts are no longer copied at each step (G506).
+- CSV and Parquet files with keys, long numbers, times, quotes, e-mail addresses or many columns load faster:
+  on four threads, 5 million rows of a sensor log load from CSV in 0.4 s instead of 2.0 and go into a `.pbix`
+  in 5.5 s instead of 9.7; a Parquet file with a type step on each column loads in 0.2 to 0.9 s instead of
+  2.2 to 4.3 (G248, G262).
+- A visual that groups a small table by many columns works out its subtotals and totals from the rows, not
+  from every combination of the columns' values, most of them empty over few rows (G600).
+- A reader whose model roles cannot be applied is told once, in the banner over the report, instead of in each
+  visual; the server's log names the roles when the file is opened. `dax.evaluate` and `table.rows` no longer tell
+  readers held to roles how long they took, which sized the rows hidden from them (G484).
+- A bookmark captures the page shown, as Power BI describes it, instead of every page of the report; applying it
+  still moves the synced slicers of the other pages (G594).
+- Large reports: turning a page, editing, undoing and saving a report of 100 pages and 300 bookmarks take a
+  fraction of the time and memory, and undo keeps all its steps (G594).
+- Power Query on large tables: every step the editor's menus write runs on every core. Over 5 to 10 million rows,
+  replacing errors, removing blank rows, splitting into rows, expanding groups and aggregating a merge take under a second
+  instead of 7 to 30, a sort 0.7 to 1.7 s instead of 4 to 8. The preview of a split, an unpivot, a merge, an
+  append or a removal of duplicates shows its rows without reading the whole file, and a Parquet file of more than
+  100 million cells is no longer refused (G248).
+- `bicraft-cli serve` gives each call a time: 10 minutes, a whole batch included, and 2 hours for one that refreshes
+  the model (`--max-command-time`, `--max-refresh-time`). Past it the call stops, the files stay as they were and the
+  workspace answers the next caller. `--workspace-quota` caps the disk a workspace takes, its recovery
+  journals included: uploads, exports and copies that do not fit are refused, a warning comes from 80 %, and the open
+  file can still be saved. Both are in the Helm charts (`server.maxCommandSeconds`, `server.maxRefreshSeconds`,
+  `server.workspaceQuota`), the quota in the controller's resource too (`spec.volume.quota`)
+  ([docs/server-mode.md](docs/server-mode.md#the-time-of-a-call-2026-12-24), G568).
+- On Kubernetes, the controller's gateway lets go of clients that read answers too slowly, as the server does (G568).
+- `report.render` writes its pages once all are drawn: a render that fails leaves none behind.
+- Tables of many columns over large facts answer: a customer with the customer's city, customers by product,
+  five columns with their totals. They were refused past 50 million possible combinations, or read the
+  facts once per row; now only the combinations the facts hold are listed (G31).
+- One more condition, one more decimal or a longer calendar no longer makes a measure many times slower:
+  iterators over sums of doubles or with conditions on two columns, `COUNTROWS` of a `FILTER`, a `VALUES`
+  or a `SUMMARIZE`, running totals and periods over calendars of more than 22 years (G234).
+- A query for the first rows of a table of details (`TOPN` over `SUMMARIZE`, no measure) no longer builds
+  every row, and one sorted by a name instead of a value is faster (G233).
+- More measures over a large table are computed for every cell together. These are a `FILTER` over the
+  table whose condition is a measure (a customer's total, with `ALLEXCEPT`), a variable, an iterator or
+  a value of each cell such as its average; row expressions with `MOD`, `POWER`, `DATEDIFF` or texts;
+  running distinct counts and medians; a `CALCULATE` for each customer with `KEEPFILTERS`, a period or
+  conditions over several columns; and `SUMMARIZE` with aggregations. Over 2 million rows most took
+  several seconds or were refused past the time allowed, and now take less than half a second (G239,
+  G234, G235, G240, G233).
+- A model of tens of millions of rows with millions of customers or orders takes much less memory, and a
+  page over it answers several times sooner: a column's values stay in its file until a query needs
+  one, and a large table is computed in one pass (G31). In the container image, sorting a column of
+  millions of texts no longer waits for memory at each one.
+- Distinct counts by group are two to six times faster over tables of millions of rows, and so are measures
+  under a filter on a column of many values (one order, a range of customers) and `SUMX` of decimals through
+  a related column. Slicers and the relationships behind them are read on every processor (G31, G234).
+- Texts are searched on every processor (`CONTAINSSTRING`, `LEFT`, `RIGHT`, `LEN` beside a constant), columns of
+  millions of texts load faster, and a measure with `ALLSELECTED` no longer slows the measures that do not
+  use it (G580).
+- **Load** in Get data and **Close & Apply** in the Power Query editor read the rows at once, from a file or a database,
+  and a project keeps them: opened again, it shows its data. A file picked with Browse… is read without a click on
+  Connect (G618).
+- Whole numbers of one width of which some start with a zero (`05914`, `71239`) load as texts and keep their
+  zeros; a column changed to a text is no longer summed (G618).
+- A new report's page and its model's culture follow the interface's language; Save As proposes a `.pbix` for a
+  project (G618).
+- A many-to-many relationship says which table filters the other, and lets you choose (G618).
+- A Group By made in the Power Query editor is answered by the database (one `GROUP BY`) instead of reading the table:
+  the types the window writes beside each aggregation used to prevent it.
+  [data-sources.md](docs/formats/data-sources.md#what-each-window-of-the-editor-folds) lists what each window of the
+  editor sends to the source (G613).
+- What BIcraft says when it refuses tells what to do next, in the same words in the app, on the command line and
+  over MCP: a mistyped table, column, measure, page, function or parameter is answered with the closest name, in DAX too;
+  the system's errors are in words instead of `os error 2`; sizes are in MB; a damaged or empty file is
+  explained; a fault of BIcraft's own says so, and how to report it (G678).
+- Saving after an edit that leaves the data as it is (a measure, a format, a description) no longer unpacks and
+  compresses the whole model: a file of 30 million rows is saved in 0.65 s instead of 2.8, with 384 MB of memory
+  instead of 818. A calculated column takes 580 MB there instead of 924, and a refresh 1,387 instead of 1,834 and 8.5 s
+  instead of 10.9 (4 threads, Linux) (G438).
+- A new name that differs from an existing one only by the case of an accented letter, or by how its accents
+  are written, is refused with both names; so is a loaded table named as a shared query, and a measure or
+  column named as a measure of the report (G674).
+- The forms that rename a table, a column, a measure or a hierarchy in the app update the report unless the box is
+  cleared (G674).
+- On PostgreSQL, MySQL and MariaDB, more steps of the Power Query editor are answered by the database instead of
+  reading the table: a merge as its window writes it, inner, right outer, full outer (PostgreSQL only) or left
+  anti; Remove duplicates; Count distinct rows; the last rows, a range, or all but the first rows after a sort by a
+  unique key; Unpivot; Replace values. So are the filters, sorts and groupings after them (G660).
+- Loading Parquet files is one and a half to four times faster on four cores (its columns are decoded range of rows by
+  range of rows, GZIP and ZSTD pages by decoders of our own), and a query that keeps some of the columns of a
+  Parquet or CSV file reads or converts only those. CSV files load up to one and a half times as fast (G724, G725).
+- Refreshing from a Parquet file of ten million rows puts its columns in memory 1.2 to 1.9 times faster on four
+  cores: columns of many different numbers or texts are numbered by every core, and long texts repeated from row
+  to row are kept once as they are read. CSV files gain too (G774).
+- `Table.Combine` of CSV or Parquet files with the same columns loads file by file, without holding a value per
+  cell (G725).
+- Filters on the texts of a large column answer faster: "contains" among a million names in 0.2 to 0.3 s instead of 1.1 s or
+  more, and in 3 ms when asked again; so do "starts with", "is not blank" and all values but some. The first rows of a table of
+  a million names come in 30 ms instead of 0.4 s (4 threads, Linux; G490).
+- The first rows of a table or a matrix ordered by long names come faster: 17 ms instead of 57 for a matrix of
+  2,307 rows with its totals. An average per customer by store over 10 million rows takes 1.3 s instead of 4.9
+  (4 threads, Linux; G490).
+- An average for each member (`AVERAGEX(VALUES(Sales[Customer]), [Total])` by day, `SUMX`, `MAXX`, `COUNTX`, how many pass a
+  threshold) reads the table once instead of once more for each cell; `CONCATENATEX` over the values of a
+  column is computed for all the cells of a visual at once (G686).
+- Percentiles by group are computed in one pass over the table, as medians are, instead of one for each group; medians,
+  deviations and sums of decimal numbers of many different values are faster, and are not computed again when a
+  visual is asked again; a running total by day no longer takes longer with the square of the days (G490).
+- Totals and sums by group under filters are computed faster the first time, most of all on processors with
+  AVX2 or AVX-512: over 10 million rows a card's total under a condition takes a third to three
+  quarters of the time it took, a chart under a slicer about two thirds. Every result is the same (G720).
+- Visuals and queries grouped by a column reached through a many-to-many relationship, a bridge table or a relationship
+  filtered both ways (sales by the sellers who share a zone, answers by the panels of a respondent) read the facts
+  once instead of once for each member, and a table of several such columns that was refused for its size is
+  answered: a ratio by 28 panels and 11 themes over 1 M rows in 11 ms instead of 141 (4 threads, Linux; G490).
+- A refresh takes less time (4 cores, Linux, 1 M and 10 M rows): from a SQLite file 1.4 to 2.8 times less, from PostgreSQL up to 1.9
+  times less, from CSV and Parquet files 1.0 to 1.3 times less the first time and 1.3 to 1.7 times less over rows the file holds
+  already. The tables stored are the same, the PBIX at most 0.06 % larger (G736).
+- Measures over measures show on large tables: an average of each pupil's averages, a pupil's rank or weakest subject, over
+  1,000,000 marks, in 0.1 to 3 s where the page refused them. So does a condition that works on a column's text
+  (`VALUE(LEFT(Entry[Debit], 1)) IN …`), 0.3 s; and a page no longer refuses what only reads many rows quickly (G643).
+- Queries over customer, order or invoice numbers of nine digits take the memory of the numbers there are, not of
+  their range: 119 MB instead of 858 MB for a model of a million rows. `LOOKUPVALUE` for each row of a table and
+  `TREATAS` over a long list of keys answer in milliseconds; the first took over 30 seconds for 50,000 keys (G756).
+- Refreshing or building a `.pbix` holds the rows of one table at a time instead of all, and each row in as few bits
+  as its column needs: 30 million rows load and refresh in a container of 1 GB, refused before. Under a memory limit fewer
+  tables load at once, and one refused beside others is tried again by itself (G438, G506).
+- Tables of hundreds of columns load and save in less time and memory: 201 columns by 1 million rows in 19 s
+  instead of 87 and 2.1 GB instead of 3.2; 10 million rows, refused before on a machine of 16 GB, take under 9 GB. A table in
+  several partitions is saved up to seven times faster, whatever its width (G490).
+- A CSV query that replaces empty or other texts after its types (`Table.ReplaceValue`) loads as fast as one that does not (G490).
+- Measures that multiply columns (`SUMX(Sales, Sales[Price] * Sales[Quantity])`) are computed faster when the values
+  are many: usually 1.9 times, up to 15; a product of large whole numbers over 10 million rows takes 0.2 s
+  instead of 3.3, with the same digits (G490).
+- Medians and percentiles by group of a column of many different numbers, a search for a text with accents among millions
+  of names, and visuals by a column of the facts that has blanks take a half to a sixth of the time (G770).
+- Parquet files of ten million rows load in up to a quarter less time, for up to 8 % more memory (G774).
+- Answering questions over large tables takes less memory: on 10 million rows, 10 to 50 % less at the
+  highest over a model's questions, and 40 to 70 % less stays held once they are answered. Filtering by a name among ten million took
+  2 GB and 14 s the first time, and takes 64 MB and 7 s. On Linux, `bicraft-cli` and the desktop app give the
+  memory they free back to the system (G750).
+- A visual filtered by a measure over two columns, and the first rows of a large matrix with subtotals, come faster: at ten million
+  rows 0.1 s instead of 1.5 to 2 s for the first, at one million 31 ms instead of 237 for a matrix by country and page (4 threads, Linux; G686).
+- Questions over small models answer faster: over tables of 10,000 rows the usual visual takes about a fifth less time, over
+  100,000 rows an eighth less, most of all when it is sorted by long names or names with dashes and quotation marks; a visual asked
+  again is not checked against the model again until the model changes (G784).
+
+### Fixed
+
+- An average of amounts made with a Currency column that holds no value had more than four decimals (G795).
+- Under a many-to-many relationship, or one filtered both ways, a measure with a filter on a column and one on the rows of the facts
+  (`CALCULATE([Sales], Team[Size] > 0, FILTER(Sales, …))`) left out rows, or gave a blank, in the cells whose own value the
+  first filter excludes (G767).
+- A ranking (`RANKX`), or a `FILTER` over the facts, by a measure that asks how it is grouped (`ISINSCOPE`) could use the values kept for
+  another grouping (G767).
+- Viewed as several roles that hide a table's blank row, a table by several columns of 4,096 combinations or more could lose the
+  amounts under blank, or show a blank row without any, after another table of the same columns (G767).
+- A table by several columns of a dimension of a million rows with a sum ended in "internal error"; it answers (G694).
+- A table of columns alone filtered by a measure lists its blank row where that row passes the filter and stands for rows without
+  a match in a table joined one-to-one (G778).
+- A DAX query whose filter table holds columns of several tables, as a visual filtered by a measure sends, was refused; it answers,
+  and `ALLSELECTED` restores such rows (G491).
+- Leaving the report while a page is drawn no longer keeps the window drawing without end (G648).
+- Unsaved edits a stopped server or window left are offered back whichever way the path of the file is written (a link, a short Windows name).
+- What is kept beside a page or a visual (its phone layout) follows it when only the letter case of its name changed on Windows or macOS, instead of going to a second folder.
+- In high contrast, texts over a light picture or shape are black in exported pages, PDFs and the HTML viewer too:
+  most report templates could not be read there. A light grey column of a combo chart is seen (G312).
+- Pies, treemaps and ribbon charts read 1,000 categories, a KPI the last of 1,000 steps and a waterfall's total up to
+  1,000 categories: past 60 to 200 their shares, value and total were of the first ones only. Every series has
+  its trend line, a map's legend every value, and a percentile line of the HTML viewer its place (G315).
+- A colour or an analysis line set on a field stays on it when the visual has a hidden field before it.
+- A gauge writes its target and its previous value with their own formats, and BIcraft's visuals in Power BI
+  write a format without digits, with spaces between its digits or of a time as BIcraft does (G345).
+- The app: a preview or a check is no longer said to be done; Escape closes a dialog before the pane under it; a
+  reload no longer lights every visual; the Data view scrolls sideways with the arrows; Best practices, the
+  contrast check, Problems, Manage relationships and a chart read as a table say what they leave out; a problem
+  leads to the right page when two have one name; a long TMDL script no longer shows unchanged objects as changed.
+- In a new project whose data was loaded and not refreshed yet, a calculated table, a date table first of
+  all, has its rows: its charts showed made-up values until the first refresh (G468).
+- New date table proposes the relationship to each fact table's date, without which it filtered nothing.
+- Making a first report: a new measure shows in the Data pane and takes its format on the formula bar;
+  a CSV file picked under Excel workbook, or opened as a report, goes to the right place in Get data;
+  columns that no many-to-one relates open the New relationship dialog; an error's message goes once the
+  command succeeds; a click beside the page clears the selection.
+- The commands written in the documentation are run and checked (`cargo xtask doc-commands`): wrong examples
+  are corrected, and [docs/mcp.md](docs/mcp.md) has the 45 commands it lacked, bookmarks, groups of
+  visuals, page filters and visual calculations among them (G476).
+- Every dialog fits a small window (640 × 420) in the seven languages: none is wider than the window,
+  their bodies scroll with Page Up and Page Down and sideways, long menus scroll, the ribbon's tabs
+  scroll when they do not fit, and the panes' buttons no longer cover their lists (G257).
+- Escape closes the Power Query editor, after asking when it holds changes.
+- On Linux, the window no longer stops for up to half a second while a large report is read again: it
+  leaves the freeing of large results to another thread (G267). Frames are lighter everywhere, and in the
+  Model view of a model of many tables.
+- Tables in PDF files: a merged cell keeps its text whole instead of cut between columns, a table without
+  lines between its rows gives its rows instead of one, a page drawn sideways and a turned header read
+  upright, and the bars of a chart are no longer a table. `Pdf.Tables` takes `EnforceBorderLines` both
+  ways, and more files are read (LZW streams, tick boxes and Greek letters of the standard symbol
+  fonts). Not compared with Power BI Desktop (G440).
+- Renaming a group column keeps the formatting of the charts that show the group; Group data also works on
+  a chart that shows the column through a hierarchy, and the menus on a group column say Edit groups (G75).
+- A visual answered from a user-defined aggregation table keeps its sort, and a matrix what is set for the
+  subtotals of each of its levels (G190).
+- A grouping filtered by today's date, the reader's name or a random number is worked out again at each
+  query; the rows of an earlier query could come back (G442).
+- A chain of more than about 250 comparisons or powers is accepted, as a long sum is; it was refused as too
+  deep (G317).
+- A matrix answered from a user-defined aggregation table shows the lower levels it expands (G190).
+- A report page used as a tooltip shows every row of the mark under the pointer on BIcraft's own visuals (a
+  bin, a box, a set, a node), not its first one (G151).
+- The measure Quick measures writes shows on the formula bar, as its window says. The whole box of the DAX query
+  view takes the cursor. Compare with another file says which version to open first. A choice a form needs reads
+  "(choose)" rather than "(default)" (G510).
+- A colour or a filter bound to one field on one branch and to another field on the other was merged
+  into an expression of neither; it is a conflict.
+- Editing a report saved by an older Power BI Desktop could add a setting its files' declared schema
+  version does not know; such a file now declares the version that defines it (G508).
+- "Apply drill down filters to" on a group of visuals wrote an invalid file; it is refused, saying why
+  (G508).
+- Readers of a server keep the last good data, at once, while `model.refresh` waits for a source; they
+  waited with it, up to a minute, then got an error (G518).
+- A refresh stops asking once a source refuses the password or does not answer, instead of trying again
+  for each table left, which can lock an account; the error names the tables not tried (G518).
+- A refresh whose caller has gone stops and writes nothing (G518).
+- After a refresh of some tables of a project, the others keep the date of their own data in
+  `INFO.PARTITIONS()`; they took the new one (G518).
+- A project's refresh on a full disk removes the part it wrote (G518).
+- The browser app in Firefox and WebKit: F6 and Ctrl+F6 move between the window's sections in Firefox, Alt+Q opens
+  the command palette (Firefox keeps Ctrl+Shift+P for itself), Shift+Tab leaves an embedded report in WebKit on Linux,
+  and Print saves the PDF where the browser refuses to print it.
+- In every browser, Ctrl+F and Ctrl+H search the DAX query and TMDL views without the browser's own search or
+  history opening too, and Ctrl+M adds a page without muting the tab.
+- Arabic text can be copied from an exported PDF and searched in it; its joined letters came out unreadable.
+  Words with a lam-alef ligature can still come out with these two letters exchanged (G254).
+- In a report read from right to left: the page of `bicraft-cli view` shows it turned, its slicers' lists
+  included; a map's legend is turned; the list of a dropdown slicer has its boxes at the right; an exported XLSX
+  sheet starts at the right (G256).
+- The minus sign of a number followed by Arabic or Hebrew stays at the left of its digits, and an amount
+  such as `1,234.50 ₪` is in the right order in a visual read from right to left (G254).
+- In the page of `bicraft-cli view`, round points and outlines drawn by the server (high contrast, BIcraft's
+  visuals) answer the pointer again.
+- A save is the old file or the new one, whole, whatever stops it (the program killed, the machine off, a
+  full disk, a folder that became read-only). A project's model, report and other files change together or
+  not at all; a save that was cut short is finished when the project is next opened, and BIcraft says so
+  (G504).
+- A save or a refresh no longer writes over a file another program changed since it was opened: it is refused,
+  the edits are kept, and `file.save {overwrite: true}` writes over it (G504).
+- Unsaved edits that auto-recovery could not bring back are offered: those made after a PBIX refresh, those
+  over a file another program changed meanwhile, those made while the disk was full (G504).
+- With a screen reader, heard with Orca on Linux (G84): the window has a name; the command palette and
+  the formula bar's suggestions say the row that Enter or Tab would take; an error saved with a
+  measure is said; a command, an error or a slicer's item is said once; Save, Close and the like are no
+  longer read as toggles; a Data pane table says whether it is unrolled; the place of a visual counts from
+  one.
+- New measure from the command palette puts the cursor in the formula bar, and a pane opened from the
+  icons at the right takes the focus.
+- Power Query: an empty cell of a CSV file converted to a number, a date or a logical is a blank, no longer an
+  error that failed the sums and groups over its column (G528).
+- Power Query: `Table.ExpandTableColumn` gives blanks for a column some of the nested tables lack, so files whose
+  columns differ can be expanded together, and `Table.ExpandListColumn` keeps the type of the lists' items (G528).
+- A margin rate keeps all its digits when the sales are decimal numbers and the costs fixed decimal ones: it was
+  cut to four decimals wherever the sales were a round number. `DATEDIFF` in minutes no longer counts one too many
+  between times whole minutes apart (G526).
+- The tables of a PBIT or a `model.bim` made from a PBIX show their rows: the engine's own `RowNumber` column was
+  looked for in their source, and none was found (G538).
+- A visual's data exported to XLSX shows as the report does in a spreadsheet: numbers, percentages, amounts and
+  dates in their formats, columns wide enough, a matrix's columns in its order. Dates before March 1900 and whole
+  numbers of more than 15 digits, which a spreadsheet would change, are written as text; a text too long for a cell is cut
+  and the export says so (G532).
+- A CSV export or a table copied from the app no longer lets a spreadsheet run a column's name or a measure's text as
+  a formula (G532).
+- Links work in an exported PDF: a text box's, a table's web addresses, buttons, and page navigators. Japanese is
+  drawn with the IPA fonts where a Linux computer has them, and text no font can draw can still be searched and copied (G532).
+- Exporting to PDF takes less than half the time on a simple report, with the same drawing (G430).
+- Linux: without a graphical session, or with one that does not answer, the app says which variable names it and what to
+  do, instead of an internal error; the package list for a missing library names each package once (G536).
+- Linux: on a system where the programs cannot start (Alpine, an older glibc), `install.sh` says why and installs nothing, and
+  the AppImage says it needs glibc. A release that would need a newer glibc than 2.35 is no longer built (G536).
+- Behind a proxy, 32 open pages took every connection its address may have, and nobody could turn a page
+  any more: a page's event stream now counts for its reader.
+- The visuals' answers a server keeps for a report that never changes were never emptied: at most 256 MiB, or a
+  quarter of the memory budget.
+- An export could be gone before its reader fetched it when others exported at the same time.
+- A page drawn as of a day's first instant (`as_of`) could show what `NOW()` gave earlier that day.
+- A reader with model roles who left while their rows were first computed left an error to the next readers
+  with the same roles.
+- A step that Power Query folds gives what it gives over the rows imported, compared on real PostgreSQL,
+  MySQL, MariaDB, SQL Server, ClickHouse and Trino servers with random queries over difficult values
+  (G482). Among what differed:
+  - SQL Server: a statement of more than about 2,000 characters failed (*the server's answer ended early*).
+  - ClickHouse: sums and row calculations over a nullable column failed; `NaN`, whole numbers past 32
+    bits and dates outside 1900–2299 were compared or sorted otherwise.
+  - Trino: times were rounded to the millisecond, the last instant of a day falling on the next one.
+  - PostgreSQL: `NaN` passed the filter `> n`; a column with a case-insensitive collation was grouped and
+    joined by it.
+  - MySQL and MariaDB: logical columns of combined tables loaded as numbers; a DirectQuery visual filtered
+    by a logical column and a text one lost the texts with spaces at the end.
+  - Sums of whole numbers past 64 bits were an error, or another number without one.
+  - A combined table sorted by a column that a later step removes failed at the source.
+- A merge written over your project is made whole or not at all, and never over what another program saved
+  meanwhile; hierarchy levels and calculation items beside a conflict keep numbers of their own (G486).
+- Finishing a save that was cut short keeps what was changed since, is not stopped by a file put in its place,
+  is not taken for done when a synchronised folder brought part of its files, never follows a link out of the project, and is always said,
+  on the command line too (G504).
+- A sum of ten numbers or more keeps the type of its operands: ten whole numbers make a whole number in
+  the answer of a query (`10`, not `10.0`), and a decimal sum with a whole number past 2^53 has the
+  last digits of a decimal number (G442).
+- `COMBIN` and `COMBINA` of something that is not a number (`0 / 0`) no longer run without end, and
+  `PATHITEM` and `PATHITEMREVERSE` answer blank at any position the path does not have (G442).
+- **A column a role hides stays hidden when it is renamed**: the role kept the old name and hid nothing (G452).
+- In visual calculations, `MAXX` gives the largest value (it gave the number of distinct ones), `SIGN` of 0 is 0, and every
+  function, conversion and comparison gives what it gives in a measure: blanks in `ROUND`, `MOD`, `MIN`, `MAX` and
+  `SWITCH`, texts in `COUNTX`, divisions by zero in a condition (G378).
+- `ALLSELECTED` of several columns, as a table, lists the selected combinations only, so ranks and counts over it follow
+  the filters; `ALLNOBLANKROW` of a column keeps the blanks of its own table (G458).
+- Edit groups works after the grouped column or its table is renamed (G452).
+- A product or a sum of whole numbers through a variable keeps its last digits past 9·10^15 (G286).
+- A table of columns alone filtered by a measure no longer shows rows where the measure is blank, whatever its size; "Show
+  items with no data" keeps them (G355).
+- The whole numbers of a table a query defines (`DEFINE TABLE`, `DEFINE COLUMN`) add up exactly past
+  9,000,000,000,000,000, as a model's do: the last digit of the sum could be wrong (G286).
+- `AVERAGEX` of equal values is that value whatever their number, so `TOPN` and `RANKX` see that they tie (G319).
+- Time functions over a date column that also holds times lost every value of a day but the first: periods now have
+  them all, and closing balances read the whole last day. A fiscal year's end can be written as a month's name
+  or with the year first (`"Jun 30"`, `"2023-06-30"`), and `3/6` is March 6 in Japanese and other month-first models (G570).
+- A slicer lists "(Blank)" when rows of a related table match none of its rows, so they can be chosen (G572).
+- A chart with a legend or small multiples, and a matrix with columns or several levels, sorted by a value order their
+  categories by the value of each one whole, no longer by its largest or smallest piece (G572).
+- **Security:** a visual over a DirectQuery table ignored the row filters of model roles, for a server's readers
+  and for View as: it now keeps to the rows the roles keep (G566).
+- A server's reader held to model roles is no longer told of rows its roles hide by the report itself (the
+  items of filters and slicers, excluded points, colours, expansions, bookmarks, "Applied filters" of an
+  export), by the error of a role's filter, by an aggregation table's sums, nor by an error that tells a
+  hidden name from a missing one (G566).
+- The total of a Waterfall+ past 200 steps, and the shares of a Marimekko past 20 series or 50 categories and of a stacked or
+  100 % Line / Area+ past 12 series, are of all the data: what has no mark of its own is one called Other. They were of
+  the first ones only. A Scatter+ no longer gives its later series the 12th one's name and colour (G462).
+- A bullet chart or a dumbbell with more rows than fit draws as many as fit instead of nothing (G110).
+- Visuals over DirectQuery tables show only the rows the roles keep, under View as and a server's model roles:
+  one that did not need every column of its tables showed all of them. `dax.evaluate` was right.
+- DirectQuery visuals answered from the source's groups have the values of the same rows imported where they had
+  not: a sort by an average, the latest date of a relationship's own column, a measure filter that a blank passes,
+  items with no data, a minimum over NaN, a sum past 64 bits on MySQL and MariaDB, a constant past 2^53 in an
+  iterator (G285).
+- Models of many tables, measures and visuals: saving a PBIX, opening one and checking a report no longer take
+  time that follows the square of the objects, and measures that share others are evaluated once (G540).
+- A formula or a Power Query query that somebody else changed while you were editing it is no longer replaced
+  without a word: the app says so and lets you choose (`expected_expression`) (G542).
+- Opening another file on a server no longer drops the other editor's unsaved changes (G542).
+- Edits recovered after a crash: an undo that went back past a recovery copy (an import, a refresh) no longer
+  loses the edits made before it (G542).
+- When the network loses the answer to a change, the browser app says that the change may have been made (G542).
+- Excel workbooks: a table without a header row keeps its first row; numbers whose format shows a letter (`0 \d`) are no
+  longer dates, and hours under a day are on 1899-12-31, next to those of a day or more; a title above the
+  headers is not taken for them; `Excel.Workbook` reads its options record. Password-protected
+  files say what they are and what to do (G582).
+- Power Query functions answer as their reference pages say for null, nothing, another type, a negative count or an
+  error inside a list (1,914 calls of 540 functions compared): `Text.At(null, 0)` is null, `Date.From(-1.25)` is
+  29 December 1899, two columns can exchange their names in one rename, a field given twice is an error. Error
+  messages are those users quote from Power BI Desktop (`The 'count' argument is out of range.`, `We couldn't convert to Number.`),
+  so queries that test them take the same branch. Written from the public pages, not compared with Desktop (G586).
+- One of BIcraft's own visuals that has nothing to draw says why: no value, none above zero, or not enough room (G534).
+- In those visuals, labels no longer lie on bars, targets or one another, rows past the room are counted instead of
+  squeezed, a blank category is named, and a gauge with a negative value has a scale that reaches it (G534).
+- The report templates give no verdict without data ("−100 % in twelve months", "▼ behind plan"): they show "–" or
+  "No data for this selection" (G534).
+- A negative bar's label moved inside the bar reads on it, and a date at the end of an axis is no longer cut (G534).
+- A fixed decimal number beside a decimal constant written without a fraction (`Sales[Amount] + 2.0`), a decimal
+  variable or an `EARLIER` of a decimal column keeps all its digits too, inside an iterator and in a query's own
+  `VAR` as elsewhere. A formula that averages a measure over itself in a branch that is never taken no longer stops
+  the program (G596).
+- Readers of a report on a server see it as it was last saved, also when it was saved, refreshed or its kept rows
+  removed from another browser tab than the one the workspace works in, and their page follows at once (G598).
+- A page embedded with a token no longer receives the addresses of the databases and web sources its model reads (G598).
+- After a group of commands that fails, an undo still takes back one's own change only, where two people edit (G598).
+- The interface in French, German, Spanish, Brazilian Portuguese, Japanese and Chinese, read again: each term
+  said one way everywhere, words taken for another meaning (the ribbon group *Step*, a map's
+  *Property*), shortcuts under the names of the language's keyboards (`Strg+Umschalt+P`, `Suppr`), and
+  sizes, statistics and counts with the language's marks (G257).
+- Japanese and Chinese: brackets, question marks and percent signs come from the letters' own font;
+  German: the opening quotation mark stands in its place (G257).
+- Manage security roles takes the width of a small window instead of a third of it, and a pane's long title
+  goes to a second line instead of under its button (G257).
+- The HTML viewer's menus and dialogs, the report templates' names, the data categories and 172 more fields of the
+  commands' forms speak the interface's language (G257).
+- DAX, each function compared with its page of the reference at its edges (G584): `IFERROR([A] / [B], 0)` gives 0 where
+  `[B]` is 0, not infinity; `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `FLOOR` leave a number that is round already
+  (`ROUNDUP(0.07, 2)` was 0.08); `EDATE` and `EOMONTH` round their months; `FIRSTNONBLANKVALUE` and `LASTNONBLANKVALUE` of a sum
+  gave the total; a what-if parameter of fixed decimal numbers keeps its last value; `ROUND`, `SQRT` and `MOD` of a blank
+  are blank; `SEARCH` finds a word whatever its kana or width; `OR` stops at the first TRUE; joins by name of columns made
+  in a query, and about fifteen rarer cases.
+- A calculation group's expressions for no selection and for several items, with their format strings, are applied, and
+  the model's `selectionExpressionBehavior` followed: they were kept in the file and ignored (G592).
+- `SELECTEDMEASURE()` inside an iterator such as `SUMX` follows each row, as the measure itself does: a calculation item written
+  that way gave wrong totals (G592).
+- Calculation items are listed in their order, not by the alphabet, in visuals and slicers; small multiples follow the
+  column their field is sorted by (G592).
+- `model.replace_dax` repairs a measure with several broken names, one call each, instead of refusing every one; it no
+  longer calls valid a calculated column that `model.validate` refuses (G602).
+- A visual or query that ran out of time names the measure that spent it; a column renamed in a source file is
+  suggested by its new name instead of a column the step uses already (G602).
+- `bicraft-cli` with a closed output pipe keeps its exit code: `validate-dax … | head` said 0 for an
+  invalid expression.
+- `bicraft-cli test --output` leaves the report that was there when the new one cannot be written whole.
+- Undo after a save gives back the same file (G478). In a PBIX, a table removed and saved comes back with its
+  rows, also when its source can no longer be read; the model diagram and the data-load options added since
+  leave the file; the report's parts keep their layout.
+- A PBIX with unsaved edits shows the rows its model stands for: renamed tables and columns no longer show
+  up empty, new data shows at once, and changed calculated columns and tables are evaluated.
+- Undo takes back the choice to ignore privacy levels, and a save is no longer an undo step of its own.
+- A new project made from the open file (**New project**, `project.new`) keeps its model diagram and data-load
+  options.
+- A rule on a visual's title, border or background shows at once.
+- A PBIX takes in one save a renamed relationship and new, removed or changed columns or tables.
+- A field a visual no longer shows is not reported as missing nor counted as used, and a missing field is
+  counted once.
+- An emptied bookmark group goes away, an emptied calculation group can be opened again from a TMDL
+  project, and removing a calculation item closes the gap in the items' order.
+- An empty description, display folder or format string given to a new object is none, as in the file.
+- Get data reads files as public data sites publish them (G578): JSON whose records lack fields, hold other records or
+  come one per line; text files with a title above the table, years as headers, a column blank at first or codes that
+  begin as numbers; names that differ by their case or end with a space; `.gz` files. It says which
+  columns or lines it leaves out, and when a code loses its zeros.
+- Get data lists a Parquet file of nested columns without decoding its whole first row group (G578).
+- Readers held to roles, and View as, read tables of any size: past 2,000,000 rows every visual showed an error (G484).
+- A bookmark added after changing page goes back to that page, not to the one the report opens on (G594).
+- Measures that call one another more than 24 levels deep have a value, up to 4,096 levels, in visuals and queries;
+  one read by many paths through `CALCULATE` or an iterator is evaluated once for the same filters, where 20 levels
+  could take minutes. Measures that read one another in a circle are refused with their path (G541).
+- A whole number read through several measures stays one instead of becoming a decimal number (G541).
+- IBM Db2: BIcraft could not read a statement's answer from a real Db2 for Linux, UNIX and Windows; tried against one, it now
+  does, and `BOOLEAN` columns are logical (G612).
+- DirectQuery, whatever the source: a slicer offers "(Blank)" for the rows whose key its table does not have, and a value that is no
+  number in a joined table passes no condition (G612).
+- ClickHouse: sums of 38-digit decimals, of `UInt64` columns and past 64 bits were another number without an error; on
+  ClickHouse and Trino, a DirectQuery minimum or maximum over a value that is no number passed it over (G612).
+- MySQL and MariaDB: a zero date (`0000-00-00`) was counted, and was the earliest date, in queries the server computes (G612).
+- Data view: a number wider than its column lost its first digits, so `11.610000000000001` read `610000000000001` (G515).
+- "Show items with no data" lists the same items whether a measure filters the visual or not, and the items without a value
+  of a large DirectQuery table too (G596).
+- Visual calculations compute with dates, times and Currency values as measures do (`[Date] + 1`, `DATEDIFF`, `FORMAT`,
+  amounts rounded to four decimals), and have the text, date, mathematical, financial and statistical functions of
+  measures; a calculation that gives a date is drawn, sorted and exported as one, and a whole number is
+  exported `5`, not `5.0` (G544).
+- A visual saved sorted by a visual calculation is drawn in that order, and conditional formats that read a
+  calculation are drawn (G610).
+- `MIN` and `MAX` of two dates give a date, not a number.
+- A slicer over DirectQuery or Dual tables lists "(Blank)" when related rows match none of its items, as over imported ones (G593).
+- A table of columns of two tables under a top N filter lists the same rows when aggregation tables, or the groups of
+  another DirectQuery table, answer the filter: it listed the combinations of another fact (G593).
+- A filter that aggregation tables cannot apply is applied to the detail table instead of being left out (G593).
+- `CUMIPMT` and `CUMPRINC` keep their digits at very small rates (G584).
+- Under a memory limit (`BICRAFT_MEMORY_LIMIT`), a page over tens of millions of rows no longer takes the
+  process past it: a visual that cannot fit is refused with the limit named, and so are a save and a
+  refresh, before they take any memory (G31). What they hold in memory is still large (G438).
+- The average of a constant such as 0.1 over the rows of a table (`AVERAGEX(Sales, 0.1)`) is that constant.
+  It was 0.10000000000000002 or 0.09999999999999999 for some numbers of rows, so that a ranking or a `TOPN`
+  told apart rows of the same average (G319).
+- In the Data view, a number, a text or a date wider than its column says that it is cut, and the pointer shows it whole:
+  11.610000000000001 no longer reads 610000000000001 (G515).
+- `bicraft-cli redact sales.pbip` works in the project's own folder, and a report opened by its bare name finds the
+  other reports of its folder for cross-report drillthrough (G513).
+- A search in a slicer, a table or the Filters pane finds the blank by its name in the language of the interface (G564).
+- A table's column is wide enough for its longest values, also those past its first 201 rows, in the app and the
+  HTML viewer (G556).
+- The „ of a German text stands in its place in report pages, pictures and PDF files (G553).
+- `render`, `export-pdf` and `view` say so when `--lang` names a language BIcraft does not write in (G512).
+- `source.navigate` takes `hierarchical` for Spark, `view.interact` refuses a misspelt parameter (G476), and messages
+  and command descriptions no longer hold runs of spaces (G598).
+- Get data says when texts such as `NA`, `-` or `..` keep a column of numbers as text, and one button makes them
+  blank. It reads files of fixed width, numbers with spaces between thousands, percentages with their format, lists deep inside a JSON
+  document, a sheet's decimals that come after its first rows, and `.gz` texts of any size (G632).
+- A refresh says which columns have values that no longer read as their type and are left blank (G632).
+- A role whose filter reads the clock (`TODAY()`) shows the rows of the day, not those of the day the file was opened;
+  a calculated column added since the last refresh can be read under a role, with the values a refresh gives it (G640).
+- Visual calculations: a matrix sorted by one sorts its groups too, Currency values and dates keep their type through
+  `DIVIDE`, `AVERAGEX`, variables and `IF`, and an average of equal numbers is that number (G640).
+- The preview of a filter over a full outer join no longer shows rows whose match is further down, and a damaged `.xls` cut in
+  its list of sectors is an error (G640).
+- Undo after a refresh that applied an incremental refresh policy to a PBIX, or a save of edits it left unsaved,
+  keeps the policy's partitions and their rows, instead of loading the table again without its archive (G620).
+- The query of a table whose refresh policy was applied is read wherever the model's queries are: `redact`
+  hides the servers it names, `unused` no longer offers to remove what it reads, `sources rebase` and
+  renames change it. The policy's own copy of the query follows the table's, so that a refresh by
+  periods does not read the old source (G620).
+- A measure under a calculation item has the type of what the item gives: a Currency beside a halved whole number is no
+  longer cut to four decimals. `ALLSELECTED` in a calculation item or a function of the model restores
+  the filters of a DAX query (G620).
+- Get data reads the first 5,000 rows of a sheet to choose its columns' types, as it does of text files: whole numbers
+  followed by decimals are no longer rounded, nor codes such as `2A` lost (G620).
+- The values the HTML viewer gives a screen reader have their own dynamic formats (G620).
+- `bicraft-cli run` answers an unknown command with the command line's own words (G620).
+- Export data gives what the visual shows (G646): a matrix's or a chart's visual calculations and percentages of a
+  row or column total are the visual's own (they were computed as if it were a table), its rows come in its
+  axis' order, items with no data are kept, fields the visual hides are left out, names are those shown, and numbers have
+  the format the visual gives the field.
+- A matrix draws its values that are texts, and a table more than 24 columns (200, and it says how many it leaves out).
+- The HTML viewer draws every value of a matrix (it drew four), long identifiers with every digit, and
+  dates and numbers as the app writes them in 70 cultures but for some names of days and months.
+- The number formats `Currency`, `Fixed`, `Standard` and `Percent`, and a format's section for zero, are drawn.
+- Copied cells hold a long text whole, and a copy of more than 20,000 cells says how many it leaves out.
+- Converting a report no longer undoes its visual groups; when an old report's groups are undone as Power BI Desktop
+  does, the conversion says so (G588).
+- A project, a template or a `model.bim` made from a PBIX keeps the model's compatibility level, and a PBIX gets the
+  higher one that user-defined functions need (G588).
+- An open PBIX is saved after a renamed column that calculated columns read, a changed calculated column, two names
+  exchanged, a translated measure moved to another table, or the removal of a table with a calendar. Before the save
+  too, renamed columns keep their own values and changed formulas show theirs, also in a project over its data cache (G588).
+- Removing a column, a measure or a table takes its name out of calendars, roles' hidden columns, aggregation mappings
+  and parameters, and lists them (`references_dropped`) (G588).
+- A project edited since its data was cached converts to PBIX; columns whose source name begins or ends with a space
+  are loaded; saving as TMDL says what TMDL cannot hold (G588).
+- A project saved as another project keeps the rows of its last refresh: the new one had none, and said nothing (G644).
+- A report whose grouped visuals BIcraft 0.9.0 or before saved outside their group, where Power BI Desktop shows them too:
+  Validate report says so, and Repair report puts them back (G645).
+- A report with a table from a database could not be saved as a `.pbix`, and Close & Apply refused its queries (G618).
+- A report opened again can be refreshed and its queries shown: the app asks for the folder, the user name and
+  the password it needs, where it named environment variables and a command-line option (G618).
+- The search of the format pane finds a visual's title from either tab, and `Sales = …` typed after the proposed
+  `Measure = ` names the measure (G618).
+- One measure with `ALLSELECTED` in a model no longer makes DAX queries refuse the measures evaluated for rows over
+  two tables. The last value of each claim, lot or task no longer runs without end on small tables, and a measure
+  for each row of a table of more than 8,192 rows reads the facts a few times instead of once a row (G642, G643).
+- The browser app stopped answering for good with five files open on a server reached over HTTP/1.1. A tab whose
+  view the server no longer has opens again on its file, unless it had unsaved edits (G649).
+- A window left open for days (G648): going to another document's tab no longer loses a formula being typed nor mixes the
+  filter values and scroll places of two reports; a closed report leaves the memory at once; the message of a
+  file that did not read, or of an automatic save the disk refused, goes once it does; what another program
+  writes while the file is being read is read too, in `bicraft-cli view` as well; files nobody touches are looked at once a second
+  instead of six times.
+- On a server, a DirectQuery visual stopped by `--max-command-time` no longer makes every later one read all the rows of
+  its tables, and the time also ends a connection or a TLS handshake that a data source leaves unanswered (G672).
+- In a project, a calculated table shows its new rows once the formula of a column it reads changed; it kept the old ones (G672).
+- Get data no longer makes blank, untold, a text of an Excel column that the culture does not read as a number, when the marks for
+  missing values are made blank (G672).
+- Copying cells says how many were left out also after a Ctrl+click on a selection cut short (G672).
+- A visual answered from a user-defined aggregation table keeps its colours, error bars and the name of a share of the total
+  (`%GT …`) when they read an aggregation, and an aggregation table of order dates no longer answers for a detail table
+  related to the calendar by its ship date (G628).
+- Dates across time zones (G676): a date and time with an offset is converted with the local offset of its own
+  date, so that 14 January 23:30 in Paris is no longer the 15th when the data is refreshed in summer;
+  the days under a relative date slicer, a new report's dates and `UTCTODAY()` in a visual follow the right midnight;
+  a server's page filtered to the last minutes or hours no longer stays the same; the server says when `TZ` names
+  a zone it does not know.
+- An open file that does not read for a moment (still being written, conflict markers left by Git) no longer
+  empties the window: it keeps what it shows and reads the file again by itself (G684).
+- A file only fetched again by a synchronising client, or a `.DS_Store` or `desktop.ini` in a project, no longer makes
+  the next save be refused; an image, a custom visual or the refreshed rows of a project that another program changed
+  are shown (G684).
+- A top N filter on a field of more than 20,000 values is applied; it was left out, with a note on the visual, and every
+  row was shown (G439).
+- Under a memory limit, a visual refused for want of memory is tried again after ten seconds instead of staying
+  refused until something changes, and a condition on a column of many different values takes much less memory (G439).
+- The checks no longer warn of sound files: `Number.PI` and five other constants, AtScale's connector, texts and
+  dates asked for a number format, divisions by a constant, the key of a table taken for a foreign key, roles
+  without members, hidden columns a report uses, a caption written over a chart (G680).
+- Visuals, filters and bookmarks follow a renamed hierarchy or level (`hierarchy.set` with `update_report`).
+- Names hard to write: a table named `@x`, a query named `a#(lf)b` or `#shared`, and a button to a page whose
+  name is longer than 200 characters work; exports, prints and downloads are no longer named as a Windows
+  device (`CON`, `aux`); a refused name is said in the message (G674).
+- A TMDL script of a whole model with query groups applies.
+- A PBIX with a relationship over whole-number keys far apart (customer or order numbers of nine digits) is saved,
+  in a few tens of megabytes of memory: it was refused, or took over 13 GB. Queries over such keys take the time of
+  as many keys next to one another, 40 to 100 times less for some of them (G652, G490).
+- A relationship can be drawn between tables of a saved PBIX whose "one" key is a whole number stored without a
+  dictionary: the save was refused (G652).
+- A visual whose measure DAX gives an error for (a Currency too large or divided by zero, a text that is no number…)
+  says which measure and why, instead of a number, a blank or made-up values; so does a table or matrix whose total
+  is in error, which showed the sum of its rows (G597).
+- `IFERROR` and `ISERROR` no longer take a query out of memory, or data that cannot be read, for an error of the
+  expression (G597).
+- Currency values near the largest are added, and multiplied or divided by whole numbers, to the last digit; the
+  standard deviation of a Currency column whose total is past the largest is right (G597).
+- A visual or a query that groups by a measure written over dozens of others, each calling several before it, answers at once: it could
+  compute without end before its first row (G666).
+- A project refreshed after Power BI Desktop saved it became a `.pbix` with Desktop's older rows, without a word;
+  one with Desktop's data was refused, or read its sources again, for a table the last refresh had read. The `.pbix` has
+  the newest rows known of each table and says when they were read, in the answer and in the file (G638, G644).
+- An empty sheet of a workbook is listed in Get data with why it does not load, and a source without columns is refused:
+  it made a table that could not be saved (G578).
+- LibreOffice's own errors in an `.ods` read as in the `.xlsx` it writes (G583).
+- Edits made over a large PBIX that another program replaced meanwhile can be saved, under another name or over it,
+  with the rows the file has now; both failed (G716).
+- A visual calculation over a share or a ratio of an amount made by a calculation item keeps its decimals: it was cut
+  to four (G716).
+- An exported visual gives the group of the blank row the values it shows, for measures that go through the values of
+  another table (G716).
+- Taking in another program's changes is refused, with both names, when the two sides together would hold names one file
+  cannot (G716).
+- The checks no longer read whole DirectQuery tables from their source, call a refusal for memory a fault of the
+  report, or say unfiltered a measure that reads its table through a function (G716).
+- The memory limit counts the columns a save writes again for a new relationship (G716).
+- Rows without a match through an inactive relationship (orders not shipped, tasks not closed) give the related
+  table its "(Blank)" member, as an active relationship's do: a visual by month with `USERELATIONSHIP` shows
+  their total instead of leaving it out without a word, and slicers offer "(Blank)" (G687). A measure that keeps
+  every day up to a date under `USERELATIONSHIP` counts those rows too, a blank being before every day.
+- Saving a PBIX computes again the calculated columns and tables that read what the edits changed (new rows, a
+  measure, a function, a relationship, another calculated column): they kept their old values until a refresh, without a
+  word. One BIcraft cannot compute is named in the save's warnings (G479).
+- A PBIX save takes two columns or tables that exchange their names, a table written again by a TMDL script, a
+  DirectQuery table, a changed expression or type of a column, and calculated columns that call a user-defined
+  function; they were refused (G479).
+- One save that renames what a calculated column reads and also gives it new data, or changes a function it calls,
+  computes the column again; it kept its old values. Converting a file with such edits also names what could not be
+  computed (G479).
+- A PBIX whose date columns have automatic date hierarchies, as Power BI Desktop makes them by default, takes new data
+  and is refreshed; both were refused (G479).
+
 ## [0.14.0] - 2026-12-24
 
 ### Added
@@ -1909,7 +2775,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.15.0
 [0.14.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.14.0
 [0.13.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.13.0
 [0.12.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.1

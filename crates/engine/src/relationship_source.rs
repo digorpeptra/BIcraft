@@ -178,7 +178,7 @@ pub(crate) struct Reader<'a> {
     pub(crate) privacy: &'a crate::source_settings::UserPrivacy,
     pub(crate) root: Option<&'a std::path::Path>,
     pub(crate) clock: i64,
-    pub(crate) offset_minutes: i32,
+    pub(crate) offset_minutes: Option<i32>,
 }
 
 /// The keys among the model's tables whose query can hold them; each key a [`Link`], or passed
@@ -213,8 +213,7 @@ pub(crate) fn read(model: &SemanticModel, r: &Reader<'_>) -> (Vec<Link>, Vec<Val
         Limits::default(),
     );
     opts.connectors = r.connectors.clone();
-    opts.clock_utc_ms = Some(r.clock);
-    opts.clock_local_offset_minutes = Some(r.offset_minutes);
+    crate::clock::set_on(&mut opts, r.clock, r.offset_minutes);
     let (keys, skipped) = match bicraft_data::m::source_keys(&exprs, &opts) {
         Ok(r) => r,
         Err(e) => {

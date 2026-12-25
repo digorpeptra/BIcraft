@@ -208,6 +208,180 @@ fn card_cases() -> Vec<Case> {
     ]
 }
 
+/// The format options the built-in card, slicer and matrix have too (G151): a case per visual and
+/// shape, each colour its own so that a test finds what drew it.
+fn option_cases() -> Vec<Case> {
+    let text = |prefix: &str, color: &str| {
+        json!({format!("{prefix}Bold"): true, format!("{prefix}Italic"): true, format!("{prefix}Underline"): true,
+               format!("{prefix}Color"): color})
+    };
+    let all = |parts: &[Value]| {
+        let mut o = json!({});
+        for p in parts {
+            o = with(o, p.clone());
+        }
+        json!({"options": o})
+    };
+    let looks = json!({"cardFill": "#F0F8FF", "accentShow": true, "accentColor": "#C00001", "cardGap": 20, "cardPadding": 14,
+                       "outlineShow": true, "outlineColor": "#00C002", "outlineWidth": 2});
+    let one =
+        json!({"rows": [[null, 1234567]], "categoryName": "", "names": ["Sales"], "formats": ["", "#,0"]});
+    let items: Value = (0..9).map(|i| json!([format!("Item {i}")])).collect();
+    let slicer = json!({"rows": items, "selected": ["Item 1"]});
+    let own = json!({"itemChosenText": "#C00003", "itemBack": "#F0FFF0", "itemEdge": "#00C004", "itemGap": 10, "itemPadding": 20});
+    let areas = [("North", 2), ("South", 0), ("West", 1)];
+    let cells = json!({"valueFill": "#F0F0FF", "valueAlign": "start", "colHeadAlign": "center", "rowHeadFill": "#FFF0F5", "rowIndent": 30,
+                       "totalColor": "#C00005", "verticalShow": true, "gridColor": "#00C006", "gridWidth": 2, "gridStyle": "dotted"});
+    vec![
+        (
+            "option_card",
+            "card",
+            with(
+                cards(regions(4), "Region"),
+                all(&[
+                    looks.clone(),
+                    text("cardTitle", "#0000C1"),
+                    text("label", "#0000C2"),
+                ]),
+            ),
+            520.0,
+            260.0,
+        ),
+        (
+            "option_card_one",
+            "card",
+            with(one.clone(), all(std::slice::from_ref(&looks))),
+            260.0,
+            140.0,
+        ),
+        (
+            "option_card_one_minimal",
+            "card",
+            with(
+                one,
+                all(&[
+                    looks,
+                    json!({"stylePreset": "minimal"}),
+                    text("heading", "#0000C3"),
+                    json!({"headingText": "Year"}),
+                ]),
+            ),
+            260.0,
+            140.0,
+        ),
+        (
+            "option_slicer",
+            "slicer",
+            with(slicer.clone(), all(&[own.clone(), text("item", "#0000C4")])),
+            220.0,
+            200.0,
+        ),
+        (
+            "option_slicer_buttons",
+            "slicer",
+            with(slicer, all(&[own, json!({"slicerMode": "buttons"})])),
+            420.0,
+            200.0,
+        ),
+        (
+            "option_matrix",
+            "matrix",
+            with(
+                matrix(&areas, 2, &["Sales", "Margin"]),
+                all(&[
+                    cells.clone(),
+                    text("colHead", "#0000C5"),
+                    text("rowHead", "#0000C6"),
+                ]),
+            ),
+            680.0,
+            260.0,
+        ),
+        (
+            "option_matrix_bands_rtl",
+            "matrix",
+            with(
+                matrix(&areas, 2, &["Sales"]),
+                json!({"options": {"bands": true, "bandColor": "#FFFFE1", "colHeadAlign": "start", "valueAlign": "center",
+                                   "verticalShow": true, "styleDirection": "rtl"}}),
+            ),
+            480.0,
+            240.0,
+        ),
+    ]
+}
+
+/// Each of these options draws what it says (G151).
+#[test]
+fn the_options_of_the_card_the_slicer_and_the_matrix_reach_their_drawing() {
+    let all = option_cases();
+    let of = |name: &str| -> Vec<Value> {
+        let (_, kind, input, w, h) = all.iter().find(|c| c.0 == name).unwrap();
+        let out = chart_pack::layout(kind, input, *w, *h).json_scrolled();
+        out["prims"].as_array().unwrap().clone()
+    };
+    let mut errors = Vec::new();
+    for (name, key, value, at_least) in [
+        ("option_card", "fill", "#F0F8FF", 4),
+        ("option_card", "fill", "#C00001", 4),
+        ("option_card", "stroke", "#00C002", 4),
+        ("option_card_one", "fill", "#F0F8FF", 1),
+        ("option_card_one", "fill", "#C00001", 1),
+        ("option_card_one", "stroke", "#00C002", 1),
+        ("option_card_one_minimal", "fill", "#F0F8FF", 1),
+        ("option_card_one_minimal", "stroke", "#00C002", 1),
+        ("option_slicer", "fill", "#F0FFF0", 4),
+        ("option_slicer", "fill", "#C00003", 1),
+        ("option_slicer_buttons", "fill", "#F0FFF0", 5),
+        ("option_slicer_buttons", "stroke", "#00C004", 5),
+        ("option_slicer_buttons", "fill", "#C00003", 1),
+        ("option_matrix", "fill", "#F0F0FF", 6),
+        ("option_matrix", "fill", "#FFF0F5", 6),
+        ("option_matrix", "fill", "#C00005", 7),
+        ("option_matrix", "stroke", "#00C006", 6),
+        ("option_matrix_bands_rtl", "fill", "#FFFFE1", 3),
+    ] {
+        let n = of(name).iter().filter(|p| p[key] == value).count();
+        if n < at_least {
+            errors.push(format!(
+                "{name}: {n} of {key} {value}, at least {at_least} expected"
+            ));
+        }
+    }
+    for (name, color) in [
+        ("option_card", "#0000C1"),
+        ("option_card", "#0000C2"),
+        ("option_card_one_minimal", "#0000C3"),
+        ("option_slicer", "#0000C4"),
+        ("option_matrix", "#0000C5"),
+        ("option_matrix", "#0000C6"),
+    ] {
+        let l = of(name);
+        let texts: Vec<&Value> = l
+            .iter()
+            .filter(|p| p["t"] == "text" && p["fill"] == color)
+            .collect();
+        let styled = |p: &&&Value| p["weight"] == 700 && p["italic"] == true && p["underline"] == true;
+        if texts.is_empty() || texts.iter().filter(styled).count() != texts.len() {
+            errors.push(format!(
+                "{name}: the texts in {color} are not bold, italic and underlined"
+            ));
+        }
+    }
+    // a level's members stand further in by the indent set
+    let matrix = of("option_matrix");
+    let x = |s: &str| {
+        matrix
+            .iter()
+            .find(|p| p["text"] == s)
+            .and_then(|p| p["x"].as_f64())
+    };
+    if !matches!((x("North"), x("North 1")), (Some(a), Some(b)) if b - a > 25.0) {
+        errors.push("option_matrix: the indent".into());
+    }
+    assert!(errors.is_empty(), "{}", errors.join("; "));
+}
+
 fn slicer_cases() -> Vec<Case> {
     let items = |n: usize| -> Value { (0..n).map(|i| json!([format!("Item {i}")])).collect() };
     let hebrew = || json!([["الرياض"], ["جدة"], [null], ["תל אביב (12)"], ["جدة"], [LONG]]);
@@ -485,11 +659,12 @@ pub(crate) fn cases() -> Vec<Case> {
     let mut l = card_cases();
     l.extend(slicer_cases());
     l.extend(matrix_cases());
+    l.extend(option_cases());
     l
 }
 
 fn golden_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/report/table_pack_golden.json")
+    Path::new(crate::ENGINE).join("tests/report/table_pack_golden.json")
 }
 
 /// The golden file's text: one primitive, hit or scroll bar per line.
@@ -549,7 +724,11 @@ fn the_rust_layouts_match_the_golden_file() {
     same(&Value::Object(got.clone()), &want, "golden").unwrap();
     for (name, v) in &got {
         let n = v["prims"].as_array().unwrap().len() as u64;
-        assert_eq!(n == 0, name.starts_with("empty"), "{name}: {n} primitives");
+        assert_eq!(
+            crate::chart_pack_tests::draws_nothing(&v["prims"]),
+            name.starts_with("empty"),
+            "{name}: {n} primitives"
+        );
         // every hit names drawn primitives
         for h in v["hits"].as_array().unwrap() {
             let with = h["with"].as_array().cloned().unwrap_or_default();
@@ -897,9 +1076,9 @@ hostile(make("en-US"), dataView(cats, vals));
         "before": "Region 1", "wheeled": "Region 9", "arrow": 1, "end": "Region 40", "home": "Region 1",
         "bar": ["0", "Scroll", true], "own": ["A", "1.5k€", "Sales", "B", "20", "Sales"], "one": ["1,234.5", "Sales"], "none": 0,
         "rtl": [true, "rtl", true], "contrast": "#FFFF00",
-        "cards": [["layout", "Layout"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"],
+        "cards": [["layout", "Layout"], ["cards", "Cards"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"],
                   ["categoryLabels", "Labels"], ["style", "Style"]],
-        "fr": ["Disposition", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
+        "fr": ["Disposition", "Cartes", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
     });
     check(&got, &want);
 }
@@ -1134,6 +1313,7 @@ fn hits(s: &Session, v: &str, first: usize) -> Vec<bicraft_render::hits::Hit> {
     let o = bicraft_render::RenderOptions {
         system_fonts: false,
         hits: true,
+        raw: true,
         scroll: [(v.to_string(), first)].into_iter().collect(),
         ..bicraft_render::RenderOptions::default()
     };

@@ -167,20 +167,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut close = false;
     let mut go = None;
-    egui::Window::new(l.t(
-        "Autodetect relationships",
-        "Détecter automatiquement les relations",
-    ))
-    .id(egui::Id::unique("bicraft-autodetect"))
-    .collapsible(false)
-    .resizable(false)
-    .open(&mut open)
-    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-    .show(ctx, |ui| {
-        ui.set_width(480.0);
-        widgets::dialog_body(ui, "bicraft-autodetect-body", |ui| body(ui, &mut d, l));
-        go = footer(ui, &mut d, l, &mut close);
-    });
+    egui::Window::new(l.t("Autodetect relationships", "Détecter les relations"))
+        .id(egui::Id::unique("bicraft-autodetect"))
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            widgets::dialog_width(ui, 480.0);
+            widgets::dialog_body(ui, "bicraft-autodetect-body", |ui| body(ui, &mut d, l));
+            go = footer(ui, &mut d, l, &mut close);
+        });
     if crate::keyboard::escape(ctx) {
         close = true;
     }

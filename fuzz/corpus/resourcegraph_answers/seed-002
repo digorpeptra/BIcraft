@@ -1,0 +1,1 @@
+{"error":{"code":"BadRequest","message":"the query is not valid","details":[{"code":"InvalidQuery","message":"unknown table"}]}}

@@ -22,7 +22,13 @@
 //! ([`Session::security_now`]: the served roles, narrowed by View as) key it, so callers with other
 //! roles, another user or another text never read each other's rows.
 //!
-//! A session keeps one secured state per set of roles and user ([`SecuredStates`]), so readers
+//! Callers share a state, and its answers, when it holds the same rows for them ([`Share`]): those
+//! with the same roles, and, when a role's filter reads who the caller is, those for whom it keeps
+//! exactly the same rows. An evaluation on a shared state that reads the caller's user name or text
+//! gives its answer to that caller alone, who has a state of its own from then on, and the shared one
+//! is dropped: what was computed for one caller is never given to another.
+//!
+//! A session keeps one secured state per set of rows ([`SecuredStates`]), so readers
 //! with different roles evaluate side by side instead of rebuilding each other's state: at most
 //! [`MAX_SECURED`] of them, together at most a [`SECURED_SHARE`]th of the memory budget (when
 //! there is one), the least recently used going first. A state built on other data (a refresh,
@@ -35,17 +41,23 @@ use std::sync::{Arc, Mutex, TryLockError};
 use super::fork::{Inherited, StateRef};
 use super::store::{Codes, ColData, Derived, Miss};
 use super::{Ctx, PreviewCache, PreviewLimits, State, general, memory};
+use bicraft_scan::RowSet;
+use bicraft_vertipaq::CellValue;
+
 use crate::Session;
 use crate::interact::ViewAs;
 
-/// Largest table (in rows) View as reads to apply a role's filters.
-const RLS_TABLE_ROWS: usize = 2_000_000;
+/// Fewest rows kept for their column to stay compressed ([`keep_rows`]); fewer hold a code each.
+#[cfg(not(test))]
+const MIN_PACKED_ROWS: usize = 1 << 16;
+#[cfg(test)]
+const MIN_PACKED_ROWS: usize = 32;
 
 /// The rows each secured table keeps under one View as state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Security {
-    /// Lower-cased table name → rows kept (ascending); tables not listed keep every row.
-    keep: HashMap<String, Arc<Vec<u32>>>,
+    /// Lower-cased table name → rows kept; tables not listed keep every row.
+    keep: HashMap<String, Arc<RowSet>>,
     /// A role filter could not be evaluated: every read under View as fails with this.
     error: Option<String>,
     /// Lower-cased table name → whether it shows its virtual blank row under the roles.
@@ -64,7 +76,7 @@ pub(super) struct Security {
 
 impl Security {
     /// The rows table `table` keeps (`None`: every row); the error of a failed computation.
-    pub(super) fn rows_of(&self, table: &str) -> Result<Option<Arc<Vec<u32>>>, Miss> {
+    pub(super) fn rows_of(&self, table: &str) -> Result<Option<Arc<RowSet>>, Miss> {
         if let Some(e) = &self.error {
             return Err(Miss::Error(e.clone()));
         }
@@ -97,6 +109,18 @@ impl Security {
             return Err(self.hidden(format!("column '{table}'[{column}]")));
         }
         Ok(())
+    }
+
+    /// Why a column of a filtered table could not be read, as its reader is told: under a server's
+    /// model roles without the reason, which may size the rows it does not see (the memory they
+    /// take).
+    pub(super) fn unread(&self, why: Miss) -> Miss {
+        match why {
+            Miss::Error(_) if self.served => {
+                Miss::Error("a column this needs cannot be read now under your roles".into())
+            }
+            why => why,
+        }
     }
 
     /// The error of reading the hidden `object`, which it names unless built for a server's
@@ -175,24 +199,59 @@ pub(crate) fn object_security(roles: &[&bicraft_model::Role]) -> Result<Hidden, 
 }
 
 /// Most secured states a session keeps at once.
-const MAX_SECURED: usize = 8;
+const MAX_SECURED: usize = 32;
 
 /// The secured states together keep at most this share of the session's memory budget: the
 /// least recently used beyond it are dropped (the one in use always stays).
 const SECURED_SHARE: usize = 4;
 
-/// What a secured state is built for besides the data: the roles and user (or why they fail),
-/// and whether a server's model roles gave them. Compared whole, never through a hash.
-type Ident = (Result<ViewAs, String>, bool);
+/// What a secured state is built for besides the data. Compared whole, never through a hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Ident {
+    /// The roles (or why they fail); with the user and the text, but for [`Share::Roles`].
+    pub(super) who: Result<ViewAs, String>,
+    /// A server's model roles gave them.
+    pub(super) served: bool,
+    pub(super) share: Share,
+}
 
-/// The data a secured state was built on: (revision, data fingerprint, data generation).
-type DataKey = (u64, u64, u64);
+/// Who reads a secured state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Share {
+    /// Whoever holds its roles: nothing reads who they are.
+    Roles,
+    /// Whoever its roles keep the same rows for: the first of them names it.
+    Rows,
+    /// One caller: something evaluated for it reads who it is.
+    Own,
+}
+
+/// The callers told apart from those who hold the same roles, at most: past it every caller is.
+const MAX_TOLD_APART: usize = 4096;
+
+/// The data a secured state was built on: (revision, data fingerprint, data generation), and the clock
+/// its filters read ([`clock`]).
+type DataKey = (u64, u64, u64, u64);
+
+/// The clock as the roles' filters read it (`TODAY()`): like the answers, the rows they keep are those
+/// of the day, or of the moment a caller sets.
+fn clock(s: &Session) -> u64 {
+    super::clock_key(s, &unlimited(s))
+}
 
 /// A secured state and what it was built for.
 #[derive(Default)]
 pub(super) struct SecuredSlot {
     key: Option<(DataKey, Ident)>,
-    pub(super) state: State,
+    /// The caller of the evaluation running on a state others share.
+    caller: Option<ViewAs>,
+    /// (on the heap: a session holds [`MAX_SECURED`] slots, and is moved over threads' stacks)
+    pub(super) state: Box<State>,
+}
+
+/// `x` as a key of [`SeenValues::numbers`] (0 has one).
+pub(crate) fn number_bits(x: f64) -> u64 {
+    if x == 0.0 { 0 } else { x.to_bits() }
 }
 
 /// The session's secured states, one per [`Ident`] (`preview.rs`, `PreviewCache::secured`).
@@ -202,9 +261,29 @@ pub(super) struct SecuredStates {
     /// Which slot holds which ident. Locked briefly, never while waiting for a slot: a slot is
     /// only tried (`try_lock`) under it, and an evaluation ending takes it with its slot held.
     index: Mutex<Index>,
+    /// The callers whose evaluations read who they are.
+    told_apart: Mutex<ToldApart>,
     /// Secured states built, and dropped to make room (`dax.memory`'s `secured`).
     builds: AtomicU64,
     evictions: AtomicU64,
+}
+
+/// Whose evaluations read who the caller is, in one revision of the session. A caller missing here
+/// costs a state built for nothing, never another caller's answer ([`SecuredStates::settle`]).
+#[derive(Default)]
+struct ToldApart {
+    revision: Option<u64>,
+    /// The [`clock`] `rows` and `kept` are of.
+    clock: u64,
+    /// Every caller: a measure reads it.
+    all: bool,
+    /// The roles whose filters read it.
+    roles: HashSet<String>,
+    callers: HashSet<ViewAs>,
+    /// The state each caller with one of these roles shares, once the rows it keeps are known.
+    rows: HashMap<(ViewAs, bool), Ident>,
+    /// The rows of those states, while they are kept.
+    kept: Vec<(std::sync::Weak<Security>, Ident)>,
 }
 
 #[derive(Default)]
@@ -259,6 +338,115 @@ impl SecuredStates {
         self.index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn told_apart(&self, s: &Session) -> std::sync::MutexGuard<'_, ToldApart> {
+        let mut g = self
+            .told_apart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.revision != Some(s.revision) {
+            *g = ToldApart {
+                revision: Some(s.revision),
+                ..ToldApart::default()
+            };
+            // what the model's own text says, before the first evaluation finds it out
+            if let Some(m) = s.model.as_ref() {
+                let mut measures = m.tables.iter().flat_map(|t| &t.measures);
+                g.all = measures.any(|x| reads_who(&x.expression));
+                for r in &m.roles {
+                    let mut filters = r.table_permissions.iter();
+                    if filters.any(|t| t.filter_expression.as_deref().is_some_and(reads_who)) {
+                        g.roles.insert(r.name.clone());
+                    }
+                }
+            }
+        }
+        let now = clock(s);
+        if g.clock != now {
+            g.clock = now;
+            g.rows.clear();
+            g.kept.clear();
+        }
+        g
+    }
+
+    /// The state `v` reads: the one of its roles, unless something evaluated for this caller, or for
+    /// whoever holds one of these roles, reads who the caller is.
+    pub(super) fn ident(&self, s: &Session, v: &Result<ViewAs, String>, served: bool) -> Ident {
+        let own = Ident {
+            who: v.clone(),
+            served,
+            share: Share::Own,
+        };
+        let Ok(who) = v else { return own };
+        let g = self.told_apart(s);
+        if g.all || g.callers.len() >= MAX_TOLD_APART || g.callers.contains(who) {
+            return own;
+        }
+        if who.roles.iter().any(|r| g.roles.contains(r)) {
+            let known = g.rows.get(&(who.clone(), served)).cloned();
+            return known.unwrap_or(own);
+        }
+        let mut roles = who.roles.clone();
+        roles.sort_unstable();
+        Ident {
+            who: Ok(ViewAs {
+                roles,
+                ..ViewAs::default()
+            }),
+            served,
+            share: Share::Roles,
+        }
+    }
+
+    /// The state the caller `own` names shares now that its roles' filters are known to keep
+    /// `security`: the one of a caller they keep the same rows for, else one it is the first of.
+    /// `None`: it shares none.
+    fn share_rows(&self, s: &Session, own: &Ident, security: &Arc<Security>) -> Option<Ident> {
+        let who = own.who.as_ref().ok()?;
+        let mut g = self.told_apart(s);
+        if security.error.is_some()
+            || g.all
+            || g.callers.contains(who)
+            || g.rows.len() >= MAX_TOLD_APART
+            || !who.roles.iter().any(|r| g.roles.contains(r))
+        {
+            return None;
+        }
+        g.kept.retain(|(rows, _)| rows.strong_count() > 0);
+        let same = g
+            .kept
+            .iter()
+            .filter(|(_, i)| i.served == own.served && i.who.as_ref().is_ok_and(|w| w.roles == who.roles))
+            .find(|(rows, _)| rows.upgrade().is_some_and(|r| r == *security))
+            .map(|(_, ident)| ident.clone());
+        let ident = same.unwrap_or_else(|| Ident {
+            share: Share::Rows,
+            ..own.clone()
+        });
+        g.rows.insert((who.clone(), own.served), ident.clone());
+        Some(ident)
+    }
+
+    /// The state of `ident` keeps the rows of `security`.
+    fn note_rows(&self, s: &Session, ident: &Ident, security: &Arc<Security>) {
+        if ident.share == Share::Rows {
+            let mut g = self.told_apart(s);
+            g.kept.retain(|(_, i)| i != ident);
+            g.kept.push((Arc::downgrade(security), ident.clone()));
+        }
+    }
+
+    /// Drops what the index says of slot `i`, if it is still for `ident`.
+    fn forget(&self, i: usize, ident: &Ident) {
+        let mut ix = self.index();
+        if let Some(e) = ix.entries.get_mut(i)
+            && e.as_ref().is_some_and(|e| e.ident == *ident)
+        {
+            *e = None;
+        }
+        ix.publish();
     }
 
     /// The slot that holds (or will hold) the state of `ident`: its own, else a free one, else
@@ -325,7 +513,22 @@ impl SecuredStates {
     /// An evaluation on slot `i` ended: its size is counted, states built on other data are
     /// dropped, then the least recently used ones while all of them pass their share of the
     /// budget.
-    pub(super) fn settle(&self, i: usize, slot: &SecuredSlot) {
+    pub(super) fn settle(&self, i: usize, slot: &mut SecuredSlot) {
+        if slot.state.asked_who()
+            && let Some(caller) = slot.caller.take()
+        {
+            // a state others share, that read who this caller is
+            let gone = std::mem::take(slot);
+            self.told_apart
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .callers
+                .insert(caller);
+            if let Some((_, ident)) = &gone.key {
+                self.forget(i, ident);
+            }
+            return;
+        }
         let Some((data, ident)) = &slot.key else {
             return;
         };
@@ -347,7 +550,8 @@ impl SecuredStates {
                     .get(j)
                     .and_then(Option::as_ref)
                     .and_then(|e| e.data)
-                    .is_some_and(|d| d != *data);
+                    // (of another clock only: a caller who sets one does not end the others' states)
+                    .is_some_and(|d| (d.0, d.1, d.2) != (data.0, data.1, data.2));
             if stale
                 && self.try_clear(j)
                 && let Some(e) = ix.entries.get_mut(j)
@@ -463,26 +667,34 @@ fn held_bytes(st: &State) -> usize {
         .filter_map(|c| c.as_ref().ok())
         .filter(|c| Arc::strong_count(c) == 1)
         .fold(0usize, |t, c| t.saturating_add(memory::base_bytes(c)));
-    copies.saturating_add(own).saturating_add(
+    let rows = st.security.as_ref().map_or(0, |sec| {
+        sec.keep.values().fold(0usize, |t, r| t.saturating_add(r.bytes()))
+    });
+    copies.saturating_add(own).saturating_add(rows).saturating_add(
         st.storage
             .as_ref()
             .map_or(0, general::storage::Store::approx_bytes),
     )
 }
 
-/// The rows `keep` of column `c` (its distinct values renumbered: only those the rows use).
-pub(super) fn keep_rows(c: &ColData, keep: &[u32]) -> Result<ColData, Miss> {
-    let n = c.codes.len();
+/// The rows `keep` of column `c` (its distinct values renumbered as those rows first meet them: no
+/// value, no number and no order of another row stays). A column of many rows stays compressed, as
+/// the storage engine reads any other.
+pub(super) fn keep_rows(c: &ColData, keep: &RowSet) -> Result<ColData, Miss> {
+    if c.codes.len() != keep.rows() {
+        return Err(Miss::Error(
+            "View as: the rows of a secured table changed under it".into(),
+        ));
+    }
+    if keep.len() >= MIN_PACKED_ROWS
+        && let Some(kept) = c.keep_packed(keep)?
+    {
+        return Ok(kept);
+    }
     let mut remap: HashMap<u32, u32> = HashMap::new();
-    let mut values = vec![bicraft_vertipaq::CellValue::Null];
+    let mut values = vec![CellValue::Null];
     let mut codes = Vec::with_capacity(keep.len());
-    for &row in keep {
-        let i = usize::try_from(row).map_err(|_| Miss::Error("row out of range".into()))?;
-        if i >= n {
-            return Err(Miss::Error(
-                "View as: the rows of a secured table changed under it".into(),
-            ));
-        }
+    for i in keep.iter() {
         let code = c.codes.get(i).unwrap_or(0);
         if code == 0 {
             codes.push(0);
@@ -493,16 +705,14 @@ pub(super) fn keep_rows(c: &ColData, keep: &[u32]) -> Result<ColData, Miss> {
         if new == next {
             let v = usize::try_from(code)
                 .ok()
-                .and_then(|k| c.values.get(k))
-                .cloned()
-                .unwrap_or(bicraft_vertipaq::CellValue::Null);
+                .map_or(CellValue::Null, |k| c.values.cell(k).into_owned());
             values.push(v);
         }
         codes.push(new);
     }
     Ok(ColData {
         codes: Codes::Plain(codes),
-        values,
+        values: values.into(),
         derived: Derived::default(),
     })
 }
@@ -525,8 +735,18 @@ impl PreviewCache {
     /// The secured state for `v` (`Err`: every read fails with it), built again when the
     /// revision or the data changed: callers with different roles or users each have their own.
     fn secured<'a>(&'a self, s: &'a Session, v: &Result<ViewAs, String>) -> StateRef<'a> {
+        self.secured_with(s, v, None)
+    }
+
+    /// [`PreviewCache::secured`], the rows the roles keep for this caller already computed (`rows`).
+    fn secured_with<'a>(
+        &'a self,
+        s: &'a Session,
+        v: &Result<ViewAs, String>,
+        rows: Option<Arc<Security>>,
+    ) -> StateRef<'a> {
         let served = crate::call_scope::served_now().is_some();
-        let ident: Ident = (v.clone(), served);
+        let ident = self.secured.ident(s, v, served);
         let (i, m) = self.secured.place(&ident);
         // the secured state first, then the main one (never the other way round)
         let mut slot = match m.lock() {
@@ -539,13 +759,47 @@ impl PreviewCache {
                 g
             }
         };
-        let mut main = self.acquire_raw(s);
-        let data = (s.revision, main.source_fp.unwrap_or(0), main.generation);
-        if slot.key.as_ref().is_none_or(|(d, id)| *d != data || *id != ident) {
-            let security = Security {
-                served,
-                ..compute(s, &mut main, v)
+        // (the data changes with the revision only: a state of this one needs no look at the main
+        // state, which another evaluation may hold)
+        let built = slot.key.as_ref();
+        let now = clock(s);
+        if built.is_none_or(|((revision, .., at), id)| *revision != s.revision || *at != now || *id != ident)
+        {
+            let mut main = self.acquire_raw(s);
+            let data = (s.revision, main.source_fp.unwrap_or(0), main.generation, now);
+            let again = rows.is_some();
+            let security = rows.unwrap_or_else(|| {
+                main.asked_who.store(false, Ordering::Relaxed);
+                let rows = compute(s, &mut main, v);
+                // a filter reads who the caller is, which its text did not say
+                if main.asked_who.swap(false, Ordering::Relaxed)
+                    && let Ok(who) = v
+                {
+                    let mut told = self.secured.told_apart(s);
+                    told.roles.extend(who.roles.iter().cloned());
+                }
+                Arc::new(Security { served, ..rows })
+            });
+            // the rows known, whoever keeps the same shares one state
+            let now = match ident.share {
+                Share::Rows => ident.clone(),
+                _ if again || s.is_cancelled() => ident.clone(),
+                Share::Roles => self.secured.ident(s, v, served),
+                Share::Own => ident.clone(),
             };
+            let now = match now.share {
+                Share::Own if !again && !s.is_cancelled() => {
+                    self.secured.share_rows(s, &now, &security).unwrap_or(now)
+                }
+                _ => now,
+            };
+            if now != ident {
+                drop(main);
+                drop(slot);
+                self.secured.forget(i, &ident);
+                return self.secured_with(s, v, Some(security));
+            }
+            self.secured.note_rows(s, &ident, &security);
             let mut mem = memory::Memory::background(main.memory.setting, main.memory.pool());
             mem.background = false;
             mem.query_setting = main.memory.query_setting;
@@ -554,6 +808,8 @@ impl PreviewCache {
                 source_fp: main.source_fp,
                 generation: main.generation,
                 store: main.store.clone(),
+                opened: main.opened.clone(),
+                view: main.view.clone(),
                 own: main.own.clone(),
                 literal: main.literal.clone(),
                 literal_inputs: main.literal_inputs,
@@ -567,21 +823,30 @@ impl PreviewCache {
                     ..main.aggs_config
                 },
                 activity: Arc::clone(&main.activity),
-                security: Some(Arc::new(security)),
-                user: Some(user_of(v)),
-                custom_data: v.as_ref().ok().and_then(|v| v.custom_data.clone()),
+                security: Some(security),
+                results: super::answers::Results {
+                    answers: Arc::clone(&self.answers),
+                    rows: Some(Arc::new(ident.clone())),
+                },
                 memory: mem,
                 ..State::default()
             };
             // the old secured state goes before the new one counts its memory
-            slot.state = State::default();
-            slot.state = state;
-            slot.key = Some((data, ident));
+            slot.state = Box::default();
+            slot.state = Box::new(state);
+            // filters stopped halfway because their caller left are nobody else's rows
+            slot.key = (!s.is_cancelled()).then_some((data, ident));
             self.secured.builds.fetch_add(1, Ordering::Relaxed);
             crate::obs::secured_built();
         }
-        drop(main);
         slot.state.sync(s);
+        // who asks, for this evaluation
+        let who = v.as_ref().ok();
+        let shared = slot.key.as_ref().is_some_and(|(_, id)| id.share != Share::Own);
+        slot.caller = who.filter(|_| shared).cloned();
+        slot.state.user = Some(user_of(v));
+        slot.state.custom_data = who.and_then(|v| v.custom_data.clone());
+        slot.state.asked_who.store(false, Ordering::Relaxed);
         StateRef::Secured(&self.secured, i, slot)
     }
 
@@ -591,7 +856,140 @@ impl PreviewCache {
     }
 }
 
+/// The values of a column a caller under a server's model roles may be told
+/// ([`Session::seen_values`]).
+#[derive(Debug, Clone)]
+pub(crate) enum Seen {
+    /// The roles keep every row of the table: they hide no value of it.
+    Every,
+    /// The values of the rows they keep.
+    Only(Arc<SeenValues>),
+    /// None can be told: the roles cannot be applied, the column is hidden or cannot be read.
+    Nothing,
+}
+
+/// The values of the rows the roles keep in one column.
+#[derive(Debug, Default)]
+pub(crate) struct SeenValues {
+    /// Texts, as the model tells them apart.
+    pub(crate) texts: HashSet<bicraft_vertipaq::system::EquivalenceKey>,
+    /// The same texts in lower case, for the conditions on a part of a text.
+    pub(crate) lower: Vec<String>,
+    /// Numbers and dates (serial numbers), as `f64` bits.
+    pub(crate) numbers: HashSet<u64>,
+    /// Dates as the reports' literals write them, without a time of midnight.
+    pub(crate) dates: HashSet<String>,
+}
+
 impl Session {
+    /// Why the model roles or View as of the current call cannot be applied, so that every read of
+    /// the data fails; `None`: they can, or there are none. Finds the rows they keep, as the first
+    /// visual would.
+    pub fn roles_refused(&self) -> Option<String> {
+        self.security_now().is_some().then_some(())?;
+        let st = self.preview.acquire(self);
+        let why = st.security.as_ref()?.error.clone();
+        // (a caller who left is told nothing)
+        why.filter(|_| !self.is_cancelled())
+    }
+
+    /// Why the model's `roles` could not be applied to anyone, from what they say alone (no data is
+    /// read): a role the model lacks, a filter that does not parse or is on no table, security the
+    /// engine refuses. For who opens the file, never for a reader.
+    pub fn roles_unusable(&self, roles: &[String]) -> Option<String> {
+        let model = self.model.as_ref()?;
+        let mut held = Vec::with_capacity(roles.len());
+        for name in roles {
+            match model.roles.iter().find(|r| r.name.eq_ignore_ascii_case(name)) {
+                Some(r) => held.push(r),
+                None => return Some(format!("the model has no role `{name}`")),
+            }
+        }
+        for r in &held {
+            for tp in &r.table_permissions {
+                let Some(text) = tp.filter_expression.as_deref().filter(|t| !t.trim().is_empty()) else {
+                    continue;
+                };
+                if super::model_table(model, &tp.table).is_none() {
+                    return Some(format!(
+                        "role `{}` filters table `{}`, which is not in the model",
+                        r.name, tp.table
+                    ));
+                }
+                let (e, diags) = bicraft_dax::parse_expression(text);
+                if e.is_none() || diags.iter().any(|d| d.severity == bicraft_dax::Severity::Error) {
+                    return Some(format!(
+                        "role `{}`, table `{}`: the filter does not parse",
+                        r.name, tp.table
+                    ));
+                }
+            }
+        }
+        refused_model(model)
+            .or_else(|| no_access(&held))
+            .or_else(|| object_security(&held).err())
+    }
+
+    /// What the roles of the current call let its caller know of column `column` of `table`.
+    pub(crate) fn seen_values(&self, table: &str, column: &str) -> Seen {
+        let Some(model) = self.model.as_ref() else {
+            return Seen::Nothing;
+        };
+        let mut st = self.preview.acquire(self);
+        let Some(security) = st.security.clone() else {
+            return Seen::Every;
+        };
+        let key = (table.to_lowercase(), column.to_lowercase());
+        if let Some(kept) = st.seen_values.get(&key) {
+            return Seen::Only(Arc::clone(kept));
+        }
+        if security.check_column(table, column).is_err() {
+            return Seen::Nothing;
+        }
+        match security.rows_of(table) {
+            Ok(None) => return Seen::Every,
+            Ok(Some(_)) => {}
+            Err(_) => return Seen::Nothing,
+        }
+        let limits = unlimited(self);
+        let mut ctx = Ctx {
+            s: self,
+            st: &mut st,
+            model,
+            limits: &limits,
+        };
+        let Ok(data) = ctx.column(table, column) else {
+            return Seen::Nothing;
+        };
+        let keys = crate::datasrc::member_keys(Some(model));
+        let mut out = SeenValues::default();
+        // (the kept rows' columns hold no value that none of them uses, `keep_rows`)
+        for v in data.values.iter() {
+            match v {
+                CellValue::Text(t) => {
+                    out.texts.insert(keys.equivalence_key(t));
+                    out.lower.push(t.to_lowercase());
+                }
+                CellValue::Int(n) => {
+                    out.numbers.insert(number_bits(*n as f64));
+                }
+                CellValue::Real(x) => {
+                    out.numbers.insert(number_bits(*x));
+                }
+                CellValue::Decimal(n) => {
+                    out.numbers.insert(number_bits(*n as f64 / 10_000.0));
+                }
+                CellValue::DateTime(x) => {
+                    out.dates.extend(super::ole_to_iso(*x));
+                }
+                _ => {}
+            }
+        }
+        let out = Arc::new(out);
+        st.seen_values.insert(key, Arc::clone(&out));
+        Seen::Only(out)
+    }
+
     /// Counts this session's secured states (model roles, View as) in `gauge` as well as in the
     /// process-wide totals (`engine_gauges`), in place of the gauge given before; `None` stops.
     /// `bicraft-cli serve` gives every session of a workspace the same gauge, for the
@@ -606,9 +1004,37 @@ impl Session {
     }
 }
 
+/// Whether the DAX `text` may read who the caller is: a hint, the evaluations tell.
+fn reads_who(text: &str) -> bool {
+    let up = text.to_ascii_uppercase();
+    ["USERPRINCIPALNAME", "USERNAME", "CUSTOMDATA"]
+        .iter()
+        .any(|f| up.contains(f))
+}
+
 /// What `USERPRINCIPALNAME()` returns under `v` (empty text when it failed).
 fn user_of(v: &Result<ViewAs, String>) -> String {
     v.as_ref().ok().and_then(|v| v.user.clone()).unwrap_or_default()
+}
+
+/// The error under a server's model roles whose filters cannot be applied. Why is the author's to
+/// know (View as says it): it may quote the row a filter fails on, or name another role.
+const UNFILTERED: &str = "model roles: the row filters of your roles cannot be applied to this model, so \
+                          nothing is shown (its author sees why with View as)";
+
+/// The limits of what is read whole for the roles.
+pub(super) fn unlimited(s: &Session) -> PreviewLimits {
+    PreviewLimits {
+        rows_per_visual: 0,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: super::STORAGE_TABLE_ROWS,
+        fallback_rows: super::STORAGE_TABLE_ROWS,
+        budget: general::rls::MAX_TOTAL,
+        now: super::filters::clock(s),
+        utc_offset: super::filters::utc_offset(s),
+    }
 }
 
 /// The rows the roles of `v` keep, computed on the data as stored (`main`); `Err` fails every
@@ -641,47 +1067,40 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
             }
         }
     }
+    let served = crate::call_scope::served_now().is_some();
     if let Some(e) = refused_model(model) {
+        return Security {
+            error: Some(if served { UNFILTERED.into() } else { e }),
+            ..Security::default()
+        };
+    }
+    if let Some(e) = no_access(&roles) {
         return Security {
             error: Some(e),
             ..Security::default()
         };
     }
-    if !roles.is_empty()
-        && roles.iter().all(|r| {
-            r.model_permission
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("none"))
-        })
-    {
-        return Security {
-            error: Some(format!(
-                "View as: role `{}` has no read permission on the model (its members cannot \
-                 connect to it)",
-                v.roles.join("`, `")
-            )),
-            ..Security::default()
-        };
+    let limits = unlimited(s);
+    // the calculated tables the data does not hold are computed over every row, as a refresh does:
+    // the secured state takes them, and computes none itself; one that fails says so when read
+    for t in model.tables.iter().filter(|t| super::is_calculated(t)) {
+        let _ = Ctx {
+            s,
+            st: &mut *main,
+            model,
+            limits: &limits,
+        }
+        .rows_raw(&t.name);
     }
-    let limits = PreviewLimits {
-        rows_per_visual: 0,
-        top_rows: false,
-        offset: 0,
-        reduce: false,
-        table_rows: RLS_TABLE_ROWS,
-        fallback_rows: RLS_TABLE_ROWS,
-        budget: general::rls::MAX_TOTAL,
-        now: super::filters::clock(s),
-        utc_offset: super::filters::utc_offset(s),
-    };
     // the user and the text the filters see (`USERPRINCIPALNAME()`, `CUSTOMDATA()`), on the main
     // state for this computation
     let before = main.user.replace(v.user.clone().unwrap_or_default());
     let data_before = std::mem::replace(&mut main.custom_data, v.custom_data.clone());
+    main.row_filters = true;
     let out = {
         let mut ctx = Ctx {
             s,
-            st: main,
+            st: &mut *main,
             model,
             limits: &limits,
         };
@@ -690,9 +1109,10 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
         let _ = ctx.own();
         general::rls::secured_rows(&mut ctx, &roles)
     };
+    main.row_filters = false;
     main.user = before;
     main.custom_data = data_before;
-    let (hidden_tables, hidden_columns) = match object_security(&roles) {
+    let (mut hidden_tables, hidden_columns) = match object_security(&roles) {
         Ok(h) => h,
         Err(e) => {
             return Security {
@@ -701,8 +1121,12 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
             };
         }
     };
-    // a calculated table computed from a hidden object keeps its rows as stored: hidden too
-    let hidden_tables = crate::role_metadata::derived_tables(model, hidden_tables, &hidden_columns);
+    if served {
+        hidden_tables.extend(crate::role_metadata::aggregation_tables(model));
+    }
+    // a calculated table or column computed from a hidden object keeps its values as stored: hidden too
+    let (hidden_tables, hidden_columns) =
+        crate::role_metadata::derived_data(model, hidden_tables, hidden_columns);
     match out {
         Ok((keep, blank_rows, hidden_blank)) => Security {
             keep: keep.into_iter().map(|(t, rows)| (t, Arc::new(rows))).collect(),
@@ -714,10 +1138,30 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
             served: false,
         },
         Err(e) => Security {
-            error: Some(format!("View as: {e}")),
+            error: Some(if served {
+                UNFILTERED.into()
+            } else {
+                format!("View as: {e}")
+            }),
             ..Security::default()
         },
     }
+}
+
+/// Why nobody reads the model through `roles`, when none of them may.
+fn no_access(roles: &[&bicraft_model::Role]) -> Option<String> {
+    let none = |r: &&bicraft_model::Role| {
+        r.model_permission
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("none"))
+    };
+    let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+    (!roles.is_empty() && roles.iter().all(none)).then(|| {
+        format!(
+            "View as: role `{}` has no read permission on the model (its members cannot connect to it)",
+            names.join("`, `")
+        )
+    })
 }
 
 /// Why the engine refuses the model's security, if it does: a table some role filters cannot be

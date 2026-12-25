@@ -2,7 +2,8 @@
 //! (`crates/render/geo/`, docs/formats/maps.md "Bundled country outlines"); `cargo xtask
 //! geo-bundle --basemap DIR`: the open basemap's 1:50m layers (format below, docs/formats/maps.md
 //! "The open basemap's detailed layers"); `cargo xtask geo-bundle --regions DIR`: the regions and
-//! states ([`crate::geo_regions`]).
+//! states ([`crate::geo_regions`]); `cargo xtask geo-bundle --places DIR`: the towns
+//! ([`crate::geo_places`]).
 //!
 //! The source is Natural Earth's 1:110m Admin 0 countries (public domain), the GeoJSON file of
 //! the `nvkelso/natural-earth-vector` repository at [`COMMIT`]; its SHA-256 is checked. Each
@@ -41,9 +42,14 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     {
         return crate::geo_regions::cmd(dir);
     }
+    if let [flag, dir] = args
+        && flag == "--places"
+    {
+        return crate::geo_places::cmd(dir);
+    }
     let [src] = args else {
         return Err(format!(
-            "usage: cargo xtask geo-bundle SRC.geojson | --basemap DIR | --regions DIR\n  SRC: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{COMMIT}/{PATH}\n  DIR: a folder holding the files of {COMMIT}/geojson/ named in xtask/src/geo_bundle.rs (BASEMAP_SRC), or the shapefiles named in xtask/src/geo_regions.rs (SRC)"
+            "usage: cargo xtask geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR\n  SRC: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{COMMIT}/{PATH}\n  DIR: a folder holding the files of {COMMIT}/geojson/ named in xtask/src/geo_bundle.rs (BASEMAP_SRC) or in xtask/src/geo_places.rs (SRC), or the shapefiles named in xtask/src/geo_regions.rs (SRC)"
         ));
     };
     let bytes = std::fs::read(src).map_err(|e| format!("cannot read {src}: {e}"))?;
@@ -210,18 +216,15 @@ fn encode(v: &Value) -> Result<(Vec<u8>, Stats), String> {
 // `cargo xtask geo-bundle --basemap DIR`: the detailed layers of the open basemap
 // ---------------------------------------------------------------------------------------------
 //
-// Natural Earth's 1:50m countries, lakes, admin-1 boundary lines (the large countries Natural
-// Earth splits at that scale) and populated places, from the GeoJSON files of the same commit,
-// each SHA-256 checked, into `ne_50m_basemap.bin`, read by `crates/render/src/geo.rs`:
+// Natural Earth's 1:50m countries, lakes and admin-1 boundary lines (the large countries Natural
+// Earth splits at that scale), from the GeoJSON files of the same commit, each SHA-256 checked,
+// into `ne_50m_basemap.bin`, read by `crates/render/src/geo.rs`:
 //
 // ```text
-// "BCMAP\x01\0\0"
+// "BCMAP\x02\0\0"
 // u16 country count; per country: str iso3, str admin, u16 polygon count, polygons
 // u16 lake count;    per lake: a polygon
 // u16 line count;    per line: points
-// u16 city count;    per city: str name, str ascii name (empty when the same), str adm0_a3,
-//                    str adm1 name, i16 lon, i16 lat (1/100 °), u8 scalerank, u8 flags
-//                    (1: national capital), u32 pop_max (little endian)
 // polygon:           u16 ring count, then each ring's points (rings not closed)
 // points:            u16 count, then zigzag LEB128 deltas of lon, lat (1/100 °), the first
 //                    from 0, 0
@@ -240,10 +243,6 @@ const BASEMAP_SRC: &[(&str, &str)] = &[
     (
         "ne_50m_admin_1_states_provinces_lines.geojson",
         "72cca93c850d412628a5da4bc5ebfe21ba4d376eb34611bde6b623ee73f0fdcf",
-    ),
-    (
-        "ne_50m_populated_places_simple.geojson",
-        "8e70756b39fae9bcdc1e332bfc510c024c5edd3a13203ffd20092ee37b61d978",
     ),
 ];
 const BASEMAP_OUT: &str = "ne_50m_basemap.bin";
@@ -268,10 +267,10 @@ fn basemap_cmd(dir: &str) -> Result<(), String> {
         ));
         docs.push(serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("{name}: {e}"))?);
     }
-    let [countries, lakes, lines, places] = docs.as_slice() else {
-        return Err("four sources expected".into());
+    let [countries, lakes, lines] = docs.as_slice() else {
+        return Err("three sources expected".into());
     };
-    let mut out = b"BCMAP\x01\0\0".to_vec();
+    let mut out = b"BCMAP\x02\0\0".to_vec();
     let mut points = 0usize;
     // countries
     let feats = features(countries)?;
@@ -309,48 +308,25 @@ fn basemap_cmd(dir: &str) -> Result<(), String> {
     for s in &segs {
         points += put_points(&mut out, s)?;
     }
-    // populated places
-    let cities = features(places)?;
-    put_u16(&mut out, cities.len())?;
-    for f in cities {
-        let p = f.get("properties").unwrap_or(&Value::Null);
-        let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let (name, ascii) = (s("name"), s("nameascii"));
-        put_str(&mut out, &name)?;
-        put_str(&mut out, if ascii == name { "" } else { &ascii })?;
-        put_str(&mut out, &s("adm0_a3"))?;
-        put_str(&mut out, &s("adm1name"))?;
-        let num = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        for c in [q(num("longitude")), q(num("latitude"))] {
-            let c = i16::try_from(c).map_err(|_| "place out of range")?;
-            out.extend_from_slice(&c.to_le_bytes());
-        }
-        out.push(num("scalerank").clamp(0.0, 255.0) as u8);
-        out.push(u8::from(num("adm0cap") >= 1.0));
-        out.extend_from_slice(&(num("pop_max").clamp(0.0, f64::from(u32::MAX)) as u32).to_le_bytes());
-    }
     let root_dir = crate::root().join(OUT_DIR);
     std::fs::create_dir_all(&root_dir).map_err(|e| format!("{}: {e}", root_dir.display()))?;
     std::fs::write(root_dir.join(BASEMAP_OUT), &out).map_err(|e| format!("{BASEMAP_OUT}: {e}"))?;
     let stats = format!(
-        "{n_countries} countries, {} lake polygons, {} admin-1 lines, {} places, {points} points",
+        "{n_countries} countries, {} lake polygons, {} admin-1 lines, {points} points",
         lake_polys.len(),
-        segs.len(),
-        cities.len()
+        segs.len()
     );
     let source = format!(
         "{BASEMAP_OUT}: the detailed layers of the renderer's open basemap (crates/render/src/geo.rs),\n\
          made by `cargo xtask geo-bundle --basemap DIR` (xtask/src/geo_bundle.rs) from Natural Earth.\n\n\
          Upstream:  Natural Earth, 1:50m Cultural and Physical Vectors (https://www.naturalearthdata.com/):\n\
-         \x20          Admin 0 - Countries, Lakes, Admin 1 - States, Provinces (boundary lines),\n\
-         \x20          Populated Places (simple)\n\
+         \x20          Admin 0 - Countries, Lakes, Admin 1 - States, Provinces (boundary lines)\n\
          Mirror:    https://github.com/nvkelso/natural-earth-vector, commit {COMMIT}\n\
          Sources:\n{src_lines}\
          Licence:   public domain (https://www.naturalearthdata.com/about/terms-of-use/)\n\
          Kept:      countries ISO_A3_EH / ISO_A3 / ADM0_A3 and ADMIN with their polygons; lake polygons;\n\
-         \x20          admin-1 boundary lines; places name, nameascii, adm0_a3, adm1name, longitude,\n\
-         \x20          latitude, scalerank, adm0cap, pop_max; coordinates quantized to 0.01 degree,\n\
-         \x20          consecutive repeated points dropped\n\
+         \x20          admin-1 boundary lines; coordinates quantized to 0.01 degree, consecutive\n\
+         \x20          repeated points dropped\n\
          Output:    {stats}, {} bytes\n\
          \x20          SHA-256 {}\n",
         out.len(),
@@ -364,7 +340,7 @@ fn basemap_cmd(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn features(v: &Value) -> Result<&Vec<Value>, String> {
+pub(crate) fn features(v: &Value) -> Result<&Vec<Value>, String> {
     v.get("features")
         .and_then(Value::as_array)
         .ok_or_else(|| "no features".to_string())

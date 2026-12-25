@@ -183,6 +183,7 @@
 //! of a local file or folder, or the database or address filled in for Connect (G103).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -247,6 +248,7 @@ pub enum Source {
     Access,
     Sqlite,
     DuckDb,
+    Zip,
     Folder,
     Sql,
     Postgres,
@@ -329,7 +331,7 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 88] = [
+    pub const ALL: [Source; 89] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
@@ -339,6 +341,7 @@ impl Source {
         Source::Access,
         Source::Sqlite,
         Source::DuckDb,
+        Source::Zip,
         Source::Folder,
         Source::Sql,
         Source::Postgres,
@@ -542,6 +545,11 @@ impl Source {
         matches!(self, Source::SalesforceObjects | Source::SalesforceReports)
     }
 
+    /// Whether the source is a local text file or a folder of them.
+    fn is_text_files(self) -> bool {
+        matches!(self, Source::Csv | Source::Folder)
+    }
+
     /// Whether the source is an Azure Storage account (an account or a Data Lake URL, a
     /// credential).
     fn is_storage(self) -> bool {
@@ -659,6 +667,7 @@ impl Source {
             Source::Access => "access",
             Source::Sqlite => "sqlite",
             Source::DuckDb => "duckdb",
+            Source::Zip => "zip",
             Source::Folder => "folder",
             Source::Sql => "sqlserver",
             Source::Postgres => "postgresql",
@@ -748,6 +757,7 @@ impl Source {
             Source::Access => l.t("Access database", "Base de données Access"),
             Source::Sqlite => l.t("SQLite database", "Base de données SQLite"),
             Source::DuckDb => l.t("DuckDB database", "Base de données DuckDB"),
+            Source::Zip => l.t("ZIP archive", "Archive ZIP"),
             Source::Folder => l.t("Folder", "Dossier"),
             Source::Sql => l.t("SQL Server database", "Base de données SQL Server"),
             Source::Postgres => l.t("PostgreSQL database", "Base de données PostgreSQL"),
@@ -845,8 +855,8 @@ impl Source {
     fn about(self, l: Lang) -> &'static str {
         match self {
             Source::Excel => l.t(
-                "The sheets, tables and named ranges of an .xlsx or .xlsm file.",
-                "Les feuilles, tableaux et plages nommées d'un fichier .xlsx ou .xlsm.",
+                "The sheets, tables and named ranges of an Excel workbook (.xlsx, .xlsm, .xlsb, .xls) or an OpenDocument sheet (.ods).",
+                "Les feuilles, tableaux et plages nommées d'un classeur Excel (.xlsx, .xlsm, .xlsb, .xls) ou d'une feuille OpenDocument (.ods).",
             ),
             Source::Csv => l.t(
                 "A delimited text file (.csv, .tsv, .txt): its delimiter, headers and types are detected.",
@@ -879,6 +889,10 @@ impl Source {
             Source::DuckDb => l.t(
                 "The tables and views of a DuckDB database file (.duckdb, .db), schema by schema, read by BIcraft without a driver; columns typed by the file. The query is the ODBC one Power BI Desktop runs with DuckDB's ODBC driver installed. Views other than SELECT * FROM a table are listed but not loadable. Changes still in the database's .wal file are applied; one BIcraft does not apply (such as a column type changed with a USING expression) asks you to run CHECKPOINT in DuckDB first.",
                 "Les tables et vues d'un fichier de base de données DuckDB (.duckdb, .db), schéma par schéma, lu par BIcraft sans pilote ; colonnes typées par le fichier. La requête est la requête ODBC que Power BI Desktop exécute avec le pilote ODBC de DuckDB installé. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas. Les modifications encore dans le fichier .wal de la base sont appliquées ; une modification que BIcraft n'applique pas (comme un changement de type de colonne avec une expression USING) demande d'exécuter d'abord CHECKPOINT dans DuckDB.",
+            ),
+            Source::Zip => l.t(
+                "The files of a ZIP archive (.zip): each file's items as if it were opened alone, and its CSV files appended when their headers are the same. Archives protected by a password are not read.",
+                "Les fichiers d'une archive ZIP (.zip) : les éléments de chaque fichier comme s'il était ouvert seul, et ses fichiers CSV ajoutés en une table quand leurs en-têtes sont les mêmes. Les archives protégées par un mot de passe ne sont pas lues.",
             ),
             Source::Folder => l.t(
                 "The list of a folder's files, and its CSV files appended into one table.",
@@ -1279,22 +1293,24 @@ impl Source {
             | Source::Pdf
             | Source::Access
             | Source::Sqlite
-            | Source::DuckDb => Icon::File,
+            | Source::DuckDb
+            | Source::Zip => Icon::File,
             _ => Icon::Table,
         }
     }
 
     fn extensions(self) -> Option<&'static [&'static str]> {
         match self {
-            Source::Excel => Some(&["xlsx", "xlsm"]),
-            Source::Csv => Some(&["csv", "tsv", "txt", "prn"]),
-            Source::Json => Some(&["json"]),
+            Source::Excel => Some(&["xlsx", "xlsm", "xlsb", "xls", "ods"]),
+            Source::Csv => Some(&["csv", "tsv", "txt", "prn", "tab", "dat", "asc", "gz"]),
+            Source::Json => Some(&["json", "geojson", "jsonl", "ndjson", "gz"]),
             Source::Xml => Some(&["xml"]),
             Source::Parquet => Some(&["parquet"]),
             Source::Pdf => Some(&["pdf"]),
             Source::Access => Some(&["accdb", "mdb"]),
             Source::Sqlite => Some(&["db", "sqlite", "sqlite3", "db3"]),
             Source::DuckDb => Some(&["duckdb", "db", "ddb"]),
+            Source::Zip => Some(&["zip"]),
             Source::Folder
             | Source::Sql
             | Source::Postgres
@@ -1386,11 +1402,36 @@ pub struct Item {
     pub m: String,
     pub hidden: bool,
     pub error: Option<String>,
+    /// What `source.navigate` remarks on a text file's columns.
+    pub warnings: Vec<Value>,
+    /// What `source.navigate` says of the item once its marks for a missing value (`NA`, `-`) are blank.
+    pub marks: Option<Marks>,
     /// A cube Navigator's item: the names reaching its view (`source.navigate`'s `view`).
     pub view: Option<Value>,
     /// A container (a Synapse workspace, pool or database, a Smartsheet workspace or folder): the
     /// `source.navigate` parameters that list what it holds. It loads nothing itself.
     pub open: Option<Value>,
+}
+
+/// The other query of an item whose columns of numbers hold marks for a missing value: the one that makes
+/// them blank, or once chosen the one that keeps them as texts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Marks {
+    pub m: String,
+    pub warnings: Vec<Value>,
+    /// The item's own query makes them blank.
+    pub blank: bool,
+}
+
+impl Item {
+    /// Takes the other query of [`Item::marks`].
+    pub fn swap_marks(&mut self) {
+        if let Some(other) = self.marks.as_mut() {
+            std::mem::swap(&mut self.m, &mut other.m);
+            std::mem::swap(&mut self.warnings, &mut other.warnings);
+            other.blank = !other.blank;
+        }
+    }
 }
 
 /// A preview read once.
@@ -1934,6 +1975,10 @@ pub struct GetData {
     pub path: String,
     /// A text file's delimiter; empty: detected.
     pub delimiter: String,
+    /// The culture a file writes its numbers and dates in; empty: the model's.
+    pub culture: String,
+    /// A text file's code page; empty: detected.
+    pub encoding: String,
     pub sql: SqlForm,
     /// A Snowflake account or a Databricks warehouse.
     pub cloud: CloudForm,
@@ -1956,6 +2001,10 @@ pub struct GetData {
     pub levels: Vec<(String, Value)>,
     /// The levels to keep once the `source.navigate` running answers (none on an error).
     pub next_levels: Option<Vec<(String, Value)>>,
+    /// The parameters of the `source.load` running.
+    pub loading: Option<Value>,
+    /// The first box of the source just picked takes the focus.
+    pub focus: bool,
     /// A command of the dialog is running.
     pub busy: bool,
     pub problem: Option<String>,
@@ -1994,6 +2043,8 @@ fn open_on(app: &mut App, source: Source) {
         source,
         path: String::new(),
         delimiter: String::new(),
+        culture: String::new(),
+        encoding: String::new(),
         sql: SqlForm::default(),
         cloud: CloudForm::default(),
         storage: StorageForm::default(),
@@ -2005,6 +2056,8 @@ fn open_on(app: &mut App, source: Source) {
         nav: None,
         levels: Vec::new(),
         next_levels: None,
+        loading: None,
+        focus: false,
         busy: false,
         problem: None,
         generation: 0,
@@ -2021,6 +2074,47 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         _ => return false,
     };
     open_on(app, source);
+    true
+}
+
+/// Whether source `s` reads files named as `path` is.
+fn reads(s: Source, path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    s.extensions()
+        .is_some_and(|l| l.iter().any(|x| x.eq_ignore_ascii_case(ext)))
+}
+
+/// The file source that reads `path`, by its extension.
+pub(crate) fn source_of(path: &Path) -> Option<Source> {
+    Source::ALL.into_iter().find(|s| reads(*s, path))
+}
+
+/// A data file opened, or dropped on the window, as if it were a report: Get data on it when the
+/// model open can take it, else what to do. False for a file that may be opened: a workbook
+/// (its Power Pivot model), a `.json` (a model), and what no source reads.
+pub fn opened(app: &mut App, path: &Path) -> bool {
+    let Some(source) = source_of(path).filter(|s| !matches!(s, Source::Excel | Source::Json)) else {
+        return false;
+    };
+    if app.loaded.is_some() && crate::ribbon::state(app, NAVIGATE).is_ok() {
+        app.backstage = None;
+        open_on(app, source);
+        if let Some(d) = app.cmd.get_data.as_mut() {
+            d.path = path.display().to_string();
+        }
+        connect(app);
+        return true;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    app.error = Some(crate::tr!(
+        app.lang,
+        "{name} holds data, not a report. Create a blank report, then load it with Get data.",
+        "{name} contient des données, pas un rapport. Créez un rapport vide, puis chargez-le avec Obtenir des données.",
+        name = clip(&name, 120)
+    ));
     true
 }
 
@@ -2148,6 +2242,20 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             m: s(i, "m"),
                             hidden: i.get("hidden").and_then(Value::as_bool).unwrap_or(false),
                             error: i.get("error").and_then(Value::as_str).map(str::to_string),
+                            warnings: i
+                                .get("warnings")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default(),
+                            marks: i.get("blank_marks").map(|b| Marks {
+                                m: s(b, "m"),
+                                warnings: b
+                                    .get("warnings")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                blank: false,
+                            }),
                             view: i.get("view").filter(|v| v.is_object()).cloned(),
                             open: open(i),
                         })
@@ -2287,8 +2395,18 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             d.busy = false;
             match r {
                 Ok(v) => {
+                    let from = d.loading.take().unwrap_or(Value::Null);
                     app.cmd.get_data = None;
-                    if let Some(said) = left_out(&v, app.lang) {
+                    let said = left_out(&v, app.lang).or_else(|| related(&v, app.lang));
+                    let tables = from
+                        .get("tables")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|t| s(t, "name"))
+                        .collect();
+                    let said = said.unwrap_or_default();
+                    if !crate::data_load::read(app, tables, &from, said.clone()) && !said.is_empty() {
                         app.status = said;
                     }
                 }
@@ -2297,6 +2415,29 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         }
         _ => {}
     }
+}
+
+/// What the answer `v` of `source.load` says of the relationships it found and added with the
+/// tables; `None` when there is none.
+fn related(v: &Value, l: Lang) -> Option<String> {
+    let n = v
+        .pointer("/autodetected/added")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    (n > 0).then(|| {
+        crate::trn!(
+            l,
+            n,
+            [
+                "Loaded, with {n} relationship found between the tables",
+                "Loaded, with {n} relationships found between the tables"
+            ],
+            [
+                "Chargé, avec {n} relation trouvée entre les tables",
+                "Chargé, avec {n} relations trouvées entre les tables"
+            ]
+        )
+    })
 }
 
 /// What the answer `v` of `source.load` says of the columns no model holds (binary, nested), left
@@ -2587,6 +2728,13 @@ pub fn connect(app: &mut App) {
         return;
     }
     let path = d.path.trim().to_string();
+    // a file that is no workbook under Excel workbook, the source the gallery opens on, is read as
+    // what it is (the other sources may be given any name: JSON kept in a .txt)
+    if d.source == Source::Excel
+        && let Some(s) = source_of(Path::new(&path))
+    {
+        d.source = s;
+    }
     if path.is_empty() {
         d.problem = Some(
             app.lang
@@ -2602,6 +2750,14 @@ pub fn connect(app: &mut App) {
     d.busy = true;
     d.problem = None;
     let mut p = json!({"path": path, "kind": d.source.kind()});
+    if d.source.is_text_files() {
+        let given = [("culture", &d.culture), ("encoding", &d.encoding)];
+        for (key, value) in given {
+            if !value.is_empty() {
+                p[key] = json!(value);
+            }
+        }
+    }
     if d.source == Source::Csv && !d.delimiter.is_empty() {
         p["delimiter"] = json!(d.delimiter);
     }
@@ -3759,6 +3915,7 @@ fn load(app: &mut App) {
     d.generation = d.generation.wrapping_add(1);
     d.busy = true;
     d.problem = None;
+    d.loading = Some(c.params.clone());
     let g = d.generation;
     app.run(c, Then::GetData(Step::Load(g)));
 }
@@ -3785,6 +3942,8 @@ enum Act {
     SignIn,
     Browse,
     Select(usize),
+    /// The marks for a missing value of item `i` are made blank, or kept as texts again.
+    Marks(usize),
     /// A field of cube item `i` was checked or unchecked.
     Fields(usize),
     Load,
@@ -3823,7 +3982,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(760.0);
+            widgets::dialog_width(ui, 760.0);
             if d.nav.is_none() {
                 widgets::dialog_body(ui, "bicraft-get-data-body", |ui| {
                     gallery(ui, &mut d, l, &t, browse, &files, &mut acts)
@@ -3856,6 +4015,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::SignIn => sign_in(app),
             Act::Browse => browse_go = true,
             Act::Select(i) => select(app, i),
+            Act::Marks(i) => {
+                let nav = app.cmd.get_data.as_mut().and_then(|d| d.nav.as_mut());
+                if let Some(item) = nav.and_then(|n| n.items.get_mut(i)) {
+                    item.swap_marks();
+                }
+                select(app, i);
+            }
             Act::Fields(i) => cube_fields(app, i),
             Act::Load => load(app),
             Act::Transform => transform(app),
@@ -3894,6 +4060,10 @@ fn pick(app: &mut App, go: bool) {
     let picked = app.pick_data_at(key, go, source.text(l), source.extensions());
     if let (Some(p), Some(d)) = (picked, app.cmd.get_data.as_mut()) {
         d.path = p.display().to_string();
+        // a file picked is read at once, as its name typed and Enter is; a folder has choices left
+        if d.source.extensions().is_some() {
+            connect(app);
+        }
     }
 }
 
@@ -3954,6 +4124,8 @@ fn gallery(
                             ui.selectable_label(on, src.text(l))
                         });
                         if r.inner.clicked() && !on {
+                            // a click goes on to what the source asks; the arrows stay in the list
+                            d.focus = r.inner.clicked_by(egui::PointerButton::Primary);
                             d.source = src;
                             d.problem = None;
                             // the sign-in shown was the last entry's
@@ -3989,6 +4161,10 @@ fn gallery(
             ui.label(RichText::new(d.source.text(l)).font(theme::bold(15.0)));
             ui.label(RichText::new(d.source.about(l)).color(t.text_dim));
             ui.add_space(8.0);
+            let first = std::mem::take(&mut d.focus);
+            if first {
+                crate::text_box::focus_next(ui.ctx());
+            }
             if d.source.is_database() {
                 sql_fields(ui, &mut d.sql, d.source, l, t, acts);
             } else if d.source.is_cloud() {
@@ -4006,6 +4182,9 @@ fn gallery(
             }
             if d.source.entra_sign_in() {
                 entra_sign_in_fields(ui, d, l, t, acts);
+            }
+            if first {
+                crate::text_box::focus_done(ui.ctx());
             }
             if let Some(p) = &d.problem {
                 ui.add_space(4.0);
@@ -4359,7 +4538,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         ),
         Source::AzureSql | Source::AzureSynapse | Source::AzureSqlMi => l.t(
             "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. The login goes as typed (login@server is accepted). For a Microsoft Entra sign-in, leave it empty and use Data source settings › Sign in….",
-            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'identifiant part tel que saisi (identifiant@serveur est accepté). Pour une connexion Microsoft Entra, laissez-le vide et utilisez Paramètres de source de données › Se connecter….",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : les informations d'identification déjà saisies pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'identifiant part tel que saisi (identifiant@serveur est accepté). Pour une connexion Microsoft Entra, laissez-le vide et utilisez Paramètres de source de données › Se connecter….",
         ),
         Source::Db2 => l.t(
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_DB2_USER and BICRAFT_DB2_PASSWORD. The server must accept TLS on its port (default 50000); Kerberos and encrypted user id and password sign-in are not supported.",
@@ -4403,7 +4582,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         ),
         _ =>         l.t(
             "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. Windows authentication is not supported.",
-            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'authentification Windows n'est pas prise en charge.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : les informations d'identification déjà saisies pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'authentification Windows n'est pas prise en charge.",
         ),
     };
     ui.label(RichText::new(note).color(t.text_dim));
@@ -5085,7 +5264,7 @@ fn storage_fields(
     let note = match f.auth {
         StorageAuth::Key => l.t(
             "The storage account's access key; each request is signed with it, the key itself is never sent. Kept in memory for this session only, never in the file. Empty: the credential entered before for this account, else its sign-in, else BICRAFT_AZURE_STORAGE_KEY or BICRAFT_AZURE_STORAGE_TOKEN.",
-            "La clé d'accès du compte de stockage ; chaque requête est signée avec elle, la clé elle-même n'est jamais envoyée. Gardée en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce compte, sinon sa session, sinon BICRAFT_AZURE_STORAGE_KEY ou BICRAFT_AZURE_STORAGE_TOKEN.",
+            "La clé d'accès du compte de stockage ; chaque requête est signée avec elle, la clé elle-même n'est jamais envoyée. Gardée en mémoire pour cette session seulement, jamais dans le fichier. Vide : les informations d'identification déjà saisies pour ce compte, sinon sa session, sinon BICRAFT_AZURE_STORAGE_KEY ou BICRAFT_AZURE_STORAGE_TOKEN.",
         ),
         StorageAuth::Organizational => l.t(
             "A Microsoft Entra access token for Azure Storage, used as given until it expires. Empty: the account's sign-in (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself. Kept in memory for this session only, never in the file.",
@@ -5093,11 +5272,11 @@ fn storage_fields(
         ),
         StorageAuth::Sas => l.t(
             "The shared access signature's token (sv=…&sig=…), with or without its leading ?: it is added to each request's address, which is always HTTPS. Kept in memory for this session only, never in the file. Empty: the credential entered before for this account.",
-            "Le jeton de la signature d'accès partagé (sv=…&sig=…), avec ou sans son ? initial : il est ajouté à l'adresse de chaque requête, toujours en HTTPS. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce compte.",
+            "Le jeton de la signature d'accès partagé (sv=…&sig=…), avec ou sans son ? initial : il est ajouté à l'adresse de chaque requête, toujours en HTTPS. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : les informations d'identification déjà saisies pour ce compte.",
         ),
         StorageAuth::Anonymous => l.t(
             "Anonymous: requests carry no credential (public containers only).",
-            "Anonyme : les requêtes ne portent aucun identifiant (conteneurs publics seulement).",
+            "Anonyme : les requêtes ne portent aucune information d'identification (conteneurs publics seulement).",
         ),
     };
     ui.label(RichText::new(note).color(t.text_dim));
@@ -5193,7 +5372,7 @@ fn oledb_fields(ui: &mut Ui, f: &mut OtherForm, l: Lang, t: &Tokens, acts: &mut 
     ui.label(
         RichText::new(l.t(
             "Signs in with the credential of the connector BIcraft reads the provider's database with: for a SQL Server provider, the login entered in the SQL Server database entry or in Data source settings for that server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. No credential is typed here.",
-            "La connexion se fait avec les informations du connecteur par lequel BIcraft lit la base du fournisseur : pour un fournisseur SQL Server, l'identifiant saisi dans l'entrée Base de données SQL Server ou dans Paramètres de source de données pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. Aucune information d'identification n'est saisie ici.",
+            "La connexion se fait avec les informations du connecteur par lequel BIcraft lit la base du fournisseur : pour un fournisseur SQL Server, les informations d'identification saisies dans l'entrée Base de données SQL Server ou dans Paramètres de source de données pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. Aucune information d'identification n'est saisie ici.",
         ))
         .color(t.text_dim),
     );
@@ -6022,7 +6201,7 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
         &mut form.remember,
         l.t(
             "Stay signed in (kept in this computer's credential store)",
-            "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
+            "Rester connecté (gardé dans le magasin d'informations d'identification de cet ordinateur)",
         ),
     );
     let note = match source {
@@ -6339,7 +6518,7 @@ pub fn auth_fields(ui: &mut Ui, a: &mut WebAuth, url: &str, salt: &str, l: Lang,
         RichText::new(match a.method {
             WebMethod::Anonymous => l.t(
                 "Anonymous: no credential is stored; a credential set before for this address is used.",
-                "Anonyme : aucun identifiant n'est enregistré ; celui déjà défini pour cette adresse est utilisé.",
+                "Anonyme : aucune information d'identification n'est enregistrée ; celles déjà définies pour cette adresse sont utilisées.",
             ),
             WebMethod::Bearer => l.t(
                 "Paste an access token obtained elsewhere: BIcraft does not run the sign-in. Kept in memory for this session only, never in the file.",
@@ -6383,6 +6562,7 @@ fn file_fields(ui: &mut Ui, d: &mut GetData, l: Lang, browse: bool, files: &[Str
                         for f in files {
                             if ui.selectable_label(false, f).clicked() {
                                 d.path = f.clone();
+                                acts.push(Act::Connect);
                             }
                         }
                     });
@@ -6390,10 +6570,184 @@ fn file_fields(ui: &mut Ui, d: &mut GetData, l: Lang, browse: bool, files: &[Str
         });
     }
     if d.source == Source::Csv {
-        labelled_text(ui, l.t("Delimiter", "Séparateur"), &mut d.delimiter, 60.0).on_hover_text(l.t(
+        labelled_text(ui, l.t("Delimiter", "Délimiteur"), &mut d.delimiter, 60.0).on_hover_text(l.t(
             "Empty: found from the first line. One character, or tab",
             "Vide : trouvé dans la première ligne. Un caractère, ou tab",
         ));
+    }
+    if d.source.is_text_files() {
+        let model = l.t("The model's", "Celle du modèle");
+        let cultures = bicraft_locale::Locale::all().iter().map(|c| (c.name, c.name));
+        choice(
+            ui,
+            l.t("Culture", "Culture"),
+            "culture",
+            model,
+            cultures,
+            &mut d.culture,
+        )
+        .on_hover_text(l.t(
+            "How the file writes its numbers and dates",
+            "La façon dont le fichier écrit ses nombres et ses dates",
+        ));
+        let found = l.t("Detected", "Détecté");
+        choice(
+            ui,
+            l.t("Encoding", "Encodage"),
+            "encoding",
+            found,
+            ENCODINGS,
+            &mut d.encoding,
+        )
+        .on_hover_text(l.t(
+            "The code page of the file's characters",
+            "La page de codes des caractères du fichier",
+        ));
+    }
+}
+
+/// The encodings offered for a text file: `source.navigate`'s `encoding`, and what is shown.
+const ENCODINGS: [(&str, &str); 14] = [
+    ("65001", "UTF-8"),
+    ("1200", "UTF-16"),
+    ("1252", "Windows-1252"),
+    ("1250", "Windows-1250"),
+    ("1251", "Windows-1251"),
+    ("1253", "Windows-1253"),
+    ("1254", "Windows-1254"),
+    ("1255", "Windows-1255"),
+    ("1256", "Windows-1256"),
+    ("1257", "Windows-1257"),
+    ("932", "Shift-JIS (932)"),
+    ("936", "GBK (936)"),
+    ("949", "EUC-KR (949)"),
+    ("950", "Big5 (950)"),
+];
+
+/// A labelled list of `(value, text)`; an empty value is `none`.
+fn choice<'a>(
+    ui: &mut Ui,
+    label: &str,
+    id: &str,
+    none: &str,
+    choices: impl IntoIterator<Item = (&'a str, &'a str)>,
+    value: &mut String,
+) -> egui::Response {
+    let choices: Vec<_> = choices.into_iter().collect();
+    let shown = choices
+        .iter()
+        .find(|(v, _)| *v == value.as_str())
+        .map_or(none, |(_, text)| *text);
+    ui.horizontal(|ui| {
+        let name = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+        egui::ComboBox::from_id_salt(("bicraft-get-data", id))
+            .selected_text(shown)
+            .width(160.0)
+            .height(300.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(value.is_empty(), none).clicked() {
+                    value.clear();
+                }
+                for (v, text) in &choices {
+                    if ui.selectable_label(v == value, *text).clicked() {
+                        *value = (*v).to_string();
+                    }
+                }
+            })
+            .response
+            .labelled_by(name.id)
+    })
+    .inner
+}
+
+/// What `source.navigate` remarks on a column of a text file, in the interface's language.
+fn remark(w: &Value, l: Lang) -> String {
+    let s = |k: &str| clip(w.get(k).and_then(Value::as_str).unwrap_or_default(), 60);
+    let (column, text, read, other) = (s("column"), s("text"), s("read"), s("other"));
+    let row = w.get("row").and_then(Value::as_u64).unwrap_or(0);
+    match w.get("kind").and_then(Value::as_str).unwrap_or_default() {
+        "day_month" => crate::tr!(
+            l,
+            "{column}: {text} is read as {read}. It may be {other}: choose the file's culture.",
+            "{column} : {text} est lu {read}. Ce peut être {other} : choisissez la culture du fichier.",
+            column = column,
+            text = text,
+            read = read,
+            other = other
+        ),
+        "separator" => crate::tr!(
+            l,
+            "{column}: {text} is read as {read}. In another culture it is {other}: choose the file's culture.",
+            "{column} : {text} est lu {read}. Dans une autre culture c'est {other} : choisissez la culture du fichier.",
+            column = column,
+            text = text,
+            read = read,
+            other = other
+        ),
+        "groups" => crate::tr!(
+            l,
+            "{column}, row {row}: {text} is read as {read}: choose the file's culture.",
+            "{column}, ligne {row} : {text} est lu {read} : choisissez la culture du fichier.",
+            column = column,
+            row = row,
+            text = text,
+            read = read
+        ),
+        "unread" => crate::tr!(
+            l,
+            "{column}, row {row}: {text} does not read as the column's type and is left blank.",
+            "{column}, ligne {row} : {text} ne se lit pas dans le type de la colonne et reste vide.",
+            column = column,
+            row = row,
+            text = text
+        ),
+        "characters" => crate::tr!(
+            l,
+            "{column}, row {row}: {text} seems written in another encoding: choose the file's.",
+            "{column}, ligne {row} : {text} semble écrit dans un autre encodage : choisissez celui du fichier.",
+            column = column,
+            row = row,
+            text = text
+        ),
+        "zeros" => crate::tr!(
+            l,
+            "{column}, row {row}: {text} is read as {read}. If it is a code, make the column text.",
+            "{column}, ligne {row} : {text} est lu {read}. Si c'est un code, mettez la colonne en texte.",
+            column = column,
+            row = row,
+            text = text,
+            read = read
+        ),
+        "nested" => crate::tr!(
+            l,
+            "{column} holds lists or records and is left out: expand it in the query to load its values.",
+            "{column} contient des listes ou des enregistrements et est laissée de côté : développez-la dans la requête pour charger ses valeurs.",
+            column = column
+        ),
+        "marks" => crate::tr!(
+            l,
+            "{column}, row {row}: {text} seems to stand for a missing value. The column is kept as text until these marks are made blank.",
+            "{column}, ligne {row} : {text} semble marquer une valeur manquante. La colonne reste en texte tant que ces marques ne sont pas vidées.",
+            column = column,
+            row = row,
+            text = text
+        ),
+        "cut" => crate::tr!(
+            l,
+            "The lines are cut into {count} columns where all of them have spaces: check them, or give the file's delimiter.",
+            "Les lignes sont coupées en {count} colonnes là où toutes ont des espaces : vérifiez-les, ou donnez le délimiteur du fichier.",
+            count = w.get("count").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "skipped" => crate::tr!(
+            l,
+            "The lines above the table are left out: {text}",
+            "Les lignes au-dessus du tableau sont laissées de côté : {text}",
+            text = text
+        ),
+        _ => clip(
+            &crate::engine_words::said(l, w.get("message").and_then(Value::as_str).unwrap_or_default()),
+            300,
+        ),
     }
 }
 
@@ -6447,11 +6801,9 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                     );
                     let count = n.items.len();
                     // two sources can give two items of one name: their place tells them apart
+                    let list = ui.unique_id();
                     let place = |ui: &Ui, r: &egui::Response, i: usize| {
-                        ui.ctx().accesskit_node_builder(r.id, |x| {
-                            x.set_position_in_set(i + 1);
-                            x.set_size_of_set(count);
-                        });
+                        crate::keyboard::place(ui.ctx(), list, r.id, i, count);
                     };
                     for (i, it) in n.items.iter().enumerate() {
                         if !needle.is_empty() && !it.name.to_lowercase().contains(&needle) {
@@ -6477,6 +6829,10 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                             if check.changed() {
                                 if on {
                                     n.checked.insert(i);
+                                    // ticked, it is shown too: what Load is about to read
+                                    if n.selected != Some(i) {
+                                        acts.push(Act::Select(i));
+                                    }
                                 } else {
                                     n.checked.remove(&i);
                                 }
@@ -6542,6 +6898,39 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                             ui.label(RichText::new(format!("⚠ {}", clip(e, 600))).color(t.warn));
                         }
                         Some(Ok(p)) => {
+                            if !it.warnings.is_empty() {
+                                let lines = it.warnings.iter().map(|w| format!("⚠ {}", remark(w, l)));
+                                let text = lines.collect::<Vec<_>>().join("\n");
+                                let r = egui::ScrollArea::vertical()
+                                    .id_salt("bicraft-get-data-remarks")
+                                    .max_height(110.0)
+                                    .show(ui, |ui| ui.label(RichText::new(&text).color(t.warn)))
+                                    .inner;
+                                crate::keyboard::live_region(ui.ctx(), r.id, &text);
+                            }
+                            if let (Some(m), Some(i)) = (&it.marks, n.selected) {
+                                let (label, hint) = if m.blank {
+                                    (
+                                        l.t("Keep the marks as text", "Garder les marques en texte"),
+                                        l.t(
+                                            "The columns are text again, as the file writes them",
+                                            "Les colonnes redeviennent du texte, comme dans le fichier",
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        l.t("Make the marks blank", "Vider les marques"),
+                                        l.t(
+                                            "Texts such as NA or - become blank and the columns get their type",
+                                            "Les textes comme NA ou - deviennent vides et les colonnes prennent leur type",
+                                        ),
+                                    )
+                                };
+                                let r = ui.add_enabled(!busy, egui::Button::new(label));
+                                if r.why(!busy, l.t("Loading…", "Chargement…")).on_hover_text(hint).clicked() {
+                                    acts.push(Act::Marks(i));
+                                }
+                            }
                             preview_grid(ui, p, l, t);
                             // a FHIR type's records, lists and arrays of elements: said before Load
                             let nested = nested_columns(p);

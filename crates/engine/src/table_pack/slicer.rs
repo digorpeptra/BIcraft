@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use super::{HEADING, choice, family, fill, numeric, size, switch};
+use super::{HEADING, bold, choice, family, fill, italic, numeric, size, switch, underline};
 use crate::chart_pack::{Def, Object, Role, STYLE};
 
 /// The layout's module.
@@ -17,7 +17,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftListSlicer3D8C1F6A9E2B7054C6A1F8E3",
     name: "bicraftListSlicer",
     display_name: "BIcraft List slicer",
-    version: "1.0.2.0",
+    version: "1.0.3.0",
     description: "The values of a field to filter the page by, as a list or as buttons, one or several, with a search box, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[Role {
         name: "field",
@@ -49,8 +49,16 @@ pub(crate) const DEF: Def = Def {
                 ),
                 numeric("columns", "Buttons per row (0: automatic)", "slicerColumns"),
                 fill("chosen", "Color of the chosen items", "itemFill"),
+                fill("chosenText", "Text color of the chosen items", "itemChosenText"),
+                fill("background", "Background color", "itemBack"),
+                fill("borderColor", "Border color", "itemEdge"),
+                numeric("spacing", "Spacing", "itemGap"),
+                numeric("rowPadding", "Row padding", "itemPadding"),
                 family("itemFamily"),
                 size("itemSize"),
+                bold("itemBold"),
+                italic("itemItalic"),
+                underline("itemUnderline"),
                 fill("color", "Color", "itemColor"),
             ],
         },

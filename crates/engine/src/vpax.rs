@@ -678,12 +678,8 @@ pub(crate) fn export_vpax(s: &mut Session, params: &Value) -> Result<Value, Stri
         m.name.clone()
     };
     let bytes = vpax_bytes(m, &st, &name, with_bim)?;
-    let tmp = path.with_extension("vpax.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })?;
+    bicraft_env::files::replace(&path, &bytes)
+        .map_err(|e| format!("{}: {}", path.display(), bicraft_env::files::explain(&e)))?;
     let total: u64 = st
         .tables
         .iter()

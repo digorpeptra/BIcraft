@@ -163,6 +163,90 @@ fn check_schema(path: &str, kind: &DocKind, value: &Value, issues: &mut Vec<Issu
     }
 }
 
+/// How far into a document its `$schema` is looked for: it is the first key of every document
+/// Desktop and the writer produce.
+const SCHEMA_WITHIN: usize = 400;
+
+/// Raises the declared `$schema` of the documents that hold a property their version does not
+/// define: a report Desktop saved with an older minor, then edited with something newer. Such a
+/// document takes the newest vendored minor of the same major when it follows that one, as
+/// Desktop itself moves a document it writes to its own version. Every other document keeps its
+/// bytes, and one that already declares the newest version costs nothing.
+pub(crate) fn raise_schemas(docs: &mut [(String, Vec<u8>)]) {
+    let old: Vec<(usize, String, String)> = docs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (path, bytes))| {
+            let (from, to) = newer_schema(path, bytes)?;
+            Some((i, from, to))
+        })
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    let raised = {
+        let docs = &*docs;
+        schema::on_big_stack(|| {
+            old.iter()
+                .filter(|(i, _, to)| docs.get(*i).is_some_and(|(_, b)| needs_schema(b, to)))
+                .collect::<Vec<_>>()
+        })
+    };
+    for (i, from, to) in raised.unwrap_or_default() {
+        if let Some((_, bytes)) = docs.get_mut(*i)
+            && let Some(at) = find(bytes, from.as_bytes())
+        {
+            bytes.splice(at..at.saturating_add(from.len()), to.bytes());
+        }
+    }
+}
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    let head = bytes.get(..bytes.len().min(SCHEMA_WITHIN))?;
+    head.windows(what.len().max(1)).position(|w| w == what)
+}
+
+/// The `$schema` URL a document declares and the newest vendored one of the same major, when that
+/// is newer.
+fn newer_schema(path: &str, bytes: &[u8]) -> Option<(String, String)> {
+    let (_, expected) = paths::classify(path).ok()?.schema_kind()?;
+    let rest = bytes.get(find(bytes, json::SCHEMA_PREFIX.as_bytes())?..)?;
+    let end = rest.iter().position(|b| *b == b'"')?;
+    let url = std::str::from_utf8(rest.get(..end)?).ok()?;
+    let (key, version) = parse_schema_url(url)?;
+    // a version not vendored cannot be checked: it stays
+    if schema::vendored(key, version)?.1 {
+        return None;
+    }
+    // no version has this number: the newest of the major answers
+    let (file, _) = schema::vendored(key, (version.0, u64::MAX, u64::MAX))?;
+    let newest = file.split('/').nth(1)?;
+    (key == expected && json::parse_version(newest)? > version)
+        .then(|| (url.to_string(), schema_url(key, newest)))
+}
+
+/// Whether the document breaks the schema it declares and follows the one at `url`.
+fn needs_schema(bytes: &[u8], url: &str) -> bool {
+    let Ok(mut doc) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let follows = |doc: &Value| -> bool {
+        doc.get("$schema")
+            .and_then(Value::as_str)
+            .and_then(parse_schema_url)
+            .and_then(|(key, version)| schema::vendored(key, version))
+            .and_then(|(file, _)| schema::vendored_schema(&file))
+            .is_some_and(|s| s.validate(doc).is_empty())
+    };
+    if follows(&doc) {
+        return false;
+    }
+    if let Some(m) = doc.as_object_mut() {
+        m.insert("$schema".into(), Value::String(url.to_string()));
+    }
+    follows(&doc)
+}
+
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }

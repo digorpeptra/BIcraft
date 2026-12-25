@@ -66,14 +66,14 @@ The full list is in [FEATURES.md](docs/FEATURES.md).
 ## Install
 
 Download the archive of your system from the
-[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.14.0**), extract it
+[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.15.0**), extract it
 and run `bicraft`. No installation is needed.
 
 | System | File |
 |---|---|
-| Windows 10 or later, x64 | `bicraft-0.14.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
-| Linux x64 | `bicraft-0.14.0-x86_64.AppImage`, or `bicraft-0.14.0-linux-x64.tar.gz` |
-| macOS 11 or later | `bicraft-0.14.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
+| Windows 10 or later, x64 | `bicraft-0.15.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
+| Linux x64 | `bicraft-0.15.0-x86_64.AppImage`, or `bicraft-0.15.0-linux-x64.tar.gz` |
+| macOS 11 or later | `bicraft-0.15.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
 
 The programs are not signed yet: Windows may warn on the first run, and macOS asks you to
 [allow them once](docs/install.md). [Installing](docs/install.md) has the details for each system.
@@ -93,7 +93,7 @@ bicraft-cli inspect Sales.pbix                         # parts, model, pages, vi
 bicraft-cli convert Sales.pbix out/Sales.pbip --format pbip-tmdl
 bicraft-cli validate-model out/Sales.pbip              # check every DAX expression
 bicraft-cli dax-query Sales.pbix "EVALUATE TOPN(10, Sales)"
-bicraft-cli diff --git main HEAD out/Sales.pbip --markdown   # what changed, for a pull request
+bicraft-cli diff --git main HEAD Sales/Sales.pbip --markdown   # a project in git: what a branch changed
 bicraft-cli view out/Sales.pbip --open                 # live viewer in the browser
 ```
 
@@ -103,6 +103,9 @@ VS Code, Cursor and Codex; for any other client:
 ```json
 { "mcpServers": { "bicraft": { "command": "bicraft-cli", "args": ["mcp"] } } }
 ```
+
+New to BIcraft? The [user guide](docs/guide/README.md) has twelve short pages, one task each, from a first
+report to sharing it on a server.
 
 [docs/mcp.md](docs/mcp.md) covers the tools and the CLI's commands, and [skills/](skills/) holds
 guides for coding agents. [`examples/ridgeline-cycles.json`](examples/ridgeline-cycles.json) builds
@@ -156,10 +159,19 @@ every known shortfall, and [ROADMAP.md](ROADMAP.md) what comes next.
 
 ## Documentation
 
-[Features](docs/FEATURES.md) · [Desktop app](docs/desktop.md) · [Browser app](docs/webui.md) ·
-[MCP and CLI](docs/mcp.md) · [Editor support (LSP)](docs/lsp.md) · [Server](docs/server-mode.md) ·
-[File formats](docs/formats/) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) ·
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- **Start here**: [user guide](docs/guide/README.md)
+- **The app**: [features](docs/FEATURES.md) · [desktop](docs/desktop.md) · [browser](docs/webui.md) ·
+  [templates](docs/templates.md) · [BIcraft's visuals](docs/visuals.md) ·
+  [signing in to data sources](docs/sign-in.md) · [recovery and autosave](docs/recovery.md) ·
+  [one file, several programs](docs/several-programs.md)
+- **Projects and pipelines**: [command line](docs/cli.md) · [MCP and commands](docs/mcp.md) ·
+  [diff and merge](docs/diff.md) · [tests](docs/ci-tests.md) ·
+  [sources and environments](docs/sources-env.md) · [images and PDF](docs/render.md) ·
+  [editor support (LSP)](docs/lsp.md)
+- **Hosting (preview)**: [server](docs/server-mode.md) · [deployment](docs/web-deployment.md) ·
+  [access control](docs/auth.md) · [embedding](docs/embedding.md) · [Kubernetes](docs/kubernetes.md)
+- **The project**: [architecture](docs/architecture.md) · [file formats](docs/formats/) ·
+  [changelog](CHANGELOG.md) · [contributing](CONTRIBUTING.md) · [security](SECURITY.md)
 
 ## Interoperability
 

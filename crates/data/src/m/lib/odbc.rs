@@ -23,7 +23,8 @@ use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError, Generate
 use crate::m::local_sql::ast::TableRef;
 use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
-    Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query as run_sql, run_view, to_table,
+    Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, run_query as run_sql,
+    to_table, view_table,
 };
 use crate::m::local_sql::val::{self, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view};
@@ -381,31 +382,7 @@ fn computed(columns: &[ColumnInfo]) -> bool {
     columns.iter().any(|c| c.generated == Some(Generated::Virtual))
 }
 
-/// A table's rows and columns, typed by its declared columns, for the SQL evaluator.
-fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rel> {
-    let (columns, rows_iter) = table_rows(db, name)?;
-    let width = columns.len() as u64;
-    let mut rows = Vec::new();
-    for row in rows_iter {
-        let row = match row {
-            Ok(r) => r,
-            Err(e) => return read_err(name, e),
-        };
-        interp.check_rows(rows.len().saturating_add(1))?;
-        interp.tick(width.max(1))?;
-        let mut values: Vec<Val> = row.values.into_iter().map(sql_value).collect();
-        values.resize(columns.len(), Val::Null);
-        rows.push(values);
-    }
-    let cols = metas(&columns);
-    let rel = Rel { cols, rows };
-    match db.table(name) {
-        Some(info) if computed(&columns) => Ok(compute(interp, info, rel)?.0),
-        _ => Ok(rel),
-    }
-}
-
-/// The columns as the SQL evaluator sees them.
+/// A table's columns, typed as declared, for the SQL evaluator.
 fn metas(columns: &[ColumnInfo]) -> Vec<ColMeta> {
     columns
         .iter()
@@ -424,6 +401,43 @@ fn metas(columns: &[ColumnInfo]) -> Vec<ColMeta> {
             merged: false,
         })
         .collect()
+}
+
+/// A table's rows for the SQL evaluator, `width` values each.
+fn sql_rows<'d>(
+    name: &'d str,
+    width: usize,
+    rows: bicraft_sqlite::Rows<'d>,
+) -> impl Iterator<Item = Res<Vec<Val>>> + 'd {
+    rows.map(move |row| match row {
+        Ok(r) => {
+            let mut values: Vec<Val> = r.values.into_iter().map(sql_value).collect();
+            values.resize(width, Val::Null);
+            Ok(values)
+        }
+        Err(e) => read_err(name, e),
+    })
+}
+
+/// A table's rows and columns, typed by its declared columns, for the SQL evaluator.
+fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rel> {
+    let (columns, rows_iter) = table_rows(db, name)?;
+    let width = columns.len();
+    let mut rows = Vec::new();
+    for row in sql_rows(name, width, rows_iter) {
+        let row = row?;
+        interp.check_rows(rows.len().saturating_add(1))?;
+        interp.tick(width.max(1) as u64)?;
+        rows.push(row);
+    }
+    let rel = Rel {
+        cols: metas(&columns),
+        rows,
+    };
+    match db.table(name) {
+        Some(info) if computed(&columns) => Ok(compute(interp, info, rel)?.0),
+        _ => Ok(rel),
+    }
 }
 
 /// Stored rows of a table with its `VIRTUAL` columns computed, and those that are not ([`compute`]).
@@ -628,6 +642,17 @@ impl Catalog for SqliteCatalog {
     fn read(&self, interp: &mut crate::m::eval::Interp, key: &TableKey) -> Res<Rel> {
         read_rel(interp, &self.0, &key.name)
     }
+
+    fn columns(&self, key: &TableKey) -> Option<Vec<ColMeta>> {
+        let columns = &self.0.table(&key.name)?.columns;
+        (!computed(columns)).then(|| metas(columns))
+    }
+
+    fn rows(&self, key: &TableKey) -> Option<RowsOf<'_>> {
+        let info = self.0.table(&key.name)?;
+        let rows = self.0.rows(&key.name).ok()?;
+        Some(Box::new(sql_rows(&info.name, info.columns.len(), rows)))
+    }
 }
 
 /// A view or statement refused or failed inside a `Data` value: a catchable error, so the
@@ -667,7 +692,7 @@ fn view_data(db: &Rc<Database>, name: &str, sql: &str) -> Value {
     };
     let cat = SqliteCatalog(Rc::clone(db));
     Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
-        as_data_error(run_view(interp, &cat, &def).and_then(|rel| to_table(interp, rel)))
+        as_data_error(view_table(interp, &cat, &def))
     }))))
 }
 
@@ -792,8 +817,7 @@ pub(super) fn run_query(
         Err(e) => return unsupported(format!("`{function}` over a SQLite file: {e}")),
     };
     let db = Rc::new(open(interp, &path)?);
-    let rel = run_sql(interp, &SqliteCatalog(db), &q)?;
-    Ok(Value::Table(to_table(interp, rel)?))
+    Ok(Value::Table(query_table(interp, &SqliteCatalog(db), &q)?))
 }
 
 /// A statement over a mapped connector call, for `function`: as `Value.NativeQuery` over its
@@ -829,6 +853,16 @@ pub(crate) fn sql_rel(interp: &mut crate::m::eval::Interp, path: &str, sql: &str
     };
     let db = Rc::new(open(interp, path)?);
     run_sql(interp, &SqliteCatalog(db), &q)
+}
+
+/// Whether a statement over a SQLite file is run row by row into columns.
+#[cfg(test)]
+pub(crate) fn sql_streams(interp: &mut crate::m::eval::Interp, path: &str, sql: &str) -> bool {
+    let (Ok(q), Ok(db)) = (parse(sql, Dialect::Sqlite), open(interp, path)) else {
+        return false;
+    };
+    let cat = SqliteCatalog(Rc::new(db));
+    crate::m::local_sql::exec::streamed(interp, &cat, &q, None, &[]).is_some()
 }
 
 #[cfg(test)]

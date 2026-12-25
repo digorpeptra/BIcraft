@@ -53,6 +53,16 @@ const CELLS: &[&str] = &[
     "05/01/2026",
     "1/5/2026 12:00",
     "2026-01-05T10:30:00",
+    "2026-01-05 10:30:00.1234567",
+    "2026-01-05T10:30:00Z",
+    "2026-01-05T10:30:00+02:00",
+    "05.01.2026 23:59:59",
+    "1/5/26",
+    "20260105",
+    "31-DEC-26",
+    "0.12345678901234567",
+    "1234567.0",
+    "NULL",
     "Jan 5, 2026",
     "true",
     "FALSE",
@@ -81,6 +91,7 @@ const TYPES: &[&str] = &[
     "Int32.Type",
     "type time",
     "type duration",
+    "type datetimezone",
     "Decimal.Type",
     "Double.Type",
     "type any",
@@ -499,6 +510,282 @@ fn numbers_and_dates_read_in_place_are_the_evaluators() {
     }
 }
 
+/// Every character a number, a date or a time holds, and every other one of ASCII, between fields that
+/// hold them: a field ends at the delimiter, also where its text could go on (`…T10:30:00,5`).
+#[test]
+fn a_field_ends_at_the_delimiter_whatever_it_is() {
+    let dir = TempDir::new("fastcsv-delimiters");
+    let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+    let cells = [
+        "2026-01-05",
+        "2026-01-05T10:30",
+        "2026-01-05T10:30:07",
+        "2026-01-05 10:30:07",
+        "2026-01-05T10:30:07.25",
+        "2026-01-05T10:30:07,25",
+        "2026-01-05T10:30:07Z",
+        "2026-01-05T10:30:07+02:00",
+        "10:30:07",
+        "10:30",
+        "5",
+        "12",
+        "-7",
+        "1.5",
+        "1,5",
+        "1e3",
+        "",
+    ];
+    let types = [
+        "type datetime",
+        "Int64.Type",
+        "type datetime",
+        "type number",
+        "Currency.Type",
+        "type date",
+        "type time",
+        "type datetimezone",
+    ];
+    let names: Vec<(String, &str)> = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (format!("C{i}"), *t))
+        .collect();
+    let mut taken = 0;
+    for delim in (' '..='~').filter(|c| *c != '"').map(String::from) {
+        // none of the header's names holds it
+        let header: Vec<String> = names.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+        let mut s = header.join(&delim);
+        s.push('\n');
+        for _ in 0..60 {
+            let cell = |i: usize| {
+                // most cells are of the column's type
+                let text = match rng.below(3) {
+                    0 => rng.pick(&cells),
+                    _ if matches!(i, 0 | 2 | 5 | 7) => cells[rng.below(8)],
+                    _ if i == 6 => cells[8 + rng.below(2)],
+                    _ => cells[10 + rng.below(6)],
+                };
+                match rng.below(20) {
+                    // read as more fields than one
+                    0 => text.to_string(),
+                    _ if text.contains(&delim) => format!("\"{text}\""),
+                    _ => text.to_string(),
+                }
+            };
+            let cells: Vec<String> = (0..types.len()).map(cell).collect();
+            s.push_str(&cells.join(&delim));
+            s.push('\n');
+        }
+        for culture in ["en-US", "fr-FR"] {
+            let path = dir.join("d.csv");
+            std::fs::write(&path, &s).unwrap();
+            let case = Case {
+                expr: query(
+                    "d.csv",
+                    &format!(
+                        ", [Delimiter = \"{}\", Columns = 8, ExtraValues = ExtraValues.Ignore]",
+                        delim.replace('#', "#(#)")
+                    ),
+                    true,
+                    &names,
+                    Some(culture),
+                ),
+                opts: SourceOptions {
+                    clock_local_offset_minutes: Some(60),
+                    ..options(&dir, "en-US")
+                },
+            };
+            taken += usize::from(compare(&case, true));
+        }
+    }
+    assert!(taken > 150, "fast path taken in {taken} cases");
+}
+
+/// A text close to the longer direct forms: numbers of many digits, with an exponent or not, dates in
+/// several orders with a time or not, truth values; one byte of it sometimes replaced or added.
+fn near_long(rng: &mut Rng, kind: &str) -> String {
+    let digits = |rng: &mut Rng, n: usize| -> String {
+        (0..n).map(|_| char::from(b'0' + rng.below(10) as u8)).collect()
+    };
+    let mut s = match kind {
+        "logical" => rng
+            .pick(&[
+                "true", "false", "TRUE", "False", "tRue", "1", "0", "yes", " true", "",
+            ])
+            .to_string(),
+        // halfway between two doubles once a decimal has dropped its 29th digit
+        "number" if rng.below(30) == 0 => "9007199254740993.0000000000001".into(),
+        "number" => {
+            let (n, m) = (1 + rng.below(20), rng.below(20));
+            let mut s = digits(rng, n);
+            if m > 0 {
+                s.push_str([".", ","][rng.below(2)]);
+                s.push_str(&digits(rng, m));
+            }
+            if rng.below(2) == 0 {
+                s.push_str(rng.pick(&["e", "E", "e-", "e+", "E-"]));
+                let (n, few) = (rng.below(4), rng.below(2) == 0);
+                s.push_str(&if few {
+                    rng.below(12).to_string()
+                } else {
+                    digits(rng, n)
+                });
+            }
+            if rng.below(3) == 0 { format!("-{s}") } else { s }
+        }
+        "whole" => {
+            let n = 17 + rng.below(5);
+            let s = [
+                "9223372036854775807",
+                "9223372036854775808",
+                "0000000000000000000012",
+            ];
+            let s = if rng.below(4) == 0 {
+                rng.pick(&s).to_string()
+            } else {
+                digits(rng, n)
+            };
+            if rng.below(2) == 0 { format!("-{s}") } else { s }
+        }
+        _ => {
+            let (y, m, d) = (1900 + rng.below(200), 1 + rng.below(12), 1 + rng.below(30));
+            let date = match rng.below(9) {
+                0 => format!("{d:02}/{m:02}/{y}"),
+                1 => format!("{m:02}/{d:02}/{y}"),
+                2 => format!("{m}/{d}/{y}"),
+                3 => format!("{d}.{m}.{y}"),
+                4 => format!("{y}/{m:02}/{d:02}"),
+                5 => format!("{d} Jan {y}"),
+                6 => format!("{y}-{m}-{d}"),
+                _ => format!("{y}-{m:02}-{d:02}"),
+            };
+            let hour = rng.below(25);
+            let time = match rng.below(10) {
+                0 | 1 => String::new(),
+                2 => format!(" {hour}:{:02}", rng.below(61)),
+                3 => format!(
+                    " {}:{:02}:07 {}",
+                    rng.below(14),
+                    rng.below(60),
+                    rng.pick(&["AM", "PM", "pm", "P"])
+                ),
+                4 => format!("T{hour:02}:{:02}:{:02}Z", rng.below(60), rng.below(61)),
+                5 => format!(" {hour:02}:59:59.{}", "9".repeat(rng.below(9))),
+                6 => format!("T{hour:02}:10:00+0{}:30", rng.below(10)),
+                7 => format!(" {hour:02}:{}", rng.below(60)),
+                8 => format!("  {hour:02}:00"),
+                _ => format!(
+                    "{}{hour:02}:{:02}:{:02}",
+                    rng.pick(&[" ", "T"]),
+                    rng.below(60),
+                    rng.below(60)
+                ),
+            };
+            date + &time
+        }
+    };
+    if rng.below(8) == 0 {
+        let odd = [
+            "/", ":", " ", "-", "+", ".", ",", "e", "T", "Z", "AM", "\0", "é", "\u{a0}", "0",
+        ];
+        let mut at = rng.below(s.len() + 1);
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.insert_str(at, rng.pick(&odd));
+    }
+    s
+}
+
+/// Long numbers, times, dates in a culture's form and truth values are those the evaluator reads,
+/// whatever the culture and the delimiter: one that a number or a time holds too, a blank.
+#[test]
+fn times_long_numbers_and_truth_values_read_in_place_are_the_evaluators() {
+    let dir = TempDir::new("fastcsv-direct-long");
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let columns = [
+        ("whole", "Int64.Type"),
+        ("number", "type number"),
+        ("number", "Double.Type"),
+        ("moment", "type datetime"),
+        ("moment", "type date"),
+        ("logical", "type logical"),
+    ];
+    let cultures = ["en-US", "fr-FR", "de-DE", "ja-JP", "th-TH", "ar-SA", "en-GB"];
+    let delims = [",", ";", "\t", ";", " ", ":", ".", "e", "T", "/", "+", "|"];
+    let mut read = [0usize; 6];
+    for (round, delim) in delims.iter().chain(&[",", ";"]).enumerate() {
+        let culture = cultures[round % cultures.len()];
+        let mut s = ["C0", "C1", "C2", "C3", "C4", "C5"].join(delim) + "\n";
+        for _ in 0..500 {
+            let cells = columns.map(|(kind, _)| {
+                let text = near_long(&mut rng, kind);
+                if text.contains(delim) || round % 3 == 1 {
+                    format!("\"{text}\"")
+                } else {
+                    text
+                }
+            });
+            s.push_str(&cells.join(delim));
+            s.push('\n');
+        }
+        std::fs::write(dir.join("l.csv"), &s).unwrap();
+        let types: Vec<(String, &str)> = (0..6).map(|i| (format!("C{i}"), columns[i].1)).collect();
+        let opts = format!(", [Delimiter = \"{}\"]", delim.replace('\t', "#(tab)"));
+        let case = Case {
+            expr: query("l.csv", &opts, true, &types, Some(culture)),
+            opts: options(&dir, "en-US"),
+        };
+        compare(&case, false);
+        let t = load_m_with(&case.expr, &case.opts).unwrap();
+        for (read, c) in read.iter_mut().zip(t.columns()) {
+            *read += c.values.iter().filter(|v| **v != CellValue::Null).count();
+        }
+    }
+    assert!(read.iter().all(|n| *n > 1000), "{read:?}");
+}
+
+/// A delimiter that a time or a number may hold ends the field all the same: what follows it is the
+/// next field, not the rest of the value.
+#[test]
+fn a_delimiter_ends_a_time_or_a_number_that_could_hold_it() {
+    let dir = TempDir::new("fastcsv-delimiters");
+    let moment = ["type datetime", "Int64.Type"];
+    let number = ["type number", "Int64.Type"];
+    for (delim, culture, types, row, first, second) in [
+        (":", "en-US", moment, "2024-01-01 9:30:45:x", None, 30),
+        (
+            ".",
+            "de-DE",
+            moment,
+            "2024-01-01 09:30:00.250.x",
+            Some(45_292.395_833_333_336),
+            250,
+        ),
+        ("+", "en-US", number, "1e+5+x", None, 5),
+        ("e", "en-US", number, "7e5ex", Some(7.0), 5),
+        ("T", "en-US", moment, "2024-01-01T10Tx", Some(45_292.0), 10),
+    ] {
+        let text = format!("A{delim}B{delim}C\n{}", format!("{row}\n").repeat(40));
+        std::fs::write(dir.join("d.csv"), text).unwrap();
+        let types = [("A".to_string(), types[0]), ("B".to_string(), types[1])];
+        let opts = format!(", [Delimiter = \"{delim}\"]");
+        let case = Case {
+            expr: query("d.csv", &opts, true, &types, Some(culture)),
+            opts: options(&dir, "en-US"),
+        };
+        compare(&case, false);
+        let t = load_m_with(&case.expr, &case.opts).unwrap();
+        let want = match (types[0].1, first) {
+            (_, None) => CellValue::Null,
+            ("type datetime", Some(x)) => CellValue::DateTime(x),
+            (_, Some(x)) => CellValue::Real(x),
+        };
+        assert_eq!(t.columns()[0].values[20], want, "{delim}");
+        assert_eq!(t.columns()[1].values[20], CellValue::Int(second), "{delim}");
+    }
+}
+
 /// Files many blocks long whose records do not end where a block's quotes say: line breaks in
 /// quotes, stray quotes, records longer than a block, lines ending with a CR alone, bytes that are
 /// not UTF-8.
@@ -521,6 +808,8 @@ fn blocks_that_end_inside_records() {
         b"",
         b"\xE2\x82",
         b"x",
+        // U+220A and U+0A22, whose bytes in UTF-16 are those of a line break and a quote
+        b"\xE2\x88\x8A\xE0\xA8\xA2",
     ];
     for case in 0..48 {
         let end: &[u8] = [&b"\n"[..], b"\r\n", b"\r"][case % 3];
@@ -539,6 +828,12 @@ fn blocks_that_end_inside_records() {
             bytes.extend(format!(";{}.5", rng.below(1000)).as_bytes());
             bytes.extend(end);
         }
+        // no line feed at all, those inside quotes included
+        if case % 6 == 5 {
+            for b in bytes.iter_mut().filter(|b| **b == b'\n') {
+                *b = b'\r';
+            }
+        }
         std::fs::write(&path, &bytes).unwrap();
         for quote in ["QuoteStyle.Csv", "QuoteStyle.None"] {
             let encoding = [
@@ -546,7 +841,9 @@ fn blocks_that_end_inside_records() {
                 ", Encoding = 1252",
                 ", Encoding = 28591",
                 ", Encoding = 20127",
-            ][rng.below(4)];
+                ", Encoding = 1250",
+                ", Encoding = 850",
+            ][rng.below(6)];
             let opts = format!(", [Delimiter = \";\"{encoding}, QuoteStyle = {quote}]");
             let types = [("C0".into(), "Int64.Type"), ("C2".into(), "type number")];
             let case = Case {
@@ -555,13 +852,30 @@ fn blocks_that_end_inside_records() {
             };
             compare(&case, false);
         }
+        // the same text in two bytes a unit, with a byte order mark or without, and a byte too many
+        let text = String::from_utf8_lossy(&bytes);
+        let (big, mark) = (rng.below(2) == 1, rng.below(2) == 1);
+        let units = mark.then_some(0xFEFF).into_iter().chain(text.encode_utf16());
+        let two = |u: u16| if big { u.to_be_bytes() } else { u.to_le_bytes() };
+        let mut wide: Vec<u8> = units.flat_map(two).collect();
+        wide.extend(&b"\n"[..rng.below(2)]);
+        std::fs::write(&path, &wide).unwrap();
+        let page = if big { 1201 } else { 1200 };
+        let quote = ["QuoteStyle.Csv", "QuoteStyle.None"][rng.below(2)];
+        let opts = format!(", [Delimiter = \";\", Encoding = {page}, QuoteStyle = {quote}]");
+        let types = [("C0".into(), "Int64.Type"), ("C2".into(), "type number")];
+        let case = Case {
+            expr: query("b.csv", &opts, true, &types, Some("en-US")),
+            opts: options(&dir, "en-US"),
+        };
+        compare(&case, false);
     }
 }
 
-/// The packed columns of a CSV file: numbers and dates as machine numbers, a text column as its
-/// distinct values and codes while they repeat, else one text per row.
+/// The packed columns of a CSV file: numbers and dates as machine numbers, texts as codes whether
+/// they repeat or not.
 #[test]
-fn columns_are_packed_and_unrepeated_texts_are_not() {
+fn columns_are_packed() {
     let dir = TempDir::new("fastcsv-packed");
     let mut s = String::from("N;Few;Many;D;F;C\n");
     for i in 0..400 {
@@ -580,22 +894,22 @@ fn columns_are_packed_and_unrepeated_texts_are_not() {
         opts: options(&dir, "en-US"),
     };
     compare(&case, false);
-    let (mut chunks, mut unrepeated) = (0, 0);
+    let mut chunks = 0;
     let mut sink = |t: crate::Chunk| -> Result<(), Error> {
         let kind = |i: usize| match &t.columns()[i].values {
             crate::Values::Cells(_) => "cells",
             crate::Values::Coded(_) => "coded",
+            crate::Values::Texts(_) => "texts",
             crate::Values::Int { .. } => "int",
             crate::Values::Decimal { .. } => "decimal",
             crate::Values::Real { .. } => "real",
             crate::Values::DateTime { .. } => "datetime",
         };
         assert_eq!(
-            [0, 1, 3, 4, 5].map(kind),
-            ["int", "coded", "datetime", "real", "decimal"]
+            [0, 1, 2, 3, 4, 5].map(kind),
+            ["int", "texts", "texts", "datetime", "real", "decimal"]
         );
         chunks += 1;
-        unrepeated += usize::from(kind(2) == "cells");
         Ok(())
     };
     let loaded = load_m_chunks(&case.expr, &case.opts, &mut sink).unwrap();
@@ -603,7 +917,7 @@ fn columns_are_packed_and_unrepeated_texts_are_not() {
         matches!(loaded, Chunked::Streamed { rows: 400, .. }),
         "{loaded:?}"
     );
-    assert!(chunks > 1 && unrepeated > 0, "{unrepeated} of {chunks} chunks");
+    assert!(chunks > 1, "{chunks} chunks");
 }
 
 /// A record longer than a block is read beside a table already kept: the budget covers both.
@@ -917,5 +1231,112 @@ fn chunked_loads_stream_csv_files_and_evaluate_other_queries_whole() {
     match load_m_chunked("#table({\"a\"}, {{1}, {2}})", &opts, &mut untouched).unwrap() {
         Chunked::Whole(t) => assert_eq!(t.row_count(), 2),
         Chunked::Streamed { .. } => panic!("streamed"),
+    }
+}
+
+/// Marks made null, separators rewritten and packed files: the fast path takes the query Get data
+/// writes and gives the evaluator's answer, block by block.
+#[test]
+fn replacements_and_packed_files_are_the_evaluators() {
+    let dir = TempDir::new("fastcsv-replaced");
+    let mut rng = Rng(0x5ca1_ab1e);
+    let cells = [
+        "NA",
+        "-",
+        "..",
+        " NA",
+        "na",
+        "1\u{a0}234,5",
+        "1 234",
+        "\u{2212}5",
+        "12",
+        "3,25",
+        "",
+        " ",
+        "x",
+        "\"NA\"",
+        "\"1 234\"",
+        "2026-01-05",
+        "-7",
+        "10 %",
+    ];
+    let mut text = String::from("a;b;c;d\n");
+    for _ in 0..600 {
+        let row: Vec<&str> = (0..4).map(|_| rng.pick(&cells)).collect();
+        text.push_str(&format!("{}\n", row.join(";")));
+    }
+    let plain = dir.join("t.csv");
+    std::fs::write(&plain, &text).unwrap();
+    let packed = dir.join("t.csv.gz");
+    let mut bytes = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    bytes.extend(miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 6));
+    bytes.extend([0; 4]);
+    bytes.extend((text.len() as u32).to_le_bytes());
+    std::fs::write(&packed, &bytes).unwrap();
+    let file = |p: &std::path::Path| format!("File.Contents(\"{}\")", p.display());
+    let sources = [
+        file(&plain),
+        format!("Binary.Decompress({}, Compression.GZip)", file(&packed)),
+    ];
+    for source in sources {
+        for last in ["type date", "type text", "type logical"] {
+            let expr = format!(
+                "let S = Csv.Document({source}, [Delimiter=\";\", Encoding=65001]), H = Table.PromoteHeaders(S), \
+                 A = Table.ReplaceValue(H, \"NA\", null, Replacer.ReplaceValue, {{\"a\", \"b\", \"c\"}}), \
+                 B = Table.ReplaceValue(A, \"-\", null, Replacer.ReplaceValue, {{\"a\", \"c\"}}), \
+                 C = Table.ReplaceValue(B, \"#(00A0)\", \"\", Replacer.ReplaceText, {{\"a\", \"b\"}}), \
+                 D = Table.ReplaceValue(C, \" \", \"\", Replacer.ReplaceText, {{\"a\"}}), \
+                 E = Table.ReplaceValue(D, \"#(2212)\", \"-\", Replacer.ReplaceText, {{\"a\", \"b\"}}), \
+                 T = Table.TransformColumnTypes(E, {{{{\"a\", type number}}, {{\"b\", Int64.Type}}, \
+                 {{\"c\", {last}}}}}, \"fr-FR\") in T"
+            );
+            let opts = options(&dir, "en-US");
+            assert!(compare(&Case { expr, opts }, false), "{last}");
+        }
+        // after the types, or without any: the texts alone are replaced
+        for types in [
+            "{{\"a\", type number}, {\"b\", type text}, {\"c\", type text}, {\"d\", type date}}",
+            "",
+        ] {
+            let typed = match types {
+                "" => "H".to_string(),
+                types => format!("Table.TransformColumnTypes(H, {types}, \"fr-FR\")"),
+            };
+            let numbers = if types.is_empty() { "" } else { "\"a\", \"d\", " };
+            let expr = format!(
+                "let S = Csv.Document({source}, [Delimiter=\";\", Encoding=65001]), H = Table.PromoteHeaders(S), \
+                 T = {typed}, \
+                 A = Table.ReplaceValue(T, \"\", null, Replacer.ReplaceValue, {{{numbers}\"b\", \"c\"}}), \
+                 B = Table.ReplaceValue(A, \"12\", null, Replacer.ReplaceValue, {{\"b\"}}), \
+                 C = Table.ReplaceValue(B, \"3\", \"NA\", Replacer.ReplaceText, {{\"b\"}}), \
+                 D = Table.ReplaceValue(C, \"1 2NA4\", null, Replacer.ReplaceValue, {{\"b\", \"c\"}}) in D"
+            );
+            let opts = options(&dir, "en-US");
+            assert!(compare(&Case { expr, opts }, false), "{types}");
+        }
+    }
+    // what the numbers read in place could be is not replaced here
+    for (old, new, by) in [("1", "null", "ReplaceValue"), (",", "\"\"", "ReplaceText")] {
+        let expr = format!(
+            "let S = Csv.Document({}, [Delimiter=\";\", Encoding=65001]), H = Table.PromoteHeaders(S), \
+             A = Table.ReplaceValue(H, \"{old}\", {new}, Replacer.{by}, {{\"a\"}}), \
+             T = Table.TransformColumnTypes(A, {{{{\"a\", type number}}}}, \"fr-FR\") in T",
+            file(&plain)
+        );
+        let opts = options(&dir, "en-US");
+        assert!(!compare(&Case { expr, opts }, true));
+    }
+    // with columns chosen before the types: one that is not there any more is not replaced either
+    for (of, fast) in [("b", true), ("c", false)] {
+        let expr = format!(
+            "let S = Csv.Document({}, [Delimiter=\";\", Encoding=65001]), H = Table.PromoteHeaders(S), \
+             R = Table.RemoveColumns(H, {{\"c\"}}), \
+             T = Table.TransformColumnTypes(R, {{{{\"b\", type text}}}}, \"fr-FR\"), \
+             A = Table.ReplaceValue(T, \"12\", null, Replacer.ReplaceValue, {{\"{of}\"}}), \
+             L = Table.SelectColumns(A, {{\"b\", \"a\"}}) in L",
+            file(&plain)
+        );
+        let opts = options(&dir, "en-US");
+        assert_eq!(compare(&Case { expr, opts }, true), fast, "{of}");
     }
 }

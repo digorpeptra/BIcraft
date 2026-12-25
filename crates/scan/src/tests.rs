@@ -4,6 +4,7 @@
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop)]
 use std::time::Instant;
 
+use super::kernel_tests::{Layout, affine, pack_as, sum_by_id_multi};
 use super::*;
 
 fn splitmix(mut x: u64) -> u64 {
@@ -178,6 +179,7 @@ fn grouped(n: usize, packed: bool) {
             }],
             masks: vec![&mask],
             none: false,
+            ..Selection::default()
         };
         let key = Key::new(vec![KeyPart {
             codes: cfk,
@@ -312,6 +314,7 @@ fn grouped_scans_by_ranges_give_each_group_its_whole_state() {
                 }],
                 masks: vec![&mask],
                 none: false,
+                ..Selection::default()
             };
             let key = Key::new(vec![
                 KeyPart {
@@ -478,6 +481,7 @@ fn micro() {
             }],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         let by_cat_p = Key::new(vec![KeyPart {
             codes: Col::Packed(&pfk),
@@ -494,6 +498,7 @@ fn micro() {
             }],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         let by_cat = Key::new(vec![KeyPart {
             codes: Col::Plain(&fk),
@@ -549,6 +554,7 @@ fn micro() {
                             card: 1,
                             words: 1,
                             bits: Vec::new(),
+                            ids: false,
                         })
                     });
                 }),
@@ -570,25 +576,18 @@ fn micro() {
                 }),
             ),
             (
-                "packed: sum_by_id by category",
+                "packed: sum by id by category",
                 time(&mut || {
-                    sum_by_id(
-                        &all,
-                        &by_cat_p,
-                        &pval,
-                        IdValues::Affine { first: 3 },
-                        t.min(threads_for(n, 240)),
-                    );
+                    sum_by_id_multi(&all, &by_cat_p, &[(&pval, affine())], t.min(threads_for(n, 240)));
                 }),
             ),
             (
-                "packed: sum_by_id, no group",
+                "packed: sum by id, no group",
                 time(&mut || {
-                    sum_by_id(
+                    sum_by_id_multi(
                         &all,
                         &Key::single(),
-                        &pval,
-                        IdValues::Affine { first: 3 },
+                        &[(&pval, affine())],
                         t.min(threads_for(n, 24)),
                     );
                 }),
@@ -636,6 +635,7 @@ fn segment_statistics_skip_exactly() {
             }],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         let got = scan(&sel, &Key::single(), Some(col), 4, || Counts::new(1)).unwrap();
         assert_eq!(got.0, vec![4000]);
@@ -694,6 +694,7 @@ fn zone_maps_skip_exactly_whatever_the_id_range() {
                 }],
                 masks: Vec::new(),
                 none: false,
+                ..Selection::default()
             };
             let want: Vec<u32> = (0..n as u32)
                 .filter(|r| allowed[codes[*r as usize] as usize])
@@ -748,11 +749,183 @@ fn predicates_in_any_order_select_the_same_rows() {
             preds: order.iter().map(|i| preds[*i]).collect(),
             masks: vec![&mask[..]],
             none: false,
+            ..Selection::default()
         };
         assert_eq!(super::rows(&sel, 4), want, "{order:?}");
         let got = scan(&sel, &Key::single(), None, 4, || Counts::new(1)).unwrap();
         assert_eq!(got.0, vec![want.len() as u64], "{order:?}");
     }
+}
+
+/// Ids unpacked by blocks are those read one by one: every width, from inside a word, up to inside
+/// another, past the words of a cut segment, and with a base that would pass 2^32.
+#[test]
+fn blocks_of_ids_read_as_their_ids_at_every_width() {
+    for bits in [128usize, 256, 512] {
+        crate::wide::tests::BITS.set(Some(bits));
+        blocks_of_ids_read_as_their_ids();
+    }
+    crate::wide::tests::BITS.set(None);
+}
+
+fn blocks_of_ids_read_as_their_ids() {
+    let words: Vec<u64> = (1..=40u64)
+        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17))
+        .collect();
+    for width in 0..=33u8 {
+        for base in [0u32, 3, 1 << 31, u32::MAX - 5] {
+            let ids = Ids::Bits {
+                width,
+                base,
+                words: words.clone(),
+            };
+            let per = 64 / usize::from(width.max(1));
+            for (from, len) in [
+                (0, 300),
+                (1, per),
+                (per - 1, 2),
+                (per, 5 * per + 1),
+                (38 * per + 1, 4 * per),
+            ] {
+                let mut got = vec![7u32; len];
+                ids.fill(from, &mut got);
+                // (past the words: the base; no id at all at a width no file has)
+                let one = |i: usize| ids.get(from + i);
+                assert_eq!(
+                    got,
+                    (0..len).map(one).collect::<Vec<u32>>(),
+                    "{width} bits, {base}, {from}"
+                );
+                let rows: Vec<u32> = (0..len as u32)
+                    .filter(|r| r % 3 != 1 || *r == len as u32 - 1)
+                    .collect();
+                let mut some = Vec::new();
+                ids.gather(from, &rows, &mut some);
+                let want: Vec<u32> = rows.iter().map(|r| one(*r as usize)).collect();
+                assert_eq!(some, want, "{width} bits, {base}, {from}");
+            }
+        }
+    }
+}
+
+/// The rows of a range of ids found in the packed words, at each width and each place a block begins in a
+/// word, on each kind of vector: those a plain test finds, or none said when they are not few.
+#[test]
+fn a_range_of_ids_is_found_in_the_packed_words() {
+    let mut found = 0usize;
+    for width in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21, 32] {
+        let per = 64 / usize::from(width);
+        let words: Vec<u64> = (0..400u64).map(kernel_tests::splitmix).collect();
+        let most = (u64::MAX >> (64 - width)) as u32;
+        let rows = 390 * per;
+        for base in [0u32, 5, 1 << 30] {
+            let ids = Ids::Bits {
+                width,
+                base,
+                words: words.clone(),
+            };
+            let seg = Segment {
+                rows,
+                data: SegData::Plain(ids),
+                min_id: 0,
+                max_id: u32::MAX,
+            };
+            let col = Packed::new(vec![seg], vec![0]);
+            let top = base.saturating_add(most);
+            for (lo, hi) in [
+                (base, base),
+                (top, top),
+                (top, u32::MAX),
+                (0, base),
+                (base + most / 2, base + most / 2 + most / 40),
+                (base + most / 3, base + most / 3 * 2),
+                (0, base.saturating_sub(1)),
+            ] {
+                for (from, len) in [(0, 300), (per - 1, 2), (3 * per + 1, 130), (rows - 90, 90)] {
+                    let kept = |r: &u32| (lo..=hi).contains(&col.get_id(from + *r as usize));
+                    let want: Vec<u32> = (0..len as u32).filter(kept).collect();
+                    for bits in [128usize, 256, 512] {
+                        crate::wide::tests::BITS.set(Some(bits));
+                        let mut got = Vec::new();
+                        if col.few_within(from, len, (lo, hi), &mut got).is_some() {
+                            assert_eq!(got, want, "{width} bits, {base}, {lo}..={hi}, {from}, {bits}");
+                            found += got.len();
+                        }
+                        crate::wide::tests::BITS.set(None);
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 1_000, "{found}");
+}
+
+/// The rows one code or a few keep of a small table, in every encoding: a plain test's.
+#[test]
+fn a_few_ids_of_a_small_table_keep_their_rows() {
+    for case in 0..4_000u64 {
+        let r = |k: u64| kernel_tests::splitmix(case.wrapping_mul(31).wrapping_add(k));
+        let n = 1 + (r(1) % 300) as usize;
+        let card = 1 + r(2) % 400;
+        let in_order = r(3).is_multiple_of(2);
+        let codes: Vec<u32> = (0..n as u64)
+            .map(|i| match in_order {
+                true => (1 + i % card) as u32,
+                false => (kernel_tests::splitmix(i ^ r(4)) % (card + 1)) as u32,
+            })
+            .collect();
+        let layout = [Layout::Plain, Layout::Rle, Layout::Mixed][(r(5) % 3) as usize];
+        let col = pack_as(&codes, [64usize, 1 << 16][(r(6) % 2) as usize], layout);
+        let (lo, wide) = ((r(7) % (card + 1)) as u32, (r(8) % 3) as u32);
+        let allowed: Vec<bool> = (0..=card as u32).map(|c| c >= lo && c <= lo + wide).collect();
+        let sel = Selection {
+            rows: n,
+            preds: vec![Pred {
+                codes: Col::Packed(&col),
+                allowed: &allowed,
+            }],
+            masks: Vec::new(),
+            none: false,
+            found: None,
+            kept: None,
+        };
+        let want: Vec<bool> = codes.iter().map(|c| allowed[*c as usize]).collect();
+        assert_eq!(
+            mask(&sel, 1),
+            want,
+            "case {case}: {n} rows of {card}, {lo} and {wide} more, {layout:?}"
+        );
+    }
+}
+
+/// Rows are counted by the place of their id, then by its code: id 0 is a place like the others, two ids
+/// may hold one code, and the ids the table does not know are blanks.
+#[test]
+fn rows_are_counted_under_the_codes_of_their_ids() {
+    // ids 0 to 7, 4 bits each
+    let ids: Vec<u32> = (0..5_003u64)
+        .map(|r| (kernel_tests::splitmix(r) % 8) as u32)
+        .collect();
+    let words = ids
+        .chunks(16)
+        .map(|w| w.iter().rev().fold(0u64, |word, id| word << 4 | u64::from(*id)))
+        .collect();
+    let lut = vec![3u32, 1, 0, 2, 2];
+    let mut want = vec![0u64; 4];
+    for id in &ids {
+        want[lut.get(*id as usize).copied().unwrap_or(0) as usize] += 1;
+    }
+    let seg = Segment {
+        rows: ids.len(),
+        data: SegData::Plain(Ids::Bits {
+            width: 4,
+            base: 0,
+            words,
+        }),
+        min_id: 0,
+        max_id: 7,
+    };
+    assert_eq!(Packed::new(vec![seg], lut).counts(4), want);
 }
 
 /// Encoding edges: block (2,048) and segment boundaries, RLE runs across blocks, segments of
@@ -892,6 +1065,7 @@ fn packed_encoding_edges_read_as_their_codes() {
             }],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         let key = Key::new(vec![KeyPart {
             codes: col,
@@ -938,7 +1112,7 @@ fn packed_encoding_edges_read_as_their_codes() {
     );
 }
 
-/// `sum_by_id_multi` (and `sum_by_id`) against a naive loop, on columns of long runs, short runs
+/// A [`SumScan`] against a naive loop, on columns of long runs, short runs
 /// and noise kept as alternately bit-packed and RLE segments: blocks inside one run (one id, one
 /// group, all kept or all dropped), groups by runs, by rows and by two columns, value-encoded
 /// and table values (small and wide, negative, blank ids), with and without filters.
@@ -979,6 +1153,7 @@ fn sums_by_id_match_a_naive_loop_on_runs() {
             },
             masks: if masks { vec![&mask[..]] } else { Vec::new() },
             none: false,
+            ..Selection::default()
         };
         let selected = |i: usize| (!preds || allowed_q[q[i] as usize]) && (!masks || mask[i]);
         // (name, key, group of row i)
@@ -1037,8 +1212,8 @@ fn sums_by_id_match_a_naive_loop_on_runs() {
             let groups = key.groups();
             for threads in [1, 4] {
                 let spec: Vec<(&Packed, IdValues<'_>)> = vec![
-                    (cols[0].0, IdValues::Affine { first: 3 }),
-                    (cols[1].0, IdValues::Affine { first: 3 }),
+                    (cols[0].0, affine()),
+                    (cols[1].0, affine()),
                     (
                         cols[0].0,
                         IdValues::Table {
@@ -1066,12 +1241,14 @@ fn sums_by_id_match_a_naive_loop_on_runs() {
                         let id = id_of(codes[i]);
                         let g = group(i);
                         match vals {
-                            IdValues::Affine { first } => {
+                            IdValues::Affine { first, .. } => {
                                 if id >= *first {
                                     sums[g] += i128::from(id);
                                     counts[g] += 1;
                                 }
                             }
+                            // (the tests give this loop the values themselves)
+                            IdValues::Kept(_) => {}
                             IdValues::Table { values, valid } => {
                                 if valid[id as usize] {
                                     sums[g] += i128::from(values[id as usize]);
@@ -1086,22 +1263,30 @@ fn sums_by_id_match_a_naive_loop_on_runs() {
                         "{sel_name}, {key_name}, column {k}, {threads} threads"
                     );
                 }
-                let one = sum_by_id(&sel, key, spec[0].0, spec[0].1, threads).unwrap();
-                assert_eq!(one, got[0], "sum_by_id: {sel_name}, {key_name}");
             }
         }
     }
 }
 
-/// Distinct codes as sorted pairs ([`DistinctPairs`] → [`SparseDistinct`]) count as the
-/// bitmaps ([`Distinct`]): per group, unions, groups appended by range, coarsened groups, and
-/// the deduplications in the middle of a long scan.
+/// The codes of each group as lists ([`distinct_lists`]), from the rows' groups and codes.
+fn lists_of_rows(groups: usize, card: usize, rows: &[(u32, u32)]) -> SparseDistinct {
+    let (g, v): (Vec<u32>, Vec<u32>) = rows.iter().copied().unzip();
+    let part = KeyPart {
+        codes: Col::Plain(&g),
+        lut: None,
+        card: groups,
+    };
+    let key = Key::new(vec![part]).unwrap();
+    distinct_lists(&Selection::all(rows.len()), &key, Col::Plain(&v), card).unwrap()
+}
+
+/// Distinct codes as lists ([`SparseDistinct`]) count as the bitmaps ([`Distinct`]): per group,
+/// unions, groups with nothing beside others, coarsened groups, codes past the column's.
 #[test]
 fn sparse_distinct_counts_as_the_bitmaps() {
     let (groups, card) = (300usize, 5_000usize);
     let mut dense = Distinct::new(groups, card, usize::MAX).unwrap();
-    let mut a = DistinctPairs::new(groups, card);
-    let mut b = DistinctPairs::new(groups, card);
+    let mut rows = Vec::new();
     for i in 0..3_000_000u64 {
         let r = splitmix(i);
         let g = (r % groups as u64) as usize;
@@ -1112,14 +1297,9 @@ fn sparse_distinct_counts_as_the_bitmaps() {
             _ => ((r >> 20) % (1 + (r >> 40) % card as u64)) as u32,
         };
         dense.add(g, v, 0);
-        if i % 2 == 0 {
-            a.add(g, v, 0)
-        } else {
-            b.add(g, v, 0)
-        }
+        rows.push((g as u32, v));
     }
-    a.merge(b);
-    let sparse = a.finish();
+    let sparse = lists_of_rows(groups, card, &rows);
     assert_eq!(sparse.groups(), groups);
     for g in 0..groups {
         assert_eq!(sparse.count(g), dense.count(g), "group {g}");
@@ -1131,14 +1311,7 @@ fn sparse_distinct_counts_as_the_bitmaps() {
             "{set:?}"
         );
     }
-    // by range: the second sink's groups follow the first's
-    let mut lo = DistinctPairs::new(2, 10);
-    lo.add(1, 4, 0);
-    let mut hi = DistinctPairs::new(3, 10);
-    hi.add(0, 4, 0);
-    hi.add(2, 9, 0);
-    lo.append(hi);
-    let s = lo.finish();
+    let s = lists_of_rows(5, 10, &[(1, 4), (4, 9), (2, 4), (4, 9)]);
     assert_eq!(s.groups(), 5);
     assert_eq!(
         (s.group(1), s.group(2), s.group(4), s.group(0)),
@@ -1167,24 +1340,25 @@ fn a_union_counts_the_same_by_bitmap_and_by_sorting() {
     for round in 0..400 {
         let card = [1, 2, 63, 64, 65, 128, 1_000, 40_000][round % 8];
         let groups = 12;
-        let mut p = DistinctPairs::new(groups, card);
+        let mut rows = Vec::new();
         for g in 0..groups {
             let last = card as u32 - 1;
+            let mut add = |c: u32| rows.push((g as u32, c));
             match g {
                 0 => {}
-                1 => p.add(g, next(card) as u32, 0),
-                2 => (0..card).for_each(|c| p.add(g, c as u32, 0)),
-                3 => p.add(g, 0, 0),
-                4 => p.add(g, last, 0),
+                1 => add(next(card) as u32),
+                2 => (0..card).for_each(|c| add(c as u32)),
+                3 => add(0),
+                4 => add(last),
                 5 => [0, 1.min(last), last.saturating_sub(1), last]
                     .iter()
-                    .for_each(|c| p.add(g, *c, 0)),
+                    .for_each(|c| add(*c)),
                 // a code past the column's, clamped to the last one
-                6 => p.add(g, card as u32 + 5, 0),
-                _ => (0..next(card / (1 << (g - 6)) + 2)).for_each(|_| p.add(g, next(card) as u32, 0)),
+                6 => add(card as u32 + 5),
+                _ => (0..next(card / (1 << (g - 6)) + 2)).for_each(|_| add(next(card) as u32)),
             }
         }
-        let s = p.finish();
+        let s = lists_of_rows(groups, card, &rows);
         let words = card.div_ceil(64);
         for _ in 0..30 {
             // the full group in a few sets only; a group may come twice
@@ -1219,43 +1393,46 @@ fn a_union_counts_the_same_by_bitmap_and_by_sorting() {
     );
 }
 
+/// The codes a filter allows are the same whether they follow one another (tested as a range) or not
+/// (as bits), and a column looked up in parallel is the column looked up row by row.
 #[test]
-fn value_counts_match_a_naive_count() {
-    let mut seed = 11u64;
-    let mut next = |n: u64| {
-        seed = splitmix(seed);
-        seed % n
-    };
-    // (rows over several tasks, few and many groups, a group without rows)
-    for (n, groups, card) in [
-        (0usize, 3u64, 5u64),
-        (5000, 1, 7),
-        (150_000, 40, 90_000),
-        (150_000, 3000, 50),
-    ] {
-        let keys: Vec<u32> = (0..n).map(|_| next(groups) as u32).collect();
-        let vals: Vec<u32> = (0..n).map(|_| next(card) as u32).collect();
-        let packed = pack(&vals, 4096);
-        let kept: Vec<bool> = (0..n).map(|_| next(10) > 0).collect();
-        let key = Key::new(vec![KeyPart {
-            codes: Col::Plain(&keys),
-            lut: None,
-            card: groups as usize + 1,
-        }])
-        .unwrap();
-        for filtered in [false, true] {
-            let mut sel = Selection::all(n);
-            if filtered {
-                sel.masks.push(&kept);
-            }
-            let got = value_counts(&sel, &key, Col::Packed(&packed)).unwrap();
-            let mut want = std::collections::BTreeMap::new();
-            for i in (0..n).filter(|i| !filtered || kept[*i]) {
-                *want.entry((keys[i] as usize, vals[i])).or_insert(0u64) += 1;
-            }
-            let of = |g: usize| got.group(g).map(move |(c, k)| ((g, c), k));
-            let got: Vec<_> = (0..=groups as usize).flat_map(of).collect();
-            assert_eq!(got, want.into_iter().collect::<Vec<_>>());
-        }
+fn a_column_is_looked_up_as_row_by_row() {
+    let card = 1_000u32;
+    let rows = 200_000u32;
+    let codes: Vec<u32> = (0..rows)
+        .map(|r| (r.wrapping_mul(2_654_435_761) >> 7) % card)
+        .collect();
+    let packed = pack_as(&codes, 70_000, Layout::Mixed);
+    for column in [Col::Plain(&codes), Col::Packed(&packed)] {
+        let of = |c: u32| c * 3 + 1;
+        let expected: Vec<u32> = codes.iter().map(|c| of(*c)).collect();
+        assert_eq!(mapped(column, of), expected);
+    }
+    let kinds: [(&str, &dyn Fn(u32) -> bool); 7] = [
+        ("none", &|_| false),
+        ("all", &|_| true),
+        ("one", &|c| c == 640),
+        ("a range from a word's first code", &|c| (64..700).contains(&c)),
+        ("a range to a word's last code", &|c| (130..=191).contains(&c)),
+        ("the last codes", &|c| c >= 998),
+        ("a gap", &|c| (100..300).contains(&c) && c != 191),
+    ];
+    for (kind, keeps) in kinds {
+        let allowed: Vec<bool> = (0..card).map(keeps).collect();
+        let expected: Vec<bool> = packed.lut().iter().map(|c| keeps(*c)).collect();
+        assert_eq!(allowed_ids(&packed, &allowed), expected, "{kind}");
+        let sel = Selection {
+            rows: codes.len(),
+            none: false,
+            preds: vec![Pred {
+                codes: Col::Packed(&packed),
+                allowed: &allowed,
+            }],
+            masks: Vec::new(),
+            ..Selection::default()
+        };
+        let counted = scan_groups(&sel, &Key::new(Vec::new()).unwrap(), None, 8, Counts::new).unwrap();
+        let kept = codes.iter().filter(|c| keeps(**c)).count() as u64;
+        assert_eq!(counted.0, [kept], "{kind}");
     }
 }

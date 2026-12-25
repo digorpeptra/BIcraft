@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bicraft_data::{Limits, SourceOptions};
 use bicraft_exasol::{Credential, ExasolConnector, Password, Settings};
 use serde_json::{Value, json};
 
@@ -61,16 +60,12 @@ fn credential(store: &ExasolCredentials, server: &str) -> Result<Credential, Str
     if let Some(c) = store.get(server) {
         return Ok(c);
     }
-    let user = bicraft_env::var(bicraft_exasol::USER_ENV)
-        .ok()
-        .filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(bicraft_exasol::PASSWORD_ENV).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential {
+    match bicraft_env::sign_in(bicraft_exasol::USER_ENV, bicraft_exasol::PASSWORD_ENV) {
+        Some((user, password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no Exasol credentials for `{server}`: enter them in Get data › Exasol (source.credentials), \
              or set {} and {} in the shell that runs bicraft; they are kept in memory only, never stored",
             bicraft_exasol::USER_ENV,
@@ -150,20 +145,11 @@ pub(crate) fn navigate(s: &Session, p: &Value) -> Result<Value, String> {
     let server = str_param(p, "server")?.trim();
     bicraft_exasol::server::parse(server)?;
     let encrypted = opt_bool(p, "encrypted")?.unwrap_or(true);
-    let (connectors, _) = crate::refresh::connectors(s, &["exasol".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "exasol")?;
     let (items, stopped) = bicraft_data::m::navigate::exasol(server, encrypted, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     Ok(json!({
         "kind": "exasol",
         "server": server,

@@ -1764,8 +1764,12 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
                             let name = ui
                                 .label(l.t("Fill transparency", "Transparence du remplissage"))
                                 .id;
-                            ui.add(egui::Slider::new(&mut f.fill_transparency, 0.0..=100.0).suffix(" %"))
-                                .labelled_by(name);
+                            ui.add(
+                                egui::Slider::new(&mut f.fill_transparency, 0.0..=100.0)
+                                    .max_decimals(0)
+                                    .suffix(" %"),
+                            )
+                            .labelled_by(name);
                             ui.end_row();
                             ui.label(l.t("Border", "Bordure"));
                             ui.checkbox(&mut f.outline, l.t("Show", "Afficher"));
@@ -1777,8 +1781,12 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
                                     &mut f.outline_color,
                                 );
                                 let name = ui.label(l.t("Border width", "Épaisseur de la bordure")).id;
-                                ui.add(egui::Slider::new(&mut f.outline_weight, 0.0..=20.0).suffix(" px"))
-                                    .labelled_by(name);
+                                ui.add(
+                                    egui::Slider::new(&mut f.outline_weight, 0.0..=20.0)
+                                        .custom_parser(crate::egui_names::typed(l))
+                                        .suffix(" px"),
+                                )
+                                .labelled_by(name);
                                 ui.end_row();
                             }
                         });
@@ -1913,7 +1921,7 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
                                 });
                                 ui.end_row();
                                 let name = ui.label(l.t("Transparency", "Transparence")).id;
-                                ui.add(egui::Slider::new(tr, 0.0..=100.0).suffix(" %"))
+                                ui.add(egui::Slider::new(tr, 0.0..=100.0).max_decimals(0).suffix(" %"))
                                     .labelled_by(name);
                                 ui.end_row();
                                 ui.label(l.t("Image", "Image"));
@@ -1994,7 +2002,7 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
                     });
             });
             let primary = widgets::Primary {
-                label: l.t("Apply page format", "Appliquer le format"),
+                label: l.t("Apply page format", "Appliquer le format de page"),
                 enabled: true,
                 why: "",
             };

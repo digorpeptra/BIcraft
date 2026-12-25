@@ -12,6 +12,7 @@ keywords = ["power-bi", "tabular", "lint", "best-practices"]
 categories = ["development-tools"]
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-dax.workspace = true
 bicraft-model.workspace = true
 bicraft-pbir.workspace = true
@@ -19,8 +20,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
-bicraft-env.workspace = true
 bicraft-tmsl.workspace = true
 
 [lints]

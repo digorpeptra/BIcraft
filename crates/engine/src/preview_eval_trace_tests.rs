@@ -93,6 +93,28 @@ fn query_detail_shows_a_repeat_answered_from_the_cache() {
 }
 
 #[test]
+fn query_detail_tells_the_general_evaluator_from_the_scans() {
+    let mut s = star_with(3_000, false, true);
+    let mut asked = |storage: bool| {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        super::set_storage_engine(storage);
+        let d = detailed(&mut s, BY_CATEGORY);
+        super::set_storage_engine(true);
+        d
+    };
+    let (scans, general) = (asked(true), asked(false));
+    let of = |d: &Value, k: &str| d[k].as_u64().unwrap_or_else(|| panic!("{k}: {d:#}"));
+    assert_eq!(of(&scans, "rows_one_by_one"), 0, "{scans:#}");
+    // the sales once for each category
+    assert!(of(&general, "rows_one_by_one") > 3_000, "{general:#}");
+    assert!(of(&general, "work_units") > of(&scans, "work_units"));
+    // neither is told where the times are not
+    let mut held = general;
+    super::trace::untimed(&mut held);
+    assert!(held.get("rows_one_by_one").is_none() && held.get("work_units").is_none());
+}
+
+#[test]
 fn query_detail_names_the_filters_pushed_into_a_request() {
     let mut s = star_with(3_000, false, true);
     let d = detailed(
@@ -148,11 +170,11 @@ fn query_detail_names_a_sum_of_products_and_its_scans() {
 fn query_detail_lists_the_scans_of_row_iterators() {
     let mut s = star_with(3_000, false, true);
     // a body evaluated once per combination of the values it reads, for one cell and for a
-    // grouping's cells at once
+    // grouping's cells at once (few enough of them: more go by blocks)
     let body = "IF(Ventes[Quantite] > 2, 1.5, 0.5)";
     for q in [
         format!("EVALUATE ROW(\"x\", SUMX(Ventes, {body}))"),
-        format!("EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], \"x\", SUMX(Ventes, {body}))"),
+        format!("EVALUATE SUMMARIZECOLUMNS(Calendrier[Annee], \"x\", SUMX(Ventes, {body}))"),
     ] {
         s.execute("dax.clear_cache", &json!({})).unwrap();
         let d = detailed(&mut s, &q);

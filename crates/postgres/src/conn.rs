@@ -4,13 +4,17 @@
 //! `Bind`, `Execute`, `Sync`, values in binary format where BIcraft reads it) for folded
 //! queries and native SQL with bound parameters.
 
+use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue, ValueWriter,
+    CHUNK_ROWS, ChunkMaker, ColumnChunks, ConnectError, ConnectErrorKind, MadeChunks, RemoteColumn,
+    RemoteValue, ValueWriter,
 };
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -504,31 +508,13 @@ impl Conn {
             }
             Rows::Columns(out) => &mut **out,
         };
-        let max_value = self.max_value;
-        let scratch = &mut self.scratch;
-        let mut count = 0usize;
-        let mut first: Option<ConnectError> = None;
-        proto::data_row(&self.buf, &mut |v| {
-            let at = count;
-            count = count.saturating_add(1);
-            if first.is_some() {
-                return;
-            }
-            let (Some(f), Some(fmt)) = (fields.get(at), formats.get(at)) else {
-                return;
-            };
-            if let Err(e) = decode_value(max_value, f, *fmt, v, out, scratch) {
-                first = Some(e);
-            }
-        })?;
-        if count != fields.len() {
-            return Ok(Err(protocol("a row does not have its description's columns")));
-        }
-        Ok(match (first, rows) {
-            (Some(e), _) => Err(e),
-            (None, Rows::Each(_)) => Ok(Some(values)),
-            (None, Rows::Columns(_)) => Ok(None),
-        })
+        let read = Row {
+            max_value: self.max_value,
+            fields,
+            formats,
+        };
+        let done = read.decode(&self.buf, out, &mut self.scratch)?;
+        Ok(done.map(|()| matches!(rows, Rows::Each(_)).then_some(values)))
     }
 
     /// Reads to `ReadyForQuery` after an error, keeping the connection usable.
@@ -809,62 +795,311 @@ impl Conn {
         if let Rows::Columns(out) = &mut rows {
             out.begin(&columns)?;
         }
-        let mut count = 0usize;
-        let mut error = None;
-        loop {
-            let message = match self.next_reply(error.is_none())? {
+        let mut answer = Answer {
+            row: Row {
+                max_value: self.max_value,
+                fields: &fields,
+                formats: &formats,
+            },
+            max_rows,
+            count: 0,
+            error: None,
+        };
+        let mut done = false;
+        while !done {
+            let alone = !matches!(rows, Rows::Columns(_)) || answer.count < READ_ALONE;
+            if let (false, Rows::Columns(out)) = (alone, &mut rows) {
+                self.rows_on_threads(&mut answer, out)?;
+                break;
+            }
+            let message = match self.next_reply(answer.error.is_none())? {
                 Reply::Message(m) => m,
                 Reply::Row => {
                     let row = self.decode_row(&fields, &formats, &mut rows)?;
-                    if count >= max_rows {
-                        return Err(ConnectError::new(
-                            ConnectErrorKind::Limit,
-                            format!("{}: the query returned more than {max_rows} rows", self.product),
-                        ));
+                    if answer.count >= max_rows {
+                        return Err(self.too_many(max_rows));
                     }
                     match row {
                         Ok(r) => {
-                            count += 1;
+                            answer.count += 1;
                             rows.hand_over(&columns, r)?;
                         }
-                        Err(e) if e.kind == ConnectErrorKind::DataSource => error = Some(e),
+                        Err(e) if e.kind == ConnectErrorKind::DataSource => answer.error = Some(e),
                         Err(e) => return Err(e),
                     }
                     continue;
                 }
             };
-            match message {
-                Backend::BindComplete
-                | Backend::CommandComplete(_)
-                | Backend::EmptyQuery
-                | Backend::Notice(_)
-                | Backend::ParameterStatus { .. }
-                | Backend::Notification
-                | Backend::DataRow(_) => {}
-                Backend::PortalSuspended => {
-                    let e = ConnectError::new(
-                        ConnectErrorKind::Limit,
-                        format!("{}: the query returned more than {max_rows} rows", self.product),
-                    );
-                    return self.drain(e);
-                }
-                Backend::Error(e) => {
-                    error.get_or_insert(server_error(self.product, &e));
-                }
-                Backend::ReadyForQuery(_) => break,
-                Backend::Copy => return Err(protocol("COPY statements are not supported")),
-                other => {
-                    return Err(protocol(format!(
-                        "unexpected message in a query's answer: {other:?}"
-                    )));
-                }
-            }
+            done = self.other_message(message, &mut answer)?;
         }
-        match error {
+        match answer.error {
             Some(e) => Err(e),
             None => Ok(columns),
         }
     }
+
+    fn too_many(&self, max_rows: usize) -> ConnectError {
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!("{}: the query returned more than {max_rows} rows", self.product),
+        )
+    }
+
+    /// A message of an answer that is no row; `true` for its last one.
+    fn other_message(&mut self, message: Backend, answer: &mut Answer<'_>) -> Result<bool, ConnectError> {
+        match message {
+            Backend::BindComplete
+            | Backend::CommandComplete(_)
+            | Backend::EmptyQuery
+            | Backend::Notice(_)
+            | Backend::ParameterStatus { .. }
+            | Backend::Notification
+            | Backend::DataRow(_) => {}
+            Backend::PortalSuspended => {
+                let e = self.too_many(answer.max_rows);
+                return self.drain(e);
+            }
+            Backend::Error(e) => {
+                answer.error.get_or_insert_with(|| server_error(self.product, &e));
+            }
+            Backend::ReadyForQuery(_) => return Ok(true),
+            Backend::Copy => return Err(protocol("COPY statements are not supported")),
+            other => {
+                return Err(protocol(format!(
+                    "unexpected message in a query's answer: {other:?}"
+                )));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reads the rest of an answer of many rows: this thread takes the rows from the server, others decode
+    /// them. The chunks, the errors and which comes first are those of [`Conn::extended_query_rows`].
+    fn rows_on_threads(
+        &mut self,
+        answer: &mut Answer<'_>,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        let row = answer.row;
+        let maker = out.maker();
+        let decode = |batch: &Batch| {
+            std::panic::catch_unwind(AssertUnwindSafe(|| batch.decode(&maker, row)))
+                .unwrap_or_else(|_| Err(stopped()))
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get() / 2)
+            .clamp(1, 4);
+        let (work, given) = sync_channel::<(usize, Batch)>(threads);
+        let given = Mutex::new(given);
+        std::thread::scope(|scope| {
+            let (made, done) = channel();
+            let (decode, given) = (&decode, &given);
+            let started = (0..threads)
+                .filter_map(|_| {
+                    let made = made.clone();
+                    let one = move || {
+                        loop {
+                            let next = given.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                            let Ok((at, batch)) = next else { return };
+                            if made.send((at, decode(&batch))).is_err() {
+                                return;
+                            }
+                        }
+                    };
+                    let thread = std::thread::Builder::new().name("bicraft-rows".into());
+                    thread.spawn_scoped(scope, one).ok()
+                })
+                .count();
+            drop(made);
+            let mut decoders = Decoders {
+                work: (started > 0).then_some(work),
+                done,
+                here: decode,
+                given: 0,
+                handed: 0,
+                ahead: BTreeMap::new(),
+                most: threads.saturating_add(1),
+            };
+            let mut batch = Batch::default();
+            // an error of a row stops the rows, not the answer, which is read to its end
+            let failed = |r: Result<(), ConnectError>, answer: &mut Answer<'_>| match r {
+                Err(e) if e.kind == ConnectErrorKind::DataSource => {
+                    answer.error.get_or_insert(e);
+                    Ok(())
+                }
+                r => r,
+            };
+            loop {
+                let reply = self.next_reply(answer.error.is_none())?;
+                let over = matches!(reply, Reply::Row) && answer.count >= answer.max_rows;
+                if matches!(reply, Reply::Row) && !over {
+                    answer.count += 1;
+                    batch.push(&self.buf);
+                    if batch.is_full() {
+                        failed(decoders.give(std::mem::take(&mut batch), out), answer)?;
+                    }
+                    continue;
+                }
+                // what the rows before it say comes first
+                if answer.error.is_none() {
+                    let given = decoders.give(std::mem::take(&mut batch), out);
+                    failed(given.and_then(|()| decoders.hand_over(0, out)), answer)?;
+                }
+                match reply {
+                    Reply::Row if answer.error.is_none() => return Err(self.too_many(answer.max_rows)),
+                    Reply::Row => {}
+                    Reply::Message(m) => {
+                        if self.other_message(m, answer)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The answer to a query while it is read.
+struct Answer<'f> {
+    row: Row<'f>,
+    max_rows: usize,
+    /// Rows so far.
+    count: usize,
+    error: Option<ConnectError>,
+}
+
+/// How the values of a data row are read.
+#[derive(Clone, Copy)]
+struct Row<'f> {
+    max_value: usize,
+    fields: &'f [Field],
+    formats: &'f [i16],
+}
+
+impl Row<'_> {
+    /// Writes the values of the data row `body` to `out`; the outer error ends the read, the inner one
+    /// is the row's.
+    fn decode(
+        self,
+        body: &[u8],
+        out: &mut dyn ValueWriter,
+        scratch: &mut String,
+    ) -> Result<Result<(), ConnectError>, ConnectError> {
+        let mut count = 0usize;
+        let mut first: Option<ConnectError> = None;
+        proto::data_row(body, &mut |v| {
+            let at = count;
+            count = count.saturating_add(1);
+            if first.is_some() {
+                return;
+            }
+            let (Some(f), Some(fmt)) = (self.fields.get(at), self.formats.get(at)) else {
+                return;
+            };
+            if let Err(e) = decode_value(self.max_value, f, *fmt, v, out, scratch) {
+                first = Some(e);
+            }
+        })?;
+        if count != self.fields.len() {
+            return Ok(Err(protocol("a row does not have its description's columns")));
+        }
+        Ok(first.map_or(Ok(()), Err))
+    }
+}
+
+/// Data rows as the server sent them, one after the other, decoded together.
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+/// Rows and bytes of a full [`Batch`].
+const BATCH_ROWS: usize = CHUNK_ROWS;
+const BATCH_BYTES: usize = 4 << 20;
+/// Rows read before threads are started for those that follow.
+const READ_ALONE: usize = CHUNK_ROWS;
+
+impl Batch {
+    fn push(&mut self, body: &[u8]) {
+        self.bytes.extend_from_slice(body);
+        self.ends.push(self.bytes.len());
+    }
+
+    fn is_full(&self) -> bool {
+        self.ends.len() >= BATCH_ROWS || self.bytes.len() >= BATCH_BYTES
+    }
+
+    fn decode(&self, maker: &ChunkMaker, row: Row<'_>) -> Result<MadeChunks, ConnectError> {
+        maker.make(self.ends.len(), |out| {
+            let mut scratch = String::new();
+            let mut from = 0usize;
+            for &to in &self.ends {
+                let body = self
+                    .bytes
+                    .get(from..to)
+                    .ok_or_else(|| protocol("a row out of its batch"))?;
+                row.decode(body, out, &mut scratch)??;
+                out.end_row()?;
+                from = to;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The threads that decode the batches of an answer, and the batches they have.
+struct Decoders<'w> {
+    /// `None`: no thread started, each batch is decoded when it is given.
+    work: Option<SyncSender<(usize, Batch)>>,
+    done: Receiver<(usize, Result<MadeChunks, ConnectError>)>,
+    here: &'w dyn Fn(&Batch) -> Result<MadeChunks, ConnectError>,
+    /// Batches given, handed over, and made before the one that is next.
+    given: usize,
+    handed: usize,
+    ahead: BTreeMap<usize, Result<MadeChunks, ConnectError>>,
+    most: usize,
+}
+
+impl Decoders<'_> {
+    /// Gives `batch` to a thread, then hands over the chunks made, in the rows' order, waiting while too
+    /// many batches are on their way.
+    fn give(&mut self, batch: Batch, out: &mut ColumnChunks<'_>) -> Result<(), ConnectError> {
+        if batch.ends.is_empty() {
+            return Ok(());
+        }
+        let at = self.given;
+        self.given = at.saturating_add(1);
+        match &self.work {
+            Some(work) => work.send((at, batch)).map_err(|_| stopped())?,
+            None => {
+                self.ahead.insert(at, (self.here)(&batch));
+            }
+        }
+        self.hand_over(self.most, out)
+    }
+
+    /// Hands over until at most `left` batches are on their way.
+    fn hand_over(&mut self, left: usize, out: &mut ColumnChunks<'_>) -> Result<(), ConnectError> {
+        loop {
+            while let Ok((at, made)) = self.done.try_recv() {
+                self.ahead.insert(at, made);
+            }
+            if let Some(made) = self.ahead.remove(&self.handed) {
+                self.handed = self.handed.saturating_add(1);
+                out.hand_made(made?)?;
+            } else if self.given.saturating_sub(self.handed) > left {
+                let (at, made) = self.done.recv().map_err(|_| stopped())?;
+                self.ahead.insert(at, made);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn stopped() -> ConnectError {
+    protocol("a thread that decodes the rows stopped")
 }
 
 /// One value of column `f` in format `fmt` (`None`: NULL) written to `out`: a value over the

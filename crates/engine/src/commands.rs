@@ -61,7 +61,7 @@ const FILTER_OPS: &[&str] = &[
     "starts_with",
     "not_starts_with",
 ];
-const INTERACT_ACTIONS: &[&str] = &[
+pub(crate) const INTERACT_ACTIONS: &[&str] = &[
     "page",
     "back",
     "slicer_toggle",
@@ -113,7 +113,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "file.open",
         label: "Open a PBIX, PBIT, PBIP project or model.bim, or import an Excel Power Pivot workbook",
-        params: "{path: string, data_root?: string, cache_abf?: string}: a .pbix/.pbit file, a .pbip file or project folder, a \n                 model.bim, or an Excel workbook (.xlsx/.xlsm) with a Power Pivot data model, imported into a new Power BI \n                 model held in memory (the result's `imported`; save it with file.save_as, the workbook is never written; \n                 docs/formats/powerpivot.md); or (M11.36) a .vpax, .pbids, .pq/.m, .pqt, a Dataflow mashup.pq or \n                 queryMetadata.json, a CDM model.json or *.manifest.cdm.json, or a folder holding one of them, read into a new unsaved model (as model.new: save it \n                 with file.save_as; the result adds `format`, `notes`, `unread` ([{place, count}]: the fields and parts of the file that were not used), `about` (what it says of itself), for a .vpax `statistics` (also model.storage_stats), for a .pbids `connections` (each one's source.navigate params); a .pbit with parameters adds `parameters`, as parameter.list. \n                 `data_root` is the only folder Power Query File.Contents may read when bicraft \n                 runs a table's M query (viewer previews, structural saves); without it (the default, also \
+        params: "{path: string, data_root?: string, cache_abf?: string}: a .pbix/.pbit file, a .pbip file or project folder, a model.bim, or an Excel workbook (.xlsx/.xlsm) with a Power Pivot data model, imported into a new Power BI model held in memory (the result's `imported`; save it with file.save_as, the workbook is never written; docs/formats/powerpivot.md); or (M11.36) a .vpax, .pbids, .pq/.m, .pqt, a Dataflow mashup.pq or queryMetadata.json, a CDM model.json or *.manifest.cdm.json, or a folder holding one of them, read into a new unsaved model (as model.new: save it with file.save_as; the result adds `format`, `notes`, `unread` ([{place, count}]: the fields and parts of the file that were not used), `about` (what it says of itself), for a .vpax `statistics` (also model.storage_stats), for a .pbids `connections` (each one's source.navigate params); a .pbit with parameters adds `parameters`, as parameter.list. `data_root` is the only folder Power Query File.Contents may read when bicraft runs a table's M query (viewer previews, structural saves); without it (the default, also \
                  after another file.open) no file is read. `cache_abf` (PBIP only): read the project's data \
                  from this file instead of its own .pbi/cache.abf (e.g. a throwaway copy reading the \
                  original's cache); opened read-only, never written or copied; it must exist and be readable",
@@ -137,7 +137,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "session.revision",
         label: "The session's revision (optimistic concurrency) and unsaved-changes flags",
-        params: "{}: returns {revision, dirty, report_dirty}. The revision goes up by one after every \n                 command that may have changed the session (model, report, open file, settings); read-only \n                 commands leave it alone. run_command and batch take `expected_revision` to run only on that \n                 revision (docs/web-deployment.md, \"Concurrency\")",
+        params: "{}: returns {revision, dirty, report_dirty}. The revision goes up by one after every command that may have changed the session (model, report, open file, settings); read-only commands leave it alone. run_command and batch take `expected_revision` to run only on that revision (docs/web-deployment.md, \"Concurrency\")",
         run: |s, p| session_revision(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -154,6 +154,25 @@ pub static COMMANDS: &[Command] = &[
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
         place: Place::ribbon(Tab::File, "Info", "File info", "info"),
+        shortcut: None,
+        enabled: &[Need::File],
+        form: &[],
+    },
+    Command {
+        id: "file.take_changes",
+        label: "Bring in what another program changed in the open file, keeping the unsaved edits",
+        params: "{}: reads the file again when it is not as the session read or saved it last (another BIcraft, \
+                 Power BI Desktop, git, a synchronised folder), and merges by object what changed in it with \
+                 the session's unsaved edits, which stay unsaved. Returns {path, changed, dirty, report_dirty}; \
+                 `changed: false`: the file holds what it held. Refused, with nothing changed, when both sides \
+                 changed the same thing (the message names it) or the file does not read as it is now. \
+                 edit.undo goes on taking back the session's own edits (`anyone: true`: the other program's \
+                 changes too). file.inspect's `changed_on_disk` says when there is something to bring in \
+                 (docs/several-programs.md)",
+        run: crate::take_changes::file_take_changes,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Base,
+        place: Place::palette("Bring in changes", "reload"),
         shortcut: None,
         enabled: &[Need::File],
         form: &[],
@@ -176,7 +195,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "file.save",
         label: "Save the model (and the edited report) back to the open file",
-        params: "{backup?: bool (default true), data_root?: string}: PBIP projects and model.bim files are \
+        params: "{backup?: bool (default true), overwrite?: bool, data_root?: string}: PBIP projects and model.bim files are \
                  rewritten; PBIX/PBIT files are rewritten in place (atomically, keeping `<name>.bak` unless \
                  backup is false). On a PBIX, structural edits (tables, columns, relationships added, removed \
                  or renamed; table.import/table.set_data data) are written with their VertiPaq data: import \
@@ -186,14 +205,19 @@ pub static COMMANDS: &[Command] = &[
                  evaluator; text is stored as Analysis Services stores it; what cannot be written exactly is \
                  refused with the reasons. A PBIP \
                  report with unsaved edits is written as PBIR; a legacy report.json project is \
-                 converted to PBIR",
+                 converted to PBIR. A save changes every file or none, and is refused when another program \
+                 changed the file since it was opened (overwrite: true writes over it)",
         run: save::file_save,
         server: ServerPolicy::paths(&[PathParam::clearable("data_root")]),
         replay: Replay::Base,
         place: Place::ribbon(Tab::File, "File", "Save", "save"),
         shortcut: Some("Ctrl+S"),
         enabled: &[Need::File],
-        form: &[P::flag("backup", true), P::opt("data_root", K::Path)],
+        form: &[
+            P::flag("backup", true),
+            P::flag("overwrite", false),
+            P::opt("data_root", K::Path),
+        ],
     },
     Command {
         id: "file.save_as",
@@ -205,14 +229,17 @@ pub static COMMANDS: &[Command] = &[
                  `out/Sales.pbip` (or `out/Sales`) creates the project Sales in `out` (never over an \
                  existing one); `overwrite` replaces an existing .pbix/.pbit/.bim. Conversions: PBIX → \
                  PBIP/PBIT, PBIT ↔ PBIP, PBIP TMSL ↔ TMDL, PBIP/PBIT/model.bim/new model → PBIX (a \
-                 project's .pbi/cache.abf holds the data; without one the DataModel is built from scratch: \
+                 project's rows are the newest known of each table, those its last model.refresh kept or \
+                 .pbi/cache.abf's, with no source asked again; `read_at` in the result says when each table's \
+                 were read, `warnings` which are kept ones; a table neither holds is computed: \
                  M queries run in bicraft's Power Query evaluator, files only under data_root, calculated \
                  tables and columns in its DAX evaluator; a table whose source bicraft cannot run, such as \
                  a database connector, is refused by name unless `empty_tables` writes it without rows for \
                  Desktop to load on refresh). A legacy \
                  report stays legacy (report.json / Report/Layout) unless report_format is \"pbir\". A PBIP \
                  made from a PBIX (or a project with a cache) gets .pbi/cache.abf so Desktop opens it with \
-                 data (`cache: false` skips it). The model diagram and the report's StaticResources and \
+                 data, and a project made from a project the rows its last model.refresh kept (`cache: false` \
+                 skips both). The model diagram and the report's StaticResources and \
                  CustomVisuals are carried over; dropped parts are listed in `warnings`. A model.bim holds \
                  no report. Paths Power BI Desktop cannot read (260+ characters) are reported in \
                  `warnings` and `long_paths`; with `strict` they are an error and nothing is written",
@@ -370,21 +397,28 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "file.merge",
-        label: "Merge two versions of a project file by object (a .tmdl file, model.bim, PBIR JSON), as git's merge driver",
-        params: "{base, ours, theirs: string (the common ancestor and the two versions), path?: string (the \
-                 file's real name, which picks the format; default `ours`), out?: string (write the merge \
-                 there; without it the answer carries `text`), report?: string (write the conflicts there as \
-                 JSON)}: a three-way merge by object of a .tmdl file, a .bim (model.bim) or a PBIR \
-                 report.json, pages.json, page.json, visual.json or bookmark file; any other file is refused. \
-                 Objects are matched by kind and name, then by lineageTag (a rename on one side follows the \
-                 object); a property changed on one side takes that side's value, changed on both to different \
-                 values is a conflict that keeps ours' value (in a .tmdl file an expression or a description \
-                 gets git's conflict markers around that object's own lines); added on one side is kept; \
-                 deleted on one side and unchanged on the other is deleted, changed on the other is a conflict; \
-                 order changes alone are not changes, and ours' order and text are kept for everything theirs \
-                 did not change. Returns {kind: tmdl|tmsl|pbir, clean, conflicts: [{path, property, base, ours, \
-                 theirs}], out?, report?, text?} (docs/diff.md, \"Merging branches\"). Also `bicraft-cli merge` \
-                 and `bicraft-cli merge-driver %O %A %B %P`",
+        label: "Merge two versions of a PBIP project, or of one of its files, by object, as git's merge driver does",
+        params: "{base, ours, theirs: string (the common ancestor and the two versions: three project \
+                 folders or .pbip files, or three versions of one file), path?: string (one file: its real \
+                 name, which picks the format; default `ours`), out?: string (write the merge there: a file, \
+                 or for a project an empty folder or ours' own; without it the answer carries a file's \
+                 `text`, and a project is only tried), report?: string (write the conflicts and problems there \
+                 as JSON), on_conflict?: markers|ours|theirs (what is written where both sides changed one \
+                 value: both between git's conflict markers, the default, or one side's)}: a three-way merge \
+                 by object of a .tmdl file, a .bim (model.bim), a JSON file of a project, or every file of a \
+                 project; any other single file is refused. Objects are matched by kind and name, then by \
+                 lineageTag (a rename on one side follows the object, and a renamed table its file); a \
+                 property changed on one side takes that side's value, changed on both to different values is \
+                 a conflict; added on one side is kept; deleted on one side and unchanged on the other is \
+                 deleted, changed on the other is a conflict (a page or a visual as one object); order changes \
+                 alone are not changes but for pages, a visual's fields, hierarchy levels and calculation \
+                 items, and ours' order and text are kept for everything theirs did not change. The merged \
+                 project or model.bim is read and its references resolved: `problems` lists what neither side \
+                 had. Returns {kind: tmdl|tmsl|pbir|json|project, clean (no conflict and no error among the \
+                 problems), conflicts: [{file?, path, property, base, ours, theirs}], problems?: [{severity, \
+                 object, message, renamed?: [{from, to, by}]}], changes?: [{file, change}] (a project: what \
+                 changes in ours), out?, report?, text?} (docs/diff.md, \"Merging branches\"). Also \
+                 `bicraft-cli merge` and `bicraft-cli merge-driver %O %A %B %P`",
         run: |s, p| crate::merge::file_merge(s, p),
         server: ServerPolicy::paths(&[
             PathParam::one("base"),
@@ -405,6 +439,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("path", K::Text),
             P::opt("out", K::Path),
             P::opt("report", K::Path),
+            P::opt("on_conflict", K::Enum(&["markers", "ours", "theirs"])),
         ],
     },
     Command {
@@ -481,7 +516,8 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "project.new",
         label: "Create a PBIP project from the open model and report (or empty ones) and open it",
-        params: "{dir: string, name: string, format?: \"tmdl\"|\"tmsl\", strict?: bool}: creates \
+        params: "{dir: string, name: string, format?: \"tmdl\"|\"tmsl\", strict?: bool, culture?: string \
+                 (an empty model's; default en-US), page?: string (the blank report's page; default Page 1)}: creates \
                  `<dir>/<name>.pbip`, `<name>.SemanticModel/` (TMDL by default) and `<name>.Report/` (the \
                  open report as PBIR, or a blank one-page report). Paths Power BI Desktop cannot read \
                  (260+ characters, including the files Desktop adds) are reported in `warnings` and \
@@ -497,6 +533,8 @@ pub static COMMANDS: &[Command] = &[
             P::req("name", K::Text),
             P::opt("format", K::Enum(&["tmdl", "tmsl"])),
             P::flag("strict", false),
+            P::opt("culture", K::Text),
+            P::opt("page", K::Text),
         ],
     },
     Command {
@@ -693,14 +731,15 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "model.summary",
         label: "List the tables, columns, measures and relationships of the open model",
-        params: "{}",
+        params: "{expressions?: bool (default false: true gives each measure as {name, expression} and each \
+                 calculated column's expression, the DAX of the whole model in one call)}",
         run: |s, p| model_summary(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
         place: Place::palette("Model summary", "list"),
         shortcut: None,
         enabled: &[Need::Model],
-        form: &[],
+        form: &[P::flag("expressions", false)],
     },
     Command {
         id: "model.get",
@@ -1179,8 +1218,8 @@ pub static COMMANDS: &[Command] = &[
                  query's applied steps (query.steps; default the result): the query as it is at that \
                  step, queries?: [{name, expression}] (the Power Query editor's drafts of other queries, \
                  read in place of the model's queries of those names), scalar? (default false: a query whose value is \
-                 not a table is refused; true: it previews as one cell, column Value, with scalar: \
-                 true), sort?: {column, descending?} (the whole query sorted on that column, \
+                 not a table is refused; true: it previews as one cell, column Value, a list as a \
+                 column List of its first values, with scalar: true), sort?: {column, descending?} (the whole query sorted on that column, \
                  Table.Sort, before the row limit), explain? (default false; true: the answer's \
                  errors: [{column, count, context}] lists the rows' error values, and an M error of \
                  the query answers error: {message, context} instead of failing; context says where \
@@ -1192,7 +1231,8 @@ pub static COMMANDS: &[Command] = &[
                  session evaluated whole is read from that table when its text, the steps it reads, the \
                  other queries and the settings are the same and the files read are unchanged on disk \
                  (docs/formats/data-sources.md \"Step tables kept between previews\"); the call's \
-                 cancel flag (a newer preview) stops it: \"cancelled by the client\", no rows. Naming allow_connectors opens network connections \
+                 cancel flag (a newer preview) stops it: \"cancelled by the client\", no rows. of? names the \
+                 query of an `expression` in the query diagnostics (query.start_diagnostics). Naming allow_connectors opens network connections \
                  (refused to readers, and in server mode unless the server allows network access). Returns \
                  {name, source: query|table|expression, columns: [{name, data_type, date_kind? (date|\
                  datetime|time|datetimezone|duration: the M type the load kept; a duration \
@@ -1222,6 +1262,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("sort", K::Json),
             P::flag("explain", false),
             P::flag("refresh", false),
+            P::opt("of", K::Text),
         ],
     },
     Command {
@@ -1438,6 +1479,36 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "query.detect_types",
+        label: "Detect the data types of a Power Query (M) query's columns from their first values, as the editor's Detect data type does",
+        params: "{name? | expression? (as query.preview), partition?, step?: an applied step (default \
+                 the result), columns?: [names] (default every column), queries? (the editor's drafts \
+                 of other queries), data_root?, allow_connectors?, timeout_ms?}: the first 200 rows \
+                 are evaluated as query.preview evaluates them and read with the model's culture; \
+                 nothing is loaded or changed. Returns {name, step, columns: [{column, type: \
+                 text|whole|decimal|currency|date|datetime|logical}], left_out: [names of the columns \
+                 of tables, records, lists or binaries], rows_read, change_type: {kind: change_type, \
+                 columns} (the step to add with query.apply_step; null when no column has a type)}",
+        run: |s, p| crate::query_detect::query_detect_types(s, p),
+        server: ServerPolicy::paths(&[PathParam::clearable("data_root")])
+            .read_only_unless(&["allow_connectors"]),
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Detect data type", "column"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[
+            P::opt("name", K::Name(Obj::Expression)),
+            P::opt("partition", K::Text),
+            P::opt("expression", K::M),
+            P::opt("step", K::Text),
+            P::opt("columns", K::List),
+            P::opt("data_root", K::Path),
+            P::opt("allow_connectors", K::List),
+            P::opt("timeout_ms", K::Integer),
+            P::opt("queries", K::Json),
+        ],
+    },
+    Command {
         id: "query.export_template",
         label: "Export the model's Power Query (M) queries, parameters and query groups to a Power Query template (.pqt)",
         params: "{path: string (.pqt), name?: string (the template's name, default the file's), description?: \
@@ -1517,6 +1588,50 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "query.start_diagnostics",
+        label: "Start query diagnostics: record every evaluation of a Power Query query from now on, with BIcraft's own time, rows and the requests sent to its sources",
+        params: "{}: a new recording (an earlier one is dropped): each query.preview, query.profile, \
+                 query.step_diff, query.expand_columns, query.export or query.column_from_examples of \
+                 the session is recorded until query.stop_diagnostics (not query.diagnose, which \
+                 answers by itself, nor model.refresh). Returns query.diagnostics's answer. The model \
+                 and the file are not changed",
+        run: crate::query_diagnostics::start,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Start diagnostics", "play"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "query.stop_diagnostics",
+        label: "Stop query diagnostics and give what was recorded",
+        params: "{}: refused when none run. Returns query.diagnostics's answer; the recording is kept \
+                 until the next start",
+        run: crate::query_diagnostics::stop,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Stop diagnostics", "close"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "query.diagnostics",
+        label: "The query diagnostics recorded between Start diagnostics and Stop diagnostics",
+        params: "{}: returns {recording, elapsed_ms, evaluations: [{seq, at_ms, query, step, elapsed_ms \
+                 (BIcraft's own), rows, error, kept_steps, evaluated_steps, requests: [{connector, kind: \
+                 list | query | keys, text, rows, elapsed_ms}], requests_total}], dropped (evaluations \
+                 past the 2000 kept), measured_by: \"BIcraft\"}",
+        run: crate::query_diagnostics::results,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Recorded diagnostics", "list"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
         id: "query.dependencies",
         label: "Query dependencies: the graph of the Power Query queries, the data sources they read and the model tables they load into",
         params: "{queries?: [{name, expression, load?}] (the editor's drafts; load default true for \
@@ -1542,7 +1657,8 @@ pub static COMMANDS: &[Command] = &[
                  hidden, group (its query group), parameter (a parameter query), load (Enable load: \
                  true for a table), include_in_refresh (Include in report refresh of a table; null \
                  for a query not loaded), function_of (the sample query a function made by Create \
-                 function is tied to, else null)}] in the editor's order (the model's PBI_QueryOrder \
+                 function is tied to, else null), function_parameters (a function query's: [{name, \
+                 type}], else null)}] in the editor's order (the model's PBI_QueryOrder \
                  annotation, query.move; queries it does not list after, in model order), groups: \
                  [{folder, description}] (the model's query groups), data_root}. Nothing changes. The \
                  app's Transform data opens the Power Query editor on them",
@@ -1565,7 +1681,7 @@ pub static COMMANDS: &[Command] = &[
                  gear), move_up, move_down (whether query.move_step takes it there), description (the \
                  `//` lines right above its name, else null: its Properties)}], result (the in expression), result_step (the step the result \
                  names, else the last), step: null, connectors (the allow_connectors families the query calls, itself or \
-                 through the model's queries)}. A query that is not a let is one step `Source`. \
+                 through the model's queries), function_parameters (as query.list's)}. A query that is not a let is one step `Source`. \
                  Nothing is evaluated or changed; preview a step with query.preview {step}",
         run: |s, p| crate::query_steps::query_steps(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
@@ -1613,6 +1729,9 @@ pub static COMMANDS: &[Command] = &[
                  reorder_columns {columns (the new order)}; duplicate_column {column, name? (default \
                  `C - Copy`)}; add_index {name? (Index), start? (0), step? (1)}; merge_columns {columns, \
                  delimiter?, name? (Merged), add? (true: a new column, the columns kept)}; \
+                 count_rows {} (the query's value then: the number of rows); to_list {column} (Convert to \
+                 list, Drill down: the query's value then: the column's values); split_length {column, \
+                 length (characters), parts? (default 2)}; \
                  conditional_column {name?, rules: [{column, op (as filter_rows), value, output}], \
                  otherwise?}; column_op {op: lower|upper|proper|trim|clean|prefix|suffix (text)|length|\
                  first_chars|last_chars (count)|text_range (start, count)|before_delimiter|\
@@ -1629,7 +1748,14 @@ pub static COMMANDS: &[Command] = &[
                  (true: a new column `name` from the first column, else in place)}; statistics {op: \
                  sum|min|max|median|average|standard_deviation|count|count_distinct, columns, add? \
                  (false: of one column, the query's value then (preview it with scalar: true); true: a \
-                 new column `name` with the statistic of each row's values in the columns)}. A value may be {\"date\": \"YYYY-MM-DD\"} or \
+                 new column `name` with the statistic of each row's values in the columns)}; \
+                 column_arithmetic {op: add|multiply (two columns or more)|subtract|divide|\
+                 integer_divide|modulo|percentage|percent_of (two columns, in order), columns, name?, \
+                 skip_blanks? (default false: blank where a value is; true, as the kind calculate: add \
+                 and multiply leave blanks out)} (Standard over several columns: a new column); invoke_function \
+                 {function (a function query, query.functions), arguments: [{column} | {value}] (in its \
+                 parameters' order), name? (default the function's)} (a new column: the function called \
+                 for each row). A value may be {\"date\": \"YYYY-MM-DD\"} or \
                  {\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"} (#date, #datetime). The step reads `after`; the \
                  step that read `after` next (or the result) reads the new step. The rest of the text \
                  is kept as written. Nothing in the model changes (query.apply writes it). Returns \
@@ -1726,12 +1852,14 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "query.new",
-        label: "A new Power Query query for the editor: a blank query, a duplicate of a query or a reference to it",
-        params: "{kind?: blank (default) | duplicate | reference, of?: the query duplicated or \
-                 referenced, expression?: its M (duplicate: the editor's draft; default the model's; \
+        label: "A new Power Query query for the editor: a blank query, a duplicate of a query, a reference to it or the values of one of its columns",
+        params: "{kind?: blank (default) | duplicate | reference | column (Add as new query: the steps \
+                 up to `step`, then the list of `column`'s values), of?: the query duplicated, \
+                 referenced or read, column?, step? (kind column; default the result), \
+                 expression?: its M (duplicate, column: the editor's draft; default the model's; \
                  blank: the new query's M, e.g. a query pasted, checked as M), \
                  names?: [the names already taken] (default the model's queries)}: returns {name \
-                 (Query1, Query2… for a blank query; `of (2)`, `of (3)`… otherwise), expression (blank: \
+                 (Query1, Query2… for a blank query; the column's; `of (2)`, `of (3)`… otherwise), expression (blank: \
                  the M given, else let Source = \"\" in Source; reference: let Source = of in \
                  Source), kind}. Nothing in \
                  the model changes: query.apply loads it",
@@ -1744,6 +1872,8 @@ pub static COMMANDS: &[Command] = &[
         form: &[
             P::opt("kind", K::Text),
             P::opt("of", K::Text),
+            P::opt("column", K::Text),
+            P::opt("step", K::Text),
             P::opt("expression", K::M),
             P::opt("names", K::List),
         ],
@@ -1832,6 +1962,62 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "query.functions",
+        label: "The Power Query queries that are functions, with the parameters each takes (Invoke custom function)",
+        params: "{queries?: [{name, expression}] (the editor's drafts, read before the model's queries \
+                 of those names)}: returns {functions: [{name, parameters: [{name, type (any without a \
+                 declared one), nullable, optional}]}]}, read from the M text: nothing is evaluated. \
+                 query.apply_step {kind: invoke_function} calls one for each row",
+        run: |s, p| crate::query_function::query_functions(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Invoke custom function", "calculator"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[P::opt("queries", K::Json)],
+    },
+    Command {
+        id: "query.column_from_examples",
+        label: "Column from examples: the M formula that gives the values typed for some rows, looked for among a small, stated set of expressions",
+        params: "{name? | expression? (as query.preview), partition?, step?: an applied step (default \
+                 the result), examples: [{row (0-based, among the rows read), value: text (a number, a \
+                 date YYYY-MM-DD or true/false may be typed as text) | number | true/false}], columns? \
+                 (the columns to read; default all, the first 50), new_name?, limit? (rows read, 1-1000, \
+                 default 100), queries?, data_root?, allow_connectors?, timeout_ms? (as query.preview)}: \
+                 the set: a text as it is, in another case, trimmed, its length; part of a text (before, \
+                 after, between delimiters, first, last, middle characters, digits); texts, numbers and \
+                 date parts joined with fixed text; part of a date or a usual date format; a number \
+                 rounded, formatted, padded, or its range (20-29); a number changed by one constant \
+                 (two examples or more); two numbers combined. Each formula is evaluated by bicraft's M \
+                 evaluator over the query; the simplest that gives every example is returned. Returns \
+                 {name, step, rows_read, columns, tried, found: true, formula, type, new_name, values \
+                 (the new column over the rows read), errors, fits (how many formulas fit), others: \
+                 [{formula, differs: rows where it gives another value}], ambiguous (one about as \
+                 simple differs: give another example), apply (the add_column step for query.apply_step)} or \
+                 {…, found: false, reason}. Nothing is added or changed",
+        run: |s, p| crate::query_by_example::query_column_from_examples(s, p),
+        server: ServerPolicy::paths(&[PathParam::clearable("data_root")])
+            .read_only_unless(&["allow_connectors"]),
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Column from examples", "column"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[
+            P::opt("name", K::Name(Obj::Expression)),
+            P::opt("partition", K::Text),
+            P::opt("expression", K::M),
+            P::opt("step", K::Text),
+            P::req("examples", K::Json),
+            P::opt("columns", K::List),
+            P::opt("new_name", K::Text),
+            P::opt("limit", K::Integer),
+            P::opt("queries", K::Json),
+            P::opt("data_root", K::Path),
+            P::opt("allow_connectors", K::List),
+            P::opt("timeout_ms", K::Integer),
+        ],
+    },
+    Command {
         id: "query.rename",
         label: "Rename a query in the Power Query editor's drafts; the other queries that read it follow",
         params: "{name, new_name, queries: [{name, expression}] (the editor's queries, the renamed one \
@@ -1855,7 +2041,9 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "query.apply",
         label: "Close & Apply: write the Power Query editor's queries back to the model and reload their tables, as one edit",
-        params: "{queries: [{name, expression, function_of?: the sample query of a function \
+        params: "{queries: [{name, expression, expected_expression?: the text the new one was \
+                 written from (refused, changing nothing, when the query has another by now), \
+                 function_of?: the sample query of a function \
                  made by Create function, which it then follows}] (1 to 200: a shared query, a table loaded by one M \
                  partition, or a new name: a new import table, as source.load), renamed?: [{name, \
                  new_name}] (model queries or tables renamed in the editor, first, in order; the M of \
@@ -1872,7 +2060,9 @@ pub static COMMANDS: &[Command] = &[
                  deletions), order?: [name] (the editor's queries in its list's order, last: written \
                  to PBI_QueryOrder as query.move does, the queries it does not name after, as they \
                  were), data_root?: string (the \
-                 folder file functions may read, kept for the session as table.import does), refresh?: \
+                 folder file functions may read, kept for the session as table.import does), \
+                 allow_connectors?: [string] (the connectors the reloaded queries may use, as \
+                 table.import), refresh?: \
                  bool (default true: each changed table, and each table that reads a changed shared \
                  query, is reloaded by bicraft's M evaluator: its columns follow the query's, its \
                  partition keeps its name and mode; false: the text only, as partition.set and \
@@ -1907,6 +2097,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("order", K::List),
             P::opt("data_root", K::Path),
             P::flag("refresh", true),
+            P::opt("allow_connectors", K::List),
         ],
     },
     Command {
@@ -1927,8 +2118,7 @@ pub static COMMANDS: &[Command] = &[
         id: "query_group.rename",
         label: "Rename a query group; its queries and subgroups follow",
         params: "{folder, new_folder}: `new_folder` may be a path (`Parent\\Child`) and must be free; \
-                 a group does not move under itself. On a PBIX with data, refused when a table's \
-                 query is in the group. Returns {group, renamed, queries (the queries moved)}",
+                 a group does not move under itself. Returns {group, renamed, queries (the queries moved)}",
         run: crate::query_groups::query_group_rename,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -1940,7 +2130,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "query_group.remove",
         label: "Delete a query group: its queries and subgroups move to its parent group (out of every group at the top level); no query is deleted",
-        params: "{folder}: on a PBIX with data, refused when a table's query is in the group. Returns \
+        params: "{folder}: returns \
                  {removed, moved_to (the parent, or null), queries (the queries moved)}",
         run: crate::query_groups::query_group_remove,
         server: ServerPolicy::ALLOWED,
@@ -1954,8 +2144,8 @@ pub static COMMANDS: &[Command] = &[
         id: "query_group.order",
         label: "Order a query group among the groups of its parent in the Power Query editor's queries list",
         params: "{folder, position: 0-based among its sibling groups (past the end: the last)}: each \
-                 sibling keeps its place in its PBI_QueryGroupOrder annotation (BIcraft's reading of \
-                 the annotation: the place among the siblings); query.list gives the groups in that \
+                 sibling keeps its place in its PBI_QueryGroupOrder annotation (the place \
+                 among the siblings, as Power BI Desktop writes it); query.list gives the groups in that \
                  order, each followed by its subgroups. Returns {group, position}",
         run: crate::query_groups::query_group_order,
         server: ServerPolicy::ALLOWED,
@@ -1970,7 +2160,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Move a Power Query query to a query group, or out of every group",
         params: "{name: a shared M query or a table loaded by M, group: a group's folder (created, with \
                  its parents, when new) or null (out of every group)}: a table's group is kept on each \
-                 of its M partitions (`queryGroup`), refused on a PBIX with data. Returns {query, group}",
+                 of its M partitions (`queryGroup`). Returns {query, group}",
         run: crate::query_groups::query_set_group,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -2006,7 +2196,7 @@ pub static COMMANDS: &[Command] = &[
                  columns, hierarchies or relationships, or DAX or the report reads it); load true \
                  loads a shared M query (not a parameter) into a new import table of the same name, \
                  its rows run by bicraft's M evaluator (refused, nothing changed, when the query does \
-                 not give a table). Not on a PBIX with data. Returns {query, load, changed, rows?, \
+                 not give a table). Returns {query, load, changed, rows?, \
                  columns?}",
         run: crate::query_groups::query_set_load,
         server: ServerPolicy::paths(&[PathParam::clearable("data_root")]),
@@ -2044,7 +2234,10 @@ pub static COMMANDS: &[Command] = &[
                 Desktop does not open (`relationships.invalid`: a one-to-one relationship with \
                 single-direction cross filtering); and warnings (`format_strings`) for a visual's own date \
                 format of a field whose lowercase m Power BI's visuals read as minutes",
-        params: "{}",
+        params: "{}: returns {valid, invalid_count, checked_count, objects_with_diagnostics, cycles, m, \
+                 relationships, format_strings, warnings? (what is valid but gives wrong totals: active \
+                 many-to-many relationships, time intelligence over a column of a table that is not a date \
+                 table; each with `next`, how to repair it), next? (some DAX names what the model lacks)}",
         run: |s, p| model_validate(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -2073,7 +2266,9 @@ pub static COMMANDS: &[Command] = &[
                  active relationships between the same tables, ambiguous filter paths, key columns of \
                  different types, sort-by cycles, sort-by columns with several values per value in the \
                  data, a static and a dynamic format string, visible measures in hidden tables, M \
-                 names that do not exist; same finding shape)}: returns \
+                 names that do not exist; same finding shape), all_rules?: bool (default false: `rules` \
+                 lists those with findings or not fully evaluated, `rules_without_findings` the ids of \
+                 the others; true: every rule in `rules`)}: returns \
                  findings (rule, severity, object) and, per rule, whether it was evaluated, partly \
                  evaluated or not evaluated (with the reason)",
         run: |s, p| crate::analyze::model_analyze(s, p),
@@ -2090,12 +2285,13 @@ pub static COMMANDS: &[Command] = &[
             P::opt("max_findings", K::Integer),
             P::flag("report_rules", true),
             P::flag("model_rules", true),
+            P::flag("all_rules", false),
         ],
     },
     Command {
         id: "model.lineage",
         label: "Show lineage: where a visual's field, a measure or a column comes from, back through DAX, relationships and Power Query steps to the data source",
-        params: "{field?: Table[Column] | [Measure] | Sum(Table[Column]), measure?, table?, column?,                  page?, visual? (with visual: each of the visual's fields, or only `field`), depth?:                  1-64 (default 32)}: nothing is evaluated. Returns {tree, nodes, truncated, depth}:                  a node is {kind: visual | field | measure | column | table | relationship |                  query_column | query | computed | source | unknown, label?, children?, …}; a                  measure or calculated column has its expression and children for the relationships                  its RELATED / RELATEDTABLE / USERELATIONSHIP / CROSSFILTER calls cross and the                  objects it reads; an import column a query_column {query, column, steps: [{step,                  function, action: renamed | type | transformed | replaced | duplicated | expanded                  | merged | navigated | promoted_headers | touched, from, to, detail}]} whose child                  is its source {step, column, sources: [{label, function}]}, another query's column,                  a computed column {step, expression, reads} or an unknown {reason}. Each object is                  expanded once (then `repeated`); `cycle` marks an object met again on its own                  path, `truncated` the depth or node limit (2000 nodes)",
+        params: "{field?: Table[Column] | [Measure] | Sum(Table[Column]), measure?, table?, column?, page?, visual? (with visual: each of the visual's fields, or only `field`), depth?: 1-64 (default 32)}: nothing is evaluated. Returns {tree, nodes, truncated, depth}: a node is {kind: visual | field | measure | column | table | relationship |query_column | query | computed | source | unknown, label?, children?, …}; a measure or calculated column has its expression and children for the relationships its RELATED / RELATEDTABLE / USERELATIONSHIP / CROSSFILTER calls cross and the objects it reads; an import column a query_column {query, column, steps: [{step, function, action: renamed | type | transformed | replaced | duplicated | expanded | merged | navigated | promoted_headers | touched, from, to, detail}]} whose child is its source {step, column, sources: [{label, function}]}, another query's column, a computed column {step, expression, reads} or an unknown {reason}. Each object is expanded once (then `repeated`); `cycle` marks an object met again on its own path, `truncated` the depth or node limit (2000 nodes)",
         run: |s, p| crate::lineage::model_lineage(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -2227,8 +2423,7 @@ pub static COMMANDS: &[Command] = &[
                  removed); the removal runs the mutations of table.remove / column.remove / measure.remove \
                  as one model edit (one edit.undo step), drops perspective and translation entries, and is \
                  refused when it would break a DAX expression or the M of an expression left behind (an \
-                 unused object that uses a removed one) unless force; removing expressions is refused on a \
-                 PBIX with data, like expression.remove. Returns \
+                 unused object that uses a removed one) unless force. Returns \
                  {removed: {tables, columns, measures, expressions}, count, broken, removed_relationships, dry_run, \
                  perspective_entries_dropped?, translations_dropped?, reports, warnings}; dry_run returns \
                  the same without changing the session",
@@ -2251,7 +2446,7 @@ pub static COMMANDS: &[Command] = &[
         id: "table.add",
         label: "Add a table",
         params: "{name, description?, hidden?: bool, partition?: {source_type: \"m\"|\"calculated\", \
-                 expression}, force?: bool}: a calculated partition's expression is validated as DAX and                  evaluated at once, as table.import {dax} does, so the table has its columns and rows (it is                  added unevaluated, without columns, when it cannot be evaluated here or with force)",
+                 expression}, force?: bool}: a calculated partition's expression is validated as DAX and evaluated at once, as table.import {dax} does, so the table has its columns and rows (it is added unevaluated, without columns, when it cannot be evaluated here or with force)",
         run: edit::table_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -2318,9 +2513,12 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "source.navigate",
         label: "Get data: list the sheets, tables or items of a local file or folder, with the Power Query (M) query that loads each",
-        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|access|sqlite|duckdb|pdf|folder (default: the \
+        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|access|sqlite|duckdb|pdf|zip|folder (default: the \
                  extension, folder for a folder), delimiter?: string (a text file's, one character or \
-                 \"tab\"; default found from its first line), data_root?: string (the folder file \
+                 \"tab\"; default found from its first records), encoding?: string (a text file's code page or \
+                 charset name, e.g. 1250, 932, utf-16; default a byte order mark's, else UTF-8 when it reads \
+                 so, else the culture's own page), culture?: string (how the source writes its numbers and dates, e.g. de-DE; \
+                 the type step then names it; default the model's query culture), data_root?: string (the folder file \
                  functions may read; default the session's when the path is under it, else the \
                  file's own folder, the folder itself for a folder), detect_types?: bool (default \
                  true)}: what Power BI Desktop's Navigator lists: a workbook's sheets, tables and named \
@@ -2349,13 +2547,21 @@ pub static COMMANDS: &[Command] = &[
                  previous{[Name=…,Kind=…]}[Data]; read by BIcraft without a driver, typed by the file, \
                  no type step; an item that another schema also has is named schema.name; a view that \
                  is not SELECT * FROM a table has `error`; a file whose .wal still holds changes is \
-                 refused, saying to checkpoint). Each item's \
+                 refused, saying to checkpoint), a ZIP archive's files (.zip: the items of each file as if it were \
+                 alone, named after the file when the archive holds several; Combined: its CSV files \
+                 appended when two or more have the same headers; the query reads the archive's own list of \
+                 files, then unpacks the one it names with Binary.Decompress; a file that is protected, damaged \
+                 or of a kind not read has `error`). Each item's \
                  `m` is the query \
                  Desktop's Load writes: the source, the first row promoted to headers when it reads as \
                  one, a Table.TransformColumnTypes step with types detected from the first 200 rows; \
                  an item whose query does not load has `error`. Nothing changes: preview an item with \
                  query.preview {expression: m, data_root}, load the ones picked with source.load. \
-                 Returns {kind, path, data_root, items: [{name, kind, m, hidden, error?}], truncated}. \
+                 Returns {kind, path, data_root, items: [{name, kind, m, hidden, error?, warnings?: \
+                 [{column, kind, text, read?, other?, row, count, message}], blank_marks?: {m, \
+                 warnings}}], truncated}; blank_marks, when texts such as NA, - or .. stand among \
+                 numbers or dates and keep their column text: the query that makes them null and types \
+                 the column. \
                  kind sqlserver {server: string (host, host,port or host\\instance), database: string, \
                  query?: string (a native SQL query)}: the database's user tables and views (kind Table, \
                  View; name schema.item, the item alone in dbo) through the SQL Server connector, each `m` a \
@@ -2403,7 +2609,7 @@ pub static COMMANDS: &[Command] = &[
                  published OData web services (kind Table) through the OData connector, each `m` \
                  DynamicsNav.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only (a user \
                  name and a password or web service access key: source.credentials {kind: web, url, \
-                 authentication: basic}). kind business_central_onprem {url: string (a Business Central on-premises server instance's OData URL), company: string}: the same through Business Central on premises' own connector, each `m` Dynamics365BusinessCentralOnPremises.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only, Windows sign-in is not sent. kind intune {url: string (the Intune Data Warehouse's OData feed URL from the Intune admin center, https://fef.<location>.manage.microsoft.com/…/DataWarehouseFEService?api-version=v1.0), max_history_days?: int (1 to 7, 14 or 30)}: the feed's entity collections (kind Table) through the OData connector, each `m` IntuneV2.Contents(url[, [maxHistoryDays = n]]) then {[Name, Signature=\"table\"]}[Data]; the URL's query options (api-version, added as v1.0 when absent) go with every request; Microsoft Entra sign-in only (source.sign_in {kind: odata, url}, scope https://api.manage.microsoft.com/.default, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind cognite {project: string (a Cognite Data Fusion project name, or a data model's OData service URL), environment?: string (the CDF API URL, default https://api.cognitedata.com; one path segment is the API version, default v1)}: the entity sets (kind Table) of the service <environment>/odata/<version>/projects/<project> through the OData connector, each `m` Cognite.Contents(project[, environment]) then {[Name, Signature=\"table\"]}[Data]; custom queries refused; Microsoft Entra sign-in only (source.sign_in {kind: odata, url: the service URL}, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind datamarts {server: string (a Power BI datamart's TDS endpoint)}: the tables and views of each database the endpoint lists (name database.table), each `m` PowerBI.Datamarts(server){[Name, Kind=\"Database\"]}[Data]{[Name, Kind]}[Data]; Microsoft Entra sign-in only (source.sign_in {kind: sqlserver, server}); preview and load with allow_connectors [\"sqlserver\"]. kind sdmx {url: string (an SDMX REST data query URL whose service answers SDMX-CSV), option: \"Show codes and labels\" | \"Show codes only\" | \"Show labels only\", language?: string (IETF BCP 47 tags, \"fr-CH, fr, en\")}: one item (kind Table, named after the URL's dataflow id, else Query), the call SDMX.Contents(url, option[, language]) itself, read once (anonymous); preview and load with allow_connectors [\"sdmx\"]. kind outlook_calendar {hierarchical?: bool (default true), column_view?: \"Basic\" | \"All\" (default Basic)}: Microsoft Outlook Calendar, the signed-in user's calendars from Microsoft Graph (kind Table, each `m` MicrosoftGraphCalendar.Contents([…]) then {[Name]}[Data], its events; with hierarchical false one item Events, the call itself); Microsoft Entra sign-in only (source.sign_in {kind: odata, url: \"https://graph.microsoft.com/\"}, or a pasted token: source.credentials {kind: web, url: \"https://graph.microsoft.com/\", authentication: bearer}); returns {kind, source, hierarchical, column_view, items, truncated, allow_connectors}. All six preview and load with allow_connectors [\"odata\"]. kind mariadb {server: string (host, host:port or \
+                 authentication: basic}). kind business_central_onprem {url: string (a Business Central on-premises server instance's OData URL), company: string}: the same through Business Central on premises' own connector, each `m` Dynamics365BusinessCentralOnPremises.Contents(url, company) then {[Name, Signature=\"table\"]}[Data]; Basic only, Windows sign-in is not sent. kind intune {url: string (the Intune Data Warehouse's OData feed URL from the Intune admin center, https://fef.<location>.manage.microsoft.com/…/DataWarehouseFEService?api-version=v1.0), max_history_days?: int (1 to 7, 14 or 30)}: the feed's entity collections (kind Table) through the OData connector, each `m` IntuneV2.Contents(url[, [maxHistoryDays = n]]) then {[Name, Signature=\"table\"]}[Data]; the URL's query options (api-version, added as v1.0 when absent) go with every request; Microsoft Entra sign-in only (source.sign_in {kind: odata, url}, scope https://api.manage.microsoft.com/.default, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind cognite {project: string (a Cognite Data Fusion project name, or a data model's OData service URL), environment?: string (the CDF API URL, default https://api.cognitedata.com; one path segment is the API version, default v1)}: the entity sets (kind Table) of the service <environment>/odata/<version>/projects/<project> through the OData connector, each `m` Cognite.Contents(project[, environment]) then {[Name, Signature=\"table\"]}[Data]; custom queries refused; Microsoft Entra sign-in only (source.sign_in {kind: odata, url: the service URL}, or a pasted token: source.credentials {kind: web, url, authentication: bearer}). kind datamarts {server: string (a Power BI datamart's TDS endpoint)}: the tables and views of each database the endpoint lists (name database.table), each `m` PowerBI.Datamarts(server){[Name, Kind=\"Database\"]}[Data]{[Name, Kind]}[Data]; Microsoft Entra sign-in only (source.sign_in {kind: sqlserver, server}); preview and load with allow_connectors [\"sqlserver\"]. kind sdmx {url: string (an SDMX REST data query URL whose service answers SDMX-CSV), option: \"Show codes and labels\" | \"Show codes only\" | \"Show labels only\", language?: string (IETF BCP 47 tags, \"fr-CH, fr, en\")}: one item (kind Table, named after the URL's dataflow id, else Query), the call SDMX.Contents(url, option[, language]) itself, read once (anonymous); preview and load with allow_connectors [\"sdmx\"]. kind outlook_calendar {hierarchical?: bool (true when left out), column_view?: \"Basic\" | \"All\" (default Basic)}: Microsoft Outlook Calendar, the signed-in user's calendars from Microsoft Graph (kind Table, each `m` MicrosoftGraphCalendar.Contents([…]) then {[Name]}[Data], its events; with hierarchical false one item Events, the call itself); Microsoft Entra sign-in only (source.sign_in {kind: odata, url: \"https://graph.microsoft.com/\"}, or a pasted token: source.credentials {kind: web, url: \"https://graph.microsoft.com/\", authentication: bearer}); returns {kind, source, hierarchical, column_view, items, truncated, allow_connectors}. All six preview and load with allow_connectors [\"odata\"]. kind mariadb {server: string (host, host:port or \
                  host:port;database), database?: string (default the server text's; none: every database)}: \
                  the tables and views through the MariaDB connector (the MySQL connector's client), each `m` \
                  the navigation query of MariaDB.Contents(server[, database]): with a database, \
@@ -2609,7 +2815,7 @@ pub static COMMANDS: &[Command] = &[
                  (no field: the view alone, with its `error`); two levels of one hierarchy are written and refused \
                  when the query runs. kind spark {server: string (host:port, default port 10000; for protocol http a \
                  URL http[s]://host[:port][/path], default path /cliservice), protocol?: standard (default) | \
-                 http, hierarchical?: bool (default false)}: the tables and views (name schema.table, the table alone in default) through the Spark \
+                 http, hierarchical?: bool (false when left out)}: the tables and views (name schema.table, the table alone in default) through the Spark \
                  connector, each `m` an ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, \
                  HierarchicalNavigation=null, Implementation=null]){[Schema, Item]}[Data] query, as Desktop writes it; \
                  with hierarchical, Desktop's view by database (name database.table): HierarchicalNavigation=true \
@@ -2648,16 +2854,16 @@ pub static COMMANDS: &[Command] = &[
                  *.azuredatabricks.net host), with the token of source.credentials {kind: databricks} (else \
                  BICRAFT_DATABRICKS_TOKEN); allow_connectors [\"databricks\"]. Returns {kind, server, \
                  http_path, database?, items, truncated, allow_connectors}. kind web {url: string (http or \
-                 https), delimiter?, detect_types?}: the resource read once through the Web connector (with the credential \
+                 https), delimiter?, encoding?, culture?, detect_types?}: the resource read once through the Web connector (with the credential \
                  source.credentials {kind: web} holds for the URL, else anonymously): a JSON \
                  document lists as a JSON file does (Json.Document(Web.Contents(url))), other text as a \
-                 text file (Csv.Document(Web.Contents(url), …)); an HTML page as its tables that have rows (kind Table, named by caption, else Table n: Web.Page(Web.Contents(url)){n}[Data]); an XML document is refused. kind odata \
+                 text file (Csv.Document(Web.Contents(url), …)); an HTML page as its tables that have rows (kind Table, named by caption, else Table n: Web.Page(Web.Contents(url)){n}[Data]); a ZIP archive as kind zip lists one (its items' queries over Web.Contents(url)), a file compressed with gzip as the one in it; an XML document is refused. kind odata \
                  {url: string (a service root, or an entity set)}: the service's entity sets (kind Table) \
                  through the OData connector, each `m` an OData.Feed(url, null, [Implementation=\"2.0\"])\
                  {[Name, Signature=\"table\"]}[Data] query. kind sharepoint_folder {url: string (a site's \
                  root address)}: the site's files through the SharePoint connector, as a folder's (kind \
                  Folder: SharePoint.Files(url, [ApiVersion = 15]) with its loadable columns; kind Combined: \
-                 its CSV files appended). kind sharepoint_list {url}: the site's lists (kind Table, named by \
+                 its CSV files appended; then the items of its first ZIP archives, as kind zip lists them). kind sharepoint_list {url}: the site's lists (kind Table, named by \
                  title), each `m` a SharePoint.Tables(url, [Implementation = \"2.0\", ViewMode = \"All\"])\
                  {[Id = …]}[Items] query. kind hdfs {url: string (a Hadoop name node's WebHDFS address and a \
                  folder, http[s]://host:port/folder)}: the folder's files and its subfolders' through the \
@@ -2728,6 +2934,7 @@ pub static COMMANDS: &[Command] = &[
                     "sqlite",
                     "duckdb",
                     "pdf",
+                    "zip",
                     "folder",
                     "sqlserver",
                     "postgresql",
@@ -2790,6 +2997,8 @@ pub static COMMANDS: &[Command] = &[
                 ]),
             ),
             P::opt("delimiter", K::Text),
+            P::opt("encoding", K::Text),
+            P::opt("culture", K::Text),
             P::opt("data_root", K::Path),
             P::flag("detect_types", true),
             P::opt("server", K::Text),
@@ -2801,6 +3010,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("role", K::Text),
             P::opt("http_path", K::Text),
             P::opt("protocol", K::Enum(&["standard", "http"])),
+            P::opt("hierarchical", K::Bool),
             P::opt("port", K::Integer),
             P::opt("catalog", K::Text),
             P::opt("dsn", K::Text),
@@ -3049,7 +3259,7 @@ pub static COMMANDS: &[Command] = &[
                  authentication, stored, cleared?}. Kept in this session's memory only, never written to a \
                  file, the recovery journal, a log or an answer. Not available in server mode (a shared \
                  session would lend them to every user)",
-        run: crate::sqlserver::source_credentials,
+        run: crate::kept_data::source_credentials,
         server: ServerPolicy::denied(
             "credentials held by a shared session would serve every user of the workspace",
         ),
@@ -3256,6 +3466,35 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "source.proxy",
+        label: "Proxy of the network: the one web requests go through, and its user name and password",
+        params: "{mode?: environment (what HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY say) | none (no \
+                 proxy) | address (the default with `address`), address?: string (http://host:port, or https:// \
+                 for a proxy spoken to over TLS; without a user or password), except?: string (the hosts reached \
+                 without the proxy, separated by commas, as in NO_PROXY: example.com with what is below it, \
+                 10.0.0.0/8, *), user?: string, password?: string (left out, the one this user has on this \
+                 proxy stays), remember?: bool (default true: kept in the user's credential store for the next \
+                 sessions and the command line)}; without parameters, only reads. For every connector over HTTP, \
+                 web page, storage and sign-in, in this program from now on; a database's own protocol does not \
+                 go through a proxy, nor this machine's own addresses. Returns {mode, proxies: [{address, \
+                 named_by, user, password_set}], except, remembered, kept_in, problem}, never the password. \
+                 Not available in server mode: its operator's (bicraft-cli serve --proxy)",
+        run: crate::network::source_proxy,
+        server: ServerPolicy::denied("a server's proxy is its operator's (bicraft-cli serve --proxy)"),
+        replay: Replay::Skip,
+        place: Place::palette("Network proxy", "lock"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("mode", K::Enum(&["environment", "none", "address"])),
+            P::opt("address", K::Text),
+            P::opt("except", K::Text),
+            P::opt("user", K::Text),
+            P::opt("password", K::Text),
+            P::flag("remember", true),
+        ],
+    },
+    Command {
         id: "source.privacy",
         label: "Set the privacy level of a data source (None, Public, Organizational, Private), yours: never saved in the file",
         params: "{source: string (a URL for kind web, a server for sqlserver, postgresql, mysql, mariadb, vertica, datavirtuality, db2, informix, saphana, exasol, netezza, oracle, spark, impala, hivellap, azurehivellap or snowflake, a host for clickhouse, starburst, opensearch or databricks, a cluster URL for elasticsearch, GoogleBigQuery for bigquery, a spreadsheet URL for googlesheets, GoogleAnalytics for googleanalytics, Smartsheet for smartsheet, a login URL for salesforce, a cluster for kusto, the URL of msmdpump.dll for analysisservices, the URL of the XMLA endpoint for atscale, an account (its name or a URL) for azurestorage, an endpoint URL for cosmosdb, AzureResourceGraph for resourcegraph, AzureCostManagement for costmanagement, Synapse for synapse, a domain for activedirectory, a bucket or folder URL (or AmazonS3) for amazons3, an ODBC data source name for amazonathena, a server URL for deltasharing or fhir, a path for file; a URL or a \
@@ -3355,7 +3594,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Data source settings: the model's data sources with their credential kind and your privacy level",
         params: "{}: the data sources the model's Power Query (M) names with a literal (URLs of \
                  Web.Contents, OData.Feed and SharePoint.*, SQL Server servers, file and folder paths; as \
-                 sources.list finds them), the sources this session holds a credential, sign-in or privacy level for and                  those the user set a privacy level for. Returns {sources: [{kind: web|sqlserver|file,                  source, key (normalized), functions, credential:                  anonymous|basic|key|bearer|database|windows|organizational|null (the kind only, never the                  secret), sign_in?: {state: pending|signed_in|failed, flow: browser|device|remembered,                  remember, account?, authorize_url?, user_code?, verification_uri?, message?, expires_in?,                  error?, not_remembered?} (an organizational account's sign-in, source.sign_in), privacy:                  none|public|organizational|private|null (its own level), applies: the level the firewall                  uses (its own, else that of a URL or folder above it) | null, applies_from: that URL or                  folder | null}], firewall: bool (whether the privacy firewall runs), ignore_privacy_levels: \
+                 sources.list finds them), the sources this session holds a credential, sign-in or privacy level for and those the user set a privacy level for. Returns {sources: [{kind: web|sqlserver|file, source, key (normalized), functions, credential: anonymous|basic|key|bearer|database|windows|organizational|null (the kind only, never the secret), sign_in?: {state: pending|signed_in|failed, flow: browser|device|remembered, remember, account?, authorize_url?, user_code?, verification_uri?, message?, expires_in?, error?, not_remembered?} (an organizational account's sign-in, source.sign_in), privacy: none|public|organizational|private|null (its own level), applies: the level the firewall uses (its own, else that of a URL or folder above it) | null, applies_from: that URL or folder | null}], firewall: bool (whether the privacy firewall runs), ignore_privacy_levels: \
                  bool (the file's option, source.firewall, confirmed by the user in this session), \
                  file_ignores_privacy_levels: bool (the file asks to ignore the levels), note?: what to do \
                  when the file asks and the user has not confirmed it}. Read-only",
@@ -3394,7 +3633,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "table.enter_data",
         label: "Enter data: a table typed in as a grid of typed columns, stored as Power BI Desktop's Enter data query",
-        params: "{name, columns: [string | {name, type?: auto|text|whole|number|fixed|date|datetime|\
+        params: "{name, columns: [string | {name, type?: auto|text|whole|number|fixed|percentage|date|datetime|\
                  logical}] (auto, the default: detected from the cells as Power Query does), rows: \
                  [[text | number | true/false | null]] (shorter rows end in nulls; an empty text is a \
                  null outside text columns), culture?: string (how the texts are written, e.g. fr-FR; \
@@ -3680,7 +3919,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "model.replace_dax",
         label: "Find and replace in the DAX of measures, calculated columns and calculated tables (and optionally calculation items, KPIs, functions)",
-        params: "{find (1 to 10000 characters), replace, regex?: bool (the regex crate's syntax; the                  replacement takes $1, ${name}), match_case?: bool, whole_word?: bool (no letter, digit or                  underscore next to the match), scope?: {kinds?: [measure|calculated_column|calculated_table|                 calculation_item|kpi|function|format_string|detail_rows|row_filter] (default the first                  three), tables?: [string], display_folders?: [string] (a folder and the folders inside                  it), name?: string (part of the object's name)}, objects?: [{kind, table, name, measure?}]                  (only these, as the preview lists them), preview?: bool, force?: bool}: the text is                  searched as text (strings and comments too). Every new expression is validated with the                  DAX binder against the model with all the changes; apply refuses, naming the objects,                  when one does not validate (unless force). At most 10000 objects, expressions up to 1 MB.                  One undo step, all or nothing; a preview changes nothing. Returns {preview, objects:                  [{kind, table, name, measure?, label, matches, before, after, spans_before, spans_after (byte ranges of the matches and of their replacements), valid, diagnostics?}],                  changed, matches, invalid, warnings?}",
+        params: "{find (1 to 10000 characters), replace, regex?: bool (the regex crate's syntax; the replacement takes $1, ${name}), match_case?: bool, whole_word?: bool (no letter, digit or underscore next to the match), scope?: {kinds?: [measure|calculated_column|calculated_table|calculation_item|kpi|function|format_string|detail_rows|row_filter] (default the first three), tables?: [string], display_folders?: [string] (a folder and the folders inside it), name?: string (part of the object's name)}, objects?: [{kind, table, name, measure?}] (only these, as the preview lists them), preview?: bool, force?: bool}: the text is searched as text (strings and comments too). Every new expression is validated with the DAX binder against the model with all the changes; apply refuses, naming the objects, when one gets an error it did not have (unless force); one left with some of its old errors is changed and named in `warnings`, so several broken names are replaced one call each. At most 10000 objects, expressions up to 1 MB. One undo step, all or nothing; a preview changes nothing. Returns {preview, objects: [{kind, table, name, measure?, label, matches, before, after, spans_before, spans_after (byte ranges of the matches and of their replacements), valid, diagnostics?}], changed, matches, invalid, warnings?}",
         run: crate::replace_dax::replace_dax,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -3702,7 +3941,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "measure.from_template",
         label: "New measures from a template: one measure per chosen base measure, from a DAX template with placeholders",
-        params: "{measures: [name] (1 to 1000 base measures), template?: ytd|mtd|previous_year|                 year_over_year_percent (BIcraft's ready templates) | expression?: DAX with {measure} (the                  base measure's name, `]` doubled), {table} (its table, `'` doubled), {date} (the date                  column), name?: pattern such as \"{measure} YTD\" (needed with expression; a template has                  its own), table?: target table (default each base measure's), display_folder?: string                  (absent: the base measure's; empty: none), format_string?: string (absent: the base                  measure's, or the template's own; empty: none), date_column?: 'Date'[Date] (default the                  key column of the one table marked as a date table), on_conflict?: refuse|skip (a name                  already taken), preview?: bool, force?: bool}: every new expression is validated with                  the DAX binder; one undo step, all or nothing. Returns {preview, created: [{table,                  measure, base, expression, format_string, display_folder, valid, diagnostics?}],                  skipped: [{measure, base, reason}], invalid, warnings?}",
+        params: "{measures: [name] (1 to 1000 base measures), template?: ytd|mtd|previous_year|year_over_year_percent (BIcraft's ready templates) | expression?: DAX with {measure} (the base measure's name, `]` doubled), {table} (its table, `'` doubled), {date} (the date column), name?: pattern such as \"{measure} YTD\" (needed with expression; a template has its own), table?: target table (default each base measure's), display_folder?: string (absent: the base measure's; empty: none), format_string?: string (absent: the base measure's, or the template's own; empty: none), date_column?: 'Date'[Date] (default the key column of the one table marked as a date table), on_conflict?: refuse|skip (a name already taken), preview?: bool, force?: bool}: every new expression is validated with the DAX binder; one undo step, all or nothing. Returns {preview, created: [{table, measure, base, expression, format_string, display_folder, valid, diagnostics?}], skipped: [{measure, base, reason}], invalid, warnings?}",
         run: crate::measure_template::from_template,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -3759,8 +3998,8 @@ pub static COMMANDS: &[Command] = &[
                  the table's TMSL `refreshPolicy` (TMDL, TMSL, PBIX). Needs the RangeStart and RangeEnd \
                  Date/Time parameters (names case-sensitive), an Import table and a Power Query filter \
                  step on both; the error lists what is missing. Raises the compatibility level to 1550 \
-                 (1565 for real time). The policy applies when the service refreshes the published model; \
-                 the table keeps its partition here. One undo step",
+                 (1565 for real time). The table keeps its partitions until a refresh applies the policy: the \
+                 service's, or model.refresh {apply_refresh_policy: true}. One undo step",
         run: crate::refresh_policy::table_set_refresh_policy,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -3779,8 +4018,8 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "table.remove_refresh_policy",
         label: "Remove a table's incremental refresh policy",
-        params: "{table}: removes the table's `refreshPolicy`; partitions the service created from it are \
-                 kept. One undo step",
+        params: "{table}: removes the table's `refreshPolicy`; a table whose partitions are the policy's ranges \
+                 gets one partition again, with the query. One undo step",
         run: crate::refresh_policy::table_remove_refresh_policy,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -3822,7 +4061,8 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "partition.set",
         label: "Replace a partition's source (M or DAX) in place, keeping the table, columns, relationships and measures",
-        params: "{table, partition? (name; default: the table's only partition), expression, kind?: \
+        params: "{table, partition? (name; default: the table's only partition), expression, expected_expression? (as \
+                 measure.set), kind?: \
                  \"m\"|\"calculated\" (default: the partition's), mode?: import|directQuery|dual, force?: \
                  bool, new_name?: string, update_report?: bool, update_dax?: bool}: M is checked without \
                  running it (m.validate: syntax errors and undefined names refuse unless force; \
@@ -3916,7 +4156,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Add a shared M expression (a query or parameter that tables' queries can use)",
         params: "{name, expression, kind?: \"m\", description?, query_group?, force?}: checked like \
                  partition.set; names are unique across tables and shared expressions; gets Desktop's \
-                 PBI_ResultType annotation when the text tells the result type. Not on a PBIX with data",
+                 PBI_ResultType annotation when the text tells the result type",
         run: crate::partition::expression_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -3955,8 +4195,8 @@ pub static COMMANDS: &[Command] = &[
         id: "expression.rename",
         label: "Rename a shared M expression; the M queries that use it follow",
         params: "{name, new_name, update_m?: bool (default true)}: rewrites the references in other M \
-                 queries (`m_rewritten`; `m_not_rewritten`: queries that do not parse). Not on a PBIX \
-                 with data",
+                 queries (`m_rewritten`; `m_not_rewritten`: queries that do not parse); on a PBIX with \
+                 data, refused when a loaded table whose source bicraft cannot run uses it",
         run: crate::partition::expression_rename,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -3972,8 +4212,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "expression.remove",
         label: "Remove a shared M expression",
-        params: "{name, force?: bool}: refused while M queries use it (listed), unless force (`used_by`). \
-                 Not on a PBIX with data",
+        params: "{name, force?: bool}: refused while M queries use it (listed), unless force (`used_by`)",
         run: crate::partition::expression_remove,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -4312,7 +4551,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "env.list",
         label: "List the environment profiles of the project's profile file",
-        params: "{env_file?: string|object (as for env.apply)}: returns {env_file, count, profiles:                  [{name, description, parameters (how many it sets)}]}. Read-only",
+        params: "{env_file?: string|object (as for env.apply)}: returns {env_file, count, profiles: [{name, description, parameters (how many it sets)}]}. Read-only",
         run: |s, p| crate::envprofile::env_list(s, p),
         server: ServerPolicy::paths(&[PathParam::many("env_file")]).read_only(),
         replay: Replay::Skip,
@@ -4488,7 +4727,7 @@ pub static COMMANDS: &[Command] = &[
                  [{c, v}] (the point right-clicked, when nothing is selected in the visual)}: adds a \
                  filter card of type Include whose condition is an `In` over the first point's \
                  grouping columns, one row of values per point (docs/formats/pbir.md, \"Include and \
-                 Exclude\"); each call adds a card. The visual's point selection is cleared. Returns \
+                 Exclude\"); a second call replaces the card. The visual's point selection is cleared. Returns \
                  visual.filter's result with {points}",
         run: crate::point_filter::visual_include,
         server: ServerPolicy::ALLOWED,
@@ -4526,7 +4765,7 @@ pub static COMMANDS: &[Command] = &[
         id: "column.set",
         label: "Change or rename a column (a rename rewrites the DAX that uses it)",
         params: "{table, name, new_name?, data_type?, source_column? (data columns), expression? \
-                 (calculated columns), format_string?, display_folder?, summarize_by?, description? \
+                 (calculated columns), expected_expression? (as measure.set), format_string?, display_folder?, summarize_by?, description? \
                  (string, or null to clear), hidden?: bool, force?: bool, update_dax?: bool (default true), \
                  update_report?: bool}: a rename rewrites every DAX reference to the column \
                  (`dax_rewritten`) and returns `broken`. sort_by_column?: \"Column\"|null (same table; \
@@ -4608,7 +4847,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Add a measure",
         params: "{table, name, expression (validated as DAX against the model), format_string?, \
                  display_folder?, description?, hidden?: bool, format_string_definition?: string (dynamic \
-                 format string, validated as a scalar DAX expression), data_category?: string (as column.set:                  ImageUrl, WebUrl, Barcode…; an unknown one is kept with a warning), force?: bool}",
+                 format string, validated as a scalar DAX expression), data_category?: string (as column.set: ImageUrl, WebUrl, Barcode…; an unknown one is kept with a warning), force?: bool}",
         run: crate::model_props::measure_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -4665,7 +4904,9 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "measure.set",
         label: "Change or rename a measure (a rename rewrites the DAX that uses it)",
-        params: "{name, table? (checked when given), new_name?, expression?, format_string?, \
+        params: "{name, table? (checked when given), new_name?, expression?, expected_expression?: string (the \
+                 formula the new one was written from: refused, changing nothing, when it is another by \
+                 now), format_string?, \
                  display_folder?, description? (string, or null to clear), hidden?: bool, force?: bool, \
                  update_dax?: bool (default true), update_report?: bool}: a rename rewrites every DAX \
                  reference to the measure (`dax_rewritten`) and returns `broken`. \
@@ -4673,7 +4914,7 @@ pub static COMMANDS: &[Command] = &[
                  expression, validated) or removes it. The engine refuses a measure with both, so the \
                  static format_string is cleared, as in TOM, and removing it leaves no format string \
                  unless format_string is passed in the same call (format_string alone on a measure \
-                 with a dynamic one is refused). data_category?: string|null sets the measure's data                  category (as column.set: ImageUrl draws its text as an image in tables and matrices;                  an unknown one is kept with a warning) or clears it",
+                 with a dynamic one is refused). data_category?: string|null sets the measure's data category (as column.set: ImageUrl draws its text as an image in tables and matrices; an unknown one is kept with a warning) or clears it",
         run: crate::model_props::measure_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -4731,7 +4972,9 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "measure.move",
         label: "Move a measure to another table",
-        params: "{name, to_table, force?: bool}",
+        params: "{name, to_table, force?: bool, update_dax?: bool (default true: Table[Measure] references \
+                 follow), update_report?: bool (default false; true rewrites the visuals and filters that \
+                 use it)}",
         run: edit::measure_move,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -4783,7 +5026,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "hierarchy.set",
         label: "Change a user hierarchy: rename it or its levels, reorder or replace its levels, hide it",
-        params: "{table, name, new_name?, levels?: [column name | {name?, column}] (the new level layout, top level first; kept columns keep their level's properties), rename_levels?: {old: new}, hidden?: bool, description?: string|null, display_folder?: string|null}: a rename follows perspectives, translations and date variations (`metadata_updated`); on a PBIX, file.save rebuilds a renamed or restructured hierarchy's node table",
+        params: "{table, name, new_name?, levels?: [column name | {name?, column}] (the new level layout, top level first; kept columns keep their level's properties), rename_levels?: {old: new}, hidden?: bool, description?: string|null, display_folder?: string|null, update_report?: bool (the visuals, filters and bookmarks that name the hierarchy or a renamed level follow)}: a rename follows perspectives, translations and date variations (`metadata_updated`); on a PBIX, file.save rebuilds a renamed or restructured hierarchy's node table",
         run: crate::hierarchy_set::hierarchy_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -4799,6 +5042,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("hidden", K::Bool),
             P::opt("description", K::Text),
             P::opt("display_folder", K::Text),
+            P::flag("update_report", false),
         ],
     },
     Command {
@@ -5304,14 +5548,17 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "report.new",
         label: "Start a blank report (one empty page) for a session that has none, e.g. after model.new",
-        params: "{base_theme?: \"fluent2\"|\"none\"}: the report names Desktop's own base theme for a new report, Fluent 2; `none` leaves it out, and Desktop draws its earlier plain look under the report's own theme (docs/formats/pbip.md). Saved by project.new / file.save_as to a PBIP; fails when a report is open",
+        params: "{pages?: [display names] (default one, Page 1), base_theme?: \"fluent2\"|\"none\"}: the report names Desktop's own base theme for a new report, Fluent 2; `none` leaves it out, and Desktop draws its earlier plain look under the report's own theme (docs/formats/pbip.md). Saved by project.new / file.save_as to a PBIP; fails when a report is open",
         run: report::report_new,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::ribbon(Tab::Insert, "Pages", "New report", "page"),
         shortcut: None,
         enabled: &[Need::NoReport],
-        form: &[P::opt("base_theme", K::Enum(&["fluent2", "none"]))],
+        form: &[
+            P::opt("pages", K::List),
+            P::opt("base_theme", K::Enum(&["fluent2", "none"])),
+        ],
     },
     Command {
         id: "report.summary",
@@ -5365,7 +5612,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "report.export_pdf",
         label: "Export report pages to a PDF file (vector shapes, selectable text with embedded fonts), as Desktop's Export to PDF",
-        params: "{out?: string (the .pdf file; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), pages?: \"all\" (default: every page not hidden) | \"current\" (the active page) | \"2-4\" (a 1-based range, \"1,3-5\") | a page name, display name or 0-based index | [those] (pages named one by one are exported even when hidden), hidden?: bool (include hidden pages in \"all\" and ranges; default false), title?: string (the document title; default the file's name), scale?: number (1–4, default 2: the resolution of images and of parts placed as images), font_dirs?: [string], system_fonts?: bool (default true), ui_language?: string, format_culture?: string, as_of?: string, pdf_ua?: bool (default true: identified as PDF/UA-1 in its XMP metadata; the structure tree, with tables tagged as tables, is written either way), pdf_a?: bool (default false: identified as PDF/A-2b, with XMP metadata and an sRGB output intent), high_contrast?: bool (default false: the pages drawn with the high-contrast palette, as report.render {high_contrast} and View › High-contrast colours draw them: black page, white text, bright series colours; the report file does not change), scroll?: {visual name: number} (as report.render)}: one PDF page per report page at its size (0.75 pt per report pixel), drawn as report.render draws it; returns {path (with out), bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals: [{name, type, status}], raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: \"2b\"|null}, skipped_hidden, warnings?}. Also `bicraft-cli export-pdf`",
+        params: "{out?: string (the .pdf file; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), pages?: \"all\" (default: every page not hidden) | \"current\" (the active page) | \"2-4\" (a 1-based range, \"1,3-5\") | a page name, display name or 0-based index | [those] (pages named one by one are exported even when hidden), hidden?: bool (include hidden pages in \"all\" and ranges; default false), title?: string (the document title; default the file's name), scale?: number (1–4, default 2: the resolution of images and of parts placed as images), font_dirs?: [string], system_fonts?: bool (default true), ui_language?: string, format_culture?: string, as_of?: string, pdf_ua?: bool (default true: identified as PDF/UA-1 in its XMP metadata; the structure tree, with tables tagged as tables, is written either way), pdf_a?: bool (default false: identified as PDF/A-2b, with XMP metadata and an sRGB output intent), data_tables?: bool (default true: the structure tree gives a chart's first 100 rows as a table for screen readers, nothing drawn; never when the report does not allow exporting data), high_contrast?: bool (default false: the pages drawn with the high-contrast palette, as report.render {high_contrast} and View › High-contrast colours draw them: black page, white text, bright series colours; the report file does not change), scroll?: {visual name: number} (as report.render)}: one PDF page per report page at its size (0.75 pt per report pixel), drawn as report.render draws it; returns {path (with out), bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals: [{name, type, status, note}], raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: \"2b\"|null}, skipped_hidden, warnings?}. Also `bicraft-cli export-pdf`",
         run: |s, p| crate::export_pdf::report_export_pdf(s, p),
         server: ServerPolicy::paths(&[PathParam::one("out"), PathParam::many("font_dirs")])
             .read_only_unless(&["out"]),
@@ -5386,6 +5633,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("as_of", K::Text),
             P::flag("pdf_ua", true),
             P::flag("pdf_a", false),
+            P::flag("data_tables", true),
             P::flag("high_contrast", false),
             P::opt("scroll", K::Json),
         ],
@@ -5459,7 +5707,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.set_as_of",
         label: "Set the date and time TODAY()/NOW() and relative date filters use in the viewer and report.render",
-        params: "{as_of: string|null (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\"; null: the system clock, UTC)}: \
+        params: "{as_of: string|null (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\"; null: the clock, in local time; a server's is UTC unless it is given a zone)}: \
                  returns {as_of}; for reproducible previews; the model and report are not changed",
         run: crate::render::view_set_as_of,
         server: ServerPolicy::ALLOWED,
@@ -5503,7 +5751,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.interact",
         label: "Act on the report as a reader in the live viewer: click slicer items, select data points (cross-filtering), change page, click buttons",
-        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value, ctrl?} |                  \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [], inverted?} |                  \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a                  date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual,                  range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar                  years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure)} |                  \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page,                  visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\"}:                  Power BI Desktop's click rules (docs/view-snapshot.md, Interactions); returns {action, changed, state}.                  The snapshot shows the report under this state; the model, the report and the files are never changed",
+        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value, ctrl?} | \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [], inverted?} | \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual, range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure)} | \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page, visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\"}: Power BI Desktop's click rules (docs/view-snapshot.md, Interactions); returns {action, changed, state}. The snapshot shows the report under this state; the model, the report and the files are never changed",
         run: crate::interact::view_interact,
         server: ServerPolicy::paths(&[PathParam::delegated("report")]),
         replay: Replay::Skip,
@@ -5575,7 +5823,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.keep_drill",
         label: "Keep the reader's drill and matrix expansion in the report, as Power BI Desktop saves them",
-        params: "{page?, visual?}: writes the drill state set with view.interact (displayed levels as the \n                 projections' `active` flags, the values drilled into as `howCreated: Drill` filters, a \n                 matrix's `expansionStates`) into the report for every drilled visual, the visuals of `page`, \n                 or `visual`; their reader drill state is dropped. Returns {kept: [{page, visual}], changed}",
+        params: "{page?, visual?}: writes the drill state set with view.interact (displayed levels as the projections' `active` flags, the values drilled into as `howCreated: Drill` filters, a matrix's `expansionStates`) into the report for every drilled visual, the visuals of `page`, or `visual`; their reader drill state is dropped. Returns {kept: [{page, visual}], changed}",
         run: crate::interact::view_keep_drill,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Copy,
@@ -5590,7 +5838,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "visual.expand",
         label: "Expand or collapse a matrix's rows or columns in the report (+/-, Expand / Collapse, the header's expand and level buttons), as Power BI Desktop saves it",
-        params: "{page, visual, role?: \"Rows\"|\"Columns\" (default: the first with two or more \n                 levels), then one of path: [values, top level shown first] (one member: +/-, \n                 Selection), level: n (an entire level, 0: the top one shown), all: true (All), with \n                 collapse?: bool (default false: expand); or step: \"expand_all\" (Expand all down one \n                 level) | \"next\" (Go to the next level) | \"up\" (Drill up)}: writes the role's \n                 projections' `active` flags and the visual's `expansionStates` (Desktop's PBIR \n                 shapes), saved with the file and undoable; a reader's drill state on the visual is \n                 dropped. Returns {page, visual, changed, drill}",
+        params: "{page, visual, role?: \"Rows\"|\"Columns\" (default: the first with two or more levels), then one of path: [values, top level shown first] (one member: +/-, Selection), level: n (an entire level, 0: the top one shown), all: true (All), with collapse?: bool (default false: expand); or step: \"expand_all\" (Expand all down one level) | \"next\" (Go to the next level) | \"up\" (Drill up)}: writes the role's projections' `active` flags and the visual's `expansionStates` (Desktop's PBIR shapes), saved with the file and undoable; a reader's drill state on the visual is dropped. Returns {page, visual, changed, drill}",
         run: crate::interact::expand::visual_expand,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -5977,13 +6225,18 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "report.validate",
         label: "Validate the report: PBIR schemas, structure, data roles, report measures, and every field against the model",
-        params: "{}: returns {valid, error_count, warning_count, checked_against_model, schema_issues, \
+        params: "{values?: bool (default false)}: returns {valid, error_count, warning_count, checked_against_model, schema_issues, \
                  issues}; unknown tables, columns and measures in visuals and filters are errors; data \
                  roles are checked per built-in visual type (unknown role, measure in a column-only role, \
                  too many fields: errors; nothing to draw: warning); report-level measures' DAX is \
                  validated; visuals sticking out of their page and overlapping visible visuals are warnings; \
                  data labels inside their bars with less than 4.5:1 of contrast are a warning per series \
                  (`series`, `ratio`; `labels_not_checked`: the charts whose values could not be evaluated in time); \
+                 a visual whose values give an error, one that shows nothing although its tables have rows (its \
+                 filters keep none) and a field that filters none of the visual's values are warnings, said of \
+                 the visuals evaluated already, and of all of them with `values` (`values_not_checked`: the \
+                 others); actions, tooltip pages, pictures, themes and custom visuals the file does not hold, a \
+                 visual without a field, a sum over a text are warnings; texts under 8 pt are a warning; `next?` names the command that repairs what was found; \
                  a field projected under its queryRef and that queryRef plus a digit suffix (`Sum(T.C)`, `Sum(T.C)1`) is an error that \
                  report.repair fixes",
         run: |s, p| report::report_validate(s, p),
@@ -5992,7 +6245,7 @@ pub static COMMANDS: &[Command] = &[
         place: Place::pane("Problems pane", "Validate report", "validate"),
         shortcut: None,
         enabled: &[Need::Report],
-        form: &[],
+        form: &[P::flag("values", false)],
     },
     Command {
         id: "report.contrast",
@@ -6032,7 +6285,9 @@ pub static COMMANDS: &[Command] = &[
         params: "{page?, visual? (needs page)}: default every visual. Points every projection of a \
                  field projected under its queryRef plus a digit suffix (a query saved by an older bicraft) at its first \
                  queryRef, so the query selects the field once (legacy layouts lose the duplicate \
-                 select item on save); returns {count, fixed: [{page, visual, kind, kept, replaced}]}",
+                 select item on save), and puts the visuals of a group saved by bicraft 0.9.0 or before back \
+                 in it (with visual: that one's group); returns {count, fixed: [{page, visual, kind: \
+                 duplicate_query_ref, kept, replaced} | {page, visual (the group), kind: shifted_group, moved}]}",
         run: crate::report_repair::report_repair,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -6046,14 +6301,15 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "report.rebind",
-        label: "Re-bind every report reference to a field the model lacks to another field",
-        params: "{from: \"Table[Name]\" (a column or measure the model does not have), to: field \
-                 (a column or measure of the model)}, or two hierarchy levels as \
+        label: "Re-bind every report reference to a field (one the model lacks, or replaced) to another field",
+        params: "{from: \"Table[Name]\" (a column or measure the model does not have, or \"[Measure]\"), to: field \
+                 (a column or measure of the model), replace?: bool (default false; true: also a \
+                 `from` the model has, to show another field in its place everywhere in the report)}, or two hierarchy levels as \
                  Table[Hierarchy].[Level]: every reference of that kind (as `to`'s) \
                  in visual roles, sorts, filters, drillthrough and tooltip bindings, formatting, \
                  bookmarks and properties is pointed at `to`, with the queryRefs and selectors \
                  that name it, as a rename with update_report does; refused when `from` is in the \
-                 model, nothing refers to it, or a reference goes through a query alias shared \
+                 model without `replace`, nothing refers to it, or a reference goes through a query alias shared \
                  with other fields. Returns {from, to, kind, affected_bindings, \
                  affected_binding_count, other_references, other_reference_count, query_refs_updated?} \
                  (levels: {from, to, kind, reference_count, query_refs_updated})",
@@ -6063,7 +6319,11 @@ pub static COMMANDS: &[Command] = &[
         place: Place::palette("Re-bind field", "link"),
         shortcut: None,
         enabled: &[Need::Report, Need::Model],
-        form: &[P::req("from", K::Text), P::req("to", K::Field)],
+        form: &[
+            P::req("from", K::Text),
+            P::req("to", K::Field),
+            P::flag("replace", false),
+        ],
     },
     Command {
         id: "report.remove_reference",
@@ -6376,8 +6636,9 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "visual.add",
         label: "Add a visual to a page, optionally with fields",
-        params: "{page, visual_type (e.g. card, clusteredColumnChart, tableEx, slicer, lineChart), x, y, \
-                 width, height, z?, fields?: [{role, field}], force?: bool}: a field is \"Table[Column]\", \
+        params: "{page, visual_type (e.g. card, clusteredColumnChart, tableEx (table), pivotTable (matrix), \
+                 slicer, lineChart; everyday names such as matrix or column chart are understood), x, y, \
+                 width, height, z?, title?: string, fields?: [{role, field}], force?: bool}: a field is \"Table[Column]\", \
                  \"[Measure]\" or \"Sum(Table[Column])\" (Sum, Avg, Count, Min, Max, CountNonNull, Median, \
                  StandardDeviation, Variance), resolved against the model (unknown fields are rejected \
                  unless force); roles are the visual's data roles (Values, Category, Y, Legend, Rows...). \
@@ -6401,6 +6662,7 @@ pub static COMMANDS: &[Command] = &[
             P::req("width", K::Number),
             P::req("height", K::Number),
             P::opt("z", K::Integer),
+            P::opt("title", K::Text),
             P::opt("fields", K::List),
             P::flag("force", false),
             P::opt("key", K::Text),
@@ -7018,6 +7280,32 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "shape_map.properties",
+        label: "What the areas of a shape map's map can be matched by, before the map is added",
+        params: "{page, visual, path? | data? | builtin?, country?, level?} (the map, as shape_map.set_map \
+                 takes it; none: the custom map the visual has): writes nothing. Returns {areas, locations \
+                 (how many distinct ones the visual has; null without a location or data), properties: \
+                 [{name (what set_map's `key` takes), areas (how many have it), values (how many it takes), \
+                 samples, matched (how many of the visual's locations are one of them, ignoring case; left \
+                 out without locations)}]}",
+        run: |s, p| crate::shape_maps::map_properties(s, p),
+        // only who edits adds a map: a reader names no file of the workspace
+        server: ServerPolicy::paths(&[PathParam::one("path")]).read_only_unless(&["path"]),
+        replay: Replay::Skip,
+        place: Place::palette("Properties of a map", "image"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[
+            P::req("page", K::Name(Obj::Page)),
+            P::req("visual", K::Name(Obj::Visual)),
+            P::opt("path", K::Path),
+            P::opt("data", K::Text),
+            P::opt("builtin", K::Enum(crate::shape_maps::BUILTINS)),
+            P::opt("country", K::Text),
+            P::opt("level", K::Integer),
+        ],
+    },
+    Command {
         id: "button.add",
         label: "Insert a button or a navigator (Insert › Buttons)",
         params: "{page, kind: left_arrow|right_arrow|reset|back|information|help|qna|bookmark|blank|\
@@ -7372,15 +7660,17 @@ pub static COMMANDS: &[Command] = &[
                  cross-filters, View as) as the visual shows it. Each window is cut from the visual's whole \
                  result, evaluated once and kept between window reads, so total_rows, truncated and a table's \
                  totals are the whole result's, and visual calculations and \"Show value as\" are computed over \
-                 every row (a table of more than 100000 rows with them answers status `unsupported` past \
-                 offset 0); an offset past the last row gives no rows; with `search`, total_rows counts the \
+                 every row, up to 5000000 rows (2000000 when several columns of many values group the \
+                 visual). A larger table without them is read up to its row 1000000: a window that \
+                 reaches it says so in data.unread {from (the first row not read), why}. What is not \
+                 read otherwise answers status `unsupported` with the reason. An offset past the last \
+                 row gives no rows; with `search`, total_rows counts the \
                  rows that match and data.search echoes it. A matrix (pivotTable) counts \
                  its body rows instead (members, subtotal rows, leaves, as drawn): its data holds the rows of \
                  the window's members and of the members above its first row, its subtotal levels for them \
                  and its grand total whole, and `body` {rows (every body row), lead (rows above the window \
                  its data also gives), count (the window's body rows), depth (the deepest level shown)}; \
-                 truncated: body rows follow; a matrix without row fields or of more than 100000 data rows \
-                 answers `unsupported`. Returns {page, visual, offset, limit, data: {status, columns, rows, \
+                 truncated: body rows follow; a matrix without row fields answers `unsupported`. Returns {page, visual, offset, limit, data: {status, columns, rows, \
                  offset, total_rows, truncated, body?, ...}}",
         run: |s, p| crate::visual_rows::visual_rows(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
@@ -7768,7 +8058,8 @@ pub static COMMANDS: &[Command] = &[
                  width?, style?: solid|dashed|dotted}, display_units?: \
                  auto|none|thousands|millions|billions|trillions, precision? (0-15), font_size? (8-60), \
                  color?, invert?, type?: \"categorical\"|\"continuous\" (x), clear?: true}: x is categoryAxis, y valueAxis, y2 the secondary axis \
-                 (combo, line and area charts); null removes one setting, clear removes them all. \
+                 (combo, line and area charts); null removes one setting, clear removes them all; ticks and \
+                 label_angle are refused, Desktop has no such setting. \
                  visuals?: [names] formats those visuals' axis too, in one step. Returns {changed, \
                  changes, props}",
         run: |s, p| visual_props::on_each_visual(s, p, crate::visual_extras::visual_axis),
@@ -7981,7 +8272,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Capture the current state as a bookmark (Desktop's Add bookmark)",
         params: "{display_name, group?: a group's name or display name, data?: bool (default \
                  true), display?: bool (default true), current_page?: bool (default false), \
-                 visuals?: [names of the active page] (a bookmark of those visuals), key?: string}: \
+                 visuals?: [names of the page shown] (a bookmark of those visuals), key?: string}: \
                  writes definition/bookmarks/<name>.bookmark.json (page, hidden visuals, filters) \
                  and lists it in bookmarks.json. Returns {bookmark, display_name, group, page}",
         run: crate::bookmarks::bookmark_capture,
@@ -8223,7 +8514,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "visual.refresh",
         label: "Refresh one visual: evaluate it once on the next view, the report's other visuals staying paused",
-        params: "{page, visual}: the Refresh of a paused visual's pending-changes banner (Desktop's Optimize                  › Pause visuals): the next view evaluates that visual once; the report stays paused and its                  other visuals keep their last state. The report and the model are not changed. Returns                  {paused, page, visual, refresh}",
+        params: "{page, visual}: the Refresh of a paused visual's pending-changes banner (Desktop's Optimize › Pause visuals): the next view evaluates that visual once; the report stays paused and its other visuals keep their last state. The report and the model are not changed. Returns {paused, page, visual, refresh}",
         run: crate::optimize::refresh_visual,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Skip,
@@ -8271,7 +8562,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "report.add_apply_all_slicers",
         label: "Insert an Apply all slicers button on a page (Optimize: Apply all slicers)",
-        params: "{page, x?, y?, width?, height?}: Desktop's Optimize › Apply all slicers: an Apply all slicers                  button on the page, as button.add {kind: apply_all_slicers} inserts it (default 100 x 40,                  centred); the page's slicers' changes then wait until a reader presses it (view.interact                  button). Returns button.add's answer {page, visual, kind, action, position, warnings}",
+        params: "{page, x?, y?, width?, height?}: Desktop's Optimize › Apply all slicers: an Apply all slicers button on the page, as button.add {kind: apply_all_slicers} inserts it (default 100 x 40, centred); the page's slicers' changes then wait until a reader presses it (view.interact button). Returns button.add's answer {page, visual, kind, action, position, warnings}",
         run: crate::optimize::add_apply_all_slicers,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -8289,7 +8580,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "visual.drill_filter",
         label: "Apply a visual's drill down filters to the entire page or to the visual only",
-        params: "{page, visual, apply_to: \"page\"|\"visual\"|\"default\"}: Desktop's \"Apply drill down filters \n                 to\" (drillFilterOtherVisuals): \"page\" makes drilling into the visual filter the page's \n                 other visuals, \"visual\" keeps the drill to the visual, \"default\" removes it (Desktop then keeps the drill \n                 to the visual; the report's \"Drilling filters other visuals\" is not read). Returns {visual, changed, apply_to, \n                 filters_other_visuals}",
+        params: "{page, visual, apply_to: \"page\"|\"visual\"|\"default\"}: Desktop's \"Apply drill down filters to\" (drillFilterOtherVisuals): \"page\" makes drilling into the visual filter the page's other visuals, \"visual\" keeps the drill to the visual, \"default\" removes it (Desktop then keeps the drill to the visual; the report's \"Drilling filters other visuals\" is not read). Returns {visual, changed, apply_to, filters_other_visuals}",
         run: crate::visual_extras::visual_drill_filter,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -8700,7 +8991,7 @@ pub static COMMANDS: &[Command] = &[
                  {field, cases: [{op, value, icon}] | preset + thresholds: [low, high], else?, \
                  position?: before|after|only, align?: top|middle|bottom}} | {data_bars: {positive?, \
                  negative?, axis?, reverse?, show_bar_only?, min?, max?}} | {web_url: {field}} | null} \
-                 or {page, visual, conditional: [items like that]}: stops are \"#hex\", {color, value} or {color, value: 0-100, percent: true} (a percent of                  the lowest to highest value)",
+                 or {page, visual, conditional: [items like that]}: stops are \"#hex\", {color, value} or {color, value: 0-100, percent: true} (a percent of the lowest to highest value)",
         run: crate::visual_conditional::visual_conditional,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -8949,13 +9240,15 @@ pub static COMMANDS: &[Command] = &[
                  data comes from a PBIX's DataModel, a PBIP's bicraft data \
                  snapshot (.pbi/bicraft-data.bin, written by model.refresh, while it is newer than \
                  .pbi/cache.abf), else its .pbi/cache.abf (or the session's or the command's cache_abf, \
-                 which wins; not read when allow_cache_abf is false), then the tables' partitions (M queries, DAX literal \
-                 tables). The query is validated first. DEFINE MEASURE/VAR/TABLE/COLUMN are supported \
-                 (FUNCTION is not). Returns {results: [{columns: [{name, type}], rows: [{column: value}], \
-                 row_count, truncated}] (one per EVALUATE), data_source, elapsed_ms, detail?}: with \
+                 which wins; not read when allow_cache_abf is false), then the tables' partitions (M queries, calculated \
+                 tables computed over them). The query is validated first. DEFINE MEASURE/VAR/TABLE/COLUMN/FUNCTION are supported. \
+                 Returns {results: [{columns: [{name, type}], rows: [{column: value}], \
+                 row_count, truncated}] (one per EVALUATE), data_source, elapsed_ms, detail?, \
+                 aggregations? (the user-defined aggregation tables that answered the query, or why none did)}: with \
                  detail: true, detail is {total_ms, storage_ms (BIcraft's column-store requests), \
                  evaluation_ms (the rest of its evaluation), storage_requests, cache_hits, rows_scanned, \
-                 rows_materialized, requests: [{kind, function?, table, columns, group_by, filters, \
+                 rows_materialized, work_units (steps of its evaluator), rows_one_by_one (rows it took one \
+                 at a time), requests: [{kind, function?, table, columns, group_by, filters, \
                  rows_scanned, rows_returned, ms, cache (none, miss, hit, derived, aggregation), level, \
                  answered}], requests_dropped}, BIcraft's own timings of its own engine. Model columns are \
                  named Table[Column], others [Name]; dates are ISO text, blanks null. A function or \
@@ -9008,7 +9301,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "dax.format",
         label: "Format a DAX query or expression: one clause per line, long calls broken, comments kept",
-        params: "{query: string (a DAX query starting with DEFINE or EVALUATE, or a DAX expression),                  max_width?: int (20 to 1000, default 100), indent?: int (spaces per level, 0 to 16, default                  4), style?: query (default) | formula (the formula bar's Format DAX: BIcraft's style after the DAX formatting conventions SQLBI describes publicly: function names and keywords in upper case, `SUM ( T[C] )`, the expression after RETURN on its own line one level in)}: returns {query (the formatted text), changed}. Except the formula style's upper case, only white space changes: tokens,                  comments, texts and names stay as written, and the result is checked to hold the same                  tokens and comments. DEFINE, EVALUATE, ORDER BY and START AT start a line, each definition                  one level in; a call or {…} that does not fit, or holds VAR or a line comment, gets one                  argument per line. Idempotent: formatting the result changes nothing. Text that does not                  parse is an error; nothing is changed",
+        params: "{query: string (a DAX query starting with DEFINE or EVALUATE, or a DAX expression), max_width?: int (20 to 1000, default 100), indent?: int (spaces per level, 0 to 16, default 4), style?: query (default) | formula (the formula bar's Format DAX: BIcraft's style after the DAX formatting conventions SQLBI describes publicly: function names and keywords in upper case, `SUM ( T[C] )`, the expression after RETURN on its own line one level in)}: returns {query (the formatted text), changed}. Except the formula style's upper case, only white space changes: tokens, comments, texts and names stay as written, and the result is checked to hold the same tokens and comments. DEFINE, EVALUATE, ORDER BY and START AT start a line, each definition one level in; a call or {…} that does not fit, or holds VAR or a line comment, gets one argument per line. Idempotent: formatting the result changes nothing. Text that does not parse is an error; nothing is changed",
         run: |s, p| crate::dax_queries::dax_format(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -9095,7 +9388,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "dax.cancel",
         label: "Cancel the running DAX queries of this session",
-        params: "{}: every dax.evaluate of this session that started before this call stops at its next                  budget check and fails with \"cancelled by the client\"; returns {running} (how many were                  running). Read-only: a server runs it beside the query it stops. Nothing else is changed",
+        params: "{}: every dax.evaluate of this session that started before this call stops at its next budget check and fails with \"cancelled by the client\"; returns {running} (how many were running). Read-only: a server runs it beside the query it stops. Nothing else is changed",
         run: |s, p| crate::dax_queries::dax_cancel(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -9107,7 +9400,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "dax.queries",
         label: "The DAX query view's tabs of the open file",
-        params: "{}: returns {tabs: [{name, text}], default_tab, saved_in: project|session, dirty, generation,                  error}: what file.open read from a PBIP project's DAXQueries folder (one .dax file per tab,                  .pbi/daxQueries.json for the order and the tab shown; docs/formats/dax-queries.md), as                  dax.set_queries changed it. `saved_in` is session for a PBIX, PBIT or model.bim (the tabs                  are not written into those); `generation` changes with every file.open",
+        params: "{}: returns {tabs: [{name, text}], default_tab, saved_in: project|session, dirty, generation, error}: what file.open read from a PBIP project's DAXQueries folder (one .dax file per tab, .pbi/daxQueries.json for the order and the tab shown; docs/formats/dax-queries.md), as dax.set_queries changed it. `saved_in` is session for a PBIX, PBIT or model.bim (the tabs are not written into those); `generation` changes with every file.open",
         run: |s, p| crate::dax_queries::dax_queries(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -9119,7 +9412,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "dax.set_queries",
         label: "Set the DAX query view's tabs that the next save writes into the project",
-        params: "{tabs: [{name: string, text?: string}], default_tab?: string}: replaces the open file's DAX                  query tabs (at most 1000; each name a valid file name on Windows and Linux, unique                  ignoring case, at most 200 characters; each text at most 16 MiB). An unsaved change                  (`dirty.queries` of the snapshot), not a model edit and no undo step: file.save writes                  them into a PBIP project's DAXQueries folder (one `<name>.dax` file per tab, removing the                  files of closed tabs, and .pbi/daxQueries.json), file.save_as and project.new into the new                  project; a PBIX, PBIT or model.bim keeps them for the session. Returns {tabs, changed,                  dirty, saved_in}",
+        params: "{tabs: [{name: string, text?: string}], default_tab?: string}: replaces the open file's DAX query tabs (at most 1000; each name a valid file name on Windows and Linux, unique ignoring case, at most 200 characters; each text at most 16 MiB). An unsaved change (`dirty.queries` of the snapshot), not a model edit and no undo step: file.save writes them into a PBIP project's DAXQueries folder (one `<name>.dax` file per tab, removing the files of closed tabs, and .pbi/daxQueries.json), file.save_as and project.new into the new project; a PBIX, PBIT or model.bim keeps them for the session. Returns {tabs, changed, dirty, saved_in}",
         run: crate::dax_queries::dax_set_queries,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -9131,7 +9424,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "dax.clear_cache",
         label: "Drop what DAX queries and the viewer keep between them, keeping the open data and its decoded columns",
-        params: "{}: clears the storage engine's cache (grouped scans, lookup tables, kept tables and                  iterator results), what it computed from the rows of each column (rows per code) and                  the viewer's cached results, as Analysis Services' ClearCache leaves the data and its                  dictionaries in memory and the caches empty; the next query runs cold. Returns                  {columns, results}: the columns cleared and the results dropped",
+        params: "{}: clears the storage engine's cache (grouped scans, lookup tables, kept tables and iterator results), what it computed from the rows of each column (rows per code) and the viewer's cached results, as Analysis Services' ClearCache leaves the data and its dictionaries in memory and the caches empty; the next query runs cold. Returns {columns, results}: the columns cleared and the results dropped",
         run: crate::preview::clear_cache,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Skip,
@@ -9166,7 +9459,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Memory budget for the data DAX queries keep: set it for the session and report what is held",
         params: "{budget?: int | string | null (bytes, or text with a binary K, M, G or T suffix such as \
                  \"300M\"; 0 or \"unlimited\": no budget; null: back to the environment variable \
-                 BICRAFT_MEMORY_BUDGET, else no budget), query_budget?: int | string | null (the cap of one \
+                 BICRAFT_MEMORY_BUDGET, else half the process' memory limit), query_budget?: int | string | null (the cap of one \
                  query's formula-engine memory, same forms; null: back to BICRAFT_QUERY_BUDGET, else the memory \
                  budget)}: a query whose tables, groupings, scan states, sort keys and answer rows would exceed \
                  its cap is refused with an error naming the part and the cap (a TOPN over a large grouping, or \
@@ -9182,13 +9475,14 @@ pub static COMMANDS: &[Command] = &[
                  A budget set before file.open leaves the DataModel in the package file and decompresses it as a \
                  stream to the temporary file. Returns {budget, budget_source, counted_bytes, \
                  peak_counted_bytes, columns, column_bytes, largest_column_bytes, columns_held_elsewhere, storage_cache_bytes, \
-                 backup: {where, bytes}, spill_dir, spill_error, evictions, plain_dropped, cache_drops, refused, \
+                 backup: {where, bytes}, spill_dir, spill_error, evictions, plain_dropped, values_dropped, cache_drops, refused, \
                  lazy_columns, lazy_reads, column_reads, segment_cache: {bytes, protected_bytes, cap, segments, \
                  loads, hits, shared, evictions}, \
                  segment_load_failures, query: {cap, cap_source, last_peak_bytes, peak_bytes, refused}, limit: {limit, \
                  reserved_bytes, peak_reserved_bytes, by_class: {kept, query, background, io}, refused, evictions, \
                  running_queries, session_reserved_bytes, process_peak_bytes}}. Under the process' memory limit \
-                 (BICRAFT_MEMORY_LIMIT) there is always a budget (half of it unless set), and every large allocation \
+                 (BICRAFT_MEMORY_LIMIT, else three quarters of the memory the machine or its container gives, where \
+                 the system says it) there is always a budget (half of it unless set), and every large allocation \
                  is reserved against the limit first: what does not fit frees what sessions keep, then is refused \
                  with an error naming it; running queries share the limit fairly",
         run: |s, p| crate::preview::dax_memory(s, p),
@@ -9204,9 +9498,10 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "perf.results",
         label: "The Performance analyzer's recording: BIcraft's evaluation and render time and DAX query text of each visual evaluated",
-        params: "{}: returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, \
+        params: "{requests?: bool (default false: each event's detail gives its totals and the five \
+                 slowest storage requests; true: every request)}: returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, \
                  cause: \"refresh\"|\"view\"|\"window\" (`visual.rows`' whole result), evaluation_ms, render_ms|null, total_ms, status, reason?, rows, \
-                 query|null, query_notes}], dropped, clock: \"monotonic\", measured_by: \"BIcraft\"}. Times are \
+                 query|null, query_notes, detail? (as dax.evaluate {detail: true}, requests_omitted)}], dropped, clock: \"monotonic\", measured_by: \"BIcraft\"}. Times are \
                  BIcraft's own (its evaluator, its renderer), in milliseconds from a monotonic clock",
         run: crate::perf::perf_results,
         server: ServerPolicy::ALLOWED,
@@ -9214,7 +9509,7 @@ pub static COMMANDS: &[Command] = &[
         place: Place::ribbon(Tab::Optimize, "Performance", "Performance analyzer", "chart"),
         shortcut: None,
         enabled: &[],
-        form: &[],
+        form: &[P::flag("requests", false)],
     },
     Command {
         id: "perf.start",
@@ -9234,7 +9529,7 @@ pub static COMMANDS: &[Command] = &[
         id: "perf.refresh",
         label: "Refresh visuals: evaluate every visual of a page afresh (without the result cache), each timed and recorded",
         params: "{page?: string (name or display name; default the page shown), visual?: string (only this \
-                 visual)}: needs a recording (perf.start); the visuals are evaluated under the viewer's slicer \
+                 visual), requests?: bool (as perf.results)}: needs a recording (perf.start); the visuals are evaluated under the viewer's slicer \
                  selections and cross-filters, decoded columns staying cached; returns {page, visuals: [events \
                  as perf.results lists them]}",
         run: crate::perf::perf_refresh,
@@ -9246,6 +9541,7 @@ pub static COMMANDS: &[Command] = &[
         form: &[
             P::opt("page", K::Name(Obj::Page)),
             P::opt("visual", K::Name(Obj::Visual)),
+            P::flag("requests", false),
         ],
     },
     Command {
@@ -9308,7 +9604,7 @@ pub static COMMANDS: &[Command] = &[
                  query that reads an external source fails, as before), external_links?: bool (default false: \
                  Databricks results inline, network only to the workspace host the query names; true: large \
                  results through presigned cloud-storage links, fetched without the token), data_root?: \
-                 string, force?: bool (PBIX, default false: refused while the model has unsaved edits; true: \
+                 string (the folder file functions may read, kept for the session), force?: bool (PBIX, default false: refused while the model has unsaved edits; true: \
                  the file's saved model is refreshed and the edits stay unsaved), backup?: bool (PBIX, \
                  default false: true keeps the previous file as <name>.bak), utc_offset_minutes?: int \
                  (local time minus UTC, -1080 to 1080, default the process's local clock, as in \
@@ -9317,7 +9613,16 @@ pub static COMMANDS: &[Command] = &[
                  import table whose query, the queries and parameters it references, the refresh's \
                  options and every local file or folder it read (size and modification time) are the \
                  same as at the last refresh keeps its rows, listed in `reused`; a query that reads a \
-                 connector or the clock always runs; true: every query runs again)}. On a PBIX the new rows are \
+                 connector or the clock always runs; true: every query runs again), apply_refresh_policy?: bool \
+                 (default: a table's incremental refresh policy is applied once an earlier refresh applied it; true: \
+                 applied, as the Power BI service does: the table's partitions become the policy's periods \
+                 (2026, 2027Q1, 2027Q204, 2027Q20415), those of the refresh period are read, all or those whose \
+                 detect-changes value moved, the archive is read once and kept, periods out of it go; false: \
+                 no partition changes, all are read), effective_date?: yyyy-MM-dd (the policy's current date, \
+                 default the refresh's local date), partitions?: [names] (with one table in `tables`: \
+                 these ranges of its policy are read again whole, the others kept)}. A table read by a policy \
+                 has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, \
+                 refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry. On a PBIX the new rows are \
                  written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, \
                  partitions Ready with the refresh time): every import and calculated table, or the \
                  `tables` named plus the calculated tables and columns that read them (a table whose \
@@ -9404,6 +9709,9 @@ pub static COMMANDS: &[Command] = &[
             P::flag("backup", false),
             P::opt("utc_offset_minutes", K::Integer),
             P::flag("full", false),
+            P::opt("apply_refresh_policy", K::Bool),
+            P::opt("effective_date", K::Text),
+            P::opt("partitions", K::List),
         ],
     },
     Command {
@@ -9434,37 +9742,80 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "model.data_state",
+        label: "Kept data: when the open project's tables were read from their sources, and what makes them stale",
+        params: "{}: what the open PBIP project keeps from its last model.refresh (.pbi/bicraft-data.bin). Returns \
+                 {from: \"bicraft-data\" | \"cache.abf\" (Desktop's data is newer, or a cache_abf is set) | null, path, \
+                 read_at (ISO-8601 UTC), bytes, git: ignored | not_ignored | tracked | null (whether git would take the \
+                 file), tables: [{table, state, read_at, connectors}], stale: [table], missing: [table], connectors: the \
+                 allow_connectors a refresh needs, sources: [{kind, source}]}. state: kept | query_changed (its query, a \
+                 parameter, a source option such as a role, or its columns changed since: its rows are not shown) | \
+                 other_sign_in (its rows were read under another user name than this session's for the same source) | \
+                 not_kept (a table over a database or the web that no refresh loaded) | unknown (a file written before \
+                 0.15). A query over local files is listed once a refresh kept it. Under model roles (server mode) only \
+                 read_at. Read-only",
+        run: |s, p| crate::kept_data::model_data_state(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::palette("Kept data", "info"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[],
+    },
+    Command {
+        id: "model.forget_data",
+        label: "Remove the rows the open project keeps from its last refresh, or this user's cache of loaded tables",
+        params: "{project?: bool (default true, false with cache: true): removes the open PBIP project's \
+                 .pbi/bicraft-data.bin; its tables over a database or the web have no rows until the next \
+                 model.refresh, cache?: bool (default false): empties this user's folder of tables kept between \
+                 sessions (BICRAFT_TABLE_CACHE; refused in server mode, which keeps none)}. Desktop's .pbi/cache.abf \
+                 is never touched. Not undone by edit.undo. Returns {project?: {removed, path, bytes}, cache?: \
+                 {folder, files, bytes}}",
+        run: crate::kept_data::model_forget_data,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::palette("Remove the kept data", "delete"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[P::flag("project", true), P::flag("cache", false)],
+    },
+    Command {
         id: "edit.undo",
         label: "Undo the last edits (model and report; files written by saves stay)",
-        params: "{steps? (default 1)}: returns {undone: [{label, commands, at_ms}], can_undo, can_redo, \
-                 dirty, report_dirty}; fails when there is nothing to undo. An atomic batch is one step; \
-                 file.open and model.new clear the history",
+        params: "{steps? (default 1), anyone?: bool}: returns {undone: [{label, commands, at_ms}], can_undo, \
+                 can_redo, dirty, report_dirty}; fails when there is nothing to undo. An atomic batch is one \
+                 step; file.open and model.new clear the history. Where several editors share the session \
+                 (bicraft-cli serve), it takes back the caller's own last steps and leaves what the others \
+                 did since, or fails, changing nothing, when they changed or use the same thing; `anyone`: \
+                 the last steps whoever made them",
         run: crate::history::edit_undo,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::title_row("Undo", "undo"),
         shortcut: Some("Ctrl+Z"),
         enabled: &[Need::Undo],
-        form: &[P::opt("steps", K::Integer)],
+        form: &[P::opt("steps", K::Integer), P::opt("anyone", K::Bool)],
     },
     Command {
         id: "edit.redo",
         label: "Redo edits undone by edit.undo",
-        params: "{steps? (default 1)}: returns {redone: [...], can_undo, can_redo, dirty, report_dirty}; \
-                 any new edit clears what can be redone",
+        params: "{steps? (default 1), anyone?: bool}: returns {redone: [...], can_undo, can_redo, dirty, \
+                 report_dirty}; any new edit clears what its author can redo. The caller's own steps, or \
+                 with `anyone` those of every editor of the session, as edit.undo",
         run: crate::history::edit_redo,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::title_row("Redo", "redo"),
         shortcut: Some("Ctrl+Y"),
         enabled: &[Need::Redo],
-        form: &[P::opt("steps", K::Integer)],
+        form: &[P::opt("steps", K::Integer), P::opt("anyone", K::Bool)],
     },
     Command {
         id: "edit.history",
         label: "List the undo and redo steps",
-        params: "{}: returns {undo: [{label, commands, at_ms}] (next to undo first), redo: [...] (next \
-                 to redo first), can_undo, can_redo, bytes (estimated snapshot memory), limits: \
+        params: "{anyone?: bool}: returns {undo: [{label, commands, at_ms}] (next to undo first), redo: \
+                 [...] (next to redo first): the caller's own steps, or with `anyone` those of every \
+                 editor of the session, each with `yours`; can_undo, can_redo, bytes (estimated snapshot memory), limits: \
                  {max_steps, max_bytes}}",
         run: |s, p| crate::history::edit_history(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
@@ -9472,7 +9823,7 @@ pub static COMMANDS: &[Command] = &[
         place: Place::title_row("History", "list"),
         shortcut: None,
         enabled: &[],
-        form: &[],
+        form: &[P::opt("anyone", K::Bool)],
     },
     Command {
         id: "project.test",
@@ -9601,11 +9952,32 @@ pub static COMMANDS: &[Command] = &[
     },
 ];
 
-fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
+pub(crate) fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
+    let e = match open_file(s, params) {
+        Err(e) => e,
+        done => return done,
+    };
+    match params.get("path").and_then(Value::as_str) {
+        // a server's caller is told of no other file of its folder
+        Some(p) if s.server_config().is_none() || Path::new(p).exists() => {
+            Err(crate::file_advice::advised(Path::new(p), e))
+        }
+        _ => Err(e),
+    }
+}
+
+fn open_file(s: &mut Session, params: &Value) -> Result<Value, String> {
     allow(params, &["path", "data_root", "cache_abf"])?;
     let data_root = crate::datasrc::data_root_param(params)?.flatten();
     let cache_abf = crate::cache_abf::param(params)?.flatten();
     let mut path = PathBuf::from(str_param(params, "path")?);
+    // a save another process could not finish, and what became of it: before anything looks at the
+    // folder, which would finish it without a word
+    let mut finished = if path.is_dir() {
+        bicraft_pbip::finish_interrupted_save(&path).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
     // a Common Data Model folder or a Dataflow's definition: its description (G103)
     if path.is_dir()
         && !bicraft_pbip::locate(&path).is_ok_and(|p| p.semantic_model.is_some() || p.report.is_some())
@@ -9634,7 +10006,21 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
     // under a memory budget (`docs/beyond-ram.md`, lot 2): the DataModel stays in the file and is
     // decompressed as a stream to a temporary file, from which the model and the data are read
     let mut streamed = None;
-    let budget = s.preview.budget();
+    let spills = s.preview.spills();
+    // the file as it is before it is read: a save made meanwhile is seen as a change
+    let mut seen = None;
+    let mut _reading = None;
+    if matches!(ext.as_deref(), Some("pbix" | "pbit" | "bim")) && !path.is_dir() {
+        bicraft_env::files::remove_left(&path);
+        let kind = |path: PathBuf| match ext.as_deref() {
+            Some("bim") => Source::Bim { path },
+            _ => Source::Package {
+                path,
+                package: Package::default(),
+            },
+        };
+        seen = crate::disk::Seen::now(&kind(path.clone()));
+    }
     // an Excel workbook: its Power Pivot model, imported into a PBIX held in memory
     let mut imported = None;
     let (source, model, report) = match ext.as_deref() {
@@ -9651,23 +10037,25 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
             )
         }
         Some("pbix" | "pbit") => {
-            let mut package = match budget {
-                Some(_) => Package::open_deferring(
+            let mut package = match spills {
+                true => Package::open_deferring(
                     &path,
-                    &bicraft_opc::ReadLimits::default(),
+                    &crate::sandbox::package_limits(),
                     &[bicraft_pbix::DATA_MODEL],
                 ),
-                None => Package::open_deferring_large(
+                false => Package::open_deferring_large(
                     &path,
-                    &bicraft_opc::ReadLimits::default(),
+                    &crate::sandbox::package_limits(),
                     bicraft_pbix::DATA_MODEL,
                     crate::preview::left_in_file_from(),
                 ),
             }
             .map_err(|e| format!("{}: {e}", path.display()))?;
+            bicraft_env::timings::mark("file.open: package read");
+            crate::sandbox::check_package(&package)?;
             let spilled = match package.get(bicraft_pbix::DATA_MODEL) {
                 Some(part)
-                    if budget.is_some()
+                    if spills
                         && part.is_deferred()
                         && part.len() <= bicraft_opc::MAX_PART_BYTES
                         && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() =>
@@ -9681,7 +10069,7 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
                 }
                 // a large DataModel stays compressed, and what is read from it is decompressed
                 Some(part)
-                    if budget.is_none()
+                    if !spills
                         && part.len() <= bicraft_opc::MAX_PART_BYTES
                         && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() =>
                 {
@@ -9691,7 +10079,7 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
             };
             // left in the file but not read from there: read whole, as a smaller one
             if spilled.is_none()
-                && budget.is_none()
+                && !spills
                 && let Some(part) = package
                     .get(bicraft_pbix::DATA_MODEL)
                     .filter(|p| p.is_deferred() && p.len() <= bicraft_opc::MAX_PART_BYTES)
@@ -9704,7 +10092,8 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
             }
             let model = match spilled {
                 Some((store, sqlitedb)) => {
-                    let m = bicraft_pbix::model_from_sqlitedb(&sqlitedb).map_err(|e| e.to_string());
+                    let m = bicraft_pbix::model_from_sqlitedb(&sqlitedb, store.compatibility_level)
+                        .map_err(|e| e.to_string());
                     if m.is_ok() {
                         streamed = Some(store);
                     }
@@ -9718,20 +10107,36 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
                     })
                     .map_err(|e| e.to_string()),
             };
+            bicraft_env::timings::mark("file.open: model read");
             let report = crate::turn::read_package(&package)
                 .map(Some)
                 .map_err(|e| e.to_string());
             (Source::Package { path, package }, model, report)
         }
         Some("bim") => {
+            crate::sandbox::check_bim(&path)?;
             let model = bicraft_pbip::read_bim(&path).map_err(|e| e.to_string())?;
             (Source::Bim { path }, Ok(model), Ok(None))
         }
         _ if path.is_dir() || ext.as_deref() == Some("pbip") => {
+            finished = match finished {
+                None => bicraft_pbip::finish_interrupted_save(&path).map_err(|e| e.to_string())?,
+                done => done,
+            };
             let project = bicraft_pbip::locate(&path).map_err(|e| e.to_string())?;
             if let Some(server) = s.server_config() {
                 server.check_project(&project)?;
             }
+            // what a refresh that was stopped left next to the data it was replacing
+            if let Some(dir) = &project.semantic_model {
+                let _ = bicraft_env::files::remove_left(&dir.join(".pbi").join(crate::SNAPSHOT_FILE));
+            }
+            // no save of another process in the middle of the reading
+            _reading = bicraft_env::files::lock_shared(&project.root, bicraft_env::files::WAIT).ok();
+            seen = crate::disk::Seen::now(&Source::Project {
+                path: path.clone(),
+                project: project.clone(),
+            });
             let model = bicraft_pbip::read_model(&project).map_err(|e| e.to_string());
             let report = crate::turn::read_project(&project)
                 .map(Some)
@@ -9740,11 +10145,12 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
         }
         _ => {
             return Err(format!(
-                "{}: expected a .pbix, .pbit, .pbip, model.bim, project folder, or an Excel workbook (.xlsx, .xlsm) \n                 with a Power Pivot data model (or .vpax, .pbids, .pq, .m, .pqt, model.json)",
+                "{}: expected a .pbix, .pbit, .pbip, model.bim, project folder, or an Excel workbook (.xlsx, .xlsm) with a Power Pivot data model (or .vpax, .pbids, .pq, .m, .pqt, model.json)",
                 path.display()
             ));
         }
     };
+    drop(_reading);
     bicraft_env::timings::mark("file.open: model and report read");
     if cache_abf.is_some() {
         crate::cache_abf::require_project(Some(&source))?;
@@ -9785,9 +10191,15 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
     s.data_root = data_root;
     s.cache_abf = cache_abf;
     s.vpax_statistics = None;
-    s.import_notes = None;
+    s.disk = seen;
+    s.import_notes = crate::disk::shown_note(s, finished.as_ref());
+    crate::disk::note_tabs(s);
     crate::interact::cross::remember(s);
     let mut out = file_inspect(s, &Value::Null)?;
+    let warnings = crate::disk::opened_with(s, finished.as_ref());
+    if let Some(o) = out.as_object_mut().filter(|_| !warnings.is_empty()) {
+        o.insert("warnings".into(), json!(warnings));
+    }
     // a template with parameters: Desktop asks for their values before it loads the data
     if ext.as_deref() == Some("pbit")
         && s.model.is_some()
@@ -9916,6 +10328,7 @@ pub(crate) fn file_inspect(s: &Session, p: &Value) -> Result<Value, String> {
         "report_error": s.report_error,
         "dirty": dirty,
         "report_dirty": s.report_dirty,
+        "changed_on_disk": crate::disk::changed(s.disk.as_ref(), source),
         "data_root": s.data_root.as_ref().map(|r| r.display().to_string()),
         "cache_abf": s.cache_abf.as_ref().map(|p| p.display().to_string()),
         "live_connection": thin_package(Some(source)).flatten(),
@@ -9930,8 +10343,23 @@ pub(crate) fn model(s: &Session) -> Result<&bicraft_model::SemanticModel, String
 }
 
 pub(crate) fn model_summary(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &[])?;
+    allow(p, &["expressions"])?;
+    let expressions = crate::params::opt_bool(p, "expressions")?.unwrap_or(false);
     let m = model(s)?;
+    let column = |c: &bicraft_model::Column| {
+        let mut v = json!({"name": c.name, "data_type": c.data_type, "calculated": c.expression.is_some()});
+        if expressions && let Some(e) = &c.expression {
+            v["expression"] = json!(e);
+        }
+        v
+    };
+    let measure = |x: &bicraft_model::Measure| {
+        if expressions {
+            json!({"name": x.name, "expression": x.expression})
+        } else {
+            json!(x.name)
+        }
+    };
     Ok(json!({
         "name": m.name,
         "compatibility_level": m.compatibility_level,
@@ -9939,8 +10367,8 @@ pub(crate) fn model_summary(s: &Session, p: &Value) -> Result<Value, String> {
         "tables": m.tables.iter().map(|t| json!({
             "name": t.name,
             "hidden": t.is_hidden,
-            "columns": t.columns.iter().filter(|c| !c.is_row_number()).map(|c| json!({"name": c.name, "data_type": c.data_type, "calculated": c.expression.is_some()})).collect::<Vec<_>>(),
-            "measures": t.measures.iter().map(|x| &x.name).collect::<Vec<_>>(),
+            "columns": t.columns.iter().filter(|c| !c.is_row_number()).map(column).collect::<Vec<_>>(),
+            "measures": t.measures.iter().map(measure).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "relationships": m.relationships,
         "roles": m.roles.iter().map(|r| json!({
@@ -9964,7 +10392,7 @@ pub(crate) fn dax_validate(s: &Session, params: &Value) -> Result<Value, String>
         Some("calculated_table") => ExprKind::CalculatedTable,
         Some(other) => {
             return Err(format!(
-                "unknown kind {other:?}: measure, calculated_column or calculated_table"
+                "unknown kind `{other}`: measure, calculated_column or calculated_table"
             ));
         }
     };
@@ -10071,6 +10499,61 @@ pub(crate) fn dax_objects(m: &bicraft_model::SemanticModel) -> Vec<DaxObject<'_>
                 },
             });
         }
+        // what a measure or a table holds beside its own expression
+        let own = |x: &'_ bicraft_model::Measure| ObjectRef::Measure {
+            table: t.name.clone(),
+            name: x.name.clone(),
+        };
+        for x in &t.measures {
+            let at = |path: &str| {
+                x.extra
+                    .get(path.split('/').next()?)?
+                    .pointer(path.get(path.find('/')?..)?)?
+                    .as_str()
+            };
+            for (label, kind, path) in [
+                (
+                    "measure format string",
+                    ExprKind::Measure,
+                    "formatStringDefinition/expression",
+                ),
+                (
+                    "detail rows",
+                    ExprKind::CalculatedTable,
+                    "detailRowsDefinition/expression",
+                ),
+                ("KPI target", ExprKind::Measure, "kpi/targetExpression"),
+                ("KPI status", ExprKind::Measure, "kpi/statusExpression"),
+                ("KPI trend", ExprKind::Measure, "kpi/trendExpression"),
+            ] {
+                if let Some(expression) = at(path) {
+                    out.push(DaxObject {
+                        label,
+                        kind,
+                        table: &t.name,
+                        name: &x.name,
+                        expression,
+                        home: Some(&t.name),
+                        id: own(x),
+                    });
+                }
+            }
+        }
+        if let Some(expression) = t
+            .extra
+            .get("defaultDetailRowsDefinition")
+            .and_then(|d| d.get("expression")?.as_str())
+        {
+            out.push(DaxObject {
+                label: "detail rows",
+                kind: ExprKind::CalculatedTable,
+                table: &t.name,
+                name: &t.name,
+                expression,
+                home: Some(&t.name),
+                id: ObjectRef::Table { name: t.name.clone() },
+            });
+        }
         for c in &t.columns {
             let Some(expression) = c.expression.as_deref() else {
                 continue;
@@ -10171,6 +10654,8 @@ pub(crate) fn model_validation(s: &Session) -> Result<Value, String> {
     let mut results = Vec::new();
     let mut invalid = 0usize;
     let mut checked = 0usize;
+    // some DAX names an object the model lacks
+    let mut unknown = false;
     // One name index and type cache for the whole pass (linear in the model, gap G5).
     let mut validator = Validator::new(m);
     for o in dax_objects(m) {
@@ -10185,6 +10670,7 @@ pub(crate) fn model_validation(s: &Session) -> Result<Value, String> {
         if !valid {
             invalid += 1;
         }
+        unknown |= diagnostics.iter().any(|d| d.code.starts_with("unknown-"));
         if !diagnostics.is_empty() {
             let mut entry = json!({"table": o.table, "kind": o.label, "name": o.name, "valid": valid,
                 "diagnostics": diagnostics, "result_type": v.result_type});
@@ -10219,10 +10705,14 @@ pub(crate) fn model_validation(s: &Session) -> Result<Value, String> {
     }
     let (m_checked, m_invalid, m_results) = crate::mquery::model_m_validation(m);
     let relationships = crate::relationship_set::relationship_problems(m);
+    let references = crate::model_structure::problems(m);
+    let broken = references
+        .iter()
+        .any(|p| p.get("severity") == Some(&json!("error")));
     let format_strings = minute_format_warnings(s.report.as_ref());
-    Ok(json!({
+    let mut out = json!({
         "format_strings": format_strings,
-        "valid": invalid == 0 && m_invalid == 0 && relationships.is_empty(),
+        "valid": invalid == 0 && m_invalid == 0 && relationships.is_empty() && !broken,
         "relationships": {
             "valid": relationships.is_empty(),
             "checked_count": m.relationships.len(),
@@ -10230,6 +10720,7 @@ pub(crate) fn model_validation(s: &Session) -> Result<Value, String> {
         },
         "invalid_count": invalid,
         "checked_count": checked,
+        "references": {"valid": !broken, "invalid": references},
         "objects_with_diagnostics": results,
         "cycles": cycles,
         "m": {
@@ -10238,7 +10729,17 @@ pub(crate) fn model_validation(s: &Session) -> Result<Value, String> {
             "invalid_count": m_invalid,
             "objects_with_diagnostics": m_results,
         },
-    }))
+    });
+    if let Some(o) = out.as_object_mut() {
+        let warnings = crate::repair_hints::model_warnings(m);
+        if !warnings.is_empty() {
+            o.insert("warnings".into(), json!(warnings));
+        }
+        if unknown {
+            o.insert("next".into(), json!(crate::repair_hints::MISSING_NAMES));
+        }
+    }
+    Ok(out)
 }
 
 /// The visuals' own date formats for a field (`queryState.<role>.projections[].format`, the

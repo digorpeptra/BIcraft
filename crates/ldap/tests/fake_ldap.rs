@@ -118,7 +118,13 @@ fn no_password_is_sent_without_tls() {
     assert_eq!(e.kind, ConnectErrorKind::Unsupported);
     assert!(e.message.contains("plain LDAP"), "{}", e.message);
     c.unbind();
-    std::thread::sleep(Duration::from_millis(200));
+    // the unbind has no answer, and nothing can follow it
+    for _ in 0..3000 {
+        if requests(&l).iter().any(|r| r.ends_with("unbind")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // the server saw the unbind and nothing else: no bind went out
     assert_eq!(requests(&l), ["plain: unbind"]);
 }

@@ -19,7 +19,6 @@
 use std::sync::{Arc, Mutex};
 
 use bicraft_data::connect::Arg;
-use bicraft_data::{Limits, SourceOptions};
 use bicraft_resourcegraph::cost::{self, CostManagementConnector};
 use bicraft_resourcegraph::{ResourceGraphConnector, Settings, Token};
 use serde_json::{Value, json};
@@ -180,13 +179,7 @@ pub(crate) fn navigate(s: &Session, p: &Value) -> Result<Value, String> {
         groups,
         !truncated,
     );
-    let (connectors, _) = crate::refresh::connectors(s, &["resourcegraph".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "resourcegraph")?;
     let (item, columns) = bicraft_data::m::navigate::resource_graph(&source, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     Ok(json!({

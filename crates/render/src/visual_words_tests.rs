@@ -10,6 +10,18 @@ fn placeholders(s: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// No file gives a phrase twice: the reader keeps the last one without a word, and a merge of two
+/// branches that add the same phrase leaves both.
+#[test]
+fn no_phrase_is_written_twice() {
+    for (l, _, text) in LANGS {
+        let mut seen = BTreeSet::new();
+        for key in text.lines().filter_map(|x| x.trim().split_once("\": ")) {
+            assert!(seen.insert(key.0), "{l}: {}", key.0);
+        }
+    }
+}
+
 /// Every phrase is in every language, none empty, and keeps its placeholders and the spaces at
 /// its ends.
 #[test]

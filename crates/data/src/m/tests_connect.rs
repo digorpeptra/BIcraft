@@ -449,7 +449,7 @@ impl Source for FakeSource {
                 tables: self.tables.clone(),
                 log: Arc::clone(&self.log),
                 fail_with: self.fail_with,
-                by_column: false,
+                by_column: self.by_column,
             },
             table: vec![path[0].clone(), "sales".into(), query.query.clone()],
             fold: query.fold,
@@ -465,6 +465,13 @@ struct FakeNative {
 }
 
 impl FakeNative {
+    fn asked(&self, q: &RemoteQuery) -> RemoteQuery {
+        assert!(
+            self.fold || NativeQuery::plain(q),
+            "folded into a native query that does not fold"
+        );
+        self.on_table(q)
+    }
     fn on_table(&self, q: &RemoteQuery) -> RemoteQuery {
         assert!(q.table.is_empty(), "a native query's root is its only table");
         RemoteQuery {
@@ -486,12 +493,26 @@ impl Source for FakeNative {
         self.inner.columns(&self.table.clone())
     }
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
-        assert!(
-            self.fold || NativeQuery::plain(q),
-            "folded into a native query that does not fold"
-        );
-        let q = self.on_table(q);
+        let q = self.asked(q);
         self.inner.fetch(&q, max_rows)
+    }
+    fn fetch_chunked(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let q = self.asked(q);
+        self.inner.fetch_chunked(&q, max_rows, chunk)
+    }
+    fn fetch_columns(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        out: &mut crate::connect::ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        let q = self.asked(q);
+        self.inner.fetch_columns(&q, max_rows, out)
     }
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let q = self.on_table(q);
@@ -1167,8 +1188,7 @@ fn diagnose_keeps_the_source_requests() {
     assert_eq!(d.result.unwrap().columns()[0].values.len(), 1);
 }
 
-/// `table`'s rows as sorted text, numbers compared by value (a folded aggregate has the source's
-/// type, the local one none; groups come in the source's order).
+/// `table`'s rows as sorted text, numbers compared by value (groups come in the source's order).
 fn rows_by_value(t: &TableData) -> Vec<Vec<String>> {
     let cols = t.columns();
     let n = t.row_count();
@@ -1198,14 +1218,22 @@ fn groupings_fold_with_m_semantics() {
         // no row at all for no rows, without keys as with them
         "Table.Group(Table.SelectRows($T, each [id] > 9), {}, {{\"n\", each Table.RowCount(_)}})",
         "Table.Group($T, {\"day\"}, {{\"first\", each List.Min([day])}})",
+        "Table.Group($T, {\"day\"}, {{\"s\", each List.Sum([amount])}, {\"t\", each List.Sum([id])}})",
     ];
     for g in cases {
         let (folded, local, queries) = both(g);
         assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{g}");
-        let names = |t: &TableData| t.columns().iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&folded), names(&local), "{g}");
+        // M gives the aggregates no type: the load types them by their values, not as the source
+        let types = |t: &TableData| {
+            let of = shape(t).into_iter();
+            of.map(|(name, ty, kind, _)| (name, ty, kind)).collect::<Vec<_>>()
+        };
+        assert_eq!(types(&folded), types(&local), "{g}");
         assert_eq!(queries.len(), 1, "{g}");
-        assert!(queries[0].group.is_some(), "{g}: not folded");
+        assert!(
+            queries[0].group.is_some() && queries[0].wide_sums,
+            "{g}: {queries:?}"
+        );
     }
     let (_, _, q) =
         both("Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([id])}})");
@@ -1230,13 +1258,17 @@ fn groupings_fold_with_m_semantics() {
 #[test]
 fn groupings_that_do_not_fold_run_locally() {
     let cases = [
-        // a key of a non-binary collation, a datetime key, an average, a typed aggregate, a
-        // local grouping, a comparer, a function of the query's own, a limit before it
+        // a key of a non-binary collation, a datetime key, an average, a local grouping, a
+        // comparer, a function of the query's own, a limit before it
         "Table.Group($T, {\"label\"}, {{\"n\", each Table.RowCount(_)}})",
         "Table.Group($T, {\"at\"}, {{\"n\", each Table.RowCount(_)}})",
         "Table.Group($T, {\"paid\"}, {{\"a\", each List.Average([id])}})",
-        "Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_), Int64.Type}})",
         "Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}}, GroupKind.Local)",
+        // a type that holds no fraction, or rounds it, on a sum whose last digits are the source's, types of another kind
+        "Table.TransformColumns(Table.Group($T, {\"paid\"}, {{\"s\", each List.Sum([ratio]), Int64.Type}}), {\"s\", Text.From})",
+        "Table.Group($T, {\"paid\"}, {{\"s\", each List.Sum([amount]), Currency.Type}})",
+        "Table.Group($T, {\"paid\"}, {{\"d\", each List.Min([day]), type datetime}})",
+        "Table.TransformColumns(Table.Group($T, {\"paid\"}, {{\"a\", each _, type table}}), {\"a\", Table.RowCount})",
         "Table.Group($T, {\"status\"}, {{\"n\", each Table.RowCount(_)}}, GroupKind.Global, Comparer.OrdinalIgnoreCase)",
         "let F = (l) => 0 in Table.Group($T, {\"paid\"}, {{\"s\", each F([id])}})",
         "Table.Group(Table.FirstN($T, 2), {\"paid\"}, {{\"n\", each Table.RowCount(_)}})",
@@ -1246,6 +1278,45 @@ fn groupings_that_do_not_fold_run_locally() {
         let local = rows_by_value(&local);
         assert_eq!(rows_by_value(&folded), local, "{g}");
         assert!(queries.iter().all(|q| q.group.is_none()), "{g}");
+    }
+}
+
+/// G613: the type Power Query's Group By window writes beside each aggregate keeps the grouping at
+/// the source, and is the type of its column, in M and as a model loads it.
+#[test]
+fn typed_groupings_fold_and_keep_their_types() {
+    let cases = [
+        "{{\"n\", each Table.RowCount(_), Int64.Type}, {\"s\", each List.Sum([id]), type nullable number}}",
+        "{{\"n\", each Table.RowCount(_), type number}, {\"s\", each List.Sum([id]), Int64.Type}}",
+        "{{\"s\", each List.Sum([ratio]), type nullable number}, {\"n\", each List.NonNullCount([ratio])}}",
+        "{{\"s\", each List.Sum([id]), Currency.Type}, {\"t\", each List.Sum([amount]), Percentage.Type}}",
+        "{{\"lo\", each List.Min([day]), type nullable date}, {\"hi\", each List.Max([day]), type date}}",
+        // the values of the rows themselves, which a load rounds alike
+        "{{\"lo\", each List.Min([ratio]), Currency.Type}, {\"hi\", each List.Max([amount]), Currency.Type}}",
+        "{{\"n\", each Table.RowCount(_), type any}, {\"m\", each Table.RowCount(_), null}}",
+    ];
+    for aggregates in cases {
+        for keys in ["{\"paid\"}", "{}"] {
+            let g = format!("Table.Group($T, {keys}, {aggregates})");
+            let (folded, local, queries) = both(&g);
+            assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{g}");
+            let types = |t: &TableData| {
+                let of = shape(t).into_iter();
+                of.map(|(name, ty, kind, _)| (name, ty, kind)).collect::<Vec<_>>()
+            };
+            assert_eq!(types(&folded), types(&local), "{g}");
+            assert_eq!(queries.len(), 1, "{g}");
+            assert!(queries[0].group.is_some(), "{g}: {queries:?}");
+            // as the steps after it see them: the types' names, the values not converted
+            let seen = format!(
+                "let G = {g}, S = Table.Schema(G) in Table.FromColumns({{List.Transform(Table.ToRows(\
+                 Table.SelectColumns(S, {{\"Name\", \"TypeName\", \"IsNullable\"}})), each Text.Combine(\
+                 List.Transform(_, Text.From), \"|\"))}})"
+            );
+            let (folded, local, queries) = both(&seen);
+            assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{g}");
+            assert!(queries.iter().all(|q| q.group.is_some()), "{g}: {queries:?}");
+        }
     }
 }
 
@@ -1259,6 +1330,14 @@ fn sort_rows(rows: &mut [Vec<RemoteValue>], columns: &[RemoteColumn], sort: &[cr
                 (RemoteValue::Null, RemoteValue::Null) => std::cmp::Ordering::Equal,
                 (RemoteValue::Null, _) => std::cmp::Ordering::Less,
                 (_, RemoteValue::Null) => std::cmp::Ordering::Greater,
+                (
+                    RemoteValue::Date { year, month, day },
+                    RemoteValue::Date {
+                        year: y,
+                        month: m,
+                        day: d,
+                    },
+                ) => (year, month, day).cmp(&(y, m, d)),
                 (a, b) => number(a).partial_cmp(&number(b)).unwrap(),
             };
             let o = if k.descending { o.reverse() } else { o };
@@ -1736,6 +1815,26 @@ fn combined_tables_of_one_connection_fold_into_a_union_all() {
     }
 }
 
+/// A union sorted by a column a later step takes away: the branches still give it to the sort.
+#[test]
+fn a_union_sorted_by_a_column_removed_after_keeps_it_for_the_sort() {
+    for after in [
+        "Table.SelectColumns(Table.Sort(Combined, {{\"amount\", Order.Descending}, {\"id\", Order.Ascending}}), {\"id\", \"status\"})",
+        "Table.SelectColumns(Table.RemoveColumns(Table.Sort(Combined, {{\"day\", Order.Descending}, {\"id\", Order.Descending}}), {\"day\"}), {\"id\"})",
+    ] {
+        let (opts, log) = fake(None);
+        let folded = load_m_with(&combined(SAME, PARTS, after, false), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        let local = load_m_with(&combined(SAME, PARTS, after, true), &opts).unwrap();
+        assert_eq!(folded, local, "{after}");
+        assert_eq!(queries.len(), 1, "{after}: {queries:?}");
+        let q = &queries[0];
+        assert_eq!(q.sort.len(), 2, "{after}: {q:?}");
+        let sorted = |b: &crate::connect::Branch| q.sort.iter().all(|k| b.columns.contains(&k.column));
+        assert!(q.union.iter().all(sorted), "{after}: {q:?}");
+    }
+}
+
 #[test]
 fn combines_that_do_not_fold_run_locally() {
     let other = "\"host2\", \"/sql/1.0/warehouses/abc\", [Catalog = null, Implementation = \"2.0\"]";
@@ -2008,6 +2107,7 @@ fn random_table(seed: u64, typed_only: bool) -> FakeTable {
         RemoteType::DateTime,
         RemoteType::Time,
         RemoteType::Any,
+        RemoteType::Binary,
     ];
     let width = 1 + (next() % 6) as usize;
     let rows = (next() % 12) as usize;
@@ -2089,6 +2189,7 @@ fn random_table(seed: u64, typed_only: bool) -> FakeTable {
                         day,
                         millis: [0, 1, 86_399_999, 86_400_000][(next() % 4) as usize],
                     },
+                    RemoteType::Binary => R::Binary(vec![next() as u8; 3]),
                     _ => R::Time {
                         millis: (next() % 90_000_000) as u32,
                     },
@@ -2364,6 +2465,135 @@ fn a_binary_column_is_left_out_of_a_load() {
                 r.is_err_and(|e| e.to_string().contains("unresolved column")),
                 "{columns}"
             );
+        }
+    }
+}
+
+/// A column of no type keeps its chunks until its last value has given it one, and a binary column
+/// beside it is dropped from each of them: whatever the kinds of its values and wherever they come,
+/// with blanks and error values, the chunks are the evaluator's table, its error counts and the name
+/// left out, and a model that declares the binary column gets blanks of the same length.
+#[test]
+fn a_column_of_no_type_beside_a_binary_one_is_the_evaluators() {
+    use RemoteValue as R;
+    let at = |millis| R::DateTime {
+        year: 2024,
+        month: 2,
+        day: 29,
+        millis,
+    };
+    let notes: [(Vec<RemoteValue>, DataType); 6] = [
+        (
+            vec![R::Null, R::Null, R::Null, R::Int(7), R::Double(2.5)],
+            DataType::Double,
+        ),
+        (vec![R::Null; 5], DataType::String),
+        (
+            vec![at(1), R::Null, date(2024, 1, 31), R::Null, at(86_399_999)],
+            DataType::DateTime,
+        ),
+        (
+            vec![R::Int(1), R::Int(2), R::Null, R::Text("a".into()), R::Int(3)],
+            DataType::String,
+        ),
+        // no number: an error value, a blank of the load
+        (
+            vec![
+                R::Int(1),
+                R::Decimal("x".into()),
+                R::Null,
+                R::Decimal("y".into()),
+                R::Int(3),
+            ],
+            DataType::Int64,
+        ),
+        (
+            vec![R::Logical(true), R::Null, R::Null, R::Null, R::Logical(false)],
+            DataType::Boolean,
+        ),
+    ];
+    let columns = ["id", "raw", "note"].map(|n| bicraft_model::Column {
+        name: n.into(),
+        data_type: match n {
+            "id" => DataType::Int64,
+            "raw" => DataType::Binary,
+            _ => DataType::String,
+        },
+        ..Default::default()
+    });
+    // the source is not asked for the column, or sends it all the same
+    let plain = template("files", "Result = TableSource");
+    let sent = native("Result = Value.NativeQuery(Db, \"files\")");
+    for (note, ty) in notes {
+        let table = FakeTable {
+            name: "files",
+            columns: vec![
+                col("raw", RemoteType::Binary),
+                col("note", RemoteType::Any),
+                col("id", RemoteType::Int64),
+            ],
+            rows: (1i64..)
+                .zip(note)
+                .map(|(i, v)| vec![R::Binary(vec![0; 4]), v, R::Int(i)])
+                .collect(),
+            ..codes()
+        };
+        for (connectors, m) in [
+            (fake_with(table.clone()), &plain),
+            (fake_by_column(table.clone()), &plain),
+            (fake_with(table.clone()), &sent),
+            (fake_by_column(table.clone()), &sent),
+        ] {
+            let opts = SourceOptions {
+                connectors,
+                ..fake(None).0
+            };
+            let whole = evaluate_with(m, &opts, false).unwrap();
+            assert_eq!(whole.columns()[0].data_type, ty, "{m}");
+            let (_, errors) = load_m_counting_errors(m, &opts).unwrap();
+            let mut chunks = 0;
+            let mut got: Vec<Vec<CellValue>> = vec![Vec::new(); 2];
+            let mut blanks = 0;
+            let mut sink = |c: crate::Chunk| -> Result<(), Error> {
+                chunks += 1;
+                let held = crate::conform_chunk(c.clone(), &columns).unwrap().into_table()?;
+                blanks += held
+                    .column("raw")
+                    .unwrap()
+                    .values
+                    .iter()
+                    .filter(|v| **v == Null)
+                    .count();
+                let t = c.into_table()?;
+                assert_eq!(t.left_out(), ["raw"], "{m}");
+                for (all, c) in got.iter_mut().zip(t.columns()) {
+                    all.extend(c.values.iter().cloned());
+                }
+                Ok(())
+            };
+            match load_m_chunks(m, &opts, &mut sink).unwrap() {
+                Chunked::Streamed { columns, rows } => {
+                    assert_eq!((columns.left_out(), rows), (&["raw".to_string()][..], 5), "{m}");
+                    assert_eq!(columns, super::without_rows(&whole).unwrap(), "{m}");
+                }
+                Chunked::Whole(_) => panic!("not streamed: {m}"),
+            }
+            assert_eq!((chunks, blanks), (3, 5), "{m}");
+            let want: Vec<Vec<CellValue>> = whole.columns().iter().map(|c| c.values.clone()).collect();
+            assert_eq!(got, want, "{m}");
+            let t = load_m_with(m, &opts).unwrap();
+            assert_eq!(
+                (shape(&t), t.left_out()),
+                (shape(&whole), whole.left_out()),
+                "{m}"
+            );
+            let mut counted = vec![0; 2];
+            let mut sink = |_: TableData, e: &[usize], _: bool| -> Result<(), Error> {
+                counted.iter_mut().zip(e).for_each(|(a, b)| *a += b);
+                Ok(())
+            };
+            load_m_streamed_counting(m, &opts, &mut sink).unwrap();
+            assert_eq!(counted, errors, "{m}");
         }
     }
 }

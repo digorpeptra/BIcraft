@@ -87,14 +87,15 @@ fn too_large() -> ConnectError {
 impl Client {
     /// A client of the org behind `login` (already checked by [`crate::login_url`]).
     pub(crate) fn new(provider: TokenProvider, login: &str, api_version: &str, settings: &Settings) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_connect(Some(settings.connect_timeout))
-            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = bicraft_data::reach::http_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .proxy(None)
+                .timeout_connect(Some(settings.connect_timeout))
+                .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+                .build(),
+        );
         Self {
             agent,
             login: login.to_string(),

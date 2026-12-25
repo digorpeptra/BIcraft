@@ -1300,14 +1300,12 @@ fn column_of<'a>(
     table: &str,
     column: &str,
 ) -> Result<(&'a bicraft_model::Table, &'a bicraft_model::Column), String> {
-    let t = m
-        .table(table)
-        .ok_or_else(|| format!("no table named `{table}`"))?;
+    let t = m.table(table).ok_or_else(|| crate::not_found::table(m, table))?;
     let c = t
         .columns
         .iter()
         .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
-        .ok_or_else(|| format!("no column `{column}` in table `{}`", t.name))?;
+        .ok_or_else(|| crate::not_found::column(t, column))?;
     Ok((t, c))
 }
 

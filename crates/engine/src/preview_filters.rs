@@ -23,7 +23,7 @@ use bicraft_report::{Page, Report, Visual};
 use serde_json::Value;
 
 use super::whole;
-use crate::visual_props::{Lit, parse_lit};
+use crate::visual_props::{Lit, only_key, parse_lit};
 
 /// Most filter conditions applied to one visual.
 const MAX_ITEMS: usize = 200;
@@ -166,22 +166,22 @@ pub(crate) fn is_slicer(v: &Visual) -> bool {
 
 /// The selection a slicer stores: `objects.general[*].properties.filter.filter`.
 pub(crate) fn slicer_filter(v: &Visual) -> Option<&Value> {
-    v.visual_extra
-        .get("objects")?
-        .get("general")?
-        .as_array()?
-        .iter()
-        .find_map(|e| e.get("properties")?.get("filter")?.get("filter"))
+    general_filter(v, "filter")
 }
 
 /// The search a slicer keeps for its own items: `objects.general[*].properties.selfFilter.filter`.
 pub(crate) fn slicer_self_filter(v: &Visual) -> Option<&Value> {
+    general_filter(v, "selfFilter")
+}
+
+/// The filter of the first entry of `objects.general` that holds one in `prop`.
+fn general_filter<'a>(v: &'a Visual, prop: &str) -> Option<&'a Value> {
     v.visual_extra
         .get("objects")?
         .get("general")?
         .as_array()?
         .iter()
-        .find_map(|e| e.get("properties")?.get("selfFilter")?.get("filter"))
+        .find_map(|e| e.get("properties")?.get(prop)?.get("filter"))
 }
 
 /// A number of a result or of a command as a condition's literal.
@@ -208,12 +208,13 @@ const MAX_SELECTED: usize = 1000;
 
 /// A slicer's selection for the viewer: `{selected: [values]}` (`inverted: true` when they are
 /// the excluded values), `{range: {from?, to?}}` or `{search, match}` (a text search), plus the
-/// slicer's own search (`selfFilter`) as `{search, match}`; `None` when nothing is selected or the
+/// slicer's own search (`selfFilter`) as `{search, match}`; a relative condition is the days it covers
+/// from `today`; `None` when nothing is selected or the
 /// selection has another shape.
-pub(crate) fn selection_json(v: &Visual) -> Option<Value> {
-    let mut out = slicer_filter(v).and_then(condition_json);
+pub(crate) fn selection_json(v: &Visual, today: f64) -> Option<Value> {
+    let mut out = slicer_filter(v).and_then(|f| condition_json(f, today));
     if let Some(search) = slicer_self_filter(v)
-        .and_then(condition_json)
+        .and_then(|f| condition_json(f, today))
         .filter(|s| s.get("search").is_some())
     {
         let o = out.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -227,9 +228,9 @@ pub(crate) fn selection_json(v: &Visual) -> Option<Value> {
 }
 
 /// One slicer filter as viewer JSON (see [`selection_json`]).
-fn condition_json(f: &Value) -> Option<Value> {
+fn condition_json(f: &Value, today: f64) -> Option<Value> {
     let mut p = Parser {
-        now: today(),
+        now: today,
         relative: false,
         fine: false,
     };
@@ -343,30 +344,27 @@ fn config_filters(config: Option<&Value>) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
-/// Today as days since 1899-12-30 (UTC).
-pub(crate) fn today() -> f64 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    (secs / 86_400) as f64 + 25_569.0
-}
-
 /// Now as days since 1899-12-30 (UTC; the fraction is the time of day).
 pub(crate) fn now_utc() -> f64 {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let ms = u64::try_from(ms).unwrap_or(u64::MAX);
-    (ms / 1000) as f64 / 86_400.0 + 25_569.0
+    crate::clock::utc_now_ms().div_euclid(1000) as f64 / 86_400.0 + 25_569.0
 }
 
 /// The process's local offset ([`crate::clock`]: UTC unless the app or the server set a time
 /// zone or an offset) at an instant given in days since 1899-12-30, in days.
 pub(crate) fn offset_days_at(day: f64) -> f64 {
-    let ms = (day - 25_569.0) * 86_400_000.0;
+    f64::from(crate::clock::local_clock().offset_at(unix_ms(day))) / 1440.0
+}
+
+/// The process's local offset at a local time given in days since 1899-12-30, in days.
+pub(crate) fn offset_days_of_local(day: f64) -> f64 {
+    f64::from(crate::clock::local_clock().offset_of_local(unix_ms(day))) / 1440.0
+}
+
+/// Days since 1899-12-30 as Unix milliseconds.
+fn unix_ms(day: f64) -> i64 {
+    let ms = ((day - 25_569.0) * 86_400_000.0).round();
     // `as` saturates: a value out of range is an instant no zone has an answer for
-    let ms = if ms.is_finite() { ms as i64 } else { 0 };
-    f64::from(crate::clock::local_clock().offset_at(ms)) / 1440.0
+    if ms.is_finite() { ms as i64 } else { 0 }
 }
 
 /// The session's "now" (`as_of`, else the clock in the process's local time zone): what
@@ -381,7 +379,10 @@ pub(crate) fn clock(s: &crate::Session) -> f64 {
 /// Local time minus UTC, in days, at the session's "now" (`as_of` is local time, read in the
 /// process's time zone): what separates `UTCNOW()` from `NOW()`.
 pub(crate) fn utc_offset(s: &crate::Session) -> f64 {
-    offset_days_at(s.as_of_now().unwrap_or_else(now_utc))
+    match s.as_of_now() {
+        Some(local) => offset_days_of_local(local),
+        None => offset_days_at(now_utc()),
+    }
 }
 
 /// Parses an `as_of` parameter: `YYYY-MM-DD`, optionally followed by `THH:MM[:SS]` (or a
@@ -523,15 +524,6 @@ fn aliases(query: &Value) -> Aliases {
     out
 }
 
-/// The only key of an object.
-fn only(v: &Value) -> Option<(&str, &Value)> {
-    let o = v.as_object()?;
-    if o.len() != 1 {
-        return None;
-    }
-    o.iter().next().map(|(k, x)| (k.as_str(), x))
-}
-
 impl Parser {
     /// The items of one `{Version, From, Where}` filter.
     fn filter(&mut self, f: &Value) -> Result<Vec<Item>, String> {
@@ -554,7 +546,7 @@ impl Parser {
 
     /// `In {Expressions: [col], Table: {SourceRef: {Source: <subquery>}}}`.
     fn top_n(&mut self, c: &Value, f: &Value, al: &Aliases) -> Result<Option<TopN>, String> {
-        let Some(("In", inn)) = only(c) else {
+        let Some(("In", inn)) = only_key(c) else {
             return Ok(None);
         };
         let Some(table) = inn.get("Table") else {
@@ -618,7 +610,7 @@ impl Parser {
             return Err("a condition nests too deeply".into());
         }
         let d = depth.saturating_add(1);
-        let (kind, body) = only(c).ok_or("a malformed condition")?;
+        let (kind, body) = only_key(c).ok_or("a malformed condition")?;
         let get = |k: &str| body.get(k).ok_or_else(|| format!("`{kind}` without `{k}`"));
         match kind {
             "And" | "Or" => {
@@ -689,7 +681,7 @@ impl Parser {
 
     /// `left op right`, where `right` is a literal or a relative date.
     fn compare(&mut self, op: CmpOp, left: Operand, right: &Value) -> Result<Cond, String> {
-        if let Some(("Literal", _)) = only(right) {
+        if let Some(("Literal", _)) = only_key(right) {
             return Ok(Cond::Cmp {
                 op,
                 left,
@@ -724,7 +716,7 @@ impl Parser {
         if depth > MAX_DEPTH {
             return Err("a date expression nests too deeply".into());
         }
-        let (kind, body) = only(e).ok_or("an unsupported value expression")?;
+        let (kind, body) = only_key(e).ok_or("an unsupported value expression")?;
         let unit = || {
             body.get("TimeUnit")
                 .and_then(Value::as_u64)
@@ -779,7 +771,7 @@ impl Parser {
 
 /// A column, measure or aggregation reference.
 fn operand(e: &Value, al: &Aliases) -> Result<Operand, String> {
-    let (kind, body) = only(e).ok_or("an unsupported expression")?;
+    let (kind, body) = only_key(e).ok_or("an unsupported expression")?;
     let entity = |x: &Value| -> Result<String, String> {
         let src = x
             .get("Expression")

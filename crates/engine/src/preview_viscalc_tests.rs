@@ -232,6 +232,47 @@ fn window_shortcuts_walk_the_rows_of_a_table() {
     );
 }
 
+/// G317: a chain of operators too long to nest is calculated from left to right.
+#[test]
+fn a_long_chain_is_calculated_over_the_visual() {
+    let mut s = shop();
+    let t = table(&mut s);
+    let amount = vec!["[Sum of Amount]"; 1000];
+    calc(&mut s, &t, "Long", &amount.join(" + "));
+    calc(&mut s, &t, "Less", &amount.join(" - "));
+    // powers, and comparisons, whose value is a boolean for the next one
+    calc(
+        &mut s,
+        &t,
+        "Power",
+        &format!("[Sum of Amount]{}", " ^ 1".repeat(500)),
+    );
+    let fifty = format!("IF([Sum of Amount] = 50{}, 1, 0)", " = TRUE".repeat(500));
+    calc(&mut s, &t, "Fifty", &fifty);
+    let d = data(&s, &t);
+    assert_cells(
+        &cells(&d["rows"], 1, col(&d, "Power")),
+        &[("Ball", Some(50.0)), ("Bike", Some(150.0)), ("Car", Some(300.0))],
+        "Power",
+    );
+    assert_cells(
+        &cells(&d["rows"], 1, col(&d, "Fifty")),
+        &[("Ball", Some(1.0)), ("Bike", Some(0.0)), ("Car", Some(0.0))],
+        "Fifty",
+    );
+    for (name, times) in [("Long", 1000.0), ("Less", -998.0)] {
+        assert_cells(
+            &cells(&d["rows"], 1, col(&d, name)),
+            &[
+                ("Ball", Some(50.0 * times)),
+                ("Bike", Some(150.0 * times)),
+                ("Car", Some(300.0 * times)),
+            ],
+            name,
+        );
+    }
+}
+
 /// A matrix: Rows Category then Product, Columns Region, Values Sum(Amount).
 fn matrix(s: &mut Session) -> String {
     add_visual(
@@ -1083,7 +1124,7 @@ fn calculations_see_the_rows_past_the_row_limit() {
         .unwrap_or_default();
     assert_eq!(d["status"], "ok", "{d}");
     assert_eq!(d["truncated"], true, "{d}");
-    assert!(d.get(super::REST_ROWS).is_none(), "{d}");
+    assert!(d.get(crate::preview::every::EVERY).is_none(), "{d}");
     // Car 300 and Bike 150 shown; Ball 50, past the limit, comes first along the axis
     let (running, _) = table_values(&d, "Running");
     assert_cells(
@@ -1582,6 +1623,7 @@ fn window_functions_walk_a_hundred_thousand_rows() {
     names.extend(calcs.iter().map(|(n, _)| vec![(*n).to_string()]));
     let sp = Split {
         base: bicraft_report::Visual::default(),
+        full: bicraft_report::Visual::default(),
         map: (0..width).map(|i| (i < 2).then_some(i)).collect(),
         calcs: calcs
             .iter()
@@ -1612,7 +1654,7 @@ fn window_functions_walk_a_hundred_thousand_rows() {
         })
         .collect();
     m.add((1, 0, 0), leaves);
-    let (results, _) = super::evaluate(&mut m, &sp.calcs);
+    let (results, _) = evaluated(&mut m, &sp.calcs);
     // the reference, computed straightforwardly along N
     let v: Vec<f64> = (1..=N).map(v_of).collect();
     let mut running = Vec::with_capacity(N);
@@ -1628,7 +1670,7 @@ fn window_functions_walk_a_hundred_thousand_rows() {
     let mut got: Vec<Vec<V>> = Vec::new();
     for (k, (name, _)) in calcs.iter().enumerate() {
         match &results[k] {
-            Ok(levels) => got.push(levels[&(1, 0, 0)].clone()),
+            Ok(()) => got.push((0..N).map(|r| m.cell((1, 0, 0), r, 2 + k)).collect()),
             Err(why) => panic!("{name}: {why}"),
         }
     }
@@ -1682,7 +1724,6 @@ fn subtotal_levels_hold_the_rows_past_the_row_limit() {
     let at = col(&d, "Cells");
     let mut seen = 0usize;
     for level in d["subtotals"].as_array().into_iter().flatten() {
-        assert!(level.get(super::REST_ROWS).is_none(), "{level}");
         let (r, c) = (
             level["rows"].as_u64().unwrap_or(9),
             level["columns"].as_u64().unwrap_or(9),
@@ -1828,4 +1869,29 @@ fn calculations_match_what_desktop_shows() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// The calculations `calcs` over `m`, with the evaluator of an empty model.
+pub(super) fn evaluated(m: &mut super::Matrix, calcs: &[super::Calc]) -> (super::Results, Vec<bool>) {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Empty"})).unwrap();
+    let limits = super::super::PreviewLimits {
+        rows_per_visual: 10,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: 1_000,
+        fallback_rows: 1_000,
+        budget: std::time::Duration::from_secs(3600),
+        now: 0.0,
+        utc_offset: 0.0,
+    };
+    let mut st = s.preview.acquire(&s);
+    let mut ctx = super::Ctx {
+        s: &s,
+        st: &mut st,
+        model: s.model.as_ref().unwrap(),
+        limits: &limits,
+    };
+    super::calculated::with_evaluator(&mut ctx, |e| super::evaluate(m, calcs, e))
 }

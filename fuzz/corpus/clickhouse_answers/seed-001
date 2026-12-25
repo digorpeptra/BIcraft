@@ -1,0 +1,5 @@
+["x"]
+["UInt8"]
+[1]
+__exception__
+Code: 395. DB::Exception: boom. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)

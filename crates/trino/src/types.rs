@@ -11,7 +11,8 @@
 //! `varbinary` binary (sent in base64); `json`, `uuid`, `ipaddress`, `time with time zone`,
 //! intervals, `array`, `map`, `row` and any other type the JSON text of the value; `unknown`
 //! (a `NULL` column) no type. The protocol page does not list how each value is written; these
-//! shapes are BIcraft's reading of Trino's answers, checked against BIcraft's fake server only.
+//! shapes are BIcraft's reading of Trino's answers; the numbers, texts, dates and moments were
+//! checked on a real Trino 484, the others against BIcraft's fake server only.
 //!
 //! Role: parse value type
 

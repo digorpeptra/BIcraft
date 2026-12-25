@@ -72,6 +72,12 @@ const LCIDS: &[(&str, u32)] = &[
     ("kk-KZ", 1087),
     ("sr-Cyrl-RS", 10266),
     ("th-TH", 1054),
+    ("ar-SA", 1025),
+    ("ar-EG", 3073),
+    ("ar-AE", 14337),
+    ("ar-MA", 6145),
+    ("ar-JO", 11265),
+    ("he-IL", 1037),
 ];
 
 /// The LCID of a culture name (`fr-FR`, any case), else of the first listed culture of its

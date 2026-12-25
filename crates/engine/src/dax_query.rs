@@ -26,6 +26,10 @@
 //! never approximated. Work is bounded by `timeout_ms`, a cap on row visits, on grouping
 //! combinations, on table sizes and on the number of rows returned (`max_rows`).
 //!
+//! A query that aggregates the detail table of user-defined aggregations is read from the
+//! aggregation tables when they answer all of it (`preview_user_aggs.rs`); the result says so in
+//! `aggregations`.
+//!
 //! `detail: true` adds the query detail (`detail`, `preview_eval_trace.rs`): the time in the
 //! column store's requests and in the rest of the evaluation, and each request with its table,
 //! columns, filters, rows and whether a cache answered it.
@@ -43,9 +47,11 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
 use super::super::store::{ColData, Miss};
+use super::super::user_aggs::Asked;
 use super::super::{Fail, PreviewLimits, State, cache_abf, whole};
+use super::answer::{Answer, Rows};
 use super::tables::sort_cmp;
-use super::{Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, currency, push_row, ymd};
+use super::{Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, currency, push_row};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::{Session, Source};
 
@@ -70,6 +76,9 @@ const MAX_QUERY_BYTES: usize = 1 << 20;
 /// How every error caused by data that cannot be read starts (`project.test` skips on it).
 pub(crate) const DATA_UNAVAILABLE: &str = "data not available";
 
+/// How the error of a query past its budget starts.
+pub(super) const OVER_BUDGET: &str = "the query needs more than its budget";
+
 #[cfg(test)]
 thread_local! {
     /// Correctness tests on this thread evaluate without a wall-clock budget (only the
@@ -80,13 +89,51 @@ thread_local! {
 #[cfg(test)]
 use std::cell::Cell;
 
-/// Runs `f` with no time budget for the `dax.evaluate` calls it makes on this thread.
+/// The time an evaluation on this thread may take: `budget`, or no limit ([`without_time_budget`]).
+#[cfg(test)]
+pub(super) fn time_budget(budget: Duration) -> Duration {
+    if NO_TIME_BUDGET.with(Cell::get) {
+        Duration::from_secs(365 * 86_400)
+    } else {
+        budget
+    }
+}
+
+/// Runs `f` with no time budget for what it evaluates on this thread, queries and visuals: the count
+/// of rows visited is their only limit.
 #[cfg(test)]
 pub(crate) fn without_time_budget<R>(f: impl FnOnce() -> R) -> R {
     let before = NO_TIME_BUDGET.with(|c| c.replace(true));
     let r = f();
     NO_TIME_BUDGET.with(|c| c.set(before));
     r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The rows a query of this thread may visit, when fewer than [`MAX_WORK`].
+    static WORK_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_WORK) };
+}
+
+/// Runs `f`, whose queries on this thread visit `most` rows at most.
+#[cfg(test)]
+pub(crate) fn with_work_budget<R>(most: u64, f: impl FnOnce() -> R) -> R {
+    let before = WORK_BUDGET.with(|c| c.replace(most.min(MAX_WORK)));
+    let r = f();
+    WORK_BUDGET.with(|c| c.set(before));
+    r
+}
+
+/// The rows a query may visit ([`MAX_WORK`], fewer in some tests).
+fn work_budget() -> u64 {
+    #[cfg(test)]
+    {
+        WORK_BUDGET.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_WORK
+    }
 }
 
 fn uint_param(p: &Value, key: &str, default: u64, max: u64) -> Result<u64, String> {
@@ -104,9 +151,12 @@ fn fail_text(f: Fail, timeout_ms: u64) -> String {
     match f {
         Fail::Unsupported(r) if r == crate::CANCELLED => r,
         Fail::Unsupported(r) if r.contains("more work than the preview allows") || super::timed_out(&r) => {
-            format!(
-                "the query needs more than its budget (timeout_ms {timeout_ms}, or the cap of {MAX_WORK} row visits)"
-            )
+            let at = r
+                .strip_prefix("measure [")
+                .and_then(|x| x.split_once("]: "))
+                .map(|(m, _)| format!("; it ran out in measure [{m}]"))
+                .unwrap_or_default();
+            format!("{OVER_BUDGET} (timeout_ms {timeout_ms}, or the cap of {MAX_WORK} row visits){at}")
         }
         Fail::Unsupported(r) => format!(
             "not supported by bicraft's DAX evaluator: {}",
@@ -118,6 +168,7 @@ fn fail_text(f: Fail, timeout_ms: u64) -> String {
         ),
         Fail::Miss(Miss::Unavailable(r)) => format!("{DATA_UNAVAILABLE}: {r}"),
         Fail::Miss(Miss::Error(r)) => r,
+        Fail::Dax(e) => e.why,
     }
 }
 
@@ -155,20 +206,9 @@ fn advised(s: &Session, t: String) -> String {
     }
 }
 
-/// Whether `results` hold nothing (no row, or blanks only) and every import table of the file's
-/// stored data is empty.
-fn never_loaded(model: &SemanticModel, st: &State, results: &[Value]) -> bool {
-    let blank = |r: &Value| match r {
-        Value::Object(o) => o.values().all(Value::is_null),
-        Value::Array(a) => a.iter().all(Value::is_null),
-        _ => false,
-    };
-    let nothing = results.iter().all(|r| {
-        r.get("rows")
-            .and_then(Value::as_array)
-            .is_some_and(|rows| rows.iter().all(blank))
-    });
-    let Some(Ok(store)) = st.store.as_ref().filter(|_| nothing) else {
+/// Whether every import table of the file's stored data is empty.
+fn never_loaded(model: &SemanticModel, st: &State) -> bool {
+    let Some(Ok(store)) = st.store.as_ref() else {
         return false;
     };
     let mut rows = model
@@ -202,58 +242,6 @@ fn order_cmp(lang: TextOrder, stored: bool, a: &V, b: &V) -> Ordering {
     match (a, b) {
         (V::Text(x), V::Text(y)) if stored => lang.compare(x, y),
         _ => sort_cmp(lang, a, b),
-    }
-}
-
-/// `YYYY-MM-DDTHH:MM:SS[.fff]` of a serial date.
-fn iso_date(x: f64) -> Value {
-    if !x.is_finite() || x.abs() > 3_000_000.0 {
-        return json!(x);
-    }
-    let day = x.floor();
-    let ms = ((x - day) * 86_400_000.0).round() as i64;
-    let (day, ms) = if ms >= 86_400_000 {
-        (day as i64 + 1, 0)
-    } else {
-        (day as i64, ms)
-    };
-    let (y, m, d) = ymd(day);
-    let (h, mi, s, f) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
-    let mut out = format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}");
-    if f != 0 {
-        out.push_str(&format!(".{f:03}"));
-    }
-    Value::String(out)
-}
-
-fn num_json(x: f64, int: bool) -> Value {
-    if !x.is_finite() {
-        return Value::String(
-            if x.is_nan() {
-                "NaN"
-            } else if x > 0.0 {
-                "Infinity"
-            } else {
-                "-Infinity"
-            }
-            .into(),
-        );
-    }
-    if int && x.fract() == 0.0 && x.abs() < 9.0e15 {
-        return json!(x as i64);
-    }
-    json!(x)
-}
-
-fn cell_json(v: &V, ty: &str) -> Value {
-    match v {
-        V::Blank => Value::Null,
-        V::Num(x) => num_json(*x, ty == "int64"),
-        V::Whole(n) => json!(n),
-        V::Cur(n) => num_json(currency::to_f64(*n), false),
-        V::Date(x) => iso_date(*x),
-        V::Text(t) => Value::String(t.clone()),
-        V::Bool(b) => Value::Bool(*b),
     }
 }
 
@@ -428,8 +416,56 @@ fn expand_query(
     Ok(Some(out))
 }
 
-/// Runs a query; see the module docs.
+/// The query `text` says, valid for `model`; or its diagnostics.
+fn checked(text: &str, model: &SemanticModel) -> Result<bicraft_dax::ast::Query, String> {
+    let ctx = Context {
+        model: Some(model),
+        table: None,
+    };
+    let (v, parsed) = bicraft_dax::validate_query_parsed(text, &ctx);
+    let errors: Vec<String> = v
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("{}:{}: {} [{}]", d.line, d.column, d.message, d.code))
+        .collect();
+    if !v.valid || !errors.is_empty() {
+        return Err(format!("the query is not valid: {}", errors.join("; ")));
+    }
+    parsed.ok_or_else(|| "the query does not parse".to_string())
+}
+
+/// Runs a query; see the module docs. What fails when read from aggregation tables is read from
+/// the detail table, unless its time is spent.
 pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
+    answer(s, p, false).map(|a| a.into_parts().0)
+}
+
+/// [`dax_evaluate`], the rows of its results given as JSON text apart.
+pub(crate) fn dax_evaluate_text(s: &Session, p: &Value) -> Result<Answer, String> {
+    answer(s, p, true)
+}
+
+fn answer(s: &Session, p: &Value, as_text: bool) -> Result<Answer, String> {
+    let mut hit = false;
+    match evaluate(s, p, as_text, None, &mut hit) {
+        Err(e) if hit && e != crate::CANCELLED && !e.contains(OVER_BUDGET) => {
+            evaluate(s, p, as_text, Some(&e), &mut hit)
+                .map_err(|d| if d.contains(DATA_UNAVAILABLE) { e } else { d })
+        }
+        r => r,
+    }
+}
+
+/// [`answer`], from the detail tables when aggregation tables `failed`; `hit` tells whether
+/// aggregation tables answer the query.
+fn evaluate(
+    s: &Session,
+    p: &Value,
+    as_text: bool,
+    failed: Option<&str>,
+    hit: &mut bool,
+) -> Result<Answer, String> {
     allow(
         p,
         &[
@@ -490,34 +526,34 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         // without an offset, the process's local clock (the machine's time zone in the desktop
         // app and the CLI, UTC or `--local-offset` in `bicraft-cli serve`)
         None => match as_of {
-            Some(t) => (t, filters::offset_days_at(t)),
+            Some(t) => (t, filters::offset_days_of_local(t)),
             None => (filters::clock(s), filters::utc_offset(s)),
         },
     };
     let Some(model) = s.model.as_ref() else {
         return Err(match &s.model_error {
             Some(e) => format!("the open file's model cannot be read: {e}"),
-            None => "no model is open (file.open first)".into(),
+            None => "no model is open (run file.open or model.new first)".into(),
         });
     };
-    // validated and parsed in one pass (the tree is the one `parse_query` returns)
-    let (v, parsed) = bicraft_dax::validate_query_parsed(
-        text,
-        &Context {
-            model: Some(model),
-            table: None,
-        },
-    );
-    let errors: Vec<String> = v
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .map(|d| format!("{}:{}: {} [{}]", d.line, d.column, d.message, d.code))
-        .collect();
-    if !v.valid || !errors.is_empty() {
-        return Err(format!("the query is not valid: {}", errors.join("; ")));
-    }
-    let q = parsed.ok_or_else(|| "the query does not parse".to_string())?;
+    // validated and parsed in one pass (the tree is the one `parse_query` returns), once for a text while
+    // the model stays as it is; under a server's model roles, each time against the names they let the
+    // caller know
+    let named = s.named_model();
+    let known = match &named {
+        None => s.preview.plans.get(s, text),
+        Some(_) => None,
+    };
+    let q = match known {
+        Some(q) => q,
+        None => {
+            let q = Arc::new(checked(text, named.as_ref().unwrap_or(model))?);
+            if named.is_none() {
+                s.preview.plans.keep(s, text, &q);
+            }
+            q
+        }
+    };
     let qm = query_model(model, text, &q.defines)?;
     // calls of user-defined functions (the model's and the query's) expanded in place
     let owned;
@@ -530,7 +566,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
                 .filter(|_| diags.iter().all(|d| d.severity != Severity::Error))
                 .ok_or("internal: the query with its user-defined functions expanded does not parse")?;
             let qm2 = query_model(model, &owned, &q2.defines)?;
-            (owned.as_str(), q2, qm2)
+            (owned.as_str(), Arc::new(q2), qm2)
         }
     };
     super::query_tables::check_hidden(&q, &qm, text)?;
@@ -538,11 +574,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
     #[cfg(test)]
-    let timeout = if NO_TIME_BUDGET.with(Cell::get) {
-        Duration::from_secs(365 * 86_400)
-    } else {
-        timeout
-    };
+    let timeout = time_budget(timeout);
     let limits = PreviewLimits {
         rows_per_visual: max_rows,
         top_rows: false,
@@ -578,6 +610,43 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     };
     #[cfg(test)]
     super::super::test_gate::pass(text);
+    // read from the aggregation tables when they answer all of it, on a state of its own
+    // (`preview_user_aggs.rs`)
+    let asked = match failed {
+        None => super::super::user_aggs::for_query(st, &qm, text, &q),
+        Some(e) => {
+            let why = format!("{}: {e}", super::super::user_aggs::FAILED);
+            let note = json!({"hit": false, "tables": [], "values": [], "reasons": [why]});
+            Some(Asked::Miss(note))
+        }
+    };
+    *hit = matches!(asked, Some(Asked::Hit(_)));
+    let (text, q, qm, aggregated, names) = match asked {
+        None => (Cow::Borrowed(text), q, qm, None, Vec::new()),
+        Some(Asked::Miss(note)) => (Cow::Borrowed(text), q, qm, Some(note), Vec::new()),
+        Some(Asked::Hit(h)) => {
+            let (text, q) = match h.text {
+                None => (Cow::Borrowed(text), q),
+                Some(t) => {
+                    let (q2, diags) = bicraft_dax::parse_query(&t);
+                    let q2 = q2
+                        .filter(|_| diags.iter().all(|d| d.severity != Severity::Error))
+                        .ok_or("internal: the query over its aggregation table does not parse")?;
+                    (Cow::Owned(t), Arc::new(q2))
+                }
+            };
+            (text, q, Cow::Owned(h.model), Some(h.note), h.names)
+        }
+    };
+    let text = text.as_ref();
+    let mut apart;
+    let st: &mut State = if *hit {
+        apart = super::super::dq::isolated(st);
+        apart.dq_model = Some(Arc::new(qm.clone().into_owned()));
+        &mut apart
+    } else {
+        st
+    };
     // the DirectQuery tables this query reads from their sources (its `direct_query` entry)
     st.dq_used.clear();
     // the query detail (`preview_eval_trace.rs`): the column store's requests, recorded
@@ -588,61 +657,105 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         model: &qm,
         limits: &limits,
     };
-    let failures = bicraft_scan::lazy::load_failures();
+    let failures = ctx.st.failures();
+    ctx.st.settle_later();
     let mut eng = Engine::new(&mut ctx);
     eng.max_time = timeout;
-    eng.max_work = MAX_WORK;
+    eng.max_work = work_budget();
     eng.max_candidates = MAX_CANDIDATES;
     // ALLSELECTED restores the shadow filter context of the innermost iterator or
     // SUMMARIZECOLUMNS; tracking it costs a filter per iteration, so only when it is used.
     // (what the measures say is kept by the session for its own model)
     eng.shadow = text.to_ascii_uppercase().contains("ALLSELECTED") || eng.measure_facts().allselected;
 
-    let run = run_query(&mut eng, &q, text, timeout_ms, blocked, max_rows);
+    let shown = Shown {
+        max_rows,
+        as_text,
+        names: &names,
+    };
+    let named = eng.query_with_variables(&q);
+    let q = named.as_ref().unwrap_or(q.as_ref());
+    let run = run_query(&mut eng, q, text, timeout_ms, blocked, &shown);
     drop(eng);
     // the detail is taken whatever happened: it never outlives the query
     let trace = ctx.st.trace.take();
     let elapsed = started.elapsed();
-    let results = run.map_err(|e| advised(s, e))?;
-    let unloaded = never_loaded(model, ctx.st, &results);
-    // codes that could not be unpacked under the memory limit: no answer from them (lot 5)
-    if let Some(e) = ctx.st.memory.unpack_refused.take() {
+    // codes or values that could not be held under the memory limit (lot 5), a part of a column
+    // read on demand that could not be read meanwhile (lot 3): no answer from them
+    let unread = ctx.st.unread(failures);
+    // the file the columns are from was read whole and is right, or nothing is said of them
+    ctx.st.settled()?;
+    let Results {
+        values,
+        texts,
+        nothing,
+    } = run.map_err(|e| advised(s, e))?;
+    let unloaded = nothing && never_loaded(model, ctx.st);
+    if let Some(e) = unread {
         return Err(e);
-    }
-    // a column segment read on demand failed meanwhile: no answer from it (lot 3)
-    if bicraft_scan::lazy::load_failures() != failures {
-        ctx.st.storage = None;
-        return Err(super::super::SEGMENT_READ_FAILED.into());
     }
     // built by hand: `json!` would copy the results (it serializes its values)
     let mut o = Map::with_capacity(3);
-    o.insert("results".into(), Value::Array(results));
+    o.insert("results".into(), Value::Array(values));
     o.insert("data_source".into(), json!(data_source(s, allow_abf)));
-    o.insert(
-        "elapsed_ms".into(),
-        json!(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
-    );
+    // (how long it took would size, for a reader held to a server's model roles, the rows it does
+    // not see: the first query reads them all to find its own)
+    let timed = crate::call_scope::served_now().is_none();
+    if timed {
+        o.insert(
+            "elapsed_ms".into(),
+            json!(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+        );
+    }
     if unloaded {
         o.insert("warnings".into(), json!([REFRESH_FIRST]));
     }
     if let Some(tr) = &trace {
-        o.insert("detail".into(), tr.to_json(Some(elapsed)));
+        let mut detail = tr.to_json(Some(elapsed));
+        if !timed {
+            super::trace::untimed(&mut detail);
+        }
+        o.insert("detail".into(), detail);
+    }
+    if let Some(n) = aggregated {
+        if let Some(d) = o.get_mut("detail").and_then(Value::as_object_mut) {
+            d.insert("aggregations".into(), n.clone());
+        }
+        o.insert("aggregations".into(), n);
     }
     let used = std::mem::take(&mut ctx.st.dq_used);
-    let mut out = Value::Object(o);
-    super::super::dq::note(s, model, &mut out, &used, &std::collections::HashMap::new());
-    Ok(out)
+    let mut value = Value::Object(o);
+    super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    Ok(Answer { value, rows: texts })
 }
 
-/// The query's definitions (`text`: its text), then each `EVALUATE`: their results.
+/// How the caller wants the results.
+struct Shown<'a> {
+    max_rows: usize,
+    /// Their rows as JSON text ([`Answer`]).
+    as_text: bool,
+    /// Columns to name as the query does ([`super::super::user_aggs::QueryHit`]).
+    names: &'a [(String, String)],
+}
+
+/// The results of a query's `EVALUATE` statements.
+struct Results {
+    values: Vec<Value>,
+    /// The text of their rows, when it was asked.
+    texts: Vec<Vec<u8>>,
+    /// They hold no value: no row, or blanks only.
+    nothing: bool,
+}
+
+/// The query's definitions (`text`: its text), then each `EVALUATE`.
 fn run_query(
     eng: &mut Engine<'_, '_>,
     q: &bicraft_dax::ast::Query,
     text: &str,
     timeout_ms: u64,
     blocked: bool,
-    max_rows: usize,
-) -> Result<Vec<Value>, String> {
+    shown: &Shown<'_>,
+) -> Result<Results, String> {
     let fc = FCtx::default();
     let mut env = Env::new();
     for d in &q.defines {
@@ -655,12 +768,7 @@ fn run_query(
         };
         let bound = match d {
             Define::Var { name, expr, .. } => {
-                // a `FILTER` too: used as a filter, it can be read from codes without its table
-                let lazy = eng.store.is_some()
-                    && matches!(expr, Expr::Call { name, .. }
-                        if name.eq_ignore_ascii_case("SUMMARIZECOLUMNS") || name.eq_ignore_ascii_case("FILTER"));
-                let b = if lazy {
-                    // evaluated on first use: a `TOPN` over it builds only the rows it keeps
+                let b = if eng.store.is_some() && super::topn::waits(expr) {
                     Ok(Bind::L(std::rc::Rc::new(super::topn::Lazy {
                         expr: expr.clone(),
                         env: env.clone(),
@@ -713,18 +821,23 @@ fn run_query(
                 (Bind::T(t), _) => (Some(eng.tab_cols(t)), None),
                 (Bind::L(l), _) => (eng.static_cols(&l.expr, 0), None),
                 (Bind::S(_) | Bind::C(_), Define::Var { expr, .. }) => (None, eng.static_type(expr, 0)),
+                (Bind::D(_), _) => (None, Some(DataType::Double)),
                 (Bind::S(_) | Bind::C(_), _) => (None, None),
             };
-            eng.type_tables.push((name.to_string(), cols, ty));
+            eng.define_type(name.to_string(), cols, ty);
             env.push((name.to_lowercase(), b));
         }
     }
 
-    let mut results = Vec::with_capacity(q.statements.len());
+    let mut out = Results {
+        values: Vec::with_capacity(q.statements.len()),
+        texts: Vec::new(),
+        nothing: true,
+    };
     let mut cells = 0usize;
     let many = q.statements.len() > 1;
     for (k, stmt) in q.statements.iter().enumerate() {
-        let r = evaluate_statement(eng, stmt, &env, max_rows, &mut cells).map_err(|f| {
+        evaluate_statement(eng, stmt, &env, shown, &mut cells, &mut out).map_err(|f| {
             let t = noted(fail_text(f, timeout_ms), blocked);
             if many {
                 format!("EVALUATE {}: {t}", k.saturating_add(1))
@@ -732,9 +845,8 @@ fn run_query(
                 t
             }
         })?;
-        results.push(r);
     }
-    Ok(results)
+    Ok(out)
 }
 
 /// Whether `table` is a query table with a visual shape.
@@ -769,7 +881,7 @@ fn shaped_table(
             TCol::named(eng.tcol_name(c), ty.or_else(|| type_held(&rows, i)))
         })
         .collect();
-    let names: Vec<String> = base.iter().map(|c| eng.tcol_name(c)).collect();
+    let named: Vec<(String, Option<DataType>)> = base.iter().map(|c| (eng.tcol_name(c), c.ty)).collect();
     let mut calcs = Vec::new();
     let mut exprs = Vec::new();
     for d in defines {
@@ -819,34 +931,30 @@ fn shaped_table(
         let (Some(c), Some(e)) = (calcs.get(k), exprs.get(k)) else {
             continue;
         };
-        let ty = eng.calculation_type(e, &known).map_err(|f| match f {
-            Fail::Unsupported(why) => Fail::Unsupported(format!("COLUMN [{}]: {why}", c.name)),
-            other => other,
-        })?;
+        let ty = eng.type_with(e, known.clone(), 0);
         if let Some(slot) = types.get_mut(k) {
             *slot = ty;
         }
         known.push(TCol::named(c.name.clone(), ty));
     }
 
-    let width = names.len().saturating_add(calcs.len()).saturating_add(1);
+    let width = named.len().saturating_add(calcs.len()).saturating_add(1);
     let n = rows.len();
     let _charge = eng.charge_bytes(
         &move || format!("the visual matrix of {n} rows"),
         n.saturating_mul(super::mem::row_bytes(width)),
     )?;
-    let whole = |c: &TCol| c.ty.map(|t| matches!(t, DataType::Int64 | DataType::Boolean));
-    let out = shape::evaluate_shape(
-        &names,
-        base.iter().map(whole).collect(),
-        rows.to_vec(),
-        shape,
-        &calcs,
-        eng.lang,
-        eng.text_keys(),
-    )?;
+    let (lang, keys) = (eng.lang, eng.text_keys());
+    let out = shape::evaluate_shape(&named, rows.to_vec(), shape, &calcs, lang, keys, eng)?;
     eng.tick(out.rows.len().saturating_mul(width))?;
 
+    // a sum of dates is a number
+    for (ty, column) in types.iter_mut().zip(&out.values) {
+        let numbers = column.iter().any(|v| matches!(v, V::Num(_) | V::Whole(_)));
+        if *ty == Some(DataType::DateTime) && numbers {
+            *ty = Some(DataType::Double);
+        }
+    }
     let mut cols: Vec<TCol> = calcs
         .iter()
         .zip(&types)
@@ -888,10 +996,10 @@ fn type_held(rows: &[Vec<V>], i: usize) -> Option<DataType> {
     }
 }
 
-/// A number the visual calculations give, as the calculation's type stores it.
+/// A number the visual calculations give, as the calculation's type stores it (one of a calculation of
+/// dates stays a number: no date is that far, [`shape::evaluate_shape`] made dates of the others).
 fn typed(v: V, ty: Option<DataType>) -> Result<V, Fail> {
     Ok(match (v, ty) {
-        (V::Num(x), Some(DataType::DateTime)) => V::Date(x),
         (V::Num(x), Some(DataType::Decimal)) => match currency::from_f64(x) {
             Some(n) => V::Cur(n),
             None => return super::dax_error("a Currency value out of its range"),
@@ -914,6 +1022,9 @@ fn define_column(
     if eng.col_id(table, name).is_some() {
         return super::dax_error(format!("the table already has a column named [{name}]"));
     }
+    let mut expr = expr.clone();
+    bicraft_dax::name_home_table(&mut expr, table);
+    let expr = &expr;
     let n = eng.rows(t)?;
     if let Some(s) = &mut eng.store {
         s.private = true;
@@ -929,6 +1040,7 @@ fn define_column(
         nums: None,
         ranks: None,
         dates: None,
+        date_codes: None,
     });
     if let Some(info) = eng.tabs.get_mut(t) {
         info.cols.push(ci);
@@ -951,13 +1063,14 @@ fn define_column(
         };
         values.push(eng.scalar(expr, &scope)?.to_cell());
     }
-    whole::one_kind(&mut values);
+    let typed = eng.static_type(expr, 0);
+    whole::one_kind_as(&mut values, typed);
     let date = values.iter().any(|v| matches!(v, CellValue::DateTime(_)))
         && values
             .iter()
             .all(|v| matches!(v, CellValue::DateTime(_) | CellValue::Null));
     // The type the expression has (as the engine infers it), else the values'.
-    let ty = eng.static_type(expr, 0).or_else(|| {
+    let ty = typed.or_else(|| {
         let mut ty = None;
         for v in &values {
             let t = match v {
@@ -979,6 +1092,8 @@ fn define_column(
     });
     if let Some(t) = ty {
         eng.col_types.insert(ci, t);
+        eng.measure_types.clear();
+        eng.var_types.clear();
     }
     let data = ColData::from_stored(values).map_err(Fail::Miss)?;
     if let Some(info) = eng.cols.get_mut(ci) {
@@ -1064,13 +1179,16 @@ fn streamed(
     Ok(declared.then_some((t, n)))
 }
 
+/// Adds the result of one `EVALUATE` to `out`; `cells`: how many the results hold so far.
 fn evaluate_statement(
     eng: &mut Engine<'_, '_>,
     stmt: &EvaluateStatement,
     env: &Env,
-    max_rows: usize,
+    shown: &Shown<'_>,
     cells: &mut usize,
-) -> Result<Value, Fail> {
+    out: &mut Results,
+) -> Result<(), Fail> {
+    let max_rows = shown.max_rows;
     let fc = FCtx::default();
     let scope = Scope {
         fc: &fc,
@@ -1079,6 +1197,7 @@ fn evaluate_statement(
         depth: 0,
         mdepth: 0,
     };
+    eng.alone = eng.one_cell([&stmt.expr]);
     // under a memory cap, a grouping cut by `max_rows` is selected without building every row
     let (tab, total) = match streamed(eng, stmt, &scope, max_rows)? {
         Some((t, n)) => (t, Some(n)),
@@ -1173,7 +1292,9 @@ fn evaluate_statement(
             }
             let mut start = Vec::with_capacity(stmt.start_at.len());
             for e in &stmt.start_at {
-                if let Expr::Name { name, .. } = e
+                if let Expr::Name {
+                    name, quoted: false, ..
+                } = e
                     && name.starts_with('@')
                 {
                     return super::unsupported(format!("query parameter {name} in START AT"));
@@ -1203,7 +1324,7 @@ fn evaluate_statement(
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
     let mut types: Vec<&'static str> = Vec::with_capacity(cols.len());
     for (i, c) in cols.iter().enumerate() {
-        let mut name = result_name(eng, c);
+        let mut name = super::super::user_aggs::named_as_asked(result_name(eng, c), shown.names);
         let base = name.clone();
         let mut n = 2usize;
         while names.contains(&name) {
@@ -1242,16 +1363,13 @@ fn evaluate_statement(
         )?;
         eng.mem.keep(c);
     }
-    let mut out = Vec::with_capacity(take);
-    for i in order.iter().take(take) {
-        let Some(r) = rows.get(*i) else { continue };
-        let mut o = Map::with_capacity(names.len());
-        for (j, name) in names.iter().enumerate() {
-            let ty = types.get(j).copied().unwrap_or("unknown");
-            o.insert(name.clone(), r.get(j).map_or(Value::Null, |v| cell_json(v, ty)));
-        }
-        out.push(Value::Object(o));
+    let taken = || order.iter().take(take).filter_map(|i| rows.get(*i));
+    out.nothing &= taken().flatten().all(|v| matches!(v, V::Blank));
+    let mut written = Rows::new(&names, take, shown.as_text);
+    for r in taken() {
+        written.push(r, &types);
     }
+    let (written, text) = written.done();
     let columns: Vec<Value> = names
         .iter()
         .zip(&types)
@@ -1260,8 +1378,10 @@ fn evaluate_statement(
     // built by hand: `json!` would copy the rows (it serializes its values)
     let mut o = Map::with_capacity(4);
     o.insert("columns".into(), Value::Array(columns));
-    o.insert("rows".into(), Value::Array(out));
+    o.insert("rows".into(), written);
     o.insert("row_count".into(), json!(row_count));
     o.insert("truncated".into(), Value::Bool(take < row_count));
-    Ok(Value::Object(o))
+    out.values.push(Value::Object(o));
+    out.texts.extend(text);
+    Ok(())
 }

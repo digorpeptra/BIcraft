@@ -61,8 +61,9 @@ fn each_area(root: &mut Value, f: &mut dyn FnMut(&mut Map<String, Value>)) {
 }
 
 /// The keys the areas can be matched by: `id`, then each property holding text or numbers, with
-/// how many areas have it, how many values it takes and a few of them.
-pub(crate) fn properties(bytes: &[u8]) -> Vec<Value> {
+/// how many areas have it, how many values it takes and a few of them; with the visual's
+/// `locations` (lower case), how many of them are one of its values (`matched`).
+pub(crate) fn properties(bytes: &[u8], locations: Option<&HashSet<String>>) -> Vec<Value> {
     let Ok(mut root) = serde_json::from_slice::<Value>(strip_mark(bytes)) else {
         return Vec::new();
     };
@@ -99,7 +100,13 @@ pub(crate) fn properties(bytes: &[u8]) -> Vec<Value> {
     names
         .iter()
         .filter_map(|n| seen.get(n).map(|s| (n, s)))
-        .map(|(n, s)| json!({"name": n, "areas": s.areas, "values": s.values.len(), "samples": s.samples}))
+        .map(|(n, s)| {
+            let mut p = json!({"name": n, "areas": s.areas, "values": s.values.len(), "samples": s.samples});
+            if let (Some(l), Some(o)) = (locations, p.as_object_mut()) {
+                o.insert("matched".into(), json!(l.intersection(&s.values).count()));
+            }
+            p
+        })
         .collect()
 }
 
@@ -128,7 +135,7 @@ pub(crate) fn keyed(bytes: &[u8], key: &str) -> Result<Vec<u8>, String> {
         }
     });
     if with == 0 {
-        let names: Vec<String> = properties(bytes)
+        let names: Vec<String> = properties(bytes, None)
             .iter()
             .filter_map(|p| p.get("name").and_then(Value::as_str).map(|n| format!("`{n}`")))
             .collect();
@@ -149,25 +156,34 @@ fn strip_mark(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
-/// How the locations of the visual's `data` match the areas of `map`, as the renderer matches
-/// them (any key of an area, without case): `{locations, matched, unmatched, areas_with_data,
-/// areas, repeated_keys}`, at most [`MAX_NAMED`] names in each list. `None` without data.
-pub(crate) fn matching(map: &GeoMap, data: &Value) -> Option<Value> {
-    let columns = data.get("columns")?.as_array()?;
-    let at = columns
+/// The distinct locations of the visual's `data`, each in lower case and as it is; `None` without
+/// data or a Location field.
+pub(crate) fn locations(data: &Value) -> Option<Vec<(String, String)>> {
+    let at = data
+        .get("columns")?
+        .as_array()?
         .iter()
         .position(|c| c.get("role").and_then(Value::as_str) == Some("Category"))?;
     let mut seen = HashSet::new();
-    let mut locations: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for row in data.get("rows")?.as_array()? {
         let Some(text) = row.get(at).and_then(key_text) else {
             continue;
         };
         let folded = text.to_lowercase();
         if seen.insert(folded.clone()) {
-            locations.push((folded, text));
+            out.push((folded, text));
         }
     }
+    Some(out)
+}
+
+/// How the locations of the visual's `data` match the areas of `map`, as the renderer matches
+/// them (any key of an area, without case): `{locations, matched, unmatched, areas_with_data,
+/// areas, repeated_keys}`, at most [`MAX_NAMED`] names in each list. `None` without data.
+pub(crate) fn matching(map: &GeoMap, data: &Value) -> Option<Value> {
+    let locations = locations(data)?;
+    let seen: HashSet<&String> = locations.iter().map(|(k, _)| k).collect();
     let mut areas_of: HashMap<String, usize> = HashMap::new();
     let mut with_data = 0usize;
     for shape in &map.shapes {
@@ -239,7 +255,7 @@ mod tests {
 
     #[test]
     fn the_properties_are_listed_and_an_unknown_key_names_them() {
-        let p = properties(GEO.as_bytes());
+        let p = properties(GEO.as_bytes(), None);
         let names: Vec<&str> = p.iter().filter_map(|x| x["name"].as_str()).collect();
         assert_eq!(names, ["id", "name", "code", "area"], "a truth value is no key");
         assert_eq!(
@@ -264,7 +280,7 @@ mod tests {
             &format!(r#"{{"type":"Topology","objects":{{"a":{deep}}}}}"#),
         ] {
             assert!(
-                properties(bad.as_bytes()).is_empty() && keyed(bad.as_bytes(), "id").is_err(),
+                properties(bad.as_bytes(), None).is_empty() && keyed(bad.as_bytes(), "id").is_err(),
                 "{bad}"
             );
         }

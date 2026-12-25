@@ -19,7 +19,7 @@ fn open(path: &Path) -> Session {
     s
 }
 
-fn editor(path: &Path) -> DataModelEditor {
+fn editor(path: &Path) -> DataModelEditor<'static> {
     let pkg = Package::open(path).unwrap();
     DataModelEditor::open(
         &pkg.get(bicraft_pbix::DATA_MODEL).unwrap().data,
@@ -169,6 +169,7 @@ fn import_table_without_x(dir: &TempDir, base: i64, keys: &[i64]) -> std::path::
     });
     let label = |k: i64| text(if k == 2 { "b" } else { "a" });
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "T".into(),
             columns: vec![
@@ -329,6 +330,7 @@ fn tables_of_several_partitions_are_written_per_partition() {
         ..Default::default()
     });
     let data = StructuralData {
+        replaced_columns: Vec::new(),
         tables: vec![TableValues {
             name: "P".into(),
             columns: vec![
@@ -353,6 +355,7 @@ fn tables_of_several_partitions_are_written_per_partition() {
     let rows = [PartitionRows {
         table: "P".into(),
         rows: vec![2, 3],
+        ..PartitionRows::default()
     }];
     let bytes = ed.write_partitioned(&m, &data, &rows, None).unwrap();
     let mut pkg = pkg.clone();
@@ -441,7 +444,7 @@ fn calculated_table_column_removal_rewrites_the_expression() {
     let names: Vec<&str> = t
         .columns
         .iter()
-        .filter(|c| !is_row_number(c))
+        .filter(|c| !c.is_row_number())
         .map(|c| c.name.as_str())
         .collect();
     assert_eq!(names, ["K", "W"]);

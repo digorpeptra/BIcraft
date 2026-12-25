@@ -107,7 +107,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     (
         "ui.close",
         "{what?}",
-        "closes form, palette, answer, confirm, popup, backstage or all (default: the topmost)",
+        "closes form, palette, answer, confirm, popup, backstage or all (default: the topmost), or document: the tab shown, as its ✕ does (one with unsaved edits asks first)",
     ),
     (
         "ui.wait",
@@ -344,6 +344,13 @@ impl Control {
         self.inbox.is_some()
     }
 
+    /// Whether a request waits for the answer of the command sent with `tag`.
+    pub(crate) fn awaits(&self, tag: u64) -> bool {
+        self.waiting
+            .iter()
+            .any(|w| matches!(w.wait, Wait::Call { tag: t, .. } if t == tag))
+    }
+
     /// Requests waiting for their reply.
     pub fn waiting(&self) -> usize {
         self.waiting.len()
@@ -407,6 +414,7 @@ pub fn pump(app: &mut App, ctx: &egui::Context) {
             doc,
             ..
         } = job;
+        let request = crate::discard::own(request);
         if let Some(file) = doc {
             match app.workspace_doc(&file) {
                 Some(i) => app.switch_doc(i),
@@ -1172,6 +1180,13 @@ fn close(app: &mut App, what: Option<&str>) -> Result<(), String> {
         "confirm" => app.confirm = None,
         "popup" => app.popup = None,
         "backstage" => app.backstage = None,
+        "document" => {
+            let (tabs, active) = app.doc_tabs();
+            if tabs.is_empty() {
+                return Err("no document is open".into());
+            }
+            app.ask_close(active);
+        }
         "all" => {
             app.form = None;
             app.palette = None;
@@ -1180,7 +1195,9 @@ fn close(app: &mut App, what: Option<&str>) -> Result<(), String> {
             app.popup = None;
             app.backstage = None;
         }
-        _ => return Err("`what` is form, palette, answer, confirm, popup, backstage or all".into()),
+        _ => {
+            return Err("`what` is form, palette, answer, confirm, popup, backstage, document or all".into());
+        }
     }
     Ok(())
 }

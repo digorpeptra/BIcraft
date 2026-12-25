@@ -72,6 +72,7 @@ use bicraft_visuals::PropType;
 use serde_json::{Map, Value, json};
 
 use crate::refs::{field_text, same_field};
+use crate::rich::as_obj;
 use crate::visual_props::{
     Lit, check_keys, color_text, decode_literal, field_from_json, field_to_json, is_color, num_text,
     parse_lit, quote, to_lit, value_kind,
@@ -784,10 +785,6 @@ pub(crate) fn bound_text(x: f64) -> String {
 // Parsing rules
 // ---------------------------------------------------------------------------------------------
 
-fn obj<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
-    v.as_object().ok_or_else(|| format!("{what} must be an object"))
-}
-
 fn color_str(v: Option<&Value>, what: &str) -> Result<String, String> {
     match v.and_then(Value::as_str) {
         Some(s) if is_color(s) => Ok(s.to_string()),
@@ -857,7 +854,7 @@ fn stop(v: &Value, what: &str) -> Result<(String, Option<f64>, bool), String> {
 }
 
 fn parse_gradient(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<Rule, String> {
-    let o = obj(v, what)?;
+    let o = as_obj(v, what)?;
     check_keys(o, &["field", "min", "mid", "max", "empty"], what)?;
     let field = rule_field(o, ctx, true, what)?;
     let mut stops = Vec::new();
@@ -894,7 +891,7 @@ fn parse_case(
     value_key: &str,
     what: &str,
 ) -> Result<Case, String> {
-    let o = obj(v, what)?;
+    let o = as_obj(v, what)?;
     let mut allowed = vec!["op", "value", "values", "percent", value_key];
     allowed.extend(OPS.iter().map(|(.., k)| *k));
     check_keys(o, &allowed, what)?;
@@ -1023,7 +1020,7 @@ fn parse_cases(
 }
 
 fn parse_rules(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<Rule, String> {
-    let o = obj(v, what)?;
+    let o = as_obj(v, what)?;
     check_keys(o, &["field", "cases", "else"], what)?;
     let field = rule_field(o, ctx, true, what)?;
     let cases = parse_cases(o, &field, ctx, "color", what)?;
@@ -1062,7 +1059,7 @@ fn enum_param(
 }
 
 fn parse_icons(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<Rule, String> {
-    let o = obj(v, what)?;
+    let o = as_obj(v, what)?;
     check_keys(
         o,
         &[
@@ -1150,7 +1147,7 @@ fn parse_bars(v: &Value, what: &str) -> Result<Rule, String> {
     let none = Map::new();
     let o = match v {
         Value::Bool(true) => &none,
-        _ => obj(v, what)?,
+        _ => as_obj(v, what)?,
     };
     check_keys(
         o,
@@ -1197,7 +1194,7 @@ fn parse_bars(v: &Value, what: &str) -> Result<Rule, String> {
 
 /// The rule and, for field values, the kind it forces (`as`).
 fn parse_rule(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<(Rule, Option<PropKind>), String> {
-    let o = obj(v, what)?;
+    let o = as_obj(v, what)?;
     if o.len() != 1 {
         return Err(format!(
             "{what} must have exactly one of gradient, rules, field_value, icons, icon_url, data_bars, web_url"
@@ -1210,7 +1207,7 @@ fn parse_rule(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<(Rule, Option<Prop
         "rules" => (parse_rules(x, ctx, &w)?, None),
         "icons" => (parse_icons(x, ctx, &w)?, None),
         "icon_url" => {
-            let fo = obj(x, &w)?;
+            let fo = as_obj(x, &w)?;
             check_keys(fo, &["field", "position", "align"], &w)?;
             let rule = Rule::IconUrl {
                 field: rule_field(fo, ctx, false, &w)?,
@@ -1221,7 +1218,7 @@ fn parse_rule(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<(Rule, Option<Prop
         }
         "data_bars" => (parse_bars(x, &w)?, None),
         "field_value" | "web_url" => {
-            let fo = obj(x, &w)?;
+            let fo = as_obj(x, &w)?;
             check_keys(
                 fo,
                 if k == "field_value" {
@@ -1354,7 +1351,7 @@ fn container_item(
 
 fn parse_item(item: &Value, i: usize, ctx: &Ctx<'_>, ops: &mut Ops) -> Result<ItemKey, String> {
     let what = format!("conditional[{i}]");
-    let o = obj(item, &what)?;
+    let o = as_obj(item, &what)?;
     check_keys(o, &["target", "series", "occurrence", "apply_to", "rule"], &what)?;
     let rule_v = o
         .get("rule")

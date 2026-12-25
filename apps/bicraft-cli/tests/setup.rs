@@ -7,9 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 const ALL: [&str; 5] = ["claude_code", "claude_desktop", "vscode", "cursor", "codex"];
 

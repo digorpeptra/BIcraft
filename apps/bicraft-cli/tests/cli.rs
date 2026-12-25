@@ -5,9 +5,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 fn bicraft() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bicraft-cli"))
@@ -67,7 +65,6 @@ fn mcp_handshake_and_validate_dax_over_stdio() {
     assert_eq!(r["id"], 3);
     assert_eq!(r["result"]["structuredContent"]["valid"], true);
 
-    drop(send);
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
@@ -314,7 +311,7 @@ fn rdl_outlines_a_paginated_report() {
 fn commands_describe_version() {
     let (code, v) = exit_code(&["commands", "dax"]);
     assert_eq!(code, 0);
-    assert_eq!(v[0]["id"], "dax.validate");
+    assert_eq!(v["commands"][0]["id"], "dax.validate");
     let (code, v) = exit_code(&["describe", "file.open"]);
     assert_eq!(code, 0);
     assert_eq!(v["id"], "file.open");

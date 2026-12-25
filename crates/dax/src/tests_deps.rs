@@ -383,3 +383,14 @@ fn context_transition_columns_depend_on_each_other() {
     }
     assert!(find_cycles(&keyed).is_empty());
 }
+
+/// `COUNTROWS()` counts the table of the measure or column that calls it, and depends on it.
+#[test]
+fn a_count_without_a_table_reads_the_home_table() {
+    let of = |text, home| expression_dependencies(&base(), text, home, false);
+    assert_eq!(
+        of("VAR n = COUNTROWS() RETURN n + 1", Some("Sales")),
+        [t("Sales")]
+    );
+    assert_eq!(of("COUNTROWS()", None), []);
+}

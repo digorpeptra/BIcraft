@@ -17,8 +17,9 @@ const MAX_TAG: usize = 35;
 /// Most fields named in one auto title (values / categories), like the viewer.
 const TITLE_VALUES: usize = 3;
 const TITLE_CATEGORIES: usize = 2;
-/// Longest generated label or title, in characters.
-const MAX_LABEL: usize = 400;
+/// Longest generated label or title, in characters: a name (at most 1,024) with the words around it, as
+/// an export writes it whole.
+const MAX_LABEL: usize = 1_200;
 
 /// Languages with a phrase table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +46,9 @@ struct Phrases {
     /// Joins the other field names ("A, B and C").
     list_sep: &'static str,
     blank: &'static str,
+    /// In place of a value the report names that a server's model roles hide (BIcraft's own
+    /// wording).
+    unseen_value: &'static str,
     total: &'static str,
     all: &'static str,
     multiple_selections: &'static str,
@@ -61,6 +65,13 @@ struct Phrases {
     no_filters_applied: &'static str,
     /// Under a pie, donut, funnel or treemap, before their number (BIcraft's own wording).
     negatives_not_drawn: &'static str,
+    /// Under a visual that shows the first rows of its result, before their number (BIcraft's own
+    /// wording).
+    first_rows_only: &'static str,
+    /// Under a chart past the series it draws, and a matrix past its columns, before their number
+    /// (BIcraft's own wording).
+    series_not_drawn: &'static str,
+    columns_not_drawn: &'static str,
     /// The live viewer's button that opens the saved file in Power BI Desktop.
     open_in_desktop: &'static str,
     year: &'static str,
@@ -92,6 +103,14 @@ struct Phrases {
     visual_error_legend: &'static str,
     /// A calculation group applied to sparklines as a whole.
     visual_error_sparkline_group: &'static str,
+    /// The measure `{0}` gives an error of DAX's, `{1}`.
+    visual_error_measure: &'static str,
+    /// The aggregated column `{0}` gives one.
+    visual_error_value: &'static str,
+    /// Why, for a Currency past its range.
+    visual_error_too_large: &'static str,
+    /// Why, for a Currency divided by 0 or by a blank.
+    visual_error_by_zero: &'static str,
 }
 
 const EN: Phrases = Phrases {
@@ -99,6 +118,7 @@ const EN: Phrases = Phrases {
     and: " and ",
     list_sep: ", ",
     blank: "(Blank)",
+    unseen_value: "(a value you cannot see)",
     total: "Total",
     all: "All",
     multiple_selections: "Multiple selections",
@@ -111,6 +131,9 @@ const EN: Phrases = Phrases {
     empty_visual: "Add fields to show data in this visual",
     no_filters_applied: "No active filter",
     negatives_not_drawn: "Negative values not drawn",
+    first_rows_only: "First rows only",
+    series_not_drawn: "Series not drawn",
+    columns_not_drawn: "Columns not drawn",
     open_in_desktop: "Open in Power BI Desktop",
     year: "Year",
     quarter: "Quarter",
@@ -132,6 +155,10 @@ const EN: Phrases = Phrases {
     visual_error_calculation: "The visual calculation {0} has an error.",
     visual_error_legend: "With a legend, this chart takes a single value: remove the other values or the legend.",
     visual_error_sparkline_group: "A calculation group applies to these sparklines as a whole: apply it to each point instead.",
+    visual_error_measure: "The measure {0} has an error: {1}",
+    visual_error_value: "{0} has an error: {1}",
+    visual_error_too_large: "a Currency result is too large or too small.",
+    visual_error_by_zero: "a Currency is divided by zero.",
 };
 
 const FR: Phrases = Phrases {
@@ -139,6 +166,7 @@ const FR: Phrases = Phrases {
     and: " et ",
     list_sep: ", ",
     blank: "(Vide)",
+    unseen_value: "(une valeur que vous ne voyez pas)",
     total: "Total",
     all: "Tout",
     multiple_selections: "Plusieurs sélections",
@@ -151,6 +179,9 @@ const FR: Phrases = Phrases {
     empty_visual: "Ajoutez des champs pour afficher des données dans ce visuel",
     no_filters_applied: "Aucun filtre actif",
     negatives_not_drawn: "Valeurs négatives non dessinées",
+    first_rows_only: "Premières lignes seulement",
+    series_not_drawn: "Séries non dessinées",
+    columns_not_drawn: "Colonnes non dessinées",
     open_in_desktop: "Ouvrir dans Power BI Desktop",
     year: "Année",
     quarter: "Trimestre",
@@ -172,6 +203,10 @@ const FR: Phrases = Phrases {
     visual_error_calculation: "Le calcul visuel {0} contient une erreur.",
     visual_error_legend: "Avec une légende, ce graphique ne prend qu'une valeur : retirez les autres valeurs ou la légende.",
     visual_error_sparkline_group: "Un groupe de calcul s'applique à ces graphiques sparkline dans leur ensemble : appliquez-le à chaque point.",
+    visual_error_measure: "La mesure {0} contient une erreur : {1}",
+    visual_error_value: "{0} contient une erreur : {1}",
+    visual_error_too_large: "un résultat de type Devise est trop grand ou trop petit.",
+    visual_error_by_zero: "une valeur de type Devise est divisée par zéro.",
 };
 
 // The six tables below are BIcraft's own translations, made from the meaning of the English
@@ -184,6 +219,7 @@ const DE: Phrases = Phrases {
     and: " und ",
     list_sep: ", ",
     blank: "(ohne Wert)",
+    unseen_value: "(ein Wert, den Sie nicht sehen)",
     total: "Gesamtsumme",
     all: "Alle",
     multiple_selections: "Mehrere ausgewählt",
@@ -196,6 +232,9 @@ const DE: Phrases = Phrases {
     empty_visual: "Felder hinzufügen, damit dieses Visual Daten zeigt",
     no_filters_applied: "Kein Filter aktiv",
     negatives_not_drawn: "Negative Werte nicht gezeichnet",
+    first_rows_only: "Nur die ersten Zeilen",
+    series_not_drawn: "Nicht gezeichnete Reihen",
+    columns_not_drawn: "Nicht gezeichnete Spalten",
     open_in_desktop: "Mit Power BI Desktop öffnen",
     year: "Jahr",
     quarter: "Quartal",
@@ -217,6 +256,10 @@ const DE: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 const ES: Phrases = Phrases {
@@ -224,6 +267,7 @@ const ES: Phrases = Phrases {
     and: " y ",
     list_sep: ", ",
     blank: "(sin valor)",
+    unseen_value: "(un valor que no puede ver)",
     total: "Total general",
     all: "Todos",
     multiple_selections: "Selección múltiple",
@@ -236,6 +280,9 @@ const ES: Phrases = Phrases {
     empty_visual: "Añada campos para que este objeto visual muestre datos",
     no_filters_applied: "Sin filtro activo",
     negatives_not_drawn: "Valores negativos no dibujados",
+    first_rows_only: "Solo las primeras filas",
+    series_not_drawn: "Series sin dibujar",
+    columns_not_drawn: "Columnas sin dibujar",
     open_in_desktop: "Abrir con Power BI Desktop",
     year: "Año",
     quarter: "Trimestre",
@@ -257,6 +304,10 @@ const ES: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 const IT: Phrases = Phrases {
@@ -264,6 +315,7 @@ const IT: Phrases = Phrases {
     and: " e ",
     list_sep: ", ",
     blank: "(senza valore)",
+    unseen_value: "(un valore che non puoi vedere)",
     total: "Totale complessivo",
     all: "Tutti",
     multiple_selections: "Più valori selezionati",
@@ -276,6 +328,9 @@ const IT: Phrases = Phrases {
     empty_visual: "Aggiungere campi perché questo oggetto visivo mostri dati",
     no_filters_applied: "Nessun filtro attivo",
     negatives_not_drawn: "Valori negativi non disegnati",
+    first_rows_only: "Solo le prime righe",
+    series_not_drawn: "Serie non disegnate",
+    columns_not_drawn: "Colonne non disegnate",
     open_in_desktop: "Apri con Power BI Desktop",
     year: "Anno",
     quarter: "Trimestre",
@@ -297,6 +352,10 @@ const IT: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 const NL: Phrases = Phrases {
@@ -304,6 +363,7 @@ const NL: Phrases = Phrases {
     and: " en ",
     list_sep: ", ",
     blank: "(zonder waarde)",
+    unseen_value: "(een waarde die u niet ziet)",
     total: "Eindtotaal",
     all: "Alles",
     multiple_selections: "Meer dan één gekozen",
@@ -316,6 +376,9 @@ const NL: Phrases = Phrases {
     empty_visual: "Voeg velden toe zodat deze visual gegevens toont",
     no_filters_applied: "Geen filter actief",
     negatives_not_drawn: "Negatieve waarden niet getekend",
+    first_rows_only: "Alleen de eerste rijen",
+    series_not_drawn: "Niet-getekende reeksen",
+    columns_not_drawn: "Niet-getekende kolommen",
     open_in_desktop: "Met Power BI Desktop openen",
     year: "Jaar",
     quarter: "Kwartaal",
@@ -337,6 +400,10 @@ const NL: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 const PT: Phrases = Phrases {
@@ -344,6 +411,7 @@ const PT: Phrases = Phrases {
     and: " e ",
     list_sep: ", ",
     blank: "(sem valor)",
+    unseen_value: "(um valor que não pode ver)",
     total: "Total geral",
     all: "Todos",
     multiple_selections: "Seleção múltipla",
@@ -356,6 +424,9 @@ const PT: Phrases = Phrases {
     empty_visual: "Adicione campos para que este visual mostre dados",
     no_filters_applied: "Sem filtro ativo",
     negatives_not_drawn: "Valores negativos não desenhados",
+    first_rows_only: "Apenas as primeiras linhas",
+    series_not_drawn: "Séries não desenhadas",
+    columns_not_drawn: "Colunas não desenhadas",
     open_in_desktop: "Abrir com o Power BI Desktop",
     year: "Ano",
     quarter: "Trimestre",
@@ -377,6 +448,10 @@ const PT: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 const JA: Phrases = Phrases {
@@ -384,6 +459,7 @@ const JA: Phrases = Phrases {
     and: "と",
     list_sep: "、",
     blank: "(値なし)",
+    unseen_value: "(表示できない値)",
     total: "総計",
     all: "全部",
     multiple_selections: "複数の値を選択中",
@@ -396,6 +472,9 @@ const JA: Phrases = Phrases {
     empty_visual: "フィールドを追加すると、このビジュアルにデータが表示されます",
     no_filters_applied: "有効なフィルターなし",
     negatives_not_drawn: "描画されない負の値",
+    first_rows_only: "最初の行のみ",
+    series_not_drawn: "描かれていない系列",
+    columns_not_drawn: "描かれていない列",
     open_in_desktop: "Power BI Desktop で開く",
     year: "年",
     quarter: "四半期",
@@ -417,6 +496,10 @@ const JA: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 const ZH: Phrases = Phrases {
@@ -424,6 +507,7 @@ const ZH: Phrases = Phrases {
     and: "和",
     list_sep: "、",
     blank: "(无值)",
+    unseen_value: "(您看不到的值)",
     total: "合计",
     all: "所有",
     multiple_selections: "已选多个值",
@@ -436,6 +520,9 @@ const ZH: Phrases = Phrases {
     empty_visual: "添加字段后，此视觉对象将显示数据",
     no_filters_applied: "没有生效的筛选器",
     negatives_not_drawn: "未绘制的负值",
+    first_rows_only: "仅显示最前面的行",
+    series_not_drawn: "未绘制的系列",
+    columns_not_drawn: "未绘制的列",
     open_in_desktop: "用 Power BI Desktop 打开",
     year: "年",
     quarter: "季度",
@@ -457,6 +544,10 @@ const ZH: Phrases = Phrases {
     visual_error_calculation: EN.visual_error_calculation,
     visual_error_legend: EN.visual_error_legend,
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
+    visual_error_measure: EN.visual_error_measure,
+    visual_error_value: EN.visual_error_value,
+    visual_error_too_large: EN.visual_error_too_large,
+    visual_error_by_zero: EN.visual_error_by_zero,
 };
 
 impl Lang {
@@ -584,6 +675,11 @@ impl UiLanguage {
         })
     }
 
+    /// What stands for a value a server's model roles hide (`role_values.rs`).
+    pub(crate) fn unseen_value(&self) -> &'static str {
+        self.lang.phrases().unseen_value
+    }
+
     /// The normalized tag (`fr-FR`).
     pub fn tag(&self) -> &str {
         &self.tag
@@ -591,6 +687,22 @@ impl UiLanguage {
 
     fn p(&self) -> &'static Phrases {
         self.lang.phrases()
+    }
+
+    /// What to say when the language asked for has no phrases, so that English is used.
+    pub fn not_translated(&self) -> Option<String> {
+        self.fallback.then(|| {
+            format!(
+                "`{}` is not a language BIcraft writes in ({}): automatic titles, (Blank) and Total are in English",
+                self.tag,
+                SUPPORTED_LANGUAGES.join(", ")
+            )
+        })
+    }
+
+    /// What a blank value is called: `(Blank)`, `(Vide)`…
+    pub(crate) fn blank(&self) -> &'static str {
+        self.p().blank
     }
 
     /// The snapshot's `ui` object: `{language, strings_language, fallback?, strings}`.
@@ -602,48 +714,58 @@ impl UiLanguage {
         if self.fallback {
             o.insert("fallback".into(), json!(true));
         }
-        o.insert(
-            "strings".into(),
-            json!({
-                "title_by": p.title_by,
-                "and": p.and,
-                "list_separator": p.list_sep,
-                "blank": p.blank,
-                "total": p.total,
-                "all": p.all,
-                "multiple_selections": p.multiple_selections,
-                "select_all": p.select_all,
-                "search": p.search,
-                "other": p.other,
-                "increase": p.increase,
-                "decrease": p.decrease,
-                "goal": p.goal,
-                "empty_visual": p.empty_visual,
-                "no_filters_applied": p.no_filters_applied,
-                "negatives_not_drawn": p.negatives_not_drawn,
-                "open_in_desktop": p.open_in_desktop,
-                "year": p.year,
-                "quarter": p.quarter,
-                "month": p.month,
-                "day": p.day,
-                "today": p.today,
-                "visual_error": p.visual_error,
-                "visual_error_calculation": p.visual_error_calculation,
-                "visual_error_legend": p.visual_error_legend,
-                "visual_error_sparkline_group": p.visual_error_sparkline_group,
-                "aggregations": {
-                    "sum": p.sum,
-                    "avg": p.average,
-                    "min": p.min,
-                    "max": p.max,
-                    "countnonnull": p.count,
-                    "count": p.distinct_count,
-                    "median": p.median,
-                    "standarddeviation": p.std_dev,
-                    "variance": p.variance,
-                },
-            }),
-        );
+        let errors = json!({
+            "visual_error": p.visual_error,
+            "visual_error_calculation": p.visual_error_calculation,
+            "visual_error_legend": p.visual_error_legend,
+            "visual_error_sparkline_group": p.visual_error_sparkline_group,
+            "visual_error_measure": p.visual_error_measure,
+            "visual_error_value": p.visual_error_value,
+            "visual_error_too_large": p.visual_error_too_large,
+            "visual_error_by_zero": p.visual_error_by_zero,
+        });
+        let mut strings = json!({
+            "title_by": p.title_by,
+            "and": p.and,
+            "list_separator": p.list_sep,
+            "blank": p.blank,
+            "total": p.total,
+            "all": p.all,
+            "multiple_selections": p.multiple_selections,
+            "select_all": p.select_all,
+            "search": p.search,
+            "other": p.other,
+            "increase": p.increase,
+            "decrease": p.decrease,
+            "goal": p.goal,
+            "empty_visual": p.empty_visual,
+            "no_filters_applied": p.no_filters_applied,
+            "negatives_not_drawn": p.negatives_not_drawn,
+            "first_rows_only": p.first_rows_only,
+            "series_not_drawn": p.series_not_drawn,
+            "columns_not_drawn": p.columns_not_drawn,
+            "open_in_desktop": p.open_in_desktop,
+            "year": p.year,
+            "quarter": p.quarter,
+            "month": p.month,
+            "day": p.day,
+            "today": p.today,
+            "aggregations": {
+                "sum": p.sum,
+                "avg": p.average,
+                "min": p.min,
+                "max": p.max,
+                "countnonnull": p.count,
+                "count": p.distinct_count,
+                "median": p.median,
+                "standarddeviation": p.std_dev,
+                "variance": p.variance,
+            },
+        });
+        if let (Some(all), Value::Object(errors)) = (strings.as_object_mut(), errors) {
+            all.extend(errors);
+        }
+        o.insert("strings".into(), strings);
         Value::Object(o)
     }
 

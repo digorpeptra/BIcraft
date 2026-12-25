@@ -3,13 +3,19 @@
 //! (`{"date": "2024-01-31"}`, `{"datetime": "2024-01-31T10:30:00"}`).
 
 use bicraft_data::m::transform::{FilterOp, Literal};
-use bicraft_data::m::transform_more::{ColumnOp, MAX_ROWS, MAX_RULES, More, OpArgs, Rule, Stat};
+use bicraft_data::m::transform_more::{
+    Argument, Arithmetic, ColumnOp, MAX_ARGUMENTS, MAX_ROWS, MAX_RULES, More, OpArgs, Rule, Stat,
+};
 use serde_json::Value;
 
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// The kinds read here.
-pub(crate) const KINDS: [&str; 22] = [
+pub(crate) const KINDS: [&str; 28] = [
+    "count_rows",
+    "to_list",
+    "split_length",
+    "calculate",
     "remove_top_rows",
     "remove_bottom_rows",
     "keep_top_rows",
@@ -32,6 +38,8 @@ pub(crate) const KINDS: [&str; 22] = [
     "conditional_column",
     "column_op",
     "statistics",
+    "column_arithmetic",
+    "invoke_function",
 ];
 
 fn digits(s: &str, at: std::ops::Range<usize>) -> Option<u32> {
@@ -140,12 +148,42 @@ pub(crate) fn more(v: &Value, kind: &str) -> Option<Result<More, String>> {
     Some(read(v, kind))
 }
 
+/// The `arguments` (or `args`) of an invoked function: `[{column} | {value}]`, in its parameters'
+/// order.
+fn arguments(v: &Value) -> Result<Vec<Argument>, String> {
+    let list = match v.get("arguments").or_else(|| v.get("args")) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) if a.len() <= MAX_ARGUMENTS => a,
+        _ => {
+            return Err(format!(
+                "`arguments` must be a list of at most {MAX_ARGUMENTS} {{column}} or {{value}}"
+            ));
+        }
+    };
+    list.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let at = |e: String| format!("arguments[{i}]: {e}");
+            allow(a, &["column", "value"]).map_err(at)?;
+            match (a.get("column"), a.get("value")) {
+                (Some(_), None) => Ok(Argument::Column(str_param(a, "column").map_err(at)?.to_string())),
+                (None, Some(x)) => super::query_steps::literal(Some(x), "value")
+                    .map(Argument::Value)
+                    .map_err(at),
+                _ => Err(at("give `column` or `value`".into())),
+            }
+        })
+        .collect()
+}
+
 fn read(v: &Value, kind: &str) -> Result<More, String> {
     let keys: &[&str] = match kind {
+        "to_list" => &["kind", "column"],
+        "split_length" => &["kind", "column", "length", "parts"],
         "remove_top_rows" | "remove_bottom_rows" | "keep_top_rows" | "keep_bottom_rows" => &["kind", "count"],
         "keep_range" => &["kind", "first", "count"],
         "remove_alternate_rows" => &["kind", "first", "remove", "keep"],
-        "remove_blank_rows" | "reverse_rows" | "transpose" | "demote_headers" => &["kind"],
+        "count_rows" | "remove_blank_rows" | "reverse_rows" | "transpose" | "demote_headers" => &["kind"],
         "remove_errors" | "keep_errors" | "fill_down" | "fill_up" | "reorder_columns" => &["kind", "columns"],
         "replace_errors" => &["kind", "columns", "value"],
         "duplicate_column" => &["kind", "column", "name"],
@@ -153,12 +191,22 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
         "merge_columns" => &["kind", "columns", "delimiter", "name", "add"],
         "conditional_column" => &["kind", "name", "rules", "otherwise"],
         "statistics" => &["kind", "op", "columns", "add", "name"],
+        "calculate" => &["kind", "op", "columns", "name"],
+        "column_arithmetic" => &["kind", "op", "columns", "name", "skip_blanks"],
+        "invoke_function" => &["kind", "function", "arguments", "args", "name"],
         _ => &[
             "kind", "op", "columns", "add", "name", "text", "end", "count", "start", "number",
         ],
     };
     allow(v, keys)?;
     Ok(match kind {
+        "count_rows" => More::CountRows,
+        "to_list" => More::ToList(str_param(v, "column")?.to_string()),
+        "split_length" => More::SplitLength {
+            column: str_param(v, "column")?.to_string(),
+            length: count(v, "length", None, 1)?,
+            parts: usize::try_from(count(v, "parts", Some(2), 1)?).unwrap_or(usize::MAX),
+        },
         "remove_top_rows" => More::RemoveTopRows(count(v, "count", None, 1)?),
         "remove_bottom_rows" => More::RemoveBottomRows(count(v, "count", None, 1)?),
         "keep_top_rows" => More::KeepTopRows(count(v, "count", None, 1)?),
@@ -250,6 +298,26 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
                 name: opt_str(v, "name")?.map(str::to_string),
             }
         }
+        // `calculate`: with the blanks left out of a sum and a product
+        "column_arithmetic" | "calculate" => {
+            let op = str_param(v, "op")?;
+            More::ColumnArithmetic {
+                op: Arithmetic::from_name(op).ok_or_else(|| {
+                    format!(
+                        "unknown `op` `{op}` (expected {})",
+                        Arithmetic::ALL.map(Arithmetic::name).join(", ")
+                    )
+                })?,
+                columns: names(v, "columns")?,
+                name: opt_str(v, "name")?.map(str::to_string),
+                skip_blanks: opt_bool(v, "skip_blanks")?.unwrap_or(kind == "calculate"),
+            }
+        }
+        "invoke_function" => More::InvokeFunction {
+            function: str_param(v, "function")?.to_string(),
+            arguments: arguments(v)?,
+            name: opt_str(v, "name")?.map(str::to_string),
+        },
         _ => {
             let number = match v.get("number") {
                 None | Some(Value::Null) => None,

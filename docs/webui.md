@@ -120,8 +120,8 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   version. A build without the app serves the HTML page and says why; `--ui egui` there is an error.
   The embed page has always been the app, and its address does not change.
 - **A browser that cannot run the app** (no WebAssembly, or neither WebGL 2 nor WebGPU) gets one
-  sentence and the link to the HTML page, `?ui=html` (`crates/view/src/webui/boot.js`, in English or
-  French); so does one where the app finds no way to draw when it starts. An embedded report has the
+  sentence and the link to the HTML page, `?ui=html` (`crates/view/src/webui/boot.js`, in the app's
+  seven languages); so does one where the app finds no way to draw when it starts. An embedded report has the
   sentence without the link: the HTML page asks for a sign-in.
 - **Same checks as the HTML page**: `Host` (DNS rebinding), authentication, the workspace ACL,
   GET only; interactions keep the token, `Origin` and `Sec-Fetch-Site` checks.
@@ -223,8 +223,17 @@ parameter's slider, one row of a matrix expanded or collapsed and the points a c
 have no control in the words; a visual in focus mode is described as the page has it. Tested on the
 outline (`the_outline_says_what_the_page_draws`, `the_outlines_controls_operate_the_report`,
 `tests/outline_ui_tests.rs`) and on the
-tree (`tests/spoken_ui_tests.rs`, `tests/window_words_ui_tests.rs`), and in Chromium with real key presses
-(`apps/bicraft-cli/tests/browser_control.rs`, [ci.md](ci.md#the-browser-tests)); not tried with a screen reader (G84).
+tree (`tests/spoken_ui_tests.rs`, `tests/window_words_ui_tests.rs`), and in Chromium, Firefox and WebKit with real key presses
+(`apps/bicraft-cli/tests/browser_control.rs`, [ci.md](ci.md#the-browser-tests)); not tried with a screen reader, unlike the desktop app (G84).
+
+
+**The HTML page** (`--ui html`, 2026-12-24, G604). Each visual is a group named by its title and type, in the
+reading order, described by its author's alt text or by what its values say; a chart, a table and a matrix
+hold their first 100 rows as an HTML table that is read, not seen (`tellVisual` in
+`crates/view/src/page.html`, the twin of `crates/render/src/told.rs`, in French or English as the browser). The page shown is
+its first heading, the visuals' titles the next ones. axe-core finds no violation on the report's pages, the
+Model and the Validation tabs (Chromium, synthetic reports); before, six rules failed. Not tried with a
+screen reader.
 
 ## Building and embedding
 
@@ -319,7 +328,8 @@ the figures do not add up exactly. Before G259 everything was in the first downl
 | The interface in five languages (English and French are in the code) | 1.64 MB | 0.48 MB | loaded: one, when chosen |
 | Fonts with Calibri's widths (Carlito, four faces) | 0.82 MB | 0.33 MB | loaded, each face alone: a text in Calibri |
 | Noto subsets (symbols, Greek, Cyrillic, mathematics, emoji) | 0.46 MB | 0.24 MB | in the module |
-| Detailed map (1:50m) | 0.31 MB | 0.22 MB | loaded: a map that needs it |
+| Detailed map (1:50m; without its towns since 2026-12-23) | 0.27 MB | 0.19 MB | loaded: a map that needs it |
+| Towns of 1:10m and continents (since 2026-12-23) | 0.23 MB | 0.15 MB | loaded: a map with names of places, or zoomed in |
 | Regions, states and names of countries (since 2026-12-23) | 1.16 MB | 0.74 MB | loaded: a map with names of places |
 | The templates' names and pictures | 0.20 MB | 0.20 MB | loaded: the gallery of templates |
 | The icon gallery | 0.15 MB | 0.15 MB | loaded: Insert › Icons, the icons of values |
@@ -349,7 +359,7 @@ another crate counts for the library):
 unchanged and asks for nothing. In the browser the first use of a part asks for it, once:
 
 ```text
-GET parts/icons.bin | templates.bin | basemap.bin | regions.bin | lang-<tag>.txt | metric-sans-<face>.ttf     beside the page's own files (…/app/, …/embed/)
+GET parts/icons.bin | templates.bin | basemap.bin | regions.bin | places.bin | lang-<tag>.txt | metric-sans-<face>.ttf     beside the page's own files (…/app/, …/embed/)
 ```
 
 - `cargo xtask webui` writes them into `parts/` of the bundle, `crates/view/build.rs` embeds them in the
@@ -358,9 +368,9 @@ GET parts/icons.bin | templates.bin | basemap.bin | regions.bin | lang-<tag>.txt
 - Until a list is here, its place says "Loading from the server…"; when the server cannot give it, a
   message says so with a "Try again" button. The interface stays in English until its language is here,
   and a message says when it cannot be had.
-- A map drawn before `basemap.bin` (1:50m countries, lakes, cities) or `regions.bin` (regions, states,
-  names of countries) has come shows the countries and says "Loading the map…" at its corner; the
-  page is drawn again when the part comes. A map at latitude and longitude over the whole world asks for neither.
+- A map drawn before `basemap.bin` (1:50m countries, lakes), `regions.bin` (regions, states,
+  names of countries) or `places.bin` (towns, continents) has come shows the countries and says "Loading the map…" at its corner; the
+  page is drawn again when the part comes. A map at latitude and longitude over the whole world asks for none of them.
   When the server cannot give one, the map says so: loading the page again asks again.
 - Text in Calibri is drawn at once with the next face of its list (Selawik, wider), and the page again
   with Calibri's widths when the face it needs has come: regular, bold, italic and bold italic are four
@@ -444,7 +454,7 @@ GET parts/icons.bin | templates.bin | basemap.bin | regions.bin | lang-<tag>.txt
   driven over WebDriver BiDi, on `bicraft-cli view …/visuals.pbip --ui egui`: the report page draws
   with WebGPU, and with WebGPU turned off (`dom.webgpu.enabled = false`) through the WebGL2
   fallback; a click on a page tab changes the page, a click on a slicer item filters
-  the visuals (French chrome from the browser's language). `?webgl` forces WebGL2.
+  the visuals (the page's menus and dialogs in the browser's language, one of the app's seven). `?webgl` forces WebGL2.
 - **Manual check**: build the bundle, build `bicraft-cli`
   with `BICRAFT_WEBUI_DIR`, run `bicraft-cli view crates/engine/tests/fixtures/layout-oracle/visuals/legacy/visuals.pbip --open`,
   check that the page tabs and the page appear, a slicer click filters, the Model view and the
@@ -490,8 +500,12 @@ to the active document's source as `Request::Command` and answered with `Update:
   snapshot, event stream and assets (`?v=<its view>`), interacts with its own token, and runs its
   commands at its own MCP endpoint (`/w/<id>/mcp/view/<view>`). The tabs work side by side as the
   desktop's: one tab's edits never reach another, switching tabs with unsaved edits is allowed and
-  reopens nothing, the background tabs keep taking in their updates, and Save writes that tab's
-  file. Closing a tab closes its view (`POST …/api/close?v=`), its session with it. When the
+  reopens nothing, the answers of a background tab's commands still arrive, and Save writes that tab's
+  file. Only the tab shown holds an event stream (`Browser::shown`, `apps/bicraft-web/src/web.rs`): a
+  browser opens six connections to a server over HTTP/1.1, all its pages together, and with a stream
+  for each of five files no request could leave the page. A tab behind reads its snapshot again when it
+  comes back, and uses its view every 45 seconds at the least so that the server neither closes it nor
+  gives its place away. Closing a tab closes its view (`POST …/api/close?v=`), its session with it. When the
   page itself goes (its browser tab or window closed, a reload, another page loaded), the app
   closes every view its tabs still hold the same way on `pagehide`, as `keepalive` requests that
   outlive the page, so the server drops them at once instead of after `--view-idle` (their
@@ -517,7 +531,8 @@ to the active document's source as `Request::Command` and answered with `Update:
     otherwise it answers 429, and a 503 when its memory is nearly full or the workspace is busy:
     the tab closes and the **tab strip shows the server's message** (`⚠ …`, a click dismisses
     it). Idle views expire on the server (`--view-idle`, 30 min; four times as long with unsaved
-    edits); a tab whose view expired shows the server's 404 message.
+    edits); a tab whose view is gone (a restart, a computer that slept) opens a new one on its file, and shows
+    the server's 404 message instead when it had unsaved edits.
   - **Readers** get read-only views: the saved state of their file (never an editor's unsaved
     edits), read commands only; the ribbon greys editing commands as for the page's view.
   - Tests: `browser_tabs_show_different_files_at_once` (three tabs, three sources and files,
@@ -659,6 +674,11 @@ the menus call too).
   Ctrl+R still reload the page (`protocol::stops_browser_key`). Browsers never hand Ctrl+N (a new
   window) to a page, so New (`model.new`) is **Alt+N** in the browser
   (`registry::BROWSER_CHORDS`); its tooltip and its palette row say so in the browser only.
+  Firefox keeps Ctrl+Shift+P too (a private window), so **Alt+Q** opens the palette as well in every
+  browser, and the list of shortcuts has it there. The page also stops what a browser does with F6 and
+  Ctrl+F6 (Firefox moves the focus out of the page) and Ctrl+M (Firefox mutes the tab); in an embedded report
+  F6 alone stays the browser's. Ctrl+F and Ctrl+H are the app's in the DAX query and TMDL views, the formula
+  bar and the options (`keyboard::finds`), the browser's elsewhere.
 - Tests: `crates/ui/src/tests/palette_ui_tests.rs` (search, keyboard, French, reasons, a reader,
   every command's form drawn empty and with hostile values, runs through the engine, checks
   before Run, shortcuts, the same frames in both shells), and `every_command_has_a_button` reads
@@ -679,7 +699,7 @@ same way. A page cannot listen on a port, so the viewer server relays: the agent
 request to the server, the server hands it to the app page over an event stream, the page runs
 it in the window (`bicraft_ui::control`, the code the desktop runs) and posts the reply back.
 
-```text
+```text needs-app
 bicraft-cli view Sales.pbip --open --control               # the app page and the relay
 bicraft-cli ui --view ui.inspect                        # the token file of bicraft-cli view
 bicraft-cli ui --view ui.screenshot --out page.png      # the canvas as drawn (WebGPU or WebGL2)
@@ -744,6 +764,9 @@ app page ◀── GET /api/control/events (SSE `event: control` {seq, request})
   `server.views` and a request addressed to that document view, the palette, a form, the Model
   view, and `ui.screenshot` of the canvas (PNG). Run it with a `bicraft-cli` built with the app
   embedded:
+
+  Since 2026-12-24 the same tests, and others that press keys, run in Chromium and WebKit too
+  ([ci.md](ci.md#the-browser-tests)).
 
   ```text
   set BICRAFT_WEBUI_TOOLS=<TOOLS> & cargo xtask webui        # the bundle
@@ -887,6 +910,7 @@ difference is the shell's.
 | Dropdown slicer popup | ✅ | ✅ | |
 | Scroll bars of tables, matrices, multi-row cards, slicers and chart categories (thumb, track, wheel, keys; role `scrollbar`) | ✅ | ✅ | page.html since 2026-12-18 (#35, G165): every one, its column, bar and combo charts' categories and a waterfall's breakdown steps included (in high contrast the server draws from the positions `s`); a waterfall breakdown's Fluent 2 bar and the grid of small multiples, by rows of panels through every multiple (windows past the snapshot's rows read through the view's `rows` interaction), since 2026-12-21 |
 | Slicer items as check boxes or radio buttons, walked from the keyboard (Ctrl+Right, arrows, Space, Ctrl+Space, Escape) | ✅ | ✅ | page.html since 2026-12-18 (G175): `role` `checkbox` / `radio`, `aria-checked`, `aria-posinset`, a group named after the slicer, the live region says the new state |
+| A chart's points walked from the keyboard (Ctrl+Right, arrows, Home, End, Enter, Ctrl+Space, Escape) | ✅ | ✅ | page.html since 2026-12-24 (G315): a line chart's categories one by one, then its analysis lines, forecasts and anomalies, which the app does not walk |
 | Between / before / after popup (Apply, Clear, Enter) | ✅ | ✅ | |
 | Relative date popup | ✅ | ✅ | |
 | Text slicer popup | ✅ | ✅ | |
@@ -994,7 +1018,8 @@ difference is the shell's.
   export as editors do, within the report's Export data setting, and nothing is written into
   the workspace ([server-mode.md](server-mode.md), "Exports from the viewer"). Print's PDF is
   shown as an `application/pdf` blob in a hidden frame whose `print()` runs once it loads (the
-  browser's print dialog; downloaded when the frame cannot be set up). Convert and Redact a
+  browser's print dialog; downloaded when the frame cannot be set up, when the browser refuses
+  the print, as WebKit does, or when the PDF has not loaded in the frame after 10 s). Convert and Redact a
   copy download a PBIX, a PBIT or, for a project, a ZIP of its folder. A reader under model
   roles gets no model documentation, no converted file and no redacted copy (each holds what
   its roles hide), told why. A refusal is said in the dialog, translated. Save a copy as still

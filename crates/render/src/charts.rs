@@ -1135,7 +1135,7 @@ fn trend_fits(
         if sk(l, "kind") != "trend" {
             continue;
         }
-        for se in ser.iter().take(12) {
+        for se in ser {
             let points = || {
                 shown
                     .clone()
@@ -1974,12 +1974,15 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 None if edge => Bands::edge(n, r - l, ip, minw),
                 None => Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)),
             }
+            .among(cd.among)
             .scroll_to(ctx.scrolled_to());
             if ta.is_none() && reach > l + bands.mid(bands.from) {
                 // solve l + mid(0) = reach with mid(0) proportional to the plot width
                 let k = bands.mid(bands.from) / (r - l).max(1.0);
                 l = ((reach - k * r) / (1.0 - k).max(0.1)).max(l);
-                bands = Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)).scroll_to(ctx.scrolled_to());
+                bands = Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx))
+                    .among(cd.among)
+                    .scroll_to(ctx.scrolled_to());
             }
             let c = match &ta {
                 Some(ta) => {
@@ -2108,7 +2111,8 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let mut pos = pos_of(j);
             // a negative bar reaching the plot's bottom has no room below it: the category names
             // are there, so its label goes inside its end (R50)
-            if pos == LabelPos::OutsideEnd && !up && base_y + 9.0 + lh / 2.0 > bb {
+            let turned = pos == LabelPos::OutsideEnd && !up && base_y + 9.0 + lh / 2.0 > bb;
+            if turned {
                 pos = LabelPos::InsideEnd;
             }
             let inside = pos != LabelPos::OutsideEnd;
@@ -2142,15 +2146,17 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             };
             // a conditional label colour (labels.color by rule) first
             let own = ser.get(j).and_then(|s| s.lpts.get(i).copied().flatten());
+            let fill = ser.get(j).map_or(ctx.accent, |s| s.ptc(i));
             let color = if let Some(c) = own {
                 c
+            } else if turned && st.background.is_none() {
+                axes::moved_color(st, ctx.bg, fill)
             } else if inside && st.background.is_none() {
                 axes::inside_color(st, ctx.bg)
             } else {
                 st.color.unwrap_or(ctx.muted)
             };
             if inside {
-                let fill = ser.get(j).map_or(ctx.accent, |s| s.ptc(i));
                 on_fill.push((j, color, under_label(st.background, fill)));
             }
             labels.push(Label {
@@ -2315,7 +2321,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     0..texts.len(),
                     crate::timeaxis::tick_room(&ticks, r - l),
                     ccolor,
-                    &|k| l + ticks.get(k).map_or(0.0, |t| t.0),
+                    &|k| ticks.get(k).map_or(l, |t| cl.within(ctx, k, &t.1, l + t.0, b.w)),
                     bb,
                 );
             } else {
@@ -2390,7 +2396,9 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             }
             // the categories from the reader's first one (#35)
             None => (
-                Bands::laid(n, bb - t0, ip, minw, fluent2_bars(ctx)).scroll_to(ctx.scrolled_to()),
+                Bands::laid(n, bb - t0, ip, minw, fluent2_bars(ctx))
+                    .among(cd.among)
+                    .scroll_to(ctx.scrolled_to()),
                 Vec::new(),
                 None,
             ),
@@ -2540,7 +2548,8 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let mut pos = pos_of(j);
             // a negative bar reaching the plot's left edge has no room beside it: the category
             // names are there, so its label goes inside its end (R50)
-            if pos == LabelPos::OutsideEnd && !fwd && left - 7.5 - tw(ctx, &t, lp) < l {
+            let turned = pos == LabelPos::OutsideEnd && !fwd && left - 7.5 - tw(ctx, &t, lp) < l;
+            if turned {
                 pos = LabelPos::InsideEnd;
             }
             // an automatic label without its room before the content's edge goes inside the bar's
@@ -2586,15 +2595,17 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             };
             // a conditional label colour (labels.color by rule) first
             let own = ser.get(j).and_then(|s| s.lpts.get(i).copied().flatten());
+            let fill = ser.get(j).map_or(ctx.accent, |s| s.ptc(i));
             let color = if let Some(c) = own {
                 c
+            } else if turned && st.background.is_none() {
+                axes::moved_color(st, ctx.bg, fill)
             } else if inside && st.background.is_none() {
                 axes::inside_color(st, ctx.bg)
             } else {
                 st.color.unwrap_or(ctx.muted)
             };
             if inside {
-                let fill = ser.get(j).map_or(ctx.accent, |s| s.ptc(i));
                 on_fill.push((j, color, under_label(st.background, fill)));
             }
             labels.push(Label {
@@ -2922,6 +2933,12 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             _ => Kind::Line,
         };
         tell_apart([se.color], kind);
+    }
+    // then the colours of single columns, unless they follow a gradient
+    if ds.gradient.is_none() {
+        let columns = cd.series.iter().zip(&is_col).filter(|(_, c)| **c);
+        let points = columns.flat_map(|(s, _)| (0..n).map(|i| s.ptc(i)));
+        tell_values_apart(points, Kind::Fill);
     }
     let px = ctx.chart_px;
     if want_legend(f, &cd)
@@ -3281,6 +3298,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             Some(ta) => Bands::time(ta, r - l, ip),
             None => Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)),
         }
+        .among(cd.among)
         .scroll_to(ctx.scrolled_to());
         let c = match (&ta, tmap(l, r)) {
             (Some(ta), Some((a, s))) => {
@@ -3841,7 +3859,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                 0..texts.len(),
                 crate::timeaxis::tick_room(&ticks, r - l),
                 f.x.color.unwrap_or(ctx.muted),
-                &|k| l + ticks.get(k).map_or(0.0, |t| t.0),
+                &|k| ticks.get(k).map_or(l, |t| cl.within(ctx, k, &t.1, l + t.0, b.w)),
                 bb,
             );
         } else {
@@ -3912,26 +3930,20 @@ type ItemSums = (std::collections::HashMap<usize, f64>, f64);
 /// The breakdown's items (their values, in order of first appearance) and their sums per
 /// category: rows `rows`, each category's index from its value in column `ci` by `cat`, item in
 /// column `bi`, value in column `vi`; `n` categories.
-fn item_sums<'a>(
-    rows: impl Iterator<Item = &'a Vec<Value>>,
-    cat: impl Fn(&Value) -> Option<usize>,
-    (ci, bi, vi): (usize, usize, usize),
+fn item_sums(
+    rows: impl Iterator<Item = (Option<usize>, Value, Option<f64>)>,
     n: usize,
 ) -> (Vec<Value>, Vec<ItemSums>) {
     let mut keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut items: Vec<Value> = Vec::new();
     let mut per: Vec<ItemSums> = vec![(std::collections::HashMap::new(), 0.0); n];
-    for r in rows {
-        let Some(i) = r.get(ci).and_then(&cat) else {
-            continue;
-        };
-        let Some(x) = r.get(vi).and_then(fin).map(|x| x.clamp(-1e15, 1e15)) else {
+    for (cat, item, x) in rows {
+        let (Some(i), Some(x)) = (cat, x.map(|x| x.clamp(-1e15, 1e15))) else {
             continue;
         };
         let Some((sums, over)) = per.get_mut(i) else {
             continue;
         };
-        let item = r.get(bi).cloned().unwrap_or(Value::Null);
         let k = key_of(&item);
         let at = match keys.get(&k) {
             Some(at) => *at,
@@ -3987,32 +3999,35 @@ fn max_breakdowns(waterfall: &Value) -> usize {
 /// The steps each category of a waterfall takes, as [`waterfall_chart`] draws them with a
 /// breakdown: its items' changes from the previous category (the largest `max_breakdowns`, and an
 /// "Other" step for the rest) and its own column; the categories in order of first appearance in
-/// `data` (a visual's `data`: its `Category`, `Breakdown` and first value column), `waterfall`
-/// the visual's `format.waterfall`. `None` without those columns. `visual.rows` cuts a
-/// waterfall's windows of steps with it (#35).
-pub fn waterfall_steps(data: &Value, waterfall: &Value) -> Option<Vec<usize>> {
-    let cols = crate::data::arr(crate::data::get(data, "columns"));
+/// the visual's `rows` rows, `value(row, column)` a cell of theirs, whose `columns` hold its
+/// `Category`, `Breakdown` and first value; `waterfall` the visual's `format.waterfall`. `None`
+/// without those columns. `visual.rows` cuts a waterfall's windows of steps with it (#35).
+pub fn waterfall_steps(
+    columns: &[Value],
+    rows: usize,
+    value: &dyn Fn(usize, usize) -> Value,
+    waterfall: &Value,
+) -> Option<Vec<usize>> {
     let role = |c: &Value| crate::data::role_class(crate::data::sk(c, "role"));
-    let ci = cols.iter().position(|c| role(c) == crate::data::Rc::Cat)?;
-    let bi = cols
+    let ci = columns.iter().position(|c| role(c) == crate::data::Rc::Cat)?;
+    let bi = columns
         .iter()
         .position(|c| crate::data::sk(c, "role").eq_ignore_ascii_case("breakdown"))?;
-    let vi = cols.iter().position(|c| role(c) == crate::data::Rc::Val)?;
-    let rows: Vec<&Vec<Value>> = crate::data::arr(crate::data::get(data, "rows"))
-        .iter()
-        .filter_map(Value::as_array)
-        .collect();
+    let vi = columns.iter().position(|c| role(c) == crate::data::Rc::Val)?;
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for r in &rows {
-        let k = key_of(r.get(ci).unwrap_or(&Value::Null));
+    for r in 0..rows {
         let n = at.len();
-        at.entry(k).or_insert(n);
+        at.entry(key_of(&value(r, ci))).or_insert(n);
     }
     let n = at.len();
     let (items, per) = item_sums(
-        rows.iter().copied(),
-        |x| at.get(&key_of(x)).copied(),
-        (ci, bi, vi),
+        (0..rows).map(|r| {
+            (
+                at.get(&key_of(&value(r, ci))).copied(),
+                value(r, bi),
+                fin(&value(r, vi)),
+            )
+        }),
         n,
     );
     let max = max_breakdowns(waterfall);
@@ -4053,9 +4068,11 @@ fn waterfall_breakdown(
     let at: std::collections::HashMap<String, usize> =
         cd.raw.iter().enumerate().map(|(i, x)| (key_of(x), i)).collect();
     let (items, per) = item_sums(
-        ds.rows.iter(),
-        |x| at.get(&key_of(x)).copied(),
-        (ci, bi, vi),
+        ds.rows.iter().map(|r| {
+            let cat = r.get(ci).and_then(|x| at.get(&key_of(x)).copied());
+            let item = r.get(bi).cloned().unwrap_or(Value::Null);
+            (cat, item, r.get(vi).and_then(fin))
+        }),
         cd.cats.len(),
     );
     // every item's label, in order of first appearance
@@ -4145,8 +4162,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         false,
         match window {
             Some(w) => w.lead.saturating_add(w.count),
-            None if scrolls => MAX_SCROLLED_CATEGORIES,
-            None => 60,
+            None => MAX_SCROLLED_CATEGORIES,
         },
         None,
     );
@@ -4220,10 +4236,15 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         groups.push((total, last, last));
     }
     let px = ctx.chart_px;
-    // a window's steps at their place among every step
-    let n = match held.filter(|_| broken) {
-        Some((all, ..)) => all.max(before.saturating_add(steps.len())),
-        None => steps.len(),
+    // a window's steps, among blank ones where the reader is
+    let (before, n, among) = match held.filter(|_| broken) {
+        Some((all, ..)) => {
+            let held = before..before.saturating_add(steps.len());
+            let all = all.max(held.end);
+            let (start, blank, n) = crate::data::laid_out(held, all, ctx.scrolled_to());
+            (blank, n, Some((start, all)))
+        }
+        None => (0, steps.len(), None),
     };
     // Desktop's waterfall legend: increase, decrease, total
     let legend = (f.legend_show != Some(false)).then(|| {
@@ -4340,6 +4361,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         let c = if broken {
             // the steps from the reader's first one (#35)
             bands = Bands::stepped(n, r - l, ip, axes::min_cat(f), fluent2_bars(ctx))
+                .among(among)
                 .scroll_to(ctx.scrolled_to());
             f.x.show.then(|| axes::step_labels(ctx, &names, &bands, cpx, ch))
         } else {

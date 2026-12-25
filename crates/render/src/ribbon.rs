@@ -220,7 +220,7 @@ fn ribbon_path(x0: f32, a0: f32, b0: f32, x1: f32, a1: f32, b1: f32) -> Option<t
 }
 
 pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, 60);
+    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
     let (ser, n, m) = (&cd.series, cd.cats.len(), cd.series.len());
     if m == 0 || n == 0 {
         return blank_visual(cv, ctx, b, ICON_BAR);

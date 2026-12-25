@@ -9,16 +9,6 @@ use serde_json::{Value, json};
 
 use super::{Failure, INVALID, OK, USAGE_ERROR, usage, value};
 
-pub(crate) const HELP: &str = "usage: bicraft-cli test [PATH] [--tests FILE] [--format text|json|junit|sarif]
-                        [--output FILE] [--fail-on error|warning]
-  PATH      a .pbip, project folder, .pbix, .pbit or model.bim (default: the current folder)
-  --tests   the test file (default: bicraft.tests.yaml, .yml or .json next to the project)
-  --format  text (default), json, junit (JUnit XML) or sarif (SARIF 2.1.0)
-  --output  write the report to FILE; the text summary still goes to stdout
-  --fail-on lowest severity of a failed test that fails the run (default error)
-Paths in reports are relative to the current folder. Exit codes: 0 passed, 1 a test failed,
-2 usage error, invalid test file or unreadable project.";
-
 pub(crate) fn test(args: &[String]) -> Result<u8, Failure> {
     let mut path: Option<&str> = None;
     let mut tests = None;
@@ -33,11 +23,11 @@ pub(crate) fn test(args: &[String]) -> Result<u8, Failure> {
             "--output" | "-o" => output = Some(value(&mut it, a)?),
             "--fail-on" => fail_on = value(&mut it, a)?,
             "--help" | "-h" => {
-                outln!("{HELP}");
+                outln!("{}", crate::cli_args::help("test"));
                 return Ok(OK);
             }
             other if other.starts_with('-') && other != "-" => {
-                return Err(usage(format!("test: unknown option `{other}`\n\n{HELP}")));
+                return Err(usage(format!("test: unknown option `{other}`")));
             }
             other => {
                 if path.replace(other).is_some() {
@@ -70,9 +60,17 @@ pub(crate) fn test(args: &[String]) -> Result<u8, Failure> {
         o.insert("tests".into(), json!(t));
     }
     let mut session = Session::new();
-    let mut v = session
-        .execute("project.test", &params)
-        .map_err(|e| (USAGE_ERROR, e))?;
+    let mut v = session.execute("project.test", &params).map_err(|e| {
+        let given: Vec<&str> = path.into_iter().chain(tests).collect();
+        (
+            USAGE_ERROR,
+            if given.iter().any(|p| e.contains(p)) {
+                crate::files::explain(&given, e)
+            } else {
+                e
+            },
+        )
+    })?;
     let mut take = |f: &str| -> String {
         let o = v.as_object_mut();
         let found = match o {
@@ -113,7 +111,8 @@ pub(crate) fn test(args: &[String]) -> Result<u8, Failure> {
     };
     match output {
         Some(file) => {
-            std::fs::write(file, report.as_bytes()).map_err(|e| (USAGE_ERROR, format!("{file}: {e}")))?;
+            crate::files::write_whole(std::path::Path::new(file), report.as_bytes())
+                .map_err(|e| (USAGE_ERROR, format!("{file}: {e}")))?;
             if !summary.is_empty() {
                 outln!("{}", summary.trim_end());
             } else if format == "text" {

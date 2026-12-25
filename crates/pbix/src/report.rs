@@ -74,16 +74,20 @@ pub fn report_format(pkg: &Package) -> ReportFormat {
 pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWrite), Error> {
     let format = report_format(pkg);
     let mut desired: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut as_is: HashSet<String> = HashSet::new();
     match format {
         ReportFormat::Pbir => {
             bicraft_pbir::check_names(report)?;
             for (path, bytes) in bicraft_pbir::write_documents(report) {
-                // Desktop writes the PBIR documents of a PBIX without indentation.
-                let bytes = if path.starts_with("definition/") {
-                    compact_json(bytes)
-                } else {
-                    bytes
+                // a file under `definition/` it is not known to write keeps its bytes
+                let known = |p: &str| {
+                    ["/bookmarks.json", "/mobile.json", "/reportExtensions.json"]
+                        .iter()
+                        .any(|name| p.ends_with(name))
                 };
+                if !known(&path) && report.resources.iter().any(|r| r.path.replace('\\', "/") == path) {
+                    as_is.insert(format!("{REPORT_PREFIX}{path}"));
+                }
                 desired.push((format!("{REPORT_PREFIX}{path}"), bytes));
             }
         }
@@ -109,17 +113,13 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
     let listed: HashSet<String> = report
         .resources
         .iter()
-        .flat_map(|r| {
-            let name = format!("{REPORT_PREFIX}{}", r.path.replace('\\', "/"));
-            [encode_part_name(&name).to_lowercase(), name.to_lowercase()]
-        })
+        .map(|r| format!("{REPORT_PREFIX}{}", r.path.replace('\\', "/")).to_lowercase())
         .collect();
 
-    // Desired parts by lower-case name, raw and percent-encoded.
+    // Desired parts by lower-case path.
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, (name, _)) in desired.iter().enumerate() {
         index.entry(name.to_lowercase()).or_insert(i);
-        index.entry(encode_part_name(name).to_lowercase()).or_insert(i);
     }
     let mut used = vec![false; desired.len()];
     let mut out = Package::default();
@@ -133,9 +133,9 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
     };
     let mut insert_at = None;
     for part in &pkg.parts {
-        let lower = part.name.to_lowercase();
+        let lower = crate::report_path(&part.name).to_lowercase();
         if let Some(&i) = index.get(&lower)
-            && let Some((_, data)) = desired.get(i)
+            && let Some((name, data)) = desired.get(i)
             && !used.get(i).copied().unwrap_or(true)
         {
             if let Some(u) = used.get_mut(i) {
@@ -145,7 +145,11 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
                 part.data.clone()
             } else {
                 write.changed.push(part.name.clone());
-                data.clone()
+                laid_out(
+                    &part.name,
+                    data.clone(),
+                    as_is.contains(name) || part.data.contains(&b'\n'),
+                )
             };
             out.parts.push(Part::new(part.name.clone(), data, part.stored));
             insert_at = Some(out.parts.len());
@@ -166,11 +170,18 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
         }
         out.parts.push(part.clone());
     }
+    // a new document is laid out as the package's others are
+    let indented = pkg
+        .parts
+        .iter()
+        .any(|p| p.name.starts_with(PBIR_PREFIX) && p.data.contains(&b'\n'));
     let mut new_parts = Vec::new();
     for ((name, data), used) in desired.into_iter().zip(used) {
         if !used {
+            let as_is = as_is.contains(&name);
             let name = encode_part_name(&name);
             write.added.push(name.clone());
+            let data = laid_out(&name, data, as_is || indented);
             new_parts.push(Part::new(name, data, false));
         }
     }
@@ -188,7 +199,7 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
         write.security_bindings_removed = true;
     }
     if let Some(ct) = out.get(CONTENT_TYPES)
-        && let Some(xml) = update_content_types(&ct.data, &write.added, &write.removed)
+        && let Some(xml) = update_content_types(&ct.data, &write.added, &write.removed, &out.parts)
     {
         let stored = ct.stored;
         out.put(CONTENT_TYPES, xml, stored);
@@ -201,10 +212,21 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
 pub fn forget_part(pkg: &mut Package, name: &str) {
     pkg.parts.retain(|p| !p.name.eq_ignore_ascii_case(name));
     if let Some(ct) = pkg.get(CONTENT_TYPES)
-        && let Some(xml) = update_content_types(&ct.data, &[], &[name.to_string()])
+        && let Some(xml) = update_content_types(&ct.data, &[], &[name.to_string()], &pkg.parts)
     {
         let stored = ct.stored;
         pkg.put(CONTENT_TYPES, xml, stored);
+    }
+}
+
+/// The bytes of part `name`: a PBIR document on one line, as Desktop writes those of a PBIX, or
+/// `indented` as the part it replaces is. An edit undone past a save then gives back the bytes of
+/// before.
+fn laid_out(name: &str, data: Vec<u8>, indented: bool) -> Vec<u8> {
+    if name.starts_with(PBIR_PREFIX) && !indented {
+        compact_json(data)
+    } else {
+        data
     }
 }
 
@@ -253,11 +275,28 @@ pub(crate) fn encode_part_name(path: &str) -> String {
     out
 }
 
+/// The extension of a part's name, in lower case.
+fn extension(name: &str) -> Option<String> {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    last.rsplit_once('.')
+        .map(|(_, ext)| ext.to_lowercase())
+        .filter(|e| !e.is_empty())
+}
+
 /// `[Content_Types].xml` with a `Default` (empty content type, as Desktop writes for report
 /// parts) for each new extension and an `Override` for each new extension-less part, and the
 /// `Override`s of removed parts dropped. `None` when nothing needs to change or the document is
 /// not understood (it is then kept as is).
-fn update_content_types(data: &[u8], added: &[String], removed: &[String]) -> Option<Vec<u8>> {
+///
+/// `parts` are the package's from now on: the `Default` of a removed part's extension goes with the
+/// last part of that extension. New ones are kept in the order of their names after the first one, so
+/// parts that come and go leave the same list.
+fn update_content_types(
+    data: &[u8],
+    added: &[String],
+    removed: &[String],
+    parts: &[Part],
+) -> Option<Vec<u8>> {
     let (bom, body) = match data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         Some(rest) => (true, rest),
         None => (false, data),
@@ -283,11 +322,22 @@ fn update_content_types(data: &[u8], added: &[String], removed: &[String]) -> Op
     };
     let mut drop: Vec<(usize, usize)> = Vec::new();
     let mut extensions: Vec<String> = Vec::new();
+    // where each kept `Default` starts
+    let mut starts: Vec<(String, usize)> = Vec::new();
     let mut overrides: Vec<String> = Vec::new();
     for &(s, e) in &tags {
         let tag = xml.get(s..e)?;
         if tag.starts_with("<Default ") {
-            extensions.extend(attr(tag, "Extension").map(|x| x.to_lowercase()));
+            let Some(ext) = attr(tag, "Extension").map(|x| x.to_lowercase()) else {
+                continue;
+            };
+            let of = |name: &str| extension(name).is_some_and(|e| e == ext);
+            if removed.iter().any(|r| of(r)) && !parts.iter().any(|p| of(&p.name)) {
+                drop.push((s, e));
+            } else {
+                starts.push((ext.clone(), s));
+                extensions.push(ext);
+            }
         } else if let Some(name) = attr(tag, "PartName") {
             let gone = removed
                 .iter()
@@ -299,22 +349,13 @@ fn update_content_types(data: &[u8], added: &[String], removed: &[String]) -> Op
             }
         }
     }
-    let mut new_defaults = String::new();
+    let mut new_defaults: Vec<String> = Vec::new();
     let mut new_overrides = String::new();
     for name in added {
-        let last = name.rsplit('/').next().unwrap_or(name);
-        match last
-            .rsplit_once('.')
-            .map(|(_, ext)| ext)
-            .filter(|e| !e.is_empty())
-        {
+        match extension(name) {
             Some(ext) => {
-                let ext = ext.to_lowercase();
                 if !extensions.contains(&ext) {
-                    new_defaults.push_str(&format!(
-                        r#"<Default Extension="{}" ContentType="" />"#,
-                        escape(&ext)
-                    ));
+                    new_defaults.push(ext.clone());
                     extensions.push(ext);
                 }
             }
@@ -342,15 +383,21 @@ fn update_content_types(data: &[u8], added: &[String], removed: &[String]) -> Op
         .or_else(|| tags.first().map(|(s, _)| *s))
         .or_else(|| xml.find("</Types>"))?;
     let override_at = xml.rfind("</Types>")?;
-    let mut out = String::with_capacity(xml.len() + new_defaults.len() + new_overrides.len());
+    let mut out = String::with_capacity(xml.len() + new_overrides.len());
     let mut cursor = 0usize;
-    let mut cuts: Vec<(usize, usize, &str)> = drop.iter().map(|&(s, e)| (s, e, "")).collect();
-    cuts.push((default_at, default_at, &new_defaults));
-    cuts.push((override_at, override_at, &new_overrides));
+    let mut cuts: Vec<(usize, usize, String)> = drop.iter().map(|&(s, e)| (s, e, String::new())).collect();
+    new_defaults.sort();
+    for ext in &new_defaults {
+        let after = starts.iter().skip(1).rev().take_while(|(x, _)| x > ext);
+        let at = after.last().map_or(default_at, |(_, s)| *s);
+        let tag = format!(r#"<Default Extension="{}" ContentType="" />"#, escape(ext));
+        cuts.push((at, at, tag));
+    }
+    cuts.push((override_at, override_at, new_overrides));
     cuts.sort_by_key(|&(s, e, _)| (s, e));
     for (s, e, insert) in cuts {
         out.push_str(xml.get(cursor..s)?);
-        out.push_str(insert);
+        out.push_str(&insert);
         cursor = e;
     }
     out.push_str(xml.get(cursor..)?);
@@ -472,6 +519,35 @@ mod tests {
             ]
         );
         assert!(!names(&out2).iter().any(|n| n.contains("/p1/")));
+    }
+
+    /// An edit and its opposite, each saved, give back the package of before: a document keeps its
+    /// layout, one line or indented, and an extension's content type goes with its last part.
+    #[test]
+    fn an_edit_taken_back_gives_the_package_of_before() {
+        let mut one_line = crate::synthetic::pbir_pbix(METADATA).unwrap();
+        // the first edit takes the seal away for good
+        one_line.parts.retain(|p| p.name != SECURITY_BINDINGS);
+        let mut indented = one_line.clone();
+        for p in &mut indented.parts {
+            if p.name.starts_with(PBIR_PREFIX) {
+                let doc: serde_json::Value = serde_json::from_slice(&p.data).unwrap();
+                p.data = serde_json::to_vec_pretty(&doc).unwrap();
+            }
+        }
+        for pkg in [one_line, indented] {
+            let report = crate::read_report(&pkg).unwrap();
+            let mut edited = report.clone();
+            edited.pages[0].visuals[0].position.x = 99.0;
+            edited.resources.push(bicraft_report::Resource {
+                path: "StaticResources/RegisteredResources/logo.webp".into(),
+                bytes: vec![1, 2, 3],
+            });
+            let (with, _) = write_report(&pkg, &edited).unwrap();
+            assert_ne!(with, pkg);
+            let (back, _) = write_report(&with, &report).unwrap();
+            assert_eq!(back, pkg);
+        }
     }
 
     /// G26: embedded custom visuals and parts bicraft does not know (Copilot, DAX queries, TMDL
@@ -684,7 +760,7 @@ mod tests {
     fn content_types_follow_added_and_removed_parts() {
         let data = CT.as_bytes();
         assert_eq!(
-            update_content_types(data, &["Report/definition/pages/a/page.json".into()], &[]),
+            update_content_types(data, &["Report/definition/pages/a/page.json".into()], &[], &[]),
             None
         );
         let out = update_content_types(
@@ -694,6 +770,7 @@ mod tests {
                 "Odd".into(),
             ],
             &["SecurityBindings".into()],
+            &[],
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -705,13 +782,30 @@ mod tests {
         assert!(text.ends_with(r#"<Override PartName="/Odd" ContentType="" /></Types>"#));
     }
 
+    /// Whichever came first, and whichever goes and comes back.
+    #[test]
+    fn content_types_do_not_tell_the_order_parts_came_in() {
+        let add = |data: &[u8], name: &str| update_content_types(data, &[name.into()], &[], &[]).unwrap();
+        let (svg, png) = ("Report/a.svg", "Report/b.png");
+        let both = add(&add(CT.as_bytes(), svg), png);
+        assert_eq!(add(&add(CT.as_bytes(), png), svg), both);
+        for (name, other) in [(svg, png), (png, svg)] {
+            let parts = [Part::new(other, Vec::new(), false)];
+            let without = update_content_types(&both, &[], &[name.into()], &parts).unwrap();
+            assert_eq!(add(&without, name), both);
+        }
+    }
+
     #[test]
     fn hostile_content_types_are_left_alone() {
         assert_eq!(
-            update_content_types(b"<Types><Default Extension=", &["a.png".into()], &[]),
+            update_content_types(b"<Types><Default Extension=", &["a.png".into()], &[], &[]),
             None
         );
-        assert_eq!(update_content_types(&[0xFF, 0xFE], &["a.png".into()], &[]), None);
+        assert_eq!(
+            update_content_types(&[0xFF, 0xFE], &["a.png".into()], &[], &[]),
+            None
+        );
     }
 
     #[test]

@@ -13,9 +13,15 @@ use super::convert::CultureInfo;
 use super::described::Meta;
 use super::lib;
 use super::value::{
-    Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, expr_err, fatal, unsupported,
+    Flow, Func, Kind, MError, MType, Num, Packing, Record, Res, Table, Value, err, expr_err, fatal,
+    unsupported,
 };
 use crate::Error;
+
+/// A list from this many values on is asked room for before it is made.
+const LARGE_LIST: usize = 1 << 18;
+/// A text from this many bytes on is counted as it is made.
+const LARGE_TEXT: usize = 1 << 16;
 
 pub(crate) mod blocks;
 pub(crate) mod carried;
@@ -88,6 +94,8 @@ pub(crate) struct Interp {
     pub text_order: bool,
     /// The source requests of the evaluation (query diagnostics), when kept.
     pub requests: Option<Vec<super::folding::SourceRequest>>,
+    /// The caller's record of the requests ([`crate::SourceOptions::requests`]).
+    request_log: Option<super::folding::RequestLog>,
     /// How many unseeded `List.Random` lists this evaluation has drawn (each call differs).
     pub random_draws: u64,
     /// Rows the next `Csv.Document` or `Excel.Workbook` call may stop after (`prefix`): its
@@ -109,6 +117,8 @@ pub(crate) struct Interp {
     pub(crate) by_rows: bool,
     steps: u64,
     deadline: Option<Instant>,
+    /// What the evaluation makes a server grow by.
+    watch: RefCell<bicraft_mem::Watch>,
     depth: usize,
     /// The memory the database files read whole hold, until the evaluation ends.
     pub(crate) held: Vec<crate::csvscan::Budget>,
@@ -116,7 +126,7 @@ pub(crate) struct Interp {
     lazy_frames: Vec<Weak<Frame>>,
     compact_at: usize,
     globals: Env,
-    lib: HashMap<&'static str, &'static lib::Builtin>,
+    lib: &'static HashMap<&'static str, &'static lib::Builtin>,
     /// `#shared` and `#sections` once built (`shared`): their fields never change during an
     /// evaluation.
     shared_record: Option<Value>,
@@ -173,12 +183,6 @@ impl Interp {
         self.clock_local_offset_minutes
     }
 
-    /// The local offset file times are shown in (`Folder.Files`' dates): part of the options a
-    /// caller compares, not a clock reading.
-    pub(crate) fn file_time_offset_minutes(&self) -> Option<i32> {
-        self.clock_local_offset_minutes
-    }
-
     /// The connector that runs `function`; finding one makes the evaluation volatile.
     pub(crate) fn connector(&self, function: &str) -> Option<&std::sync::Arc<dyn crate::connect::Connector>> {
         let c = self.connectors.find(function);
@@ -198,11 +202,27 @@ impl Interp {
         self.lib.get(name).copied()
     }
 
+    /// Whether the requests sent to the sources are recorded.
+    pub(crate) fn logs_requests(&self) -> bool {
+        self.requests.is_some() || self.request_log.is_some()
+    }
+
+    /// Records a request sent to a source, where one is asked for.
+    pub(crate) fn log_request(&mut self, r: super::folding::SourceRequest) {
+        if let Some(log) = &self.request_log {
+            log.push(r.clone());
+        }
+        if let Some(log) = self.requests.as_mut() {
+            log.push(r);
+        }
+    }
+
     pub fn new(opts: &SourceOptions, shared: Vec<(Rc<str>, Rc<Expr>)>) -> Self {
         let millis = opts.limits.max_millis;
         let mut me = Self {
             culture: CultureInfo {
                 local_offset: opts.clock_local_offset_minutes,
+                zone: opts.local_zone.clone(),
                 ..CultureInfo::from_name(opts.culture.as_deref().unwrap_or("en-US"))
             },
             file_roots: opts.file_roots.clone(),
@@ -224,12 +244,18 @@ impl Interp {
             peek_rows: false,
             firewall: super::firewall::Firewall::new(&opts.privacy),
             requests: None,
+            request_log: opts.requests.clone(),
             reusing: None,
             cancel: opts.cancel.clone(),
             whole_of: None,
             by_rows: opts.by_rows,
             steps: 0,
-            deadline: (millis > 0).then(|| Instant::now() + std::time::Duration::from_millis(millis)),
+            watch: RefCell::new(bicraft_mem::Watch::start(bicraft_mem::Class::Io)),
+            deadline: (millis > 0)
+                .then(|| Instant::now() + std::time::Duration::from_millis(millis))
+                .into_iter()
+                .chain(bicraft_env::deadline::until())
+                .min(),
             depth: 0,
             held: Vec::new(),
             lazy_frames: Vec::new(),
@@ -286,10 +312,27 @@ impl Interp {
         if self.cancel.as_ref().is_some_and(reuse::Cancel::is_raised) {
             return fatal(Error::LimitExceeded(reuse::CANCELLED.into()));
         }
+        self.check_memory()
+    }
+
+    /// Fails when the evaluation takes more memory than a server gives it.
+    fn check_memory(&self) -> Res<()> {
+        self.watch
+            .try_borrow_mut()
+            .map_or(Ok(()), |mut w| w.check())
+            .or_else(|e| fatal(Error::LimitExceeded(format!("M evaluation is {e}"))))
+    }
+
+    /// [`Interp::check_stop`] in a loop whose step `i` goes over `each` values without counting
+    /// them: often enough whatever `each` is, seldom enough to cost nothing.
+    pub(crate) fn check_pace(&self, i: usize, each: usize) -> Res<()> {
+        if i.is_multiple_of((1usize << 20).checked_div(each).unwrap_or(1 << 20).max(1)) {
+            self.check_stop()?;
+        }
         Ok(())
     }
 
-    /// Checks a produced row/item count against `max_rows`.
+    /// Checks a produced row/item count against `max_rows`, and the memory a list of them takes.
     pub fn check_rows(&self, n: usize) -> Res<()> {
         if n > self.limits.max_rows {
             return fatal(Error::LimitExceeded(format!(
@@ -297,7 +340,24 @@ impl Interp {
                 self.limits.max_rows
             )));
         }
+        // rows that are not held have no cap, and take no room
+        if n >= LARGE_LIST && self.limits.max_rows != usize::MAX {
+            let bytes = n.saturating_mul(std::mem::size_of::<Value>());
+            return self
+                .watch
+                .try_borrow_mut()
+                .map_or(Ok(()), |mut w| w.room(bytes))
+                .or_else(|e| fatal(Error::LimitExceeded(format!("a list of {n} values is {e}"))));
+        }
         Ok(())
+    }
+
+    /// Fails when `bytes` about to be held by columns do not fit in the memory given.
+    pub(crate) fn check_room(&self, bytes: usize) -> Res<()> {
+        self.watch
+            .try_borrow_mut()
+            .map_or(Ok(()), |mut w| w.room(bytes))
+            .or_else(|e| fatal(Error::LimitExceeded(format!("a table of {bytes} bytes is {e}"))))
     }
 
     pub fn check_text(&self, n: usize) -> Res<()> {
@@ -306,6 +366,10 @@ impl Interp {
                 "a text value is longer than {} bytes",
                 self.limits.max_cell_bytes
             )));
+        }
+        // thousands of these fit between two checks of the steps
+        if n >= LARGE_TEXT {
+            self.check_memory()?;
         }
         Ok(())
     }
@@ -444,15 +508,16 @@ impl Interp {
             Err(true) if !name.starts_with('#') => return shared::not_in_environment(name),
             Err(_) => {}
         }
-        match name {
-            "#shared" => return self.shared_record(),
-            "#sections" => return self.sections_record(),
-            _ => {}
-        }
+        // a query may be named `#shared` too, read as `#"#shared"`
         if let Some(g) = self.globals.clone()
             && let Some(i) = g.names.iter().position(|n| &**n == name)
         {
             return self.force(&g, i);
+        }
+        match name {
+            "#shared" => return self.shared_record(),
+            "#sections" => return self.sections_record(),
+            _ => {}
         }
         if let Some(v) = lib::constant(name, self) {
             return Ok(v);
@@ -518,10 +583,7 @@ impl Interp {
             Expr::If(c, t, f) => match self.eval(c, env)? {
                 Value::Logical(true) => self.eval_whole(t, env),
                 Value::Logical(false) => self.eval_whole(f, env),
-                v => expr_err(format!(
-                    "We cannot convert the value {} to type Logical.",
-                    self.show(&v)
-                )),
+                v => lib::conv_err(&v, "Logical"),
             },
             Expr::Func(params, body) => Ok(Value::Function(Rc::new(Func::Closure {
                 params: params.clone(),
@@ -673,11 +735,7 @@ impl Interp {
                 if conforms(&v, &t) {
                     Ok(v)
                 } else {
-                    expr_err(format!(
-                        "We cannot convert the value {} to type {}.",
-                        self.show(&v),
-                        title(t.name())
-                    ))
+                    lib::conv_err(&v, lib::kind_title(t.kind))
                 }
             }
             Expr::Meta(x, m) => {
@@ -695,6 +753,13 @@ impl Interp {
                 let r = match self.eval_whole(x, env) {
                     Ok(v) => match v.plain() {
                         Value::Lazy(l) => l.force(self).map(|t| Value::Table(t).with_metadata(v.metadata())),
+                        // and deflated data of a file is unpacked here
+                        Value::Binary(b)
+                            if b.unread()
+                                .is_some_and(|f| f.packings().contains(&Packing::Deflate)) =>
+                        {
+                            b.get().map(|_| v)
+                        }
                         _ => Ok(v),
                     },
                     r => r,
@@ -793,10 +858,7 @@ impl Interp {
     #[cold]
     fn describe(&mut self, v: Value, m: &Value) -> Res<Value> {
         if !matches!(m.plain(), Value::Record(_)) {
-            return expr_err(format!(
-                "We cannot convert the value {} to type Record.",
-                self.show(m.plain())
-            ));
+            return lib::conv_err(m.plain(), "Record");
         }
         self.describes = true;
         let merged = self.binary(BinOp::Concat, v.metadata().woven(), m.woven())?;
@@ -829,10 +891,7 @@ impl Interp {
                     described: r.index("Message.Format").is_some(),
                 })
             }
-            other => expr_err(format!(
-                "We cannot convert the value {} to type Record.",
-                self.show(&other)
-            )),
+            other => lib::conv_err(&other, "Record"),
         }
     }
 
@@ -884,10 +943,7 @@ impl Interp {
             TypeExpr::Expr(e) => match self.eval(e, env)? {
                 Value::Type(t) => (*t).clone(),
                 v => {
-                    return expr_err(format!(
-                        "We cannot convert the value {} to type Type.",
-                        self.show(&v)
-                    ));
+                    return lib::conv_err(&v, "Type");
                 }
             },
         })
@@ -906,10 +962,7 @@ impl Interp {
     #[inline]
     pub(crate) fn call_whole(&mut self, f: &Value, args: Vec<Value>) -> Res<Value> {
         let Value::Function(func) = f.plain() else {
-            return expr_err(format!(
-                "We cannot convert the value {} to type Function.",
-                self.show(f.plain())
-            ));
+            return lib::conv_err(f.plain(), "Function");
         };
         self.enter()?;
         let r = self.call_inner(func, args);
@@ -1092,7 +1145,7 @@ impl Interp {
             },
             other => expr_err(format!(
                 "We cannot apply field access to the type {}.",
-                title(other.type_name())
+                lib::kind_title(other.kind())
             )),
         }
     }
@@ -1125,7 +1178,7 @@ impl Interp {
             }
             other => expr_err(format!(
                 "We cannot apply field access to the type {}.",
-                title(other.type_name())
+                lib::kind_title(other.kind())
             )),
         }
     }
@@ -1172,8 +1225,8 @@ impl Interp {
             },
             (a, b) => expr_err(format!(
                 "We cannot apply operator {{}} to types {} and {}.",
-                title(a.type_name()),
-                title(b.type_name())
+                lib::kind_title(a.kind()),
+                lib::kind_title(b.kind())
             )),
         }
     }
@@ -1256,16 +1309,16 @@ impl Interp {
                     UnOp::Neg => "-",
                     UnOp::Not => "not",
                 },
-                title(v.type_name())
+                lib::kind_title(v.kind())
             )),
         }
     }
 
-    fn op_error<T>(&self, op: &str, a: &Value, b: &Value) -> Res<T> {
+    pub(crate) fn op_error<T>(&self, op: &str, a: &Value, b: &Value) -> Res<T> {
         expr_err(format!(
             "We cannot apply operator {op} to types {} and {}.",
-            title(a.type_name()),
-            title(b.type_name())
+            lib::kind_title(a.kind()),
+            lib::kind_title(b.kind())
         ))
     }
 
@@ -1394,24 +1447,6 @@ impl Interp {
         };
         in_range(r)
     }
-
-    /// A short rendering of a value for error messages.
-    pub fn show(&self, v: &Value) -> String {
-        match v {
-            Value::Text(t) => format!("\"{}\"", crate::value::truncate(t)),
-            Value::Null => "null".into(),
-            Value::List(_)
-            | Value::Record(_)
-            | Value::Table(_)
-            | Value::Remote(_)
-            | Value::Lazy(_)
-            | Value::Function(_)
-            | Value::Type(_) => {
-                format!("of type {}", title(v.type_name()))
-            }
-            other => super::convert::to_text(other, &self.culture).unwrap_or_else(|| v.type_name().into()),
-        }
-    }
 }
 
 /// Drops the metadata of a result ([`Value::bare`]).
@@ -1422,11 +1457,11 @@ fn bare_result(r: &mut Res<Value>) {
     }
 }
 
-/// OLE day numbers of 0001-01-01 and 9999-12-31.
+/// OLE day numbers of 0100-01-01, the first day an OLE Automation date holds, and 9999-12-31.
 pub(crate) const MIN_DAY: i64 = -657_434;
 pub(crate) const MAX_DAY: i64 = 2_958_465;
 
-/// Rejects dates and datetimes outside years 1–9999 (so later arithmetic on
+/// Rejects dates and datetimes outside years 100–9999 (so later arithmetic on
 /// them cannot overflow).
 pub(crate) fn in_range(v: Value) -> Res<Value> {
     let ok = match &v {
@@ -1448,15 +1483,6 @@ pub(crate) fn arity_text(min: usize, max: usize) -> String {
         format!("{min}")
     } else {
         format!("between {min} and {max}")
-    }
-}
-
-/// `Logical` from `logical`, … (for error messages).
-pub(crate) fn title(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().chain(c).collect(),
-        None => String::new(),
     }
 }
 
@@ -1604,7 +1630,7 @@ pub(crate) fn cmp_text(a: &str, b: &str, ignore_case: bool) -> Ordering {
         let b = b.to_uppercase();
         a.encode_utf16().cmp(b.encode_utf16())
     } else {
-        a.encode_utf16().cmp(b.encode_utf16())
+        lib::sorting::cmp_units(a, b)
     }
 }
 

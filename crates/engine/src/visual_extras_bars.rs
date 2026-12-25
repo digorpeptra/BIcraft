@@ -12,6 +12,7 @@ use bicraft_report::FieldRef;
 use bicraft_report::query::{field_json, field_ref};
 
 use super::*;
+use crate::refs::is_value_field;
 
 /// Built-in types without an `error` object in the catalog's place (report theme schema 2.157).
 pub(super) const ERROR_TYPES: &[&str] = &[
@@ -184,10 +185,6 @@ fn error_range(upper: Option<&FieldRef>, lower: Option<&FieldRef>, relative: boo
     json!({"kind": "ErrorRange", "explicit": explicit})
 }
 
-fn is_value_field(f: &FieldRef) -> bool {
-    matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
-}
-
 /// The bound of `{expr: <field>}`: a measure or an aggregation.
 fn decode_bound(v: &Value) -> Option<FieldRef> {
     let o = v.as_object().filter(|o| o.len() == 1)?;
@@ -357,16 +354,7 @@ pub(super) fn parse_shading(o: &Map<String, Value>, what: &str, v: &Visual) -> R
 
 /// The friendly form of an `error` entry BIcraft writes, else `None` (kept raw).
 pub(super) fn decode_error(entry: &Value, ctx: &Ctx<'_>) -> Option<Value> {
-    let e = entry.as_object()?;
-    if e.keys().any(|k| k != "properties" && k != "selector") {
-        return None;
-    }
-    let props = e.get("properties")?.as_object()?;
-    if props.keys().any(|k| !ERROR_PROPS.contains(&k.as_str())) {
-        return None;
-    }
-    let selector = e.get("selector")?.as_object().filter(|s| s.len() == 1)?;
-    let meta = selector.get("metadata")?.as_str()?;
+    let (props, meta) = measure_entry(entry, ERROR_PROPS)?;
     let mut out = Map::new();
     out.insert("kind".into(), json!("error_bars"));
     out.insert("measure".into(), json!(measure_of(ctx, meta)?));

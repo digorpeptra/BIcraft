@@ -27,7 +27,7 @@ pub enum DateOrder {
 /// The few culture settings the text parsers need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Culture {
-    /// Decimal separator: `.` or `,`. Thousands separators are never accepted.
+    /// Decimal separator: `.` or `,`.
     pub decimal_separator: char,
     /// Order of the parts in non-ISO dates.
     pub date_order: DateOrder,
@@ -36,7 +36,16 @@ pub struct Culture {
     pub currency_symbol: &'static str,
     /// What the culture's calendar adds to a Gregorian year (`Locale::year_offset`): 543 in Thai.
     pub year_offset: i64,
+    /// The separators between thousands a file of this culture may hold, spaces and apostrophes in
+    /// all their forms; empty (none accepted) in the invariant culture. The parsers of this module
+    /// read none of them: `textforms` removes them first.
+    pub groups: &'static str,
+    /// Groups of two digits before the last three (`12,34,567` in India).
+    pub indian_groups: bool,
 }
+
+/// The spaces files put between thousands: plain, no-break, narrow no-break and thin.
+const SPACES: &str = " \u{a0}\u{202f}\u{2009}";
 
 impl Default for Culture {
     fn default() -> Self {
@@ -51,12 +60,15 @@ impl Culture {
         date_order: DateOrder::Mdy,
         currency_symbol: "",
         year_offset: 0,
+        groups: "",
+        indian_groups: false,
     };
 
     /// en-US: `1.5`, `12/31/2026`, `$2.675`.
     pub fn en_us() -> Self {
         Self {
             currency_symbol: "$",
+            groups: ",",
             ..Self::INVARIANT
         }
     }
@@ -68,6 +80,8 @@ impl Culture {
             date_order: DateOrder::Dmy,
             currency_symbol: "€",
             year_offset: 0,
+            groups: SPACES,
+            indian_groups: false,
         }
     }
 
@@ -92,6 +106,14 @@ impl Culture {
             date_order,
             currency_symbol: loc.pq.currency.symbol,
             year_offset: loc.year_offset(),
+            groups: match loc.group {
+                ',' => ",",
+                '.' => ".",
+                '\'' | '\u{2019}' => "\u{2019}'",
+                ' ' | '\u{a0}' | '\u{202f}' => SPACES,
+                _ => "",
+            },
+            indian_groups: loc.pq.indian_grouping,
         }
     }
 
@@ -465,6 +487,25 @@ pub(crate) fn parse_iso_datetime(s: &str) -> Option<f64> {
     Some(combine(day, ms + offset))
 }
 
+/// A short date of `culture` whose year has two digits, with four; `None` for any other text. A
+/// culture that writes the year first is left out: which of the three is the year is not known.
+pub(crate) fn with_century(t: &str, culture: &Culture) -> Option<String> {
+    let end = t.find(' ').unwrap_or(t.len());
+    let (date, time) = t.split_at_checked(end)?;
+    let (start, year) = date.split_at_checked(date.rfind(['/', '-', '.'])? + 1)?;
+    let digits = |s: &str, n: usize| (1..=n).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = start.split(|c: char| start.ends_with(c));
+    let day_and_month = [parts.next()?, parts.next()?];
+    let short =
+        day_and_month.iter().all(|p| digits(p, 2)) && parts.next() == Some("") && parts.next().is_none();
+    if culture.date_order == DateOrder::Ymd || !short || year.len() != 2 || !digits(year, 2) {
+        return None;
+    }
+    // the parser reads the year in the culture's calendar
+    let year = calendar::two_digit_year(year.parse().ok()?, culture.year_offset);
+    Some(format!("{start}{:04}{time}", year + culture.year_offset))
+}
+
 /// Parses a culture short date (`31/12/2026`, `12-31-2026`, `31.12.2026`,
 /// `2026/12/31`) with an optional time (`13:45[:00]`, or `1:45 PM`); its year is of the culture's
 /// calendar.
@@ -712,6 +753,34 @@ pub(crate) fn int_from_f64(r: f64) -> Option<i64> {
 
 // ---------------------------------------------------------------------------
 // Inference and coercion.
+
+/// Longest text of a value shown in a message, in characters.
+const MAX_SHOWN: usize = 60;
+
+/// A value as a message shows it: what it is, then as somebody would write it.
+pub fn in_words(v: &CellValue) -> String {
+    match v {
+        CellValue::Null => "a blank".into(),
+        CellValue::Int(n) => format!("the number {n}"),
+        CellValue::Real(x) => format!("the number {x}"),
+        CellValue::Decimal(n) => format!("the number {}", *n as f64 / 10_000.0),
+        CellValue::Bool(b) => format!("the value {b}"),
+        CellValue::DateTime(_) => "a date".into(),
+        CellValue::Text(t) => match t.char_indices().nth(MAX_SHOWN) {
+            Some((at, _)) => format!("the text \"{}…\"", t.get(..at).unwrap_or_default()),
+            None => format!("the text \"{t}\""),
+        },
+    }
+}
+
+/// Why `v` cannot be in a column of type `t`, and what to do.
+pub fn misfit(v: &CellValue, t: DataType) -> String {
+    format!(
+        "{} does not fit a column of type {}: change the column's type, or the value in the source",
+        in_words(v),
+        t.as_tmsl().unwrap_or("unknown")
+    )
+}
 
 /// Whether a value can live in a column of the given type without conversion.
 pub(crate) fn fits(v: &CellValue, t: DataType) -> bool {

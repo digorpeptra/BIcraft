@@ -31,6 +31,7 @@ AdobeAnalytics: Cubes
 AdoDotNet: DataSource Query
 AnalysisServices: Database Databases
 Any: Type
+AtScale: Cubes
 AzureStorage: BlobContents Blobs DataLake DataLakeContents Tables
 Binary: ApproximateLength Buffer Combine Compress Decompress From FromList FromText InferContentType Length Range Split ToList ToText View ViewError ViewFunction
 BinaryFormat: 7BitEncodedSignedInteger 7BitEncodedUnsignedInteger Binary Byte ByteOrder Choice Decimal Double Group Length List Null Record SignedInteger16 SignedInteger32 SignedInteger64 Single Text Transform UnsignedInteger16 UnsignedInteger32 UnsignedInteger64
@@ -77,7 +78,7 @@ Lines: FromBinary FromText ToBinary ToText
 List: Accumulate AllTrue Alternate AnyTrue Average Buffer Combine ConformToPageReader Contains ContainsAll ContainsAny Count Covariance Dates DateTimes DateTimeZones Difference Distinct Durations FindText First FirstN Generate InsertRange Intersect IsDistinct IsEmpty Last LastN MatchesAll MatchesAny Max MaxN Median Min MinN Mode Modes NonNullCount Numbers Percentile PositionOf PositionOfAny Positions Product Random Range RemoveFirstN RemoveItems RemoveLastN RemoveMatchingItems RemoveNulls RemoveRange Repeat ReplaceMatchingItems ReplaceRange ReplaceValue Reverse Select Single SingleOrDefault Skip Sort Split StandardDeviation Sum Times Transform TransformMany Union Zip
 Logical: From FromText ToText
 MySQL: Database
-Number: Abs Acos Asin Atan Atan2 BitwiseAnd BitwiseNot BitwiseOr BitwiseShiftLeft BitwiseShiftRight BitwiseXor Combinations Cos Cosh Exp Factorial From FromText IntegerDivide IsEven IsNaN IsOdd Ln Log Log10 Mod Permutations Power Random RandomBetween Round RoundAwayFromZero RoundDown RoundTowardZero RoundUp Sign Sin Sinh Sqrt Tan Tanh ToText
+Number: Abs Acos Asin Atan Atan2 BitwiseAnd BitwiseNot BitwiseOr BitwiseShiftLeft BitwiseShiftRight BitwiseXor Combinations Cos Cosh E Epsilon Exp Factorial From FromText IntegerDivide IsEven IsNaN IsOdd Ln Log Log10 Mod NaN NegativeInfinity PI Permutations PositiveInfinity Power Random RandomBetween Round RoundAwayFromZero RoundDown RoundTowardZero RoundUp Sign Sin Sinh Sqrt Tan Tanh ToText
 OData: Feed
 Odbc: DataSource InferOptions Query
 OleDb: DataSource Query
@@ -186,7 +187,7 @@ pub(crate) fn documented_names() -> impl Iterator<Item = &'static str> {
 
 fn evaluated() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| super::lib::table().into_keys().collect())
+    SET.get_or_init(|| super::lib::table().keys().copied().collect())
 }
 
 /// Classifies a library name (`Table.SelectRows`, `#date`, `Int64.Type`, `Sql.Database`).
@@ -236,8 +237,8 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// `name` as an M identifier: as written when it is a regular identifier (letters, digits and
-/// `_`, not starting with a digit, dotted parts allowed, not a keyword), else `#"…"` with `"`
-/// doubled.
+/// `_`, not starting with a digit, dotted parts allowed, not a keyword), else quoted
+/// ([`bicraft_mlang::quoted_identifier`]).
 pub fn identifier(name: &str) -> String {
     let regular = !name.is_empty()
         && !KEYWORDS.contains(&name)
@@ -249,6 +250,6 @@ pub fn identifier(name: &str) -> String {
     if regular {
         name.to_string()
     } else {
-        format!("#\"{}\"", name.replace('"', "\"\""))
+        bicraft_mlang::quoted_identifier(name)
     }
 }

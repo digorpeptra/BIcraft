@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::params::allow;
+use crate::params::{allow, without};
 use crate::{Session, Source};
 
 /// The cache file the session reads: the explicit one when set (an error when it cannot be read),
@@ -90,18 +90,6 @@ pub(crate) fn require_project(source: Option<&Source>) -> Result<(), String> {
     }
 }
 
-/// The parameters without `cache_abf` (for code that checks its own allowed keys).
-fn without(p: &Value) -> Value {
-    match p {
-        Value::Object(o) if o.contains_key("cache_abf") => {
-            let mut o = o.clone();
-            o.remove("cache_abf");
-            Value::Object(o)
-        }
-        other => other.clone(),
-    }
-}
-
 /// Refuses a write of a project cache onto the session's explicit `cache_abf`.
 pub(crate) fn refuse_overwrite(s: &Session, target: &Path) -> Result<(), String> {
     let Some(explicit) = &s.cache_abf else {
@@ -122,11 +110,11 @@ pub(crate) fn refuse_overwrite(s: &Session, target: &Path) -> Result<(), String>
 
 /// Runs a data-reading command with its `cache_abf` parameter (when given) as the session's for
 /// that command only; an explicit cache, given or set, is checked first.
-fn with_param(
+fn with_param<T>(
     s: &mut Session,
     p: &Value,
-    run: fn(&mut Session, &Value) -> Result<Value, String>,
-) -> Result<Value, String> {
+    run: fn(&mut Session, &Value) -> Result<T, String>,
+) -> Result<T, String> {
     let Some(given) = param(p)? else {
         path(s)?;
         return run(s, p);
@@ -134,7 +122,7 @@ fn with_param(
     if given.is_some() {
         require_project(s.source.as_ref())?;
     }
-    let rest = without(p);
+    let rest = without(p, "cache_abf");
     let before = std::mem::replace(&mut s.cache_abf, given);
     s.refresh = Default::default();
     let out = run(s, &rest);
@@ -145,6 +133,11 @@ fn with_param(
 
 pub(crate) fn dax_evaluate(s: &mut Session, p: &Value) -> Result<Value, String> {
     with_param(s, p, |s, p| crate::preview::dax_evaluate(s, p))
+}
+
+/// [`dax_evaluate`], its rows given as JSON text apart ([`Session::execute_text`]).
+pub(crate) fn dax_evaluate_text(s: &mut Session, p: &Value) -> Result<crate::preview::Answer, String> {
+    with_param(s, p, |s, p| crate::preview::dax_evaluate_text(s, p))
 }
 
 pub(crate) fn report_render(s: &mut Session, p: &Value) -> Result<Value, String> {

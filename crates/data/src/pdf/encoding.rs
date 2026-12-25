@@ -1,16 +1,21 @@
 //! The simple fonts' standard encodings (`StandardEncoding`, `WinAnsiEncoding`,
 //! `MacRomanEncoding`) and the Unicode values of the Latin glyph names, as ISO 32000-1 Annex D
-//! lists the Latin character set; other glyph names read by the `uniXXXX`/`uXXXX` forms and
-//! the suffix and ligature rules of Adobe's public glyph naming conventions.
+//! lists the Latin character set; other glyph names read by the `Symbol` font's names, the
+//! `uniXXXX`/`uXXXX` forms and the suffix and ligature rules of Adobe's public glyph naming
+//! conventions.
 //!
 //! Role: parse font
 
-/// A standard encoding a font can name.
+use super::symbol;
+
+/// A standard encoding: one a font can name, or the own encoding of a standard symbol font.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Base {
     Standard,
     WinAnsi,
     MacRoman,
+    Symbol,
+    ZapfDingbats,
 }
 
 impl Base {
@@ -26,6 +31,8 @@ impl Base {
     /// The character of `code` in this encoding.
     pub(crate) fn char(self, code: u8) -> Option<char> {
         match (self, code) {
+            (Base::Symbol, _) => symbol::symbol(code),
+            (Base::ZapfDingbats, _) => symbol::dingbat(code),
             (Base::Standard, 0x27) => Some('\u{2019}'),
             (Base::Standard, 0x60) => Some('\u{2018}'),
             (_, 0x20..=0x7e) => Some(char::from(code)),
@@ -373,6 +380,9 @@ const OTHER_NAMES: &[(&str, char)] = &[
     ("approxequal", '\u{2248}'),
     ("Delta", '\u{2206}'),
     ("lozenge", '\u{25ca}'),
+    ("ff", '\u{fb00}'),
+    ("ffi", '\u{fb03}'),
+    ("ffl", '\u{fb04}'),
 ];
 
 /// The text of a glyph name, `None` when it is not known.
@@ -398,6 +408,9 @@ fn single(name: &str) -> Option<char> {
     }
     if let Some((_, c)) = OTHER_NAMES.iter().find(|(n, _)| *n == name) {
         return Some(*c);
+    }
+    if let Some(c) = symbol::symbol_name(name) {
+        return Some(c);
     }
     let hex = |s: &str| u32::from_str_radix(s, 16).ok().and_then(char::from_u32);
     if let Some(h) = name.strip_prefix("uni")
@@ -444,6 +457,8 @@ mod tests {
         assert_eq!(glyph_text("u1F600").as_deref(), Some("\u{1f600}"));
         assert_eq!(glyph_text("a.sc").as_deref(), Some("a"));
         assert_eq!(glyph_text("f_f_i").as_deref(), Some("ffi"));
+        assert_eq!(glyph_text("ffi").as_deref(), Some("\u{fb03}"));
+        assert_eq!(glyph_text("Sigma").as_deref(), Some("Σ"));
         assert_eq!(glyph_text("g123"), None);
     }
 }

@@ -1,0 +1,187 @@
+role.remove {"name": "Reader"}
+column.add {"table": "Orders", "name": "", "expression": "1"}
+query.preview {"expression": "Csv.Document(File.Contents(\"DIR/x.csv\"))"}
+query.preview {"expression": "Web.Contents(\"http://127.0.0.1:1/x\")"}
+file.open {"path": "DIR/nowhere/Sales.pbix"}
+file.open {"path": "DIR/empty.pbix"}
+file.open {"path": "DIR/notes.pbix"}
+file.open {"path": "DIR/cut.pbix"}
+file.open {"path": "DIR/picture.png"}
+project.new {"dir": "DIR", "name": "Shop"}
+project.new {"dir": "DIR", "name": "a/b"}
+table.add {"name": "Orders"}
+table.add {"name": ""}
+table.rename {"name": "Orders", "new_name": "Products"}
+table.rename {"name": "Orderz", "new_name": "P"}
+table.remove {"name": "Clients"}
+column.set {"table": "Orders", "name": "Amout", "hidden": true}
+column.rename {"table": "Orders", "name": "Amount", "new_name": "Product"}
+column.set {"table": "Orders", "name": "Amount", "data_type": "number"}
+column.set {"table": "Orders", "name": "Amount", "sort_by_column": "Amount"}
+measure.remove {"name": "Totl"}
+measure.add {"table": "Orders", "name": "Total", "expression": "1"}
+measure.add {"table": "Orders", "name": "", "expression": "1"}
+measure.add {"table": "Orders", "name": "N", "expression": ""}
+measure.add {"table": "Orders", "name": "N", "expression": "SUM(Orders[Amout])"}
+measure.add {"table": "Orders", "name": "N", "expression": "SUM(Order[Amount])"}
+measure.add {"table": "Orders", "name": "N", "expression": "SOMME(Orders[Amount])"}
+column.add {"table": "Orders", "name": "Double", "expression": "[Amout] * 2"}
+column.add {"table": "Orders", "name": "Amount", "expression": "1"}
+table.add {"name": "Calc", "partition": {"source_type":"calculated","expression":"1"}}
+dax.validate {"expression": "SUMX(Orders, Orders[Amount]", "table": "Orders"}
+dax.evaluate {"query": "SELECT 1"}
+dax.evaluate {"query": "EVALUATE Order"}
+dax.evaluate {"query": "EVALUATE {1 + VALUE(\"a\")}"}
+dax.evaluate {"query": ""}
+relationship.add {"from": "Orders[Product]", "to": "Products[Produt]"}
+relationship.add {"from": "Orders[Product]", "to": "Orders[Amount]"}
+relationship.add {"from": "Orders[Product]", "to": "Products[Product]"}
+relationship.remove {"name": "nothing"}
+page.remove {"page": "Page 2"}
+page.remove {"page": "Page 1"}
+page.rename {"page": "Page 1", "display_name": ""}
+visual.add {"page": "Page 1", "visual_type": "chart", "x": 0, "y": 0, "width": 200, "height": 120}
+visual.add {"page": "Page 1", "visual_type": "card", "x": 0, "y": 0, "width": 200, "height": 120, "fields": [{"role": "Values", "field": "Orders[Amout]"}]}
+visual.add {"page": "Page 1", "visual_type": "card", "x": 0, "y": 0, "width": 200, "height": 120, "fields": [{"role": "Axis", "field": "Orders[Amount]"}]}
+visual.remove {"page": "Page 1", "visual": "x"}
+bookmark.remove {"bookmark": "Start"}
+role.add {"name": ""}
+role.add {"name": "R"}
+role.remove {"name": "Reader"}
+role.set_filter {"role": "R", "table": "Orders", "filter_expression": "1"}
+role.set_filter {"role": "R", "table": "Orders", "filter_expression": "[Amout] > 1"}
+theme.import {"path": "DIR/theme.json"}
+theme.import {"path": "DIR/broken.json"}
+edit.redo {}
+source.navigate {"path": "DIR/missing.csv"}
+source.navigate {"path": "DIR/picture.png"}
+source.navigate {"path": "DIR/missing.xlsx"}
+source.navigate {"path": "DIR/notes.xlsx"}
+source.navigate {"kind": "web", "url": "nowhere"}
+source.navigate {"kind": "web", "url": "http://127.0.0.1:1/x"}
+source.navigate {"kind": "postgresql", "server": "127.0.0.1:1", "database": "shop"}
+source.navigate {"kind": "sqlserver", "server": "127.0.0.1:1", "database": "shop"}
+query.preview {"expression": "let a = in a"}
+query.preview {"expression": "Tabl.FromRows({})"}
+query.preview {"expression": "Table.SelectColumns(Orders, \"Amout\")", "data_root": "DIR"}
+query.preview {"expression": "Number.From(\"abc\")"}
+query.preview {"expression": "\"a\" + 1"}
+query.preview {"expression": "Csv.Document(File.Contents(\"/x.csv\"))"}
+query.preview {"expression": "Csv.Document(File.Contents(\"DIR/x.csv\"))", "data_root": "DIR"}
+query.preview {"expression": "{1}{4}"}
+query.preview {"expression": "[a=1][b]"}
+query.preview {"expression": "Sql.Database(\"127.0.0.1:1\", \"x\")", "allow_connectors": ["sqlserver"]}
+visual.export_data {"page": "Page 1", "visual": "x", "out": "DIR/x.csv"}
+measure.add {"table": "Orders"}
+column.remove {"table": "Orders", "name": "Amount"}
+column.remove {"table": "Orders", "name": "Amount", "force": true}
+measure.set {"name": "Total", "expression": "SUM(Orders[Amout])"}
+measure.set {"name": "Total", "new_name": "Total2", "expression": "[Total2]"}
+measure.add {"table": "Orders", "name": "N", "expression": "Orders[Amount] = \"a\""}
+measure.add {"table": "Orders", "name": "Amount", "expression": "1"}
+measure.rename {"name": "Total", "new_name": "Amount"}
+page.add {"display_name": "Page 1"}
+report.new {}
+hierarchy.add {"table": "Orders", "name": "H", "levels": ["Nope"]}
+source.navigate {"path": "DIR/notes.pbix", "kind": "excel"}
+source.navigate {"path": "DIR/notes.pbix", "kind": "json"}
+source.navigate {"path": "DIR/notes.pbix", "kind": "pdf"}
+source.navigate {"path": "DIR/notes.pbix", "kind": "parquet"}
+source.navigate {"path": "DIR/empty.pbix", "kind": "csv"}
+source.navigate {"path": "DIR/folder"}
+source.navigate {"kind": "snowflake", "server": "a.snowflakecomputing.com", "warehouse": "W"}
+source.navigate {"kind": "databricks", "server": "adb-1.azuredatabricks.net", "http_path": "/sql/1.0/warehouses/1"}
+source.load {"tables": [{"name": "Orders", "m": "#table({\"a\"},{{1}})"}]}
+source.load {"tables": [{"name": "New one", "m": "let a = "}]}
+query.preview {"expression": "let a = 1"}
+query.preview {"expression": "1 +"}
+query.preview {"expression": "\"abc"}
+query.preview {"expression": "Table.RemoveColumns(#table({\"a\"},{{1}}), \"b\")"}
+query.preview {"expression": "Table.TransformColumnTypes(#table({\"a\"},{{\"x\"}}), {{\"a\", Int64.Type}})"}
+query.preview {"expression": "Date.From(\"x\")"}
+query.preview {"expression": "Excel.Workbook(File.Contents(\"DIR/notes.pbix\"))", "data_root": "DIR"}
+query.preview {"expression": "error \"my own\""}
+query.preview {"expression": "Text.Start(1, 2)"}
+query.preview {"expression": "Table.RenameColumns(#table({\"a\",\"b\"},{{1,2}}), {{\"a\",\"b\"}})"}
+query.preview {"expression": "Nope[1]"}
+query.preview {"name": "Nope"}
+dax.evaluate {"query": "EVALUATE {DATEVALUE(\"x\")}"}
+dax.evaluate {"query": "EVALUATE FILTER(Orders, [Nope] > 1)"}
+report.export_pdf {"out": "DIR/folder"}
+bookmark.apply {"bookmark": "Nope"}
+dax.validate {"expression": "Orders[Amount]", "table": "Orders"}
+dax.validate {"expression": "Orders", "table": "Orders"}
+dax.validate {"expression": "DIVIDE([Total])", "table": "Orders"}
+dax.validate {"expression": "\"abc", "table": "Orders"}
+dax.validate {"expression": "1 +", "table": "Orders"}
+dax.validate {"expression": "IF([Total] > 1; 2; 3)", "table": "Orders"}
+dax.validate {"expression": "SUM([Total])", "table": "Orders"}
+dax.validate {"expression": "VAR x = 1", "table": "Orders"}
+dax.validate {"expression": "CALCULATE([Total], [Total] > 1)", "table": "Orders"}
+dax.validate {"expression": "CALCULATE([Total], Orders[Amount] > [Total])", "table": "Orders"}
+dax.validate {"expression": "SUMX(Orders[Amount], 1)", "table": "Orders"}
+dax.validate {"expression": "1 1", "table": "Orders"}
+dax.validate {"expression": "DATEADD(Orders[Amount], 1, DAY)", "table": "Orders"}
+dax.validate {"expression": "RELATED(Products[Family])", "table": "Orders"}
+dax.validate {"expression": "SUM(Orders)", "table": "Orders"}
+dax.validate {"expression": "SUM(Orders[Product])", "table": "Orders"}
+dax.validate {"expression": "\u20ac", "table": "Orders"}
+dax.validate {"expression": "[Total", "table": "Orders"}
+dax.validate {"expression": "'Orders", "table": "Orders"}
+dax.validate {"expression": "SUM(1)", "table": "Orders"}
+dax.validate {"expression": "Orders[Total] + Orders[Amount]", "table": "Orders"}
+dax.validate {"expression": "SUM(Orders[Amount]) + \"a\"", "table": "Orders"}
+dax.validate {"expression": "CALCULATE()", "table": "Orders"}
+dax.validate {"expression": "FILTER(Orders, 1)", "table": "Orders"}
+dax.validate {"expression": "SUM(Orders[Amount]) SUM", "table": "Orders"}
+dax.validate {"expression": "\"a\" * 2", "table": "Orders"}
+dax.validate {"expression": "Orders[Product] & \"\"", "table": "Orders"}
+dax.validate {"expression": "RANKX(Orders)", "table": "Orders"}
+dax.validate {"expression": "SUM Orders", "table": "Orders"}
+dax.validate {"expression": "TOTALYTD([Total])", "table": "Orders"}
+dax.validate {"expression": "IF(1)", "table": "Orders"}
+dax.validate {"expression": "MAX(Orders[Amount],)", "table": "Orders"}
+dax.validate {"expression": "[Amount]", "table": "Orders"}
+dax.validate {"expression": "Amount", "table": "Orders"}
+dax.validate {"expression": "Total", "table": "Orders"}
+dax.validate {"expression": "DATE(2020,1)", "table": "Orders"}
+dax.validate {"expression": "CALCULATE([Total], Orders[Amount] = \"a\")", "table": "Orders"}
+dax.validate {"expression": "COUNTROWS(Orders[Amount])", "table": "Orders"}
+dax.validate {"expression": "SUMX(Orders, Products[Family])", "table": "Orders"}
+dax.validate {"expression": "CALCULATE([Total], FILTER([Total], 1))", "table": "Orders"}
+dax.validate {"expression": "Table(1)", "table": "Orders"}
+dax.validate {"expression": "AND(1,2,3)", "table": "Orders"}
+dax.validate {"expression": "1/0", "table": "Orders"}
+dax.validate {"expression": "x", "table": "Orders"}
+column.add {"table": "Orders", "name": "Z", "expression": "[Nope]"}
+column.add {"table": "Orders", "name": "Z", "expression": "Orders"}
+column.add {"table": "Orders", "name": "Z", "expression": "VAR a = 1"}
+column.add {"table": "Orders", "name": "Z", "expression": "Products[Family]"}
+source.load {"tables": [{"name": "Web", "m": "let Source = Json.Document(Web.Contents(\"http://127.0.0.1:1/x\")) in Source"}]}
+source.load {"tables": [{"name": "Web", "m": "let Source = Csv.Document(File.Contents(\"DIR/gone.csv\")) in Source"}]}
+table.add {"name": "Web", "partition": {"source_type": "m", "expression": "Csv.Document(File.Contents(\"DIR/gone.csv\"))"}}
+column.add {"table": "Orders", "name": "Y", "expression": "1"}
+table.remove {"name": "Orders"}
+table.remove {"name": "Products"}
+measure.move {"name": "Total", "to_table": "Nope"}
+calculation_group.add {"name": "Orders"}
+hierarchy.remove {"table":"Orders","name":"H"}
+perspective.remove {"name":"x"}
+expression.remove {"name":"x"}
+partition.remove {"table":"Orders","name":"x"}
+dax.evaluate {"query": "EVALUATE ROW(\"a\", Orders)"}
+dax.evaluate {"query": "EVALUATE 1"}
+dax.evaluate {"query": "EVALUATE ROW(\"a\", VALUES(Orders[Product]))"}
+file.save_as {"path": "DIR/Shop.pbip"}
+file.save_as {"path": "DIR/Shop.docx"}
+file.save_as {"path": "DIR/orders.csv/Shop.pbip"}
+file.convert {"from": "DIR/no.pbix", "to": "DIR/o.pbip"}
+file.save_as {"path": "DIR/Out.pbit"}
+relationship.add {"from": "Orders[Amount]", "to": "Products[Product]"}
+model.refresh {}
+file.open {"path": "DIR/folder"}
+measure.add {"table": "Orders", "name": "N", "expression": "1"}
+visual.add {"page": "Page 1", "visual_type": "card", "x": 0, "y": 0, "width": 200, "height": 120}
+model.refresh {}
+model.new {"name": "Empty"}
+table.remove {"name": "Orders"}

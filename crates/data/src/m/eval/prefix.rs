@@ -5,9 +5,9 @@
 //! "Keep top rows" step, the navigator's type detection) evaluates `<step>` through
 //! [`Interp::eval_prefix`]: the steps whose first rows depend only on their input's first rows
 //! (adding or converting columns, renaming, removing, promoting headers, skipping, filling down,
-//! `Csv.Document`, `Parquet.Document` (the first row groups), `Table.FromColumns` of `List.Numbers` / `List.Transform` lists) are run on
-//! the first rows of their input only, a filter on a few more and on everything when those do
-//! not give enough rows; anything else is evaluated in full and cut. The rows given are the
+//! splitting into named columns, expanding, appending tables, `Csv.Document`, `Parquet.Document` (the first row groups), `Table.FromColumns` of `List.Numbers` / `List.Transform` lists) are run on
+//! the first rows of their input only, a filter, a removal of duplicates, an unpivot and a join by its
+//! left rows on a few more and on everything when those do not give enough rows; anything else is evaluated in full and cut. The rows given are the
 //! first rows of the full evaluation; an error the full evaluation would raise on a later row is
 //! not raised (Power Query's editor does not read those rows either).
 //!
@@ -448,6 +448,40 @@ impl Interp {
             | "Table.AddIndexColumn"
             | "Table.ExpandRecordColumn"
             | "Table.FillDown" => Some(n),
+            // the others only here: a connector is sent the requests of the whole step
+            _ if self.exact_only()
+                && !matches!(
+                    name,
+                    "Table.PromoteHeaders" | "Table.Skip" | "Table.RemoveFirstN" | "Table.FirstN"
+                ) =>
+            {
+                None
+            }
+            "Table.ExpandListColumn"
+            | "Table.ExpandTableColumn"
+            | "Table.CombineColumns"
+            | "Table.DemoteHeaders" => Some(n),
+            // the columns asked for, not those the longest text of the table makes
+            "Table.SplitColumn"
+                if matches!(args.get(3), Some(Expr::List(_) | Expr::Const(Value::Number(_)))) =>
+            {
+                Some(n)
+            }
+            "Table.RemoveLastN" => literal(args.get(1)).map(|k| n.saturating_add(k)),
+            "Table.Range" => match (literal(args.get(1)), args.get(2)) {
+                (Some(from), None) => Some(from.saturating_add(n)),
+                (Some(from), of) => literal(of).map(|k| from.saturating_add(k.min(n))),
+                _ => None,
+            },
+            // each run of rows skipped and taken gives those taken
+            "Table.AlternateRows" => match (literal(args.get(1)), literal(args.get(2)), literal(args.get(3)))
+            {
+                (Some(from), Some(skip), Some(take)) if take > 0 => {
+                    let runs = n.div_ceil(take).saturating_add(1);
+                    Some(from.saturating_add(runs.saturating_mul(skip.saturating_add(take))))
+                }
+                _ => None,
+            },
             "Table.PromoteHeaders" => Some(n.saturating_add(1)),
             "Table.Skip" | "Table.RemoveFirstN" => match args.get(1) {
                 None => Some(n.saturating_add(1)),
@@ -472,20 +506,47 @@ impl Interp {
                 let crit = self.eval(crit, env)?;
                 self.sorted_prefix(f, t, &crit, env, n)
             }
-            ("Table.SelectRows", [t, rest @ ..]) if !self.exact_only() => {
-                let pred = self.args(rest, env)?;
-                let mut tried = n.saturating_mul(FILTER_FACTOR).max(FILTER_MIN);
-                for _ in 0..2 {
-                    let (input, all) = self.eval_prefix(t, env, tried, Shape::Table)?;
-                    let mut vals = vec![input];
-                    vals.extend(pred.iter().cloned());
-                    let out = self.call(f, vals)?;
-                    if all || rows(&out).is_some_and(|r| r >= n) {
-                        return Ok((out, all));
+            // the rows out are in the order of the rows in, each row in giving some or none
+            (
+                "Table.SelectRows"
+                | "Table.Distinct"
+                | "Table.RemoveRowsWithErrors"
+                | "Table.SelectRowsWithErrors"
+                | "Table.Unpivot"
+                | "Table.UnpivotOtherColumns",
+                [t, rest @ ..],
+            ) if !self.exact_only() => {
+                let rest = self.args(rest, env)?;
+                self.enough_rows(f, t, &rest, env, n, e)
+            }
+            ("Table.NestedJoin" | "Table.Join", [t, rest @ ..]) if !self.exact_only() => {
+                let rest = self.args(rest, env)?;
+                // the kind follows the name of the nested column
+                let kind = rest.get(if name == "Table.Join" { 3 } else { 4 });
+                match lib::table::join_kind(kind.unwrap_or(&Value::Null)) {
+                    // the left rows in order, each with its matches: every one, or those the kind keeps
+                    Ok(0 | 1 | 3 | 4 | 6) if matches!(rest.get(1), Some(Value::Table(_))) => {
+                        self.enough_rows(f, t, &rest, env, n, e)
                     }
-                    tried = tried.saturating_mul(FILTER_GROWTH);
+                    _ => self.whole(e, env, n, Shape::Table),
                 }
-                self.whole(e, env, n, Shape::Table)
+            }
+            ("Table.Combine", [Expr::List(items), rest @ ..])
+                if !self.exact_only() && items.iter().all(|i| matches!(i, ListItem::One(_))) =>
+            {
+                let (mut tables, mut all, mut left) = (Vec::with_capacity(items.len()), true, n);
+                for item in items {
+                    if let ListItem::One(x) = item {
+                        // a table after enough rows gives its columns
+                        let (t, a) = self.eval_prefix(x, env, left.max(1), Shape::Table)?;
+                        all &= a;
+                        left = left.saturating_sub(rows(&t).unwrap_or(0));
+                        tables.push(t);
+                    }
+                }
+                let mut vals = vec![Value::list(tables)];
+                vals.extend(self.args(rest, env)?);
+                Ok((self.call(f, vals)?, all))
             }
             ("Csv.Document" | "Parquet.Document", _) => {
                 let vals = self.args(args, env)?;
@@ -514,6 +575,60 @@ impl Interp {
             }
             _ => self.whole(e, env, n, Shape::Table),
         }
+    }
+}
+
+impl Interp {
+    /// The first `n` rows of `f` called with the table `t` and `rest`, whose rows out follow the rows in:
+    /// tried on a few rows, then on more, then on every row.
+    fn enough_rows(
+        &mut self,
+        f: &Value,
+        t: &Expr,
+        rest: &[Value],
+        env: &super::Env,
+        n: usize,
+        e: &Expr,
+    ) -> Res<(Value, bool)> {
+        let mut tried = n.saturating_mul(FILTER_FACTOR).max(FILTER_MIN);
+        for round in 0..3 {
+            let (input, all) = self.eval_prefix(t, env, tried, Shape::Table)?;
+            let mut vals = vec![input];
+            vals.extend(rest.iter().cloned());
+            let out = self.call(f, vals)?;
+            let got = rows(&out).unwrap_or(0);
+            if all {
+                return Ok((out, true));
+            }
+            if got >= n {
+                // no row past those asked for: a full join of the first rows ends with the other table's
+                // rows whose match was not read
+                return Ok((self.cut(out, n, Shape::Table)?.0, false));
+            }
+            let more = tried.saturating_mul(FILTER_GROWTH);
+            tried = if round == 0 {
+                more
+            } else {
+                // half as many again as the rows found say, when that is not far more
+                match tried.saturating_mul(n).checked_div(got) {
+                    Some(wanted) if wanted.saturating_add(wanted / 2) <= more => {
+                        wanted.saturating_add(wanted / 2)
+                    }
+                    _ => break,
+                }
+            };
+        }
+        self.whole(e, env, n, Shape::Table)
+    }
+}
+
+/// The count a literal gives.
+fn literal(e: Option<&Expr>) -> Option<usize> {
+    match e {
+        Some(Expr::Const(Value::Number(n))) if n.f() >= 0.0 && n.f().fract() == 0.0 && n.f() < 1e15 => {
+            Some(n.f() as usize)
+        }
+        _ => None,
     }
 }
 

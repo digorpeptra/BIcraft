@@ -175,7 +175,7 @@ fn referrers(v: &Visual, name: &str) -> Vec<String> {
 }
 
 /// The visual's query regenerated from its fields and stored, so projection edits apply to it.
-fn sync(v: &mut Visual) {
+pub(crate) fn sync(v: &mut Visual) {
     match query::effective(v) {
         Some(q) => {
             v.visual_extra.insert("query".into(), q);
@@ -194,11 +194,12 @@ fn name_param(p: &Value, key: &str) -> Result<Option<String>, String> {
     if n.is_empty() {
         return Err(format!("`{key}` is empty"));
     }
-    if n.chars().count() > MAX_NAME {
-        return Err(format!("`{key}` is longer than {MAX_NAME} characters"));
-    }
+    crate::edit::check_name_length("calculation", n, MAX_NAME)?;
     if n.contains(['[', ']']) || n.chars().any(char::is_control) {
-        return Err(format!("`{key}` cannot hold brackets or control characters"));
+        return Err(format!(
+            "`{key}` cannot hold brackets or control characters: `{}`",
+            crate::edit::shown_name(n)
+        ));
     }
     Ok(Some(n.to_string()))
 }
@@ -228,7 +229,8 @@ fn value_role(v: &Visual) -> String {
         .map_or_else(|| "Values".to_string(), |r| r.name.clone())
 }
 
-fn visual_mut<'r>(
+/// The name of page `page` and its visual `visual`.
+pub(crate) fn visual_mut<'r>(
     r: &'r mut bicraft_report::Report,
     page: &str,
     visual: &str,

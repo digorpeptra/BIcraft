@@ -276,6 +276,407 @@ pub const VIEW_RELATIONSHIPS: &[(&str, InfoType)] = &[
     ("ExtendedProperties", Str),
 ];
 
+/// The columns of an INFO function, with their types.
+type Columns = &'static [(&'static str, InfoType)];
+
+// The objects of the model other than tables, columns, measures, partitions and relationships
+// (`crates/engine/src/preview_eval_metadata.rs`). A page that gives a column's data type is followed
+// (a code is then a name where it says text); the others tell what a column holds, and an
+// identifier or a code is a whole number, as in the rowsets of [MS-SSAS-T].
+
+/// `INFO.ALTERNATEOFDEFINITIONS`.
+const ALTERNATEOFDEFINITIONS: Columns = &[
+    ("ID", Int),
+    ("ColumnID", Int),
+    ("BaseColumnID", Int),
+    ("BaseTableID", Int),
+    ("Summarization", Int),
+];
+
+/// `INFO.ANNOTATIONS`.
+const ANNOTATIONS: Columns = &[
+    ("ID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Int),
+    ("Name", Str),
+    ("Value", Str),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.CALCULATIONGROUPS`.
+const CALCULATIONGROUPS: Columns = &[
+    ("ID", Int),
+    ("TableID", Int),
+    ("Description", Str),
+    ("ModifiedTime", Time),
+    ("Precedence", Int),
+];
+
+/// `INFO.CALCULATIONITEMS`.
+const CALCULATIONITEMS: Columns = &[
+    ("ID", Int),
+    ("CalculationGroupID", Int),
+    ("FormatStringDefinition", Str),
+    ("Name", Str),
+    ("Description", Str),
+    ("ModifiedTime", Time),
+    ("State", Str),
+    ("ErrorMessage", Str),
+    ("Expression", Str),
+    ("Ordinal", Int),
+];
+
+/// `INFO.CALENDARCOLUMNGROUPS`.
+const CALENDARCOLUMNGROUPS: Columns = &[
+    ("ID", Int),
+    ("CalendarID", Int),
+    ("TimeUnit", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.CALENDARCOLUMNREFERENCES`.
+const CALENDARCOLUMNREFERENCES: Columns = &[
+    ("ID", Int),
+    ("CalendarColumnGroupID", Int),
+    ("ColumnID", Int),
+    ("IsPrimaryColumn", Bool),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.CALENDARS`.
+const CALENDARS: Columns = &[
+    ("ID", Int),
+    ("TableID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("LineageTag", Str),
+    ("SourceLineageTag", Str),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.CHANGEDPROPERTIES`.
+const CHANGEDPROPERTIES: Columns = &[
+    ("ID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Int),
+    ("Property", Str),
+];
+
+/// `INFO.COLUMNPERMISSIONS`.
+const COLUMNPERMISSIONS: Columns = &[
+    ("ID", Int),
+    ("TablePermissionID", Int),
+    ("ColumnID", Int),
+    ("ModifiedTime", Time),
+    ("MetadataPermission", Int),
+];
+
+/// `INFO.CULTURES`.
+const CULTURES: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Name", Str),
+    ("LinguisticMetadataID", Int),
+    ("ModifiedTime", Time),
+    ("StructureModifiedTime", Time),
+];
+
+/// `INFO.DATACOVERAGEDEFINITIONS`.
+const DATACOVERAGEDEFINITIONS: Columns = &[
+    ("ID", Int),
+    ("PartitionID", Int),
+    ("Description", Str),
+    ("Expression", Str),
+    ("ModifiedTime", Time),
+    ("State", Int),
+    ("ErrorMessage", Str),
+];
+
+/// `INFO.DATASOURCES`.
+const DATASOURCES: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("Type", Str),
+    ("ConnectionString", Str),
+    ("ImpersonationMode", Str),
+    ("Account", Str),
+    ("Password", Str),
+    ("MaxConnections", Int),
+    ("Isolation", Str),
+    ("Timeout", Int),
+    ("Provider", Str),
+    ("ModifiedTime", Time),
+    ("ConnectionDetails", Str),
+    ("Options", Str),
+    ("Credential", Str),
+    ("ContextExpression", Str),
+];
+
+/// `INFO.DETAILROWSDEFINITIONS`.
+const DETAILROWSDEFINITIONS: Columns = &[
+    ("ID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Str),
+    ("Expression", Str),
+    ("ModifiedTime", Time),
+    ("State", Int),
+    ("ErrorMessage", Str),
+];
+
+/// `INFO.EXCLUDEDARTIFACTS`: the page names no column; those of the rowset ([MS-SSAS-T], `ExcludedArtifact`).
+const EXCLUDEDARTIFACTS: Columns = &[
+    ("ID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Int),
+    ("ArtifactType", Int),
+    ("Reference", Str),
+];
+
+/// `INFO.EXPRESSIONS`.
+const EXPRESSIONS: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("Kind", Int),
+    ("Expression", Str),
+    ("ModifiedTime", Time),
+    ("QueryGroupID", Int),
+    ("ParameterValuesColumnID", Int),
+    ("MAttributes", Str),
+    ("LineageTag", Str),
+    ("SourceLineageTag", Str),
+];
+
+/// `INFO.EXTENDEDPROPERTIES`.
+const EXTENDEDPROPERTIES: Columns = &[
+    ("ID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Int),
+    ("Name", Str),
+    ("Type", Int),
+    ("Value", Str),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.FORMATSTRINGDEFINITIONS`.
+const FORMATSTRINGDEFINITIONS: Columns = &[
+    ("ID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Int),
+    ("Expression", Str),
+    ("ModifiedTime", Time),
+    ("State", Int),
+    ("ErrorMessage", Str),
+];
+
+/// `INFO.GROUPBYCOLUMNS`.
+const GROUPBYCOLUMNS: Columns = &[
+    ("ID", Int),
+    ("RelatedColumnDetailsID", Int),
+    ("GroupingColumnID", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.HIERARCHIES`.
+const HIERARCHIES: Columns = &[
+    ("ID", Int),
+    ("TableID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("IsHidden", Bool),
+    ("State", Int),
+    ("HierarchyStorageID", Int),
+    ("ModifiedTime", Time),
+    ("StructureModifiedTime", Time),
+    ("RefreshedTime", Time),
+    ("DisplayFolder", Str),
+    ("HideMembers", Int),
+    ("LineageTag", Str),
+    ("SourceLineageTag", Str),
+];
+
+/// `INFO.KPIS`.
+const KPIS: Columns = &[
+    ("ID", Int),
+    ("MeasureID", Int),
+    ("Description", Str),
+    ("TargetDescription", Str),
+    ("TargetExpression", Str),
+    ("TargetFormatString", Str),
+    ("StatusGraphic", Str),
+    ("StatusDescription", Str),
+    ("StatusExpression", Str),
+    ("TrendGraphic", Str),
+    ("TrendDescription", Str),
+    ("TrendExpression", Str),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.LEVELS`.
+const LEVELS: Columns = &[
+    ("ID", Int),
+    ("HierarchyID", Int),
+    ("Ordinal", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("ColumnID", Int),
+    ("ModifiedTime", Time),
+    ("LineageTag", Str),
+    ("SourceLineageTag", Str),
+];
+
+/// `INFO.LINGUISTICMETADATA`.
+const LINGUISTICMETADATA: Columns = &[
+    ("ID", Int),
+    ("CultureID", Int),
+    ("Content", Str),
+    ("ModifiedTime", Time),
+    ("ContentType", Int),
+];
+
+/// `INFO.OBJECTTRANSLATIONS`.
+const OBJECTTRANSLATIONS: Columns = &[
+    ("ID", Int),
+    ("CultureID", Int),
+    ("ObjectID", Int),
+    ("ObjectType", Int),
+    ("Property", Str),
+    ("Value", Str),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.PERSPECTIVECOLUMNS`.
+const PERSPECTIVECOLUMNS: Columns = &[
+    ("ID", Int),
+    ("PerspectiveTableID", Int),
+    ("ColumnID", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.PERSPECTIVEHIERARCHIES`.
+const PERSPECTIVEHIERARCHIES: Columns = &[
+    ("ID", Int),
+    ("PerspectiveTableID", Int),
+    ("HierarchyID", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.PERSPECTIVEMEASURES`.
+const PERSPECTIVEMEASURES: Columns = &[
+    ("ID", Int),
+    ("PerspectiveTableID", Int),
+    ("MeasureID", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.PERSPECTIVES`.
+const PERSPECTIVES: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.PERSPECTIVETABLES`.
+const PERSPECTIVETABLES: Columns = &[
+    ("ID", Int),
+    ("PerspectiveID", Int),
+    ("TableID", Int),
+    ("IncludeAll", Bool),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.QUERYGROUPS`.
+const QUERYGROUPS: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Folder", Str),
+    ("Description", Str),
+];
+
+/// `INFO.REFRESHPOLICIES`.
+const REFRESHPOLICIES: Columns = &[
+    ("ID", Int),
+    ("TableID", Int),
+    ("PolicyType", Int),
+    ("RollingWindowGranularity", Int),
+    ("RollingWindowPeriods", Int),
+    ("IncrementalGranularity", Int),
+    ("IncrementalPeriods", Int),
+    ("IncrementalPeriodsOffset", Int),
+    ("PollingExpression", Str),
+    ("SourceExpression", Str),
+    ("Mode", Int),
+];
+
+/// `INFO.RELATEDCOLUMNDETAILS`.
+const RELATEDCOLUMNDETAILS: Columns = &[("ID", Int), ("ColumnID", Int), ("ModifiedTime", Time)];
+
+/// `INFO.ROLEMEMBERSHIPS`.
+const ROLEMEMBERSHIPS: Columns = &[
+    ("ID", Int),
+    ("RoleID", Int),
+    ("MemberName", Str),
+    ("MemberID", Str),
+    ("IdentityProvider", Str),
+    ("MemberType", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.ROLES`.
+const ROLES: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("ModelPermission", Int),
+    ("ModifiedTime", Time),
+];
+
+/// `INFO.TABLEPERMISSIONS`.
+const TABLEPERMISSIONS: Columns = &[
+    ("ID", Int),
+    ("RoleID", Int),
+    ("TableID", Int),
+    ("FilterExpression", Str),
+    ("ModifiedTime", Time),
+    ("State", Int),
+    ("ErrorMessage", Str),
+    ("MetadataPermission", Int),
+];
+
+/// `INFO.USERDEFINEDFUNCTIONS`.
+const USERDEFINEDFUNCTIONS: Columns = &[
+    ("ID", Int),
+    ("ModelID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("Expression", Str),
+    ("IsHidden", Bool),
+    ("State", Int),
+    ("ErrorMessage", Str),
+    ("ModifiedTime", Time),
+    ("StructureModifiedTime", Time),
+    ("LineageTag", Str),
+    ("SourceLineageTag", Str),
+];
+
+/// `INFO.VARIATIONS`.
+const VARIATIONS: Columns = &[
+    ("ID", Int),
+    ("ColumnID", Int),
+    ("Name", Str),
+    ("Description", Str),
+    ("RelationshipID", Int),
+    ("DefaultHierarchyID", Int),
+    ("DefaultColumnID", Int),
+    ("IsDefault", Bool),
+];
+
 /// The columns of an INFO function BIcraft knows (any case); `None` for the others.
 pub fn info_columns(name: &str) -> Option<&'static [(&'static str, InfoType)]> {
     let up = name.to_ascii_uppercase();
@@ -290,6 +691,42 @@ pub fn info_columns(name: &str) -> Option<&'static [(&'static str, InfoType)]> {
         "INFO.VIEW.COLUMNS" => VIEW_COLUMNS,
         "INFO.VIEW.MEASURES" => VIEW_MEASURES,
         "INFO.VIEW.RELATIONSHIPS" => VIEW_RELATIONSHIPS,
+        "INFO.ALTERNATEOFDEFINITIONS" => ALTERNATEOFDEFINITIONS,
+        "INFO.ANNOTATIONS" => ANNOTATIONS,
+        "INFO.CALCULATIONGROUPS" => CALCULATIONGROUPS,
+        "INFO.CALCULATIONITEMS" => CALCULATIONITEMS,
+        "INFO.CALENDARCOLUMNGROUPS" => CALENDARCOLUMNGROUPS,
+        "INFO.CALENDARCOLUMNREFERENCES" => CALENDARCOLUMNREFERENCES,
+        "INFO.CALENDARS" => CALENDARS,
+        "INFO.CHANGEDPROPERTIES" => CHANGEDPROPERTIES,
+        "INFO.COLUMNPERMISSIONS" => COLUMNPERMISSIONS,
+        "INFO.CULTURES" => CULTURES,
+        "INFO.DATACOVERAGEDEFINITIONS" => DATACOVERAGEDEFINITIONS,
+        "INFO.DATASOURCES" => DATASOURCES,
+        "INFO.DETAILROWSDEFINITIONS" => DETAILROWSDEFINITIONS,
+        "INFO.EXCLUDEDARTIFACTS" => EXCLUDEDARTIFACTS,
+        "INFO.EXPRESSIONS" => EXPRESSIONS,
+        "INFO.EXTENDEDPROPERTIES" => EXTENDEDPROPERTIES,
+        "INFO.FORMATSTRINGDEFINITIONS" => FORMATSTRINGDEFINITIONS,
+        "INFO.GROUPBYCOLUMNS" => GROUPBYCOLUMNS,
+        "INFO.HIERARCHIES" => HIERARCHIES,
+        "INFO.KPIS" => KPIS,
+        "INFO.LEVELS" => LEVELS,
+        "INFO.LINGUISTICMETADATA" => LINGUISTICMETADATA,
+        "INFO.OBJECTTRANSLATIONS" => OBJECTTRANSLATIONS,
+        "INFO.PERSPECTIVECOLUMNS" => PERSPECTIVECOLUMNS,
+        "INFO.PERSPECTIVEHIERARCHIES" => PERSPECTIVEHIERARCHIES,
+        "INFO.PERSPECTIVEMEASURES" => PERSPECTIVEMEASURES,
+        "INFO.PERSPECTIVES" => PERSPECTIVES,
+        "INFO.PERSPECTIVETABLES" => PERSPECTIVETABLES,
+        "INFO.QUERYGROUPS" => QUERYGROUPS,
+        "INFO.REFRESHPOLICIES" => REFRESHPOLICIES,
+        "INFO.RELATEDCOLUMNDETAILS" => RELATEDCOLUMNDETAILS,
+        "INFO.ROLEMEMBERSHIPS" => ROLEMEMBERSHIPS,
+        "INFO.ROLES" => ROLES,
+        "INFO.TABLEPERMISSIONS" => TABLEPERMISSIONS,
+        "INFO.USERDEFINEDFUNCTIONS" => USERDEFINEDFUNCTIONS,
+        "INFO.VARIATIONS" => VARIATIONS,
         _ => return None,
     })
 }

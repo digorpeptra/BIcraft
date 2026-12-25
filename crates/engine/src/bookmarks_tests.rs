@@ -557,3 +557,85 @@ fn bookmarks_round_trip_through_a_pbip_project() {
         "{doc}"
     );
 }
+
+/// A bookmark holds the state of the page the reader is on, not of every page (three hundred
+/// bookmarks of a hundred pages held three hundred copies of the report's state), and gives its
+/// slicers' selections to the slicers synced with them on the other pages, as a click does.
+#[test]
+fn a_bookmark_holds_the_page_shown_and_its_synced_slicers_follow_on_the_others() {
+    let mut s = session();
+    run(&mut s, "page.add", json!({"display_name": "Third"}));
+    let pages: Vec<String> = (0..3).map(|i| page(&s, i)).collect();
+    let mut segments = Vec::new();
+    for p in &pages {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": p, "visual_type": "slicer", "x": 0, "y": 0, "width": 100, "height": 100,
+                   "fields": [{"role": "Values", "field": "Sales[Category]"}]}),
+        );
+        segments.push(json!({"page": p, "visual": v["visual"]}));
+    }
+    run(
+        &mut s,
+        "slicer.set_sync",
+        json!({"segments": segments, "group": "Category"}),
+    );
+    let click = |s: &mut Session, value: &str| {
+        let mut p = segments[1].clone();
+        p["action"] = json!("slicer_toggle");
+        p["value"] = json!(value);
+        run(s, "view.interact", p);
+    };
+    run(&mut s, "page.set_active", json!({"page": pages[0]}));
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "page", "page": pages[1]}),
+    );
+    click(&mut s, "Toys");
+    let out = run(
+        &mut s,
+        "bookmark.capture",
+        json!({"display_name": "Toys", "current_page": true}),
+    );
+    assert_eq!(
+        out["page"],
+        json!(pages[1]),
+        "the page shown, not the one the report opens on"
+    );
+    let doc = s.report.as_ref().unwrap().bookmarks[0].document.clone();
+    let sections = doc["explorationState"]["sections"].as_object().unwrap();
+    assert_eq!(sections.keys().collect::<Vec<_>>(), [&pages[1]]);
+
+    // the reader's view: another selection, then the bookmark
+    let chosen = |s: &Session| -> Vec<Value> {
+        let snap = s.snapshot();
+        let visuals = |i: usize| snap["report"]["pages"][i]["visuals"].as_array().unwrap().clone();
+        (0..3)
+            .map(|i| {
+                let slicer = visuals(i)
+                    .into_iter()
+                    .find(|v| v["type"] == json!("slicer"))
+                    .unwrap();
+                slicer["slicer"]["selected"].clone()
+            })
+            .collect()
+    };
+    click(&mut s, "Wheels");
+    assert_eq!(chosen(&s), vec![json!(["Wheels"]); 3]);
+    let out = run(
+        &mut s,
+        "view.interact",
+        json!({"action": "bookmark", "bookmark": "Toys"}),
+    );
+    assert_eq!(out["slicers"].as_array().map(Vec::len), Some(3), "{out}");
+    assert_eq!(chosen(&s), vec![json!(["Toys"]); 3]);
+
+    // and the report itself
+    click(&mut s, "Wheels");
+    run(&mut s, "bookmark.apply", json!({"bookmark": "Toys"}));
+    assert_eq!(chosen(&s), vec![json!(["Toys"]); 3]);
+    run(&mut s, "view.interact", json!({"action": "reset"}));
+    assert_eq!(chosen(&s), vec![json!(["Toys"]); 3], "written in the report");
+}

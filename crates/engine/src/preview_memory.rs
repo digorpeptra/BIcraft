@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::store::{Codes, ColData, Miss};
@@ -14,9 +13,16 @@ use super::store::{Codes, ColData, Miss};
 /// Evaluations between two halvings of the columns' use counts ([`Memory::begin_evaluation`]).
 const AGE_EVALUATIONS: u64 = 64;
 
-/// A storage cache of at most this share of the budget stays while columns can give way
-/// ([`enforce`]).
+/// The storage caches keep this share of the budget while columns can give way ([`enforce`]).
 const SMALL_CACHE_SHARE: usize = 8;
+
+/// A compressed backup of at most this share of the budget is decompressed whole under the machine's
+/// own limit ([`Memory::spills`]): it takes a few times its size.
+const WHOLE_SHARE: usize = 8;
+
+/// A decompressed backup of at most this share of the machine's own limit is light
+/// ([`Memory::weigh`]): a row of values per row of its tables stays far under the limit.
+const LIGHT_SHARE: usize = 64;
 
 /// A budget: bytes with an optional binary `K`, `M`, `G` or `T` suffix (`300M` = 300 MiB);
 /// `0`, `unlimited`, `none` or an empty value: no budget (`Ok(None)`).
@@ -69,8 +75,9 @@ pub(crate) struct Memory {
     /// is no budget.
     pub setting: Option<Option<u64>>,
     tick: u64,
-    /// Per kept column: (bytes that do not change once read, last use).
-    meta: HashMap<(String, String), (Option<usize>, u64)>,
+    /// Per kept column: (bytes that do not change once read, last use, those queries had added to it
+    /// when the last one ended).
+    meta: HashMap<(String, String), (Option<usize>, u64, usize)>,
     /// Evaluations started (see [`Memory::begin_evaluation`]).
     epoch: u64,
     /// Per column, kept or not: (evaluations that used it, aged; the last one). It survives the
@@ -84,6 +91,10 @@ pub(crate) struct Memory {
     pub evicted_log: Vec<String>,
     pub evictions: u64,
     pub plain_dropped: u64,
+    /// Columns whose values were let go of, to be read again from their file.
+    pub values_dropped: u64,
+    /// Columns whose dictionary was let go of, their texts being written out.
+    dictionaries_dropped: u64,
     pub refused: u64,
     /// Columns read segment by segment (lot 3).
     pub lazy_reads: u64,
@@ -107,6 +118,8 @@ pub(crate) struct Memory {
     /// The pool its reservations go to (lot 5; `None`: the process', `bicraft_mem::global`). Tests
     /// give sessions a pool of their own.
     pub pool: Option<&'static bicraft_mem::Pool>,
+    /// The model is small beside the machine's memory ([`Memory::weigh`]).
+    light: bool,
     /// A background job's private state: its reservations are background work (admitted under
     /// three quarters of the limit, never given memory by eviction).
     pub background: bool,
@@ -126,9 +139,30 @@ impl Memory {
         }
     }
 
-    /// The pool of this state's reservations.
+    /// The pool of this state's reservations: one without a limit for a model far too small to
+    /// matter under the machine's own limit ([`Memory::weigh`]).
     pub fn pool(&self) -> &'static bicraft_mem::Pool {
+        static UNCOUNTED: bicraft_mem::Pool = bicraft_mem::Pool::new();
+        if self.light {
+            &UNCOUNTED
+        } else {
+            self.process_pool()
+        }
+    }
+
+    /// The pool with the process' limit, whatever the model.
+    pub fn process_pool(&self) -> &'static bicraft_mem::Pool {
         self.pool.unwrap_or_else(bicraft_mem::global)
+    }
+
+    /// The stored data takes `backup` bytes decompressed (`None`: not known). Counting what each
+    /// query holds costs a few tenths of a millisecond: under the machine's own limit it is done
+    /// for the models whose queries could reach it. Returns whether that changed.
+    pub fn weigh(&mut self, backup: Option<usize>) -> bool {
+        let pool = self.process_pool();
+        let light = pool.chosen().is_none()
+            && matches!((backup, pool.limit()), (Some(b), Some(l)) if b <= l / LIGHT_SHARE);
+        std::mem::replace(&mut self.light, light) != light
     }
 
     /// The process' memory limit (lot 5), `None` without one.
@@ -157,6 +191,20 @@ impl Memory {
             None => b,
             Some(l) => Some(b.unwrap_or(l / 2).min(l).max(1)),
         }
+    }
+
+    /// Whether the backup goes to a temporary file: under a budget or a limit someone set, whatever
+    /// its size. Under the machine's own limit (`bicraft_mem::follow_system`) a `DataModel` stays
+    /// compressed where it is, which holds little and opens at once; only one of `whole`
+    /// compressed bytes that would be decompressed whole, too large for the budget, goes there.
+    pub fn spills(&self, whole: Option<u64>) -> bool {
+        let set = match self.setting {
+            Some(s) => s,
+            None => env_budget(),
+        };
+        set.is_some()
+            || self.process_pool().chosen().is_some()
+            || matches!((whole, self.budget()), (Some(n), Some(b)) if n > (b / WHOLE_SHARE) as u64)
     }
 
     /// The cap of one evaluation's formula-engine memory (lot 4): the session's query budget,
@@ -202,7 +250,7 @@ impl Memory {
         }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        self.meta.entry(key.clone()).or_insert((None, 0)).1 = tick;
+        self.meta.entry(key.clone()).or_insert((None, 0, 0)).1 = tick;
         let epoch = self.epoch;
         let u = self.uses.entry(key.clone()).or_insert((0, u64::MAX));
         if u.1 != epoch {
@@ -259,7 +307,7 @@ impl Memory {
         self.meta.retain(|k, _| matches!(columns.get(k), Some(Ok(_))));
         for (k, c) in columns {
             if let Ok(c) = c {
-                let e = self.meta.entry(k.clone()).or_insert((None, 0));
+                let e = self.meta.entry(k.clone()).or_insert((None, 0, 0));
                 if e.0.is_none() {
                     e.0 = Some(base_bytes(c));
                 }
@@ -267,29 +315,36 @@ impl Memory {
         }
     }
 
-    /// Bytes of the kept columns; without what queries added to them (`grown`: false) while a query
-    /// runs, whose own reservations count those (lot 5).
+    /// Bytes of the kept columns; while a query runs (`grown`: false), without what it added to them,
+    /// which its own reservations count (lot 5).
     pub fn column_bytes(
         &mut self,
         columns: &HashMap<(String, String), Result<Arc<ColData>, Miss>>,
         grown: bool,
     ) -> usize {
         self.sync_meta(columns);
-        columns
-            .iter()
-            .filter_map(|(key, c)| {
-                c.as_ref().ok().map(|c| {
-                    if grown {
-                        self.bytes_of(key, c)
-                    } else {
-                        self.meta
-                            .get(key)
-                            .and_then(|m| m.0)
-                            .unwrap_or_else(|| base_bytes(c))
-                    }
-                })
-            })
-            .fold(0usize, usize::saturating_add)
+        let mut bytes = 0usize;
+        for (key, c) in columns {
+            let (Ok(c), Some(m)) = (c, self.meta.get_mut(key)) else {
+                continue;
+            };
+            let added = changing_bytes(c);
+            if grown {
+                m.2 = added;
+            }
+            let base = m.0.unwrap_or_else(|| base_bytes(c));
+            // (less when some of it was let go of since)
+            bytes = bytes.saturating_add(base).saturating_add(m.2.min(added));
+        }
+        bytes
+    }
+
+    /// How many columns it let go, whole or in part.
+    pub fn let_go(&self) -> u64 {
+        self.evictions
+            .wrapping_add(self.plain_dropped)
+            .wrapping_add(self.values_dropped)
+            .wrapping_add(self.dictionaries_dropped)
     }
 
     fn bytes_of(&self, key: &(String, String), c: &ColData) -> usize {
@@ -303,47 +358,59 @@ impl Memory {
 }
 
 /// Bytes of a column that do not change once it is read: its codes (compressed segments and id
-/// table, or one code per row) and its dictionary.
+/// table, or one code per row) and its values, those read when a query needs them aside.
 pub(crate) fn base_bytes(c: &ColData) -> usize {
     let codes = match &c.codes {
         Codes::Plain(v) => v.len().saturating_mul(4),
         Codes::Packed { packed, .. } => packed.bytes(),
     };
-    let values = c
-        .values
-        .len()
-        .saturating_mul(std::mem::size_of::<CellValue>())
-        .saturating_add(
-            c.values
-                .iter()
-                .map(|v| match v {
-                    CellValue::Text(s) => s.capacity(),
-                    _ => 0,
-                })
-                .sum::<usize>(),
-        );
-    codes.saturating_add(values)
+    codes.saturating_add(c.values.base_bytes())
 }
 
-/// Bytes of what queries add to a column: its unpacked codes and its derived tables.
-fn changing_bytes(c: &ColData) -> usize {
-    let plain = match &c.codes {
+/// Bytes of a column's unpacked codes.
+fn plain_bytes(c: &ColData) -> usize {
+    match &c.codes {
         Codes::Packed { plain, .. } => plain.get().map_or(0, |v| v.len().saturating_mul(4)),
         Codes::Plain(_) => 0,
-    };
+    }
+}
+
+/// Bytes of a column's values once read, and of the number of each code: what one pass over its
+/// values makes again.
+fn values_bytes(c: &ColData) -> usize {
+    let d = c.derived.get();
+    let numbers = [
+        d.nums.get().is_some(),
+        d.currency.get().is_some_and(Option::is_some),
+        d.ints.get().is_some_and(Option::is_some),
+        d.wholes.get().is_some(),
+    ];
+    let sets = numbers.iter().filter(|held| **held).count();
+    c.values
+        .read_bytes()
+        .saturating_add(c.values.len().saturating_mul(16).saturating_mul(sets))
+        .saturating_add(d.sums.get().map_or(0, bicraft_scan::ValueTable::bytes))
+        .saturating_add(d.reals.get().map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())))
+}
+
+/// Bytes of what queries add to a column: its unpacked codes, its values once read and its derived
+/// tables.
+fn changing_bytes(c: &ColData) -> usize {
     let d = c.derived.get();
     let n = c.values.len();
     let per = |set: bool, b: usize| if set { n.saturating_mul(b) } else { 0 };
-    let mut derived = per(d.index.get().is_some(), 48)
-        .saturating_add(per(d.nums.get().is_some(), 16))
+    let mut derived = d
+        .index
+        .get()
+        .map_or(0, |i| i.bytes())
         .saturating_add(per(d.ranks.get().is_some(), 8))
         .saturating_add(per(
             d.ranks.get().is_some_and(|(_, _, shared)| shared.is_some()),
             4,
-        ))
-        .saturating_add(per(d.currency.get().is_some_and(Option::is_some), 16))
-        .saturating_add(per(d.ints.get().is_some_and(Option::is_some), 16))
-        .saturating_add(per(d.wholes.get().is_some(), 16));
+        ));
+    for head in [d.heads.0.get(), d.heads.1.get()].into_iter().flatten() {
+        derived = derived.saturating_add(head.codes.len().saturating_mul(8));
+    }
     if let Some(Some(v)) = d.counts.get() {
         derived = derived.saturating_add(v.len().saturating_mul(8));
     }
@@ -353,7 +420,19 @@ fn changing_bytes(c: &ColData) -> usize {
     if let Some(Some(v)) = d.rows_of.get() {
         derived = derived.saturating_add(v.len().saturating_mul(4));
     }
-    plain.saturating_add(derived)
+    plain_bytes(c)
+        .saturating_add(values_bytes(c))
+        .saturating_add(derived)
+}
+
+/// Bytes of the index of `n` values by key (texts: each key is a copy of one): a table of a power of
+/// two of places, at most seven eighths full.
+pub(crate) fn index_bytes(n: usize, texts: bool) -> usize {
+    let places = n.saturating_mul(8).div_ceil(7).max(4).next_power_of_two();
+    let place = std::mem::size_of::<(super::store::Key, u32)>().saturating_add(1);
+    places
+        .saturating_mul(place)
+        .saturating_add(if texts { n.saturating_mul(32) } else { 0 })
 }
 
 /// What a budget leaves to the segments of the columns read segment by segment: the cache of
@@ -367,6 +446,11 @@ pub(crate) fn segment_room(budget: usize) -> usize {
 /// What the segment cache keeps however many columns are kept (an eighth of the budget): the
 /// segments scans are reading. Above it, up to [`segment_room`], it keeps what the columns leave.
 pub(crate) fn segment_floor(budget: usize) -> usize {
+    (budget / 8).max(1)
+}
+
+/// The most the relationships' code maps keep (an eighth of the budget).
+pub(crate) fn rels_room(budget: usize) -> usize {
     (budget / 8).max(1)
 }
 
@@ -393,9 +477,10 @@ pub(crate) fn too_large(table: &str, column: &str, bytes: usize, budget: usize) 
 /// What one pass of [`enforce`] may drop, besides the columns.
 pub(crate) struct Kept<'a> {
     pub columns: &'a mut HashMap<(String, String), Result<Arc<ColData>, Miss>>,
-    /// Bytes of the storage engine's caches, and a way to drop them.
+    /// Bytes of the storage engine's caches, and a way to hold them to some (it gives the bytes
+    /// left).
     pub cache_bytes: usize,
-    pub drop_cache: &'a mut dyn FnMut(),
+    pub shrink_cache: &'a mut dyn FnMut(usize) -> usize,
     /// Bytes set apart for the segments of columns read segment by segment: the columns keep to
     /// the budget minus these.
     pub reserved: usize,
@@ -405,15 +490,60 @@ pub(crate) struct Kept<'a> {
     pub forget: &'a mut dyn FnMut(usize),
 }
 
-/// Holds what the session keeps under the budget: storage caches first (when over an eighth of
-/// the budget; a smaller one goes last), then the unpacked codes of columns not in use, then the
-/// columns not in use in [`Memory::eviction_order`] (a column a query holds is pinned by that
+/// Lets `drop` free the part of the column at `key` that takes `part` bytes when no query holds the
+/// column, and gives those bytes; `None`: it is held, or has no such part. The seed of the forks
+/// (`preview_fork.rs`) knows columns by weak references, which end when one is changed: a new seed
+/// is published ([`Memory::let_go`]).
+fn lighten(
+    columns: &mut HashMap<(String, String), Result<Arc<ColData>, Miss>>,
+    key: &(String, String),
+    part: fn(&ColData) -> usize,
+    drop: fn(&mut ColData),
+) -> Option<usize> {
+    let slot = columns.get_mut(key)?.as_mut().ok()?;
+    let bytes = part(slot);
+    if bytes == 0 || Arc::strong_count(slot) > 1 {
+        return None;
+    }
+    if let Some(c) = Arc::get_mut(slot) {
+        drop(c);
+        return Some(bytes);
+    }
+    let Some(Ok(column)) = columns.remove(key) else {
+        return None;
+    };
+    let (column, freed) = match Arc::try_unwrap(column) {
+        Ok(mut c) => {
+            drop(&mut c);
+            (Arc::new(c), Some(bytes))
+        }
+        Err(held) => (held, None),
+    };
+    columns.insert(key.clone(), Ok(column));
+    freed
+}
+
+/// Holds what the session keeps under the budget: storage caches first, to an eighth of the budget
+/// (their largest results go; what stays goes last), then the unpacked codes of columns not in use, then their
+/// values that are read again from their file, then the columns not in use in [`Memory::eviction_order`] (a column a query holds is pinned by that
 /// reference). Returns the bytes counted afterwards.
 pub(crate) fn enforce(m: &mut Memory, k: Kept<'_>, target: Option<usize>) -> usize {
     let Some(budget) = target.or_else(|| m.budget()) else {
         return 0;
     };
     m.sync_meta(k.columns);
+    // a dictionary whose texts are written out serves no more
+    let twice = |c: &ColData| c.values.held_twice();
+    let held = k
+        .columns
+        .iter()
+        .filter(|(_, c)| c.as_ref().is_ok_and(|c| twice(c) > 0));
+    let held: Vec<(String, String)> = held.map(|(key, _)| key.clone()).collect();
+    for key in held {
+        if lighten(k.columns, &key, twice, |c| c.values.forget_dictionary()).is_some() {
+            m.dictionaries_dropped = m.dictionaries_dropped.wrapping_add(1);
+        }
+    }
     let peak_extra = k.reserved;
     let budget = budget.saturating_sub(k.reserved);
     let mut cols: usize = k
@@ -426,17 +556,16 @@ pub(crate) fn enforce(m: &mut Memory, k: Kept<'_>, target: Option<usize>) -> usi
     if total <= budget {
         return total;
     }
-    // A small storage cache stays while columns can give way: it answers a repeated query
-    // without reading any column again, which costs far less than it keeps. A large one goes
-    // first, as before.
+    // Small results of the storage cache stay while columns can give way: they answer a repeated
+    // query without reading any column again, which costs far less than they keep. The large ones
+    // go first.
     let mut cache = k.cache_bytes;
-    let small_cache = cache <= budget / SMALL_CACHE_SHARE;
-    if cache > 0 && !small_cache {
-        (k.drop_cache)();
+    let small = budget / SMALL_CACHE_SHARE;
+    if cache > small {
         #[cfg(test)]
         m.evicted_log.push(format!("cache {cache}"));
         m.cache_drops = m.cache_drops.saturating_add(1);
-        cache = 0;
+        cache = (k.shrink_cache)(small);
     }
     let room = budget.saturating_sub(cache);
     if cols <= room {
@@ -448,15 +577,34 @@ pub(crate) fn enforce(m: &mut Memory, k: Kept<'_>, target: Option<usize>) -> usi
         if cols <= room {
             return cols.saturating_add(cache);
         }
-        if let Some(Ok(arc)) = k.columns.get_mut(key)
-            && let Some(c) = Arc::get_mut(arc)
-            && let Codes::Packed { plain, .. } = &mut c.codes
-            && let Some(v) = plain.take()
-        {
-            cols = cols.saturating_sub(v.len().saturating_mul(4));
+        let drop = |c: &mut ColData| {
+            if let Codes::Packed { plain, .. } = &mut c.codes {
+                plain.take();
+            }
+        };
+        if let Some(freed) = lighten(k.columns, key, plain_bytes, drop) {
+            cols = cols.saturating_sub(freed);
             #[cfg(test)]
             m.evicted_log.push(format!("plain {}.{}", key.0, key.1));
             m.plain_dropped = m.plain_dropped.saturating_add(1);
+        }
+    }
+    // the values nobody else holds of the columns that read them from their file, and the numbers
+    // made of them: read and made again when a query needs one, which costs far less than the
+    // column
+    for key in &order {
+        if cols <= room {
+            return cols.saturating_add(cache);
+        }
+        let drop = |c: &mut ColData| {
+            c.values.forget_read();
+            c.derived.clear_numbers();
+        };
+        if let Some(freed) = lighten(k.columns, key, values_bytes, drop) {
+            cols = cols.saturating_sub(freed);
+            #[cfg(test)]
+            m.evicted_log.push(format!("values {}.{}", key.0, key.1));
+            m.values_dropped = m.values_dropped.saturating_add(1);
         }
     }
     // whole columns, in eviction order (fewest uses, then most recently used, first)
@@ -482,12 +630,11 @@ pub(crate) fn enforce(m: &mut Memory, k: Kept<'_>, target: Option<usize>) -> usi
     }
     if cache > 0 && cols.saturating_add(cache) > budget {
         // the columns in use do not leave room for it
-        (k.drop_cache)();
         #[cfg(test)]
         m.evicted_log
             .push(format!("cache-late {cache} cols {cols} budget {budget}"));
         m.cache_drops = m.cache_drops.saturating_add(1);
-        cache = 0;
+        cache = (k.shrink_cache)(budget.saturating_sub(cols));
     }
     cols.saturating_add(cache)
 }
@@ -530,6 +677,7 @@ pub(crate) fn report(
         "spill_error": m.spill_error.lock().ok().and_then(|g| g.clone()),
         "evictions": m.evictions,
         "plain_dropped": m.plain_dropped,
+        "values_dropped": m.values_dropped,
         "cache_drops": m.cache_drops,
         "refused": m.refused,
         "lazy_columns": lazy,

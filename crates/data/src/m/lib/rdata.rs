@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 use bicraft_rdata::{ColumnData, Entry, Error as RError};
 
+use super::access::error_cell;
 use super::misc::binary;
 use super::parquet::{UNIX_DAY, ranged};
 use super::table::{UniqueNames, col, make};
 use super::{Builtin, arg, b, conv_err};
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS};
-use crate::m::value::{Column, Facet, Flow, Kind, MType, Num, Record, Res, Value, err, fatal, unsupported};
+use crate::m::value::{Column, Facet, Kind, MType, Num, Record, Res, Value, err, fatal, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[b("RData.FromBinary", 1, 1, rdata_from_binary)];
 
@@ -29,18 +30,10 @@ fn rdata_err<T>(e: RError) -> Res<T> {
     }
 }
 
-/// An error kept as a value (reading it raises it).
-fn error_value(reason: &str, message: impl Into<String>) -> Res<Value> {
-    match err::<Value>(reason, message) {
-        Err(Flow::Err(e)) => Ok(Value::Error(e)),
-        other => other,
-    }
-}
-
 /// A `Date` cell: whole days since 1970-01-01 (a fraction of a day dropped, as R prints it).
 fn date(days: f64) -> Res<Value> {
     if !days.is_finite() || days.abs() > 1e8 {
-        return error_value("DataFormat.Error", format!("The R date {days} is not a date."));
+        return error_cell("DataFormat.Error", format!("The R date {days} is not a date."));
     }
     ranged(Value::Date(days.floor() as i64 + UNIX_DAY))
 }
@@ -49,7 +42,7 @@ fn date(days: f64) -> Res<Value> {
 /// millisecond.
 fn datetime(seconds: f64) -> Res<Value> {
     if !seconds.is_finite() || seconds.abs() > 3e11 {
-        return error_value("DataFormat.Error", format!("The R time {seconds} is not a time."));
+        return error_cell("DataFormat.Error", format!("The R time {seconds} is not a time."));
     }
     let ms = (seconds * 1000.0).round() as i64;
     ranged(Value::DateTimeZone(
@@ -76,7 +69,7 @@ fn column(data: &ColumnData, rows: usize) -> Res<(MType, Vec<Value>)> {
         ColumnData::Date(v) => (MType::prim(Kind::Date), opt(v, |&d| date(d))?),
         ColumnData::DateTime(v) => (MType::prim(Kind::DateTimeZone), opt(v, |&s| datetime(s))?),
         ColumnData::Error(why) => {
-            let cell = error_value(
+            let cell = error_cell(
                 "DataSource.Error",
                 format!("BIcraft does not read this column: {why}."),
             )?;
@@ -90,7 +83,7 @@ fn table(interp: &mut Interp, entry: &Entry) -> Res<Value> {
     let frame = match &entry.frame {
         Ok(f) => f,
         Err(why) => {
-            return error_value(
+            return error_cell(
                 "DataFormat.Error",
                 format!("The data frame `{}` does not read: {why}.", entry.name),
             );

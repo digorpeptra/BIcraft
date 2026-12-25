@@ -123,11 +123,49 @@ impl HuffmanCode {
 
     /// Decodes the symbols between bit `start` (inclusive) and bit `end` (exclusive).
     pub fn decode(&self, stream: &[u8], start: u64, end: u64) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        self.decode_into(stream, start, end, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`HuffmanCode::decode`] in place of what `out` holds.
+    pub(crate) fn decode_into(
+        &self,
+        stream: &[u8],
+        start: u64,
+        end: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        out.clear();
         if end < start {
             return Err("string ends before it starts");
         }
-        let mut out = Vec::with_capacity(usize::try_from((end - start) / 2).unwrap_or(0).min(1 << 20));
+        out.reserve(usize::try_from((end - start) / 2).unwrap_or(0).min(1 << 20));
         let mut pos = start;
+        // several symbols of each eight bytes, short of the end
+        while pos.saturating_add(64) <= end
+            && let Some(mut bits) = bits_at(stream, pos)
+        {
+            let mut read = 0u8;
+            // 49 bits or more are there
+            while read <= 48 - PEEK {
+                let (symbol, len) = self
+                    .peek
+                    .get((bits >> (64 - PEEK)) as usize)
+                    .copied()
+                    .unwrap_or_default();
+                if len == 0 {
+                    break;
+                }
+                out.push(symbol);
+                bits <<= len;
+                read += len;
+            }
+            pos += u64::from(read);
+            if read <= 48 - PEEK {
+                out.push(self.symbol(stream, &mut pos, end)?);
+            }
+        }
         while pos < end {
             let (symbol, len) = self.peeked(stream, pos).unwrap_or_default();
             if len > 0 && u64::from(len) <= end - pos {
@@ -137,7 +175,7 @@ impl HuffmanCode {
                 out.push(self.symbol(stream, &mut pos, end)?);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The symbol whose codeword the bits from `pos` start with, and its length (0: a longer one);
@@ -177,6 +215,14 @@ impl HuffmanCode {
     }
 }
 
+/// The bits from `pos` on, 49 or more, the first in the highest; `None` within the last ones.
+#[inline]
+fn bits_at(stream: &[u8], pos: u64) -> Option<u64> {
+    let at = usize::try_from(pos / 16).ok()?.checked_mul(2)?;
+    let &[b0, b1, b2, b3, b4, b5, b6, b7] = stream.get(at..)?.first_chunk::<8>()?;
+    Some(u64::from_be_bytes([b1, b0, b3, b2, b5, b4, b7, b6]) << (pos % 16))
+}
+
 /// Bit `pos` of a page bit stream (MSB first within little-endian 16-bit words).
 pub fn read_bit(stream: &[u8], pos: u64) -> Option<bool> {
     let word = usize::try_from(pos / 16).ok()?;
@@ -192,7 +238,7 @@ pub fn read_bit(stream: &[u8], pos: u64) -> Option<bool> {
 #[derive(Debug, Default, Clone)]
 pub struct BitWriter {
     bytes: Vec<u8>,
-    /// The last bits written, fewer than 16, which do not fill a word yet.
+    /// The last bits written, fewer than 32, not among the bytes yet.
     word: u64,
     pending: u32,
 }
@@ -213,19 +259,21 @@ impl BitWriter {
         let len = u32::from(len.min(32));
         self.word = (self.word << len) | (u64::from(code) & ((1 << len) - 1));
         self.pending += len;
-        while self.pending >= 16 {
-            self.pending -= 16;
-            let word = (self.word >> self.pending) as u16;
-            self.bytes.extend_from_slice(&word.to_le_bytes());
+        // two words of 16 bits at once, the first bits in the first
+        if self.pending >= 32 {
+            self.pending -= 32;
+            let words = (self.word >> self.pending) as u32;
+            self.bytes.extend_from_slice(&words.rotate_left(16).to_le_bytes());
+            self.word &= (1 << self.pending) - 1;
         }
-        self.word &= (1 << self.pending) - 1;
     }
 
     /// The written bytes, padded to whole 16-bit words.
     pub fn into_bytes(mut self) -> Vec<u8> {
-        if self.pending > 0 {
-            self.push(0, 16 - self.pending as u8);
-        }
+        let words = self.pending.div_ceil(16);
+        let left = (self.word << (32 - self.pending)) as u32;
+        let left = left.rotate_left(16).to_le_bytes();
+        self.bytes.extend(left.iter().take(2 * words as usize));
         self.bytes
     }
 }

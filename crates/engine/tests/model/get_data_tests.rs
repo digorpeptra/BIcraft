@@ -196,7 +196,7 @@ fn navigate_lists_an_access_database_and_load_and_refresh_read_its_table() {
     let dir = TempDir::new("engine-get-data-access");
     let db = dir.join("items.accdb");
     std::fs::copy(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../access/tests/data/items.accdb"),
+        std::path::Path::new(crate::ENGINE).join("../access/tests/data/items.accdb"),
         &db,
     )
     .unwrap();
@@ -385,7 +385,7 @@ fn navigate_lists_a_sqlite_database_and_load_and_refresh_read_it() {
 /// A DuckDB fixture of `crates/duckdb` (files DuckDB wrote from synthetic data), gunzipped.
 fn duckdb_fixture(name: &str) -> Vec<u8> {
     use std::io::Read;
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let p = std::path::Path::new(crate::ENGINE)
         .join("../duckdb/tests/fixtures")
         .join(format!("{name}.duckdb.gz"));
     let mut out = Vec::new();
@@ -757,4 +757,131 @@ fn a_script_navigator_needs_the_callers_allowance_and_never_runs_on_a_server() {
         json!({"kind": "python", "script": "df = 1", "allow_connectors": ["python"]}),
     );
     assert!(e.contains("server"), "{e}");
+}
+
+/// A German file in an en-US model (G530): what reads otherwise is remarked, and with the file's
+/// culture and code page its values load, the type step naming the culture; the report then shows
+/// them as the model's culture writes them.
+#[test]
+fn a_file_of_another_country_is_remarked_then_read_in_its_culture() {
+    let dir = TempDir::new("engine-countries");
+    let file = dir.join("umsatz.csv");
+    std::fs::write(
+        &file,
+        b"Stadt;Menge;Betrag;Tag\nK\xf6ln;1.234;1.234,50;05.01.2026\nUlm;12.500;12,00;06.02.2026\n",
+    )
+    .unwrap();
+    let path = file.display().to_string();
+    let mut s = model(Some("en-US"));
+    let nav = run(&mut s, "source.navigate", json!({"path": path}));
+    let warned: Vec<(&str, &str)> = nav["items"][0]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["column"].as_str().unwrap(), w["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(warned, [("Menge", "separator"), ("Tag", "day_month")]);
+    // Detect data type says it too
+    let m = nav["items"][0]["m"].as_str().unwrap();
+    let untyped = m.split(",\n    #\"Changed Type\"").next().unwrap();
+    let untyped = format!("{untyped}\nin\n    #\"Promoted Headers\"");
+    let found = run(
+        &mut s,
+        "query.detect_types",
+        json!({"expression": untyped, "data_root": nav["data_root"]}),
+    );
+    assert_eq!(found["warnings"].as_array().unwrap().len(), 2, "{found}");
+
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"path": path, "culture": "de-DE", "encoding": "windows-1252"}),
+    );
+    let item = &nav["items"][0];
+    assert!(item.get("warnings").is_none(), "{item}");
+    let m = item["m"].as_str().unwrap();
+    assert!(m.contains(", \"de-DE\")"), "{m}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Umsatz", "m": m}], "data_root": nav["data_root"]}),
+    );
+    assert_eq!(
+        rows(&mut s, "Umsatz"),
+        json!([
+            ["K\u{f6}ln", 1234, 1234.5, "2026-01-05"],
+            ["Ulm", 12500, 12, "2026-02-06"]
+        ])
+    );
+    // the same value, shown in two cultures
+    for (culture, shown) in [("en-US", "13,734.00"), ("de-DE", "13.734,00")] {
+        let query = format!("EVALUATE ROW(\"t\", FORMAT(SUM(Umsatz[Menge]), \"#,0.00\", \"{culture}\"))");
+        let v = run(&mut s, "dax.evaluate", json!({"query": query}));
+        assert!(v.to_string().contains(shown), "{v}");
+    }
+    for bad in [
+        json!({"path": path, "culture": "xx-YY"}),
+        json!({"path": path, "encoding": "9999"}),
+    ] {
+        fails(&mut s, "source.navigate", bad);
+    }
+}
+
+#[test]
+fn an_import_of_text_without_a_culture_warns_of_the_values_that_read_otherwise() {
+    let mut s = model(None);
+    let csv = "Day;Units\n05/01/2026;1.234\n06/02/2026;12.500\n";
+    let v = run(&mut s, "table.import", json!({"name": "A", "csv": csv}));
+    let warnings = v["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{v}");
+    let v = run(
+        &mut s,
+        "table.import",
+        json!({"name": "B", "csv": csv, "culture": "pt-BR"}),
+    );
+    assert_eq!(v["warnings"], json!([]));
+    assert_eq!(
+        rows(&mut s, "B"),
+        json!([["2026-01-05", 1234], ["2026-02-06", 12500]])
+    );
+}
+
+/// Marks for a missing value: the item says so and holds the query that makes them blank; a percentage
+/// loads with its format.
+#[test]
+fn marks_for_a_missing_value_are_made_blank_by_the_query_beside_the_items() {
+    let dir = TempDir::new("get-data-marks");
+    let file = dir.join("rain.csv");
+    std::fs::write(&file, "town,rain,share\nLyon,NA,12.5%\nNice,3.5,3%\n").unwrap();
+    let mut s = model(Some("en-US"));
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"path": file.display().to_string()}),
+    );
+    let item = &nav["items"][0];
+    assert_eq!(
+        (&item["warnings"][0]["column"], &item["warnings"][0]["kind"]),
+        (&json!("rain"), &json!("marks")),
+        "{item}"
+    );
+    assert_eq!(item["blank_marks"]["warnings"], json!([]), "{item}");
+    let load = json!({
+        "tables": [{"name": "Kept", "m": item["m"]}, {"name": "Blank", "m": item["blank_marks"]["m"]}],
+        "data_root": nav["data_root"],
+    });
+    run(&mut s, "source.load", load);
+    assert_eq!(
+        rows(&mut s, "Kept"),
+        json!([["Lyon", "NA", 0.125], ["Nice", "3.5", 0.03]])
+    );
+    assert_eq!(
+        rows(&mut s, "Blank"),
+        json!([["Lyon", null, 0.125], ["Nice", 3.5, 0.03]])
+    );
+    let share = s.model.as_ref().unwrap().tables[1]
+        .columns
+        .iter()
+        .find(|c| c.name == "share");
+    assert_eq!(share.unwrap().format_string.as_deref(), Some("0.00%"));
 }

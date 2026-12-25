@@ -16,8 +16,11 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, KIND, VERSION};
 use crate::kube::{Kube, KubeError, Resource};
-use crate::render;
-use crate::spec::{Object, Workspace, claim_name, object_name, recovery_claim_name, resolve, rfc3339};
+use crate::leader::{Leader, Leased};
+use crate::render::{self, Part};
+use crate::spec::{
+    Object, Workspace, claim_name, object_name, read_name, recovery_claim_name, resolve, rfc3339,
+};
 
 /// Objects are applied again after this long even when nothing changed (drift repair).
 const REAPPLY: Duration = Duration::from_secs(300);
@@ -59,6 +62,20 @@ pub struct WsState {
     status_wall: u64,
 }
 
+/// The Deployments of one workspace as the cluster has them.
+#[derive(Clone, Copy, Default)]
+struct Observed<'a> {
+    main: Option<&'a Value>,
+    read: Option<&'a Value>,
+}
+
+/// A Deployment's count at `pointer` (`/spec/replicas`, `/status/readyReplicas`).
+fn count(d: Option<&Value>, pointer: &str) -> u64 {
+    d.and_then(|d| d.pointer(pointer))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// One reconciliation pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -78,6 +95,11 @@ pub struct Controller {
     reconcile: Mutex<()>,
     kick: (Mutex<bool>, Condvar),
     ready: AtomicBool,
+    /// With several controller replicas: this one's hold on the lease.
+    leader: Option<Arc<Leader>>,
+    /// Added to the first idle wait of the workspaces found at a take-over: the replica before may
+    /// still be finishing requests.
+    handover: Duration,
 }
 
 impl std::fmt::Debug for Controller {
@@ -119,6 +141,31 @@ impl Drop for Activity {
 
 impl Controller {
     pub fn new(cfg: Config, kube: Arc<dyn Kube>, trusted: Vec<String>) -> Arc<Controller> {
+        Self::build(cfg, kube, trusted, None, Duration::ZERO)
+    }
+
+    /// A controller that acts only while `leader` holds its lease, one of several replicas.
+    pub fn elected(
+        cfg: Config,
+        kube: Arc<dyn Kube>,
+        trusted: Vec<String>,
+        leader: Arc<Leader>,
+        handover: Duration,
+    ) -> Arc<Controller> {
+        let kube = Arc::new(Leased {
+            kube,
+            leader: Arc::clone(&leader),
+        });
+        Self::build(cfg, kube, trusted, Some(leader), handover)
+    }
+
+    fn build(
+        cfg: Config,
+        kube: Arc<dyn Kube>,
+        trusted: Vec<String>,
+        leader: Option<Arc<Leader>>,
+        handover: Duration,
+    ) -> Arc<Controller> {
         Arc::new(Controller {
             cfg,
             kube,
@@ -127,7 +174,28 @@ impl Controller {
             reconcile: Mutex::new(()),
             kick: (Mutex::new(false), Condvar::new()),
             ready: AtomicBool::new(false),
+            leader,
+            handover,
         })
+    }
+
+    /// Whether this replica may act (always, alone).
+    fn leads(&self) -> bool {
+        self.leader.as_ref().is_none_or(|l| l.leads())
+    }
+
+    /// Whether this replica's gateway serves: it leads or has led, so it knows the workspaces. Once
+    /// cut off from the API it goes on forwarding to those that run.
+    pub fn serves(&self) -> bool {
+        self.leader.as_ref().is_none_or(|l| l.has_led())
+    }
+
+    /// A standby reads nothing and remembers nothing: a new leader starts from what the cluster says.
+    fn must_lead(&self) -> Result<(), KubeError> {
+        if self.leads() {
+            return Ok(());
+        }
+        Err(KubeError::new(None, "this controller does not hold the lease"))
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, WsState>> {
@@ -136,7 +204,7 @@ impl Controller {
 
     /// Whether a reconciliation has succeeded (the controller's `/readyz`).
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+        self.ready.load(Ordering::SeqCst) && self.leads()
     }
 
     /// A copy of a workspace's state.
@@ -170,6 +238,7 @@ impl Controller {
         let mut last_error = String::new();
         while !stop.load(Ordering::SeqCst) {
             match self.reconcile_all(Instant::now(), unix_now()) {
+                Err(_) if !self.leads() => {}
                 Ok(r) => {
                     for e in &r.errors {
                         eprintln!("bicraft controller: {e}");
@@ -199,6 +268,7 @@ impl Controller {
     /// One pass over every workspace.
     pub fn reconcile_all(&self, now: Instant, wall: u64) -> Result<Report, KubeError> {
         let _one = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
+        self.must_lead()?;
         let objects = self.kube.list(Resource::Workspace, None)?;
         let deployments = self
             .kube
@@ -215,7 +285,10 @@ impl Controller {
         for v in &objects {
             let Some(o) = Object::from_json(v) else { continue };
             report.workspaces = report.workspaces.saturating_add(1);
-            let observed = by_name.get(&object_name(&o.name));
+            let observed = Observed {
+                main: by_name.get(&object_name(&o.name)),
+                read: by_name.get(&read_name(&o.name)),
+            };
             match self.reconcile_one(&o, observed, now, wall) {
                 Ok(applied) => {
                     if applied {
@@ -234,17 +307,27 @@ impl Controller {
     /// Reconciles one workspace now (after a wake-up, a stop or an API creation).
     pub fn reconcile_named(&self, name: &str) -> Result<(), String> {
         let _one = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
+        self.must_lead().map_err(|e| e.to_string())?;
         let v = self
             .kube
             .get(Resource::Workspace, name)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("workspace {name} does not exist"))?;
         let o = Object::from_json(&v).ok_or("malformed workspace object")?;
-        let d = self
-            .kube
-            .get(Resource::Deployment, &object_name(name))
-            .map_err(|e| e.to_string())?;
-        self.reconcile_one(&o, d.as_ref(), Instant::now(), unix_now())
+        let get = |name: &str| {
+            self.kube
+                .get(Resource::Deployment, name)
+                .map_err(|e| e.to_string())
+        };
+        let main = get(&object_name(name))?;
+        // replicas no longer asked for are the next pass's
+        let replicated = o.spec.as_ref().is_ok_and(|s| s.read_replicas.unwrap_or(0) > 0);
+        let read = if replicated { get(&read_name(name))? } else { None };
+        let observed = Observed {
+            main: main.as_ref(),
+            read: read.as_ref(),
+        };
+        self.reconcile_one(&o, observed, Instant::now(), unix_now())
             .map(|_| ())
     }
 
@@ -278,18 +361,12 @@ impl Controller {
     fn reconcile_one(
         &self,
         o: &Object,
-        observed: Option<&Value>,
+        observed: Observed<'_>,
         now: Instant,
         wall: u64,
     ) -> Result<bool, String> {
-        let observed_replicas = observed
-            .and_then(|d| d.pointer("/spec/replicas"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let ready_replicas = observed
-            .and_then(|d| d.pointer("/status/readyReplicas"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let observed_replicas = count(observed.main, "/spec/replicas");
+        let ready_replicas = count(observed.main, "/status/readyReplicas");
         let resolved = o
             .spec
             .clone()
@@ -301,7 +378,7 @@ impl Controller {
             let w = st.entry(o.name.clone()).or_insert_with(|| WsState {
                 awake: observed_replicas >= 1,
                 inflight: 0,
-                last: now,
+                last: now.checked_add(self.handover).unwrap_or(now),
                 last_wall: wall,
                 info: None,
                 phase: Phase::Idle,
@@ -341,13 +418,24 @@ impl Controller {
                 replicas = u8::from(awake);
                 let deploy = render::deployment(&self.cfg, w, replicas, &self.trusted);
                 let svc = render::service(&self.cfg, w);
-                let np = render::network_policy(&self.cfg, w);
+                let np = render::network_policy(&self.cfg, w, Part::Main);
                 let pvc = render::claim(&self.cfg, w);
                 let rpvc = render::recovery_claim(&self.cfg, w);
-                let h = hash_of(&[&deploy, &svc, &np, &pvc, rpvc.as_ref().unwrap_or(&Value::Null)]);
+                // once made, kept without pods when no longer asked for (no right to delete it)
+                let read = (w.read_replicas > 0 || observed.read.is_some()).then(|| {
+                    let n = if awake { w.read_replicas } else { 0 };
+                    [
+                        render::read_service(&self.cfg, w),
+                        render::network_policy(&self.cfg, w, Part::Read),
+                        render::read_deployment(&self.cfg, w, n, &self.trusted),
+                    ]
+                });
+                let mut all = vec![&deploy, &svc, &np, &pvc, rpvc.as_ref().unwrap_or(&Value::Null)];
+                all.extend(read.iter().flatten());
+                let h = hash_of(&all);
                 let fresh = applied_before
                     .is_some_and(|(prev, at)| prev == h && now.saturating_duration_since(at) < REAPPLY);
-                if !fresh || observed.is_none() {
+                if !fresh || observed.main.is_none() || (read.is_some() && observed.read.is_none()) {
                     let mut writes = vec![(Resource::Claim, claim_name(&w.name), pvc)];
                     if let Some(r) = rpvc {
                         writes.push((Resource::Claim, recovery_claim_name(&w.name), r));
@@ -357,6 +445,14 @@ impl Controller {
                         writes.push((Resource::NetworkPolicy, object_name(&w.name), np));
                     }
                     writes.push((Resource::Deployment, object_name(&w.name), deploy));
+                    if let Some([svc, np, deploy]) = read {
+                        let name = read_name(&w.name);
+                        writes.push((Resource::Service, name.clone(), svc));
+                        if self.cfg.network_policy {
+                            writes.push((Resource::NetworkPolicy, name.clone(), np));
+                        }
+                        writes.push((Resource::Deployment, name, deploy));
+                    }
                     let mut ok = true;
                     for (r, name, body) in writes {
                         if let Err(e) = self.kube.apply(r, &name, &body) {
@@ -420,6 +516,14 @@ impl Controller {
                 m.insert("recoveryClaim".into(), json!(recovery_claim_name(&w.name)));
             }
             m.insert("sizeClass".into(), json!(w.class_name));
+            if w.read_replicas > 0 {
+                let ready = if awake {
+                    count(observed.read, "/status/readyReplicas")
+                } else {
+                    0
+                };
+                m.insert("readyReadReplicas".into(), json!(ready));
+            }
         }
         if status != o.status {
             let body = json!({
@@ -531,6 +635,65 @@ mod tests {
         assert_eq!(replicas(&kube, "sales"), 0);
         assert_eq!(phase(&kube, "sales"), "Idle");
         assert!(!ctl.workspace("sales").unwrap().awake);
+    }
+
+    #[test]
+    fn read_replicas_are_made_scaled_and_removed_with_the_workspace() {
+        let (kube, ctl) = setup();
+        create(&kube, "sales", json!({}));
+        create(&kube, "sales-read", json!({}));
+        let now = Instant::now();
+        ctl.reconcile_all(now, 0).unwrap();
+        let count = || {
+            kube.object(Resource::Deployment, "bwr-sales")
+                .map(|d| d["spec"]["replicas"].as_u64().unwrap())
+        };
+        assert_eq!(count(), None, "none asked for, none made");
+        let ask = |n: Value| {
+            let mut o = kube.object(Resource::Workspace, "sales").unwrap();
+            o["spec"]["readReplicas"] = n;
+            kube.update(Resource::Workspace, "sales", &o).unwrap();
+            ctl.reconcile_all(now, 0).unwrap()
+        };
+        // asleep: made, without pods; they wake with the workspace, also on a request
+        ask(json!(2));
+        assert_eq!(count(), Some(0));
+        for r in [Resource::Service, Resource::NetworkPolicy] {
+            assert!(kube.object(r, "bwr-sales").is_some(), "{r:?}");
+        }
+        ctl.set_awake("sales", true).unwrap();
+        assert_eq!((replicas(&kube, "sales"), count()), (1, Some(2)));
+        kube.set_status(Resource::Deployment, "bwr-sales", json!({"readyReplicas": 1}));
+        ctl.reconcile_all(now, 0).unwrap();
+        let status = || kube.object(Resource::Workspace, "sales").unwrap()["status"].clone();
+        assert_eq!(status()["readyReadReplicas"], 1);
+        // scaled, more than the administrator allows refused with the pods left alone
+        ask(json!(3));
+        assert_eq!(count(), Some(3));
+        ask(json!(5));
+        assert_eq!(status()["phase"], "Failed");
+        assert!(status()["message"].as_str().unwrap().contains("maxReadReplicas"));
+        assert_eq!(count(), Some(3));
+        // asleep and awake again
+        ask(json!(1));
+        ctl.set_awake("sales", false).unwrap();
+        assert_eq!((replicas(&kube, "sales"), count()), (0, Some(0)));
+        ctl.set_awake("sales", true).unwrap();
+        assert_eq!(count(), Some(1));
+        // no longer asked for: no pods, and nothing written again and again
+        ask(Value::Null);
+        assert_eq!((replicas(&kube, "sales"), count()), (1, Some(0)));
+        assert!(status().get("readyReadReplicas").is_none());
+        kube.take_calls();
+        ctl.reconcile_all(now, 0).unwrap();
+        assert_eq!(kube.take_calls(), vec!["list Workspace", "list Deployment"]);
+        // the workspace called `sales-read` is another one
+        assert_eq!(replicas(&kube, "sales-read"), 0);
+        kube.delete(Resource::Workspace, "sales").unwrap();
+        for r in [Resource::Deployment, Resource::Service, Resource::NetworkPolicy] {
+            assert!(kube.object(r, "bwr-sales").is_none(), "{r:?}");
+            assert!(kube.object(r, "bws-sales-read").is_some(), "{r:?}");
+        }
     }
 
     #[test]

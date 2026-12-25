@@ -13,6 +13,8 @@ generators in `xtask/src/bench/synth.rs` and `xtask/src/bench/vertipaq.rs`.
 fact rows and checks its answers against reference results: see
 [the DAX engine bench](#the-dax-engine-bench). Two variants add a dimension of millions of rows
 and skewed data: [big dimension and skewed data](#big-dimension-and-skewed-data-2026-10-26).
+`cargo xtask engine-bench unseen` asks the same kinds of questions of fourteen unlike models drawn from
+a seed: [data nobody tuned for](#data-nobody-tuned-for-2026-12-23).
 `cargo xtask bench recent` times the Navigator, refresh per source, the Power Query editor,
 DirectQuery, export and the app's start, with a budget per case: see
 [recent features](#recent-features-2026-12-02).
@@ -413,6 +415,64 @@ and after `perf/start-and-open`: a report of 1 M rows (PBIX) 1.32 → 0.60 s, of
 small one 0.71 → 0.49 s, the start screen 0.58 → 0.50 s. How it was measured, the processor time and each step:
 [ui-perf.md](ui-perf.md#measured-on-2026-12-23-starting-and-opening).
 
+### Where the time of a frame goes (2026-12-24)
+
+`crates/ui/src/tests/frame_cost_tests.rs` draws the window (1600 × 960, one pixel a point) with no GPU and no
+accessibility tree, on six documents unlike each other, and times each frame's pass and tessellation.
+**Measured** on Linux, 4 virtual cores (Xeon at 2.30 GHz), a release build without link-time optimization
+(16 units), the build before (`lead-merge-1223f`) and the one after in turns, five runs of each, nothing else running.
+A frame's median in ms, pass and tessellation together, and the range of the runs' medians:
+
+| Document, what is done in it | Before | After |
+|---|---:|---:|
+| A page of 60 visuals: drawn again with nothing changed | 4.81 (4.61–5.65) | 1.21 (1.00–1.30) |
+| the same, a visual dragged | 5.86 (4.98–6.75) | 1.50 (1.26–1.60) |
+| The Data view of 1,000,000 rows: nothing changed | 0.77 (0.66–0.83) | 0.65 (0.48–0.71) |
+| the same, scrolled by the wheel | 1.16 (1.12–1.44) | 1.25 (1.02–1.34) |
+| The Model view of 500 tables: nothing changed | 10.19 (8.49–12.87) | 9.93 (8.66–10.81) |
+| the same, the diagram panned | 9.68 (7.78–10.56) | 9.12 (8.55–9.54) |
+| A measure of 10,000 lines in the open formula bar: nothing changed | 7.67 (6.74–8.26) | 5.86 (5.61–7.95) |
+| the same, typing | 8.97 (8.05–9.85) | 7.56 (7.09–8.62) |
+| A page and a model in Arabic, read from right to left: nothing changed | 1.67 (1.36–1.75) | 0.79 (0.72–1.12) |
+| the same, the pointer over the visuals | 1.75 (1.65–1.87) | 0.94 (0.86–1.02) |
+| A page of 10 visuals whose data keeps changing: nothing changed | 2.06 (1.77–2.10) | 0.90 (0.77–1.03) |
+| the same, new data as soon as the last is there | 5.18 (5.07–5.64) | 3.45 (3.30–3.72) |
+
+Where the ranges overlap (the Data and Model views, and in part the long measure) no difference is shown.
+
+What a frame of the second line of each pair spends, in per cent of its samples (`perf`, 1,500 a second for 3 s, one
+run each, before → after): a sample belongs to the innermost of the four on its stack, with what it calls (copies,
+allocations); "layout" is egui's own.
+
+| Document | Our code | Layout | Text | Tessellation |
+|---|---:|---:|---:|---:|
+| 60 visuals | 82 → 54 | 9 → 30 | 2 → 4 | 7 → 12 |
+| 1,000,000 rows | 17 → 15 | 23 → 25 | 40 → 43 | 20 → 17 |
+| 500 tables | 43 → 38 | 32 → 32 | 5 → 5 | 21 → 25 |
+| 10,000 lines | 23 → 15 | 10 → 11 | 63 → 71 | 5 → 4 |
+| Arabic | 52 → 41 | 23 → 40 | 4 → 6 | 22 → 14 |
+| Changing data | 64 → 54 | 22 → 33 | 1 → 2 | 13 → 11 |
+
+**An idle window draws nothing**: 0 frames in ten seconds of its clock on five documents, and about two a second for the
+caret of the measure being edited. One did not: a visual held still in the middle of a move or a resize had
+the window drawn without end (599 frames in ten seconds); it is 0 now.
+
+What changed, no pixel of the 23 pictures compared (the six documents still, after the pointer crossed the window, at
+work and after it) being different:
+
+- The page shown was copied whole, its visuals' rows included, twice a frame, to read its size and its filters; the
+  selected visual, twice more. They are read in place.
+- The icons (a hundred and more in a window) were computed and cut into triangles at every frame. One that stays where it
+  is keeps its triangles (`crates/ui/src/icon_cache.rs`).
+- A command is found by its id in a table, the page shown without listing every page's names.
+
+Each of the two large ones holds on three documents, measured apart at the gate's sizes, nine runs of each build in
+turns (medians in ms, nothing changed in the document): without the copies, 60 visuals 5.51 → 1.49, changing data
+2.06 → 1.31, Arabic 1.61 → 1.32; with the icons kept as well, 1.25, 0.86 and 0.99, and 0.67 for the Data view's 0.77.
+
+What a single document would gain from was left ([G514](gaps-open.md#g514-what-a-frame-still-spends-on-a-long-text-and-a-large-model-2026-12-24)).
+How to run it: [ui-perf.md](ui-perf.md#where-the-time-of-a-frame-goes).
+
 ### MCP (stdio, one session)
 
 | Case | Windows median (p95) | WSL median (p95) | Throughput (Windows / WSL) | Notes |
@@ -647,8 +707,97 @@ Without and with the change in turn, five runs each, median (range), same checks
   worksheet 1.19 → 0.71 s, SQLite 2.71 → 1.08 s, DuckDB 2.37 → 1.03 s. The column files are the same byte
   for byte, as are those of a filtered JSON list and of the `rows`, `wide`, `merge` and `shape`
   queries of `m_steps_bench`.
-- **Not changed.** `table.import {csv}`: reading 100,000 rows of the CSV file takes 0.13 s, and reading
-  back the `#table` literal made of them 1.31 s (one run).
+- **Not changed then.** `table.import {csv}`: next section.
+
+### Columns read back, literals and views into columns (2026-12-23)
+
+`crates/engine/examples/import_bench.rs` and `load_bench`, on a shared cloud machine of 4 threads (Linux;
+release builds without link-time optimisation), without and with the change in turn, median (range), five
+runs each and six of the refresh, same checksums
+([storage-engine.md](storage-engine.md), [formats/data-sources.md](formats/data-sources.md#fast-reading-of-table-literals),
+[formats/local-sql.md](formats/local-sql.md#evaluation-and-limits)):
+
+| What | Before | After | Peak memory |
+|---|---:|---:|---:|
+| `table.import {csv}`, 100,000 rows × 7 (6 MB) | 2.34 s (2.18–2.47) | 0.26 s (0.24–0.31) | 376 → 101 MB |
+| `relationship.add` to the key of 500,000 clients, two CSV tables never saved | 3.26 s (3.10–3.63) | 0.44 s (0.40–0.45) | 442 → 196 MB |
+| Refresh of 100,000 clients that recomputes a column of 1,000,000 sales, 7 stored columns read back | 17.1 s (16.3–20.2) | 6.2 s (5.6–6.7) | 1.6–2.0 → 1.4–1.6 GB |
+| Connector whose 6 columns say no type, 1,000,000 rows of values | 0.86 s (0.83–1.04) | 0.61 s (0.56–0.71) | 213 → 65 MB |
+| SQLite view `SELECT *`, 500,000 rows × 7 | 2.85 s (2.62–2.90) | 0.69 s (0.65–0.73) | 653 → 165 MB |
+| SQLite view, four columns, an expression and a `WHERE` (350,000 rows kept) | 2.49 s (2.32–2.51) | 0.65 s (0.56–0.72) | 511 → 98 MB |
+| SQLite statement, four columns and a `WHERE` | 1.97 s (1.95–2.42) | 0.48 s (0.45–0.56) | 584 → 61 MB |
+| SQLite statement grouped by a text of 200,000 values | 2.34 s (2.22–2.37) | 1.96 s (1.93–2.11) | 562 → 563 MB |
+| DuckDB, the same four | 2.79, 2.06, 1.82, 2.48 s | 0.70, 0.68, 0.61, 2.08 s | 658, 500, 583, 566 → 150, 122, 121, 568 MB |
+
+- **Import.** The literal was made cell by cell, read back by the evaluator, then analysed whole by the
+  M checker for the name of one step. It is written into one text, read into columns, and the checker is asked
+  only when the text can hold that name.
+- **Relationship.** Every column of the clients was loaded as cells and coded, their unique names above
+  all. Read by chunks, only the key is kept.
+- **Refresh.** Each stored column was expanded to a value per row and coded from them, once for the
+  writer and once for the evaluator, and the writer made and kept a key of each distinct text to find those it
+  stores as one. Loading 7.2–9.4 s → 2.6–3.1 s, encoding 8.4–10.3 s → 2.7–3.2 s. The tables' files are the
+  same byte for byte.
+- **Left as it was.** A connector whose columns have types: 0.44–0.55 s in both.
+
+### The loading lots on one tree (2026-12-23)
+
+The section above was measured on a branch; [Power Query's remaining steps](#the-remaining-steps-2026-12-23) and the
+local SQL's new forms were on another. `load_bench` on each and on both together: release builds, a cloud machine of 4
+threads (Linux), five runs each in turn, median (range) in seconds, same checksums:
+
+| What | Without the section above | Without the steps | Both | Peak memory |
+|---|---:|---:|---:|---:|
+| Connector, 6 columns of no type, 1,000,000 rows | 0.541 (0.448–0.629) | 0.289 (0.279–0.297) | 0.302 (0.280–0.305) | 213, 64, 64 MB |
+| Connector, a filter and an added column over 1,000,000 rows | 0.465 (0.445–0.479) | 0.917 (0.890–1.077) | 0.461 (0.428–0.534) | 141, 333, 144 MB |
+| The same over columns of no type | 0.453 (0.426–0.466) | 0.921 (0.874–0.972) | 0.443 (0.439–0.459) | 117, 332, 118 MB |
+| SQLite view `SELECT *`, 500,000 rows × 7 | 1.468 (1.432–1.504) | 0.255 (0.255–0.261) | 0.261 (0.258–0.268) | 661, 102, 102 MB |
+| SQLite view, an expression and a `WHERE` | 1.320 (1.309–1.347) | 0.298 (0.296–0.303) | 0.304 (0.299–0.308) | 508, 83, 83 MB |
+| SQLite statement with a `WHERE` | 1.054 (1.039–1.061) | 0.247 (0.246–0.249) | 0.249 (0.248–0.250) | 508, 83, 83 MB |
+| DuckDB view `SELECT *`, 500,000 rows × 7 | 1.276 (1.243–1.344) | 0.320 (0.301–0.329) | 0.317 (0.305–0.320) | 640, 139, 138 MB |
+| DuckDB view, an expression and a `WHERE` | 1.207 (1.162–1.281) | 0.320 (0.312–0.327) | 0.339 (0.314–0.342) | 493, 121, 121 MB |
+| DuckDB statement with a `WHERE` | 0.982 (0.977–1.029) | 0.296 (0.291–0.310) | 0.302 (0.299–0.312) | 466, 113, 116 MB |
+
+- **The same on the three** (1,000,000 rows of 6 columns): CSV 0.030 s, JSON 0.13 s, Parquet 0.015 s, a DuckDB table
+  0.024 s, a SQLite table 0.167, 0.157 and 0.171 s, `import` 0.30 s; 2,000,000 typed rows of a connector 0.42–0.45 s;
+  a statement grouped by a text of 500 values 0.60–0.66 s, its groups in SQLite's order since the local
+  SQL's new forms.
+- **The canonical form of a column's texts** (`TextStorage::changed`), which both had made faster, each its
+  own way: 1,000,000 distinct texts, two runs of seven each in turn, medians in milliseconds:
+
+  | Texts | Culture | Without the section above | Without the steps | Both |
+  |---|---|---:|---:|---:|
+  | 20 characters | en-US | 54, 55 | 52, 53 | 31, 39 |
+  | 20 characters | fr-FR | 807, 810 | 463, 405 | 77, 78 |
+  | 90 characters | en-US | 116, 87 | 142, 122 | 52, 52 |
+  | 90 characters | fr-FR | 424, 360 | 1,532, 1,354 | 207, 257 |
+  | each in two cases | en-US | 376, 587 | 798, 812 | 377, 373 |
+
+  Hashes are made on several threads, eight bytes at a time in en-US, over the bytes of the weights elsewhere; a
+  key made for each text had the threads wait for one another
+  ([G456](gaps-open.md#g456-threads-that-make-collation-keys-wait-for-one-another-2026-12-23)).
+
+### Two load lots on one tree (2026-12-24)
+
+One lot made the forms other programs write as fast as our own (`crates/data/src/m/written.rs`), another the texts of a
+CSV file and the columns of a Parquet file that were still loaded value by value (G248, G262). `load_bench query` on
+each and on both together: files of 1,000,000 rows made for this, release builds, a cloud machine of 4 threads
+(Linux) with nothing else running, four runs each in turn, median (range) in seconds:
+
+| File | The forms alone | The texts and columns alone | Both | Peak memory |
+|---|---:|---:|---:|---:|
+| CSV, the bench's own columns and a text of few values | 0.043 (0.043–0.047) | 0.040 (0.037–0.042) | 0.038 (0.036–0.042) | 79, 77, 79 MB |
+| CSV, four columns of text, two of them of many values | 0.085 (0.080–0.088) | 0.052 (0.049–0.059) | 0.052 (0.051–0.054) | 166, 111, 111 MB |
+| CSV, dates, dates with a time and decimals as written in French | 0.058 (0.056–0.058) | 0.419 (0.405–0.423) | 0.059 (0.056–0.067) | 75, 75, 75 MB |
+| CSV, doubles in full, exponents, whole numbers of 19 digits, truth values, quoted numbers | 0.082 (0.081–0.084) | 0.074 (0.067–0.076) | 0.065 (0.063–0.066) | 85, 85, 85 MB |
+| CSV, months by name, `NULL`, times ending in `Z` or with milliseconds, per cent, an empty column | 0.121 (0.118–0.124) | 0.247 (0.236–0.255) | 0.119 (0.113–0.129) | 88, 84, 88 MB |
+| CSV in UTF-16 | 0.061 (0.055–0.066) | 0.134 (0.130–0.141) | 0.055 (0.051–0.056) | 69, 156, 81 MB |
+| Parquet, ten columns: dates, times, truth values, three of text, numbers | 0.510 (0.496–0.554) | 0.224 (0.223–0.232) | 0.170 (0.169–0.173) | 296, 170, 170 MB |
+| The same with a type step | 0.938 (0.930–0.948) | 0.245 (0.237–0.257) | 0.191 (0.189–0.194) | 341, 171, 174 MB |
+
+- **Same rows.** Every cell of the eight loads is the same with the forms alone and with both. The columns encoded
+  from them (`load_bench model`) are the same byte for byte with the texts alone and with both, but for the
+  French file, whose years of two digits only the forms' lot reads.
 
 ### Parquet pages decoded straight into the columns (2026-12-23)
 
@@ -736,6 +885,78 @@ shared virtual machine, Linux), release builds, runs alternated. Medians [lowest
   rows differ only there too.
 - **What changed** is in [G262](gaps-open.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23), with what
   is left.
+
+### Files unlike the bench's (2026-12-24)
+
+Every figure above is for one table, `Ventes`, whose columns are short numbers and dates of few
+distinct values. Five others, made for this measure and unlike it, by a script outside the repository
+(random values, fixed seeds; CSV and Parquet files of the same rows, Snappy, row groups of 1,048,576
+rows, a dictionary per column then plain pages once it is over 1 MiB):
+
+| Table | Rows | What it holds |
+|---|---:|---|
+| `orders` | 4 M | rows in no order: a key, e-mail addresses (667,000 distinct), six states, dates with a time (3.9 M), amounts, a rate 70 % blank, comments of 6 to 14 words 60 % blank |
+| `sensors` | 5 M | a growing key, 100,000 codes, two measures of 16 to 17 digits (all distinct, one with exponents), a whole number with blanks, a truth value |
+| `keys` | 4 M | a counter, whole numbers of 19 digits and references `87f50247-041e` (all distinct), postcodes, prices |
+| `french` | 4 M | `;`, quotes, decimal commas, `31/12/2024`, 200,000 customers, a rate 20 % blank |
+| `wide` | 0.6 M | 60 columns of every type, a third of them 90 to 95 % blank |
+
+A shared cloud machine of 4 threads (Linux, release build), before and after G262's changes of that day,
+runs in turn, nothing else running. Loading alone (`load_bench query`), median of five [range], every value the same in
+its place:
+
+| File | 4 threads, before | after | 1 thread, before | after | Peak memory, 4 threads |
+|---|---:|---:|---:|---:|---:|
+| `Ventes`, CSV, 10 M rows | 0.23 s [0.23–0.24] | 0.23 s [0.22–0.23] | 0.82 s | 0.82 s | 505 → 506 MB |
+| `Ventes`, Parquet (15 runs on 4 threads) | 0.14 s [0.13–0.16] | 0.14 s [0.13–0.16] | 0.43 s | 0.41 s | 364 → 366 MB |
+| `orders`, CSV | 0.68 s [0.64–0.76] | 0.40 s [0.38–0.46] (×1.7) | 2.32 s | 1.22 s | 676 → 524 MB |
+| `orders`, Parquet | 3.31 s [3.16–3.37] | 0.94 s [0.90–0.97] (×3.5) | 4.20 s | 1.38 s | 773 → 545 MB |
+| `sensors`, CSV | 2.02 s [1.98–2.04] | 0.37 s [0.36–0.41] (×5.5) | 8.01 s | 1.63 s | 504 → 338 MB |
+| `sensors`, Parquet | 1.39 s [1.32–1.41] | 0.33 s [0.31–0.35] (×4.2) | 2.46 s | 0.60 s | 487 → 364 MB |
+| `keys`, CSV | 0.67 s [0.66–0.69] | 0.15 s [0.14–0.16] (×4.6) | 2.50 s | 0.46 s | 418 → 282 MB |
+| `keys`, Parquet | 0.82 s [0.79–0.84] | 0.28 s [0.27–0.30] (×3.0) | 1.61 s | 0.50 s | 659 → 376 MB |
+| `french`, CSV | 0.48 s [0.46–0.54] | 0.39 s [0.38–0.41] (×1.2) | 1.66 s | 1.31 s | 425 → 291 MB |
+| `french`, Parquet | 0.87 s [0.82–0.95] | 0.30 s [0.28–0.31] (×2.9) | 1.71 s | 0.59 s | 317 → 275 MB |
+| `wide`, CSV | 0.47 s [0.46–0.54] | 0.25 s [0.24–0.26] (×1.8) | 1.63 s | 0.86 s | 327 → 305 MB |
+| `wide`, Parquet | 0.19 s [0.18–0.21] | 0.16 s [0.15–0.17] (×1.1) | 0.35 s | 0.34 s | 256 → 258 MB |
+
+A type step over the Parquet file that names the types it gives already, as Power Query's detected types
+do (and `Montant` as a currency), same machine, 4 threads, five runs: `Ventes` 4.30 → 0.17 s, `sensors` 2.17 → 0.30 s, `orders`
+2.87 → 0.93 s.
+
+The whole refresh of a PBIX from the same files (`refresh_bench`), from the file read to the file written
+and checked, same machine, 4 threads, engines built alike, runs in turn, median of five (eleven for
+`Ventes`). The tables' files are the same byte for byte in every case.
+
+| File | Total, before | after | Loading | Encoding, compressing | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| `Ventes`, CSV | 2.07 s | 2.06 s (×1.0) | 0.63 → 0.62 s | 0.98 → 0.98 s | 1,514 → 1,525 MB |
+| `Ventes`, Parquet | 1.83 s | 1.83 s (×1.0) | 0.35 → 0.37 s | 1.01 → 1.00 s | 1,595 → 1,593 MB |
+| `orders`, CSV | 7.59 s | 5.59 s (×1.4) | 2.56 → 1.24 s | 4.03 → 3.34 s | 2,728 → 2,775 MB |
+| `orders`, Parquet | 8.40 s | 5.39 s (×1.6) | 3.48 → 1.12 s | 3.94 → 3.25 s | 3,161 → 2,799 MB |
+| `sensors`, CSV | 9.67 s | 5.52 s (×1.8) | 3.56 → 1.23 s | 4.86 → 3.02 s | 2,958 → 2,917 MB |
+| `sensors`, Parquet | 7.93 s | 5.34 s (×1.5) | 1.66 → 0.90 s | 5.00 → 3.13 s | 3,310 → 2,940 MB |
+| `keys`, CSV | 14.52 s | 6.01 s (×2.4) | 2.16 → 1.03 s | 11.12 → 3.92 s | 3,402 → 3,347 MB |
+| `keys`, Parquet | 14.01 s | 6.31 s (×2.2) | 2.04 → 0.96 s | 10.94 → 3.97 s | 3,520 → 3,274 MB |
+| `french`, CSV | 1.82 s | 1.28 s (×1.4) | 1.04 → 0.52 s | 0.55 → 0.51 s | 780 → 730 MB |
+| `french`, Parquet | 1.58 s | 1.11 s (×1.4) | 0.79 → 0.33 s | 0.55 → 0.52 s | 873 → 742 MB |
+| `wide`, CSV | 2.96 s | 2.56 s (×1.2) | 1.01 → 0.81 s | 1.41 → 1.23 s | 1,953 → 1,883 MB |
+| `wide`, Parquet | 2.29 s | 2.11 s (×1.1) | 0.35 → 0.34 s | 1.44 → 1.25 s | 1,863 → 1,891 MB |
+
+The peak moves by up to 12 % from one run to the next. Measured apart, nine runs of each in turn, it is a little
+higher on two of three files: `orders` from CSV 2,647 MB [2,540–2,776] → 2,756 [2,580–2,863], `Ventes` from CSV
+1,494 [1,473–1,589] → 1,536 [1,477–1,577], `wide` from Parquet 1,919 [1,839–2,066] → 1,876 [1,760–1,962]. Most of
+it is freed memory that the allocator keeps for each thread: held to two arenas (`MALLOC_ARENA_MAX=2`, seven
+runs), `orders` takes 2,199 → 2,226 MB and `Ventes` 1,160 → 1,175.
+
+- **Where the time went.** In the files: a text of its own for each row of a column of many texts, looked
+  up twice; the evaluator's conversion for each number of more than 15 digits, each time of day and
+  each date in a culture's form; in Parquet, an M value and a cell for each timestamp, truth value
+  and text of a column whose dictionary was full. In the encoder: a hash table of values already known to be distinct,
+  and texts sorted by comparing whole keys on one thread, 5 s for the 4 M references.
+- **What changed** is in [G262](gaps-open.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23).
+- **Tried, not kept.** Numbers that are mostly distinct in an index half the size: 10 % off loading
+  two of the tables, 3 to 4 % off the whole.
 
 ## PBIX refresh (2026-11-06)
 
@@ -1597,6 +1818,457 @@ the same byte for byte:
 | Encoding | 2.37–2.88 s | 2.59–2.93 s |
 | Total | 6.17–7.30 s | 4.12–4.71 s |
 
+### Every step of the menus on large tables (2026-12-24)
+
+G248, sixth lot. The steps the editor's menus write, each on the tables it suits (192 queries of
+`crates/data/examples/m_menu_bench.rs`), one at a time, over three unlike Parquet files of synthetic rows: **texts**, 5,000,000 rows of 12 columns, 11 of them texts,
+one with nulls; **numbers**, 10,000,000 rows of 10 columns (whole numbers, decimals, dates, times, a logical, nulls);
+**wide**, 2,000,000 rows of 150 columns. The whole step, its source read before; before then after, a shared cloud
+machine of 4 threads (Linux), a release build without LTO. Two or three runs after; before, two runs, or one where the time
+is given alone. M alone, no file written.
+
+| Step | Table | Before | After |
+|---|---|---:|---:|
+| Replace errors | texts | 11.6 s | 0.06–0.08 s |
+| Use headers as first row (`Table.DemoteHeaders`) | texts | 11.8 s | 0.32–0.38 s |
+| Remove blank rows | texts | 7.5–9.2 s | 0.33–0.35 s |
+| Group, all rows, then expand | texts | 28.6 s | 0.39–0.45 s |
+| Split a column into rows | texts | 19.3 s | 0.60–0.66 s |
+| Merge queries, then aggregate | texts | over 30 s, stopped | 0.87–0.92 s |
+| Sort by a text | texts | 7.0–7.1 s | 0.72–0.74 s |
+| Sort by two texts | texts | 8.2 s | 0.78 s |
+| Filter between two dates | numbers | 4.3–4.5 s | 0.44–0.45 s |
+| Sort by a number | numbers | 4.4–4.9 s | 0.95–1.01 s |
+| Sort by a date, then a number | numbers | 6.7 s | 1.60–1.65 s |
+| Round to two decimals | numbers | 3.9–4.2 s | 1.71–2.02 s |
+| Decimals to whole numbers | numbers | 2.9 s | 0.70–0.76 s |
+| Decimals to text | numbers | 3.0–3.2 s | 0.76–0.79 s |
+| Count distinct rows by group | numbers | 7.9–8.2 s | 1.92–1.99 s |
+| Pivot 19 columns | numbers | 6.8–7.5 s | 2.69–2.83 s |
+
+The steps that ran by blocks already take about as long as before; the slowest left is
+Parse JSON, 3.9 s for 10,000,000 texts. The source of `wide` was refused before (more than
+100,000,000 cells); now a sort or a filter of it takes 0.3 to 0.4 s, and holds a row number for each row kept
+instead of the 150 columns again.
+
+Ten steps one after the other: `texts` 6.3 → 3.6–3.9 s and 953 → 520 MB more than the source; `numbers`, with a
+merge, a sort, a group and an expand, 24.9 → 5.7 s and 6.4 → 1.1 GB; `wide` 1.2–1.3 s and 230 MB. Over 20,000,000
+rows of `numbers` the steps tried take about twice as long as over 10,000,000, the chain 13.3 s.
+
+A preview of the first 1,000 rows, nothing read before, over `texts`:
+
+| Preview after | Before | After | Peak memory |
+|---|---:|---:|---:|
+| Split into columns, remove duplicates, unpivot, merge or append queries | 8.7–9.4 s | 0.10–0.18 s | 3.3–4.1 GB → under 0.1 GB |
+| A filter that keeps one row in 500 | 8.6–8.7 s | 0.64–0.76 s | 4.0 → 0.4 GB |
+| A step that needs every row (a sort, a group, a count) | 8.1–8.8 s | 2.3–2.8 s | 3.3–3.9 → 1.7–2.0 GB |
+
+## Models of many objects (2026-12-24)
+
+Many tables, measures and visuals, no rows (G540). `wide_bench` runs the everyday acts one by one and
+prints each one's time, its peak of memory and how many names it read to find tables and measures:
+
+```text
+cargo run --release -p bicraft-engine --example wide_bench -- wide|hub|flakes SCALE DIR [ACT…]
+```
+
+- **wide**: 400 tables, 6,000 columns, 5,000 measures (each calls the two before it, up to 40 deep), 900
+  relationships, 60 roles, 120 calculation items, 12 languages, 150 pages of 40 visuals;
+- **hub**: 5 tables of 1,200 columns, 8,000 measures in one of them, all reading one, 60 pages of 20 visuals;
+- **flakes**: 1,600 tables of 4 columns in chains, 40 perspectives, 800 measures, 4 pages of 300 visuals.
+
+Measured on Linux, 4 cores, a release build without LTO, one run, the three shapes at the same time, before
+and after the corrections. Saving a new PBIX is compared at a quarter of the size (100 tables for `wide`):
+what it took before followed the square of the objects.
+
+| Act | wide | hub | flakes |
+|---|---:|---:|---:|
+| New PBIX, a quarter of the size | 24.5 → 2.0 s | 14.4 → 0.8 s | 43.9 → 1.2 s |
+| New PBIX, full size (after) | 9.1 s | 4.6 s | 8.0 s |
+| Edited PBIX saved (after) | 7.3 s | 3.8 s | 3.5 s |
+| Report check | 6.7 → 1.9 s | 2.9 → 0.4 s | 5.7 → 0.5 s |
+| Open the project | 0.7 s | 0.2 s | 0.2 s |
+| Save it after an edit | 0.7 s | 0.2 s | 0.2 s |
+| Validate the model | 0.15 s | 0.14 s | 0.07 s |
+| Best practices | 9.1 s | 1.8 s | 1.6 s |
+| Rename a measure used everywhere, then undo | 0.47 s, 0.22 s | 0.27 s, 0.05 s | 0.14 s, 0.05 s |
+| Compare two versions, merge three | 2.2 s, 5.6 s | 0.8 s, 2.8 s | 0.6 s, 1.7 s |
+| Peak memory of the whole run (after) | 2.7 GB | 1.2 GB | 1.3 GB |
+
+The rows without an arrow were not changed: from a quarter of the size to the whole they take 3 to 7 times
+as long. In the app (a test build, whose interface is not optimised), a frame at rest takes 7 to 47 ms on the
+three full shapes, a frame after a key typed in the Data pane's search 48 to 165 ms, and a frame of the Model
+view 4 to 41 ms (means); from a quarter to the whole each grows at most about as the objects do.
+
+## Large files on a small machine (2026-12-24)
+
+G506. `cargo xtask small-machine gen` writes the data (the engine bench's star schema at 1, 10 and 30 M rows; a
+table of 500 columns and 100,000 rows; a million texts of 100 to 500 characters, nearly all distinct), and
+`small-machine run` runs `bicraft-cli` on it, each operation in a fresh process of its own memory cgroup
+(swap left out) on so many cores. An operation ends, is refused with its own message, or is killed by the kernel.
+
+- **load**: the CSV files into a PBIX; **query**: five queries for the star (totals, a matrix, the best 501 of up
+  to 3 M customers, a row-by-row product, the best 100 rows of the sales), three for the others; **export**: a
+  visual's data to CSV; **pdf**: the report, 22 pages for the star; **save**: one more measure; **column**: one
+  more calculated column; **project**: the PBIX to a PBIP with its data.
+- A shared virtual machine of 4 cores and 16 GB, Linux, release builds without link-time optimization, one run
+  each. *1 GB* is 1 GB of memory and one core, *2 GB* is 2 GB and two cores, *No limit* the whole machine.
+  *Before* is the tree before this work.
+
+| 1 M rows | 1 GB, before | 1 GB | 2 GB | No limit, before | No limit |
+|---|---:|---:|---:|---:|---:|
+| load | – | 0.97 s, 170 MB | 0.57 s, 233 MB | 0.40 s, 320 MB | 0.36 s, 289 MB |
+| open | – | 0.06 s, 25 MB | 0.04 s, 26 MB | 0.03 s, 30 MB | 0.03 s, 27 MB |
+| query | – | 0.42 s, 113 MB | 0.24 s, 109 MB | 0.85 s, 238 MB | 0.17 s, 116 MB |
+| export | – | 0.48 s, 83 MB | 0.39 s, 86 MB | 0.39 s, 87 MB | 0.38 s, 88 MB |
+| pdf | – | 2.5 s, 127 MB | 2.2 s, 125 MB | 1.9 s, 132 MB | 2.2 s, 132 MB |
+| save | – | 0.41 s, 88 MB | 0.23 s, 110 MB | 0.20 s, 174 MB | 0.17 s, 135 MB |
+| column | – | 1.2 s, 116 MB | 0.81 s, 135 MB | 0.78 s, 186 MB | 0.73 s, 163 MB |
+| refresh | – | 0.83 s, 159 MB | 0.54 s, 221 MB | 0.43 s, 347 MB | 0.38 s, 308 MB |
+| project | – | 0.07 s, 43 MB | 0.05 s, 43 MB | 0.06 s, 43 MB | 0.05 s, 43 MB |
+
+| 10 M rows | 1 GB, before | 1 GB | 2 GB | No limit, before | No limit |
+|---|---:|---:|---:|---:|---:|
+| load | 5.7 s, 859 MB | 6.2 s, 525 MB | 3.8 s, 625 MB | 2.3 s, 1067 MB | 2.1 s, 674 MB |
+| open | 0.08 s, 30 MB | 0.10 s, 29 MB | 0.07 s, 25 MB | 0.04 s, 31 MB | 0.04 s, 28 MB |
+| query | **killed** | 3.6 s, 613 MB | 1.6 s, 600 MB | 10.4 s, 1852 MB | 0.96 s, 591 MB |
+| export | 1.5 s, 198 MB | 1.5 s, 200 MB | 1.3 s, 224 MB | 0.84 s, 236 MB | 0.93 s, 238 MB |
+| pdf | 4.9 s, 439 MB | 5.2 s, 442 MB | 4.4 s, 468 MB | 4.4 s, 477 MB | 3.6 s, 485 MB |
+| save | 2.3 s, 575 MB | 2.3 s, 274 MB | 1.3 s, 291 MB | 1.0 s, 590 MB | 0.80 s, 328 MB |
+| column | 8.8 s, 836 MB | 9.7 s, 330 MB | 6.4 s, 327 MB | 6.8 s, 840 MB | 6.0 s, 381 MB |
+| refresh | 5.3 s, 889 MB | 5.9 s, 634 MB | 4.0 s, 741 MB | 2.5 s, 1143 MB | 2.1 s, 811 MB |
+| project | 0.15 s, 133 MB | 0.20 s, 133 MB | 0.14 s, 134 MB | 0.14 s, 134 MB | 0.13 s, 131 MB |
+
+| 30 M rows | 1 GB, before | 1 GB | 2 GB | No limit, before | No limit |
+|---|---:|---:|---:|---:|---:|
+| load | **killed** | refused, 2.6 s, 278 MB | 11.8 s, 1398 MB | 8.3 s, 2538 MB | 6.6 s, 1449 MB |
+| open | 0.12 s, 30 MB | 0.11 s, 31 MB | 0.07 s, 29 MB | 0.05 s, 33 MB | 0.04 s, 29 MB |
+| query | **killed** | refused, 4.5 s, 559 MB | refused, 2.1 s, 704 MB | 36.7 s, 5210 MB | 2.9 s, 1415 MB |
+| export | 3.7 s, 487 MB | 5.1 s, 490 MB | 3.2 s, 525 MB | 2.5 s, 522 MB | 2.4 s, 533 MB |
+| pdf | 12.8 s, 931 MB | 15.0 s, 908 MB | 10.0 s, 986 MB | 7.4 s, 1166 MB | 7.2 s, 1099 MB |
+| save | **killed** | 7.2 s, 773 MB | 3.9 s, 791 MB | 2.8 s, 1748 MB | 2.4 s, 828 MB |
+| column | **killed** | refused, 16.9 s, 751 MB | 19.7 s, 874 MB | 20.0 s, 2540 MB | 18.0 s, 932 MB |
+| refresh | **killed** | refused, 2.0 s, 749 MB | refused, 2.6 s, 903 MB | 7.7 s, 2929 MB | 7.5 s, 1930 MB |
+| project | 0.36 s, 351 MB | 0.43 s, 352 MB | 0.39 s, 352 MB | 0.31 s, 351 MB | 0.33 s, 352 MB |
+
+| 500 columns × 100,000 rows | 1 GB, before | 1 GB | 2 GB | No limit, before | No limit |
+|---|---:|---:|---:|---:|---:|
+| load | **killed** | refused, 9.8 s, 871 MB | 16.4 s, 1346 MB | 16.2 s, 2613 MB | 11.9 s, 1454 MB |
+| open | 0.25 s, 59 MB | 0.21 s, 59 MB | 0.17 s, 57 MB | 0.15 s, 59 MB | 0.14 s, 57 MB |
+| query | 1.7 s, 449 MB | 1.6 s, 449 MB | 1.6 s, 479 MB | 1.7 s, 483 MB | 1.7 s, 453 MB |
+| export | 0.31 s, 71 MB | 0.31 s, 73 MB | 0.31 s, 74 MB | 0.23 s, 71 MB | 0.23 s, 75 MB |
+| pdf | 0.58 s, 107 MB | 0.41 s, 112 MB | 0.40 s, 112 MB | 0.38 s, 110 MB | 0.33 s, 110 MB |
+| save | **killed** | 5.3 s, 540 MB | 3.1 s, 559 MB | 2.1 s, 1148 MB | 1.9 s, 593 MB |
+| column | **killed** | 5.8 s, 641 MB | 3.7 s, 656 MB | 2.8 s, 1218 MB | 2.4 s, 676 MB |
+| refresh | **killed** | refused, 3.1 s, 779 MB | 17.4 s, 1469 MB | 16.6 s, 2771 MB | 12.7 s, 1481 MB |
+| project | 0.32 s, 229 MB | 0.34 s, 230 MB | 0.31 s, 230 MB | 0.31 s, 229 MB | 0.29 s, 230 MB |
+
+| 1 M long texts | 1 GB, before | 1 GB | 2 GB | No limit, before | No limit |
+|---|---:|---:|---:|---:|---:|
+| load | **killed** | refused, 2.2 s, 483 MB | 10.8 s, 1413 MB | 10.1 s, 2474 MB | 9.1 s, 1547 MB |
+| open | 0.06 s, 21 MB | 0.06 s, 27 MB | 0.05 s, 28 MB | 0.04 s, 27 MB | 0.03 s, 22 MB |
+| query | **killed** | 6.5 s, 686 MB | 6.3 s, 841 MB | 6.2 s, 1339 MB | 6.1 s, 930 MB |
+| export | 0.58 s, 244 MB | 0.55 s, 246 MB | 0.60 s, 429 MB | 0.47 s, 423 MB | 0.48 s, 425 MB |
+| pdf | 1.8 s, 277 MB | 1.6 s, 280 MB | 1.6 s, 438 MB | 1.3 s, 431 MB | 1.3 s, 434 MB |
+| save | 6.1 s, 662 MB | 4.8 s, 320 MB | 2.8 s, 340 MB | 2.0 s, 690 MB | 1.8 s, 381 MB |
+| column | 9.5 s, 983 MB | 6.1 s, 460 MB | 4.3 s, 468 MB | 3.8 s, 986 MB | 3.0 s, 492 MB |
+| refresh | **killed** | refused, 1.5 s, 593 MB | 11.8 s, 1527 MB | 11.1 s, 2689 MB | 9.6 s, 1648 MB |
+| project | 0.14 s, 116 MB | 0.14 s, 117 MB | 0.14 s, 117 MB | 0.13 s, 116 MB | 0.11 s, 118 MB |
+
+"–": not measured.
+
+- **Nothing is killed.** Under 1 GB, 13 operations were. What does not fit in three quarters of the memory is
+  refused: a load or a refresh from the first sixteenth of its CSV file when its rows cannot fit, else before it
+  encodes them, and never once it writes.
+- **Less memory everywhere.** Without a limit, at 30 M rows, a save goes from 1,748 to 828 MB, a load from 2,538 to
+  1,449 MB, a refresh from 2,929 to 1,930 MB and a calculated column from 2,540 to 932 MB; the wide table and the
+  long texts take about half as much to load. The queries' 5.2 GB and 37 s were one `TOPN` over the whole table.
+- **On the tree where the four lots of 2026-12-24 are joined** (development build), the operations on the 30 M rows and on
+  the long texts end the same way with 1 GB and one core, and the loads, saves, calculated columns and refreshes with
+  2 GB and two cores: none killed. A load of the 30 M rows peaks at 1,402 MB. Only the project takes more than above, 686 MB
+  ([G506](gaps-open.md#g506-large-files-on-a-machine-with-little-memory-2026-12-24)).
+- **On a large machine nothing is slower.** The 22 bench queries at 10 M rows, three interleaved rounds: the
+  sum of the cold times 418 ms before and 409 ms after, of the warm ones 34 ms both. Loading, refreshing and
+  saving 10 and 30 M rows, medians of interleaved runs: the same times within their spread (a load of 30 M rows
+  8.2 s [7.8–8.5] before, 7.7 s [7.3–8.1] after).
+
+## A refresh from four sources (2026-12-24)
+
+G736, branch `claude/refresh-twice-as-fast`. Three tables unlike each other (`sources_gen`, `crates/engine/examples`):
+`texts` (7 columns, two of texts nearly all different, one of a fifth as many), `decimals` (10 columns: amounts, rates,
+two measures of 17 digits, all different) and `wide` (30 columns of few values, some mostly blank), each as a CSV and a
+Parquet file, a SQLite file, and a table of a PostgreSQL server on the same machine. `refresh_bench` refreshes a PBIX from
+the source to the file written and checked: `First rows` into a file whose table is empty, `Same rows` over a file that
+holds them already. A shared virtual machine of 4 cores and 16 GB, Linux; the build before and this one by turns, both
+with the engine crate alone less optimised than a release and the others without link-time optimisation. The PostgreSQL
+server takes its share of the four cores.
+
+1 M rows, medians of three runs:
+
+| Table | First rows | of it, loading | Peak memory | Same rows |
+|---|---:|---:|---:|---:|
+| `texts`, CSV | 2.24 → 1.97 s (×1.1) | 0.46 → 0.42 s | 946 → 986 MB | 2.83 → 1.95 s (×1.5) |
+| `texts`, Parquet | 2.34 → 2.07 s (×1.1) | 0.40 → 0.36 s | 960 → 938 MB | 2.75 → 2.03 s (×1.4) |
+| `texts`, PostgreSQL | 3.53 → 2.23 s (×1.6) | 1.50 → 0.62 s | 726 → 751 MB | 4.07 → 2.16 s (×1.9) |
+| `texts`, SQLite | 3.58 → 2.18 s (×1.6) | 1.64 → 0.53 s | 948 → 931 MB | 3.94 → 2.12 s (×1.9) |
+| `decimals`, CSV | 2.04 → 1.77 s (×1.2) | 0.42 → 0.41 s | 844 → 909 MB | 2.59 → 1.61 s (×1.6) |
+| `decimals`, Parquet | 1.88 → 1.67 s (×1.1) | 0.31 → 0.34 s | 856 → 853 MB | 2.38 → 1.50 s (×1.6) |
+| `decimals`, PostgreSQL | 2.95 → 2.05 s (×1.4) | 1.24 → 0.75 s | 628 → 677 MB | 2.96 → 2.00 s (×1.5) |
+| `decimals`, SQLite | 2.76 → 1.83 s (×1.5) | 0.99 → 0.49 s | 828 → 848 MB | 3.18 → 1.72 s (×1.8) |
+| `wide`, CSV | 0.91 → 0.87 s (×1.0) | 0.31 → 0.36 s | 503 → 537 MB | 1.37 → 1.07 s (×1.3) |
+| `wide`, Parquet | 0.83 → 0.75 s (×1.1) | 0.22 → 0.21 s | 505 → 514 MB | 1.22 → 0.83 s (×1.5) |
+| `wide`, PostgreSQL | 2.61 → 2.48 s (×1.1) | 1.97 → 1.82 s | 385 → 434 MB | 3.48 → 2.90 s (×1.2) |
+| `wide`, SQLite | 3.12 → 1.39 s (×2.3) | 2.43 → 0.84 s | 554 → 535 MB | 3.66 → 1.70 s (×2.2) |
+
+10 M rows, one run of each (runs differ by a tenth or so, peaks too):
+
+| Table | First rows | of it, loading | Peak memory | Same rows |
+|---|---:|---:|---:|---:|
+| `texts`, CSV | 29.4 → 25.8 s (×1.1) | 6.0 → 5.7 s | 5,671 → 5,794 MB | 36.0 → 22.9 s (×1.6) |
+| `texts`, Parquet | 29.9 → 22.7 s (×1.3) | 4.9 → 4.6 s | 5,614 → 5,554 MB | 32.8 → 21.7 s (×1.5) |
+| `texts`, PostgreSQL | 41.6 → 26.0 s (×1.6) | 17.9 → 7.5 s | 5,236 → 5,796 MB | 45.5 → 23.3 s (×1.9) |
+| `texts`, SQLite | 41.7 → 23.2 s (×1.8) | 17.8 → 6.1 s | 5,405 → 5,974 MB | 45.2 → 20.8 s (×2.2) |
+| `decimals`, CSV | 20.2 → 18.0 s (×1.1) | 5.0 → 4.8 s | 4,393 → 4,337 MB | 23.3 → 16.5 s (×1.4) |
+| `decimals`, Parquet | 20.1 → 18.5 s (×1.1) | 4.1 → 4.0 s | 4,383 → 4,374 MB | 26.6 → 15.4 s (×1.7) |
+| `decimals`, PostgreSQL | 27.2 → 24.6 s (×1.1) | 10.9 → 9.4 s | 4,152 → 4,291 MB | 32.6 → 22.1 s (×1.5) |
+| `decimals`, SQLite | 30.3 → 21.1 s (×1.4) | 12.7 → 7.0 s | 5,064 → 4,979 MB | 31.4 → 19.2 s (×1.6) |
+| `wide`, CSV | 9.2 → 8.2 s (×1.1) | 3.6 → 3.6 s | 1,543 → 1,529 MB | 12.1 → 8.2 s (×1.5) |
+| `wide`, Parquet | 8.0 → 7.1 s (×1.1) | 2.1 → 2.2 s | 2,000 → 1,998 MB | 10.2 → 6.8 s (×1.5) |
+| `wide`, PostgreSQL | 30.6 → 29.9 s (×1.0) | 25.0 → 25.3 s | 1,554 → 1,460 MB | 32.2 → 23.3 s (×1.4) |
+| `wide`, SQLite | 30.6 → 12.7 s (×2.4) | 24.6 → 8.2 s | 3,675 → 3,590 MB | 33.6 → 11.9 s (×2.8) |
+
+- **Same tables.** The column files are the same byte for byte in the 24 cases; the PBIX is 0.03 % smaller to 0.06 % larger,
+  its compression looking for fewer matches.
+- **Halved** only from SQLite: the wide table, and the texts over the same rows at 10 M. A first load of a CSV
+  or Parquet file takes 4 to 25 % less: loading was fast already, and encoding and compressing keep the four cores
+  busy most of the time.
+- **Where the time was.** Before anything was read, a refresh decompressed the whole stored part on one thread, up to three
+  times, for the times of its last refresh; no phase counted it. It then compared every new file whole with the bytes at its
+  place. A type step sent each SQLite value through the evaluator. Texts of SQLite and PostgreSQL tables were allocated
+  one by one and looked up twice. Sorting 10 M texts asked the system for its number of cores at each small
+  sort, which reads several files.
+- **On one thread still.** Reading a CSV or SQLite file from the disk; taking the rows from a server's connection; coding the
+  widest column (its distinct values looked up in order) and the end of its encoding (its hierarchy's lists);
+  the metadata; comparing the new files with the stored ones, though they are decompressed on several; writing
+  the package. Reading blocks of a file, decoding a server's rows, segments, dictionary pages, sorting, compressing and its check
+  run on every core.
+- **Memory** is within the spread of the runs, but for the texts of PostgreSQL and SQLite at 10 M rows, whose peak was a tenth
+  higher in the one run made.
+- **The wide PostgreSQL table** loads as fast as the server sends it: reading its rows and dropping them takes as long.
+
+## Writes that do not hold the backup (2026-12-24)
+
+G438 and G439, branch `claude/memory-left`. The star of `cargo xtask small-machine gen --rows 30000000` (a file of
+319 MiB) and that of 1 M rows; a shared virtual machine of 4 cores and 16 GB, Linux, release builds, the build before
+and this one by turns, medians of three runs (two for the calculated column), peak resident memory of the process.
+
+| 30 M rows, no limit | Before | After |
+|---|---:|---:|
+| save after adding a measure | 2.80 s, 818 MB | 0.65 s, 384 MB |
+| add a calculated column and save | 19.5 s, 924 MB | 17.9 s, 580 MB |
+| refresh every table | 10.9 s, 1,834 MB | 8.5 s, 1,387 MB |
+
+| 30 M rows, a limit (four cores, one run; 2 GB: two after) | Before | After |
+|---|---:|---:|
+| save, 600 MB | refused | 0.81 s, 384 MB |
+| save, 1 GB | 2.63 s, 816 MB | 0.61 s, 386 MB |
+| calculated column, 1 GB | refused after 18.8 s | 17.0 s, 573 MB |
+| refresh, 2 GB | refused | 9.3 s, 1,430 MB |
+
+- At 1 M rows a save goes from 0.19 s and 135 MB to 0.16 s and 67 MB, a refresh from 0.54 s and 302 MB to 0.49 s and
+  267 MB. A load is not changed (6.4 and 6.2 s, one run).
+- A save holds the new part (319 MiB) and little else. A refresh still holds the rows of all the tables: with 1.5 GB
+  it is refused, from the first rows of its file.
+- A table visual of the customers under a top N filter, the 5 best of 3 M: 1.48 s and 618 MB, the 5 rows `TOPN` gives. Before,
+  3.13 s and 719 MB for the 2,999,862 customers, the filter left out.
+- `CALCULATE` under a condition on the amounts, and under one on the 3 M customer keys: 1.42 s and 553 MB instead of
+  2.29 s and 1,254 MB; under `BICRAFT_MEMORY_LIMIT=300M` it answers, where the index of the values (452 MB) was refused.
+- The five queries of the star take the same time and memory (4.0 and 4.1 s; 1,376 and 1,370 MB).
+- The build before reads the saved and the refreshed files, with the same answers to four queries.
+
+## One table at a time (2026-12-24)
+
+G438, branch `claude/refresh-in-little-memory`. A refresh and a load encode each table once its rows are there and let
+go of them, and hold a row's code in the bits it needs. `cargo xtask small-machine gen` writes six unlike data sets: the star
+of 3 and of 30 M rows (`--rows`), 60 tables of 100,000 rows (`--many 60`), one of 30 M rows and two columns (`--long 30000000`),
+one of 200 columns and 200,000 rows (`--wide 200 --wide-rows 200000`) and one of 500,000 long texts (`--texts 500000`). A shared
+virtual machine of 4 cores and 16 GB, Linux, release builds without link-time optimization, `small-machine run`.
+
+**With memory** (no limit, four cores; the build before and this one by turns, medians of two to five runs; peak resident
+memory):
+
+| Data | Load, before | Load | Refresh, before | Refresh |
+|---|---:|---:|---:|---:|
+| star, 30 M rows | 7.78 s, 1398 MB | 8.09 s, 1026 MB | 8.21 s, 1365 MB | 8.16 s, 1136 MB |
+| star, 3 M rows | 0.83 s, 453 MB | 0.78 s, 394 MB | 0.94 s, 311 MB | 0.95 s, 379 MB |
+| 60 tables | 4.16 s, 1129 MB | 4.05 s, 843 MB | 8.07 s, 1137 MB | 8.24 s, 1064 MB |
+| long and narrow, 30 M rows | 2.55 s, 542 MB | 2.22 s, 477 MB | 2.30 s, 456 MB | 2.18 s, 453 MB |
+| 200 columns | 2.92 s, 845 MB | 2.72 s, 756 MB | 3.62 s, 754 MB | 3.38 s, 738 MB |
+| long texts | 2.55 s, 632 MB | 2.45 s, 651 MB | 2.97 s, 699 MB | 2.93 s, 633 MB |
+
+**In a container of 1 GB, one core** (one run each; this build's, but for the star's, were made
+before its last change, to the check of number columns):
+
+| Data | Load, before | Load | Refresh, before | Refresh |
+|---|---:|---:|---:|---:|
+| star, 30 M rows | refused, 3.2 s | 19.9 s, 886 MB | refused, 3.3 s | 13.8 s, 902 MB |
+| 60 tables | **killed** | 12.6 s, 790 MB | 14.7 s, 929 MB | 12.7 s, 780 MB |
+| long and narrow, 30 M rows | 7.0 s, 469 MB | 6.6 s, 380 MB | 5.2 s, 439 MB | 5.2 s, 416 MB |
+| 200 columns | 10.8 s, 775 MB | 11.8 s, 699 MB | 7.9 s, 678 MB | 6.1 s, 748 MB |
+| long texts | 6.9 s, 577 MB | 7.0 s, 611 MB | 5.8 s, 762 MB | 6.3 s, 668 MB |
+
+- **Times are the same** within the spread of the runs, but for the time a machine takes when others share it.
+- **30 M rows in 1 GB**: the refresh went through nine times of nine, its peak between 902 and 1,014 MB: there is little room
+  left. Under 900 MB it is refused from the first rows of its file. With less memory the other sets are refused too, none
+  killed: the 60 tables at 750 MB, the long table at 300.
+- **What is held in fact is less than the peak says.** With `MALLOC_MMAP_THRESHOLD_=1048576`, which has glibc give back
+  the blocks over 1 MiB, the refresh of 3 M rows peaked at 163 MB (346 without) and that of the 60 tables at 668 (1,004 without)
+  ([G439](gaps-open.md#g439-memory-a-limit-does-not-count-2026-12-23)): why the refresh of 3 M rows shows no gain above.
+- **What made a refresh slower on the way**: the files a refresh writes again unchanged are compared with the stored ones, whose
+  blocks are decompressed on every thread only when enough of them are asked for at once.
+
+**Joined to the newer code** (branch `claude/join-the-refresh`). `lead-merge-1224b` at a2275e24, which has the faster refresh and
+the loaded columns of one, two or four bytes a row, and the same with this work, by turns; the star, medians of five runs
+(three for the 200 columns, two in 1 GB, one at 30 M rows), same kind of machine and build:
+
+| Data | Load, before | Load | Refresh, before | Refresh |
+|---|---:|---:|---:|---:|
+| 1 M rows | 0.50 s, 302 MB | 0.50 s, 294 MB | 0.46 s, 189 MB | 0.49 s, 211 MB |
+| 10 M rows | 2.86 s, 591 MB | 2.90 s, 568 MB | 2.17 s, 537 MB | 2.36 s, 558 MB |
+| 200 columns, 200,000 rows | 3.50 s, 814 MB | 3.52 s, 825 MB | 3.50 s, 697 MB | 3.75 s, 652 MB |
+| 10 M rows, 1 GB and one core | 8.25 s, 432 MB | 7.21 s, 407 MB | 5.14 s, 423 MB | 5.65 s, 409 MB |
+| 30 M rows, 1 GB and one core | refused | 25.2 s, 888 MB | refused | 15.6 s, 889 MB |
+
+- **What it is for is the memory limit**: 30 M rows go through in 1 GB. A star has one large table, so without a limit its peak
+  hardly moves.
+- **The refresh of 10 M rows** took 0.2 s more in these runs, always the second of each pair. Nine more pairs with the command
+  alone, in both orders, gave 2.08 s before and 2.15 s after, within the spread of the runs (1.97 to 2.24).
+- **Row codes packed by blocks or of one, two or four bytes** (10 M codes, a program of the two modules alone): the packed ones take
+  5 to 28 MB for 10 to 40, and 1 to 2 ns more a row to add and 1 to 2 to read. The packed ones are kept.
+- **Found by these measures and corrected**: a new `.pbix` keeps its `DataModel` in the file, and the times of its rows were then read by
+  decompressing it whole on one thread, 1.1 s of a load of 10 M rows.
+
+## A report of a hundred pages (2026-12-24)
+
+100 pages, 2,170 visuals (60 on every tenth page), 40 slicer groups synced (four over every page), 300
+bookmarks, 1,500 measures in folders, groups inside groups, pictures and a table of many rows on every page
+(G594), over three models: `star` (a fact and four dimensions), `flat` (one table of 62 columns) and `chains`
+(eight facts, 24 tables in chains, half of them filtering both ways). `SCALE` multiplies the pages, the
+bookmarks and the measures; `BICRAFT_TURNS` the pages turned at the end:
+
+```text
+cargo run --release -p bicraft-engine --example many_pages -- star|flat|chains SCALE DIR [ACT…]
+```
+
+Measured on Linux, 4 cores, 16 GB, a release build without LTO, one run, nothing else running but for the two
+rows marked. The report of the column "before" is the one that version wrote.
+
+| Act | star, before | star | flat | chains |
+|---|---:|---:|---:|---:|
+| Make the report command by command (before: three at once) | 332 s | 1.9 s | 1.8 s | 2.2 s |
+| Size of the project on disk, bookmarks included | 83 MB | 3.7 MB | | |
+| Open the project | 816 ms | 69 ms | 66 ms | 71 ms |
+| First page with its data | 469 ms | 346 ms | 1,545 ms | 359 ms |
+| Turn a page | 2,178 ms | 285 ms | 296 ms | 316 ms |
+| Click a slicer synced over every page | 1,796 ms | 250 ms | 254 ms | 284 ms |
+| Move a visual | 843 ms | 6 ms | 9 ms | 12 ms |
+| Undo | none left | 23 ms | 26 ms | 28 ms |
+| Undo steps kept, of 14 or more made | 5 | 14 | 14 | 14 |
+| Save as PBIP, save again | 4,466, 2,538 ms | 541, 250 ms | 465, 232 ms | 478, 245 ms |
+| Save as PBIX, save again | 5,516, 4,207 ms | 579, 368 ms | 1,782, 369 ms | 657, 383 ms |
+| Every page to PDF | 3,679 ms | 2,320 ms | 2,999 ms | 1,793 ms |
+| Memory at the end of all this | 4,709 MB | 376 MB | 501 MB | 373 MB |
+
+- **What grew faster than the report**: each bookmark held the state of every page, so the bookmarks grew with
+  bookmarks × pages and were most of what was copied, compared and saved; each undo step kept a copy of
+  the whole report; each visual of a snapshot read every page to find the drillthrough and tooltip pages; the
+  list of the bookmarks looked each one up among all.
+- **From 25 to 100 pages** every act of a reader now takes 2 to 6 times as long. Edits, 1 to 6 ms at 25 pages, take
+  up to 8 times: each compares the report with the last step. Making the report, a command at a time, takes 14
+  times as long, for four times the commands.
+- **400 pages turned** (an hour, one every nine seconds): 277 MB resident after 100, 200, 300 and 400.
+- **A server**, `cargo xtask load` with viewers that ask for the page and click slicers (`--mix state=3,interact=2`):
+  with one viewer a page takes 1,818 → 403 ms (median); with ten at once 4,475 → 888 ms, and the server's peak
+  goes from 13.4 to 2.3 GB.
+- **The window** (`BICRAFT_FRAME_FILE=…/Many.pbip`, the test `frames_of_a_file`, in release; another build was
+  running): a frame takes 1.4 ms at 25 pages and 2.5 ms at 100, a page 203 and 654 ms from the click to its
+  drawing.
+
+A page turned still describes the whole report
+([G594](gaps-open.md#g594-a-report-of-a-hundred-pages-what-is-left-2026-12-24)). A project saved with bookmarks
+of every page keeps them until each is updated: opened by this version, the report of the column "before" opens in 433 ms, turns a
+page in 425 ms and is saved in 3.0 s.
+
+## A measure for each row of a large table (2026-12-24)
+
+The 180 measures of twelve unlike businesses ([dax-oracle.md](dax-oracle.md)), each as one visual on a page, results
+cleared before each, before and after the shared passes of
+[G643](gaps-open.md#g643-a-measure-for-each-row-of-a-large-table-2026-12-24). Linux, 4 cores, a release build without LTO,
+one run. Every answer given is DuckDB's, before and after.
+
+| Rows of the largest table | Refused | 1 s and more | Under a second |
+|---|---:|---:|---:|
+| 10,000 | 2 → 0 | 7 → 0 | 171 → 180 |
+| 100,000 | 17 → 0 | 3 → 0 | 160 → 180 |
+| 1,000,000 | 27 → 1 | 2 → 13 | 151 → 166 |
+
+Those of 1 s and more at 1,000,000 rows were refused before, but for claims, Claims (2.4 → 1.5 s). At that size, after, on the page
+and as a query alone; the query took over 30 s before unless a time is given:
+
+| Measure | Page | Query |
+|---|---:|---:|
+| stays, Readmissions (four levels of totals) | 6.6 s | 2.0 s |
+| marks, Pupils Passing | 4.2 s | 13.3 → 1.9 s |
+| calls, Called Again | 2.4 s | 2.5 s |
+| marks, Pupils by Band | 2.2 s | 0.8 s |
+| claims, Loss Ratio | 1.7 s | 0.6 s |
+| building, Progress | 1.2 s | 0.5 s |
+| lots, Stock Value | 0.9 s | 0.5 s |
+| sessions, Exit Rate | 0.5 s | – |
+| lots, Lots below Zero | 0.04 s | – |
+| ledger, First Digits | refused | 7.4 → 7.7 s |
+
+A calculated column, "the previous end of the same customer" over 100,000 rows, adds under 0.1 s to an import and a save; it was
+refused after 120 s before.
+
+**What does not use it.** The unseen-data bench, seeds 421907 and 915363 (neither used while developing), fourteen models at the
+three sizes: the 2,142 questions both engines answer have the same answers. On seed 421907 at 1,000,000 rows, three runs of
+each engine by turns, the median ratio of the 360 times is 1.02, and the
+models' totals move both ways (0.88 to 1.20). The one question slower in each of those runs, a running total over 2,191 days, takes the same time in five more turns and 0.1 % more
+instructions. One measure of the businesses is slower: lots, Next Expiry at 100,000 rows, 0.06 → 0.09 s (0.6 → 0.4 s at
+1,000,000).
+
+## Measures nested deep (2026-12-24)
+
+Measures `M0` to `Mn`, each reading the one or two before it (G541), over 12 rows: what is measured is the nesting,
+not the data. `deep_bench` prints the time and the answer of each act, on a thread of 1 MiB:
+
+```text
+cargo run --release -p bicraft-engine --example deep_bench -- every|KIND LEVELS [ACT…]
+```
+
+Measured on Linux, 4 cores, a test build (`opt-level` 1), one run: a query of the last measure, then a table visual
+of it by three groups, in milliseconds.
+
+| Each level | 60: query, visual | 200: query, visual | 1,000: query, visual |
+|---|---:|---:|---:|
+| `[a] + n` | 6, 15 | 6, 20 | 15, 47 |
+| `[a] - [b] + n` | 3, 7 | 5, 14 | 17, 50 |
+| the same with variables | 4, 9 | 8, 22 | 34, 94 |
+| the same with `IF` | 3, 9 | 6, 19 | 26, 76 |
+| the same through a user-defined function | 5, 12 | 12, 31 | 55, 148 |
+| `CALCULATE([a], T[k] = …)` | 3, 10 | 8, 24 | 32, 105 |
+| two `CALCULATE` with two filters | 6, 21 | 16, 57 | 79, 280 |
+| `ALL` and `KEEPFILTERS` | 12, 33 | 37, 99 | 210, 715 |
+| a calculation item | 4, 13 | 10, 33 | 45, 162 |
+| `SUMX(VALUES(…), [a]) - [b]` | 6, 12 | 14, 30 | 69, 148 |
+| `MAXX(ALL(…), [a]) - [b]` | 7, 17 | 17, 40 | 86, 183 |
+
+Before, none was evaluated past 24 levels, and at 20 the `MAXX` was stopped at the query's 30 s. At 1,000 levels the
+model is checked in 41 ms at most and its best practices read in 0.23 s. Five everyday queries over 300,000 rows
+(measures of one to eight levels under `SUMX`, `FILTER` and `TOPN`) take the time they took, within the noise of
+the runs.
+
 ## The DAX engine bench
 
 `cargo xtask engine-bench` runs 22 DAX queries, shaped like report visuals, through BIcraft's
@@ -1860,7 +2532,8 @@ between the two builds and the two modes in every round.
   machine's load).
 - The two new aggregations hold one bitmap of customer codes per year (5 rows, 0.6 MB) and per
   region (8 rows, 1.0 MB).
-- Not measured at 100 M in this round: the 100 M tier, buildable again since G50 lifted the 16,777,216-row cap (2026-12-01), has not been measured with aggregations.
+- Not measured at 100 M in this round: the 100 M tier, buildable again since G50 lifted the 16,777,216-row cap (2026-12-01), was measured with aggregations on 2026-12-23
+  ([below](#aggregations-at-100-m-rows-under-the-byte-budget-2026-12-23)).
 
 ### Spread measures from aggregations (2026-12-02)
 
@@ -1883,6 +2556,34 @@ three runs per round. Answers identical in all four sessions.
 The 400-row aggregation keeps the rows per code of `Quantite` (a handful of values per row). No
 real-number column exists in the bench's model, so real-number sums were measured only by the
 tests on synthetic data (`crates/engine/src/preview_eval_aggs_tests.rs`).
+
+### Aggregations at 100 M rows under the byte budget (2026-12-23)
+
+The plan keeps to a byte budget since 2026-12-01 (1 GiB, or a quarter of the session's memory budget), and the
+aggregations had not been measured at 100 M rows since. `engine-bench gen --rows 100000000`, the PBIX built by
+`bicraft-cli run` (36 s, peak 6.3 GiB, 1.05 GiB on disk), then `engine-bench rounds --rounds 3 --modes without,with
+--warm 5 --fresh 1`: Linux, 4 cores, 16 GB, release build without link-time optimization, nothing else running.
+
+| 100 M rows, median of three rounds | Without | With |
+|---|---:|---:|
+| Aggregations | | 11 (3 of them bitmaps of the customers met) |
+| Rows (% of the fact), memory | | 4,099,418 (4.1 %), 269 MiB |
+| Plan and build, first session | | 20.3 s, 11.5 of them the plan |
+| Read back from disk, later sessions | | 14.6 and 14.3 s, nearly all of it the plan |
+| Cold median of the 22 queries | 146 ms | 0.9 ms |
+| Q04, Q05, Q07, Q18 cold | 244, 152, 1,263, 305 ms | 0.9, 6.0, 4.6, 6.7 ms |
+| Q17 cold (one group per customer, on the fact) | 1,243 ms | 1,383 ms |
+| Warm median | 0.33 ms | 0.29 ms |
+| New process to first answer, median | 1.34 s | 1.35 s |
+| Peak working set, largest of the three | 2.21 GiB | 2.51 GiB |
+
+- **The answers** are the same in both modes and in every round, for the 22 queries. None is compared with
+  reference results at this size.
+- **The byte budget** drops nothing: 269 MiB of 1 GiB. Under a memory limit of 2 GiB it is 256 MiB, but the
+  background job is refused before it plans (it holds the six columns of the fact, 1.1 GiB): every query reads the
+  fact, and the process stays at 1.6 GiB while the job tries.
+- **Without aggregations**, all 22 queries, twice each, stay within a container of 2,300 MiB under
+  `BICRAFT_MEMORY_LIMIT=2G` (peak 1,830 MiB, nothing refused).
 
 ### MCP replies in compact form (2026-12-01)
 
@@ -1936,6 +2637,198 @@ run.
 - Replies: Q05's 2,000 rows cost about 3–4 ms between the engine's answer and the client's parsed
   reply (2 ms per 1,000 rows, building the rows included in the engine's 1 ms), down from 4 ms
   per 1,000 before the compact replies; the rows stay objects keyed by column name.
+
+### Grouped sums in one word, rows as text (2026-12-23)
+
+G31 ([storage engine](storage-engine.md#grouped-sums-one-word-per-group-sumsrs-2026-12-23-g31)): a virtual
+machine of 4 threads (Intel Xeon, 2.8 GHz, 16 GB, Linux) with nothing else running. The files are the
+engine bench's (`engine-bench gen`, then `bicraft-cli run`), aggregations off. One session of the release
+build before and one of the build after are open together and asked in turn: `dax.clear_cache`, a cold
+run, a warm run, timed from the request's line to the reply's. Every reply is the same bytes, 22 of 22 at
+both sizes. At 10 M rows, medians of five rounds of 45 runs each (a ratio is the median of the five
+rounds' own); at 100 M, of 11 runs. In ms:
+
+| Query | Cold, 10 M | Warm, 10 M | Cold, 100 M |
+|---|---:|---:|---:|
+| Q03, one sum by category | 10.6 → 6.8 (×1.5) | 0.31 → 0.29 | 58 → 37 (×1.6) |
+| Q04, two sums by month | 18.4 → 12.1 (×1.55) | 0.42 → 0.39 | 145 → 116 (×1.25) |
+| Q05, 2,000 cells | 21.9 → 15.4 (×1.4) | 3.54 → 2.36 (×1.5) | 145 → 108 (×1.3) |
+| Q17, `TOPN 501` by customer | 107 → 44 (×2.2) | 21.9 → 15.6 (×1.4) | 1,399 → 650 (×2.2) |
+| Q13, 1,000 products and their rank | 11.9 → 7.9 (×1.5) | 1.60 → 1.12 (×1.5) | 62 → 50 (×1.2) |
+| Q02, Q08, Q10–Q12, Q14, Q16, Q19, Q20 | ×1.4–1.6 | level | ×1.3–1.9 |
+| Q21 | 18.3 → 16.1 (×1.2) | level | 150 → 126 (×1.2) |
+| Q01, Q06, Q07, Q09, Q15, Q18, Q22 | ×0.96–1.07 | level | ×0.94–1.2 |
+| All 22, geometric mean | ×1.32 | ×1.07 | ×1.34 |
+
+- **Q17's gain varies**, from ×1.7 to ×2.5 over the five rounds: at this size the scan waits for memory,
+  which a virtual machine shares. With a second sum by customer it goes from 119 to 51 ms (15 runs).
+- **Q05 and Q13 warm** are mostly their rows (2,000 and 1,000), now written as text at once: 2,000 rows
+  took 1.09 ms to build as objects, write, escape and drop, and take 0.25 ms. A
+  reply of 219,000 rows (75 MB: a date, a store, two sums) goes from 725 to 404 ms warm, and the peak of
+  its session from 0.71 to 0.35 GB (11 runs).
+- **Peak memory** of the session after the 22 queries: 0.41 → 0.31 GB at 10 M rows, 2.52 → 2.00 GB at 100 M.
+  Of a new process that answers Q17 alone: 270 → 218 MB at 10 M.
+- **Not faster**: distinct counts by group (Q07, Q18), whose rows still look their code up. Q07 is the
+  slowest cold query at 100 M now, 1.8 s.
+- The kernels alone, by shape and thread count, are in the storage engine's note.
+
+### The engine lots on one tree (2026-12-24)
+
+The gain above was measured on the lot's own branch. The same bench on the merged tree of 2026-12-24, without and
+with the three lots of `claude/merge-engine-lots` (grouped sums, 131 DAX functions, long chains): a cloud
+machine of 4 threads (Linux, 16 GB), release builds, 10 M rows, aggregations off, `engine-bench bicraft` five times
+for each build in turns, medians of the five rounds, in ms. The same answers, 22 of 22.
+
+| Query | Cold | Warm |
+|---|---:|---:|
+| Q03, one sum by category | 7.76 → 4.98 (×1.56) | 0.12 → 0.11 (×1.10) |
+| Q04, two sums by month | 13.2 → 7.24 (×1.82) | 0.15 → 0.12 (×1.22) |
+| Q05, 2,000 cells | 13.4 → 10.1 (×1.33) | 3.40 → 2.12 (×1.60) |
+| Q13, 1,000 products and their rank | 8.93 → 5.83 (×1.53) | 1.42 → 0.97 (×1.47) |
+| Q17, `TOPN 501` by customer | 98.5 → 35.7 (×2.76) | 12.8 → 8.75 (×1.47) |
+| All 22, geometric mean | ×1.39 | ×1.20 |
+
+- **Peak memory** of the session: 0.44 → 0.32 GB (the highest of the rounds).
+- **Models nobody tuned for** ([below](#data-nobody-tuned-for-2026-12-23)): the fourteen drawn by seed 20261224 at
+  300,000 rows, 336 queries. The same answers with both builds, and no gain: scans that small take a few
+  milliseconds. Cold ×0.99 on average in one pass of each build, ×1.04 over the four models that seemed slower
+  (`staff`, `meters`, `tasks`, `members`), three passes in turns.
+
+### Four speed lots on one tree (2026-12-24)
+
+G31, G32, G233, G234 and G239: the tree of 2026-12-24 (`lead-merge-1224b`) before and after `claude/fast-path-edges`,
+`claude/query-race`, `claude/g239-measure-conditions` and `claude/beyond-ram`, merged by
+`claude/merge-speed-lots`. A cloud machine of 4 threads (Linux, 16 GB) with nothing else of ours running,
+release builds, both builds in turns, `dax.clear_cache` before each cold run, medians of five unless said.
+
+**The sales star, 10 M rows**, `engine-bench bicraft`, aggregations off: the same 22 answers in every round.
+Cold is the 22 queries fifteen times each in one session, the columns already read.
+
+| Query | Cold, ms | Warm, ms |
+|---|---:|---:|
+| Q07, distinct customers by region | 25.4 → 10.5 (×2.4) | 0.51 → 0.42 |
+| Q09, two filters, sums by region | 15.4 → 13.5 (×1.1) | 0.64 → 0.64 |
+| Q18, customers of 2024 | 20.9 → 8.2 (×2.5) | 0.43 → 0.34 |
+| Q17, `TOPN 501` by customer | 38.2 → 40.0 | 9.0 → 9.3 |
+| Q19, by region and year with subtotals | 9.1 → 10.3 | 0.53 → 0.54 |
+| All 22, geometric mean | ×1.09 | ×1.01 |
+
+The others are level (×0.95 to ×1.14 for those over a millisecond). Peak of the session: 294 → 285 MB, medians
+of `engine-bench bicraft` run five times for each build.
+
+**Fourteen models nobody tuned for** ([below](#data-nobody-tuned-for-2026-12-23)), 1 M rows each, seed
+20261224, `engine-bench unseen run --threads 4 --reps 5`, cold, 24 queries a model:
+
+| Model | Cold, geometric mean | Its 24 queries, sum | Peak memory |
+|---|---:|---:|---:|
+| `calls` | ×1.25 | 515 → 259 ms | 151 → 129 MB |
+| `claims` | ×1.21 | 362 → 292 ms | 365 → 189 MB |
+| `events` | ×1.27 | 1,002 → 582 ms | 333 → 267 MB |
+| `ledger` | ×1.02 | 440 → 435 ms | 492 → 468 MB |
+| `members` | ×1.53 | 2,210 → 1,413 ms | 708 → 636 MB |
+| `meters` | ×1.13 | 582 → 440 ms | 288 → 278 MB |
+| `orders` | ×1.58 | 1,969 → 445 ms | 592 → 345 MB |
+| `sensors` | ×1.32 | 2,418 → 473 ms | 692 → 365 MB |
+| `staff` | ×1.29 | 271 → 177 ms | 89 → 105 MB |
+| `stock` | ×1.18 | 492 → 291 ms | 214 → 193 MB |
+| `survey` | ×1.07 | 2,820 → 2,508 ms | 2,338 → 2,347 MB |
+| `tasks` | ×1.24 | 1,613 → 466 ms | 362 → 221 MB |
+| `wide` | ×1.19 | 1,855 → 969 ms | 2,646 → 2,523 MB |
+| `zones` | ×1.03 | 435 → 347 ms | 194 → 189 MB |
+| All 336 queries | ×1.23 | 17.0 → 9.1 s | |
+
+Warm ×1.09. The questions' likes on the star of the same size, 256 of them: ×1.15. The same answers; nine of the
+592, sums of doubles added in another order, differ by their last digits (1.9·10⁻¹⁴ of the value at most). No gain on
+`ledger` and `zones`, little on `survey`. `staff` holds more at its peak.
+
+**What each lot made faster**, asked of the star (10 M rows) and of four models of that seed that are unlike it
+(1 M rows): `orders` (three facts, 495,000 customers with text keys), `claims` (379,000 policies with text keys, one
+in six missing), `calls` (callers known by the facts alone, filters both ways) and `stock` (two facts, a snowflake).
+Milliseconds, cold; "refused" is past 5 s or past the combinations allowed.
+
+| What is asked | star | `orders` | `claims` | `calls` | `stock` |
+|---|---:|---:|---:|---:|---:|
+| **`fast-path-edges`** | | | | | |
+| the 502 largest pairs of a key and a product | 29.5 → 29.3 | refused → 135 | 169 → 99.6 | 42.3 → 15.2 | 15.9 → 16.6 |
+| the first 502 names with an attribute and a sum | 8.07 → 7.20 | 724 → 715 | 619 → 288 | 64.8 → 18.3 | 138 → 61.6 |
+| the 100 largest of `ADDCOLUMNS(SUMMARIZE(…), …)` | 509 → 294 | 2,801 → 208 | 2,045 → 2,431 | 66.2 → 37.6 | 561 → 58.4 |
+| how many pairs of a key and a product | 1,667 → 1,628 | 1,763 → 1,862 | 1,085 → 1,046 | 121 → 116 | 302 → 314 |
+| the 502 largest keys by `SUMX` of a product | 12.4 → 13.5 | refused → 147 | refused → 436 | refused → 16.8 | 15.9 → 15.9 |
+| the first 502 names | 1.30 → 1.34 | 3,639 → 488 | 368 → 164 | 2.43 → 2.03 | 28.9 → 45.5 |
+| the 502 largest names, three years side by side | 36.8 → 31.3 | 149 → 234 | 142 → 146 | 17.1 → 31.5 | 12.6 → 13.5 |
+| running total by day | 126 → 107 | 52.2 → 38.4 | 88.6 → 67.4 | 36.5 → 32.8 | 80.3 → 76.4 |
+| **`query-race`** | | | | | |
+| distinct keys by month | 72.8 → 30.9 | 11.1 → 7.16 | 7.24 → 4.64 | 12.2 → 11.3 | 1.56 → 1.38 |
+| distinct keys by its attribute | 33.2 → 17.9 | 15.7 → 13.1 | 16.1 → 12.1 | 18.3 → 7.93 | 3.32 → 3.87 |
+| distinct keys by a fact column | 33.7 → 16.8 | 2.96 → 2.22 | 12.2 → 5.96 | 5.18 → 3.67 | 1.43 → 1.61 |
+| a slicer that searches the dimension's names | 17.5 → 16.0 | 632 → 618 | 219 → 217 | 5.15 → 3.98 | 16.5 → 17.6 |
+| `SUMX` of a `FILTER` on a number, by month | refused → 28.9 | 1,355 → 26.3 | 1.96 → 1.87 | 1.51 → 1.39 | 1,784 → 25.0 |
+| distinct keys by month, with a condition on a number | 787 → 136 | 16.4 → 8.93 | 25.3 → 17.5 | 48.3 → 21.4 | 6.01 → 5.24 |
+| **`g239`** | | | | | |
+| rows above the month's average | 1,767 → 121 | 1,490 → 23.0 | 3.47 → 9.16 | 4.24 → 8.76 | 2,288 → 23.2 |
+| a key's total in the condition | refused → 390 | refused → 61.8 | refused → 53.8 | refused → 135 | refused → 8.26 |
+| a condition on a `VAR` of the row | refused → 462 | refused → 630 | refused → 2.54 | refused → 27.6 | refused → 824 |
+| `SUMX` of a `MOD`, by month | refused → 352 | 2.26 → 2.06 | 2.14 → 2.07 | 606 → 37.7 | 329 → 21.0 |
+| keys so far by day | refused → 419 | 2,269 → 84.7 | 880 → 73.1 | 917 → 46.8 | 137 → 60.7 |
+| keys since January by day | 3,389 → 372 | 751 → 91.9 | 247 → 62.5 | 471 → 55.7 | 52.6 → 46.9 |
+| a `CALCULATE` with `KEEPFILTERS` for each key | 65.5 → 19.1 | refused → 114 | refused → 103 | 2,023 → 20.4 | 436 → 7.87 |
+| last year's value for each key | 376 → 73.4 | refused → 153 | refused → 156 | refused → 56.0 | 2,366 → 46.3 |
+| `SUMMARIZE` by the key with a sum | refused → refused | refused → 660 | refused → 650 | refused → 626 | refused → 59.0 |
+
+Where both answer, the answers are the same; 26 of these 115 cells were refused and are answered. Lost, asked eleven
+times again in turns: rows above the average over a million rows (4.0 → 10.8 ms on `claims`, 4.8 → 9.9 on `calls`), three
+years side by side on `calls` (18 → 25 ms), and `ADDCOLUMNS(SUMMARIZE(…))` over `claims`, whose facts miss keys (2.2 → 2.5 s).
+`SUMMARIZE` by the key over the star is at the limit: 4.1 s in an earlier run, past 5 s in this one.
+The other small differences go either way from one run to the next. No gain: how many pairs there are, and a search
+among names.
+
+**Under a memory limit**, a page of ten visuals then three clicks (forty queries), medians of three:
+
+| Model | Limit | Time | Peak of the process | Refused, of 40 |
+|---|---|---:|---:|---:|
+| star | none | 2.0 → 1.1 s | 537 → 425 MiB | 0 → 0 |
+| star | 1 GiB | 2.1 → 1.0 s | 479 → 411 MiB | 0 → 0 |
+| star | 512 MiB | 2.1 → 1.0 s | 472 → 364 MiB | 0 → 0 |
+| star | 192 MiB | 3.2 → 2.4 s | 364 → 330 MiB | 0 → 0 |
+| star | 96 MiB | 10.6 → 7.5 s | 260 → 220 MiB | 5 → 5 |
+| `orders` | none | 6.7 → 5.2 s | 625 → 615 MiB | 0 → 0 |
+| `orders` | 1 GiB | 6.2 → 5.1 s | 574 → 608 MiB | 0 → 0 |
+| `orders` | 512 MiB | 6.2 → 8.0 s | 532 → 459 MiB | 0 → 0 |
+| `orders` | 256 MiB | 32.1 → 8.5 s | 533 → 361 MiB | 0 → 0 |
+| `orders` | 128 MiB | 17.4 → 7.4 s | 429 → 285 MiB | 8 → 4 |
+| `claims` | none | 1.7 → 1.8 s | 321 → 289 MiB | 0 → 0 |
+| `claims` | 1 GiB | 1.6 → 1.6 s | 311 → 291 MiB | 0 → 0 |
+| `claims` | 512 MiB | 1.5 → 1.6 s | 301 → 298 MiB | 0 → 0 |
+| `claims` | 192 MiB | 1.6 → 1.8 s | 254 → 257 MiB | 0 → 0 |
+| `claims` | 96 MiB | 6.0 → 1.6 s | 260 → 149 MiB | 3 → 3 |
+| `calls` | 96 MiB | 0.7 → 0.3 s | 113 → 110 MiB | 0 → 0 |
+| `calls` | 64 MiB | 1.4 → 0.7 s | 114 → 99 MiB | 0 → 0 |
+| `stock` | 128 MiB | 8.0 → 0.9 s | 275 → 138 MiB | 0 → 10 |
+| `stock` | 64 MiB | 10.5 → 1.3 s | 253 → 113 MiB | 7 → 10 |
+
+The same answers wherever both answer. Lost: under 512 MiB, `orders` (495,000 names) takes 8.0 s and not 6.3, in 459 MiB
+and not 532: its texts are decoded each time they are read, which a larger budget avoids by keeping them. `stock` has ten queries
+refused under 128 MiB that the build before answered with twice the memory allowed
+([G439](gaps-open.md#g439-memory-a-limit-does-not-count-2026-12-23)).
+
+Not measured here: the 100 M tier.
+
+### Aggregations at 100 M rows and on Linux (2026-12-23)
+
+G32, the same machine and files, the build after: `engine-bench rounds --rounds 3 --modes without,with`,
+rounds in turn. The 100 M file was built by `bicraft-cli run` in 58 s, with a peak of 8.0 GB, while tests ran.
+
+| | 10 M rows, without → with | 100 M rows, without → with |
+|---|---:|---:|
+| Same answers | 22 of 22 | 22 of 22 |
+| Cold, median of the 22 queries | 8.0 → 1.2 ms | 55.9 → 0.65 ms |
+| Warm, median | 0.22 → 0.20 ms | 0.22 → 0.18 ms |
+| Peak memory | 0.32 → 0.46 GB | 2.10 → 2.90 GB |
+| Aggregations | 10, 1.5 M rows, 70 MB, built in 2.6 s | 11, 4.1 M rows, 282 MB, built in 21.5 s |
+| Scans they answer | 90 of 90 | 86 of 90 |
+
+At 100 M, Q17 (one group per customer) stays on the fact: 0.86 s cold without them, 0.79 s with them.
+The answers were not compared with reference results (none is kept at 100 M).
 
 ### Big dimension and skewed data (2026-10-26)
 
@@ -2013,6 +2906,507 @@ after the release build, 2026-10-29; a debug build took 260-440 s per test).
 In process (`variant_micro`, 4 M sales) and on a large model (`query_overhead_micro`: 200 extra
 tables, 2,000 measures; a card query 4.27 → 0.56 ms, a constant 1.33 → 0.22 ms), see
 [storage engine](storage-engine.md), "Big dimensions, skewed data and per-query costs".
+
+### Data nobody tuned for (2026-12-23)
+
+The sales star above has one shape, and most of the engine's fast paths were written while looking at
+it. `cargo xtask engine-bench unseen` (`xtask/src/engine_unseen.rs`) asks the same kinds of questions of
+fourteen other models, drawn from a seed, and puts every query beside its *like*: the same question, over
+about as many groups, on the sales star of the same size. The time per row of facts read then says where
+a fast path stops at the edge of the star.
+
+**The models** (`engine_unseen/models.rs`). The kind says how the tables are related; the seed draws the names,
+the sizes, the number of distinct values, the numbers, texts and dates of each column. The order of
+the rows (none, nearly sorted by day, sorted by day, sorted by another column), the blanks (none, 2 %, 30 %, 95 %),
+the texts (short, a hundred characters equal but for the last ones, accented, pairs equal but for their
+case, 32 hexadecimal digits), the numbers (small, below zero, tiny, very large, four exact decimals)
+and the keys (dense, far apart, text) are dealt from shuffled decks, so every seed holds each of them.
+
+| Kind | What it is | How it is related |
+|---|---|---|
+| `ledger` | accounting entries, documents of a few lines | accounts under classes |
+| `sensors` | readings with a moment, devices in turn, codes 95 % blank | devices under sites |
+| `events` | an event log: identifiers and sessions almost all distinct, long pages | users; no date table |
+| `stock` | stock levels, and movements | two facts; items under families under departments |
+| `survey` | answers from 1 to 10, 95 % of the comments blank | respondents in several panels, through a table filtered both ways |
+| `wide` | 201 columns of every type | none |
+| `orders` | orders, shipments and returns | three facts that share a calendar, products, customers |
+| `tasks` | tasks opened, due and closed | three dates on one calendar, two inactive |
+| `members` | contributions | a dimension of four times the rows of the facts, 3 % of the keys missing from it |
+| `staff` | hours worked | a parent-child table with its path and levels |
+| `zones` | sales by zone | many to many with the people who cover the zones |
+| `claims` | insurance claims | a policy in six missing from its table, a provider in ten blank |
+| `calls` | telephone calls | cells filtered by their calls (both directions), cells under areas |
+| `meters` | half-hourly readings, an index that only grows | a second small fact, the weather of each day |
+
+**The queries** (`engine_unseen/asks.rs`): 26 for each model, of 42 kinds, written as the DAX a visual sends
+(filter tables, one `SUMMARIZECOLUMNS`, the first 502 rows in order): totals, groupings by one to four
+columns, a matrix with its totals, list, range and text slicers, all but some values, not blank, a top 10 filter, a
+filter on a measure, tables by a column of many values, ranks, year to date, last year, rolling and running
+totals, the last value of a month, distinct counts, ratios, shares, `SUMX` with `RELATED`, `FILTER` and `IF`,
+averages per member, medians, percentiles, deviations, detail rows, `USERELATIONSHIP`, two facts in one
+visual, many-to-many and parent-child filters; then two tables by columns of many values, whatever the number of
+pairs they could make.
+
+**Seeds.** 1, 2 and 3 are the development seeds, with 274684, 330565, 660947, 811478, 905317, 118246, 701925 and 113828, looked at since (below): use them while working on the
+engine. A run that judges it draws a new one, which it prints (`run` and `answers` without `--seed`).
+
+**Answers first.** Only the engine's tests reach the general evaluator, so
+`preview_eval_unseen_tests.rs` draws the same models and queries on fewer rows, writes the CSV files, loads,
+saves and opens the model again, and compares every answer, cold, warm and on one thread. The general evaluator can
+share a fault with the storage engine, so the blank members and the sums through inactive relationships are compared
+with the rows of the files (G687). Two models run in
+the gate, the fourteen every night (`cargo xtask heavy`), the answers only.
+
+```text
+cargo xtask engine-bench unseen models --seed 1                 # what a seed draws
+cargo xtask engine-bench unseen answers [--seed S] [--rows 4000] [--release]
+cargo build --release -p bicraft-cli
+cargo xtask engine-bench unseen run --bin <target-dir>/release/bicraft-cli --work <dir> [--seed S]
+cargo xtask engine-bench unseen file --pbix FILE.pbix --name NAME --bin ... --work <dir>
+cargo xtask engine-bench unseen report --work <dir>
+```
+
+*Cold* and *warm* are those of [the regimes above](#regimes-and-harness), median of five (fewer once they took
+12 s together), without report aggregations; a query gets 30 s, its columns once loaded. `file` draws the
+queries over any PBIX file, beside a star of as many rows.
+
+**Results, seed 1** (2026-12-23, a cloud machine of 4 cores, Intel Xeon at 2.1 GHz, 15 GB, Linux, nothing else
+running; the release build of commit `10646c33`). Four threads, cold, the median query of each model, in
+nanoseconds for each row of facts read; *over 3 times* counts the queries past three times their like and
+2 ms, *stopped* those past 30 s:
+
+| Kind | 1 M: ns a row | On the star | Over 3 times | Stopped | 10 M: ns a row | On the star | Over 3 times | Stopped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ledger` | 4.1 | 3.0 | 2 of 26 | 0 | 1.9 | 1.2 | 3 of 24 | 0 |
+| `sensors` | 13.1 | 3.8 | 12 of 26 | 0 | 5.9 | 1.5 | 11 of 24 | 1 |
+| `events` | 14.2 | 3.4 | 9 of 26 | 1 | 6.4 | 1.6 | 11 of 24 | 1 |
+| `stock` | 4.3 | 3.1 | 3 of 26 | 0 | 1.5 | 1.2 | 2 of 26 | 0 |
+| `survey` | 6.6 | 3.7 | 10 of 26 | 0 | 4.3 | 1.9 | 11 of 26 | 3 |
+| `wide` | 8.0 | 3.0 | 7 of 26 | 1 | – | – | – | – |
+| `orders` | 8.4 | 2.5 | 7 of 26 | 1 | 2.8 | 1.3 | 6 of 26 | 1 |
+| `tasks` | 2.6 | 2.2 | 3 of 26 | 0 | 1.3 | 1.2 | 2 of 24 | 0 |
+| `members` | 19.7 | 3.5 | 14 of 26 | 0 | 9.7 | 1.5 | 11 of 24 | 0 |
+| `staff` | 4.9 | 4.1 | 2 of 26 | 0 | 1.8 | 1.6 | 2 of 26 | 2 |
+| `zones` | 21.9 | 3.3 | 11 of 26 | 0 | 12.2 | 1.3 | 12 of 26 | 0 |
+| `claims` | 10.0 | 4.5 | 8 of 26 | 1 | 4.6 | 1.6 | 9 of 24 | 1 |
+| `calls` | 14.6 | 3.8 | 11 of 26 | 0 | 3.8 | 1.5 | 7 of 26 | 0 |
+| `meters` | 3.5 | 3.0 | 1 of 26 | 0 | 1.4 | 1.4 | 1 of 26 | 0 |
+
+`wide` is not at 10 M rows: at 2.5 M rows (500 M cells) its load passes the machine's 15 GB. At 10 M rows the
+tables by columns of many values ran on seven of the models.
+
+- **No answer is wrong.** Every one is the same cold, warm, on one thread and on four. Against the general
+  evaluator: 4,368 comparisons at 2,000 rows (seeds 1, 268551, 417093, 903377) and 1,935 at 100,000 rows (268551,
+  640218), where it gave up on 83 queries past 20 s each. One difference is kept, as
+  [G285](gaps-open.md#g285-every-fast-path-gives-the-general-evaluators-answer-2026-12-23) keeps it: two sums of doubles
+  equal but for their last digit may swap places in a ranking.
+- **The usual query costs more than on the star, and not much more.** At 1 M rows the median query costs 1.5 times its
+  like with seed 1 and 2.1 times with a seed drawn to judge (274684, below); 1.3 times at 10 M rows (seed 1). A
+  fifth to a third are faster than theirs. On one thread, 1.4, 1.9 and 1.2 times.
+- **The slow end is far behind.** One query in ten costs over 12 times its like at 1 M rows (26 times with seed
+  274684) and 21 times at 10 M. At 10 M rows 88 of 326 queries cost over 3 times their like, 9 were stopped at 30 s
+  and one was refused. The causes were found by changing one property of the data at a time.
+- **The star has the same holes.** Its 22 queries do not ask for them. `SUMX(Ventes, IF(Ventes[Montant] > 1000,
+  Ventes[Quantite], 0))` by product takes 19.6 s there at 1 M rows, and the app shows an error in its place.
+
+**One property at a time** (one table of 1 M rows made for this, 4 threads, cold, median of three):
+
+| Query | On the fast path | Off it |
+|---|---:|---:|
+| Sum of a product of doubles by month: 250,000, 1 M, 10 M combinations of values | 705 ms, 138 ms | 25 ms |
+| The same product of exact numbers | | 2.1 ms |
+| Sum by 151,130 groups at 10 M rows: a Currency, then a double | 36 ms | stopped |
+| The double by 127,764 groups | | 279 ms |
+| Sum of a double by month: 5,000 distinct values, then 200,000 | 2.9 ms | 39 ms |
+| By seller: one seller for a zone, then two (many to many) | 1.7 ms | 23 ms |
+| `RANKX(ALLSELECTED(town))`: no blank town, then 30 % | 4.2 ms | 107 ms |
+| Text that contains "12": 3,000 texts, then 1 M | 4.3 ms | 516 ms |
+| Average per member: 100,000 members, then 1 M | 80 ms | 427 ms |
+| Whole-number product: total under 9 × 10^15, then past it | 42 ms | 761 ms |
+| By 600 × 12 values, then 600 × 3,000, first 502 rows | 4.4 ms | 200 ms |
+| By 150 × 100,000 values, then 600 × 100,000 (1 M pairs exist in both) | 522 ms | stopped |
+| Rolling 28 days and running total by day: Currency, then doubles, 5,000 distinct values | 13 and 80 ms | 14 and 80 ms |
+| The same two, 500 distinct values: Currency, then doubles | 15 and 81 ms | 44 and 481 ms |
+| `SUMX(FILTER(T, T[c] > k), …)` in 50 cells: `c` of 60,000 distinct values, then 70,000, then 1 M | 8.8 ms | 421 ms, 1.29 s |
+| `CALCULATE(SUM(…), T[c] > k)` by 48 months: `c` of 5,000 distinct values, then 60,000, then 1 M | 31 ms | 93 ms, 1.29 s |
+| 20,000 whole keys: following each other, then 7,001 apart (whole query; peak memory) | 5 ms, 29 MB | 369 ms, 640 MB |
+
+What each comes from, and the slowest queries, are in
+[G490](gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23).
+
+**The same results by question, seed 1**, 4 threads, cold: the median query of each kind, then the worst of those that
+lose over 2 ms. `report --over 0` lists every query, with the path it took:
+
+| Asks | 1 M: ns a row | On the star | Times | Worst | 10 M: ns a row | On the star | Times | Worst |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SUMX with RELATED | 336 | 1.8 | 186 | 186 | 150 | 0.8 | 198 | 198 |
+| members through both directions | 32.4 | 2.0 | 16.3 | 22.3 | 40.3 | 1.3 | 31.2 | 54.2 |
+| many to many | 28.9 | 2.5 | 15.8 | 25.6 | 21.7 | 1.1 | 21.4 | 30.0 |
+| SUMX of a product | 15.4 | 2.4 | 5.1 | 222 | 12.3 | 1.1 | 6.7 | 708 |
+| year to date | 12.6 | 4.6 | 2.7 | 14.5 | 2.8 | 0.9 | 2.5 | 9.6 |
+| by three columns | 21.2 | 5.0 | 2.7 | 11.8 | 5.4 | 1.8 | 2.6 | 10.3 |
+| list slicer | 7.3 | 2.4 | 2.6 | 37.6 | 3.2 | 1.3 | 3.3 | 94.0 |
+| table of columns of many values | 173 | 17.0 | 2.6 | 522 (stopped) | 31.1 | 4.7 | 4.7 | 500 (stopped) |
+| by one column | 5.9 | 2.2 | 2.3 | 9.3 | 2.2 | 1.5 | 1.8 | 18.9 |
+| ratio of two sums | 7.8 | 3.2 | 2.3 | 12.3 | 3.4 | 1.7 | 1.8 | 8.5 |
+| least, largest, average | 9.7 | 5.0 | 2.3 | 4.0 | 4.9 | 2.8 | 1.3 | 5.5 |
+| blanks counted | 2.8 | 1.5 | 2.3 | 7.2 | 1.0 | 0.9 | 1.7 | 39.0 |
+| average per member | 153 | 76.5 | 2.3 | 17.1 | 204 | 94.7 | 2.0 | 31.7 (stopped) |
+| rolling 28 days | 40.5 | 19.0 | 2.1 | 6.8 | 4.6 | 2.6 | 1.8 | 5.8 |
+| by two columns | 7.9 | 5.4 | 2.0 | 12.0 | 5.6 | 1.9 | 3.4 | 11.4 |
+| share of the total | 3.3 | 1.7 | 1.9 | 17.5 | 1.2 | 0.9 | 1.2 | 5.3 |
+| inactive relationship | 4.1 | 2.2 | 1.9 | – | 2.1 | 1.5 | 1.4 | 1.4 |
+| table by many values, largest first | 8.0 | 3.9 | 1.7 | 60.6 | 2.9 | 1.5 | 1.7 | 230 (stopped) |
+| text that contains | 2.9 | 2.3 | 1.6 | 1041 | 1.7 | 1.3 | 1.7 | 2140 |
+| not blank | 3.2 | 2.1 | 1.6 | 3.0 | 1.5 | 1.1 | 1.3 | 2.0 |
+| rank | 2.2 | 1.7 | 1.6 | 29.7 | 0.9 | 0.9 | 1.0 | 21.2 |
+| filter on a measure | 10.2 | 6.4 | 1.5 | 9.8 | 5.1 | 3.1 | 1.5 | 14.9 |
+| last value of the month | 5.2 | 3.7 | 1.5 | 10.4 | 1.7 | 1.3 | 1.2 | 4.4 |
+| top 10 filter | 4.3 | 3.5 | 1.4 | 12.7 | 1.1 | 0.9 | 1.1 | 9.3 |
+| detail rows | 0.6 | 0.3 | 1.4 | – | 0.1 | 0.0 | 1.2 | 1.6 |
+| distinct count by a column | 2.8 | 2.0 | 1.4 | 48.1 | 1.3 | 1.2 | 1.0 | 98.9 |
+| two slicers | 3.2 | 2.6 | 1.2 | 19.7 | 1.7 | 1.4 | 1.3 | 38.1 |
+| by four columns | 72.4 | 21.1 | 1.2 | 9.4 | 12.0 | 4.6 | 4.7 | 542 (stopped) |
+| matrix with its totals | 4.9 | 4.2 | 1.2 | 63.3 | 1.7 | 1.2 | 1.4 | 70.8 |
+| two facts | 2.5 | 2.6 | 1.2 | – | 0.8 | 1.3 | 0.6 | – |
+| last year | 3.7 | 3.2 | 1.2 | 4.2 | 0.8 | 1.0 | 1.0 | 4.4 |
+| distinct count | 0.3 | 0.4 | 1.1 | – | 0.0 | 0.0 | 1.0 | – |
+| standard deviation | 4.5 | 19.9 | 1.1 | 133 | 2.0 | 10.2 | 1.1 | 141 |
+| card: sum, average, rows | 1.8 | 1.4 | 1.1 | 10.9 | 0.6 | 0.7 | 0.8 | 3.2 |
+| all but some values | 3.7 | 2.6 | 1.1 | 18.0 | 1.7 | 1.3 | 1.3 | 25.1 |
+| under a parent | 7.4 | 7.2 | 1.0 | – | 2.4 | 5.5 | 0.4 | – |
+| SUMX of a FILTER | 4.5 | 146 | 1.0 | 28.8 | 2.4 | 42.4 | 1.0 | 56.5 |
+| distinct count by month | 1.9 | 2.3 | 0.9 | 3.7 | 1.2 | 1.3 | 1.2 | 3.7 |
+| range slicer | 2.2 | 2.3 | 0.9 | – | 1.2 | 1.5 | 0.8 | 1.4 |
+| median, percentile | 126 | 177 | 0.6 | 2.8 | 112 | 159 | 0.6 | 1.5 |
+| running total | 31.9 | 131 | 0.2 | 4.1 | 4.1 | 14.6 | 0.3 | 3.6 |
+| SUMX of an IF | 41.0 | 597 | 0.1 | 54.9 | 37.6 | 183 | 0.2 | 2.7 |
+
+**Open data, a last check.** Three public data sets, downloaded for this and not kept in the repository, each beside a
+star of as many rows (`file`, seed 1, 26 queries, 4 threads):
+
+| Data | Licence | Rows | Median, times the star | Over 3 times (and 2 ms) |
+|---|---|---:|---:|---|
+| Flights from New York in 2013 with their airlines, airports, planes and weather ([nycflights13](https://pypi.org/project/nycflights13/) 0.0.3), a calendar added | CC0 | 336,776 | 0.9 | none; a table by airport, day and hour is refused (cause 3) |
+| Cities of the world, from [GeoNames](https://www.geonames.org/) by [cities.json](https://www.npmjs.com/package/cities.json) 1.1.67 | CC BY 4.0 | 172,220 | 1.4 | 7: a `SUMX` of a `FILTER` over the coordinates, which are doubles, 0.84 s (361 times, cause 1); averages per name, 0.81 s (cause 5). Also stopped: one table by columns of many values, as its like on the star (cause 3) |
+| Bird strikes of the U.S. Federal Aviation Administration, in [vega-datasets](https://www.npmjs.com/package/vega-datasets) 3.3.1 | U.S. government work, public domain | 10,000 | 0.8 | none |
+
+**A seed drawn to judge: 274684**, 1 M rows, the same machine and build, run once, after the causes had been listed
+from seed 1:
+
+| Threads | Median, times the star | One in four over | One in ten over | Over 3 times (and 2 ms) | Stopped | Refused |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 2.1 | 6.1 | 26 | 138 of 364 | 6 | 3 |
+| 1 | 1.9 | 4.2 | 18 | 117 of 364 | 6 | 3 |
+
+It is worse than seed 1: one seed alone says little. Its slowest queries are causes 1, 3, 10 and 14 of the gap again
+(12.5 s for a `SUMX` of a product, 4.9 s for a table by columns of many values), and one that seed 1 had not brought
+out: a filter on a fact column of many distinct values, done again for each cell (cause 4). Having been looked at, this
+seed no longer judges anything: the next run draws another.
+
+**Before and after the speed lots, seed 330565** (2026-12-24, 1 M rows; a cloud machine of 4 cores, Intel Xeon at
+2.3 GHz, 15 GB, Linux, nothing else running). Release builds of commits `8af379790`, before the four speed lots, and
+`8f2c214f0`, after them, timed by the same `xtask`, in turns model by model, the first one alternating. Both read
+the same file for each model: written once from the seed (one SHA-256 of its CSV files), loaded by the first build.
+
+Before the timings, the answers of the second build against the general evaluator: 1,080 comparisons at 4,000 rows and
+969 at 100,000, none wrong; it gave no answer in time, or refused, 4 and 41 queries.
+
+| 364 queries, cold | 4 threads: before | After | 1 thread: before | After |
+|---|---:|---:|---:|---:|
+| Median, times the like on the star | 1.83 | 1.72 | 1.72 | 1.64 |
+| One in ten over, times the like | 24 | 16 | 18 | 15 |
+| Over 3 times (and 2 ms) | 109 | 97 | 102 | 98 |
+| Median, ms | 4.7 | 4.6 | 8.8 | 7.7 |
+| One in ten over, ms | 169 | 81 | 186 | 121 |
+| Slowest, ms | stopped | 1,566 | stopped | 2,721 |
+| Stopped at 30 s | 6 | 0 | 6 | 0 |
+| Refused | 7 | 2 | 7 | 2 |
+
+Each build is set beside its own times on the star, which gained too. Of the 357 queries that both builds
+answered or were stopped at, on 4 threads: the median gain is ×1.07 (×1.38 for the 138 that took over 10 ms, ×2.6 for
+the 51 over 100 ms), 130 are faster by more than 20 %, **none is slower** by more than 20 % and 10 ms. On one thread:
+×1.06, 115 faster, none slower. The runs suspected at first, 3 on 4 threads, 8 on one and 9 likes, were timed again
+three times in turns, and none was slower each time. Two averages per member of the star lose less than that, each
+time: by month 99 → 116 ms, by subcategory 101 → 113 ms.
+
+| Kind | Times the star | Over 3 times | Cold median, ms | Cold, one in ten over, ms | Stopped or refused | Median gain | Peak, MB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ledger` | 1.3 → 1.3 | 2 → 2 | 2.2 → 2.1 | 19.3 → 13.9 | 1 → 1 | ×1.05 | 295 → 270 |
+| `sensors` | 1.8 → 1.8 | 10 → 8 | 6.4 → 3.8 | 42.1 → 27.3 | 0 → 0 | ×1.09 | 254 → 211 |
+| `events` | 2.2 → 2.0 | 8 → 6 | 4.7 → 6.1 | 386 → 165 | 1 → 0 | ×1.02 | 1,022 → 702 |
+| `stock` | 1.4 → 1.3 | 3 → 1 | 1.4 → 1.5 | 592 → 20.7 | 1 → 0 | ×1.04 | 1,368 → 173 |
+| `survey` | 8.6 → 5.2 | 14 → 15 | 79.3 → 47.7 | 1,162 → 652 | 2 → 1 | ×1.55 | 896 → 883 |
+| `wide` | 1.6 → 1.8 | 7 → 6 | 5.0 → 5.6 | 246 → 217 | 2 → 0 | ×1.06 | 3,287 → 1,927 |
+| `orders` | 2.7 → 1.7 | 11 → 8 | 12.7 → 7.1 | 491 → 76.1 | 0 → 0 | ×1.31 | 1,188 → 699 |
+| `tasks` | 1.1 → 1.1 | 1 → 1 | 2.2 → 2.2 | 91.6 → 26.2 | 0 → 0 | ×1.04 | 142 → 80 |
+| `members` | 2.8 → 2.7 | 8 → 8 | 2.3 → 1.7 | 332 → 37.5 | 2 → 0 | ×1.19 | 3,994 → 534 |
+| `staff` | 1.7 → 1.5 | 6 → 5 | 2.6 → 2.9 | 169 → 78.7 | 1 → 0 | ×1.07 | 2,425 → 366 |
+| `zones` | 4.0 → 3.1 | 13 → 13 | 5.7 → 5.5 | 131 → 94.9 | 0 → 0 | ×1.02 | 183 → 185 |
+| `claims` | 1.2 → 1.2 | 8 → 7 | 4.9 → 4.8 | 45.2 → 153 | 2 → 0 | ×1.11 | 1,509 → 1,564 |
+| `calls` | 2.7 → 2.5 | 12 → 12 | 12.6 → 9.3 | 58.6 → 43.5 | 0 → 0 | ×1.05 | 241 → 162 |
+| `meters` | 1.9 → 1.7 | 6 → 5 | 6.9 → 6.0 | 157 → 74.0 | 1 → 0 | ×1.06 | 505 → 271 |
+
+4 threads, 26 queries a model; a query stopped counts for its 30 s, a refused one for none, which is why `claims`, where two
+refused queries now take 0.15 and 0.30 s, looks slower at its slow end. What each cause of the list became is in
+[G490](gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23).
+
+**A second new seed, 660947**, the same day, machine, builds and method. Thirteen models: **`orders` could not be
+loaded by either build**, killed past 13 GB while saving a file made of 80 MB of CSV
+([G652](gaps-open.md#g652-a-pbix-over-whole-number-keys-far-apart-is-refused-or-takes-all-the-memory-2026-12-24)).
+Answers of the second build against the general evaluator, the fourteen models: 1,080 comparisons at 4,000 rows and 978
+at 100,000, none wrong; 4 and 38 queries without an answer from it.
+
+| 338 queries, cold | 4 threads: before | After | 1 thread: before | After |
+|---|---:|---:|---:|---:|
+| Median, times the like on the star | 1.64 | 1.48 | 1.69 | 1.45 |
+| One in ten over, times the like | 25 | 18 | 24 | 20 |
+| Over 3 times (and 2 ms) | 108 | 86 | 101 | 90 |
+| Median, ms | 5.3 | 4.0 | 8.8 | 7.4 |
+| One in ten over, ms | 242 | 120 | 323 | 146 |
+| Slowest, ms | stopped | 5,809 | stopped | 9,784 |
+| Stopped at 30 s | 6 | 0 | 6 | 0 |
+| Refused | 3 | 0 | 3 | 0 |
+
+Of 335 queries, on 4 threads: median gain ×1.12 (×1.32 for the 123 over 10 ms, ×3.3 for the 47 over 100 ms), 143 faster by
+more than 20 %, none slower by more than 20 % and 10 ms. On one thread ×1.06, 133 faster, none slower: 11 suspected at
+first and 2 likes, and one like on 4 threads, were timed again in three turns, and none was slower each time.
+
+| Kind | Times the star | Over 3 times | Cold median, ms | Cold, one in ten over, ms | Stopped or refused | Median gain | Peak, MB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ledger` | 2.3 → 2.5 | 12 → 10 | 19.1 → 13.6 | 112 → 74.7 | 0 → 0 | ×1.07 | 259 → 242 |
+| `sensors` | 1.2 → 1.3 | 7 → 4 | 6.1 → 5.1 | 72.1 → 22.0 | 0 → 0 | ×1.22 | 200 → 176 |
+| `events` | 3.1 → 2.0 | 13 → 11 | 9.3 → 8.6 | 211 → 134 | 2 → 0 | ×1.15 | 287 → 372 |
+| `stock` | 1.0 → 1.1 | 1 → 1 | 1.8 → 1.7 | 11.2 → 10.9 | 0 → 0 | ×1.06 | 105 → 97 |
+| `survey` | 14.9 → 11.8 | 15 → 14 | 45.7 → 49.6 | 10,259 → 4,491 | 2 → 0 | ×1.45 | 2,863 → 1,260 |
+| `wide` | 1.3 → 1.5 | 5 → 4 | 4.0 → 4.0 | 557 → 221 | 2 → 0 | ×1.01 | 4,337 → 2,975 |
+| `tasks` | 1.4 → 1.1 | 2 → 3 | 2.2 → 2.1 | 12.9 → 9.9 | 0 → 0 | ×1.06 | 263 → 106 |
+| `members` | 3.3 → 2.9 | 12 → 11 | 5.2 → 3.2 | 242 → 137 | 1 → 0 | ×1.21 | 3,709 → 1,277 |
+| `staff` | 2.4 → 1.4 | 7 → 5 | 5.4 → 4.6 | 4,085 → 115 | 2 → 0 | ×1.22 | 2,459 → 231 |
+| `zones` | 1.2 → 1.3 | 8 → 8 | 3.2 → 3.3 | 136 → 90.8 | 0 → 0 | ×0.98 | 233 → 210 |
+| `claims` | 1.6 → 1.2 | 10 → 4 | 7.1 → 5.6 | 1,208 → 114 | 0 → 0 | ×1.19 | 1,576 → 326 |
+| `calls` | 1.6 → 1.5 | 11 → 5 | 6.1 → 3.5 | 179 → 57.6 | 0 → 0 | ×1.07 | 2,675 → 676 |
+| `meters` | 1.7 → 1.4 | 5 → 6 | 3.7 → 2.4 | 39.6 → 31.5 | 0 → 0 | ×1.27 | 402 → 464 |
+
+**The answers of the two builds**, both seeds, 702 queries and their likes: the same, but for the last digits of
+sums of doubles (5·10⁻¹³ of the value at most) in two queries of the models, `stock 07` of 330565 and `staff 24` of 660947, and seven
+of the star. The general evaluator, asked over the same 1 M rows, gives the second build's values to the last bit each
+time. One shows in a report without a format: `SUMX(Ventes, IF(Ventes[Quantite] > 5, Ventes[Montant], 0))` for December 2024
+was 15061709.46 and is 15061709.45999992 ([G493](history/gaps-done.md#g493-the-last-bit-of-a-sum-of-doubles-depends-on-the-way-it-is-added-2026-12-24-closed-2026-12-24)).
+
+**Queries the list of causes was made from**, asked again of each build, three turns, 1 M rows, 4 threads, cold, ms:
+
+| Query | Before | After |
+|---|---:|---:|
+| Star, `SUMX` of an `IF` on the amount, by product (cause 1) | 14,223–15,646 | 24–26 |
+| The same by month (cause 1) | 1,253–1,324 | 22–25 |
+| Star, `SUMX` of a `FILTER` on the amount, by product (cause 4) | 3,571–3,750 | 6.3–7.1 |
+| Star, `CALCULATE` with a condition on the amount, by month (cause 4) | 216–225 | 4.9–5.1 |
+| `members` of 330565: names that contain "12", of 1 M (cause 6) | 1,585–2,143 | 1,104–1,954 |
+| Star, `PERCENTILE.INC` by month (cause 9) | 151–185 | 174–180 |
+| `members` of 330565: the first 502 names (cause 10) | 433–471 | 381–406 |
+| `members` of 330565: `RANKX(ALLSELECTED(town))`, one town blank (cause 12) | 347–394 | 24–33 |
+| Star, a running total by day (cause 13) | 97–115 | 65–69 |
+
+Not run: 10 M rows (seed 811478, below), `orders` of 660947, report aggregations, the canvas. Having been looked at,
+these two seeds judge nothing any more.
+
+**Seed 811478, 10 M rows, before and after the speed lots** (2026-12-24): a seed drawn for this run, the same files given
+to both builds (commits `8af37979` and `8f2c214f`, release), 4 threads, cold; before → after. A cloud machine of 4 cores
+(Intel Xeon at 2.1 GHz, 15 GB, Linux), nothing else running, the build that goes first alternating by model:
+
+| Model | Median, times the star | One in ten over | Median, ms | One in ten over, ms | Stopped or refused | Median gain | Faster by over 20 % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ledger` | 2.2 → 2.5 | 5.5 → 5.5 | 22.4 → 25.0 | 192 → 109 | 0 → 0 | ×0.95 | 6 of 26 |
+| `sensors` | 1.9 → 1.9 | 1469.2 → 7.4 | 26.0 → 20.7 | 30,001 → 178 | 3 → 0 | ×1.07 | 7 of 23 |
+| `events` | 2.2 → 3.1 | 12.2 → 13.6 | 38.3 → 41.6 | 1,696 → 1,063 | 2 → 0 | ×0.88 | 4 of 24 |
+| `stock` | 1.1 → 1.0 | 3.0 → 2.2 | 7.3 → 6.8 | 17.8 → 30.1 | 2 → 0 | ×1.04 | 4 of 24 |
+| `survey` | 2.1 → 1.6 | 66.5 → 45.6 | 48.8 → 40.0 | 893 → 696 | 1 → 0 | ×1.03 | 8 of 25 |
+| `orders` | 1.2 → 1.6 | 2.9 → 6.7 | 10.3 → 13.4 | 7,281 → 245 | 2 → 0 | ×0.78 | 3 of 24 |
+| `tasks` | 1.4 → 1.2 | 3.5 → 3.0 | 13.5 → 12.4 | 298 → 81.0 | 0 → 0 | ×0.97 | 5 of 26 |
+| `members` | 3.0 → 12.6 | 37.5 → 75.3 | 9.6 → 64.3 | 644 → 411 | 1 → 0 | ×0.96 | 7 of 25 |
+| `staff` | 1.6 → 1.4 | 42.5 → 8.5 | 15.9 → 15.8 | 6,712 → 329 | 2 → 0 | ×1.05 | 6 of 24 |
+| `zones` | 1.4 → 1.3 | 20.6 → 15.7 | 12.9 → 11.9 | 158 → 137 | 0 → 0 | ×1.06 | 3 of 26 |
+| `claims` | 0.9 → 1.0 | 5.7 → 4.6 | 9.9 → 13.0 | 314 → 1,190 | 2 → 0 | ×0.99 | 5 of 24 |
+| `calls` | 2.2 → 2.8 | 8.9 → 9.7 | 35.0 → 32.7 | 613 → 331 | 0 → 0 | ×1.02 | 3 of 26 |
+| `meters` | 1.8 → 1.7 | 1323.6 → 317.5 | 12.0 → 11.0 | 459 → 449 | 0 → 0 | ×1.03 | 9 of 26 |
+| All 338 queries | 1.5 → 1.6 | 20.6 → 15.9 | 17.1 → 17.8 | 526 → 329 | 15 → 0 | ×1.01 | 70 of 323 |
+
+The first four columns count every query that gave a time, a stopped one at its 30 s: a query refused before and answered
+now is in the second figure only. *Median gain* and *faster* are over the 323 queries both builds answer. A model's
+file is written with random ids, so no two loads give the same bytes: each model was loaded once, by the newer build, and
+both builds opened that file, checked by its SHA-256; how each build loads is not compared. `wide` did not run: 10 M rows
+of 201 columns are 21 GB of CSV, and the save was refused for lack of memory (9,967 MB held, 4,580 MB more needed, a limit
+of 10,256 MB on this machine).
+
+- **Answers.** At 4,000 rows the newer build gives the general evaluator's answer to all 1,092 comparisons; at 100,000
+  rows to 1,023, the evaluator giving up on 23 queries past 20 s. At 10 M rows the two builds give the same answers but
+  for sums of doubles in three questions, apart by 6.5 × 10⁻¹⁴ of the value at most: `calls 07`, and `SUMX` of an `IF`
+  by store and by subcategory on the star. For all three the general evaluator, run on the same files, gives the
+  newer build's values to the last bit (`calls 07`, one band: 2637188.053161 before, 2637188.0531609436 after and by the
+  evaluator).
+- **What no longer stops.** 9 queries were stopped at 30 s and 6 refused; all 15 answer now, in 21 ms to 2.9 s. 14 are
+  tables by columns of many values.
+- **The usual query is no faster.** Over the 323 queries: median gain ×1.01, geometric mean ×1.03, 70 faster by over
+  20 %; median 15.9 → 16.3 ms, one in ten over 314 → 213 ms, all together 95.1 → 33.4 s cold. Warm, the median goes from
+  0.43 to 0.88 ms.
+- **Slower.** 52 are slower by over 20 %, most by a few milliseconds: 15 of `orders`, 11 of `events`, 9 of `members`.
+  Eight models were run three more times, whole sessions, the builds in turns. Confirmed, by the medians of the three
+  runs, past 20 % and 10 ms:
+
+| Queries | Before, ms | After, ms | Cause |
+|---|---:|---:|---|
+| `members 18`, `19`, `21`, `23`, `24` | 2.9, 1.7, 0.3, 5.6, 0.2 | 63, 67, 64, 64, 61 | the memory count walks the texts read, below |
+| `events 13` to `18` | 31, 50, 36, 44, 17, 32 | 45, 66, 49, 60, 34, 45 | the same |
+| `events 22`, `23`, `24` | 6.2, 6.2, 11.6 | 21, 22, 27 | the same |
+| `ledger 24`, a distinct count by class | 12.3 | 23.4 | not looked for |
+| `claims 01`, an average per member | 1,045 | 1,326 | not looked for |
+| `calls 14`, a median and a percentile | 2,791 | 3,530 | not looked for |
+
+  Not confirmed: `orders 21`, `tasks 09`, `survey 16` (5 to 6 % slower over the three runs) and `members 16` (under 10 ms).
+- **The memory count.** A file large beside the memory limit is given a memory budget, and what the columns hold is then
+  counted at the end of each query. That count now adds up the length of every text written out (`cells_bytes`,
+  `preview_store_values.rs`), so once one query has written out a column of many texts, every later query pays for it,
+  warm ones too. Checked on `members` with 2.5 M members: a bare `COUNTROWS` takes 0.1 ms, and about 10 ms after `members 17` when
+  `BICRAFT_MEMORY_BUDGET` is set; without a budget, and with the older build either way, there is no such step.
+- **Peak memory** of a session, MB: `ledger` 742 → 467, `stock` 1,790 → 772, `tasks` 2,016 → 591, `orders` 1,962 → 727,
+  `staff` 2,009 → 785, `survey` 2,490 → 1,292, `meters` 2,545 → 1,759; `events` 2,264 → 2,583; the others within a
+  fifth.
+
+**Asked of the star, 10 M rows**, for causes the seed's own questions do not show at their worst; one process for each,
+cold, medians of three:
+
+| Query | Before | After |
+|---|---:|---:|
+| `SUMX(Ventes, IF(Ventes[Montant] > 1000, Ventes[Quantite], 0))` by product | 23.3 s | 233 ms |
+| the same by month | 2.72 s | 262 ms |
+| `SUMX(FILTER(Ventes, Ventes[Montant] > 1000), Ventes[Quantite])` by product | 18.7 s | 25 ms |
+| `CALCULATE([Qte], Ventes[Montant] > 1000)` by month | 265 ms | 19 ms |
+| the first 502 pairs of a store and a customer | refused | 1.46 s |
+| a whole-number product past 9 × 10^15 by month | 9.7 s | 7.8 s |
+| `PERCENTILE.INC` by month | 2.09 s | 2.03 s |
+| a running total by day | 122 ms | 81 ms |
+
+Which of the causes are gone: [G490](gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23). This seed has
+been looked at and no longer judges anything.
+
+### Groupings through many-to-many relationships (2026-12-24)
+
+Causes 8 and 16 of [G490](gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23): a grouping by a column
+that a row of the facts leads to several values of was one scan for each member; it is one scan
+([storage-engine.md](storage-engine.md#groupings-where-a-row-counts-for-several-members-preview_eval_fanrs-2026-12-24-g490)).
+Release builds before (`16481678`) and after the change, `engine-bench unseen` on a cloud machine of 4 cores (Intel Xeon at
+2.3 GHz, 15 GB, Linux, nothing else running), 4 threads, cold, median of five, one build after the other on the same files. Seeds 512207 and
+738451 were drawn for this lot; 330565 and 660947 are those of the gap.
+
+| Models (52 queries each line) | Rows | All queries, s | One in ten over, ms | At least twice as fast | By how much (median) |
+|---|---:|---:|---:|---:|---:|
+| `survey`, 512207 and 738451 | 1 M | 2.36 → 1.45 | 137 → 90 | 12 | ×4.1 |
+| `zones` | 1 M | 0.71 → 0.48 | 29 → 16 | 11 | ×6.4 |
+| `calls` | 1 M | 0.39 → 0.30 | 25 → 19 | 2 | ×15 |
+| `survey` | 10 M | 14.9 → 12.9 | 722 → 525 | 10 | ×4.2 |
+| `zones` | 10 M | 4.34 → 3.12 | 126 → 45 | 12 | ×6.8 |
+| `calls` | 10 M | 2.86 → 1.75 | 34 → 24 | 7 | ×2.7 |
+| `survey`, 330565 and 660947 (keys far apart) | 1 M | 32.1 → 1.67 | 2,610 → 65 | 23 | ×29 |
+| `zones` | 1 M | 1.75 → 1.33 | 79 → 49 | 10 | ×6.1 |
+| `calls` | 1 M | 1.31 → 1.27 | 31 → 24 | 2 | ×11 |
+
+Much of the gain on `survey` of the last two seeds is cause 15: the first query through the panels unpacks the codes of
+keys far apart, and the queries after it no longer make a table of their whole range.
+
+| Query, cold, ms | 1 M: before | After | 10 M: before | After |
+|---|---:|---:|---:|---:|
+| `survey 18` (738451), a ratio by panel and theme | 141 | 11 | 722 | 133 |
+| `survey 16` (738451), a sum by panel, all towns but two | 86 | 14 | 410 | 62 |
+| `survey 07` (512207), a matrix by age and panel with its totals | 138 | 41 | 809 | 224 |
+| `zones 07` (512207), by office, year, line and seller | 29 | 7 | 230 | 26 |
+| `zones 20` (738451), the sellers' ranks | 29 | 0.7 | 87 | 2.1 |
+| `calls 01` (512207), cells reached by their calls, by tariff | 39 | 3 | 552 | 14 |
+| `survey 13` (660947), by question, age and panel | 4,511 | 46 | – | – |
+| `survey 03` (660947), a ratio by panel | 5,207 | 13 | – | – |
+| `zones 26` (660947), by seller, month and line | 207 | 47 | – | – |
+| `survey 25` (330565), by respondent, panel and question | refused | 166 | – | – |
+
+- **The models without such a relationship** (`stock`, `claims`, `members`, the same seeds and sizes, 468 queries): the
+  median gain is ×0.98 to ×1.21, one run each. Of the 936 queries of the six models, three looked slower by more than 20 %
+  and 10 ms (`zones 02` and `claims 12` of 738451, `survey 26` of 512207, 10 M rows); asked again of the two
+  builds in three turns or more, none was.
+- **When one scan does not pay.** Bridges made for this, 1 M sales, a sum by panel: a million people in 10 panels of 20 drawn for each, nearly
+  all with a set of their own, 656 → 647 ms (the choice keeps a scan for each panel; one scan took about 800 in a slower build);
+  in 6 of 12, 269 → 58 ms; in 2 of 4, 61 → 34 ms. Finding out costs something: 200,000 such people with a sale each, by
+  panel and month, 94 → 119 ms.
+- **Warm.** `zones 07` at 10 M rows is asked again in 8.6 ms, 1.7 before: the first rows of a table list a column of the
+  facts at each run, where the whole table was kept.
+- **The answers** are the same but for the last digits of sums of doubles in eleven queries of `survey`: the same rows in
+  the same order, 1.7·10⁻¹⁴ of the value at most ([G493](history/gaps-done.md#g493-the-last-bit-of-a-sum-of-doubles-depends-on-the-way-it-is-added-2026-12-24-closed-2026-12-24)).
+
+### Percentiles, running totals and sums of doubles (2026-12-24)
+
+G490, causes 9, 13 and 14 ([rows per value](storage-engine.md#rows-per-value-cratesscansrccountsrs-preview_eval_foundrs-2026-12-24-g490),
+[running totals in one pass](storage-engine.md#running-totals-in-one-pass-preview_eval_sweeprs-2026-12-24-g490)). Two seeds
+nobody had looked at, 701925 and 113828, the first two drawn. Both builds, the merged tree the work starts from (`97f9aa32`) and
+this one, both with the release profile, open the same files, 4 threads, a cloud machine of 4 cores (15 GB, Linux), nothing
+else running, medians of five runs; the build that goes first alternates by model. The fourteen models of each seed at
+1 M rows; twelve models at 10 M: `stock`, `events`, `zones`, `ledger`, `meters`, `claims` of 701925, `sensors`,
+`claims`, `staff`, `tasks`, `orders`, `calls` of 113828. Before → after, ms, median and slowest of each kind:
+
+| Rows | Query | Queries | Cold, median | Cold, slowest | Warm, median | Median gain, cold |
+|---|---|---:|---:|---:|---:|---:|
+| 1 M | median and percentile | 18 | 112 → 5.9 | 3,475 → 53 | 0.4 → 0.4 | ×23 |
+| 1 M | running total by day | 15 | 233 → 7.7 | 1,090 → 30 | 150 → 2.4 | ×19 |
+| 1 M | standard deviation | 21 | 10.5 → 7.7 | 40 → 40 | 0.4 → 0.3 | ×1.2 |
+| 1 M | rolling 28 days | 18 | 24.6 → 27.8 | 87 → 55 | 1.7 → 1.5 | ×1.0 |
+| 10 M | median and percentile | 7 | 1,319 → 89 | 3,873 → 540 | 0.3 → 0.6 | ×12 |
+| 10 M | running total by day | 8 | 164 → 10.9 | 795 → 63 | 165 → 2.5 | ×8.7 |
+| 10 M | standard deviation | 10 | 82 → 72 | 513 → 391 | 0.5 → 0.3 | ×1.2 |
+| 10 M | rolling 28 days | 9 | 31 → 25 | 85 → 70 | 1.6 → 1.6 | ×1.1 |
+
+On the star, cold: median and percentile of the amount by year 299 → 31 ms at 1 M rows and 2,864 → 89 ms at 10 M; the
+running total by day 85 → 3.3 ms and 129 → 9.3 ms; `STDEV.P` of the amount by region 33 → 18 ms and 230 → 51 ms.
+
+- **Answers.** The 1,040 queries give the same text of an answer in both builds, to the last digit.
+- **The other queries**, 656 at 1 M rows and 278 at 10 M: median gain ×0.99 and ×1.00. Past 20 % and 10 ms, 8 were
+  slower and 16 faster at 1 M, 6 and 6 at 10 M. Seven of those slower, and five of a model that asks none of these questions
+  (`members` of 989633, 26 queries, 1 M rows), were asked again alone, by turns of processes: the least times of both builds are
+  within 12 % or 1 ms of each other. Their medians are not always (`members 08` 4 → 7 ms): the machine's own speed changes by
+  half from one minute to the next.
+- **Peak memory** of a session at 10 M rows: within 3 %, or less (`zones` 400 → 294 MB, `meters` 1,000 → 875).
+- **What stays slow.** A percentile or a deviation of 10 M different doubles, 0.2 to 0.5 s: `meters 20`, `claims 07`, `claims 11`,
+  `claims 14` (701925), `calls 08`.
+
+The two forms of the rows per value, alone (`counts_micro`, 4 threads, ms, lists against a histogram): 100,000 rows, 12 groups
+of 20,000 values 3.6 against 0.4; 1 M rows, 12 of 200,000 13 against 26; 10 M rows, 12 of 80,000 42 against 91, 1,000 of 200 38
+against 18.
+
+### Cards, sums of doubles and row expressions (2026-12-25)
+
+G772 ([sums of doubles](storage-engine.md#sums-of-doubles-cratesscansrcexactrs-realsrs-2026-12-24-g772)). Two seeds drawn after the build was finished,
+543839 and 807154, models `sensors`, `survey` and `meters` of `engine-bench unseen`, every question. The merged tree the work starts from (`fcb3a8b6`) and this one,
+both with the release profile, open the same files and take turns; a cloud machine of 4 cores (Xeon at 2.1 GHz, 16 GB, Linux), nothing else running, no
+answer kept, medians of five runs at 1 M rows and three at 10 M. Before → after, ms, median of the questions of a kind (and the slowest):
+
+| Question | 1 M, 4 threads | 1 M, 1 thread | 10 M, 4 threads | 10 M, 1 thread |
+|---|---:|---:|---:|---:|
+| card: sum, average, rows (4) | 12.6 → 2.4 (25.8 → 2.4) | 13.5 → 4.6 (24.3 → 6.0) | 49 → 8.7 (100 → 11) | 75 → 26 (159 → 43) |
+| standard deviation (4) | 5.1 → 4.0 (21.9 → 7.1) | 6.1 → 5.7 (45 → 13) | 19.6 → 17.4 (146 → 26) | 38 → 36 (406 → 81) |
+| `SUMX` of an `IF` (4) | 22.8 → 8.7 (33.8 → 11) | 55 → 18 (87 → 24) | 156 → 57 (276 → 76) | 410 → 145 (708 → 204) |
+| `SUMX` of a `FILTER` (4) | 15.2 → 6.5 (27.1 → 24.9) | 29 → 9.4 (54 → 49) | 38 → 30 (155 → 65) | 106 → 72 (358 → 211) |
+| `SUMX` of a product (7) | 13.8 → 7.1 (285 → 270) | 32 → 16 (412 → 422) | 101 → 53 (791 → 568) | 230 → 159 (1,996 → 1,160) |
+| ratio of two sums (4) | 15.2 → 5.8 (27.8 → 15.6) | 31 → 15 (46 → 22) | 79 → 28 (114 → 55) | 226 → 91 (354 → 124) |
+| rank (3) | 5.6 → 2.3 (6.7 → 6.4) | 11.4 → 4.8 (12.1 → 10.5) | 38 → 11 (42 → 19) | 159 → 41 (214 → 55) |
+| year to date (2) | 13.9 → 6.7 (19.8 → 6.8) | 31 → 9.8 (48 → 12) | 71 → 13 (136 → 19) | 64 → 27 (119 → 45) |
+
+The gain is that of the columns of nearly all different decimals: a card over one, 84 → 4.0 ms at 10 M rows on 4 threads. Over a few thousand values it
+is level.
+
+- **Answers.** The same in both builds, to the ninth digit; the last one can differ, since a sum is now rounded once.
+- **All 156 questions**: median gain ×1.04 to ×1.07; a quarter faster and more, 47 to 53 of them in each of the four settings; a fifth slower and more, one or two.
+  Those: four columns making some 200,000 groups, 10.4 → 13.1 and 141 → 178 ms at 1 M rows on 4 threads; a card
+  over a column of 6,790 values on one thread, 3.8 → 5.0 ms at 1 M rows and 38 → 43 at 10 M; a share of the total, 40 → 51 ms at 10 M on one thread.
+- **Peak memory** of a session: 22 % less to 24 % more (968 → 1,197 MB at worst): a column of nearly all different numbers keeps 8 bytes a row
+  once it has been added.
+- **What stays slow**: `SUMX` grouped by a table reached through a bridge between two dimensions (0.3 to 0.6 s), each cell of which is computed on its own.
 
 ### Margins and running totals (2026-12-22)
 
@@ -2131,6 +3525,21 @@ Same answers.
 | `FILTER(ALL(Calendrier), Calendrier[AnneeMois] <= 202100 + Produit[ProduitKey] / 2)`, an outer row | 1,000 products | 1.20 s (1.07–1.30) | 0.67 s (0.60–0.76) |
 | `FILTER(ALL(Calendrier[Date]), Calendrier[Date] <= DATE(2021, 1, 1) + Produit[ProduitKey])` | 1,000 products | 0.58 s (0.53–0.88) | 0.23 s (0.22–0.25) |
 
+### Running totals by `ISONORAFTER` (2026-12-23)
+
+G363 ([storage engine](storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
+`CALCULATE(SUM(F[Qty]), …)` by day over 2,000 days and fewer than 2,000 facts, so that the filter is nearly
+all the work. Linux, 4 cores, the test profile, nothing else running, medians of five runs in turns with
+`dax.clear_cache` before each. Same answers, but in the last row for the facts of no day: `>` and `<=` read
+their blank date as 0, a sort order puts it first. The last column evaluates the condition row by row.
+
+| Filter | `<=` | `ISONORAFTER` | Row by row |
+|---|---:|---:|---:|
+| `FILTER(ALL(D), …D[Key]…)` | 0.28 s | 0.35 s | 2.18 s |
+| the same over `ALL(D[Key])` | 0.34 s | 0.34 s | — |
+| the same over `ALLSELECTED(D[Key])` | 0.32 s | 0.34 s | — |
+| `FILTER(ALL(D), …)` by month, then by day down | 0.38 s | 0.35 s | 2.53 s |
+
 ### Filters over the fact table (2026-12-23)
 
 G239 ([storage engine](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)),
@@ -2235,6 +3644,82 @@ Level, as expected: a running total over `ALLSELECTED(Cal[Date])` (0.18 → 0.17
 evaluated for each product (0.43 → 0.36 s, ranges overlapping), `MIN` of a text of 1 M values by product
 without a filter (0.79 → 0.83 s: the column is ranked, once).
 
+### Conditions made of measures, functions by blocks and running distinct counts (2026-12-23)
+
+G239, G234, G235, G240 and G233
+([storage engine](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)):
+2 M sales, 200,000 customers in 2,000 cities, 1,000 products, 50 stores, 1,827 days, the price and
+the discount of a sale in doubles (synthetic); a cloud machine of 4 threads (Linux) with nothing
+else of ours running. Release builds of the branch before and after, without link-time optimisation,
+three rounds in turns, `dax.clear_cache` before each query; medians (lowest and highest). "Refused"
+is past a limit of 9 s, tried once. `[Amt]` is `SUM(Sales[Amount])`, `[Lines]` the count of sales,
+`[Buyers]` the distinct count of customers, `[Avgp]` amount over quantity, `[Ly]` last year's
+`[Amt]`. Where both give an answer it is the same.
+
+| Value | By | Before | After |
+|---|---|---:|---:|
+| `CALCULATE([Amt], FILTER(Sales, CALCULATE([Amt], ALLEXCEPT(Sales, Sales[Cust])) > 60000))` | month | refused | 0.28 s (0.26–0.32) |
+| `CALCULATE([Amt], FILTER(Sales, CALCULATE([Amt], ALLEXCEPT(Sales, Sales[Cust], Sales[Store])) > 3000))` | month | refused | 0.69 s (0.65–0.71) |
+| `CALCULATE([Amt], FILTER(Sales, VAR a = [Amt] RETURN a > 1000))` | month | refused | 0.15 s (0.15–0.17) |
+| `CALCULATE([Amt], FILTER(Sales, CALCULATE(SUMX(Sales, Sales[Qty] * Sales[Price])) > 1000))` | month | refused | 0.12 s (0.11–0.12) |
+| `CALCULATE([Amt], FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])))` | month | 0.64 s (0.62–0.71) | 0.03 s (0.03–0.04) |
+| `CALCULATE([Amt], FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])))` | day | refused | 0.03 s |
+| `VAR a = [Avgp] RETURN CALCULATE([Amt], FILTER(Sales, Sales[Amount] / Sales[Qty] > a))` | month | 2.75 s (2.57–2.79) | 0.06 s (0.05–0.06) |
+| `VAR a = [Ly] RETURN CALCULATE([Lines], FILTER(Sales, Sales[Amount] * 500 > a))` | day | refused | 0.05 s (0.04–0.06) |
+| `VAR a = [Avgp] RETURN COUNTROWS(FILTER(Sales, Sales[Amount] > 2 * a))` | day | 2.63 s (2.52–2.81) | 0.04 s (0.04–0.05) |
+| `VAR a = AVERAGE(Sales[Price]) RETURN SUMX(FILTER(Sales, Sales[Price] > a), Sales[Qty] * Sales[Price])` | month | 2.12 s (2.00–2.23) | 0.14 s (0.13–0.15) |
+| `CALCULATE([Amt], FILTER(Sales, Sales[Amount] * Sales[Qty] > MAX(Cal[Month]) * 100))` | month | 0.69 s (0.61–0.72) | 0.04 s |
+| `SUMX(Sales, MOD(Sales[Cust], Sales[Qty]) * Sales[Price])` | month | 1.82 s (1.80–1.85) | 0.07 s |
+| `SUMX(Sales, DATEDIFF(Sales[Date], Sales[Ship], DAY) * Sales[Amount])` | month | 1.61 s (1.54–1.69) | 0.07 s |
+| `SUMX(Sales, SQRT(Sales[Amount] * Sales[Qty]))` | month | 1.99 s (1.89–2.26) | 0.20 s (0.18–0.20) |
+| `SUMX(Sales, SQRT(Sales[Amount] * Sales[Qty]))` | product | refused | 0.07 s |
+| `SUMX(Sales, IF(SWITCH(TRUE(), Sales[Amount] * Sales[Qty] > 5000, "A", Sales[Price] > 100, "B", "C") = "A", Sales[Amount], 0))` | month | 2.88 s (2.68–3.24) | 0.15 s (0.14–0.15) |
+| `MAXX(Sales, Sales[Cust] & "-" & Sales[Prod])` | month | 2.41 s (2.35–2.93) | 0.55 s (0.51–0.58) |
+| `CALCULATE(SUMX(Sales, Sales[Qty] * Sales[Price] * (1 - Sales[Discount])), DATESYTD(Cal[Date]))` | month | 1.02 s (0.96–1.05) | 0.68 s (0.65–0.68) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], KEEPFILTERS(Sales[Qty] > 2)))` | year | 7.56 s (7.30–7.73) | 0.11 s (0.11–0.12) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], Sales[Qty] > 5 \|\| Sales[Discount] > 0.1))` | year | refused | 0.51 s (0.49–0.55) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], SAMEPERIODLASTYEAR(Cal[Date])))` | year | refused | 0.19 s (0.17–0.19) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], Sales[Store] IN {1, 2, 3}))` | – | 6.74 s (6.62–6.88) | 0.03 s (0.02–0.03) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], FILTER(Sales, Sales[Qty] > 2)))` | year | 8.04 s (7.58–8.29) | 0.06 s (0.05–0.06) |
+| `CALCULATE([Buyers], FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))` | day | 2.49 s (2.24–2.50) | 0.17 s (0.16–0.20) |
+| `CALCULATE(MEDIAN(Sales[Amount]), FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))` | day | refused | 0.22 s (0.18–0.22) |
+| `CALCULATE([Buyers], DATESYTD(Cal[Date]))` | day | 0.61 s (0.54–0.64) | 0.13 s (0.12–0.14) |
+| `COUNTROWS(SUMMARIZE(Sales, Sales[Cust], "x", SUM(Sales[Amount])))` | – | refused | 0.38 s (0.36–0.42) |
+| `COUNTROWS(SUMMARIZE(ADDCOLUMNS(Sales, "x", Sales[Qty] * 2), Sales[Cust], [x]))` | – | 4.98 s (4.68–5.00) | 1.59 s (1.58–1.72) |
+
+Over 10 M sales and 2 M customers, a limit of 30 s, before once, after three times:
+
+| Value | By | Before | After |
+|---|---|---:|---:|
+| `CALCULATE([Amt], FILTER(Sales, CALCULATE([Amt], ALLEXCEPT(Sales, Sales[Cust], Sales[Store])) > 3000))` | month | refused | refused |
+| `CALCULATE([Amt], FILTER(Sales, VAR a = [Amt] RETURN a > 1000))` | month | refused | 0.46 s (0.43–0.46) |
+| `CALCULATE([Amt], FILTER(Sales, CALCULATE(SUMX(Sales, Sales[Qty] * Sales[Price])) > 1000))` | month | refused | 0.47 s (0.45–0.50) |
+| `CALCULATE([Amt], FILTER(Sales, Sales[Amount] * Sales[Qty] > MAX(Cal[Month]) * 100))` | month | 2.40 s | 0.14 s (0.14–0.16) |
+| `SUMX(Sales, MOD(Sales[Cust], Sales[Qty]) * Sales[Price])` | month | 10.0 s | 0.36 s (0.35–0.37) |
+| `SUMX(Sales, DATEDIFF(Sales[Date], Sales[Ship], DAY) * Sales[Amount])` | month | 8.51 s | 0.32 s (0.32–0.33) |
+| `SUMX(Sales, SQRT(Sales[Amount] * Sales[Qty]))` | month | 7.23 s | 1.13 s (1.12–1.16) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], Sales[Qty] > 5 \|\| Sales[Discount] > 0.1))` | year | refused | 7.03 s (6.89–7.79) |
+| `SUMX(VALUES(Cust[Id]), CALCULATE([Amt], Sales[Store] IN {1, 2, 3}))` | – | refused | 0.20 s (0.20–0.21) |
+| `CALCULATE([Buyers], FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))` | day | 10.00 s | 0.83 s (0.82–0.87) |
+| `CALCULATE([Amt], FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])))` | month | 1.61 s | 0.11 s (0.11–0.12) |
+| `VAR a = [Avgp] RETURN CALCULATE([Amt], FILTER(Sales, Sales[Amount] / Sales[Qty] > a))` | month | 12.5 s | 0.23 s (0.21–0.27) |
+
+**Left as they are**, the gain being under two: a measure of the row beside a value of the cell
+(`FILTER(Sales, [Amt] > 5 * SELECTEDVALUE(Prod[Cost]))` by month: 0.74 s → 0.76 s), a filter that
+reads the customer (`FILTER(ALL(Sales[Qty]), Sales[Qty] > MOD(Cust[Id], 5))` for each: 1.32 s → 1.29
+s), a running `STDEV.P` by day (8.17 s → 7.14 s), running distinct counts of a column of 1,000
+values (0.10 s → 0.11 s), `MIN` of a text of 200,000 values by city (0.11 s → 0.10 s).
+
+The queries of a series share what `dax.clear_cache` keeps (relationship indexes, the columns read): asked
+first in a new process, a condition on a measure of the row takes 0.34 s instead of 0.15 s, and
+`KEEPFILTERS` for each customer 0.21 s instead of 0.11 s.
+
+Timed alone (five runs, twice in turns),
+`ADDCOLUMNS(SUMMARIZE(Sales, Sales[Cust], Cal[Year]), "x", [Amt])` is level (1.32 s for 865,245
+groups), and a shape already fast by another path takes 5 ms more:
+`SUMX(FILTER(Sales, Sales[Qty] > a), Sales[Amount])` by product, `a` the product's average quantity,
+0.012 s → 0.017 s.
+
 ### Filters, running totals and rankings (2026-12-23)
 
 The 22 queries on the machine of 4 threads (AMD Ryzen 3 3200U, Linux) with nothing else running:
@@ -2258,6 +3743,329 @@ in ms:
 - **On Windows** (the machine above, shared with other builds) the processor cycles of each query
   at 1 M rows on one thread, median of 102 runs: Q10 ×0.48, Q13 ×0.51, Q11 ×0.64, Q15 ×0.79, Q04
   ×0.89, Q09 ×0.90, the others ×0.91–1.02.
+
+### The slowest queries, and data unlike the bench's (2026-12-24)
+
+G31 and G234 ([storage engine](storage-engine.md#distinct-counts-cratesscansrcdistinctrs-2026-12-23)). The 22
+queries, the two variants (10 M sales each) and four synthetic data sets made to differ from the sales star,
+115 queries in all:
+
+- **orders**: 8 M lines in no order, every number a decimal, an article → family → sector snowflake, two
+  relationships to the dates, 2 % of the article keys missing from the articles and 1 % blank;
+- **ledger**: 6 M entries sorted by entity and date, text keys, document numbers of 19 digits, amounts of four
+  decimals over many orders of magnitude, a fifth of the cost centres blank;
+- **meters**: 5 M readings in one table of 26 columns, 300,000 devices, measured decimals and blanks;
+- **patients**: 7 M acts of 1.5 M patients whose keys have gaps and come in no order.
+
+Release builds before and after, in turns, `dax.clear_cache` before each run, medians of five, without
+aggregations; a shared cloud machine of 4 threads (Linux) whose speed changed by up to two between hours,
+nothing else of ours running. Every answer is the same. In ms:
+
+| Data | Query | 4 threads | 1 thread |
+|---|---|---:|---:|
+| star | distinct customers by region | 32.5 → 17.1 (×1.9) | 99 → 49 (×2.0) |
+| star | customers active in a year | 23.9 → 10.8 (×2.2) | 80 → 34 (×2.3) |
+| star | sales by region, two slicers | 21.3 → 15.6 (×1.4) | 85 → 62 (×1.4) |
+| 2 M customers | sales and distinct customers by country | 223 → 85 (×2.6) | 306 → 227 (×1.4) |
+| 2 M customers | sales by segment, a range of customer keys | 171 → 100 (×1.7) | 291 → 190 (×1.5) |
+| skewed | sales and distinct orders by customer, the 501 best | 528 → 301 (×1.8) | 926 → 454 (×2.0) |
+| orders | `SUMX(Lines, Lines[Qty] * RELATED(Item[Weight]))` by sector | 1,328 → 377 (×3.5) | 1,392 → 519 (×2.7) |
+| orders | distinct orders by article, the 501 best | 590 → 105 (×5.6) | 607 → 347 (×1.8) |
+| orders | one order, by colour | 274 → 78 (×3.5) | 260 → 127 (×2.0) |
+| orders | distinct orders and sales of one colour and month | 71 → 26 (×2.7) | 230 → 68 (×3.4) |
+| ledger | entries and distinct documents without a cost centre | 380 → 72 (×5.3) | 421 → 120 (×3.5) |
+| ledger | distinct documents and balance by account | 338 → 107 (×3.2) | 610 → 243 (×2.5) |
+| meters | distinct codes by batch, the 501 best | 282 → 49 (×5.8) | 284 → 116 (×2.5) |
+| meters | one device, by status | 6.5 → 3.2 (×2.0) | 11.9 → 4.2 (×2.9) |
+| patients | distinct patients by town, the 101 best | 270 → 40 (×6.8) | 508 → 85 (×6.0) |
+| patients | distinct patients of a year by blood group | 54 → 17 (×3.2) | 78 → 36 (×2.2) |
+| patients | a range of patient keys | 98 → 44 (×2.2) | 166 → 103 (×1.6) |
+
+- **What they shared**: tables with an entry per value of a large column made by one thread at each scan;
+  the distinct values of many groups sorted by one thread, or marked by one when the groups were few and
+  the values many; a test per row that the processor guesses wrong under a filter.
+- **The others are level.** Where five runs differed by more than 5 % either way, 12 to 30 runs in turns with a
+  second copy of the old build beside did not. Warm answers are level.
+- **Peak memory** of a query in a new process, 4 threads: from a fifth less to 6 % more
+  (`SUMX` by sector 366 → 295 MB, distinct customers by country 397 → 336, distinct documents by account 538 → 568).
+- **Still slow**: sales by customer for one city, with the customer's segment (0.7 s: a group for every customer and
+  segment), and what is refused past 5 s or 50 M combinations: a customer beside the customer's city and
+  segment without a filter, a sum of decimals by hundreds of thousands of groups, columns of an article and
+  of its sector together ([G31](gaps-open.md#g31-dax-evaluation-speed-on-large-models--fixed-for-the-bench-next-steps-open)).
+
+### Edges of the fast paths (2026-12-24)
+
+### What the speed lots made slower at 10 M rows (2026-12-24)
+
+Branch `claude/regressions-at-10m` (G490). On seed 811478 at 10 M rows the four speed lots gained at the slow end and lost
+on the usual query of four models. BIcraft's own times, release builds of `8af37979` (before the lots), of
+`lead-merge-1224b` at `c6eace50` (after them, with two gains given back since the first figures) and of this branch, on
+the same files; a cloud machine of 4 cores (Linux, 15 GB), nothing else running, the builds in turns query by query, five
+rounds (three for "after the lots" on `events` and `members`), 4 threads, the queries every build answers:
+
+| 10 M rows | Median cold, ms: before → after the lots → now | Median warm, ms | One in ten over, cold, ms |
+|---|---:|---:|---:|
+| `ledger` | 31.9 → 30.5 → 27.5 | 0.9 → 1.1 → 0.9 | 234 → 163 → 145 |
+| `orders` | 15.8 → 18.8 → 13.5 | 0.6 → 3.4 → 0.6 | 333 → 204 → 199 |
+| `events` | 37.8 → 43.8 → 33.4 | 1.8 → 17.0 → 0.8 | 910 → 792 → 216 |
+| `members` | 6.7 → 66.3 → 6.5 | 0.6 → 5.9 → 0.6 | 635 → 322 → 366 |
+
+No query of the four is slower than before the lots by more than 10 % and 3 ms, once those that seemed so were run again 9
+to 21 times. What was slow, each found in the query detail and checked by undoing the one change:
+
+- **Every request added up the texts in memory.** The memory budget asks what each column takes; the texts written out
+  of a column were added up one by one each time: 95 ms of every answer of `members`, warm ones too, once a query had read
+  its 10 M names, 15 ms on `events`, 2 to 5 on `orders`. This is the whole of the loss of the medians. The size is
+  now added up once.
+- **Short lists were made again.** A table of columns without a measure (`ledger 11`, `events 09`) read 10 M rows again
+  for its 700 combinations at each run: warm 1.7 → 12.7 ms, now 1.4. Lists were kept from 4,096 combinations on; now also
+  when they took 65,536 rows or more.
+- **Distinct counts by few groups** (`ledger 24`, bitmaps of 4 MB): 15.8 → 28.7 → 14.9 ms. Workers held bitmaps of their own up to 2 MiB whatever the rows. Timed at 1, 3 and 10 M rows, own bitmaps cost
+  less than parts up to half a byte a row (0.5 MB at 1 M rows, 5 MB at 10 M), so the limit follows the rows a filter
+  keeps, 5 MiB at most.
+- **Averages per member of the star** (1 M rows): month by customer makes 6.1 groups a row, which the lots number by the
+  combinations held: a scan of 43 ms instead of 23 and a search for each pair, where the memory goes from 430 to
+  190 MB. That stays; the members of each month, listed by a scan for each month, now come from one for all:
+
+| The star, average per customer | 1 M rows, ms | 10 M rows, ms |
+|---|---:|---:|
+| by month | 145 → 166 → 143 | 1,996 → 1,344 (before → now) |
+| by subcategory | 128 → 148 → 116 | 1,565 → 1,185 |
+| by store | 304 → 228 → 131 | 4,944 → 1,296 |
+| by region, per product | 16.1 → 11.8 → 4.8 | 94.8 → 18.4 |
+
+**On another seed** (641903, looked at now: it judges nothing any more): `members`, `claims`, `calls`, `survey` and `ledger` at
+1 M rows, `calls`, `ledger` and `claims` at 10 M, cold and warm, on 4 threads and on 1. Against the tree after the lots no
+query is slower. Against the build before them it showed two more losses:
+
+- **`TOPN` by texts** compared the texts of each pair of rows again: a matrix by long names with its totals (2,307 rows)
+  took 57 ms before, 60 after the lots, now 17; warm 57 → 12. Each text's sort key is made once.
+- **Left: numbers of many values, read again cold.** `SUMX(Answers, IF(Answers[Score] > 5, Answers[Weight], 0))` by theme takes
+  103 ms instead of 73 on one thread, 47 instead of 41 on four. `Weight` has 747,107 different values, which stay in the file
+  as it stores them since the lots (`docs/beyond-ram.md`) and are decoded after each `dax.clear_cache`, 20 to 30 ms on one
+  thread. It buys the memory they took. With a column of 11 values the two builds are level (5.7 and 5.9 ms).
+- **Left, its cause not looked for**: at 10 M rows on one thread, two queries of `calls` take 39 → 45 ms (last value of the
+  month) and 47 → 52 ms (largest first), 51 and 55 right after the lots; on four threads they are level.
+
+Answers: 1,059 comparisons with the general evaluator at 4,000 rows and 876 at 100,000 (seed 641903, the fourteen
+models), none wrong; 11 and 72 had no reference answer in the time allowed. Between the builds every answer timed is the same, but
+one sum of doubles in its last digits (6.5e-14, `calls 03`).
+
+### The speed lots on one tree (2026-12-24)
+
+Branch `claude/merge-speed-again`: `claude/merge-speed-lots`, `claude/fast-path-edges` and
+`claude/public-data-answers` merged on `lead-merge-1224b`. BIcraft's own times, Linux, 4 threads, 1 M rows, release,
+cold (`dax.clear_cache` before each), medians of two to five runs, the builds one after the other on a machine with
+nothing else running (but the two refusals of "Before", seen while it built). Data: the bench's sales star, and `claims`, `calls` and `members` of `engine-bench unseen`
+(seed 1), each with its 24 queries. Every build that answers gives the same rows, to 11 digits.
+
+| Query | Before | The best lot alone | Merged |
+|---|---|---|---|
+| Star: `SUMX(Ventes, IF([Montant] > 1000, [Quantite], 0))` by product | refused after 8 s | 23 ms | 23 ms |
+| Star: customers by product, the 501 largest | refused | 78 ms | 78 ms |
+| Star: combinations of customer and product counted by region | 467 ms | 28 ms | 10 ms |
+| Star: `MOD` of a product by month | 924 ms (`public-data-answers` alone) | 24 ms | 24 ms |
+| `claims`: `SUMX` of a `FILTER` | 329 ms | 18 ms | 18 ms |
+| `claims`: average per member | 1,081 ms | 125 ms | 134 ms |
+| `calls`: `SUMX` of a product past 2^53 by year | 341 ms | 163 ms | 116 ms |
+| `calls`: distinct count by month | 13 ms | 4.6 ms | 4.4 ms |
+| The 24 queries of `claims` / `calls` / `members`, in all | 1,699 / 1,049 / 1,175 ms | | 440 / 737 / 1,197 ms |
+
+- **Two gains the merge lost were given back**: the combinations counted (69 ms on the merged tree at first) and the
+  product (434 ms), where a list of nearly one combination a row had taken the place of the rows.
+- **Slower than before**: a sum of doubles by 1.3 M groups asked again after `dax.clear_cache` (`calls`, average per member:
+  76 → 128 ms; 107 and 109 ms the first time). One state a group is kept, where there was one a group and 65,536
+  rows, about 500 MB here: what lets larger groupings answer.
+- `members` is level: a text searched in 1 M names (0.9 s) is most of it. A filter table over two tables (`TREATAS`) is
+  refused as before.
+
+**Whole-number keys far apart, corrected (G652; 2026-12-24).** Three models of seed 660947 unlike one another and `orders`, 1 M
+rows, 4 threads, the builds before and after `claude/keys-far-apart` on a cloud machine of 4 cores and 16 GB. The 26
+queries of each, median cold time of a query added up (`stock` and `events`: median of three runs in turns, nine
+repetitions each):
+
+| Model, its keys | Before | After | File | Peak memory, MB |
+|---|---:|---:|---|---|
+| `survey`, far apart | 28.6 s | 1.3 s | 14.9 → 14.0 MB | 1,260 → 210 |
+| `stock`, dense | 187 ms (again: 177) | 193 ms | 6.7 MB, the same | 96 → 102 |
+| `events`, dense | 1,237 ms (again: 1,300) | 1,242 ms | 54.2 MB, the same | 401 → 412 |
+| `orders`, far apart | not loaded | loaded in 3 s | 33.5 MB | 454 |
+
+Every answer is the same before and after. On the dense models the median gain is ×0.99, twice; the build
+before measured against a copy of itself ("again") gives ×1.08 and ×0.96, so no difference is told from noise.
+
+## Groups, ranks and first rows (2026-12-25)
+
+G722 ([storage engine](storage-engine.md#first-rows-of-many-groups-preview_eval_topn_narrowrs-2026-12-24-g722)): the tree of
+`lead-merge-1224b` before and after branch `claude/twice-as-fast-groups`. BIcraft's own numbers, measured: release builds, a Linux
+cloud machine (4 virtual cores at 2.1 GHz, 16 GB) with nothing else running, no answer or scan kept, the two builds in turns.
+
+**Three models drawn from two seeds** (`events`, `orders`, `staff`; 374443 and 398142, drawn after the build measured), on 4
+threads and on 1: the time before divided by the time after, the median of the questions of a kind, the lowest and the highest.
+Medians of five runs at 1 M rows, of three at 10 M. Differences under 10 % are noise on this machine.
+
+| Question | 1 M rows | 10 M rows |
+|---|---:|---:|
+| table of columns of many values | ×2.38 (×0.89 to ×12.71) | ×1.84 (×0.88 to ×40.89) |
+| by four columns | ×1.43 (×1.17 to ×2.23) | ×1.03 (×0.93 to ×1.34) |
+| matrix with its totals | ×1.20 (×0.89 to ×1.51) | ×1.14 (×0.86 to ×1.60) |
+| by two columns | ×1.06 (×0.98 to ×1.26) | ×1.06 (×0.93 to ×1.35) |
+| by three columns | ×1.05 (×0.83 to ×1.50) | ×1.03 (×0.84 to ×1.27) |
+| by one column | ×1.02 (×0.96 to ×1.09) | ×1.04 (×0.97 to ×1.17) |
+| rank | ×1.03 (×1.00 to ×1.38) | ×1.02 (×0.73 to ×1.13) |
+| running total | ×1.02 (×0.94 to ×1.25) | ×1.03 (×1.01 to ×1.15) |
+| top 10 filter | ×1.02 (×0.94 to ×1.18) | ×1.03 (×0.95 to ×1.19) |
+| ratio of two sums | ×1.01 (×0.88 to ×1.07) | ×1.05 (×0.96 to ×1.32) |
+| table by many values, largest first | ×1.06 (×0.96 to ×1.23) | ×0.99 (×0.94 to ×1.09) |
+| filter on a measure | ×0.99 (×0.84 to ×1.05) | ×1.03 (×0.98 to ×1.23) |
+| rolling 28 days | ×0.99 (×0.93 to ×1.25) | ×1.00 (×0.95 to ×1.07) |
+| year to date | ×1.00 (×0.93 to ×1.02) | ×0.97 (×0.93 to ×1.11) |
+| share of the total | ×0.96 (×0.81 to ×1.10) | ×0.95 (×0.75 to ×1.08) |
+
+The first 502 rows of a table over a customer and a second column, 10 M rows, 4 threads: 1,884 → 102 ms, and 2,408 → 185 ms with
+other columns; a table over users, their country and their plan did not gain (698 → 699 ms). The other questions asked at
+1 M rows are level: medians from ×0.98 to ×1.00. A question slower by more than 10 % on 4 threads was not on one thread, nor the other
+way round.
+
+**The sales star**, in ms, medians of 40 runs at 1 M rows and 15 at 10 M:
+
+| Query | 1 M, 4 threads | 1 M, 1 thread | 10 M, 4 threads | 10 M, 1 thread |
+|---|---:|---:|---:|---:|
+| Q03 | 1.1 → 1.2 | 1.8 → 1.7 | 6.0 → 5.8 | 20 → 20 |
+| Q04 | 1.7 → 1.7 | 3.2 → 3.2 | 8.9 → 8.9 | 31 → 29 |
+| Q05 | 4.1 → 3.3 | 7.3 → 5.8 | 12 → 10 | 38 → 35 |
+| Q10 | 2.0 → 2.0 | 3.5 → 3.5 | 7.2 → 7.1 | 21 → 22 |
+| Q13 | 2.3 → 2.5 | 3.8 → 4.1 | 7.3 → 7.2 | 21 → 23 |
+| Q14 | 1.2 → 1.1 | 2.3 → 2.1 | 6.2 → 6.2 | 20 → 19 |
+| Q17 | 6.8 → 6.8 | 9.9 → 10 | 42 → 41 | 121 → 106 |
+| Q21 | 2.3 → 2.1 | 5.1 → 5.0 | 13 → 12 | 41 → 39 |
+
+Q05 (two joins, 2,000 groups) reads its keys through the loops that changed; the others are level.
+
+**What the machine allows.** A small program with the same loops and nothing else, best of 15: memory is read at 8.6 GB/s by one thread
+and 30 by four. For each row, a lookup and an addition take 0.99 ns when tables and sums are in the first cache, two lookups and an
+addition 1.50 ns; an addition at a random place takes 1.1 ns in 128 KB of sums, 4.3 in 8 MB, 9.7 in 64 MB. So 10 M rows summed by
+two keys cannot take less than 15 ms on one thread, before the columns are unpacked; the kernel alone takes 22.9 ms, unpacking included
+(28.7 before), and 6.3 ms on four threads (8.2 before). By three keys 52.5 → 33.1 ms on one thread, 14.1 → 10.1 on four; three
+columns by three keys 84 → 49 and 18.7 → 14.5. A sum by one key did not change.
+
+## Edges of the fast paths (2026-12-24)
+
+G31, G233 and G234 ([storage engine](storage-engine.md#edges-of-the-fast-paths-2026-12-23)): queries that
+differ by one thing, before and after branch `claude/fast-path-edges`. BIcraft's own numbers, measured: optimized
+builds without and with the change (`BICRAFT_REAL_LIMITS`, no link-time optimization), 4 threads, a Linux cloud machine with nothing else
+running, caches emptied before each run, medians of five (one run past 2 s), in ms. *Refused*: past the 50 million
+combinations or 30 s. 1 M sales, 100,000 customers in 2,000 cities, 2,000 products in 12 families, 300 stores, in
+three shapes: **5 years** of dates, **41 years**, and **mixed**: 41 years, 9,000 products, 5 % of blanks,
+keys missing from the dimensions, amounts in doubles and quantities in decimals.
+
+| Query | 5 years | 41 years | mixed |
+|---|---:|---:|---:|
+| a customer and the customer's city | refused → 26 | refused → 28 | refused → 26 |
+| a customer and a month | 283 → 112 | refused → 123 | refused → 147 |
+| a product and a date | 185 → 118 | refused → 116 | refused → 144 |
+| a customer and a product | refused → 131 | refused → 117 | refused → 141 |
+| the same, an average price | refused → 434 | refused → 436 | refused → 437 |
+| the same, one city of 2,000 | 4,979 → 6.4 | 4,478 → 6.5 | refused → 7.3 |
+| a customer, a date and a product | refused → 149 | refused → 138 | refused → 157 |
+| five columns, one day | refused → 24 | refused → 19.6 | refused → 22 |
+| a customer and a product, with the total | refused → 620 | refused → 661 | refused → 714 |
+| a sum of doubles by customer | 51 → 14.9 | 49 → 15.0 | 34 → 15.2 |
+| customers and products, no value | 1,096 → 170 | 970 → 161 | 954 → 179 |
+| orders, customers and dates, no value | 1,085 → 141 | 1,150 → 129 | 1,098 → 139 |
+| `ADDCOLUMNS(SUMMARIZE(…), "v", [Sum])`, first 501 | refused → 217 | refused → 234 | refused → 244 |
+| sums by family, product and date, by family | 9,051 → 170 | refused → 228 | refused → 173 |
+| `COUNTROWS(VALUES(Sales[CustomerKey]))` by month | 36 → 1.6 | 245 → 8.8 | 246 → 8.9 |
+| `COUNTROWS(SUMMARIZE(Sales, Customer[City]))` by month | 2,394 → 5.4 | 3,273 → 22 | 3,164 → 24 |
+| `CALCULATE([Sum], Sales[Amount] > 1000)` by 12 | 106 → 18.2 | 106 → 18.1 | 114 → 18.8 |
+| `CALCULATE([Sum], Sales[Status] = … || Sales[Channel] = …)` | 870 → 7.5 | 850 → 7.3 | 924 → 8.8 |
+| a running total by month | 25 → 6.2 | 601 → 150 | 4,608 → 156 |
+| a running total by day | 91 → 78 | 22,488 → 4,443 | refused → 4,617 |
+| a running total of doubles by month | 140 → 12.7 | 6,195 → 156 | 5,644 → 161 |
+| year to date by day | 54 → 55 | 7,716 → 1,472 | refused → 1,489 |
+| year to date of doubles by month | 5.8 → 5.9 | 2,780 → 84 | 2,257 → 82 |
+| last year's buyers by month | 9.5 → 8.0 | 330 → 86 | 339 → 82 |
+| `SUMX(Sales, Sales[Qty] * Sales[Price])`, doubles, by 12 | 525 → 35 | 547 → 35 | 552 → 35 |
+| the same by customer | refused → 61 | refused → 62 | refused → 67 |
+| `SUMX(Sales, IF(Sales[Status] = …, Sales[Amount], 0))` | 436 → 36 | 403 → 37 | 412 → 38 |
+| `SUMX(FILTER(Sales, … && …), …)` by 12 | 87 → 2.8 | 86 → 2.8 | 105 → 26 |
+| `SUMX(Sales, ROUND(…, 2))` by 12 | 542 → 44 | 572 → 44 | 566 → 45 |
+| a margin by customer and product | refused → 481 | refused → 493 | refused → 425 |
+| `COUNTROWS(FILTER(Sales, Sales[Amount] > 1000))` by month | 158 → 23 | 919 → 24 | 878 → 18.9 |
+
+- **All of them.** 166 queries on each shape. Refused: 14, 19 and 29 before, 1 after (a filter over columns of two
+  tables). Over the queries both builds answer, geometric means: 1.7, 1.8 and 2.2 times as fast cold, 1.2 to 1.3 warm.
+- **Slower.** A query repeated without emptying the caches: customers with their city and no value, 7 → 13 ms
+  (the whole table was kept, 45 ms the first time, 17 now); a running total over `ALLSELECTED` of 41 years,
+  82 → 147 ms (578 → 151 the first time). Products ranked in each of 41 years, 57 → 66 ms, by the same requests
+  and code. A condition compared with a value of each of 494 cells: 6.5 → 7.0 s alone, 4.4 → 6.9 s after
+  other queries, which used to unpack its column. The others that read slower were run again by turns, three to five
+  processes of each build: within 7 %, 1 ms at most.
+- **Unseen models.** `cargo xtask engine-bench unseen` (seed 777123, 1 M rows, 24 queries on each of 13 models
+  as different from the star as the seed draws them; the build of the fourteenth, `orders`, ran out of 14 GB of memory
+  without the change too): 310 of the 312 answers are the same, one that was refused after 20 s answers in 3.4 s, and
+  one sum of doubles, now added row after row, differs by 8 × 10^-15. Geometric means: 1.15 times as fast cold, 1.09
+  warm; the largest gains 708 → 17 ms, 1,007 → 36 and 10,241 → 1,081. Slower by more than 5 % and 1 ms: two,
+  10.3 → 12.9 and 31.5 → 34.7 ms, not run again. With 4,000 rows and four seeds, all fourteen models: 1,336 of 1,344
+  answers the same, the other eight sums of doubles added row after row.
+- **The bench's own queries** at 4 M rows, five processes of each build by turns: the 22 are level (geometric mean 1.02
+  cold and warm, none slower by over 5 %), the 15 edge cases 1.2 times as fast, the 14 over 800,000 customers 1.08 (one
+  read 24.3 → 26.8 ms).
+
+### Conditions on texts, first rows, large dimensions (2026-12-24)
+
+Causes 6, 10 and 19 of [G490](gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23), before (the tree
+`lead-merge-1224b`) and after, on a cloud machine of 4 cores and 16 GB, Linux, 4 threads. Both are release builds without
+link-time optimisation. *Cold* empties the kept results before each run, *warm* does not.
+
+**Asked for the lot**, over `members` of `engine-bench unseen`: a sum of the contributions by means of payment under a
+filter on the members, in ms, cold / warm. At 1 M members, medians of three runs, two processes of each build in turns, the
+lowest and highest over seeds 905317 and 118246:
+
+| Filter, or table | Before | After |
+|---|---:|---:|
+| Name contains (`SEARCH(…) >= 1`) | 1,133–1,564 / 1,089–1,216 | 190–325 / 3 |
+| Name starts with (`SEARCH(…) = 1`) | 790–863 / 766–891 | 46–66 / 3 |
+| `CONTAINSSTRING` | 159–486 / 178–480 | 47–79 / 3–4 |
+| `LEFT(name, 3) = …` | 130–454 / 116–548 | 46–63 / 3 |
+| Name not blank | 288–309 / 276–292 | 16–24 / 3–4 |
+| All names but two | 29–41 / 22–33 | 23–41 / 3 |
+| A range of birth dates | 7.4–10.3 / 1.5–2.1 | 5.1–7.3 / 1.7–1.9 |
+| The first 502 names, alone | 356–363 / 336–372 | 26–28 / 26–27 |
+| The first 502 names with their sum | 48–114 / 17–86 | 45–116 / 11–16 |
+| The same by means of payment | 51–122 / 19–91 | 46–55 / 11–18 |
+
+At 10 M members (seed 905317): `SEARCH` 19,200 / 18,800 → 1,170 / 23 ms; all names but two 396–477 / 299 → 267–317 / 24; the birth dates
+54 / 1.6 → 33 / 1.7. The first run of a process, which reads the columns from the file, takes as long as before (7 to 35 s).
+
+**What the seeds draw** (`unseen run`, 24 to 26 queries a model, medians of three): no answer differs. Geometric mean of the gains, and
+peak memory:
+
+| Model | Seed, rows | Cold | Warm | Peak, MB |
+|---|---|---:|---:|---:|
+| `members` | 905317, 1 M | 1.03 | 1.08 | 394 → 395 |
+| `events` | 905317, 1 M | 1.05 | 1.06 | 345 → 316 |
+| `wide` | 905317, 1 M | 0.99 | 1.04 | 669 → 642 |
+| `stock` | 905317, 1 M | 1.10 | 1.12 | 153 → 143 |
+| `members` | 118246, 1 M | 0.97 | 0.98 | 287 → 301 |
+| `events` | 118246, 1 M | 0.97 | 1.04 | 305 → 276 |
+| `wide` | 118246, 1 M | 1.23 | 1.35 | 718 → 701 |
+| `orders` | 118246, 1 M | 1.08 | 1.16 | 321 → 245 |
+| `stock` | 118246, 1 M | 1.05 | 1.11 | 199 → 188 |
+| `survey` | 118246, 1 M | 1.00 | 1.03 | 251 → 252 |
+| `members` | 905317, 10 M | 1.30 | 1.20 | 2,961 → 2,951 |
+| `stock` | 905317, 10 M | 1.02 | 1.06 | 512 → 503 |
+| `events` | 118246, 10 M | 1.03 | 1.17 | 1,920 → 1,653 |
+| `members` | 118246, 10 M | 0.92 | 1.07 | 1,881 → 1,997 |
+
+- **Larger gains**: tables sorted by names, asked again (two facts by customer 166 → 16 ms, `wide` 318 → 95, `events` at 10 M rows
+  331 → 65 and 398 → 178).
+- **Models that ask for none of this.** `ledger` and `tasks` (905317, 1 M rows), two processes of each build in turns, nine runs a
+  query: 0.96 and 0.97 cold, 0.99 and 0.97 warm, over queries of a few milliseconds; the two processes of one build
+  differ by up to 5 %. Peak memory 177 → 181 and 136 → 141 MB. A running total that read 5.0 → 6.0 s there was level when asked alone by turns.
+- **Slower once, not run again**: an average per member 137 → 173 ms, a deviation 20 → 26 ms (10 M rows), and the cold runs of
+  `members` 118246 at 10 M rows, 8 % in all.
+- **Memory** of the text searches at 1 M members: 405 → 447 MB on one seed, 358 → 282 on the other.
 
 ### From a file to the first answer (2026-12-23)
 
@@ -2293,6 +4101,33 @@ Medians [lowest–highest]:
 | Q09, two filters, sums by region | 293 ms [274–317] | 279 ms [269–292] | 367 → 188 MB |
 
 Over 1 M rows (9 runs): Q15 51 → 46 ms, Q09 66 → 64 ms, peak memory 69 → 50 MB and 75 → 57 MB.
+
+### From a file to the first answer, again (2026-12-24)
+
+A new process opens the file and answers once, before (`lead-merge-1224b`) and after G776, a cloud machine of 4 processors
+(Intel Xeon at 2.1 GHz, a disk of 2 GB/s, a shared host whose times move by 10 to 30 % from one hour to the next). The file is
+out of the system's cache but where said. Release builds, by turns, the same answers; medians in ms, from `file.open` to the answer.
+
+| 10 M rows (106 MB) | 4 threads, before → after | 1 thread | Peak memory, 4 threads |
+|---|---:|---:|---:|
+| Q03, sum by category | 256 → 169 | 528 → 367 | 147 → 140 MB |
+| Q05, sum by store and category | 294 → 217 | 599 → 462 | 168 → 154 MB |
+| Q06, distinct customers | 215 → 137 | 347 → 248 | 117 → 121 MB |
+| Q10, running total by month | 274 → 173 | 493 → 362 | 147 → 141 MB |
+| Q15, sum under a filter on the fact | 243 → 163 | 550 → 343 | 156 → 120 MB |
+| Q17, top 501 customers | 317 → 223 | 657 → 490 | 177 → 176 MB |
+| A page of eight visuals, opened and drawn, from the start of the process | 705 → 522 | 1306 → 960 | 258 → 244 MB |
+
+- **1 M rows** (12 MB), 4 threads: 77 → 58, 94 → 74, 57 → 44, 77 → 62, 78 → 57 and 101 → 73 ms; the page 251 → 224. The peak is
+  5 to 7 MB higher; the memory the process allocates was the same where it was looked at, the rest is the part of the program's own file the system maps.
+- **In the system's cache**, 15 runs, whole process: Q15 217 → 126 ms, Q10 218 → 144, Q13 197 → 158, Q09 318 → 248.
+- **Models nobody tuned for** (`engine-bench unseen`, seeds 617384 and 283951, drawn once the work was done; `sensors`, `orders`, `ledger`, the first ten
+  questions of each, three runs): at 10 M rows 2.2, 1.4 and 2.8 times sooner on average on 4 threads, 1.7, 1.3 and 2.0 on one; at 1 M rows
+  1.3 to 1.4 on 4 threads and 1.2 to 1.3 on one. Of 120 questions, two are slower: one answered from the metadata alone, which only waits for the
+  file's check (217 → 257 ms at 10 M rows), one by 4 % on one thread.
+- **What changed**: [storage-engine.md](storage-engine.md#only-the-blocks-a-query-reads-2026-12-23). Q15 read three columns and now reads its
+  two. The figures of the queries are of a build one commit older than the page's and those in the cache; the
+  two were level when run by turns (six queries, 1 and 4 threads: 0.96 to 1.11).
 
 ### DirectQuery on a real PostgreSQL and a real MariaDB (2026-12-23)
 
@@ -2349,6 +4184,43 @@ lot's; test builds (`opt-level = 1`), so BIcraft's own part is slower than in a 
   table kept by the server as its own (a `LIMIT` in it) halves a join; see G281 in
   [gaps-done.md](history/gaps-done.md#g281-a-visual-over-several-joined-tables-is-slow-on-mariadb-2026-12-23-closed-2026-12-23)
   for the statements tried.
+
+### Readers held to roles (2026-12-24)
+
+G484 ([storage engine](storage-engine.md#rows-the-roles-keep-preview_eval_rlsrs-2026-12-24-g484)). Linux, 4 cores, 15 GB; the
+optimised build without link-time optimisation. Before, each of these answered with an error past 2,000,000 rows.
+
+**View as**, on three synthetic models in memory (`preview_eval_rls_large_tests.rs`, `BICRAFT_RLS_ROWS=30000000
+BICRAFT_RLS_TIMES=1`; two runs, four of the log, two of its measure). "Rows" is finding what the role keeps; "first" and "again" are the model's 5 to 9 queries
+together, with nothing kept and then again; "alone" is the same queries first and again on the model whose hidden rows
+were taken out. Every answer is the same as there. "Held" is what the role's rows take.
+
+| Model and role | Rows | First | Again | Alone, first | Alone, again | Held |
+|---|---:|---:|---:|---:|---:|---:|
+| 20 M sales, four regions of five, by the store | 18–20 ms | 0.53–0.61 s | 0.22–0.23 s | 0.33–0.35 s | 0.22–0.23 s | 143 MiB |
+| the same, the reader's own region (`USERPRINCIPALNAME()`) | 18 ms | 0.31–0.32 s | 0.21–0.22 s | 0.24–0.25 s | 0.21–0.22 s | 42 MiB |
+| the same, three conditions on the sales, `RELATED` and a list of stores | 146–149 ms | 0.44–0.52 s | 0.22 s | 0.30 s | 0.21–0.22 s | 101 MiB |
+| 30 M lines of a log, `\|\|` over three columns | 363–376 ms | 0.98–1.01 s | 0.81–0.88 s | 0.86–0.90 s | 0.81–0.83 s | 74 MiB |
+| the same, two columns compared, by blocks | 246–267 ms | 0.60–0.62 s | 0.49–0.51 s | 0.51–0.53 s | 0.47–0.49 s | 50 MiB |
+| the same, a measure (`[Bytes] > 20000`) | 682–692 ms | 1.25 s | 1.05 s | 1.09–1.10 s | 1.03–1.04 s | 89 MiB |
+| the same, one host of 200 (`USERPRINCIPALNAME()`) | 52–61 ms | 35–39 ms | 7–8 ms | 8–9 ms | 6 ms | 6 MiB |
+| 15 M postings and 7.5 M balances, a person's accounts through a bridge filtering both ways | 22–27 ms | 26–28 ms | 1 ms | 4 ms | 1 ms | 10 MiB |
+
+**Served**: `cargo xtask readers` ([Many readers](web-deployment.md#many-readers)) on 10,000,000 sales, 20 s a run, the generator on
+the same machine. Of 20 readers, 6 are held to one region of eight and 4 to their own through
+`USERPRINCIPALNAME()`. All 369 answers compared were those of a reader alone under the same roles.
+
+| Readers | Steps | p50 | p95 | Longest | Peak memory | Server cores |
+|---|---:|---:|---:|---:|---:|---:|
+| 1, every row | 20 | 7 ms | 712–731 ms | 0.94–0.99 s | 725–841 MiB | 0.3 |
+| 20, every row (`--no-roles`) | 382 | 7 ms | 446 ms | 1.1 s | 1,490 MiB | 0.9 |
+| 20, ten of them held to roles (two runs) | 349–354 | 14–15 ms | 759–783 ms | 1.5–1.6 s | 2,069–2,378 MiB | 1.6 |
+
+A filter the general evaluator takes row by row does not end in its 120 s on 10,000,000 rows: `[CA] > 100` and
+`CALCULATE(COUNTROWS(Ventes)) = 1` did not, before they were read as a filter over a fact table.
+
+Between the two last rows, the difference is the first look at each question: readers of other rows do not share answers. A lone reader has too few
+steps for its percentiles to mean much.
 
 ### Engine changes, before and after (2026-10-24 to 2026-10-25)
 
@@ -2445,6 +4317,84 @@ Build note: two source trees sharing one `CARGO_TARGET_DIR` can leave the second
 "fresh" (cargo's dep-info paths are relative to the workspace root and compared by time), so an
 A/B "after" binary is rebuilt after touching the changed files and checked by hash.
 
+## A row at a time (2026-12-24)
+
+G643 ([storage engine](storage-engine.md#iterators-shared-between-contexts-preview_eval_itersharedrs-2026-12-24-g643)): the 180 measures of the [twelve
+businesses](dax-oracle.md#twelve-businesses-testsbusinesses-g642-2026-12-24), before and after branch
+`claude/iterations-shared`, both on the tree of `lead-merge-1224b`. BIcraft's own numbers, measured: optimized builds without
+link-time optimization, 4 threads, a Linux cloud machine with 16 GB and nothing else running, one visual at a time, caches emptied before each, one run.
+Every answer given is DuckDB's, before and after. *Refused*: past the page's cap of work, or 30 s as a query.
+
+| Measure, 1,000,000 rows | On a page | As a query with its totals |
+|---|---:|---:|
+| marks: Pupils Passing (`COUNTROWS(FILTER(pupils, [General Average] >= 10))`) | refused → 2.9 s | 48 → 3.4 s |
+| marks: Pupils by Band | refused → 2.4 s | refused → 3.5 s |
+| marks: First of the Class | refused → 0.51 s | 16.2 → 0.61 s |
+| marks: Weakest Subject | refused → 0.06 s | 3.5 → 0.10 s |
+| marks: Rank in Class | refused → 0.21 s | 3.1 → 0.20 s |
+| marks: Progress | refused → 0.21 s | 1.0 → 0.08 s |
+| marks: General Average | 0.45 → 0.18 s | 0.74 → 0.10 s |
+| ledger: First Digits (`VALUE(LEFT(Entry[Debit] & "", 1)) IN D`) | refused → 0.31 s | 17.5 → 0.86 s |
+| parts: Parts Never Used (`ISEMPTY(RELATEDTABLE(Usage))`) | refused → 1.6 s | 1.5 → 1.9 s |
+
+- **On the page**, 26 of the 180 were refused and 18 are: those 18 are a transition for each row of a large table, another
+  lot's. None is newly refused. At 100,000 rows, 17 were and 15 are; Pupils Passing 1.7 → 0.25 s, First Digits 1.1 → 0.07 s, Rank in Class 1.1 → 0.05 s.
+- **The cap.** Parts Never Used is the cap alone: it took 0.4 s of scans as a query and was refused for the rows they
+  read. What is still refused is refused after 1 to 5 s, where it was 0.3 to 4.
+- **Slower.** The visuals that read slower in the single run were run again by turns, four to six times with each build. One is: parts, Class A
+  Parts, 0.06 → 0.11 s on the page (0.13 → 0.10 s as a query): its suppliers each show other rows, which are then evaluated for all of them at once and kept.
+  The others are level: calls, Calls; stays, Stays and Costly Stays; sessions, Visit Length; subscriptions, Kept a Year and Active Growth; lots, Products Short,
+  Age of Stock and Lots below Zero; meters, Peak Load; claims, Paid Triangle and Link Ratio.
+
+## Products of columns and tables of many columns (2026-12-24)
+
+[G490](gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23), causes 7, 11 and 17, and the load of wide tables. BIcraft's own
+times, Linux, 4 cores, 16 GB, release builds: the tree this work starts from (`599dffef`) and `203daf0b`.
+
+**Queries.** The 26 queries of each of the fourteen models of `engine-bench unseen`, seeds 151385 and 317678 (drawn for this), 1 M rows: both
+builds open at once over the same files, each query cold six times by turns, medians. The medians of the 28 models are ×0.98 to ×1.05.
+Of 884 answers (these 728, and six models at 10 M rows) two differ, by 2 × 10^-15 and 3 × 10^-13: sums of doubles
+that now have the bits of the evaluator. Run again eleven times each, the 21 products gain ×0.93 to ×9.4, median ×1.9; the two under 1 lose 0.3 ms at most.
+
+| Query (milliseconds) | 1 M rows | 10 M rows |
+|---|---|---|
+| `claims 01` (151385), two amounts by 750 providers | 139 → 16 | 1,154 → 76 |
+| `wide 18` (151385) | 168 → 27 | |
+| `sensors 19` (151385), two columns of nearly a million values | 33 → 12 | 609 → 455 |
+| `staff 15` (151385) | 17 → 7 | 117 → 44 |
+| `orders 07` (151385) | 18 → 8 | |
+| `ledger 07` (317678), an amount and a double | 30 → 19 | 247 → 126 |
+| `orders 04` (317678) | 62 → 35 | 287 → 155 |
+| `orders 19` (317678) | 23 → 18 | 535 → 49 |
+| `events 18` (317678) | 25 → 13 | 263 → 152 |
+| `survey 18` (317678), an `IF` | 186 → 61 | |
+| Star: `ClientKey * ClientKey * ProduitKey` by month, 10^19 to 10^21 | | 3,336 → 179 |
+| Star: the same, one total | | 1,354 → 154 |
+| Star: `Montant * RELATED(PrixCatalogue)` by month | | 370 → 138 |
+
+The six models at 10 M rows have medians of ×0.96 to ×1.04. `sensors 08` at 10 M rows, 464 → 588 ms in the run, was 626 → 660 when repeated: noise.
+
+**Loading and saving**, `bicraft-cli run` of a model of one table saved as PBIX, time and peak memory of the process:
+
+| Data | Before | After |
+|---|---|---|
+| `wide`, 201 columns, 1 M rows in 18 partitions (seed 151385) | 87 s, 3.17 GB | 19 s, 2.07 GB |
+| The same, 10 M rows in 172 partitions | not run | 135 s, 8.36 GB (a build without link-time optimisation) |
+| `wide`, 201 columns, 1 M rows (seed 317678) | 102 s, 3.64 GB | 25 s, 2.21 GB |
+| The same, 10 M rows | refused after 414 s, at 11.9 GB: "needs about 10612.2 MB of memory, over the memory limit" | 207 s, 8.76 GB |
+| 6 columns, 3 M rows, one file | 0.7 s, 354 MB | 0.6 s, 336 MB |
+| 4 columns of texts and numbers nearly all different, 1 M rows, one file | 1.3 s, 630 MB | 1.4 s, 641 MB |
+| 150 columns, half of doubles nearly all different, 200,000 rows, one file | 3.9 s, 1,436 MB | 3.7 s, 1,364 MB |
+| `claims`, 10 M rows, with its other tables | 120 s, 5.26 GB | 18 s, 3.69 GB |
+| `sensors`, 10 M rows | 66 s, 3.66 GB | 9 s, 2.07 GB |
+| `events`, 10 M rows | 97 s, 4.10 GB | 20 s, 3.30 GB |
+| `ledger`, 10 M rows | 44 s, 1.92 GB | 8 s, 1.25 GB |
+| `orders`, 10 M rows | 9 s, 1.23 GB | 6 s, 0.98 GB |
+
+The three single files are medians of three runs by turns; the others one run each. The second is no faster and no smaller: one
+partition, one column of a million texts. Tried and not enough alone: the narrow codes, which take 15 % off a wide table of
+250,000 rows; the rows kept until every column was encoded were the rest.
+
 ## Data view paging (2026-11-06)
 
 `table.rows` (ROADMAP M11.17, docs/mcp.md "Data view reads") against the plain path an app
@@ -2468,3 +4418,21 @@ is checked equal to the plain path's.
 The cold sort is two sequential passes over the compressed codes (a counting sort over the
 column's ranks) plus the order itself, 40 MB reserved against the memory limit and kept for the
 next pages; the plain path holds the whole table as JSON (several GB at 10 M rows).
+
+## Real public files (2026-12-24)
+
+Six of the files of [G578](gaps-open.md#g578-real-public-files-what-is-left-2026-12-24), on a cloud machine (Linux, 4 cores,
+16 GB), one run each, process start included. BIcraft reads the file, builds the column store and writes a compressed PBIX
+(`source.load`, `file.save_as`). The build of `bicraft-cli` was `release` without link-time optimisation.
+
+| File | Rows | Listed | Loaded and saved |
+|---|---|---|---|
+| Epidemiology, CSV, 521 MB | 12,525,825 | 1.3 s, 0.45 GB | 4.0 s, 1.4 GB |
+| World Development Indicators, CSV, 198 MB, 65 columns | 377,784 | 1.6 s, 0.25 GB | 3.9 s, 1.7 GB |
+| Travel areas, CSV, 253 MB, a polygon in each row | 105,906 | 0.6 s, 0.12 GB | 8.8 s, 1.9 GB |
+| GDELT events, tabs, 47 MB, 58 columns | 126,341 | 1.2 s, 0.33 GB | 0.7 s, 0.3 GB |
+| Flights, Parquet, 13 MB | 3,000,000 | 0.03 s | 0.6 s, 0.4 GB |
+| Cities, JSON, 17 MB | 172,220 | 0.7 s, 0.13 GB | 0.7 s, 0.3 GB |
+
+Listing a Parquet file with 12 nested columns (OpenAlex's institutions, 45 MB, one row group) took 9.4 s and 4.7 GB before
+G578, 0.4 s and 0.2 GB after. The polygons cost their compression: 106,000 long texts, no two alike.

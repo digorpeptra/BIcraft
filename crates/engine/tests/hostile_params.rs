@@ -10,7 +10,7 @@
 //! - (c) the same project in server mode for a read-only caller (the reader gate of
 //!   `Session::reader_check`, then the run).
 //!
-//! Each run must return `Ok` or `Err`. A panic fails the test even though `Session::execute`
+//! Each run must return `Ok` or `Err`, and an error must be one a user can read ([`unclear`]). A panic fails the test even though `Session::execute`
 //! catches it: a panic hook records every panic of the process (worker threads included), so this
 //! file is its own test binary and holds this one test. After each command the session must still
 //! answer the reading commands and draw its snapshot.
@@ -23,13 +23,15 @@
 mod tempdir;
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_engine::{
-    COMMANDS, Command, ExternalOpener, Kind, Obj, ServerConfig, Session, SnowflakeTokenSource, TokenSource,
+    COMMANDS, Command, ExternalOpener, Kind, Need, Obj, ServerConfig, Session, SnowflakeTokenSource,
+    TokenSource,
 };
 use serde_json::{Map, Value, json};
 use tempdir::TempDir;
@@ -428,6 +430,14 @@ fn build_sample(dir: &Path) {
     ] {
         run(&mut s, id, p);
     }
+    // a small page: its size is what drawing it costs, for every variant of the commands that do
+    let first = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "page.add",
+        json!({"display_name": "First", "width": 240, "height": 180}),
+    );
+    run(&mut s, "page.remove", json!({"page": first}));
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     for (ty, x, fields) in [
         (
@@ -437,7 +447,7 @@ fn build_sample(dir: &Path) {
         ),
         (
             "slicer",
-            420,
+            120,
             json!([{"role": "Values", "field": "Sales[Product]"}]),
         ),
         (
@@ -445,16 +455,20 @@ fn build_sample(dir: &Path) {
             0,
             json!([{"role": "Values", "field": "Product[Name]"}, {"role": "Values", "field": "[Total]"}]),
         ),
-        ("card", 420, json!([{"role": "Values", "field": "[Total]"}])),
+        ("card", 120, json!([{"role": "Values", "field": "[Total]"}])),
     ] {
-        let y = if ty == "tableEx" || ty == "card" { 320 } else { 0 };
+        let y = if ty == "tableEx" || ty == "card" { 90 } else { 0 };
         run(
             &mut s,
             "visual.add",
-            json!({"page": page, "visual_type": ty, "x": x, "y": y, "width": 400, "height": 300, "fields": fields}),
+            json!({"page": page, "visual_type": ty, "x": x, "y": y, "width": 120, "height": 90, "fields": fields}),
         );
     }
-    run(&mut s, "page.add", json!({"display_name": "Second"}));
+    run(
+        &mut s,
+        "page.add",
+        json!({"display_name": "Second", "width": 240, "height": 180}),
+    );
     run(
         &mut s,
         "report_measure.add",
@@ -488,7 +502,14 @@ fn names(s: &Session) -> Names {
         && let Some(p) = r.pages.first()
     {
         n.page = p.name.clone();
-        n.visual = p.visuals.first().map(|v| v.name.clone()).unwrap_or_default();
+        // the chart: saved visuals come back in the order of their drawn names
+        let chart = |v: &&bicraft_report::Visual| v.visual_type.as_deref() == Some("clusteredColumnChart");
+        n.visual = p
+            .visuals
+            .iter()
+            .find(chart)
+            .map(|v| v.name.clone())
+            .unwrap_or_default();
     }
     if let Some(m) = &s.model {
         n.partition = m
@@ -515,14 +536,46 @@ enum Kind3 {
     Reader,
 }
 
-/// A fresh session of kind `k` in its own temporary folder (holding a copy of the sample).
-fn session(k: Kind3, template: &Path, tmp: &Path) -> Session {
+/// Whether the command may read or write files of its session's folder: it takes a path, or works
+/// on the open file. The others open the sample where it is: copying and deleting its folder took
+/// longer than most of them. `every_command_…` checks that the sample is left as it was.
+fn uses_files(c: &Command) -> bool {
+    let takes_path = |k: Kind| matches!(k, Kind::Path | Kind::Paths | Kind::PathOrText);
+    let works_on_file = |n: &Need| {
+        !matches!(
+            n,
+            Need::Model | Need::Report | Need::NoReport | Need::Undo | Need::Redo
+        )
+    };
+    c.form.iter().any(|p| takes_path(p.kind))
+        || !c.server.paths.is_empty()
+        || c.enabled.iter().any(works_on_file)
+        || ["file.", "project.", "recovery."]
+            .iter()
+            .any(|p| c.id.starts_with(p))
+}
+
+/// Every file under `dir` with its bytes.
+fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(contents(&p));
+        } else {
+            out.insert(p.clone(), std::fs::read(&p).unwrap());
+        }
+    }
+    out
+}
+
+/// A fresh session of kind `k` with the sample of folder `tmp` open.
+fn session(k: Kind3, tmp: &Path) -> Session {
     let mut s = match k {
         Kind3::Empty => return Session::new(),
         Kind3::Sample | Kind3::Pbix => Session::new(),
         Kind3::Reader => Session::server(ServerConfig::new(tmp).unwrap()),
     };
-    copy_dir(template, tmp);
     let path = match k {
         Kind3::Reader => "Sample.pbip".to_string(),
         Kind3::Pbix => tmp.join("Sample.pbix").to_string_lossy().into_owned(),
@@ -547,6 +600,8 @@ fn session(k: Kind3, template: &Path, tmp: &Path) -> Session {
 fn harmless(s: &mut Session, dir: &Path) {
     s.print_dir = Some(dir.join("printed"));
     s.external_opener = Some(ExternalOpener(Arc::new(|_| Ok(()))));
+    // `model.forget_data {cache: true}` empties this folder, never the user's
+    s.set_table_cache(dir.join("tables"));
     // sign-ins are remembered in memory, never in the user's credential store
     s.sign_ins = bicraft_engine::signin::SignIns::with_store(Arc::new(
         bicraft_auth::signin_store::MemoryStore::default(),
@@ -593,24 +648,72 @@ struct Swept {
     kind: Kind3,
     id: &'static str,
     problems: Vec<String>,
+    /// The refusals [`unclear`] finds fault with.
+    unclear: BTreeSet<String>,
     runs: usize,
     oks: usize,
     took: Duration,
 }
 
-/// Every parameter set of a command, in a session of its own.
+/// A refusal without the long texts it repeats.
+fn cut(e: &str) -> String {
+    e.split(' ')
+        .map(|w| if w.len() > 200 { "…" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Why somebody who does not know the program could not read refusal `e`, for what a program can
+/// tell. (The hostile strings themselves hold none of these.)
+fn unclear(e: &str) -> Option<&'static str> {
+    let marks = [
+        (
+            "(os error ",
+            "gives the system's error number in place of what to do",
+        ),
+        ("EOCD", "uses the ZIP format's own words"),
+        ("Some(", "shows a value as the program writes it"),
+        ("Error {", "shows a value as the program writes it"),
+        (".rs:", "names a file of the program's source"),
+        ("    ", "has a run of spaces"),
+        ("; ;", "has an empty part"),
+    ];
+    if e.starts_with("internal") && !e.contains("about.diagnostics") {
+        return Some("is a fault of the program that does not say what to do");
+    }
+    if e.starts_with([':', ';', ',']) || e.trim_end().ends_with([':', ';', ',']) || !e.contains(' ') {
+        return Some("has nothing before or after its punctuation, or is one word");
+    }
+    marks.iter().find(|(m, _)| e.contains(m)).map(|(_, why)| *why)
+}
+
+/// The command that puts a new document in the session, whatever the session held: once a run has
+/// succeeded, the session of every kind holds the same one. The empty session goes through every
+/// parameter set, the others stop at that first success (each run is a whole template).
+const NEW_DOCUMENT: &str = "template.new";
+
+/// Every parameter set of a command, in a session of its own, and a folder of its own (`dir`, a
+/// copy of the sample, empty for an empty session) when it may touch files.
 fn sweep(k: Kind3, c: &Command, template: &Path, dir: &Path) -> Swept {
     let mut problems = Vec::new();
+    let mut unclear_refusals = BTreeSet::new();
     let (mut runs, mut oks) = (0usize, 0usize);
     let t0 = Instant::now();
-    std::fs::create_dir_all(dir).unwrap();
-    let mut s = session(k, template, dir);
+    let own_dir = uses_files(c);
+    let dir = if own_dir { dir } else { template };
+    if own_dir {
+        std::fs::create_dir_all(dir).unwrap();
+        if k != Kind3::Empty {
+            copy_dir(template, dir);
+        }
+    }
+    let mut s = session(k, dir);
     let n = names(&s);
     for (j, p) in variants(c, &n, dir).into_iter().enumerate() {
         harmless(&mut s, dir);
-        let shown = p.to_string();
-        let short: String = shown.chars().take(160).collect();
-        set_current(format!("{k:?} `{}` variant {j} {short}", c.id));
+        set_current(format!("{k:?} `{}` variant {j}", c.id));
+        // written for a failure only: some variants are long, and there are half a million
+        let short = || p.to_string().chars().take(160).collect::<String>();
         let before = panic_count();
         if k == Kind3::Reader && s.reader_check(c.id, &p).is_err() {
             continue;
@@ -619,27 +722,41 @@ fn sweep(k: Kind3, c: &Command, template: &Path, dir: &Path) -> Swept {
         let r = s.execute(c.id, &p);
         oks += usize::from(r.is_ok());
         if let Err(e) = &r
+            && let Some(why) = unclear(e)
+        {
+            unclear_refusals.insert(format!("`{}` {why}: {}", c.id, cut(e)));
+        }
+        if let Err(e) = &r
             && e.starts_with("internal error")
         {
-            problems.push(format!("{k:?} `{}` {short}: {e}", c.id));
+            problems.push(format!("{k:?} `{}` variant {j} {}: {e}", c.id, short()));
         }
         if panic_count() != before {
-            problems.push(format!("{k:?} `{}` {short}: panicked", c.id));
+            problems.push(format!("{k:?} `{}` variant {j} {}: panicked", c.id, short()));
+        }
+        if c.id == NEW_DOCUMENT && k != Kind3::Empty && r.is_ok() {
+            break;
         }
     }
-    harmless(&mut s, dir);
-    set_current(format!("{k:?} validity after `{}`", c.id));
-    let before = panic_count();
-    check_valid(&mut s, k, &mut problems, c.id);
-    if panic_count() != before {
-        problems.push(format!("{k:?} after `{}`: the validity checks panicked", c.id));
+    // (a reader is refused every run of most commands: nothing touched the session)
+    if runs > 0 {
+        harmless(&mut s, dir);
+        set_current(format!("{k:?} validity after `{}`", c.id));
+        let before = panic_count();
+        check_valid(&mut s, k, &mut problems, c.id);
+        if panic_count() != before {
+            problems.push(format!("{k:?} after `{}`: the validity checks panicked", c.id));
+        }
     }
     drop(s);
-    let _ = std::fs::remove_dir_all(dir);
+    if own_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     Swept {
         kind: k,
         id: c.id,
         problems,
+        unclear: unclear_refusals,
         runs,
         oks,
         took: t0.elapsed(),
@@ -648,9 +765,10 @@ fn sweep(k: Kind3, c: &Command, template: &Path, dir: &Path) -> Swept {
 
 /// The commands in the four kinds of session, shared by one thread per core: a kind whose
 /// commands take long does not wait on one thread while the others are done. Each command has a
-/// session and a folder of its own, so the order changes nothing.
+/// session of its own, so the order changes nothing.
 fn sweep_all(template: &Path, root: &Path) -> Vec<Swept> {
-    let kinds = [Kind3::Pbix, Kind3::Sample, Kind3::Empty, Kind3::Reader];
+    // (the readers last: most of their commands are refused, so no long one ends the test alone)
+    let kinds = [Kind3::Empty, Kind3::Pbix, Kind3::Sample, Kind3::Reader];
     let tasks: Vec<(Kind3, usize)> = kinds
         .into_iter()
         .flat_map(|k| (0..COMMANDS.len()).map(move |i| (k, i)))
@@ -673,7 +791,14 @@ fn sweep_all(template: &Path, root: &Path) -> Vec<Swept> {
                     .unwrap()
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        let lost = || -> Vec<Swept> {
+            // the hook only records: say what stopped the thread (the lock let go, the hook takes it)
+            let recorded = PANICS.lock().map(|p| p.clone()).unwrap_or_default();
+            recorded.iter().for_each(|p| eprintln!("{p}"));
+            panic!("a thread of the sweep stopped");
+        };
+        let join = |w: std::thread::ScopedJoinHandle<'_, Vec<Swept>>| w.join().unwrap_or_else(|_| lost());
+        workers.into_iter().flat_map(join).collect()
     })
 }
 
@@ -696,11 +821,18 @@ fn every_command_survives_empty_and_hostile_params() {
     let template = tmp.path().join("template");
     std::fs::create_dir_all(&template).unwrap();
     build_sample(&template);
+    let sample = contents(&template);
     let mut results = sweep_all(&template, tmp.path());
+    // the checks below say what they found
+    let _ = std::panic::take_hook();
     assert_eq!(
         results.len(),
         4 * COMMANDS.len(),
         "every command ran in every kind of session"
+    );
+    assert!(
+        contents(&template) == sample,
+        "a command that `uses_files` does not name changed the shared sample"
     );
     let cwd_after = listing(&cwd);
     let written: Vec<&String> = cwd_after.iter().filter(|f| !cwd_before.contains(f)).collect();
@@ -734,7 +866,17 @@ fn every_command_survives_empty_and_hostile_params() {
     for p in panics.iter().take(200) {
         report.push_str(&format!("{p}\n"));
     }
-    let _ = std::panic::take_hook();
+    let unclear: BTreeSet<&String> = results.iter().flat_map(|r| &r.unclear).collect();
+    assert!(
+        unclear.is_empty(),
+        "{} refusals a user could not read:\n{}",
+        unclear.len(),
+        unclear
+            .iter()
+            .take(100)
+            .map(|e| format!("{e}\n"))
+            .collect::<String>()
+    );
     assert!(
         panics.is_empty() && results.iter().all(|r| r.problems.is_empty()),
         "{} panics:\n{report}",

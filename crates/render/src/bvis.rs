@@ -41,7 +41,7 @@ pub mod histogram;
 /// The visuals, by the kind the snapshot's `bicraft_visual.kind` names.
 pub const KINDS: &[&str] = &["histogram", "bullet", "box_plot", "dumbbell"];
 /// Most rows read.
-pub const MAX_ROWS: usize = 30_000;
+pub use crate::cuts::MAX_ROWS;
 /// Most columns read.
 pub const MAX_COLUMNS: usize = 16;
 /// Most characters of a text cell.
@@ -124,7 +124,8 @@ impl Column {
                 }
             }
             Some(Cell::Num(_)) => return local_num(&self.text(i), &self.lang),
-            _ => {}
+            Some(Cell::Null) => return crate::visual_words::word(&self.lang, "(Blank)").to_string(),
+            None => {}
         }
         self.text(i)
     }
@@ -140,6 +141,8 @@ pub struct Data {
     pub fills: std::collections::BTreeMap<String, Vec<Option<String>>>,
     /// The reader's language tag, which `style.direction: auto` follows.
     pub locale: String,
+    /// How many rows are read, and of how many when that is known, when some are not.
+    pub unread: Option<(usize, Option<usize>)>,
 }
 
 /// Most row-by-row colour properties read.
@@ -178,9 +181,22 @@ fn cell_of(v: &Value) -> Cell {
 }
 
 impl Data {
+    /// Whether the visual is read from right to left (the options' `style.direction` under the
+    /// host's locale).
+    pub(crate) fn turned(&self, o: Opts<'_>) -> bool {
+        let direction = o.get("style", "direction").and_then(Value::as_str);
+        crate::direction::turned(direction, &self.locale)
+    }
+
     /// The golden tests' form: `{locale?, columns: [{role, name?, format?, values: [number |
-    /// text | null], formats?: [text | null]}]}`.
+    /// text | null], formats?: [text | null]}], unread?: {all}}`.
     pub fn from_json(v: &Value) -> Data {
+        let given = v.get("columns").and_then(Value::as_array).into_iter().flatten();
+        let given = given
+            .take(MAX_COLUMNS)
+            .filter_map(|c| c.get("values").and_then(Value::as_array).map(Vec::len))
+            .max()
+            .unwrap_or(0);
         let lang = v.get("locale").and_then(Value::as_str).unwrap_or("");
         let cols = v
             .get("columns")
@@ -226,6 +242,7 @@ impl Data {
             cols,
             fills: fills_of(v.get("fills").unwrap_or(&Value::Null)),
             locale: lang.chars().take(MAX_CELL).collect(),
+            unread: crate::cuts::unread_of(v, given, MAX_ROWS),
         }
     }
 
@@ -359,10 +376,12 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> Data {
             }
         })
         .collect();
+    let unread = json!({"unread": crate::cuts::unread_value(ds)});
     Data {
         cols,
         locale: String::new(),
         fills: ds.row_colors.clone(),
+        unread: crate::cuts::unread_of(&unread, ds.rows.len(), MAX_ROWS),
     }
 }
 
@@ -726,12 +745,18 @@ pub(crate) fn gutter_extra(k: &Look, t: &TextOpts, d: &Domain, lang: &str, sfx: 
     if !t.shown(true) {
         return 0.0;
     }
+    // (the gutter is 36 px, 4 of them between the labels and the plot)
     let (mut a, mut b) = (0.0f64, 0.0f64);
     for v in &d.ticks {
         a = a.max(est(&tick_text(t, d, *v, lang, sfx), t.set.size));
         b = b.max(est(&fmt_fixed(*v, tick_decimals(d.step)), k.tick));
     }
-    (a - b).max(0.0)
+    (a - b).max(a - 32.0).max(0.0)
+}
+
+/// How many rows of `least` pixels fit in `along` (one at least).
+pub(crate) fn room_for(along: f64, least: f64) -> usize {
+    (along / least).floor().clamp(1.0, 1e6) as usize
 }
 
 /// Tick labels of a vertical axis at `x` (right-aligned), one per tick of `d` between `bottom`
@@ -860,11 +885,14 @@ pub(crate) fn legend_row(k: &Look, t: &TextOpts) -> f64 {
 }
 
 /// A legend row from `top`: a 10 px swatch and the name of each item in the text of `t`, as the
-/// Spec visual draws it, from item `first` with how many are out of view when they do not all
-/// fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows.
+/// Spec visual draws it, after its `title` ("": none), from item `first` with how many are out of
+/// view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a
+/// row that overflows.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
     out: &mut Vec<Prim>,
     k: &Look,
+    title: &str,
     items: &[(String, String)],
     top: f64,
     w: f64,
@@ -874,10 +902,20 @@ pub(crate) fn legend(
 ) -> Option<crate::legends::LegendView> {
     let size = t.set.size;
     let cy = top + 9.0 + (size - k.name).max(0.0) / 2.0;
+    let mut x0 = PAD;
+    if !title.is_empty() {
+        let s = fit(title, 140.0, size);
+        let wd = est(&s, size);
+        if PAD + wd <= w - PAD {
+            let p = crate::look::text_w(PAD, cy, s, size, k.label, "start", 0.0, 600);
+            out.push(dressed(p, t));
+            x0 += wd + 14.0;
+        }
+    }
     let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
     let height = legend_row(k, t);
     let at = Place {
-        x0: PAD,
+        x0,
         right: w - PAD,
         top,
         height,
@@ -944,6 +982,8 @@ pub struct Units {
     pub faded: Vec<usize>,
     /// The legend whose entries overflow its row.
     pub legend: Option<crate::legends::LegendView>,
+    /// What the layout leaves out past its limits.
+    pub cuts: crate::cuts::Cuts,
 }
 
 impl Units {
@@ -969,11 +1009,36 @@ pub fn layout_units(
     h: f64,
 ) -> Result<(Vec<Prim>, Units), String> {
     let o = Opts(opts);
+    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return Ok((Vec::new(), Units::default()));
+    }
+    let (mut out, mut u) = laid_out(kind, data, o, w, h)?;
+    // what it leaves out is said on a line under it: laid out again a line lower
+    let room = u.cuts.room(h);
+    if room < h {
+        let lower = laid_out(kind, data, o, w, room)?;
+        if !lower.0.is_empty() || out.is_empty() {
+            (out, u) = lower;
+            u.cuts.say(&mut out, &o.look(), lang_in(data), w, h);
+        }
+    }
+    if u.cuts.empty() {
+        out.clear();
+    }
+    u.cuts.say_empty(&mut out, &o.look(), lang_in(data), w, h);
+    // from right to left when the Style card says so (`crate::direction`)
+    if data.turned(o) {
+        crate::direction::mirror(&mut out, w, &[]);
+        if let Some(l) = &mut u.legend {
+            l.mirror(w);
+        }
+    }
+    Ok((out, u))
+}
+
+fn laid_out(kind: &str, data: &Data, o: Opts<'_>, w: f64, h: f64) -> Result<(Vec<Prim>, Units), String> {
     let mut out = Vec::new();
     let mut u = Units::default();
-    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
-        return Ok((out, u));
-    }
     match kind {
         // highlighted, the bullet draws each value's highlighted part; the others dim the units
         // none of whose rows is highlighted (docs/formats/bicraft-visuals.md "Highlights")
@@ -998,16 +1063,8 @@ pub fn layout_units(
             ));
         }
     }
-    // from right to left when the Style card says so (`crate::direction`)
-    let direction = opts
-        .get("style")
-        .and_then(|s| s.get("direction"))
-        .and_then(Value::as_str);
-    if crate::direction::turned(direction, &data.locale) {
-        crate::direction::mirror(&mut out, w, &[]);
-        if let Some(l) = &mut u.legend {
-            l.mirror(w);
-        }
+    if let Some((read, all)) = data.unread {
+        u.cuts.rows(read, all);
     }
     Ok((out, u))
 }
@@ -1021,8 +1078,14 @@ pub fn layout_json(kind: &str, data: &Data, opts: &Value, w: f64, h: f64) -> Val
 }
 
 /// The body of one of BIcraft's visuals: the snapshot's `bicraft_visual` (`{kind, options}`) over
-/// its data.
-pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) -> Result<(), String> {
+/// its data; what it leaves out past its limits, in English.
+pub(crate) fn body(
+    cv: &mut Canvas,
+    v: &Value,
+    ds: &Dataset,
+    b: Bx,
+    ctx: &Ctx<'_>,
+) -> Result<Option<String>, String> {
     let bv = crate::data::get(v, "bicraft_visual");
     let kind = bv.get("kind").and_then(Value::as_str).unwrap_or("");
     let mut data = if ds.empty {
@@ -1068,7 +1131,7 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     let ids = own_hits::id_cols(ds, &[id_role]);
     own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     crate::legends::regions(cv, units.legend.as_ref(), ctx);
-    Ok(())
+    Ok(units.cuts.note())
 }
 
 /// A unit's tooltip, as each visual's TypeScript writes it.

@@ -5,10 +5,10 @@
 
 use super::{
     Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, gutter_extra, label_width, lang_in,
-    names_of, plot_back, row_extra, scale, text_at, x_axis, x_grid, y_grid, y_labels,
+    names_of, plot_back, room_for, row_extra, scale, text_at, x_axis, x_grid, y_grid, y_labels,
 };
 use crate::look::Look;
-use crate::spec::{Prim, TextOpts, dressed, fmt_auto, inside, line, local_num, r2, text, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, est, fmt_auto, inside, line, local_num, r2, text, unit_text};
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), and
 /// what the labels' numbers need (the language, the scale's largest magnitude).
@@ -72,8 +72,9 @@ impl Style {
     }
 }
 
-/// Most bullets drawn.
+/// Most bullets drawn, and the least pixels each one takes: those without room are left out.
 pub const MAX_ROWS: usize = 100;
+pub const LEAST: f64 = 3.0;
 /// Most band fields.
 pub const MAX_BANDS: usize = 4;
 /// Which side of band `j` of `n` stays square, from the low end to the high end (`first` and
@@ -170,7 +171,6 @@ fn columns(
     out: &mut Vec<Prim>,
     u: &mut Units,
 ) {
-    let n = names.len();
     let xsz = tt.x.set.size;
     let left = PAD
         + st.vt.h
@@ -192,10 +192,9 @@ fn columns(
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
+    let n = names.len().min(((right - left) / LEAST).floor() as usize);
     let cw = (right - left) / n as f64;
-    if cw < 3.0 {
-        return;
-    }
+    u.cuts.add("Categories not drawn: {0}", d.rows() - n);
     let bw = (cw * 0.7).min(32.0);
     lk.push_card(out, w, h);
     plot_back(out, &st.lines, left, right, top, bottom);
@@ -204,7 +203,7 @@ fn columns(
     }
     let ys = |v: f64| scale(dom, bottom, top, v);
     let zero = ys(0.0_f64.clamp(dom.lo, dom.hi));
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in names.iter().take(n).enumerate() {
         let x0 = left + cw * i as f64 + (cw - bw) / 2.0;
         let mid = x0 + bw / 2.0;
         let th: Vec<f64> = thresholds(d, i, pct, st.m)
@@ -251,9 +250,22 @@ fn columns(
             if labels {
                 let side = if v >= 0.0 { 'n' } else { 's' };
                 let first = out.len();
-                let vi = lk.value_label(out, mid, y, tt.value(d, i, v), side, 7.0, tt.l.set.size);
-                if let Some(q) = out.get_mut(vi) {
-                    *q = dressed(q.clone(), &tt.l);
+                let s = tt.value(d, i, v);
+                let high = tt.l.set.size + 4.0;
+                // past the target's tick when it would cross the label
+                let at = st.num(d, "target", i).map(|t| ys(t.clamp(dom.lo, dom.hi)));
+                let at = at.filter(|t| {
+                    if side == 'n' {
+                        *t < y && *t > y - high
+                    } else {
+                        *t > y && *t < y + high
+                    }
+                });
+                if est(&s, tt.l.set.size) <= cw {
+                    let vi = lk.value_label(out, mid, at.unwrap_or(y), s, side, 7.0, tt.l.set.size);
+                    if let Some(q) = out.get_mut(vi) {
+                        *q = dressed(q.clone(), &tt.l);
+                    }
                 }
                 marks.extend(first..out.len());
             }
@@ -318,8 +330,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     // orientation)
     let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, lk.label);
     let ty = text_at(o.0, "y", lk.tick, lk.text);
-    let n = d.rows().min(MAX_ROWS);
-    if n == 0 {
+    let all = d.rows();
+    let mut n = all.min(MAX_ROWS);
+    let has = |r: &str| (0..n).any(|i| d.col(r, 0).is_some_and(|c| c.num(i).is_some()));
+    if !has("value") && !has("target") {
+        u.cuts.nothing(false);
         return;
     }
     // ratios to a target of 1 are drawn and read as percentages
@@ -342,6 +357,25 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         ct: o.title("xTitle", "x", &lk, names_of(d, &["category"]), false),
         vt: o.title("yTitle", "y", &lk, names_of(d, &["value"]), false),
     };
+    let cat = d.col("category", 0);
+    let show_x = cat.is_some() && tx.shown(true);
+    let xsz = tx.set.size;
+    // the rows that have the room to be read; the others are counted
+    let (along, least) = if vertical {
+        let side = if st.show_y { 36.0 } else { 0.0 };
+        (w - 2.0 * PAD - st.vt.h - side, if show_x { 14.0 } else { LEAST })
+    } else {
+        let foot = if st.show_y {
+            18.0 + row_extra(&lk, &ty)
+        } else {
+            0.0
+        };
+        (
+            h - 2.0 * PAD - foot - st.vt.h,
+            if show_x { xsz * 0.9 } else { LEAST },
+        )
+    };
+    n = n.min(room_for(along, least));
     let val = |i: usize| st.num(d, "value", i);
     let tgt = |i: usize| st.num(d, "target", i);
     let max = |i: usize| st.num(d, "maximum", i);
@@ -365,9 +399,6 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             ""
         },
     };
-    let cat = d.col("category", 0);
-    let show_x = cat.is_some() && tt.x.shown(true);
-    let xsz = tt.x.set.size;
     let names: Vec<String> = (0..n)
         .map(|i| {
             cat.map(|c| crate::look::clip_to(&c.label(i), 24))
@@ -385,8 +416,18 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else {
         0.0
     };
-    let left = PAD + st.ct.h + lw;
-    let right = w - PAD;
+    // the labels keep their room past the longest bars (at most a quarter of the width)
+    let (mut before, mut after) = (0.0f64, 0.0f64);
+    if labels {
+        for v in (0..n).filter_map(|i| val(i).map(|v| (i, v))) {
+            let wd = est(&tt.value(d, v.0, v.1), tt.l.set.size) + if lk.pills { 10.0 } else { 0.0 };
+            let side = if v.1 >= 0.0 { &mut after } else { &mut before };
+            *side = side.max((wd + 8.0).min(w * 0.25));
+        }
+    }
+    let name_x = PAD + st.ct.h + lw;
+    let left = name_x + before;
+    let right = w - PAD - after;
     let top = PAD;
     let bottom = h
         - PAD
@@ -399,10 +440,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
+    let n = n.min(((bottom - top) / LEAST).floor() as usize);
     let rh = (bottom - top) / n as f64;
-    if rh < 3.0 {
-        return;
-    }
+    u.cuts.add("Categories not drawn: {0}", d.rows() - n);
     let bh = (rh * 0.7).min(32.0);
     lk.push_card(out, w, h);
     plot_back(out, &st.lines, left, right, top, bottom);
@@ -455,10 +495,28 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             value_bar(d, i, v, &bar, out, &mut marks);
             if labels {
                 let side = if v >= 0.0 { 'e' } else { 'w' };
+                let s = tt.value(d, i, v);
+                let wd = est(&s, tt.l.set.size) + if lk.pills { 10.0 } else { 0.0 };
+                // past the target's tick when it would cross the label
+                let at = tgt(i).map(|t| xs(t.clamp(dom.lo, dom.hi))).filter(|t| {
+                    if side == 'e' {
+                        *t > x && *t < x + wd + 5.0
+                    } else {
+                        *t < x && *t > x - wd - 5.0
+                    }
+                });
+                let at = at.unwrap_or(x);
                 let first = out.len();
-                let vi = lk.value_label(out, x, mid, tt.value(d, i, v), side, 4.0, tt.l.set.size);
-                if let Some(q) = out.get_mut(vi) {
-                    *q = dressed(q.clone(), &tt.l);
+                let fits = if side == 'e' {
+                    at + 4.0 + wd <= w
+                } else {
+                    at - 4.0 - wd >= name_x - 4.0
+                };
+                if fits {
+                    let vi = lk.value_label(out, at, mid, s, side, 4.0, tt.l.set.size);
+                    if let Some(q) = out.get_mut(vi) {
+                        *q = dressed(q.clone(), &tt.l);
+                    }
                 }
                 marks.extend(first..out.len());
             }
@@ -478,7 +536,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         if let Some(name) = names.get(i).filter(|_| show_x) {
             out.push(dressed(
                 text(
-                    left - 6.0,
+                    name_x - 6.0,
                     mid,
                     fit(name, lw - 6.0, xsz),
                     xsz,

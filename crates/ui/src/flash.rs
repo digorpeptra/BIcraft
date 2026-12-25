@@ -43,6 +43,11 @@ impl Flash {
         self.own |= registry::find(id).is_some_and(|c| c.effect != Effect::ReadOnly);
     }
 
+    /// A command of this window failed: it changed nothing, the next change is another's.
+    pub fn refused(&mut self) {
+        self.own = false;
+    }
+
     /// How strongly `thing` is lit at `now` (1 at first, then down to 0).
     fn strength(&mut self, thing: &Thing, now: f64) -> Option<f32> {
         let since = *self.lit.get_mut(thing)?.get_or_insert(now);
@@ -114,15 +119,18 @@ fn things(snap: &Value) -> BTreeMap<(&str, &str), &Value> {
     out
 }
 
+/// What a snapshot says of a visual from its values: it comes with them.
+const OF_DATA: [&str; 4] = ["data", "data_state", "bound_pending", "issues"];
+
 /// Whether `a` and `b` differ; a visual whose data one of them does not have yet (still computed)
-/// is compared without it.
+/// is compared without it and what is told from it.
 fn differ(a: &Value, b: &Value) -> bool {
     let (Some(x), Some(y)) = (a.as_object(), b.as_object()) else {
         return a != b;
     };
     let no_data = |o: &serde_json::Map<String, Value>| o.get("data").is_none_or(Value::is_null);
     let skip = no_data(x) || no_data(y);
-    let same = |k: &String| (skip && k == "data") || x.get(k) == y.get(k);
+    let same = |k: &String| (skip && OF_DATA.contains(&k.as_str())) || x.get(k) == y.get(k);
     !(x.keys().all(same) && y.keys().all(same))
 }
 

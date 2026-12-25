@@ -14,18 +14,31 @@ pub const POLL: Duration = Duration::from_millis(150);
 /// How long the files must stay unchanged before they are re-read (editors and Desktop write
 /// projects file by file).
 pub const SETTLE: Duration = Duration::from_millis(300);
+/// How often they are checked once nothing was asked of the session nor changed for [`QUIET`], and
+/// at the least however long a check takes.
+pub const QUIET_POLL: Duration = Duration::from_secs(1);
+const QUIET: Duration = Duration::from_secs(60);
+/// A check is followed by a wait this many times as long as it took: a project of thousands of
+/// files, or one on a slow share, does not keep a processor busy.
+const REST: u32 = 50;
 /// Most files fingerprinted in a folder, and how deep it looks.
 const MAX_WATCHED_FILES: usize = 20_000;
 const MAX_WATCH_DEPTH: usize = 16;
 /// Extensions of the files that make up a model or a report.
 const WATCHED_EXTENSIONS: &[&str] = &["tmdl", "bim", "json", "pbir", "pbism", "pbip", "pbix", "pbit"];
 /// Folders never descended into: Desktop's local cache and VCS metadata.
-const SKIPPED_DIRS: &[&str] = &[".pbi", ".git", "node_modules", "StaticResources", "CustomVisuals"];
+const SKIPPED_DIRS: &[&str] = &[".pbi", ".git", "node_modules"];
+/// Folders of a report whose files are its own, whatever their extension (images, themes, visuals).
+const RESOURCE_DIRS: &[&str] = &["StaticResources", "CustomVisuals"];
 
 /// What to watch for `path`: the project's item folders once it is open, otherwise the path
 /// itself (plus `<stem>.SemanticModel` / `<stem>.Report` next to a `.pbip` file).
 pub fn watch_roots(path: &Path, session: &Session) -> Vec<PathBuf> {
     let mut roots = vec![path.to_path_buf()];
+    // the rows, which a refresh by another program changes (`.pbi` is not looked into otherwise)
+    if let Some(Source::Project { project, .. }) = &session.source {
+        roots.extend(crate::disk::row_files(project));
+    }
     if path.is_dir() {
         return roots;
     }
@@ -81,7 +94,7 @@ fn collect(path: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128)>) {
                 if !SKIPPED_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s)) {
                     collect(&child, depth + 1, out);
                 }
-            } else if watched(&child) {
+            } else if watched(&child) || (in_resources(path) && !name.starts_with('.')) {
                 collect(&child, depth + 1, out);
             }
             if out.len() >= MAX_WATCHED_FILES {
@@ -96,6 +109,14 @@ fn collect(path: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128)>) {
             .map_or(0, |d| d.as_nanos());
         out.push((path.to_path_buf(), meta.len(), modified));
     }
+}
+
+/// Whether `dir` is a folder of a report's resources, or one inside it.
+fn in_resources(dir: &Path) -> bool {
+    dir.iter()
+        .rev()
+        .take(MAX_WATCH_DEPTH)
+        .any(|n| RESOURCE_DIRS.iter().any(|r| n.eq_ignore_ascii_case(r)))
 }
 
 /// Model and report files, plus `.platform` item files.
@@ -122,6 +143,20 @@ pub fn unchecked(snap: &serde_json::Value) -> bool {
     pending.and_then(serde_json::Value::as_bool) == Some(true)
 }
 
+/// Whether a visual of the snapshot has no values for want of memory: others let go of theirs, so the
+/// snapshot is not one to keep.
+pub fn short_of_memory(snap: &serde_json::Value) -> bool {
+    let pages = snap.pointer("/report/pages").and_then(|p| p.as_array());
+    let visuals = pages
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("visuals")?.as_array());
+    visuals.flatten().any(|v| {
+        let reason = v.pointer("/data/reason").and_then(|r| r.as_str());
+        reason.is_some_and(bicraft_mem::Refused::is_said_in)
+    })
+}
+
 /// The visuals still without their data, on the page shown and in all the pages.
 pub fn visuals_waiting(snap: &serde_json::Value) -> (usize, usize) {
     let shown = snap.pointer("/report/active_page");
@@ -145,17 +180,24 @@ fn waiting(page: &serde_json::Value) -> usize {
     visuals.into_iter().flatten().filter(waits).count()
 }
 
-/// Waits for the watched files to change and settle: call [`Watcher::poll`] every [`POLL`];
-/// it answers `true` once a change has stayed the same for [`SETTLE`].
+/// Waits for the watched files to change and settle: call [`Watcher::poll`] every
+/// [`Watcher::wait`];
+/// it answers `true` once a change has stayed the same for [`SETTLE`]. What it compares with is the
+/// state of the files before they were read, so a change made while they are read is one too.
 #[derive(Debug)]
 pub struct Watcher {
     roots: Vec<PathBuf>,
     loaded: u64,
     pending: Option<(u64, Instant)>,
+    /// When the session was last used or its files changed ([`Watcher::used`]).
+    used: Instant,
+    /// How long the last check took.
+    took: Duration,
 }
 
 impl Watcher {
-    /// Watches `path` as `session` opened it.
+    /// Watches `path` as `session` has it open; before the first read, `session` is an empty one and
+    /// [`Watcher::reloaded`] follows the read.
     pub fn new(path: &Path, session: &Session) -> Watcher {
         let roots = watch_roots(path, session);
         let loaded = fingerprint(&roots);
@@ -163,19 +205,49 @@ impl Watcher {
             roots,
             loaded,
             pending: None,
+            used: Instant::now(),
+            took: Duration::ZERO,
         }
+    }
+
+    /// How long to wait before the next [`Watcher::poll`]: [`POLL`] while the session is used,
+    /// up to [`QUIET_POLL`] while nobody touches it, so that a window left open for days leaves
+    /// the processor alone.
+    pub fn wait(&self) -> Duration {
+        if self.pending.is_some() {
+            return POLL;
+        }
+        if self.used.elapsed() >= QUIET {
+            return QUIET_POLL;
+        }
+        self.took.saturating_mul(REST).clamp(POLL, QUIET_POLL)
+    }
+
+    /// Something was asked of the session.
+    pub fn used(&mut self) {
+        self.used = Instant::now();
     }
 
     /// `true` when the files changed and settled since the last load: the caller re-reads them,
     /// then calls [`Watcher::reloaded`].
     pub fn poll(&mut self) -> bool {
+        let start = Instant::now();
         let now = fingerprint(&self.roots);
+        self.took = start.elapsed();
         if now == self.loaded {
             self.pending = None;
             return false;
         }
+        self.used = start;
         match self.pending {
-            Some((seen, since)) if seen == now => since.elapsed() >= SETTLE,
+            Some((seen, since)) if seen == now => {
+                let settled = since.elapsed() >= SETTLE;
+                if settled {
+                    self.loaded = now;
+                    self.pending = None;
+                }
+                settled
+            }
             _ => {
                 self.pending = Some((now, Instant::now()));
                 false
@@ -183,9 +255,17 @@ impl Watcher {
         }
     }
 
-    /// After a re-read: watch what `session` has open now.
+    /// Before a read [`Watcher::poll`] did not ask for: the files as they are now are those read.
+    pub fn reading(&mut self) {
+        self.loaded = fingerprint(&self.roots);
+        self.pending = None;
+    }
+
+    /// After a read: watch what `session` has open now.
     pub fn reloaded(&mut self, path: &Path, session: &Session) {
-        *self = Watcher::new(path, session);
+        if watch_roots(path, session) != self.roots {
+            *self = Watcher::new(path, session);
+        }
     }
 }
 
@@ -216,7 +296,13 @@ mod tests {
         let b = fingerprint(&roots);
         assert_ne!(a, b);
         std::fs::write(d.join("M.SemanticModel/definition/t.tmdl"), "table Tx\n").unwrap();
-        assert_ne!(b, fingerprint(&roots));
+        let c = fingerprint(&roots);
+        assert_ne!(b, c);
+        // and an image of the report, which has no extension of a report's file
+        let images = d.join("M.Report/StaticResources/RegisteredResources");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("logo.png"), "x").unwrap();
+        assert_ne!(c, fingerprint(&roots));
     }
 
     #[test]
@@ -248,6 +334,61 @@ mod tests {
         assert!(w.poll());
         w.reloaded(&f, &s);
         assert!(!w.poll());
+    }
+
+    #[test]
+    fn files_nobody_touches_are_checked_less_often() {
+        let d = temp("quiet");
+        let f = d.join("m.bim");
+        std::fs::write(&f, "{}").unwrap();
+        let mut w = Watcher::new(&f, &Session::new());
+        assert!(!w.poll());
+        w.took = Duration::ZERO;
+        let busy = w.wait();
+        // a slow share: the wait follows what a check costs
+        w.took = Duration::from_millis(10);
+        assert!(w.wait() > busy);
+        w.took = Duration::ZERO;
+        let Some(before) = Instant::now().checked_sub(QUIET) else {
+            return;
+        };
+        w.used = before;
+        assert!(w.wait() > busy);
+        // used again, or changed on the disk: at once
+        w.used();
+        assert_eq!(w.wait(), busy);
+        w.used = before;
+        std::fs::write(&f, "{  }").unwrap();
+        assert!(!w.poll());
+        assert_eq!(w.wait(), busy);
+    }
+
+    #[test]
+    fn a_change_made_while_the_files_are_read_is_one_more() {
+        let d = temp("while-read");
+        let f = d.join("m.bim");
+        std::fs::write(&f, "{}").unwrap();
+        let s = Session::new();
+        let settled = |w: &mut Watcher| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !w.poll() {
+                assert!(Instant::now() < end, "the change was never reported");
+                std::thread::sleep(POLL);
+            }
+        };
+        let mut w = Watcher::new(&f, &s);
+        // (another size: Windows' clock may give two writes in a row the same time)
+        std::fs::write(&f, "{ }").unwrap();
+        settled(&mut w);
+        std::fs::write(&f, "{   }").unwrap();
+        w.reloaded(&f, &s);
+        settled(&mut w);
+        w.reloaded(&f, &s);
+        // and while a read asked for is made
+        w.reading();
+        std::fs::write(&f, "{     }").unwrap();
+        w.reloaded(&f, &s);
+        settled(&mut w);
     }
 
     #[test]

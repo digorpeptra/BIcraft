@@ -76,6 +76,10 @@ export function sections(f: string): string[] {
 interface NumPattern {
     prefix: string;
     suffix: string;
+    /** The section has a digit placeholder or a decimal point: without one its text stands alone. */
+    digits: boolean;
+    /** The literals between two integer placeholders (`# ##0`), each with the placeholders to its right. */
+    between: [string, number][];
     minInt: number;
     minDec: number;
     maxDec: number;
@@ -87,10 +91,11 @@ interface NumPattern {
 }
 
 function readPattern(s: string): NumPattern {
-    const p: NumPattern = { prefix: "", suffix: "", minInt: 0, minDec: 0, maxDec: 0, group: false, shift: 0, exp: null };
+    const p: NumPattern = { prefix: "", suffix: "", digits: false, between: [], minInt: 0, minDec: 0, maxDec: 0, group: false, shift: 0, exp: null };
     let seenDigit = false;
     let inDec = false;
     let pendingCommas = 0;
+    let places = 0;
     for (let i = 0; i < s.length; i++) {
         const c = s[i];
         const lit = (text: string) => {
@@ -113,6 +118,13 @@ function readPattern(s: string): NumPattern {
                 p.group = true;
             }
             pendingCommas = 0;
+            if (!inDec) {
+                if (p.suffix !== "") {
+                    p.between.push([p.suffix, places]);
+                    p.suffix = "";
+                }
+                places++;
+            }
             seenDigit = true;
             if (inDec) {
                 p.maxDec++;
@@ -155,6 +167,8 @@ function readPattern(s: string): NumPattern {
     if (!inDec) {
         p.shift -= 3 * pendingCommas;
     }
+    p.digits = seenDigit;
+    p.between = p.between.map(([text, before]) => [text, places - before] as [string, number]);
     return p;
 }
 
@@ -192,6 +206,24 @@ function groupDigits(int: string, sep: string): string {
     return out;
 }
 
+/** The integer digits with their group separators and the literals of the format between them. */
+function placeDigits(int: string, p: NumPattern, c: Culture): string {
+    if (p.between.length === 0) {
+        return p.group ? groupDigits(int, c.group) : int;
+    }
+    const n = int.length;
+    // literals further left than the first digit come first
+    let out = p.between.map(([text, k]) => (k >= n ? text : "")).join("");
+    for (let i = 0; i < n; i++) {
+        const left = n - i;
+        if (p.group && i > 0 && left % 3 === 0) {
+            out += c.group;
+        }
+        out += p.between.map(([text, k]) => (k === left && k < n ? text : "")).join("") + int[i];
+    }
+    return out;
+}
+
 function applyPattern(x: number, p: NumPattern, c: Culture): [string, boolean] {
     let v = x * Math.pow(10, p.shift);
     let expText = "";
@@ -222,10 +254,8 @@ function applyPattern(x: number, p: NumPattern, c: Culture): [string, boolean] {
     while (int.length < p.minInt) {
         int = "0" + int;
     }
-    if (p.group) {
-        int = groupDigits(int, c.group);
-    }
-    const body = int + (frac.length > 0 ? c.decimal + frac : "") + expText;
+    int = placeDigits(int, p, c);
+    const body = p.digits ? int + (frac.length > 0 ? c.decimal + frac : "") + expText : "";
     return [p.prefix + body + p.suffix, zero];
 }
 
@@ -322,6 +352,13 @@ export function formatNumber(v: number, format: string, locale?: string | null):
     }
     if (f === "" || f.toLowerCase() === "general") {
         return general(v, c);
+    }
+    if (isDateFormat(f)) {
+        // a date or time format reads the number as a date (`h:mm` of 0.5 is 12:00)
+        const p = datePartsOfMs(Math.round((v - OLE_1970) * MS_PER_DAY));
+        if (p) {
+            return vbDate(p, sections(f)[0], c);
+        }
     }
     const secs = sections(scaleCommas(f));
     if (v < 0 && secs.length > 1 && secs[1] !== "") {

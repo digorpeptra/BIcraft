@@ -446,7 +446,7 @@ pub(super) fn dialogs() -> Vec<Dlg> {
                     start: Box::new(None),
                 });
             },
-            Some(|l| l.t("Apply page format", "Appliquer le format").into()),
+            Some(|l| l.t("Apply page format", "Appliquer le format de page").into()),
             cancel,
         ),
         d(
@@ -540,14 +540,19 @@ fn footer(h: &Harness<'_, App>, d: &Dlg, l: Lang) -> Result<(), String> {
 
 /// The app showing the shop report, with no source that answers.
 pub(super) fn shop(lang: &str, loaded: &Loaded, size: (f32, f32)) -> Harness<'static, App> {
-    let mut app = App::new(lang, fixed(Caps::DESKTOP, Some(loaded.clone()))).with_sync_render();
+    let mut shell = fixed(Caps::DESKTOP, Some(loaded.clone()));
+    // Japanese and Chinese letters have no bundled font: a stand-in, one em wide as theirs are
+    let found = Lang::from_tag(lang).needs_face();
+    shell.find_faces = found.then(super::ribbon_tests::em_wide);
+    let mut app = App::new(lang, shell).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
-    // Japanese and Chinese letters have no bundled font: boxes, about as wide
     let mut h = Harness::builder()
         .with_size(egui::vec2(size.0, size.1))
         .allow_missing_glyphs()
         .build_ui_state(
             |ui, app: &mut App| {
+                // (once: a plugin already there is left as it is)
+                ui.ctx().add_plugin(super::every_surface_ui_tests::Kept);
                 app.logic(ui.ctx());
                 app.ui(ui);
             },
@@ -561,6 +566,9 @@ pub(super) fn shop(lang: &str, loaded: &Loaded, size: (f32, f32)) -> Harness<'st
         }
     }
     assert!(h.state().shown.is_some(), "the page was never drawn");
+    for _ in 0..if found { 20 } else { 0 } {
+        h.step();
+    }
     h
 }
 

@@ -1,5 +1,6 @@
 //! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links]
-//! [--data-root DIR] [--backup] [--full]`: `model.refresh` on a PBIX file (the new rows go into its
+//! [--data-root DIR] [--backup] [--full] [--apply-refresh-policy] [--effective-date yyyy-MM-dd]
+//! [--partition NAME]...`: `model.refresh` on a PBIX file (the new rows go into its
 //! `DataModel`) or a PBIP project.
 //!
 //! The Databricks token comes from `BICRAFT_DATABRICKS_TOKEN`, the Snowflake token from
@@ -50,11 +51,19 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
     let mut params = serde_json::Map::new();
     let mut connectors: Vec<Value> = Vec::new();
     let mut tables: Vec<Value> = Vec::new();
+    let mut partitions: Vec<Value> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--allow-connector" => connectors.push(json!(value(&mut it, a)?)),
             "--table" => tables.push(json!(value(&mut it, a)?)),
+            "--partition" => partitions.push(json!(value(&mut it, a)?)),
+            "--apply-refresh-policy" => {
+                params.insert("apply_refresh_policy".into(), json!(true));
+            }
+            "--effective-date" => {
+                params.insert("effective_date".into(), json!(value(&mut it, a)?));
+            }
             "--backup" => {
                 params.insert("backup".into(), json!(true));
             }
@@ -85,8 +94,16 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
     if !connectors.is_empty() {
         params.insert("allow_connectors".into(), Value::Array(connectors));
     }
+    let named: Vec<String> = tables
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     if !tables.is_empty() {
         params.insert("tables".into(), Value::Array(tables));
+    }
+    if !partitions.is_empty() {
+        params.insert("partitions".into(), Value::Array(partitions));
     }
     let mut session = Session::new();
     session.token_source = Some(TokenSource(Arc::new(token)));
@@ -94,7 +111,12 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
     open_with(&mut session, path, None)?;
     let v = session
         .execute("model.refresh", &Value::Object(params))
-        .map_err(|e| (INVALID, e))?;
+        .map_err(|e| {
+            let hinted = named
+                .iter()
+                .fold(e, |e, t| crate::hints::closest_name(&session, t, e));
+            (INVALID, hinted)
+        })?;
     print_json(&v);
     Ok(OK)
 }

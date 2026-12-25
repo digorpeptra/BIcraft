@@ -144,6 +144,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("query.profile", "data_root", PathKind::Clearable),
     ("query.check", "data_root", PathKind::Clearable),
     ("query.expand_columns", "data_root", PathKind::Clearable),
+    ("query.detect_types", "data_root", PathKind::Clearable),
     ("query.export_template", "path", PathKind::One),
     ("source.export_pbids", "path", PathKind::One),
     ("query.export", "out", PathKind::One),
@@ -151,6 +152,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("query.folding", "data_root", PathKind::Clearable),
     ("query.native", "data_root", PathKind::Clearable),
     ("query.diagnose", "data_root", PathKind::Clearable),
+    ("query.column_from_examples", "data_root", PathKind::Clearable),
     ("source.navigate", "path", PathKind::One),
     ("source.navigate", "data_root", PathKind::Clearable),
     ("source.load", "data_root", PathKind::Clearable),
@@ -162,6 +164,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("env.check", "env_file", PathKind::Many),
     ("image.add", "path", PathKind::One),
     ("image.set", "path", PathKind::One),
+    ("shape_map.properties", "path", PathKind::One),
     ("shape_map.set_map", "path", PathKind::One),
     ("visual.import_custom", "path", PathKind::One),
     ("visual.scaffold", "folder", PathKind::One),
@@ -212,7 +215,8 @@ fn only_the_desktop_launch_credentials_and_sign_ins_are_denied_and_only_refresh_
             "file.open_in_desktop",
             "source.credentials",
             "source.sign_in",
-            "source.sign_out"
+            "source.sign_out",
+            "source.proxy"
         ]
     );
     let network: Vec<&str> = COMMANDS
@@ -240,7 +244,7 @@ fn denied_commands_are_not_available_in_server_mode_only() {
         s.available_commands(f).iter().map(|c| c.id).collect()
     };
     assert_eq!(ids(&local, None).len(), COMMANDS.len());
-    assert_eq!(ids(&server, None).len(), COMMANDS.len() - 4);
+    assert_eq!(ids(&server, None).len(), COMMANDS.len() - 5);
     assert!(!server.command_available("source.credentials"));
     assert!(!ids(&server, None).contains(&"file.open_in_desktop"));
     assert!(ids(&local, Some("desktop")).contains(&"file.open_in_desktop"));

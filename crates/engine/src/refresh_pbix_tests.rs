@@ -186,13 +186,13 @@ fn fixture(dir: &TempDir) -> (Session, std::path::PathBuf, std::path::PathBuf) {
     (s, path, data)
 }
 
-fn editor(path: &Path) -> DataModelEditor {
+fn editor(path: &Path) -> DataModelEditor<'static> {
     let pkg = bicraft_opc::Package::open(path).unwrap();
     let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
     DataModelEditor::open(&part.data, &bicraft_pbix::DataModelLimits::default()).unwrap()
 }
 
-fn values(e: &DataModelEditor, table: &str, column: &str) -> Vec<CellValue> {
+fn values(e: &DataModelEditor<'_>, table: &str, column: &str) -> Vec<CellValue> {
     e.column_values(table, column)
         .unwrap_or_else(|err| panic!("{table}[{column}]: {err}"))
 }
@@ -405,7 +405,7 @@ fn refusals_and_force() {
     let e = s
         .execute("model.refresh", &json!({"tables": ["Nope"]}))
         .unwrap_err();
-    assert!(e.contains("not in the model"), "{e}");
+    assert!(e.contains("no table named `Nope`"), "{e}");
     let e = s
         .execute("model.refresh", &json!({"allow_connectors": ["ftp"]}))
         .unwrap_err();
@@ -457,7 +457,7 @@ fn over_the_memory_limit_nothing_is_written() {
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(data.join("products.csv"), "Key,Name,Price\n1,Apple,2\n").unwrap();
     // a pool of its own, so that the limit does not reach the other tests of the process: room
-    // for the part and its backup, not for the rows
+    // for reading the part, not for the rows
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     let part = bicraft_opc::Package::open(&path)
         .unwrap()
@@ -465,7 +465,7 @@ fn over_the_memory_limit_nothing_is_written() {
         .unwrap()
         .data
         .len();
-    let held = editor(&path).backup_len() + part;
+    let held = part * 2;
     pool.set_limit(Some(held + 64));
     s.preview.set_memory_pool(pool);
     let e = s.execute("model.refresh", &json!({})).unwrap_err();
@@ -476,6 +476,92 @@ fn over_the_memory_limit_nothing_is_written() {
     pool.set_limit(None);
     run(&mut s, "model.refresh", json!({}));
     assert_eq!(editor(&path).row_count("Product").unwrap(), Some(1));
+}
+
+/// Under any limit a refresh and a save either go through within it or are refused, naming it,
+/// with the file as it was and the session ready for the next try.
+#[test]
+fn a_refresh_and_a_save_are_whole_or_refused_under_any_limit() {
+    let dir = TempDir::new("pbix-write-limits");
+    let (mut s, path, data) = fixture(&dir);
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    s.preview.set_memory_pool(pool);
+    let pkg = bicraft_opc::Package::open(&path).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap().data.len();
+    let (mut refused, mut done) = ([0, 0], [0, 0]);
+    let mut limit = part / 2;
+    for round in 0..14 {
+        pool.set_limit(Some(limit));
+        let csv = format!("Key,Name,Price\n1,Apple,{round}\n");
+        std::fs::write(data.join("products.csv"), csv).unwrap();
+        let steps = [
+            ("model.refresh", json!({})),
+            ("file.save", json!({"backup": false})),
+        ];
+        for (i, (command, params)) in steps.into_iter().enumerate() {
+            if i == 1 {
+                let measure = json!({"table": "Product", "name": format!("M{round}"), "expression": "1"});
+                run(&mut s, "measure.add", measure);
+            }
+            let before = std::fs::read(&path).unwrap();
+            match s.execute(command, &params) {
+                Ok(_) => {
+                    done[i] += 1;
+                    assert_ne!(std::fs::read(&path).unwrap(), before, "{command} at {limit}");
+                }
+                Err(e) => {
+                    refused[i] += 1;
+                    assert!(e.contains("over the memory limit"), "{command} at {limit}: {e}");
+                    assert_eq!(std::fs::read(&path).unwrap(), before, "{command} at {limit}");
+                    assert_eq!(done[i], 0, "refused at {limit} after a smaller limit did");
+                }
+            }
+            // (the edits of a refused save are still there; without them the next refresh starts)
+            if s.dirty {
+                pool.set_limit(None);
+                run(&mut s, "file.save", json!({"backup": false}));
+                pool.set_limit(Some(limit));
+            }
+            let st = pool.stats();
+            assert!(st.peak <= limit, "{command} at {limit}: {st:?}");
+        }
+        limit = limit * 3 / 2;
+    }
+    assert!(
+        refused.iter().chain(&done).all(|n| *n > 0),
+        "{refused:?} {done:?}"
+    );
+}
+
+/// A part whose backup does not fit is refused by what its framing says, before it is decoded
+/// (here it could not be).
+#[test]
+fn a_backup_over_the_limit_is_refused_before_it_is_decompressed() {
+    let dir = TempDir::new("pbix-open-limit");
+    let (_s, path, _) = fixture(&dir);
+    let mut pkg = bicraft_opc::Package::open(&path).unwrap();
+    let mut part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap().data.clone();
+    let backup = editor(&path).backup_len();
+    let n = part.len();
+    part[n * 3 / 4..].fill(0x55);
+    pkg.put(bicraft_pbix::DATA_MODEL, part, true);
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    let open = || {
+        let stored = crate::preview::store::StoredPart::of(part);
+        crate::write_memory::WriteMemory::open(pool, part, &stored)
+            .map(|_| ())
+            .unwrap_err()
+    };
+    pool.set_limit(Some(n + backup / 2));
+    let e = open();
+    assert!(
+        e.contains("decompressed DataModel") && e.contains("over the memory limit"),
+        "{e}"
+    );
+    pool.set_limit(None);
+    let e = open();
+    assert!(!e.contains("memory"), "{e}");
 }
 
 /// A larger table (200,000 rows from a CSV file) refreshed under a memory limit: what the
@@ -518,7 +604,7 @@ fn a_large_table_refreshes_within_the_memory_limit() {
         .unwrap()
         .data
         .len();
-    let held = editor(&path).backup_len() + part;
+    let held = part * 2;
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     let limit = 256usize << 20;
     pool.set_limit(Some(limit));
@@ -526,7 +612,7 @@ fn a_large_table_refreshes_within_the_memory_limit() {
     let out = run(&mut s, "model.refresh", json!({}));
     assert_eq!(out["tables"][0]["rows"], 250_000, "{out}");
     let st = pool.stats();
-    // the rows were counted on top of the part and its backup (3 columns of 250,000 values: a
+    // the rows were counted on top of what reads the part (3 columns of 250,000 values: a
     // 4-byte code and a 4-byte data id each at least), under the limit, then given back
     assert!(st.peak > held + 250_000 * 3 * 8, "{st:?}");
     assert!(st.peak <= limit, "{st:?}");
@@ -602,7 +688,32 @@ fn gather_fixture(
     data: &Path,
     parallel: usize,
     admit: Option<crate::pbix_struct::Admit<'_>>,
-) -> Result<(DataModelEditor, Vec<String>, crate::pbix_struct::Gathered), String> {
+) -> Result<
+    (
+        DataModelEditor<'static>,
+        Vec<String>,
+        crate::pbix_struct::Gathered,
+    ),
+    String,
+> {
+    gather_fixture_with(path, data, parallel, admit, &[])
+}
+
+/// [`gather_fixture`], the tables `stored` read back from the file.
+fn gather_fixture_with(
+    path: &Path,
+    data: &Path,
+    parallel: usize,
+    admit: Option<crate::pbix_struct::Admit<'_>>,
+    stored: &[&str],
+) -> Result<
+    (
+        DataModelEditor<'static>,
+        Vec<String>,
+        crate::pbix_struct::Gathered,
+    ),
+    String,
+> {
     let pkg = bicraft_opc::Package::open(path).unwrap();
     let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
     let editor = DataModelEditor::open(&part.data, &bicraft_pbix::DataModelLimits::default()).unwrap();
@@ -616,9 +727,16 @@ fn gather_fixture(
         clock: Some(46_000 * 86_400_000),
         admit,
         parallel,
+        stored: stored.iter().map(|t| (*t).to_string()).collect(),
         ..Load::default()
     };
-    let g = crate::pbix_struct::gather(&changes, &base, &editor, &part.data, &ld)?;
+    let g = crate::pbix_struct::gather(
+        &changes,
+        &base,
+        &editor,
+        crate::pbix_struct::Stored::Part(part),
+        &ld,
+    )?;
     Ok((editor, all, g))
 }
 
@@ -649,12 +767,24 @@ fn a_parallel_pbix_load_writes_the_serial_bytes() {
 }
 
 /// Every text column a refresh hands the encoder is marked canonical for how the encoder stores
-/// it, so that it is not made canonical again there (G236).
+/// it, read from its source or back from the file, so that it is not made canonical again there
+/// (G236).
 #[test]
 fn a_pbix_refresh_hands_over_canonical_text() {
     let dir = TempDir::new("pbix-refresh-canonical");
-    let (_s, path, data) = fixture(&dir);
+    let (mut s, path, data) = fixture(&dir);
+    // the file holds its tables' rows once refreshed
+    run(&mut s, "model.refresh", json!({"full": true}));
+    let kept = ["Product", "Sales", "Notes"];
     let (_, _, g) = gather_fixture(&path, &data, 1, None).unwrap();
+    let (_, _, back) = gather_fixture_with(&path, &data, 1, None, &kept).unwrap();
+    let origins = |g: &crate::pbix_struct::Gathered| g.stats.iter().filter(|t| t.origin == "stored").count();
+    assert_eq!((origins(&g), origins(&back)), (0, kept.len()));
+    canonical_texts(&g);
+    canonical_texts(&back);
+}
+
+fn canonical_texts(g: &crate::pbix_struct::Gathered) {
     let mut texts = 0;
     for values in &g.data.tables {
         let t = g.model.table(&values.name).unwrap();
@@ -745,9 +875,9 @@ fn a_pbix_table_over_the_shared_memory_budget_fails_alone() {
         .unwrap()
         .data
         .len();
-    let held = editor(&path).backup_len() + part;
+    let held = part * 2;
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
-    // room for the part, its backup and the small tables, not for Big's 30,000 rows
+    // room for reading the part and for the small tables, not for Big's 30,000 rows
     let limit = held + (16 << 10);
     pool.set_limit(Some(limit));
     s.preview.set_memory_pool(pool);
@@ -759,7 +889,12 @@ fn a_pbix_table_over_the_shared_memory_budget_fails_alone() {
     assert!(!e.contains("'A'") && !e.contains("'C'"), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is untouched");
     let st = pool.stats();
-    assert!(st.peak > held, "the small tables loaded and were counted: {st:?}");
+    assert!(st.peak >= held, "{st:?}");
+    // (refused beside the others, Big loads once more by itself)
+    assert!(
+        (1..=2).contains(&st.refused),
+        "the small tables were admitted: {st:?}"
+    );
     assert!(st.peak <= limit, "{st:?}");
     assert_eq!(st.used, 0, "every reservation is given back: {st:?}");
 }
@@ -801,4 +936,244 @@ fn a_sheet_whose_last_column_starts_far_down_is_refreshed() {
         json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(T), \"s\", SUM(T[Column2]))"}),
     );
     assert_eq!(q["results"][0]["rows"][0], json!({"[n]": 66_000, "[s]": 9}));
+}
+
+/// A table read by the ranges of its refresh policy holds its stored rows beside those it puts
+/// together: both are counted, and a refresh that has no room for them is refused as they are read.
+#[test]
+fn the_rows_a_refresh_by_ranges_holds_are_counted() {
+    let dir = TempDir::new("pbix-refresh-ranges-memory");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let csv = data.join("days.csv");
+    let mut text = String::from("Day,Amount\n");
+    for i in 0..100_000 {
+        text.push_str(&format!("2026-{:02}-{:02},{}\n", i % 12 + 1, i % 28 + 1, i));
+    }
+    std::fs::write(&csv, text).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Ranges"}));
+    for (name, date) in [("RangeStart", "2026, 1, 1"), ("RangeEnd", "2027, 1, 1")] {
+        let e = format!("#datetime({date}, 0, 0, 0) meta [IsParameterQuery=true, Type=\"DateTime\"]");
+        run(&mut s, "expression.add", json!({"name": name, "expression": e}));
+    }
+    let m = format!(
+        "let Source = Table.PromoteHeaders(Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\"])), \
+         Typed = Table.TransformColumnTypes(Source, {{{{\"Day\", type datetime}}, {{\"Amount\", Int64.Type}}}}, \"en-US\") \
+         in Table.SelectRows(Typed, each [Day] >= RangeStart and [Day] < RangeEnd)",
+        escape(&csv)
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Days", "m": m, "data_root": data}),
+    );
+    run(
+        &mut s,
+        "table.set_refresh_policy",
+        json!({"table": "Days", "store": {"n": 2, "unit": "year"}, "refresh": {"n": 1, "unit": "day"}}),
+    );
+    let path = dir.join("ranges.pbix");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let on = |day: &str| json!({"apply_refresh_policy": true, "effective_date": day});
+    run(&mut s, "model.refresh", on("2027-01-01"));
+    let bytes = std::fs::read(&path).unwrap();
+    let part = bicraft_opc::Package::open(&path)
+        .unwrap()
+        .get(bicraft_pbix::DATA_MODEL)
+        .unwrap()
+        .data
+        .len();
+    let e = editor(&path);
+    let one: usize = ["Day", "Amount"]
+        .iter()
+        .map(|c| e.column_coded("Days", c).unwrap().heap_bytes())
+        .sum();
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    // room for the rows once, not for both
+    let limit = part * 2 + one + one / 2;
+    pool.set_limit(Some(limit));
+    s.preview.set_memory_pool(pool);
+    let refused = s.execute("model.refresh", &on("2027-01-02")).unwrap_err();
+    assert!(
+        refused.contains("partition `2026`") && refused.contains("rows need about"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(pool.stats().used, 0, "every reservation is given back");
+    pool.set_limit(None);
+    run(&mut s, "model.refresh", on("2027-01-02"));
+    assert_eq!(editor(&path).row_count("Days").unwrap(), Some(100_000));
+}
+
+/// Values that no longer read as their column's type are told by the refresh of a PBIX too.
+#[test]
+fn a_pbix_refresh_says_which_values_no_longer_read_as_their_type() {
+    let dir = TempDir::new("pbix-refresh-unread");
+    let (mut s, _path, data) = fixture(&dir);
+    std::fs::write(
+        data.join("products.csv"),
+        "Key,Name,Price\n1,Apple,1\n2,Pear,soon\n3,Fig,\n",
+    )
+    .unwrap();
+    let out = run(&mut s, "model.refresh", json!({}));
+    let said = out["warnings"].to_string();
+    assert!(
+        said.contains("'Product'") && said.contains("`Price` (1)"),
+        "{out}"
+    );
+}
+
+/// A PBIX of two tables of 40,000 rows, its folder of sources, and what writes them again, other amounts
+/// for each number given.
+fn two_large(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf, impl Fn(i64)) {
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let write = {
+        let data = data.clone();
+        move |k: i64| {
+            for (name, step) in [("a.csv", 7), ("b.csv", 13)] {
+                let mut s = String::from("Id,Shop,Amount\n");
+                for i in 0..40_000i64 {
+                    s.push_str(&format!("{i},S{},{}\n", i % 97, i * step * k % 1000));
+                }
+                std::fs::write(data.join(name), s).unwrap();
+            }
+        }
+    };
+    write(1);
+    let path = dir.join("two.pbix");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Two"}));
+    for (name, file) in [("A", "a.csv"), ("B", "b.csv")] {
+        let m = format!(
+            "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001]), \
+             Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+             Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Shop\", type text}}, {{\"Amount\", Int64.Type}}}}) in Typed",
+            escape(&data.join(file))
+        );
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": name, "m": m, "data_root": data}),
+        );
+    }
+    run(&mut s, "model.set", json!({"parallel_loading": 4}));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    (path, data, write)
+}
+
+/// What is computed from a table read in a refresh is computed from its encoded form, once its rows are
+/// gone: the calculated tables and columns have the values of a file written from the same rows.
+#[test]
+fn what_is_computed_reads_the_tables_already_encoded() {
+    let dir = TempDir::new("pbix-refresh-encoded");
+    let (path, data, write) = two_large(&dir);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+    for (table, name, expression) in [
+        ("A", "Double", "A[Amount] * 2"),
+        ("A", "Rank", "LEN(A[Shop]) * 100 + A[Amount]"),
+        ("B", "Twice", "B[Amount] + B[Id]"),
+    ] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": table, "name": name, "expression": expression}),
+        );
+    }
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Shops", "dax": "SUMMARIZE(B, B[Shop], \"Total\", SUM(B[Amount]))"}),
+    );
+    run(&mut s, "file.save", json!({}));
+    write(3);
+    run(&mut s, "model.refresh", json!({}));
+    let e = editor(&path);
+    let amounts = |step: i64| (0..40_000i64).map(move |i| i * step * 3 % 1000);
+    assert_eq!(values(&e, "A", "Amount"), ints(&amounts(7).collect::<Vec<_>>()));
+    let double: Vec<i64> = amounts(7).map(|a| a * 2).collect();
+    assert_eq!(values(&e, "A", "Double"), ints(&double));
+    let twice: Vec<i64> = amounts(13).zip(0..).map(|(a, i)| a + i).collect();
+    assert_eq!(values(&e, "B", "Twice"), ints(&twice));
+    assert_eq!(e.row_count("Shops").unwrap(), Some(97));
+    let mut totals = vec![0i64; 97];
+    for (i, a) in amounts(13).enumerate() {
+        totals[i % 97] += a;
+    }
+    assert_eq!(values(&e, "Shops", "Total"), ints(&totals));
+}
+
+/// The rows of a table loaded for a write are held until it is encoded, not until the last table is
+/// loaded: the write is then given the files of both and no value, and the files are what is reserved.
+#[test]
+fn a_table_lets_go_of_its_rows_once_encoded() {
+    let dir = TempDir::new("pbix-refresh-lets-go");
+    let (path, data, _) = two_large(&dir);
+    let pkg = bicraft_opc::Package::open(&path).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let all = ["A", "B"].map(String::from);
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    pool.set_limit(Some(1 << 30));
+    let gathered = |counted: bool| {
+        let stored = crate::preview::store::StoredPart::of(part);
+        let (memory, editor) = WriteMemory::open(pool, part, &stored).unwrap();
+        let before = pool.stats().used;
+        let base = editor.base().clone();
+        let ld = Load {
+            root: Some(&data),
+            memory: counted.then_some(&memory),
+            ..Load::default()
+        };
+        let changes = editor.changes_refreshing(&base, &all);
+        let of = crate::pbix_struct::Stored::Part(part);
+        let g = crate::pbix_struct::gather(&changes, &base, &editor, of, &ld).unwrap();
+        (g, pool.stats().used - before)
+    };
+    let (whole, _) = gathered(false);
+    // (a caller that does not write reads the values)
+    assert!(whole.encoded.is_empty());
+    assert!(whole.data.tables.iter().all(|t| t.columns.len() == 3));
+    let (g, held) = gathered(true);
+    let names: Vec<&str> = g.encoded.iter().map(|t| t.name()).collect();
+    assert_eq!(names, ["A", "B"]);
+    assert!(g.data.tables.iter().all(|t| t.columns.is_empty()));
+    let files: usize = g.encoded.iter().map(|t| t.heap_bytes()).sum();
+    assert!(files > 0);
+    assert_eq!(held, files);
+}
+
+/// Two tables whose rows do not fit together under a limit are refreshed under it, one after the other.
+#[test]
+fn tables_that_do_not_fit_together_load_one_after_the_other() {
+    let dir = TempDir::new("pbix-refresh-one-at-a-time");
+    let (path, data, write) = two_large(&dir);
+    let refresh = |tables: Value, limit: usize| {
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(limit));
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+        s.preview.set_memory_pool(pool);
+        let out = s.execute("model.refresh", &json!({"tables": tables, "full": true}));
+        assert_eq!(pool.stats().used, 0);
+        (out, pool.stats())
+    };
+    // the least that one table takes, about
+    let mut limit = 4usize << 20;
+    let one = loop {
+        write(2);
+        let (out, stats) = refresh(json!(["A"]), limit);
+        match out {
+            Ok(_) => break stats.peak,
+            Err(e) => assert!(e.contains("over the memory limit"), "{e}"),
+        }
+        limit = limit * 9 / 8;
+        assert!(limit < 1 << 30);
+    };
+    write(5);
+    let (out, stats) = refresh(json!(["A", "B"]), limit * 5 / 4);
+    let out = out.unwrap_or_else(|e| panic!("{one} for one table, {limit}: {e}"));
+    assert_eq!(out["tables"].as_array().unwrap().len(), 2, "{out}");
+    assert!(stats.peak <= limit * 5 / 4, "{stats:?}");
 }

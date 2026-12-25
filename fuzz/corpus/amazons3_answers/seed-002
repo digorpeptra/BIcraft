@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="UTF-8"?><Error><Code>AuthorizationHeaderMalformed</Code><Message>The authorization header is malformed.</Message><Region>eu-west-1</Region><Endpoint>sales.s3.eu-west-1.amazonaws.com</Endpoint><RequestId>1</RequestId></Error>

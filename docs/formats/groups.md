@@ -250,9 +250,11 @@ in `crates/engine/tests/desktop/group_data.json`.
 **BIcraft since 2026-12-18.** `visual.group_points` follows these rules: it joins the group column
 the visual shows as a `GroupRef` of the points' column, else adds `<column> (groups)`, `… 2`, …;
 it shows a new group in an empty legend as a `GroupRef` (in the column's place elsewhere,
-BIcraft's own choice); it refuses tables, matrices, points of two columns and true/false columns,
+BIcraft's own choice), also when the visual shows the column as a level of a hierarchy (since
+2026-12-23; not observed in Desktop); it refuses tables, matrices, points of two columns and true/false columns,
 and the menu has no Group data on a table or a matrix. The snapshot lists a `GroupRef` field as
 its group column (`kind: column`, with `grouped`: the column it groups), and the viewer evaluates
 it as that column. `column.group` writes `SummarizationSetBy = Automatic`. `column.group` still
 makes list groups of true/false columns: BIcraft's own, which Desktop computes but offers no way to
-make or edit.
+make or edit. A rename of the group column (or of its table) follows into the
+`GroupRef`: its `Property`, and its `queryRef` with the formatting that names it (since 2026-12-23).

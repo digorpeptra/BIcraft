@@ -57,7 +57,7 @@ pub fn strip_legacy(report: &mut Report) {
         }
     }
     for b in &mut report.bookmarks {
-        add_visual_containers(&mut b.document);
+        add_visual_containers(std::sync::Arc::make_mut(&mut b.document));
     }
     // Without `useStylableVisualContainerHeader: true`, Desktop writes no visual groups: it removes
     // the group containers and places each member at its position plus the positions of all its

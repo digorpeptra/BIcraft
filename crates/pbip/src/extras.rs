@@ -9,7 +9,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::create::replace_file;
+use bicraft_env::changes::Changes;
+
+use crate::save::write_all;
 use crate::{Error, Project, ReportFormat, locate, read_capped};
 
 /// The data cache, relative to the semantic model folder.
@@ -53,10 +55,9 @@ pub fn read_cache_abf(project: &Project) -> Result<Option<Vec<u8>>, Error> {
 /// Writes `bytes` as the project's `.pbi/cache.abf` (through a temporary sibling and a rename).
 pub fn write_cache_abf(project: &Project, bytes: &[u8]) -> Result<(), Error> {
     let path = cache_abf_path(project).ok_or_else(|| Error::NoModel(project.root.clone()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.into(), e))?;
-    }
-    write_bytes(&path, bytes)
+    let mut c = Changes::new();
+    c.write(path, bytes.to_vec());
+    write_all(project, c)
 }
 
 /// The project's `diagramLayout.json` text, or `None` when it has none.
@@ -74,13 +75,20 @@ pub fn read_diagram_layout(project: &Project) -> Result<Option<String>, Error> {
 
 /// Writes `text` (JSON) as the project's `diagramLayout.json`, UTF-8 without BOM.
 pub fn write_diagram_layout(project: &Project, text: &str) -> Result<(), Error> {
+    let mut c = Changes::new();
+    plan_diagram_layout(project, text, &mut c)?;
+    write_all(project, c)
+}
+
+pub(crate) fn plan_diagram_layout(project: &Project, text: &str, c: &mut Changes) -> Result<(), Error> {
     let dir = project
         .semantic_model
         .as_ref()
         .ok_or_else(|| Error::NoModel(project.root.clone()))?;
     let path = dir.join(DIAGRAM_LAYOUT);
     check_json(&path, text)?;
-    replace_file(&path, text.strip_prefix('\u{feff}').unwrap_or(text))
+    c.write(path, text.strip_prefix('\u{feff}').unwrap_or(text).into());
+    Ok(())
 }
 
 /// The text of a legacy project's `report.json`, or `None` when the report is not legacy.
@@ -136,22 +144,16 @@ pub fn write_copilot_files(project: &Project, files: &[(String, Vec<u8>)]) -> Re
         .semantic_model
         .as_ref()
         .ok_or_else(|| Error::NoModel(project.root.clone()))?;
-    let mut targets = Vec::with_capacity(files.len());
+    let mut c = Changes::new();
     for (rel, bytes) in files {
         let path = relative_path(dir, rel, &COPILOT_FOLDERS)
             .map_err(|why| Error::BadDefinition(dir.join(rel), why))?;
-        targets.push((path, bytes));
-    }
-    for (path, bytes) in targets {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.into(), e))?;
-        }
-        write_bytes(&path, bytes)?;
+        c.write(path, bytes.clone());
     }
     if files.iter().any(|(rel, _)| rel.starts_with("Copilot/")) {
-        raise_pbism_version(dir)?;
+        raise_pbism_version(dir, &mut c)?;
     }
-    Ok(())
+    write_all(project, c)
 }
 
 /// `definition.pbism` version from which Desktop reads the `Copilot/` folder: 6.0
@@ -160,7 +162,7 @@ pub const COPILOT_PBISM_VERSION: &str = bicraft_versions::PBISM_COPILOT_VERSION;
 
 /// Raises `definition.pbism`'s `version` to [`COPILOT_PBISM_VERSION`] when it is lower, changing
 /// nothing else in the file.
-fn raise_pbism_version(dir: &Path) -> Result<(), Error> {
+fn raise_pbism_version(dir: &Path, c: &mut Changes) -> Result<(), Error> {
     let path = dir.join("definition.pbism");
     let text = read_text(&path)?;
     let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Json(path.clone(), e))?;
@@ -188,7 +190,8 @@ fn raise_pbism_version(dir: &Path) -> Result<(), Error> {
     out.push_str(text.get(..at).unwrap_or_default());
     out.push_str(&format!("\"{COPILOT_PBISM_VERSION}\""));
     out.push_str(text.get(at + needle.len()..).unwrap_or_default());
-    replace_file(&path, &out)
+    c.write(path, out.into_bytes());
+    Ok(())
 }
 
 fn walk(
@@ -251,18 +254,13 @@ pub fn write_legacy_report(
         .ok_or_else(|| Error::NoReport(project.root.clone()))?;
     let report_json = dir.join("report.json");
     check_json(&report_json, layout)?;
-    // Validate every path before writing anything.
-    let mut targets = Vec::with_capacity(resources.len());
+    let mut c = Changes::new();
     for (rel, bytes) in resources {
-        targets.push((resource_path(dir, rel)?, bytes));
+        c.write(resource_path(dir, rel)?, bytes.clone());
     }
-    for (path, bytes) in targets {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.into(), e))?;
-        }
-        write_bytes(&path, bytes)?;
-    }
-    replace_file(&report_json, layout.strip_prefix('\u{feff}').unwrap_or(layout))?;
+    let layout = layout.strip_prefix('\u{feff}').unwrap_or(layout);
+    c.write(report_json, layout.as_bytes().to_vec());
+    write_all(project, c)?;
     let definition = dir.join("definition");
     if definition.is_dir() {
         std::fs::remove_dir_all(&definition).map_err(|e| Error::Io(definition, e))?;
@@ -332,22 +330,6 @@ pub(crate) fn check_json(path: &Path, text: &str) -> Result<(), Error> {
         Ok(_) => Err(Error::BadDefinition(path.into(), "not a JSON object")),
         Err(e) => Err(Error::Json(path.into(), e)),
     }
-}
-
-/// Writes `bytes` through a temporary sibling and a rename.
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = path.with_file_name(format!(".{file_name}.bicraft-tmp"));
-    let result = std::fs::write(&temp, bytes)
-        .map_err(|e| Error::Io(temp.clone(), e))
-        .and_then(|()| std::fs::rename(&temp, path).map_err(|e| Error::Io(path.into(), e)));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
 }
 
 #[cfg(test)]

@@ -40,8 +40,8 @@ filter = 'package(bicraft-engine) & test(/^preview::general::(storage_tests::sto
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 # The exports of 60,000 groups past the grouping caps (crates/engine/src/export_data_tests.rs):
-# the first about 20 s since 2026-12-23 (6,000 rows written), 130 s alone at full size, killed at 300 s once other
-# builds loaded the machine; ten minutes before they are killed, as the tests above.
+# the first about 20 s since 2026-12-23 (3,000 rows written), 130 s alone at full size, killed at
+# 300 s once other builds loaded the machine; ten minutes before they are killed, as the tests above.
 [[profile.default.overrides]]
 filter = 'package(bicraft-engine) & test(/^export_data::tests::(an_export_sorted_by_a_value_past_the_grouping_caps_|an_iterator_bicraft_does_not_stream_|an_ascending_export_past_the_grouping_caps_)/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
@@ -50,40 +50,49 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 filter = 'package(bicraft-engine) & test(/^export_data::tests::(an_export_sorted_by_a_value_past_the_grouping_caps_|an_iterator_bicraft_does_not_stream_|an_ascending_export_past_the_grouping_caps_)/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
-# Every command against empty and hostile params in four session states (about 300,000 runs):
-# a few minutes alone, more while other builds load the machine; ten minutes before it is killed.
+# Tests that write hundreds of projects to the disk: 25 to 60 s on GitHub's Linux machines, 230 to more than 300 s on its Windows
+# ones (measured 2026-12-24), where each file written is looked at; ten minutes before they are killed.
 [[profile.default.overrides]]
-filter = 'package(bicraft-engine) & binary(hostile_params)'
+filter = 'package(bicraft-engine-tests) & test(/^(merge::pairs::pairs_of_changes_|undo::tests::undo_gives_back_)/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
-filter = 'package(bicraft-engine) & binary(hostile_params)'
+filter = 'package(bicraft-engine-tests) & test(/^(merge::pairs::pairs_of_changes_|undo::tests::undo_gives_back_)/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
-# The UI speed tests (crates/ui/src/tests/speed_ui_tests.rs, docs/ui-perf.md) time the window's
+# The longest tests of the engine (20 to 40 s on four cores, docs/ci.md "Shorter tests") start first:
+# in the order of their names the templates' came last, one core busy and the others idle.
+[[profile.default.overrides]]
+filter = 'package(bicraft-engine-tests) & (test(/^templates_(checks_)?tests::every_te/) | binary(hostile_params) | binary(fuzz_smoke))'
+priority = 50
+
+[[profile.ci.overrides]]
+filter = 'package(bicraft-engine-tests) & (test(/^templates_(checks_)?tests::every_te/) | binary(hostile_params) | binary(fuzz_smoke))'
+priority = 50
+
+# The UI speed tests (crates/ui/src/tests/speed_ui_tests.rs and frame_cost_tests.rs, docs/ui-perf.md) time the window's
 # frames: they run alone, every other test waiting, so their budgets measure the UI and not the
 # builds and tests around them.
 [[profile.default.overrides]]
-filter = 'package(bicraft-ui) & test(/speed_ui_tests::/)'
+filter = 'package(bicraft-ui) & test(/speed_ui_tests::|frame_cost_tests::/)'
 threads-required = "num-cpus"
 
 [[profile.ci.overrides]]
-filter = 'package(bicraft-ui) & test(/speed_ui_tests::/)'
+filter = 'package(bicraft-ui) & test(/speed_ui_tests::|frame_cost_tests::/)'
 threads-required = "num-cpus"
 
 [[profile.heavy.overrides]]
-filter = 'package(bicraft-ui) & test(/speed_ui_tests::/)'
+filter = 'package(bicraft-ui) & test(/speed_ui_tests::|frame_cost_tests::/)'
 threads-required = "num-cpus"
 
-# Tests whose limit is elapsed time (the export preview's work cap beside time intelligence, the
-# accept loop's latency): they run alone too, so the limit measures the code, not the load of
-# the tests around them.
+# Tests whose limit is elapsed time (the export preview's work cap beside time intelligence): they
+# run alone too, so the limit measures the code, not the load of the tests around them.
 [[profile.default.overrides]]
-filter = '(package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)) | (package(bicraft-http) & test(=tests::sequential_connections_do_not_wait_for_an_accept_poll))'
+filter = 'package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)'
 threads-required = "num-cpus"
 
 [[profile.ci.overrides]]
-filter = '(package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)) | (package(bicraft-http) & test(=tests::sequential_connections_do_not_wait_for_an_accept_poll))'
+filter = 'package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)'
 threads-required = "num-cpus"
 
 # The desktop app's screenshot tests (`--features gpu-tests`, run by `cargo xtask heavy`): each

@@ -1,6 +1,7 @@
 //! Import notes: what the reader of a file another tool wrote (`.vpax`, `.pbids`, M text, `.pqt`,
 //! a Dataflow, a CDM `model.json`) remarked and left out of the model, from the snapshot's `import`
-//! and from the `source_read` of `objects.import`.
+//! and from the `source_read` of `objects.import`; and what was done, on opening a project, about a
+//! save that had been interrupted.
 //!
 //! The dialog opens by itself once such a file is read (after Get data, which a `.pbids` opens
 //! first), the status bar's live region says how many notes there are, and the dialog comes back
@@ -164,6 +165,30 @@ fn words(n: &Value, l: Lang) -> Option<String> {
             "La relation {from} → {to} est omise : une colonne manque.",
             from = s("from"),
             to = s("to")
+        ),
+        "save_finished" => l
+            .t(
+                "The last save of this project was interrupted. It is finished now: all of it is in the project.",
+                "Le dernier enregistrement de ce projet a été interrompu. Il est maintenant terminé : tout est dans le projet.",
+            )
+            .to_string(),
+        "save_undone" | "save_dropped" => l
+            .t(
+                "The last save of this project did not complete. The project is as it was before that save.",
+                "Le dernier enregistrement de ce projet n'a pas abouti. Le projet est tel qu'il était avant.",
+            )
+            .to_string(),
+        "save_kept" => crate::tr!(
+            l,
+            "The last save of this project was interrupted, and its files changed since. They were left as they are; what was being saved is in the folder {folder}.",
+            "Le dernier enregistrement de ce projet a été interrompu et ses fichiers ont changé depuis. Ils sont laissés tels quels ; ce qui était en cours d'enregistrement est dans le dossier {folder}.",
+            folder = s("folder")
+        ),
+        "conflict_copies" => crate::tr!(
+            l,
+            "A synchronised folder kept copies of files changed on two machines, and somebody's work may be in them: {files}. Compare each with the file beside it, then remove it.",
+            "Un dossier synchronisé a gardé des copies de fichiers modifiés sur deux machines, et le travail de quelqu'un peut s'y trouver : {files}. Comparez chacune au fichier voisin, puis supprimez-la.",
+            files = s("files")
         ),
         // a kind this window does not know: the engine's own words
         _ => s("text").to_string(),
@@ -329,13 +354,12 @@ pub fn button(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// How far the keys pressed scroll the list, in points: it has no control to focus.
-fn scrolled(ui: &Ui, page: f32) -> f32 {
+/// How far the arrows pressed scroll the list, in points: it has no control to focus.
+fn scrolled(ui: &Ui) -> f32 {
     ui.input(|i| {
         let n = |k: Key| i.num_presses(k) as f32;
         let lines = n(Key::ArrowUp) - n(Key::ArrowDown);
-        let pages = n(Key::PageUp) - n(Key::PageDown);
-        lines * 24.0 + pages * page
+        lines * 24.0
     })
 }
 
@@ -367,10 +391,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(520.0);
+                widgets::dialog_width(ui, 520.0);
                 widgets::dialog_body(ui, "bicraft-import-notes-body", |ui| {
-                    let page = ui.clip_rect().height() * 0.8;
-                    let by = scrolled(ui, page);
+                    let by = scrolled(ui);
                     if by != 0.0 {
                         ui.scroll_with_delta(egui::vec2(0.0, by));
                     }

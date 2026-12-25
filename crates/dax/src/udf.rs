@@ -560,7 +560,7 @@ impl Arg {
 
 fn classify(names: Names<'_>, a: &Expr, is_var: &dyn Fn(&str) -> bool) -> Arg {
     match a {
-        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => Arg::Literal,
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => Arg::Literal,
         Expr::Unary { .. } | Expr::Binary { .. } | Expr::Chain { .. } => Arg::Scalar,
         Expr::TableCtor { .. } => Arg::Table,
         Expr::Name { name, .. } => {

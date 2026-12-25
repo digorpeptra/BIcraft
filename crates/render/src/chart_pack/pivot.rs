@@ -107,7 +107,7 @@ impl Pivot {
             );
         }
         while let Some((p, closing)) = stack.pop() {
-            if slots.len() >= MAX_COLS {
+            if slots.len().saturating_mul(v_i.len().max(1)) >= MAX_COLS {
                 break;
             }
             if closing || p.len() >= nc {
@@ -121,6 +121,14 @@ impl Pivot {
             let below: Vec<_> = below.filter(|c| c.starts_with(&p)).cloned().collect();
             stack.extend(below.into_iter().rev().map(|p| (p, false)));
         }
+        // the columns past the limit, a value each
+        let deepest: HashSet<String> = ds
+            .rows
+            .iter()
+            .map(|r| path_key(prefix(r, &c_i, nc).iter()))
+            .collect();
+        let drawn = slots.iter().filter(|(_, closing)| !closing).count();
+        let cols_left = deepest.len().saturating_sub(drawn).saturating_mul(v_i.len());
         let mut numbers: HashMap<String, usize> = HashMap::new();
         let mut cols = Vec::new();
         let mut heads: Vec<Value> = Vec::new();
@@ -145,8 +153,14 @@ impl Pivot {
         let data: Vec<&[Value]> = ds.rows.iter().map(Vec::as_slice).collect();
         let open = |p: &[Value]| row_open(ds.row_exp.as_ref(), ds.row_levels, nr, p);
         let below = member_levels(&data, &cube.order, &r_i, MAX_ROWS);
-        let mut rows: Vec<(Vec<Value>, Option<bool>)> = outline(&below, &open, &|_| false, MAX_ROWS - 1)
+        let shown = outline(&below, &open, &|_| false, MAX_ROWS);
+        // the grand total has a row of its own
+        if shown.len() >= MAX_ROWS && input.get("unread").is_none() {
+            input["unread"] = json!({"all": null});
+        }
+        let mut rows: Vec<(Vec<Value>, Option<bool>)> = shown
             .into_iter()
+            .take(MAX_ROWS - 1)
             .map(|(p, kind)| {
                 let state = (p.len() < nr).then_some(kind == RowKind::Open);
                 (p, state)
@@ -206,6 +220,7 @@ impl Pivot {
             v_i.iter().filter_map(|i| ds.cols.get(*i)).map(f).collect()
         };
         input["body"] = Value::Array(body);
+        input["colsLeft"] = json!(cols_left);
         input["cols"] = Value::Array(if v_i.is_empty() { Vec::new() } else { heads });
         input["names"] = json!(of(&|c| c.name.clone()));
         input["formats"] = json!(of(&|c| c.fmt.clone()));

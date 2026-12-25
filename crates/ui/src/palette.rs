@@ -161,6 +161,20 @@ pub fn rows(app: &App, query: &str) -> Vec<Row> {
         .collect()
 }
 
+impl Row {
+    /// What a screen reader is told of the highlighted row, `i` of `n`.
+    fn said(&self, l: Lang, i: usize, n: usize) -> String {
+        let place = crate::keyboard::row_place(i, n, l);
+        match &self.state {
+            Ok(()) => format!("{}, {place}, {}", self.label, self.path),
+            Err(why) => {
+                let why = crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why);
+                format!("{}, {why}, {place}", self.label)
+            }
+        }
+    }
+}
+
 // --- opening and running --------------------------------------------------------------------
 
 /// Opens the palette (or closes it when it is open).
@@ -194,11 +208,17 @@ pub fn choose(app: &mut App, id: &str, always_form: bool) {
     }
 }
 
-/// The palette's key (Ctrl+Shift+P, in every view, the File view too). Returns true while the
+/// The palette's key (Ctrl+Shift+P, in every view, the File view too; Alt+Q as well in a browser:
+/// Firefox opens a private window for the first and never hands it to a page). Returns true while the
 /// palette or a form is open: the window's other keys wait.
 pub fn keys(app: &mut App, ui: &egui::Ui) -> bool {
-    let pal = ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::P));
+    let browser = app.caps().reserved_keys;
+    let pal = ui.input_mut(|i| {
+        crate::keyboard::chord(i, Key::P, |m| m.command && m.shift)
+            || (browser && i.consume_key(egui::Modifiers::ALT, Key::Q))
+    });
     if pal {
+        app.keyboard.keyboard = true;
         toggle(app);
         return true;
     }
@@ -250,13 +270,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if enter && let Some(r) = rows.get(p.sel) {
         chosen = Some((r.id, shift));
     }
+    // higher in a low window
+    let room = ctx.content_rect().height();
+    let top = 90.0_f32.min(room * 0.1);
     egui::Window::new(l.t("Command palette", "Palette de commandes"))
         .id(egui::Id::unique("bicraft-palette"))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .fixed_size(Vec2::new(520.0, 380.0))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
+        .fixed_size(Vec2::new(520.0, 380.0_f32.min(room - top - 24.0).max(160.0)))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top))
         .show(ctx, |ui| {
             let before = p.query.clone();
             let name = l.t("Search commands", "Rechercher une commande");
@@ -273,7 +296,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             if p.query != before {
                 p.sel = 0;
+                // the rows of the new search, in the next frame
+                ctx.request_repaint();
             }
+            // the focus stays in the search box: the row that Enter would run is said, once there
+            // is a search or a move (the palette's name comes first)
+            let asked = !p.query.trim().is_empty() || p.sel > 0;
+            let said = match rows.get(p.sel) {
+                _ if !asked || p.query != before => String::new(),
+                Some(r) => r.said(l, p.sel, rows.len()),
+                None => l
+                    .t("No command matches.", "Aucune commande ne correspond.")
+                    .to_string(),
+            };
+            crate::keyboard::say(ui, &said);
             ui.add_space(4.0);
             let h = ui.available_height() - 22.0;
             egui::ScrollArea::vertical()
@@ -366,7 +402,7 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
         p.text(
             top.right_center(),
             Align2::RIGHT_CENTER,
-            crate::chord_label::label(s, ui.ctx().os()),
+            crate::chord_label::keys(s, l, ui.ctx().os()),
             theme::font(11.0),
             side(t.text_faint),
         );
@@ -385,7 +421,14 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
     }
     let label = r.label;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
-    crate::panes::reason(resp, l, &r.state)
+    let resp = crate::panes::reason(resp, l, &r.state);
+    // two commands may have one name in a language: the line under it tells them apart
+    let mut about = format!("{} · {}", r.path, r.id);
+    if let Err(why) = &r.state {
+        about.push_str(&format!(" · {why}"));
+    }
+    crate::widgets::about(&resp, &about);
+    resp
 }
 
 #[cfg(test)]

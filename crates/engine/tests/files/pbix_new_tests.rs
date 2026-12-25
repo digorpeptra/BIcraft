@@ -29,7 +29,7 @@ fn keep(path: &Path) {
     }
 }
 
-fn editor(path: &Path) -> DataModelEditor {
+fn editor(path: &Path) -> DataModelEditor<'static> {
     let pkg = bicraft_opc::Package::open(path).unwrap();
     let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
     DataModelEditor::open(&part.data, &bicraft_pbix::DataModelLimits::default()).unwrap()

@@ -29,6 +29,7 @@
 )]
 
 mod abf;
+mod database;
 mod fresh;
 mod header;
 mod text;
@@ -46,9 +47,10 @@ pub use abf::{
     Abf, BackupLog, FileEntry, FileGroup, FileKind, LogFile, StreamedIndex, Summary, SystemTable,
     streamed_header, streamed_index, streamed_log_range,
 };
+pub use database::compatibility_level;
 pub use fresh::{NewBackup, database_key, new_backup};
 pub use header::Header;
-pub use writer::AbfWriter;
+pub use writer::{AbfWriter, Backup, Documents, ReadOriginal};
 
 /// ABF page size ([MS-XLDM] §2.1). The header occupies exactly one page.
 pub const PAGE_SIZE: usize = 4096;

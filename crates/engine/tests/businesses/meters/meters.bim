@@ -1,0 +1,283 @@
+{
+ "name": "meters",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2025, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Meter",
+    "columns": [
+     {
+      "name": "Meter",
+      "dataType": "string",
+      "sourceColumn": "Meter"
+     },
+     {
+      "name": "Site",
+      "dataType": "string",
+      "sourceColumn": "Site"
+     },
+     {
+      "name": "Use",
+      "dataType": "string",
+      "sourceColumn": "Use"
+     },
+     {
+      "name": "Area",
+      "dataType": "double",
+      "sourceColumn": "Area"
+     },
+     {
+      "name": "Subscribed kW",
+      "dataType": "int64",
+      "sourceColumn": "Subscribed kW"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Meter",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"meters.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Meter\", Text.Trim, type text}, {\"Site\", Text.Trim, type text}, {\"Use\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Meter\", \"Site\", \"Use\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Meter\", type text}, {\"Site\", type text}, {\"Use\", type text}, {\"Area\", type number}, {\"Subscribed kW\", Int64.Type}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Weather",
+    "columns": [
+     {
+      "name": "Day",
+      "dataType": "dateTime",
+      "sourceColumn": "Day"
+     },
+     {
+      "name": "Mean Temperature",
+      "dataType": "double",
+      "sourceColumn": "Mean Temperature"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Weather",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"weather.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Promoted Headers\", {{\"Day\", type date}, {\"Mean Temperature\", type number}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Reading",
+    "columns": [
+     {
+      "name": "Meter",
+      "dataType": "string",
+      "sourceColumn": "Meter"
+     },
+     {
+      "name": "Read At",
+      "dataType": "dateTime",
+      "sourceColumn": "Read At"
+     },
+     {
+      "name": "kWh",
+      "dataType": "double",
+      "sourceColumn": "kWh"
+     },
+     {
+      "name": "State",
+      "dataType": "string",
+      "sourceColumn": "State"
+     },
+     {
+      "name": "Received",
+      "dataType": "int64",
+      "sourceColumn": "Received"
+     },
+     {
+      "type": "calculated",
+      "name": "Day",
+      "dataType": "dateTime",
+      "expression": "DATE(YEAR(Reading[Read At]), MONTH(Reading[Read At]), DAY(Reading[Read At]))"
+     },
+     {
+      "type": "calculated",
+      "name": "Hour",
+      "dataType": "int64",
+      "expression": "HOUR(Reading[Read At])"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Reading",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"readings.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Meter\", Text.Trim, type text}, {\"State\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Meter\", \"State\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Meter\", type text}, {\"Read At\", type datetime}, {\"kWh\", type number}, {\"State\", type text}, {\"Received\", Int64.Type}}, \"en-US\"),\n    #\"No Answer\" = Table.ReplaceValue(#\"Changed Type\", -1, null, Replacer.ReplaceValue, {\"kWh\"}),\n    #\"Last First\" = Table.Buffer(Table.Sort(#\"No Answer\", {{\"Received\", Order.Descending}})),\n    #\"One Reading\" = Table.Distinct(#\"Last First\", {\"Meter\", \"Read At\"})\nin\n    #\"One Reading\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Consumption",
+      "expression": "SUM(Reading[kWh])"
+     },
+     {
+      "name": "Meter Peak",
+      "expression": "MAX(Reading[kWh]) * 6"
+     },
+     {
+      "name": "Peak Load",
+      "expression": "MAXX(VALUES(Reading[Read At]), CALCULATE(SUM(Reading[kWh]))) * 6"
+     },
+     {
+      "name": "Average Load",
+      "expression": "AVERAGE(Reading[kWh]) * 6"
+     },
+     {
+      "name": "Load Factor",
+      "expression": "DIVIDE(AVERAGEX(VALUES(Reading[Read At]), CALCULATE(SUM(Reading[kWh]))) * 6, [Peak Load])"
+     },
+     {
+      "name": "Night Share",
+      "expression": "DIVIDE(CALCULATE([Consumption], Reading[Hour] >= 22 || Reading[Hour] < 6), [Consumption])"
+     },
+     {
+      "name": "Weekend Against Week",
+      "expression": "DIVIDE(AVERAGEX(FILTER(VALUES('Date'[Date]), WEEKDAY('Date'[Date], 2) >= 6), [Consumption]), AVERAGEX(FILTER(VALUES('Date'[Date]), WEEKDAY('Date'[Date], 2) < 6), [Consumption]))"
+     },
+     {
+      "name": "Base Load",
+      "expression": "PERCENTILE.INC(Reading[kWh], 0.05) * 6"
+     },
+     {
+      "name": "Missing Readings",
+      "expression": "SUMX(VALUES(Meter[Meter]), 144 * CALCULATE(DISTINCTCOUNT(Reading[Day])) - CALCULATE(COUNT(Reading[kWh])))"
+     },
+     {
+      "name": "Consumption per Square Metre",
+      "expression": "DIVIDE([Consumption], SUM(Meter[Area]))"
+     },
+     {
+      "name": "Consumption per Degree Day",
+      "expression": "VAR Cold = SUMX(Weather, MAX(18 - Weather[Mean Temperature], 0)) RETURN DIVIDE(CALCULATE([Consumption], FILTER(VALUES('Date'[Date]), NOT ISEMPTY(CALCULATETABLE(Weather)))), Cold)"
+     },
+     {
+      "name": "Consumption Since the First",
+      "expression": "TOTALMTD([Consumption], 'Date'[Date])"
+     },
+     {
+      "name": "Heaviest Day",
+      "expression": "MAXX(TOPN(1, FILTER(VALUES('Date'[Date]), NOT ISBLANK([Consumption])), [Consumption]), 'Date'[Date])"
+     },
+     {
+      "name": "Over the Subscription",
+      "expression": "COUNTROWS(FILTER(Reading, Reading[kWh] * 6 > RELATED(Meter[Subscribed kW]) && NOT ISBLANK(RELATED(Meter[Subscribed kW]))))"
+     },
+     {
+      "name": "Estimated Share",
+      "expression": "DIVIDE(CALCULATE(COUNTROWS(Reading), Reading[State] IN {\"Estimated\", \"Corrected\"}), COUNTROWS(Reading))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Reading_Meter",
+    "fromTable": "Reading",
+    "fromColumn": "Meter",
+    "toTable": "Meter",
+    "toColumn": "Meter"
+   },
+   {
+    "name": "Reading_Day",
+    "fromTable": "Reading",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Weather_Day",
+    "fromTable": "Weather",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

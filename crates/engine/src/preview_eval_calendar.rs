@@ -176,7 +176,7 @@ fn is_fixed(up: &str) -> bool {
 pub(super) struct Calendar {
     name: String,
     /// The table it is defined on.
-    table: TabId,
+    pub(super) table: TabId,
     /// Its column groups: the time unit (lower case; `None` for time-related columns) and the
     /// columns, the primary one first.
     groups: Vec<(Option<String>, Vec<ColId>)>,
@@ -553,7 +553,7 @@ impl Engine<'_, '_> {
             return Ok(());
         };
         dax_error(format!(
-            "{outer}() over {inner}({}): calendar-based time intelligence functions cannot be nested;              use CALCULATETABLE({outer}(calendar), {inner}(calendar)) instead",
+            "{outer}() over {inner}({}): calendar-based time intelligence functions cannot be nested; use CALCULATETABLE({outer}(calendar), {inner}(calendar)) instead",
             cal.name
         ))
     }
@@ -591,7 +591,7 @@ impl Engine<'_, '_> {
                     .iter()
                     .map(|d| {
                         let code = d.codes.get(r).unwrap_or(0);
-                        d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+                        V::of_code(&d.values, code)
                     })
                     .collect()
             })
@@ -785,7 +785,7 @@ impl Engine<'_, '_> {
                 .iter()
                 .map(|d| {
                     let code = d.codes.get(r).unwrap_or(0);
-                    d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+                    V::of_code(&d.values, code)
                 })
                 .collect();
             for _ in 0..times.get(pos as usize).copied().unwrap_or(0) {
@@ -1110,7 +1110,7 @@ impl Engine<'_, '_> {
         let mut rows: Vec<(i64, Vec<u32>)> = Vec::with_capacity(n);
         for r in 0..n {
             let code = dcol.codes.get(r).unwrap_or(0);
-            let v = dcol.values.get(code as usize).map_or(V::Blank, V::of_cell);
+            let v = V::of_code(&dcol.values, code);
             let Some(x) = num(&v)?.filter(|x| x.is_finite() && x.abs() < MAX_DAY) else {
                 continue;
             };

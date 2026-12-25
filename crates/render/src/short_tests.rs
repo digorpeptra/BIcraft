@@ -711,3 +711,176 @@ fn a_narrow_ribbon_chart_keeps_its_first_category_name() {
         assert!(name.x >= -0.5, "{w}: {name:?}");
     }
 }
+
+/// The share of the whole a pie's label writes counts every category, and the legend, the treemap's
+/// tiles and the ribbon's columns leave none out without a word.
+#[test]
+fn parts_of_a_whole_count_every_category() {
+    let rows: Vec<Value> = (0..100).map(|i| json!([format!("k{i:03}"), 10])).collect();
+    let f = json!({"legend": {"show": false}, "labels": {"show": true, "label_style": "Percent of total"}});
+    for t in ["pieChart", "donutChart", "treemap"] {
+        let img = draw(chart(t, (600.0, 460.0), &["V"], json!(rows), f.clone()));
+        assert_eq!(marks_tipped(&img), rows.len(), "{t}");
+        let shares: Vec<&str> = said(&img).into_iter().filter(|s| s.contains('%')).collect();
+        if t == "pieChart" {
+            assert!(
+                !shares.is_empty() && shares.iter().all(|s| *s == "1.00%"),
+                "{shares:?}"
+            );
+        }
+    }
+    let by: Vec<Value> = rows
+        .iter()
+        .flat_map(|r| ["x", "y"].map(|s| json!([r[0], s, 10])))
+        .collect();
+    let img = draw(legend_chart("ribbonChart", (600.0, 300.0), json!(by), json!({})));
+    assert_eq!(marks_tipped(&img), by.len());
+}
+
+/// A KPI's value is the last of its trend axis, however long: a year of days has 365.
+#[test]
+fn a_kpi_shows_the_last_value_of_a_long_trend() {
+    let rows: Vec<Value> = (0..365).map(|i| json!([format!("d{i:03}"), 1000 + i])).collect();
+    let mut v = chart("kpi", (W, 200.0), &["V"], json!(rows), json!({}));
+    v["data"]["columns"][0]["role"] = json!("TrendLine");
+    v["data"]["columns"][1]["role"] = json!("Indicator");
+    v["data"]["columns"][1]["format_string"] = json!("0");
+    let img = draw(v);
+    assert!(has(&img, "1364"), "{:?}", said(&img));
+}
+
+/// The rows of the pixels drawn in magenta.
+fn magenta(img: &PageImage) -> Vec<u32> {
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    let w = pm.width();
+    let of = |(i, p): (usize, &tiny_skia::PremultipliedColorU8)| {
+        (p.red() > 200 && p.green() < 90 && p.blue() > 200).then(|| i as u32 / w)
+    };
+    pm.pixels().iter().enumerate().filter_map(of).collect()
+}
+
+/// Every series of a legend has its trend line, as it has its columns.
+#[test]
+fn every_series_has_its_trend_line() {
+    let rows: Vec<Value> = (0..3)
+        .flat_map(|k| (0..20).map(move |s| json!([format!("k{k}"), format!("s{s:02}"), 10 * (s + 1) + k])))
+        .collect();
+    let drawn = |series: std::ops::Range<usize>| {
+        let rows: Vec<&Value> = rows
+            .iter()
+            .filter(|r| series.contains(&r[1].as_str().unwrap()[1..].parse().unwrap()))
+            .collect();
+        let f = json!({"legend": {"show": false}, "y_axis": {"min": 0, "max": 220},
+            "reference_lines": [{"kind": "trend", "color": "#FF00FF", "style": "solid", "width": 2}]});
+        let img = draw(legend_chart("lineChart", (W, 300.0), json!(rows), f));
+        magenta(&img).len()
+    };
+    let (all, first, rest) = (drawn(0..20), drawn(0..12), drawn(12..20));
+    assert!(rest > 0 && all > first + rest / 2, "{all} {first} {rest}");
+}
+
+/// A map's legend names every value, and a bubble never takes another value's colour because the
+/// legend stopped before it.
+#[test]
+fn a_maps_legend_has_every_value() {
+    let rows: Vec<Value> = (0..15)
+        .map(|i| json!([10 + i, 2 * i, format!("v{i:02}"), 5]))
+        .collect();
+    let col = |n: &str, role: &str, kind: &str| json!({"name": n, "role": role, "kind": kind, "data_type": if kind == "column" { "string" } else { "double" }});
+    let cols = json!([
+        col("Lat", "Y", "measure"),
+        col("Lon", "X", "measure"),
+        col("S", "Series", "column"),
+        col("N", "Size", "measure")
+    ]);
+    let v = visual(
+        "map",
+        (600.0, 460.0),
+        cols,
+        json!(rows),
+        json!({"legend": {"show": true, "position": "right"}}),
+    );
+    let img = draw(v);
+    assert!(has(&img, "v12") && has(&img, "v14"), "{:?}", said(&img));
+}
+
+/// The rows read as words from a table scrolled down have their own dynamic formats, not those of the
+/// first rows.
+#[test]
+fn a_scrolled_tables_words_keep_each_rows_format() {
+    let cols = json!([{"name": "K", "role": "Values", "kind": "column", "data_type": "string"},
+                      {"name": "V", "role": "Values", "kind": "measure", "data_type": "double"}]);
+    let mut v = visual(
+        "tableEx",
+        (W, 200.0),
+        cols,
+        json!([["a", 1], ["b", 2], ["c", 3]]),
+        json!({}),
+    );
+    v["data"]["formats"] = json!({"texts": ["0 \"kg\"", "0 \"m\"", "0 \"s\""], "columns": [{"c": 1, "rows": [0, 1, 2], "total": 0}]});
+    let snap = json!({"version": 1, "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": null, "pages": [{"name": "p", "width": 640, "height": 480, "visuals": [v]}]}});
+    let at = |from: usize| {
+        let w = crate::words::Window { from, data: None };
+        let windows = HashMap::from([("v".to_string(), w)]);
+        let t = crate::words::text_tables(&snap, 0, &FontBook::bundled_only(), None, 2, &windows);
+        t["v"].rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(at(0), ["1 kg", "2 m"]);
+    assert_eq!(at(1), ["2 m", "3 s"]);
+}
+
+/// A percentile of 1 is the first percentile (the engine writes 0 to 100), not the largest value.
+#[test]
+fn the_first_percentile_is_near_the_smallest_value() {
+    let f = json!({"y_axis": {"min": 0, "max": 100},
+        "reference_lines": [{"kind": "percentile", "percentile": 1, "column": 1, "color": "#FF00FF", "style": "solid", "width": 3, "transparency": 0}]});
+    let rows = json!([["a", 10], ["b", 50], ["c", 90]]);
+    let img = draw(chart("lineChart", (W, 300.0), &["V"], rows, f));
+    let lines = magenta(&img);
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().all(|y| *y > 150),
+        "at the bottom of the plot: {lines:?}"
+    );
+}
+
+/// A waterfall's total adds up every category, not the first ones.
+#[test]
+fn a_waterfalls_total_is_of_every_category() {
+    let rows: Vec<Value> = (0..100).map(|i| json!([format!("k{i:03}"), 10])).collect();
+    let f = json!({"legend": {"show": false}, "labels": {"show": true, "display_units": 1}});
+    let img = draw(chart("waterfallChart", (600.0, 300.0), &["V"], json!(rows), f));
+    assert!(has(&img, "1,000"), "{:?}", said(&img));
+}
+
+/// A setting names its field by the place it has in the data, hidden fields (a visual calculation's
+/// inputs) counted: the colour and the line of a measure after a hidden one are that measure's.
+#[test]
+fn a_fields_settings_follow_it_past_a_hidden_one() {
+    let mut v = chart(
+        "clusteredColumnChart",
+        (W, 300.0),
+        &["In", "A", "B"],
+        json!([["a", 7, 20, 90]]),
+        json!({
+        "legend": {"show": false},
+        "series_colors": [{"column": 2, "color": "#FF00FF"}],
+        "reference_lines": [{"kind": "max", "column": 3, "color": "#00FF00", "style": "solid", "width": 3, "transparency": 0}]}),
+    );
+    v["data"]["columns"][1]["hidden"] = json!(true);
+    let img = draw(v);
+    let (top, bottom) = {
+        let l = magenta(&img);
+        (l.iter().min().copied().unwrap(), l.iter().max().copied().unwrap())
+    };
+    // A is the lower column, 20 of 90
+    assert!(bottom - top < 100, "{top} {bottom}");
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    let green = pm
+        .pixels()
+        .iter()
+        .position(|p| p.green() > 240 && p.red() < 60 && p.blue() < 60);
+    let y = green.unwrap() as u32 / pm.width();
+    assert!(y + 40 < top, "the line is at 90: {y} {top}");
+}

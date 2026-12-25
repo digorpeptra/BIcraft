@@ -148,7 +148,7 @@ impl Binder<'_> {
         }
         let d = depth.saturating_add(1);
         match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => {}
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => {}
             Expr::Column {
                 table: Some(t), span, ..
             } => self.err(
@@ -191,7 +191,9 @@ impl Binder<'_> {
                     && (self.vars.iter().any(|v| v.eq_ignore_ascii_case(name))
                         || is_axis(name)
                         || RESETS.contains(&up.as_str())
-                        || KEYWORDS.contains(&up.as_str()));
+                        || KEYWORDS.contains(&up.as_str())
+                        // of any other function (`DATEDIFF`'s `MONTH`)
+                        || crate::functions::is_keyword_argument(name));
                 if !known {
                     self.err(
                         if *quoted { "model-reference" } else { "unknown-name" },
@@ -363,6 +365,7 @@ mod tests {
             "LOOKUPWITHTOTALS([Profit], [Year], 2024)",
             "RANK(DENSE, ORDERBY([Profit], DESC), PARTITIONBY([Year]))",
             "ROWNUMBER(ROWPAGES ROWS)",
+            "DATEDIFF(FIRST([Month]), [Month], DAY)",
             "VAR p = PREVIOUS([Profit]) RETURN IF(ISBLANK(p), BLANK(), [Profit] - p)",
         ] {
             let c = check(t, &FIELDS, "Calc");

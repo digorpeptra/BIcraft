@@ -4,20 +4,17 @@
 //! still work (after a restart and after an idle close too), and an editor still doing
 //! everything.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tempdir::TempDir;
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
-use bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
+use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, IdleClock};
 use bicraft_mcp::{HttpConfig, HttpServer};
 use serde_json::{Value, json};
-use tempdir::TempDir;
 
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 
@@ -450,7 +447,10 @@ fn readers_after_a_restart_and_an_idle_close() {
         json!({"path": "model.bim"}),
     );
     drop(server.drain(Duration::from_secs(1)));
-    let server = start(&dir, config(&t, Some(Duration::from_millis(300))));
+    let clock = IdleClock::default();
+    let mut idle = config(&t, Some(Duration::from_millis(300)));
+    idle.idle_clock = Some(clock.clone());
+    let server = start(&dir, idle);
     let a = server.addr();
     let e = refused(a, &t.reader, "model_summary", json!({}));
     assert!(
@@ -460,6 +460,7 @@ fn readers_after_a_restart_and_an_idle_close() {
     ok(a, &t.reader, "open_file", json!({"path": "model.bim"}));
     assert!(measure_names(a, &t.reader).contains("Avg Price"));
     // the idle close drops the session; the reader's next call reopens the same file lazily
+    clock.advance(Duration::from_millis(300));
     let start_wait = Instant::now();
     while server.open_workspaces() > 0 {
         assert!(
@@ -553,6 +554,38 @@ fn readers_and_editors_share_a_workspace() {
     // the session has unsaved edits now: the reader reads the saved file, without the measure
     assert!(!measure_names(a, rd).contains("Unsaved"));
     assert!(measure_names(a, ed).contains("Unsaved"));
+}
+
+/// A reader's `dax.cancel` stops the queries it runs, and not the ones the session's other callers
+/// run beside them.
+#[test]
+fn a_readers_cancel_stops_its_own_queries_only() {
+    let t = tokens();
+    let dir = workspace("roles-cancel");
+    let server = start(&dir, config(&t, None));
+    let a = server.addr();
+    ok(a, &t.editor, "open_file", json!({"path": "model.bim"}));
+    let long = |token: &str| {
+        let token = token.to_string();
+        std::thread::spawn(move || {
+            let args = json!({"query": LONG, "timeout_ms": 600_000});
+            call(a, &token, "evaluate_dax_query", args).to_string()
+        })
+    };
+    let (editors, readers) = (long(&t.editor), long(&t.reader));
+    let start = Instant::now();
+    while !server.metrics_text().contains("\nbicraft_concurrent_reads 2\n") {
+        assert!(start.elapsed() < Duration::from_secs(30), "the reads never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cancel = json!({"command": "dax.cancel"});
+    assert_eq!(ok(a, &t.reader, "run_command", cancel.clone())["running"], 1);
+    let r = readers.join().unwrap();
+    assert!(r.contains("cancelled by the client"), "{r}");
+    assert!(!editors.is_finished(), "the editor's query stopped with it");
+    assert_eq!(ok(a, &t.editor, "run_command", cancel)["running"], 1);
+    let r = editors.join().unwrap();
+    assert!(r.contains("cancelled by the client"), "{r}");
 }
 
 /// Every file and folder under `dir` with its size and modification time: what a write would

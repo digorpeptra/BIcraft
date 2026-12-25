@@ -15,6 +15,14 @@ pub enum Expr {
         value: String,
         span: Span,
     },
+    /// `dt"2024-02-29"`, `dt"2024-02-29T10:30:00"`: a date, with or without its time.
+    Date {
+        /// What the quotes hold, as written.
+        text: String,
+        /// Days from 1899-12-30, the time of day as the fraction.
+        serial: f64,
+        span: Span,
+    },
     Bool {
         value: bool,
         span: Span,
@@ -56,10 +64,11 @@ pub enum Expr {
         rhs: Box<Expr>,
         span: Span,
     },
-    /// `a + b - c …` or `a * b / c …` with more operands than [`crate::MAX_DEPTH`]: one flat node,
-    /// so a long sum is no deep tree. It means what the left-leaning [`Expr::Binary`] tree means:
-    /// the operators apply from left to right (`ops[i]` stands before `operands[i + 1]`), all of
-    /// one precedence. Shorter chains are always that tree.
+    /// `a + b - c …`: a chain of left-associative operators of one precedence with more operands than
+    /// [`crate::MAX_DEPTH`], one flat node, so that the tree is not as high as the chain is long. It
+    /// means what the left-leaning [`Expr::Binary`] tree means: `ops[i]` joins what stands before it
+    /// and `operands[i + 1]`. The parser writes one for `+ -`, `* /`, `^` and the comparisons (`IN`
+    /// included); shorter chains are always that tree.
     Chain {
         operands: Vec<Expr>,
         ops: Vec<&'static str>,
@@ -99,10 +108,21 @@ pub struct Binding {
 }
 
 impl Expr {
+    /// The number of a numeric constant (`3`, `-1.5`), `None` for any other expression.
+    pub fn constant_number(&self) -> Option<f64> {
+        match self {
+            Expr::Number { text, .. } => text.trim().parse().ok(),
+            Expr::Unary { op, operand, .. } if op == "-" => operand.constant_number().map(|x| -x),
+            Expr::Unary { op, operand, .. } if op == "+" => operand.constant_number(),
+            _ => None,
+        }
+    }
+
     pub fn span(&self) -> Span {
         match self {
             Expr::Number { span, .. }
             | Expr::Str { span, .. }
+            | Expr::Date { span, .. }
             | Expr::Bool { span, .. }
             | Expr::Call { span, .. }
             | Expr::Name { span, .. }

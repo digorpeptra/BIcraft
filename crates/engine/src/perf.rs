@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::preview::{self, PreviewLimits};
 
 /// Events kept; older ones are dropped (and counted) beyond it.
@@ -188,7 +188,36 @@ fn ms(d: Duration) -> f64 {
     (d.as_secs_f64() * 1_000_000.0).round() / 1000.0
 }
 
-fn event_json(e: &Event) -> Value {
+/// Storage requests of an event listed when the caller did not ask for all.
+const SLOWEST: usize = 5;
+
+/// The detail `d` with its [`SLOWEST`] slowest requests, in the order they ran.
+fn short_detail(d: &Value) -> Value {
+    let mut d = d.clone();
+    let Some(all) = d.get_mut("requests").and_then(Value::as_array_mut) else {
+        return d;
+    };
+    let omitted = all.len().saturating_sub(SLOWEST);
+    if omitted == 0 {
+        return d;
+    }
+    let time = |r: &Value| r.get("ms").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut order: Vec<(usize, f64)> = all.iter().map(time).enumerate().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    order.truncate(SLOWEST);
+    let mut i = 0usize;
+    all.retain(|_| {
+        let kept = order.iter().any(|(k, _)| *k == i);
+        i = i.saturating_add(1);
+        kept
+    });
+    if let Some(o) = d.as_object_mut() {
+        o.insert("requests_omitted".into(), json!(omitted));
+    }
+    d
+}
+
+fn event_json(e: &Event, requests: bool) -> Value {
     let evaluation = ms(e.evaluation);
     let total = e
         .render_ms
@@ -211,16 +240,17 @@ fn event_json(e: &Event) -> Value {
     o.insert("query".into(), json!(e.query));
     o.insert("query_notes".into(), json!(e.query_notes));
     if let Some(d) = &e.detail {
-        o.insert("detail".into(), d.clone());
+        let d = if requests { d.clone() } else { short_detail(d) };
+        o.insert("detail".into(), d);
     }
     Value::Object(o)
 }
 
-fn results_json(g: &Inner) -> Value {
+fn results_json(g: &Inner, requests: bool) -> Value {
     json!({
         "recording": g.recording,
         "elapsed_ms": g.started.map(|s| ms(s.elapsed())),
-        "events": g.events.iter().map(event_json).collect::<Vec<_>>(),
+        "events": g.events.iter().map(|e| event_json(e, requests)).collect::<Vec<_>>(),
         "dropped": g.dropped,
         "clock": "monotonic",
         "measured_by": "BIcraft",
@@ -257,15 +287,17 @@ pub(crate) fn perf_clear(s: &mut Session, p: &Value) -> Result<Value, String> {
     Ok(json!({"recording": g.recording, "cleared": cleared}))
 }
 
-/// `perf.results {}`.
+/// `perf.results {requests?}`.
 pub(crate) fn perf_results(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &[])?;
-    Ok(results_json(&s.perf.lock()))
+    allow(p, &["requests"])?;
+    let requests = opt_bool(p, "requests")?.unwrap_or(false);
+    Ok(results_json(&s.perf.lock(), requests))
 }
 
-/// `perf.refresh {page?, visual?}`: the visuals of the page evaluated afresh and recorded.
+/// `perf.refresh {page?, visual?, requests?}`: the visuals of the page evaluated afresh and recorded.
 pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual"])?;
+    allow(p, &["page", "visual", "requests"])?;
+    let requests = opt_bool(p, "requests")?.unwrap_or(false);
     let page = opt_str(p, "page")?;
     let visual = opt_str(p, "visual")?;
     if !s.perf.recording() {
@@ -274,7 +306,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
     // the same as the Optimize ribbon's Refresh visuals: a paused report shows the new data
     s.preview.request_refresh();
     let Some(base) = s.report.as_ref() else {
-        return Err("the session has no report".into());
+        return Err(crate::report::no_report(s));
     };
     // the visuals as the viewer evaluates them: under its slicer selections and cross-filters
     let effective = crate::interact::effective_shown(s, &s.interactions, base);
@@ -285,7 +317,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
             .iter()
             .find(|x| x.name == name)
             .or_else(|| report.pages.iter().find(|x| x.display_name == name))
-            .ok_or_else(|| format!("no page `{name}`"))?,
+            .ok_or_else(|| crate::not_found::page(report, name))?,
         None => report
             .active_page
             .as_deref()
@@ -296,7 +328,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
     if let Some(v) = visual
         && !pg.visuals.iter().any(|x| x.name == v)
     {
-        return Err(format!("no visual `{v}` on page `{}`", pg.name));
+        return Err(crate::not_found::visual(pg, v));
     }
     let limits = PreviewLimits {
         rows_per_visual: crate::snapshot::SnapshotLimits::default().data_rows_per_visual,
@@ -320,7 +352,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
         .events
         .iter()
         .filter(|e| e.seq >= first)
-        .map(event_json)
+        .map(|e| event_json(e, requests))
         .collect();
     Ok(json!({"page": page_name, "visuals": visuals}))
 }
@@ -382,15 +414,21 @@ pub(crate) fn perf_export(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let (doc, events) = {
         let g = s.perf.lock();
-        (results_json(&g), g.events.len())
+        (results_json(&g, true), g.events.len())
     };
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| format!("cannot write the results: {e}"))?;
     if let Some(dir) = out.parent()
         && !dir.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    std::fs::write(&out, &bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    bicraft_env::files::replace(&out, &bytes).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            out.display(),
+            bicraft_env::files::explain(&e)
+        )
+    })?;
     Ok(json!({"path": out.display().to_string(), "bytes": bytes.len(), "events": events}))
 }
 

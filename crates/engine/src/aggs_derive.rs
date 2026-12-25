@@ -329,7 +329,7 @@ impl<'a> Reader<'a> {
             return;
         }
         let key = name.to_lowercase();
-        let Some((_, text)) = self.measures.get(&key) else {
+        let Some((home, text)) = self.measures.get(&key) else {
             return;
         };
         let known = self.memo.borrow().get(&key).cloned();
@@ -339,7 +339,8 @@ impl<'a> Reader<'a> {
                 self.memo.borrow_mut().insert(key.clone(), Requirement::default());
                 let mut r = Requirement::default();
                 let (parsed, _) = bicraft_dax::parse_expression(text);
-                if let Some(e) = parsed {
+                if let Some(mut e) = parsed {
+                    bicraft_dax::name_home_table(&mut e, home);
                     self.expr(&e, Role::Grain, &mut r, depth.saturating_add(1));
                 }
                 self.memo.borrow_mut().insert(key, r.clone());
@@ -407,7 +408,11 @@ impl<'a> Reader<'a> {
             }
             Expr::TableCtor { rows, .. } => rows.iter().for_each(|x| self.expr(x, role, out, d)),
             Expr::Tuple { items, .. } => items.iter().for_each(|x| self.expr(x, role, out, d)),
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Name { .. } => {}
+            Expr::Number { .. }
+            | Expr::Str { .. }
+            | Expr::Date { .. }
+            | Expr::Bool { .. }
+            | Expr::Name { .. } => {}
         }
     }
 

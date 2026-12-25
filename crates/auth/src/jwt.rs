@@ -53,6 +53,10 @@ pub enum JwtError {
     NoCertificate,
     /// A certificate-bound token with another client certificate.
     WrongCertificate,
+    /// A logout token in place of an access token.
+    Logout,
+    /// Something else in place of a logout token.
+    NotLogout,
 }
 
 impl JwtError {
@@ -77,6 +81,8 @@ impl JwtError {
             JwtError::UnsupportedConfirmation => "unsupported token confirmation method",
             JwtError::NoCertificate => "token needs a client certificate",
             JwtError::WrongCertificate => "token bound to another client certificate",
+            JwtError::Logout => "a logout token is no access token",
+            JwtError::NotLogout => "not a logout token",
         }
     }
 }

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use bicraft_dax::ModelIndex;
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldBinding, FieldRef, Page, Position, Report, Visual};
 use serde_json::{Value, json};
@@ -14,10 +15,11 @@ use serde_json::{Value, json};
 use crate::edit::{check_name, new_guid};
 use crate::params::{allow, force, opt_bool, opt_str, str_param};
 use crate::refs::{
-    ParsedField, SiteKind, check_field, field_json, field_text, find_refs, parse_field, raw_documents_ref,
+    ParsedField, SiteKind, check_field_in, field_json, field_text, find_refs, parse_field, raw_documents_ref,
     resolve_field, same_field,
 };
 use crate::roles::Typed;
+use crate::visual_type_names;
 use crate::{Session, Source};
 
 /// Page `displayOption` values.
@@ -89,7 +91,7 @@ pub(crate) const KNOWN_VISUAL_TYPES: &[&str] = &[
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-fn no_report(s: &Session) -> String {
+pub(crate) fn no_report(s: &Session) -> String {
     match (&s.report_error, &s.source) {
         (Some(e), _) => format!("the open file has no readable report: {e}"),
         (None, Some(Source::Bim { .. })) => {
@@ -133,14 +135,7 @@ pub(crate) fn page_index(r: &Report, key: &str) -> Result<usize, String> {
         .collect();
     match matches.as_slice() {
         [i] => Ok(*i),
-        [] => Err(format!(
-            "no page named `{key}` (pages: {})",
-            r.pages
-                .iter()
-                .map(|p| format!("{} ({})", p.display_name, p.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+        [] => Err(crate::not_found::page(r, key)),
         _ => Err(format!(
             "several pages are called `{key}`: use the page name (report.summary lists them)"
         )),
@@ -169,12 +164,7 @@ pub(crate) fn visual_index(p: &Page, key: &str) -> Result<usize, String> {
             let named = crate::report_apply::visual_name_for_key(&p.name, key);
             p.visuals.iter().position(|v| v.name == named)
         })
-        .ok_or_else(|| {
-            format!(
-                "page `{}` has no visual named `{key}` (report.summary lists them)",
-                p.display_name
-            )
-        })
+        .ok_or_else(|| crate::not_found::visual(p, key))
 }
 
 /// An optional finite number.
@@ -398,8 +388,37 @@ pub(crate) fn mentions(v: &Value, text: &str, depth: usize) -> bool {
 // report.*
 // ---------------------------------------------------------------------------------------------
 
+/// Most pages `report.new` adds at once.
+const MAX_NEW_PAGES: usize = 100;
+
+/// The display names of `report.new`'s `pages`, each valid and unique.
+fn page_names(v: &Value) -> Result<Vec<&str>, String> {
+    let bad = || "`pages` must be a list of page names, e.g. [\"Overview\", \"Details\"]".to_string();
+    let list = v.as_array().ok_or_else(bad)?;
+    if list.len() > MAX_NEW_PAGES {
+        return Err(format!(
+            "`pages` holds {} names (at most {MAX_NEW_PAGES})",
+            list.len()
+        ));
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(list.len());
+    for n in list {
+        let n = n.as_str().ok_or_else(bad)?;
+        check_name("page", n)?;
+        if out.iter().any(|o| o.eq_ignore_ascii_case(n)) {
+            return Err(format!("`pages` holds `{n}` twice"));
+        }
+        out.push(n);
+    }
+    Ok(out)
+}
+
 pub(crate) fn report_new(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["base_theme"])?;
+    allow(p, &["base_theme", "pages"])?;
+    let names = match p.get("pages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => page_names(v)?,
+    };
     let without_base = match opt_str(p, "base_theme")? {
         None | Some("fluent2") => false,
         Some("none") => true,
@@ -421,8 +440,29 @@ pub(crate) fn report_new(s: &mut Session, p: &Value) -> Result<Value, String> {
         // (docs/formats/pbip.md, "Base theme of a new report")
         report.theme_collection = Some(json!({}));
     }
+    if let Some((first, rest)) = names.split_first()
+        && let Some(blank) = report.pages.first().cloned()
+    {
+        if let Some(p) = report.pages.first_mut() {
+            p.display_name = (*first).to_string();
+        }
+        for display_name in rest {
+            let taken = |n: &str| report.pages.iter().any(|p| p.name.eq_ignore_ascii_case(n));
+            let page = Page {
+                name: new_object_name(taken),
+                display_name: (*display_name).to_string(),
+                ..blank.clone()
+            };
+            report.pages.push(page);
+        }
+    }
+    let pages: Vec<Value> = report
+        .pages
+        .iter()
+        .map(|p| json!({"name": p.name, "display_name": p.display_name}))
+        .collect();
     let out = json!({
-        "pages": [{"name": name, "display_name": report.pages.first().map(|p| p.display_name.clone())}],
+        "pages": pages,
         "active_page": name,
         "next": "add visuals with visual.add, pages with page.add; save with file.save (PBIP), \
                  project.new or file.save_as",
@@ -530,17 +570,19 @@ impl Issues {
 }
 
 pub(crate) fn report_validate(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &[])?;
-    report_checked(s)
+    allow(p, &["values"])?;
+    report_checked(s, opt_bool(p, "values")?.unwrap_or(false))
 }
 
-/// Every check of `report.validate`: [`report_validation`] with the schemas, then the labels that
-/// do not read on their bars, which are drawn to be found ([`crate::label_contrast`]).
-pub(crate) fn report_checked(s: &Session) -> Result<Value, String> {
+/// Every check of `report.validate`: [`report_validation`] with the schemas, then what the visuals'
+/// values say ([`crate::visual_data`]) and the labels that do not read on their bars, which are drawn
+/// to be found ([`crate::label_contrast`]). With `values`, the visuals not evaluated yet are.
+pub(crate) fn report_checked(s: &Session, values: bool) -> Result<Value, String> {
     let mut out = report_validation(s, true)?;
+    let shown = crate::visual_data::check(s, report_ref(s)?, values);
     let faint = crate::label_contrast::faint_labels(s, report_ref(s)?);
     let mut issues = Issues::default();
-    for (at, message) in faint.warnings {
+    for (at, message) in shown.warnings.into_iter().chain(faint.warnings) {
         issues.push(false, at, message);
     }
     if issues.warnings > 0 {
@@ -551,8 +593,15 @@ pub(crate) fn report_checked(s: &Session) -> Result<Value, String> {
             list.extend(issues.list.into_iter().take(room));
         }
     }
+    if shown.unchecked > 0 {
+        out["values_not_checked"] = json!(shown.unchecked);
+    }
     if faint.unchecked > 0 {
         out["labels_not_checked"] = json!(faint.unchecked);
+    }
+    let next = crate::repair_hints::report_next(&out);
+    if !next.is_empty() {
+        out["next"] = json!(next);
     }
     Ok(out)
 }
@@ -649,6 +698,9 @@ pub(crate) fn report_validation(s: &Session, schemas: bool) -> Result<Value, Str
         }
         crate::layout::overlap_warnings(page, |at, message| issues.push(false, at, message));
     }
+    for (at, message) in crate::repair_hints::small_texts(r) {
+        issues.push(false, at, message);
+    }
     if let Some(active) = &r.active_page
         && !r.pages.iter().any(|p| p.name.eq_ignore_ascii_case(active))
     {
@@ -674,10 +726,11 @@ pub(crate) fn report_validation(s: &Session, schemas: bool) -> Result<Value, Str
     // Fields against the model.
     if let Some(m) = model {
         let mut seen: HashSet<(String, String, bool, String, String)> = HashSet::new();
+        let ix = ModelIndex::new(m);
         for page in &r.pages {
             for v in &page.visuals {
                 for b in &v.fields {
-                    if let Some(problem) = check_field(m, &b.field) {
+                    if let Some(problem) = check_field_in(&ix, &b.field) {
                         let (measure, table, name) = match &b.field {
                             FieldRef::Measure { table, measure } => (true, table, measure),
                             FieldRef::Column { table, column }
@@ -727,7 +780,7 @@ pub(crate) fn report_validation(s: &Session, schemas: bool) -> Result<Value, Str
                         column: property,
                     },
                 };
-                if let Some(problem) = check_field(m, &field)
+                if let Some(problem) = check_field_in(&ix, &field)
                     && seen.insert(key)
                 {
                     let mut at = loc.to_json();
@@ -744,6 +797,9 @@ pub(crate) fn report_validation(s: &Session, schemas: bool) -> Result<Value, Str
         issues.push(error, at, message);
     }
     for (error, at, message) in crate::report_checks::validation_issues(model, r) {
+        issues.push(error, at, message);
+    }
+    for (error, at, message) in crate::report_targets::validation_issues(model, r) {
         issues.push(error, at, message);
     }
     for (error, at, message) in crate::visual_states::validation_issues(r) {
@@ -1093,6 +1149,15 @@ pub(crate) fn outside_page_warning(page: &Page, pos: &Position) -> Option<String
     })
 }
 
+/// The role a caller's `role` names; with `force` a caption is kept as it is written.
+fn written_role<'a>(typed: Typed<'a>, role: &str, force: bool) -> Option<&'a str> {
+    if force {
+        crate::roles::canonical_role(typed, role)
+    } else {
+        crate::roles::named_role(typed, role)
+    }
+}
+
 pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
@@ -1107,14 +1172,22 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             "fields",
             "force",
             "key",
+            "title",
         ],
     )?;
+    let title = opt_str(p, "title")?;
     let visual_key = opt_str(p, "key")?;
     if let Some(k) = visual_key {
         crate::report_apply::check_key(k)?;
     }
     let key = str_param(p, "page")?;
     let visual_type = str_param(p, "visual_type")?;
+    let visual_type = visual_type_names::resolve(visual_type, |t| {
+        s.report
+            .as_ref()
+            .is_some_and(|r| crate::custom_visual_roles::of_type(r, Some(t)).is_some())
+    });
+    let visual_type: &str = &visual_type;
     if visual_type.is_empty()
         || visual_type.len() > MAX_VISUAL_TYPE
         || !visual_type.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -1140,9 +1213,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let pi = page_index(r, key)?;
     let mut warnings = Vec::new();
     if builtin.is_none() && !KNOWN_VISUAL_TYPES.contains(&visual_type) {
-        warnings.push(format!(
-            "`{visual_type}` is not a built-in visual type; it must be a custom visual installed in the report"
-        ));
+        warnings.push(visual_type_names::unknown_type(visual_type));
     }
     let measures = crate::report_measures::report_measures(r);
     let custom = crate::custom_visual_roles::of_type(r, Some(visual_type));
@@ -1172,7 +1243,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             },
         };
         let role = own
-            .or_else(|| crate::roles::canonical_role(typed, role))
+            .or_else(|| written_role(typed, role, force))
             .map_or_else(|| role.clone(), str::to_string);
         let role = &role;
         let field = resolve_for_binding(model, &measures, text, force, &mut warnings)?;
@@ -1267,6 +1338,18 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let (_, r) = parts(s)?;
     page_at_mut(r, pi)?.visuals.push(visual);
     s.report_dirty = true;
+    if let Some(title) = title {
+        let at = json!({"page": out.get("page"), "visual": out.get("visual"), "title": title});
+        if let Err(e) = crate::visual_props::visual_set_title(s, &at) {
+            // nothing is added when a part fails
+            let (_, r) = parts(s)?;
+            page_at_mut(r, pi)?.visuals.pop();
+            return Err(e);
+        }
+        if let Some(o) = out.as_object_mut() {
+            o.insert("title".into(), json!(title));
+        }
+    }
     Ok(out)
 }
 
@@ -1367,7 +1450,7 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
         .first()
         .and_then(|&i| v.fields.get(i))
         .map(|b| b.role.clone())
-        .or_else(|| crate::roles::canonical_role(typed, role).map(str::to_string))
+        .or_else(|| written_role(typed, role, force).map(str::to_string))
         .unwrap_or_else(|| role.to_string());
     let field = crate::roles::desktop_field(v.visual_type.as_deref(), &role, field);
     let at = match index {
@@ -1406,6 +1489,23 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
     });
     s.report_dirty = true;
     Ok(out)
+}
+
+/// Stores the query of each visual whose fields a command changed as it will be written: a field the
+/// visual no longer shows is not in the report any more. One that selects a field twice stays:
+/// `report.repair` finds in it which references of the visual to correct.
+pub(crate) fn store_queries(r: &mut Report) {
+    use bicraft_report::query;
+    for v in r.pages.iter_mut().flat_map(|p| &mut p.visuals) {
+        let raw = v.visual_extra.get("query");
+        if raw.is_none() || query::derive(raw) == v.fields || !query::duplicate_refs(raw).is_empty() {
+            continue;
+        }
+        match query::effective(v) {
+            Some(q) => v.visual_extra.insert("query".into(), q),
+            None => v.visual_extra.shift_remove("query"),
+        };
+    }
 }
 
 pub(crate) fn visual_unbind(s: &mut Session, p: &Value) -> Result<Value, String> {
@@ -1472,13 +1572,6 @@ pub(crate) fn visual_unbind(s: &mut Session, p: &Value) -> Result<Value, String>
         .filter(|(i, _)| !doomed.contains(i))
         .map(|(_, b)| b)
         .collect();
-    // the stored query as it will be written: the removed fields are not in the report any more
-    if v.visual_extra.contains_key("query") {
-        match bicraft_report::query::effective(v) {
-            Some(q) => v.visual_extra.insert("query".into(), q),
-            None => v.visual_extra.shift_remove("query"),
-        };
-    }
     let out = json!({
         "page": page.name,
         "visual": v.name,

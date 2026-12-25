@@ -33,6 +33,7 @@ use serde_json::{Map, Value, json};
 
 use crate::params::{allow, force, opt_bool, opt_str, str_param};
 use crate::report::{KNOWN_VISUAL_TYPES, MAX_VISUAL_TYPE, report_ref};
+use crate::rich::{resource_key, resource_packages};
 use crate::{Session, theme};
 
 /// Largest theme document read, written or imported (Desktop's base themes are ~100 KB).
@@ -212,12 +213,6 @@ fn schema_knows_visual(visual_type: &str) -> bool {
 // Reading the report's themes
 // ---------------------------------------------------------------------------------------------
 
-fn norm(path: &str) -> String {
-    path.replace('\\', "/")
-        .trim_start_matches('/')
-        .to_ascii_lowercase()
-}
-
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -250,7 +245,7 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 fn item_path(pkg: &Value, item: &Value) -> Option<String> {
     let pkg_name = str_of(pkg, "name")?;
     let path = str_of(item, "path")?;
-    Some(norm(&format!("StaticResources/{pkg_name}/{path}")))
+    Some(resource_key(&format!("StaticResources/{pkg_name}/{path}")))
 }
 
 /// The resource holding the theme `name` of package type `package_type`: the `resourcePackages`
@@ -266,7 +261,7 @@ fn theme_resource(r: &Report, name: &str, package_type: &str) -> Option<usize> {
                 continue;
             }
             if let Some(want) = item_path(pkg, item)
-                && let Some(i) = r.resources.iter().position(|res| norm(&res.path) == want)
+                && let Some(i) = r.resources.iter().position(|res| resource_key(&res.path) == want)
             {
                 return Some(i);
             }
@@ -281,8 +276,13 @@ fn theme_resource(r: &Report, name: &str, package_type: &str) -> Option<usize> {
     let folder = format!("staticresources/{}/", package_type.to_ascii_lowercase());
     r.resources
         .iter()
-        .position(|res| matches(res) && norm(&res.path).starts_with(&folder))
+        .position(|res| matches(res) && resource_key(&res.path).starts_with(&folder))
         .or_else(|| r.resources.iter().position(matches))
+}
+
+/// Whether the file of the custom theme `name` is in the report.
+pub(crate) fn has_custom_theme(r: &Report, name: &str) -> bool {
+    theme_resource(r, name, REGISTERED).is_some()
 }
 
 /// A theme document: a JSON object of at most [`MAX_THEME_BYTES`], UTF-8 BOM tolerated.
@@ -398,23 +398,15 @@ fn apply_plan(r: &mut Report, plan: Plan) {
         }
     }
     if let Some(path) = plan.remove {
-        let path = norm(&path);
-        r.resources.retain(|res| norm(&res.path) != path);
+        let path = resource_key(&path);
+        r.resources.retain(|res| resource_key(&res.path) != path);
     }
     if let Some(res) = plan.add {
-        let path = norm(&res.path);
-        match r.resources.iter_mut().find(|x| norm(&x.path) == path) {
+        let path = resource_key(&res.path);
+        match r.resources.iter_mut().find(|x| resource_key(&x.path) == path) {
             Some(x) => x.bytes = res.bytes,
             None => r.resources.push(res),
         }
-    }
-}
-
-fn current_packages(r: &Report) -> Result<Vec<Value>, String> {
-    match r.extra.get("resourcePackages") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(a)) => Ok(a.clone()),
-        Some(_) => Err("report.json `resourcePackages` is not a list; the theme cannot be registered".into()),
     }
 }
 
@@ -468,8 +460,8 @@ fn stale_resource(r: &Report, c: &Custom, packages: &[Value], keep: Option<&str>
         return None;
     }
     let path = &r.resources.get(c.resource?)?.path;
-    let n = norm(path);
-    if keep.is_some_and(|k| norm(k) == n) || registered(packages, &n) {
+    let n = resource_key(path);
+    if keep.is_some_and(|k| resource_key(k) == n) || registered(packages, &n) {
         return None;
     }
     Some(path.clone())
@@ -509,13 +501,6 @@ fn import_version(r: &Report) -> Value {
     Value::Object(m)
 }
 
-/// 64-bit FNV-1a.
-fn fnv64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 /// `<theme name without other characters than letters, digits, - and _><16 digits>.json`.
 fn resource_file(theme_name: &str, bytes: &[u8]) -> String {
     let slug: String = theme_name
@@ -528,12 +513,12 @@ fn resource_file(theme_name: &str, bytes: &[u8]) -> String {
     } else {
         slug
     };
-    let digits = fnv64(bytes) % 10_000_000_000_000_000;
+    let digits = bicraft_env::files::fnv(bytes) % 10_000_000_000_000_000;
     format!("{slug}{digits:016}.json")
 }
 
 fn plan_install(r: &Report, file: &str, bytes: Vec<u8>) -> Result<Plan, String> {
-    let mut packages = current_packages(r)?;
+    let mut packages = resource_packages(r, "theme")?;
     let mut tc = current_collection(r)?;
     let current = custom(r);
     if let Some(c) = &current {
@@ -581,7 +566,7 @@ fn plan_install(r: &Report, file: &str, bytes: Vec<u8>) -> Result<Plan, String> 
 }
 
 fn plan_remove(r: &Report, c: &Custom) -> Result<Plan, String> {
-    let mut packages = current_packages(r)?;
+    let mut packages = resource_packages(r, "theme")?;
     let mut tc = current_collection(r)?;
     drop_custom_items(&mut packages, &c.name, true);
     let remove = stale_resource(r, c, &packages, None);
@@ -1101,7 +1086,13 @@ pub(crate) fn theme_export(s: &mut Session, p: &Value) -> Result<Value, String> 
             path.display()
         ));
     }
-    std::fs::write(path, &res.bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    bicraft_env::files::replace(path, &res.bytes).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            path.display(),
+            bicraft_env::files::explain(&e)
+        )
+    })?;
     Ok(json!({
         "path": path.display().to_string(),
         "source": source,

@@ -97,7 +97,7 @@ fn model() -> Session {
         ),
         ("Tint", "IF([Age] > 30, \"#C62828\", \"#2E7D32\")", ""),
         ("Period", "FORMAT(MIN('Calendar'[Date]), \"MMMM yyyy\")", ""),
-        ("Bad", "RAND()", ""),
+        ("Bad", "USEROBJECTID()", ""),
     ] {
         steps.push((
             "measure.add",
@@ -417,7 +417,9 @@ fn unevaluated_bound_values_and_formatting_are_preview_not_drawn() {
     );
     let bt = visual(&s, "bt");
     assert!(
-        bt["preview_reason"].as_str().is_some_and(|r| r.contains("RAND")),
+        bt["preview_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("USEROBJECTID")),
         "{bt}"
     );
     let d = visual(&s, &t)["data"].clone();
@@ -425,14 +427,14 @@ fn unevaluated_bound_values_and_formatting_are_preview_not_drawn() {
     assert!(
         d["formatting_ignored_reason"]
             .as_str()
-            .is_some_and(|r| r.contains("RAND")),
+            .is_some_and(|r| r.contains("USEROBJECTID")),
         "{d}"
     );
     let st = statuses(&mut s);
     for name in ["bt", "tb", t.as_str()] {
         let (_, status, note) = st.iter().find(|(n, _, _)| n == name).cloned().unwrap_or_default();
         assert_eq!(status, "preview", "{name}: {st:?}");
-        assert!(note.contains("RAND"), "{name}: {note}");
+        assert!(note.contains("USEROBJECTID"), "{name}: {note}");
     }
 }
 

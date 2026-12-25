@@ -259,7 +259,7 @@ fn hostile_bookmark_actions_are_errors_and_leave_the_view_alone() {
     if let Some(r) = s.report.as_mut() {
         r.bookmarks.push(bicraft_report::NamedDocument {
             name: "bare".into(),
-            document: json!({"name": "bare", "displayName": "Bare"}),
+            document: json!({"name": "bare", "displayName": "Bare"}).into(),
         });
     }
     let bt = run(&mut s, "button.add", json!({"page": second, "kind": "blank"}))["visual"]

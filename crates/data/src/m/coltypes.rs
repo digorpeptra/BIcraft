@@ -1,15 +1,15 @@
-//! The date/time and duration types an M query declares for its columns, read from the text
+//! The date/time, duration and percentage types an M query declares for its columns, read from the text
 //! without evaluating it (so external sources are fine): typed `#table` literals,
 //! `Table.TransformColumnTypes`, typed `Table.AddColumn`, and `Table.RenameColumns` carrying a
 //! declared type along. Power BI Desktop derives a `dateTime` column's
 //! `UnderlyingDateTimeDataType` annotation and default format string from that type; a duration
-//! loads as a number of days and keeps its M type.
+//! loads as a number of days and keeps its M type, a percentage as a number shown with `%`.
 //!
 //! Steps are taken in evaluation order (children before the call that uses them, `let`
 //! variables in order), the last declaration of a column wins.
 
 use super::ast::{Expr, ListItem, TypeExpr};
-use super::value::{Kind, Value};
+use super::value::Value;
 use crate::DateKind;
 
 /// Nodes visited at most (the parser already caps the depth; this caps the work).
@@ -26,22 +26,11 @@ enum Work<'a> {
 /// type, `None` not known from the text.
 type Declared = Option<Option<DateKind>>;
 
-fn prim(kind: Kind) -> Option<DateKind> {
-    match kind {
-        Kind::Date => Some(DateKind::Date),
-        Kind::Time => Some(DateKind::Time),
-        Kind::DateTime => Some(DateKind::DateTime),
-        Kind::DateTimeZone => Some(DateKind::DateTimeZone),
-        Kind::Duration => Some(DateKind::Duration),
-        _ => None,
-    }
-}
-
 fn type_expr(t: &TypeExpr) -> Declared {
     let mut t = t;
     for _ in 0..16 {
         match t {
-            TypeExpr::Prim(m) => return Some(prim(m.kind)),
+            TypeExpr::Prim(m) => return Some(m.date_kind()),
             TypeExpr::Nullable(x) => t = x,
             TypeExpr::Expr(e) => return type_value(e),
             TypeExpr::List(_) | TypeExpr::Record(..) | TypeExpr::Table(_) => return Some(None),
@@ -63,6 +52,7 @@ fn type_value(e: &Expr) -> Declared {
                     "DateTime.Type" => Some(Some(DateKind::DateTime)),
                     "DateTimeZone.Type" => Some(Some(DateKind::DateTimeZone)),
                     "Duration.Type" => Some(Some(DateKind::Duration)),
+                    "Percentage.Type" => Some(Some(DateKind::Percentage)),
                     other if other.ends_with(".Type") => Some(None),
                     _ => None,
                 };
@@ -80,7 +70,8 @@ fn text(e: &Expr) -> Option<&str> {
     }
 }
 
-fn items(e: &Expr) -> Option<Vec<&Expr>> {
+/// The items of a list literal.
+pub(super) fn items(e: &Expr) -> Option<Vec<&Expr>> {
     match e {
         Expr::List(items) => items
             .iter()

@@ -416,3 +416,64 @@ fn fhir_sign_in_asks_for_the_servers_audience_and_sends_its_token_there_only() {
     let shown = format!("{started} {r} {:?}", s.sign_ins);
     assert!(p.issued().iter().all(|t| !shown.contains(t.as_str())));
 }
+
+/// `source.proxy`: the choice is kept with the sign-ins, its password is in no answer, and another proxy
+/// never gets it.
+#[test]
+fn the_networks_proxy_is_kept_with_the_sign_ins() {
+    // (the setting is the process's: hosts of these tests are on loopback, which no proxy is asked for)
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    let set = |s: &mut Session, p: Value| run(s, "source.proxy", p);
+    let first = json!({"address": "proxy.example.test:3128", "except": "in.example.test",
+        "user": "jane", "password": "hunter2"});
+    let r = set(&mut s, first);
+    assert_eq!(
+        (&r["mode"], &r["remembered"]),
+        (&json!("address"), &json!(true)),
+        "{r}"
+    );
+    assert_eq!(
+        r["proxies"][0]["address"], "http://proxy.example.test:3128",
+        "{r}"
+    );
+    assert!(!r.to_string().contains("hunter2"), "{r}");
+    assert!(store.contains_bytes("hunter2"));
+    let sent = |to: &str| {
+        let now = bicraft_env::proxy::current().unwrap();
+        let login = now.of(true, to).and_then(|p| p.login.clone());
+        login.map(|l| l.password)
+    };
+    assert_eq!(sent("a.example.test").as_deref(), Some("hunter2"));
+    assert_eq!(sent("db.in.example.test"), None);
+
+    // the hosts change, the password stays; another address does not get it
+    let same = json!({"address": "http://proxy.example.test:3128", "user": "jane"});
+    set(&mut s, same);
+    assert_eq!(sent("db.in.example.test").as_deref(), Some("hunter2"));
+    let r = set(
+        &mut s,
+        json!({"address": "http://other.example.test:3128", "user": "jane"}),
+    );
+    assert_eq!(r["proxies"][0]["password_set"], false, "{r}");
+    assert_eq!(sent("a.example.test").as_deref(), Some(""));
+
+    for bad in [
+        json!({"address": "http://jane:hunter2@proxy.example.test:3128"}),
+        json!({"address": "socks5://proxy.example.test:1080"}),
+        json!({"password": "hunter2"}),
+        json!({"mode": "none", "address": "http://proxy.example.test:3128"}),
+    ] {
+        let e = s.execute("source.proxy", &bad).unwrap_err().to_string();
+        assert!(!e.contains("hunter2"), "{bad}: {e}");
+    }
+    let r = set(&mut s, json!({"mode": "none"}));
+    assert_eq!((&r["mode"], &r["proxies"]), (&json!("none"), &json!([])), "{r}");
+    let r = set(&mut s, json!({"mode": "environment"}));
+    assert_eq!(
+        (&r["mode"], &r["remembered"]),
+        (&json!("environment"), &json!(false)),
+        "{r}"
+    );
+    assert!(store.is_empty());
+}

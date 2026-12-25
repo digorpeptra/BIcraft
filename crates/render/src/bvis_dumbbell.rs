@@ -6,16 +6,18 @@
 
 use super::{
     Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, label_width, lang_in, legend, legend_row,
-    names_of, path, plot_back, row_extra, scale, text_at, value_text, x_axis, x_grid,
+    names_of, path, plot_back, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid,
 };
 use crate::chart_pack::table::whole;
 use crate::inks::Ink;
 use crate::look::{Look, clip_to, mix};
+use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, est, inside, line, text, unit_text};
 use serde_json::Value;
 
-/// Most rows drawn.
+/// Most rows drawn, and the least pixels each one takes: those without room are left out.
 pub const MAX_ROWS: usize = 200;
+pub const LEAST: f64 = 3.0;
 /// The line joining the two values.
 const LINE: &str = "#A6A6A6";
 /// The roles whose format string writes the values' labels.
@@ -80,7 +82,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         d,
         n: d.rows().min(MAX_ROWS),
     };
-    if r.n == 0 {
+    if r.values().is_empty() {
+        u.cuts.nothing(false);
         return;
     }
     let k = o.look();
@@ -99,6 +102,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     };
     let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, k.label);
     let labels = tl.shown(o.flag("labels", "show", true));
+    let place = o.get("legend", "position").and_then(Value::as_str);
+    let mut places = side_legend::PLACES.iter().copied();
+    let place = places.find(|p| Some(*p) == place).unwrap_or("Top");
     let tt = Texts {
         l: tl,
         x: text_at(o.0, "x", k.name, k.label),
@@ -109,10 +115,17 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         lines: o.lines(&k),
         xt: o.title("xTitle", "x", &k, names_of(d, &["category"]), false),
         yt: o.title("yTitle", "y", &k, names_of(d, VALUES), false),
-        below: o.get("legend", "position").and_then(Value::as_str) == Some("Bottom"),
+        at: side_legend::placed(place, d.turned(o)),
+        title: if o.flag("legend", "showTitle", false) {
+            let s = o.get("legend", "titleText").and_then(Value::as_str).unwrap_or("");
+            s.chars().take(200).collect::<String>().trim().to_string()
+        } else {
+            String::new()
+        },
         first: whole(o.0.get("$legendFirst"), 1_000_000, 0),
     };
     if slope_mode {
+        u.cuts.add("Categories not drawn: {0}", d.rows() - r.n);
         slope(&r, &c, &k, labels, &tt, w, h, out, u);
     } else {
         dumbbell(&r, &c, &k, labels, &tt, w, h, out, u);
@@ -120,8 +133,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
 }
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), the
-/// legend (the start and end names), the axis titles; the value axis's card, the lines and whether
-/// the legend is below.
+/// legend (the start and end names), the axis titles; the value axis's card, the lines and the
+/// legend's place and title.
 struct Texts {
     l: TextOpts,
     x: TextOpts,
@@ -133,7 +146,8 @@ struct Texts {
     /// The dumbbell's axis titles (the slope chart has no scale to title).
     xt: Title,
     yt: Title,
-    below: bool,
+    at: &'static str,
+    title: String,
     /// The legend's first entry, as the reader scrolled it.
     first: usize,
 }
@@ -172,23 +186,41 @@ fn dumbbell(
     let has_cat = r.d.col("category", 0).is_some();
     let show_x = has_cat && tt.x.shown(true);
     let show_g = tt.g.shown(true);
+    // the legend at the left or right takes its column from the plot
+    let keys = [
+        (r.field("start", "Start"), c.start.clone()),
+        (r.field("end", "End"), c.end.clone()),
+    ];
+    let side = if show_g && side_legend::aside(tt.at) {
+        side_legend::width(&tt.title, keys.iter().map(|(n, _)| n.as_str()), tt.g.set.size, w)
+    } else {
+        0.0
+    };
+    let full = w;
+    let w = w - side;
+    let rowed = show_g && side == 0.0;
+    let below = tt.at == "Bottom";
     let ls = tt.l.set.size;
     let lw = if show_x {
         label_width(&names, tt.x.set.size, (w - 2.0 * PAD) * 0.4)
     } else {
         0.0
     };
-    let row = if show_g { legend_row(k, &tt.g) } else { 0.0 };
-    let foot = h - PAD - if tt.below { row } else { 0.0 };
-    let top = PAD + if show_g && !tt.below { row } else { 6.0 };
+    let row = if rowed { legend_row(k, &tt.g) } else { 0.0 };
+    let foot = h - PAD - if below { row } else { 0.0 };
+    let top = PAD + if rowed && !below { row } else { 6.0 };
     let bottom = foot - 18.0 - row_extra(k, &tt.y) - tt.yt.h;
     if bottom - top < 8.0 {
         return;
     }
+    // the rows that have the room to be read; the others are counted
+    let least = if show_x { tt.x.set.size * 0.9 } else { LEAST };
+    let r = &Rows {
+        d: r.d,
+        n: r.n.min(room_for(bottom - top, least)),
+    };
     let rh = (bottom - top) / r.n as f64;
-    if rh < 3.0 {
-        return;
-    }
+    u.cuts.add("Categories not drawn: {0}", r.d.rows() - r.n);
     let rad = (rh * 0.3).clamp(2.0, if k.minimal() { 6.0 } else { 7.0 });
     let stem = k.stem_width().min(rad * 1.2);
     let gap = rad + 4.0;
@@ -238,7 +270,20 @@ fn dumbbell(
     if right - left < 8.0 {
         return;
     }
-    k.push_card(out, w, h);
+    k.push_card(out, full, h);
+    if side > 0.0 {
+        let s = side_legend::Side {
+            place: tt.at,
+            wide: side,
+            title: &tt.title,
+            ink: k.text,
+        };
+        let items = keys.iter().map(|(n, c)| (n.as_str(), c.as_str()));
+        side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|p, i| {
+            if i == 0 { p.inked(Ink::Hollow) } else { p }
+        });
+    }
+    let plot = out.len();
     let xs = |v: f64| scale(&dom, left, right, v);
     plot_back(out, &tt.lines, left, right, top, bottom);
     if tt.axis.gridlines {
@@ -371,23 +416,17 @@ fn dumbbell(
         &tt.lang,
         "",
     );
-    if show_g {
-        u.legend = legend(
-            out,
-            k,
-            &[
-                (r.field("start", "Start"), c.start.clone()),
-                (r.field("end", "End"), c.end.clone()),
-            ],
-            if tt.below { foot } else { PAD },
-            w,
-            &tt.g,
-            Some(0),
-            tt.first,
-        );
+    if rowed {
+        let at = if below { foot } else { PAD };
+        u.legend = legend(out, k, &tt.title, &keys, at, w, &tt.g, Some(0), tt.first);
     }
     tt.yt.below(out, k, left, right, foot);
     tt.xt.beside(out, k, top, bottom);
+    if side > 0.0 && tt.at == "Left" {
+        for p in out.iter_mut().skip(plot) {
+            p.shift_x(side);
+        }
+    }
 }
 
 /// A dumbbell's value label: its row, its dot's centre, its text and its side (`w` or `e`).

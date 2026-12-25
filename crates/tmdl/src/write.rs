@@ -15,7 +15,8 @@ use crate::parse::{FENCE, MAX_DEPTH, is_keyword};
 use crate::schema::{
     CREDENTIAL_PROPS, DATE_KEYS, DEFAULT_IDENTITY_PROVIDER, DOTTED_KEYS, DefaultMode, EXPRESSION_KEYS,
     JSON_OBJECT_KEYS, Kind, LIST_PROPS, NAME_KEYS, NESTED_PROPS, SOURCE_PROPS, STRING_KEYS, Style, TMSL_ONLY,
-    TRANSLATION_PROPS, child_kind, kind_by_keyword, list_item_name, singular,
+    TRANSLATION_PROPS, canonical_key, child_kind, is_known_key, kind_by_keyword, list_item_name, plural,
+    singular,
 };
 
 type Obj = Map<String, Value>;
@@ -444,12 +445,12 @@ struct Children<'a> {
 /// Splits an object's entries into properties and child collections, both in Desktop's order.
 fn classify<'a>(
     kind: Option<&'static Kind>,
-    keyword: &str,
+    parent: &str,
     o: &'a Obj,
     index: Option<usize>,
 ) -> (Vec<(&'a str, &'a Value)>, Vec<Children<'a>>) {
     let name_key = kind.map_or(Some("name"), |k| k.name_key);
-    let default_key = if keyword == "partition" {
+    let default_key = if parent == "partition" {
         None
     } else {
         kind.map_or(Some("expression"), |k| k.default_key)
@@ -464,16 +465,16 @@ fn classify<'a>(
         if k == "description" && value.is_string() {
             continue;
         }
-        if TMSL_ONLY.contains(&(keyword, k)) {
+        if TMSL_ONLY.contains(&(parent, k)) {
             continue;
         }
         // Levels and calculation items are written in ordinal order and their ordinal is their
         // position: TMDL has no ordinal (Desktop's reader numbers them by position).
-        if k == "ordinal" && matches!(keyword, "level" | "calculationItem") && index.is_some() {
+        if k == "ordinal" && matches!(parent, "level" | "calculationItem") && index.is_some() {
             continue;
         }
         // Implied by the value of an extended property.
-        if k == "type" && keyword == "extendedProperty" {
+        if k == "type" && parent == "extendedProperty" {
             let implied = match o.get("value") {
                 Some(Value::String(_)) => value == "string",
                 Some(_) => value == "json",
@@ -485,14 +486,21 @@ fn classify<'a>(
         }
         let listed = LIST_PROPS
             .iter()
-            .any(|(kw, _, key, _)| *kw == keyword && *key == k);
-        let ck = kind.and_then(|p| child_kind(p, k));
+            .any(|(kw, _, key, _)| *kw == parent && *key == k);
+        // A collection of objects TMDL knows is one wherever it stands, except below `database`,
+        // where they would be the model's.
+        let ck = kind.and_then(|p| child_kind(p, k)).or_else(|| {
+            kind_by_keyword(&singular(k)).filter(|c| c.key == k && !c.single && parent != "database")
+        });
         let keyword = ck.map_or_else(|| singular(k), |c| c.keyword.to_string());
-        // An unknown collection is written as objects only when its keyword and its items' keys
-        // can be written as TMDL lines; otherwise it stays a property (written as JSON text).
+        // An unknown collection is written as objects only when they read back as that
+        // collection; otherwise it stays a property (written as JSON).
         let writable = |items: &Vec<&Obj>| {
             ck.is_some()
-                || (is_keyword(&keyword) && items.iter().all(|item| property_keys(item, Some("name"))))
+                || (unknown_collection(k, items)
+                    && items
+                        .iter()
+                        .all(|item| item.get("expression").is_none_or(Value::is_string)))
         };
         if let Some(items) = child_objects(value).filter(|items| !listed && writable(items)) {
             children.push(Children {
@@ -709,7 +717,13 @@ impl Emitter {
         match rest.as_slice() {
             [] => {}
             [(k, Value::String(e))] if k.as_str() == "expression" => {
-                self.expression(level, "source", e, level.saturating_add(2));
+                if e.is_empty() {
+                    // `source` alone is a source without an expression
+                    self.line(level, &format!("source = {FENCE}"));
+                    self.line(level.saturating_add(2), FENCE);
+                } else {
+                    self.expression(level, "source", e, level.saturating_add(2));
+                }
             }
             _ => {
                 self.line(level, "source");
@@ -744,6 +758,13 @@ impl Emitter {
         }
     }
 
+    /// `key = <compact JSON>`, for a value no other form gives back (`map::json_line` reads it).
+    fn json_line(&mut self, level: usize, key: &str, value: &Value) {
+        if is_keyword(key) {
+            self.line(level, &format!("{key} = {}", compact(value)));
+        }
+    }
+
     fn prop(&mut self, level: usize, key: &str, value: &Value, depth: usize) {
         // A key that is not a TMDL keyword has no line form. Nested objects with such keys are
         // written as JSON text below (see `property_keys`); only an object's own unknown key
@@ -751,17 +772,21 @@ impl Emitter {
         if !is_keyword(key) {
             return;
         }
+        // What a line or a block would not give back is written as JSON.
         let as_json = match value {
             Value::Object(m) if key == "translations" => !translation_keys(m, 0),
+            Value::Object(m) if m.is_empty() => !is_known_key(key),
             Value::Object(m) => dotted(key, m).is_none() && !property_keys(m, None),
-            Value::Array(_) => child_objects(value).is_some_and(|items| {
-                !is_keyword(&singular(key)) || items.iter().any(|item| !property_keys(item, Some("name")))
-            }),
+            Value::Array(items) => match child_objects(value) {
+                Some(objects) => !unknown_collection(key, &objects) && !unknown_blocks(key, &objects),
+                // TMSL's array-of-lines form is only known of the texts TMDL knows.
+                None if items.iter().all(Value::is_string) => !is_known_key(key),
+                None => true,
+            },
             _ => false,
         };
         if as_json {
-            // Read back as that text, which writes the same line again.
-            self.string_prop(level, key, &compact(value));
+            self.json_line(level, key, value);
             return;
         }
         match value {
@@ -779,17 +804,17 @@ impl Emitter {
                     // TMSL's array-of-lines form of an expression.
                     Some(lines) => self.string_prop(level, key, &lines.join("\n")),
                     None => {
-                        if let Some(nested) = child_objects(value) {
-                            if depth > MAX_DEPTH {
-                                return;
-                            }
-                            let keyword = singular(key);
-                            for item in nested {
-                                self.compact_object(level, &keyword, item, depth);
-                            }
+                        if depth > MAX_DEPTH {
+                            return;
+                        }
+                        let items = child_objects(value).unwrap_or_default();
+                        let keyword = if unknown_blocks(key, &items) {
+                            key.to_string()
                         } else {
-                            let text = compact(value);
-                            self.expression(level, key, &text, level.saturating_add(1));
+                            singular(key)
+                        };
+                        for item in items {
+                            self.compact_object(level, &keyword, item, depth);
                         }
                     }
                 }
@@ -844,6 +869,7 @@ impl Emitter {
     }
 
     fn string_prop(&mut self, level: usize, key: &str, s: &str) {
+        let s = kept_text(s);
         // References are written as read: `Table.Column`, quoted per name.
         if DOTTED_KEYS.iter().any(|(k, _)| *k == key) || matches!(key, "fromColumn" | "toColumn") {
             self.line(level, &format!("{key}: {s}"));
@@ -876,6 +902,7 @@ impl Emitter {
                 .map_or(k.as_str(), |(short, _)| *short);
             match v {
                 Value::String(s) => {
+                    let s = kept_text(s);
                     if s.contains(['\n', '\r']) {
                         self.expression(level, short, s, level.saturating_add(1));
                     } else {
@@ -885,11 +912,14 @@ impl Emitter {
                 Value::Object(item) if k == "model" => {
                     self.translation_item(level, "model", item, depth);
                 }
-                Value::Array(_) => {
-                    for item in child_objects(v).unwrap_or_default() {
-                        self.translation_item(level, &singular(k), item, depth);
+                Value::Array(_) => match child_objects(v) {
+                    Some(items) if items.iter().all(|i| i.contains_key("name")) => {
+                        for item in items {
+                            self.translation_item(level, &singular(k), item, depth);
+                        }
                     }
-                }
+                    _ => self.prop(level, short, v, depth),
+                },
                 other => self.prop(level, short, other, depth),
             }
         }
@@ -907,12 +937,14 @@ impl Emitter {
     /// TMDL has no escape inside a fence, so a body with a line that is just ``` (it would end
     /// the fence early) is written indented instead. Our reader keeps leading and inner
     /// whitespace there but drops whitespace and empty lines at the very end: the one loss
-    /// accepted so the output always reads back (docs/fuzzing.md, F1).
+    /// accepted so the output always reads back (docs/fuzzing.md, F1). They are not written, so
+    /// that what is read back is written with the same bytes.
     fn expression(&mut self, level: usize, head: &str, text: &str, base: usize) {
         if text.is_empty() {
             self.line(level, head);
             return;
         }
+        let text = if unfenceable(text) { text.trim_end() } else { text };
         let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
         let needs = needs_fence(&lines);
         let fence = needs && !closes_fence(&lines);
@@ -937,11 +969,55 @@ impl Emitter {
     }
 }
 
+/// Whether a text needs a ``` fence it cannot have ([`Emitter::expression`]).
+fn unfenceable(s: &str) -> bool {
+    let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    closes_fence(&lines) && needs_fence(&lines)
+}
+
+/// A property's text without the end no form gives back, so that it takes the form it will have
+/// once read: carriage returns at the end of its only line (line breaks are the file's), and the
+/// blank end of an [`unfenceable`] one.
+fn kept_text(s: &str) -> &str {
+    if !s.contains('\n') {
+        s.trim_end_matches('\r')
+    } else if unfenceable(s) {
+        s.trim_end()
+    } else {
+        s
+    }
+}
+
 /// Whether every key of a nested property object (but `skip`, written in the object's header)
 /// can be written as a TMDL property line. JSON values (an extended property's value, a
 /// `key = {...}` text read as JSON) can carry any key, such as `a b`, `""` or `-x`.
 fn property_keys(m: &Obj, skip: Option<&str>) -> bool {
     m.keys().all(|k| Some(k.as_str()) == skip || is_keyword(k))
+}
+
+/// Whether an unknown collection written as objects (`item X` for the TMSL key `items`) reads
+/// back under its key: the reader finds the key as the keyword's plural, a keyword TMDL knows would
+/// make objects of that kind, and a line without a name or with one that is no text is no item.
+fn unknown_collection(key: &str, items: &[&Obj]) -> bool {
+    let keyword = singular(key);
+    is_keyword(&keyword)
+        && !keyword.eq_ignore_ascii_case("ref")
+        && kind_by_keyword(&keyword).is_none()
+        && plural(&canonical_key(&keyword)) == key
+        && items
+            .iter()
+            .all(|item| item.get("name").is_some_and(Value::is_string) && property_keys(item, Some("name")))
+}
+
+/// Whether an array is written as one block without a name per item (`key` and its properties),
+/// which the reader puts back into an array: two items at least, of a key TMDL does not know.
+fn unknown_blocks(key: &str, items: &[&Obj]) -> bool {
+    items.len() > 1
+        && !is_known_key(key)
+        && canonical_key(key) == key
+        && items
+            .iter()
+            .all(|item| !item.is_empty() && !item.contains_key("name") && property_keys(item, None))
 }
 
 /// [`property_keys`] for a `translations` block, whose collections nest: every key written as a
@@ -1123,6 +1199,28 @@ pub(crate) fn unwritable_name(model: &SemanticModel) -> Option<String> {
         .or_else(|| walk(&Value::Object(model.database_extra.clone()), 0))
 }
 
+/// Two tables, or two columns or measures of a table, whose names differ only by letter case,
+/// with what they are. The reader compares these names without letter case, as Power BI does: it
+/// would merge the tables and refuse the columns.
+pub(crate) fn same_names(model: &SemanticModel) -> Option<(&'static str, String, String)> {
+    fn twice<'a>(names: impl Iterator<Item = &'a String>) -> Option<(String, String)> {
+        let mut seen: std::collections::HashMap<String, &String> = std::collections::HashMap::new();
+        for n in names {
+            if let Some(first) = seen.insert(n.to_ascii_lowercase(), n) {
+                return Some((first.clone(), n.clone()));
+            }
+        }
+        None
+    }
+    let found = |what: &'static str, pair: Option<(String, String)>| pair.map(|(a, b)| (what, a, b));
+    found("tables", twice(model.tables.iter().map(|t| &t.name))).or_else(|| {
+        model.tables.iter().find_map(|t| {
+            found("columns", twice(t.columns.iter().map(|c| &c.name)))
+                .or_else(|| found("measures", twice(t.measures.iter().map(|m| &m.name))))
+        })
+    })
+}
+
 /// A role member as TMDL holds it: `member X = activeDirectory` for a Windows member (TMSL:
 /// neither an identity provider nor a member type), otherwise the member type with `user`
 /// implied and `auto` (TMSL: no member type) explicit, and the identity provider only when it is
@@ -1159,28 +1257,45 @@ fn member_view(o: &Obj) -> Obj {
 #[derive(Default)]
 struct FileNames {
     used: std::collections::HashSet<String>,
+    /// The same paths by their sort key: file systems also take `é` for `e` and an accent
+    /// (macOS), which are two names for Power BI.
+    alike: std::collections::HashSet<Vec<u8>>,
 }
 
 impl FileNames {
     /// `folder/<stem>.tmdl` for an object name; see [`file_stem`]. A stem already used in the
-    /// folder (compared case-insensitively) gets a `~2`, `~3`, ... suffix.
+    /// folder (compared without letter case nor the way accents are written) gets a `~2`, `~3`,
+    /// ... suffix.
     fn path(&mut self, folder: &str, name: &str) -> String {
         let stem = file_stem(name);
         let mut candidate = format!("{folder}/{stem}.tmdl");
         let mut n = 2u32;
-        while !self.used.insert(candidate.to_lowercase()) {
+        while !self.free(&candidate) {
             candidate = format!("{folder}/{stem}~{n}.tmdl");
             n = n.saturating_add(1);
         }
         candidate
+    }
+
+    /// Takes `path` unless a path of the same file is taken.
+    fn free(&mut self, path: &str) -> bool {
+        let mut key = Vec::new();
+        bicraft_collation::Collation::default().sort_bytes(path, &mut key);
+        let lower = path.to_lowercase();
+        if self.used.contains(&lower) || self.alike.contains(&key) {
+            return false;
+        }
+        self.used.insert(lower) && self.alike.insert(key)
     }
 }
 
 /// The file name stem for an object, following Desktop's rule: the characters Windows forbids
 /// in file names (`" * / : < > ? \ |`) and a leading space are percent-encoded (`a/b` ->
 /// `a%2Fb`). bicraft also encodes control characters and the first character of a Windows
-/// device name (`CON` -> `%43ON`), and truncates stems longer than 120 bytes. The result is
-/// never `.`/`..` and never contains a path separator.
+/// device name (`CON` -> `%43ON`, also before an extension or spaces, and with the superscript
+/// digits Windows takes for 1 to 3: Microsoft Learn, "Naming Files, Paths, and Namespaces"),
+/// and truncates stems longer than 120 bytes. The result is never `.`/`..` and never contains a
+/// path separator.
 pub(crate) fn file_stem(name: &str) -> String {
     let mut stem = String::new();
     for (i, c) in name.chars().enumerate() {
@@ -1196,11 +1311,15 @@ pub(crate) fn file_stem(name: &str) -> String {
             stem.push(c);
         }
     }
-    let device = stem.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let device = stem.split('.').next().unwrap_or_default();
+    let device = device.trim_end().to_ascii_uppercase();
+    let numbered = device.strip_prefix("COM").or(device.strip_prefix("LPT"));
+    let mut number = numbered.unwrap_or_default().chars();
     let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((device.starts_with("COM") || device.starts_with("LPT"))
-            && device.len() == 4
-            && device.ends_with(|c: char| c.is_ascii_digit()));
+        || matches!(
+            (number.next(), number.next()),
+            (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+        );
     if reserved && let Some(first) = stem.chars().next() {
         stem = format!("%{:02X}{}", u32::from(first), stem.get(1..).unwrap_or_default());
     }
@@ -1289,6 +1408,10 @@ mod tests {
             ("CON", "%43ON"),
             ("nul.txt", "%6Eul.txt"),
             ("COM1", "%43OM1"),
+            ("lpt\u{b2}.x", "%6Cpt\u{b2}.x"),
+            ("aux .x", "%61ux .x"),
+            ("COM", "COM"),
+            ("COM12", "COM12"),
             ("Console", "Console"),
             ("%41", "%41"),
         ] {
@@ -1302,5 +1425,16 @@ mod tests {
         assert_eq!(names.path("tables", "a%2Fb"), "tables/a%2Fb~2.tmdl");
         assert_eq!(names.path("tables", "A%2FB"), "tables/A%2FB~3.tmdl");
         assert_eq!(names.path("roles", "a/b"), "roles/a%2Fb.tmdl");
+        // one file on macOS, two tables for Power BI
+        assert_eq!(names.path("tables", "\u{e9}t\u{e9}"), "tables/\u{e9}t\u{e9}.tmdl");
+        assert_eq!(
+            names.path("tables", "e\u{301}te\u{301}"),
+            "tables/e\u{301}te\u{301}~2.tmdl"
+        );
+        assert_eq!(names.path("tables", "ete"), "tables/ete.tmdl");
+        assert_eq!(names.path("tables", "\u{1f4c8}"), "tables/\u{1f4c8}.tmdl");
+        assert_eq!(names.path("tables", "\u{1f4c9}"), "tables/\u{1f4c9}.tmdl");
+        assert_eq!(names.path("tables", "\u{65e5}"), "tables/\u{65e5}.tmdl");
+        assert_eq!(names.path("tables", "\u{672c}"), "tables/\u{672c}.tmdl");
     }
 }

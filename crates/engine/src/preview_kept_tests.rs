@@ -186,6 +186,30 @@ fn a_changed_query_parameter_or_type_runs_the_query_again() {
     f.changed(&before);
 }
 
+/// A check of one column (a relationship's key, a date table's) of a table nobody keeps reads the
+/// query for that column alone, and gives the rows an earlier session kept without running it.
+#[test]
+fn a_check_of_one_column_takes_the_rows_kept() {
+    let f = Fixture::new(CSV);
+    let check = |s: &mut Session| {
+        let ids = crate::preview::column_values(s, "A", "Id", 1_000)
+            .unwrap()
+            .unwrap();
+        let want: Vec<_> = (1..=4).map(bicraft_vertipaq::CellValue::Int).collect();
+        assert_eq!(ids, want);
+    };
+    let (rows, ran) = f.open_with(check);
+    assert_eq!(ran, 2, "the column, then the table");
+    assert_eq!(f.open_with(check), (rows.clone(), 0));
+    put(&f.csv(), "Id,Name\n1,y\n2,\n3,z\n4,Zoé\n");
+    let (changed, ran) = f.open_with(check);
+    assert_ne!(changed, rows);
+    assert_eq!(
+        ran, 1,
+        "rows kept that no longer hold: the table is read once for both"
+    );
+}
+
 #[test]
 fn a_folder_is_read_again_when_a_file_is_changed_added_renamed_or_removed() {
     let f = Fixture::new(FOLDER);
@@ -271,11 +295,7 @@ fn a_damaged_file_is_dropped_and_the_query_runs() {
         bytes.extend_from_slice(&n.to_le_bytes());
     }
     bytes.push(0);
-    let mut r = In {
-        left: bytes.len() as u64,
-        r: &bytes[..],
-        crc: crc32fast::Hasher::new(),
-    };
+    let mut r = In::new(&bytes[..], bytes.len() as u64 + 4, super::MAX_STR);
     assert!(matches!(read_file(&mut r, usize::MAX), Kept::Stale));
     std::fs::write(&file, &good[..good.len() / 2]).unwrap();
     assert_eq!(f.open(), (rows, 1));

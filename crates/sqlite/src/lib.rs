@@ -56,7 +56,7 @@ pub use write::{DatabaseBuilder, rewrite};
 /// Everything that can go wrong while reading a database file.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("i/o: {0}")]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("not an SQLite database: {0}")]
     NotSqlite(&'static str),

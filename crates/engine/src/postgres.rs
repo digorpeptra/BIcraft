@@ -191,14 +191,12 @@ fn credential(flavor: Flavor, stored: Option<Credential>, server: &str) -> Resul
         return Ok(c);
     }
     let (user_env, password_env) = flavor.env();
-    let user = bicraft_env::var(user_env).ok().filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(password_env).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential {
+    match bicraft_env::sign_in(user_env, password_env) {
+        Some((user, password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no {} credentials for `{server}`: enter them in {} \
              (source.credentials), or set {user_env} and {password_env} in the shell that runs bicraft; \
              they are kept in memory only, never stored",

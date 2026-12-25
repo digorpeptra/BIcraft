@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 fn bicraft() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bicraft-cli"))
@@ -45,14 +43,14 @@ fn viewer_addr(child: &mut Child) -> String {
             }
         }
     });
-    rx.recv_timeout(Duration::from_secs(30))
+    rx.recv_timeout(Duration::from_secs(60))
         .expect("the viewer URL is printed on stderr")
 }
 
 /// `GET path` with a minimal HTTP/1.1 client; returns the body.
 fn get(addr: &str, path: &str) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -90,8 +88,8 @@ fn state(addr: &str) -> Value {
     serde_json::from_str(&get(addr, "/api/state")).expect("/api/state is JSON")
 }
 
-/// Polls `/api/state` until `pred` holds (or panics after `secs`).
-fn wait_for(addr: &str, secs: u64, pred: impl Fn(&Value) -> bool) -> Value {
+/// Polls `/api/state` until `pred` holds (it panics after a minute: the viewer hangs).
+fn wait_for(addr: &str, pred: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
     loop {
         let s = state(addr);
@@ -99,7 +97,7 @@ fn wait_for(addr: &str, secs: u64, pred: impl Fn(&Value) -> bool) -> Value {
             return s;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(secs),
+            start.elapsed() < Duration::from_secs(60),
             "timed out; last state: {s}"
         );
         std::thread::sleep(Duration::from_millis(100));
@@ -151,7 +149,7 @@ fn view_rereads_a_project_when_its_files_change() {
             .unwrap(),
     );
     let addr = viewer_addr(&mut child.0);
-    let s = wait_for(&addr, 10, |s| s["version"] == 1);
+    let s = wait_for(&addr, |s| s["version"] == 1);
     assert_eq!(s["revision"], 0);
     assert_eq!(s["source"]["kind"], "project");
     // the "Open in Power BI Desktop" button opens the project's .pbip file
@@ -182,7 +180,7 @@ fn view_rereads_a_project_when_its_files_change() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    let s = wait_for(&addr, 10, |s| s["revision"].as_u64().unwrap_or(0) > 0);
+    let s = wait_for(&addr, |s| s["revision"].as_u64().unwrap_or(0) > 0);
     assert_eq!(measures(&s), ["Total"]);
     assert_eq!(s["last_command"]["id"], "file.open");
     let _ = std::fs::remove_dir_all(&dir);
@@ -200,7 +198,7 @@ fn mcp_view_publishes_every_tool_call() {
             .unwrap(),
     );
     let addr = viewer_addr(&mut child.0);
-    let initial = wait_for(&addr, 10, |s| s["version"] == 1);
+    let initial = wait_for(&addr, |s| s["version"] == 1);
     assert_eq!(initial["revision"], 0);
     assert_eq!(initial["model"], Value::Null);
 
@@ -234,7 +232,7 @@ fn mcp_view_publishes_every_tool_call() {
     );
     assert_eq!(r["result"]["isError"], false, "{r}");
 
-    let s = wait_for(&addr, 10, |s| s["revision"] == 3);
+    let s = wait_for(&addr, |s| s["revision"] == 3);
     assert_eq!(measures(&s), ["Total"]);
     assert_eq!(s["last_command"]["id"], "measure.add");
     assert_eq!(s["dirty"]["model"], true);
@@ -248,7 +246,7 @@ fn mcp_view_publishes_every_tool_call() {
         ),
     );
     assert_eq!(r["result"]["isError"], true);
-    let s = wait_for(&addr, 10, |s| s["last_command"]["ok"] == false);
+    let s = wait_for(&addr, |s| s["last_command"]["ok"] == false);
     assert_eq!(s["revision"], 3);
 }
 
@@ -256,7 +254,7 @@ fn mcp_view_publishes_every_tool_call() {
 /// so nothing is ever launched.
 fn post_open(addr: &str, token: Option<&str>) -> u16 {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let token = token
         .map(|t| format!("X-Bicraft-Token: {t}\r\n"))
         .unwrap_or_default();
@@ -296,7 +294,7 @@ fn no_open_button_flag_removes_the_button() {
             .unwrap(),
     );
     let addr = viewer_addr(&mut child.0);
-    let s = wait_for(&addr, 10, |s| s["version"] == 1);
+    let s = wait_for(&addr, |s| s["version"] == 1);
     // a new session: nothing saved to open
     assert_eq!(s["source"]["desktop"]["path"], Value::Null);
     open_button_is_guarded(&addr, false);

@@ -870,7 +870,7 @@ fn rounds_to_zero(x: f64, sec: &Section) -> bool {
         .is_none_or(|(i, f)| i.bytes().chain(f.bytes()).all(|b| b == b'0'))
 }
 
-fn split_sections(f: &str) -> Vec<String> {
+pub(crate) fn split_sections(f: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut quoted = false;
     let mut chars = f.chars();

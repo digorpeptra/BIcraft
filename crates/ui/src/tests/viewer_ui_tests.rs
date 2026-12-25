@@ -39,7 +39,7 @@ fn send(h: &mut Harness<'_, App>, link: &Rc<RefCell<Option<Link>>>, u: Update) {
 }
 
 /// Every text the window draws.
-fn drawn(h: &Harness<'_, App>) -> String {
+pub(super) fn drawn(h: &Harness<'_, App>) -> String {
     fn walk(s: &egui::Shape, out: &mut String) {
         match s {
             egui::Shape::Text(t) => {
@@ -119,7 +119,8 @@ fn the_last_command_has_its_time_and_error() {
         &link,
         Update::Snapshot(loaded(at(false, ms, json!("no table named Nope")))),
     );
-    let label = "✕ Failed: New measure: no table named Nope";
+    // the mark is drawn, the words are read
+    let label = "Failed: New measure: no table named Nope";
     let pos = h.get_by_label(label).rect().center();
     h.hover_at(pos);
     for _ in 0..8 {
@@ -127,6 +128,7 @@ fn the_last_command_has_its_time_and_error() {
     }
     let text = drawn(&h);
     assert!(text.contains("12:20:30\nno table named Nope"), "{text}");
+    assert!(text.contains("✕ Failed: New measure"), "{text}");
 }
 
 /// What another caller changed is lit on the page, the rest is not; a change of the view alone
@@ -400,4 +402,93 @@ fn a_small_windows_panes_go_over_the_page() {
     steps(&mut h, 4);
     assert!(!crate::panes::shown(h.state(), crate::panes::Pane::Filters));
     assert_eq!(h.state().prefs.panes, before);
+}
+
+/// A reload whose data is still to come lights the visual edited, not every visual whose values are
+/// not there yet; and a command of this window that changed nothing does not hide the next change
+/// of another caller.
+#[test]
+fn only_what_was_edited_is_lit_after_a_reload() {
+    let snap = |rev: u64, title: &str, ready: bool| {
+        let visual = |name: &str, title: &str| {
+            let data = if ready {
+                json!({"rows": [[1]]})
+            } else {
+                Value::Null
+            };
+            let state = if ready { "ok" } else { "not_evaluated" };
+            let issues = if ready {
+                json!([{"message": "too far"}])
+            } else {
+                json!([])
+            };
+            json!({"name": name, "type": "card", "title": title, "x": 10, "y": 10, "width": 200,
+                "height": 100, "data": data, "data_state": {"state": state}, "issues": issues,
+                "bound_pending": !ready})
+        };
+        json!({"revision": rev, "report": {"active_page": "p", "pages": [{"name": "p",
+            "display_name": "P", "width": 1280, "height": 720,
+            "visuals": [visual("a", title), visual("b", "same")]}]}})
+    };
+    let (mut h, link) = connected(snap(1, "one", true));
+    let lit = |h: &Harness<'_, App>| {
+        ["a", "b"]
+            .into_iter()
+            .filter(|v| h.state().cmd.flash.visual_lit("p", v))
+            .collect::<Vec<_>>()
+    };
+    send(&mut h, &link, Update::Snapshot(loaded(snap(2, "two", false))));
+    assert_eq!(lit(&h), ["a"]);
+    for _ in 0..40 {
+        h.step();
+    }
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "report.refresh_visuals",
+            params: json!({}),
+        },
+        crate::app::Then::Nothing,
+    );
+    // (a tag that waits for no answer is left alone)
+    for tag in 1..=20 {
+        let result = Err("refused".to_string());
+        send(&mut h, &link, Update::Ran { tag, result });
+    }
+    send(&mut h, &link, Update::Snapshot(loaded(snap(3, "three", false))));
+    assert_eq!(lit(&h), ["a"], "another caller's");
+}
+
+/// Escape belongs to the dialog over the page, then to the text being typed: the pane under them
+/// stays.
+#[test]
+fn escape_closes_the_dialog_before_the_pane_under_it() {
+    let mut h = view_page(|_| {}, (700.0, 900.0));
+    steps(&mut h, 4);
+    let shown = |h: &Harness<'_, App>| crate::panes::shown(h.state(), crate::panes::Pane::Filters);
+    h.get_by_role_and_label(Role::Button, "Filters").click();
+    steps(&mut h, 4);
+    assert!(shown(&h));
+    crate::options_dialog::open(h.state_mut(), crate::options_dialog::Page::GlobalDataLoad);
+    steps(&mut h, 4);
+    assert!(h.state().cmd.options.is_some() && h.state().keyboard.in_dialog());
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert!(h.state().cmd.options.is_none(), "the dialog closes");
+    assert!(shown(&h), "the pane stays");
+    let search = h
+        .query_all_by(|n| matches!(n.role(), Role::SearchInput | Role::TextInput))
+        .next()
+        .map(|n| n.rect().center());
+    if let Some(at) = search {
+        h.hover_at(at);
+        h.drag_at(at);
+        h.drop_at(at);
+        steps(&mut h, 2);
+        h.key_press(egui::Key::Escape);
+        steps(&mut h, 4);
+        assert!(shown(&h), "typing in the pane");
+    }
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert!(!shown(&h));
 }

@@ -365,13 +365,13 @@ A project written from another kind of file gets, besides what `create_project` 
 - The report's raw `StaticResources/` and `CustomVisuals/` files; PBIX part names are
   percent-decoded into file names.
 
-The other way, a project becomes a PBIX only when it has a cache: its bytes become the
-`DataModel` part. A project model read from TMDL does not record three things the cache's model
-has, which are taken from the cache before comparing (none is user metadata): the database and
-model object names, the engine-internal `RowNumber-…` columns, and the letter case of a few
-property names (only letter case differs). If the project model then still differs
-in a way only new VertiPaq data could follow (a new column, a changed data type…), the conversion
-is refused and names the differences: Desktop must refresh and save the project first.
+The other way, a project becomes a PBIX with the newest rows known of each table: those its last refresh by BIcraft kept,
+or its cache's ([data-sources.md](data-sources.md#the-rows-a-project-keeps-g270), *In a PBIX*). With a cache, its bytes become
+the `DataModel` part, with the model's edits and the newer rows written in; without one the part is built from scratch. A
+project model read from TMDL does not record three things the cache's model has, which are taken from the cache before
+comparing (none is user metadata): the database and model object names, the engine-internal `RowNumber-…` columns, and the
+letter case of a few property names (only letter case differs). A table neither the cache nor the kept rows hold as it is
+defined now is read from its files, or refused with what to do: refresh first.
 
 ## Desktop answers (2026-10-14)
 

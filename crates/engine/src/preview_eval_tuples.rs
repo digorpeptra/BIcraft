@@ -35,10 +35,9 @@ impl Held {
 
     fn value(&self, row: usize) -> V {
         match self {
-            Held::Codes { data, codes, .. } => codes
-                .get(row)
-                .and_then(|c| data.values.get(*c as usize))
-                .map_or(V::Blank, V::of_cell),
+            Held::Codes { data, codes, .. } => {
+                codes.get(row).map_or(V::Blank, |c| V::of_code(&data.values, *c))
+            }
             Held::Vals(v) => v.get(row).cloned().unwrap_or(V::Blank),
         }
     }
@@ -158,6 +157,14 @@ impl Tuples {
     pub(super) fn codes_of(&self, at: usize, c: ColId) -> Option<&Arc<Vec<u32>>> {
         match self.0.cols.get(at) {
             Some(Held::Codes { col, codes, .. }) if *col == c => Some(codes),
+            _ => None,
+        }
+    }
+
+    /// The column whose codes column `at` is held as, and the codes.
+    pub(super) fn held_codes(&self, at: usize) -> Option<(&Arc<ColData>, &Arc<Vec<u32>>)> {
+        match self.0.cols.get(at) {
+            Some(Held::Codes { data, codes, .. }) => Some((data, codes)),
             _ => None,
         }
     }

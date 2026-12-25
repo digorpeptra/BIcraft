@@ -11,6 +11,7 @@ exclude.workspace = true
 
 [dependencies]
 bicraft-auth.workspace = true
+bicraft-env = { workspace = true, features = ["authority"] }
 bicraft-http.workspace = true
 # RFC 3339 timestamps of the status (spec.rs) through the shared calendar (G37)
 bicraft-locale.workspace = true

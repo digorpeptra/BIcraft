@@ -205,6 +205,9 @@ pub struct ModelView {
     generation: u64,
     placed: bool,
     fit_requested: bool,
+    /// The zoom and the place the window gave the diagram itself: while they are the ones shown, a
+    /// diagram laid out anew that would leave the window is placed again.
+    home: Option<(f32, Vec2)>,
     /// The canvas on screen (last frame).
     pub canvas: Rect,
     pub hover: Option<Hit>,
@@ -219,6 +222,9 @@ pub struct ModelView {
     /// it as it is (a card dropped: `diagram.move`; a column dropped on another table's:
     /// `relationship.add`; Delete on a relationship; a property changed: its `*.set`).
     pub run: Option<(&'static str, Value)>,
+    /// The columns, (table, name), dropped on each other by the `relationship.add` of [`Self::run`]:
+    /// refused, the app opens the New relationship dialog on them.
+    pub dragged: Option<[(String, String); 2]>,
     /// A command whose form the app opens with these values (a double click on a relationship:
     /// `relationship.set`).
     pub form: Option<(&'static str, Value)>,
@@ -363,6 +369,7 @@ type Mentions = Arc<Vec<(String, String)>>;
 impl Default for ModelView {
     fn default() -> ModelView {
         ModelView {
+            dragged: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
             sel: None,
@@ -373,6 +380,7 @@ impl Default for ModelView {
             generation: 0,
             placed: false,
             fit_requested: false,
+            home: None,
             canvas: Rect::NOTHING,
             hover: None,
             mentions: None,
@@ -753,6 +761,13 @@ impl ModelView {
             {
                 self.pan -= (d.shift - old) * self.zoom;
             }
+            let room = self.canvas.size() - self.pan;
+            if overrides.is_empty()
+                && self.home == Some((self.zoom, self.pan))
+                && (d.size.x * self.zoom > room.x || d.size.y * self.zoom > room.y)
+            {
+                self.placed = false;
+            }
             // a card moved: the next frame lays the diagram out again from the snapshot
             let generation = if overrides.is_empty() {
                 self.generation
@@ -792,6 +807,8 @@ impl ModelView {
             }
         };
         let mut out = crate::model_explorer::Out::default();
+        // in a narrow window the panes leave the diagram a share
+        let room = ui.available_width();
         let explorer = egui::Panel::right("bicraft-model-explorer")
             .resizable(true)
             .frame(
@@ -802,6 +819,7 @@ impl ModelView {
             )
             .default_size(260.0)
             .min_size(180.0)
+            .max_size((room * 0.45).max(180.0))
             .show(ui, |ui| {
                 let picked = self.selection();
                 let cx = crate::model_explorer::Cx {
@@ -850,14 +868,22 @@ impl ModelView {
                     .inner_margin(egui::Margin::same(10)),
             )
             .default_size(360.0)
-            .min_size(220.0)
+            .min_size(200.0)
+            .max_size((ui.available_width() - room * 0.3).max(200.0))
             .show(ui, |ui| {
                 // a box of the pane's size: what is in it never widens the pane
                 let rect = ui.available_rect_before_wrap();
                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                egui::ScrollArea::vertical()
+                // the properties' names and fields scroll sideways in a narrow pane
+                let narrow = rect.width() < 260.0;
+                egui::ScrollArea::new([narrow, true])
                     .auto_shrink([false, false])
-                    .show(&mut inner, |ui| self.panel(ui, full, &snap, loaded.seq, l, pal));
+                    .show(&mut inner, |ui| {
+                        if narrow {
+                            ui.set_max_width(rect.width());
+                        }
+                        self.panel(ui, full, &snap, loaded.seq, l, pal);
+                    });
                 ui.advance_cursor_after_rect(rect);
             });
         self.panes.push(props.response.rect);
@@ -869,6 +895,8 @@ impl ModelView {
                     .stroke(egui::Stroke::new(1.0, pal.border))
                     .inner_margin(egui::Margin::symmetric(8, 2)),
             )
+            // the height of one row: the strip centres what it holds in it
+            .exact_size(32.0)
             .show(ui, |ui| self.layout_tabs_ui(ui, &tabs, shown.as_deref(), l));
         self.shown_layout = shown.clone();
         if d.cards.is_empty() {
@@ -899,7 +927,7 @@ impl ModelView {
     /// The layout tabs: a click shows one, a double click renames it, its menu renames or
     /// deletes it; + adds one. A file without a layout shows the layout of all tables alone.
     fn layout_tabs_ui(&mut self, ui: &mut egui::Ui, tabs: &[LayoutTab], shown: Option<&str>, l: Lang) {
-        ui.horizontal(|ui| {
+        widgets::strip(ui, "bicraft-model-layout-tabs", |ui| {
             if tabs.is_empty() {
                 widgets::tab(ui, l.t("All tables", "Toutes les tables"), true, false);
             }
@@ -1090,7 +1118,7 @@ impl ModelView {
             ui.label(small(l.t("▶ filter direction", "▶ sens du filtre")));
             ui.label(small(l.t("- - - inactive", "- - - inactive")));
             ui.label(RichText::new("ƒx").italics().small().color(pal.accent_ink));
-            ui.label(small(l.t("calculated", "calculé")));
+            ui.label(small(l.t("calculated", "calculée")));
         });
     }
 
@@ -1150,6 +1178,7 @@ impl ModelView {
             )
         });
         self.canvas = rect;
+        let placing = !self.placed || self.fit_requested;
         if !self.placed {
             // the viewer's size when it fits, else the whole diagram
             self.placed = true;
@@ -1224,6 +1253,10 @@ impl ModelView {
                         }) = row_sel(model, d, card, index, "columns")
                         && to_table != table
                     {
+                        self.dragged = Some([
+                            (table.clone(), column.clone()),
+                            (to_table.clone(), to_column.clone()),
+                        ]);
                         self.run = Some((
                             "relationship.add",
                             serde_json::json!({
@@ -1266,6 +1299,9 @@ impl ModelView {
             .pan
             .y
             .clamp(-(h - 60.0).max(0.0), (rect.height() - 60.0).max(0.0));
+        if placing {
+            self.home = Some((self.zoom, self.pan));
+        }
         let xf = self.xf();
         let tol = 6.0 / self.zoom;
         self.hover = resp.hover_pos().and_then(|p| d.hit(xf.inv(p), tol));
@@ -1852,7 +1888,8 @@ impl ModelView {
         painter.rect_filled(
             br,
             CornerRadius::same((3.0 * z).round().clamp(0.0, 255.0) as u8),
-            fade(badge_bg),
+            // on the fill of a selected row the badge is a hole in it
+            if on { pal.surface } else { fade(badge_bg) },
         );
         text(
             painter,
@@ -1867,6 +1904,11 @@ impl ModelView {
         );
         let mut right_edge = rr.max.x - 9.0 * z;
         if let Some((t, c, mono, size)) = right {
+            let c = if on && [pal.muted, pal.faint].contains(&c) {
+                pal.text
+            } else {
+                c
+            };
             let w = text(
                 painter,
                 xf,
@@ -2349,22 +2391,20 @@ fn expression(ui: &mut egui::Ui, e: &str, l: Lang, pal: Pal) {
         e
     };
     let mut shown: &str = &shown;
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(pal.surface2)
-        .stroke(Stroke::new(1.0, pal.border))
+        .stroke(Stroke::new(1.0, crate::theme::Tokens::get(ui.ctx()).border))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.add(
-                crate::text_box::TextEdit::multiline(&mut shown)
-                    .code_editor()
-                    .lock_focus(false)
-                    .frame(egui::Frame::NONE)
-                    .desired_rows(1)
-                    .desired_width(f32::INFINITY),
-            )
-            .accessible_name(l.t("Expression", "Expression"));
-        });
+        .inner_margin(egui::Margin::symmetric(8, 6));
+    ui.add(
+        crate::text_box::TextEdit::multiline(&mut shown)
+            .code_editor()
+            .lock_focus(false)
+            .frame(frame)
+            .desired_rows(1)
+            .desired_width(f32::INFINITY),
+    )
+    .accessible_name(l.t("Expression", "Expression"));
 }
 
 fn mentions_section(

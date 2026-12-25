@@ -3,7 +3,8 @@
 "use strict";
 
 import { Prim, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, optFlag, path, plotBack, poly, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { cut, nothing } from "./runtime/cuts";
 import { boxPlain, boxed, clipTo, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
 
 export const MAX_BOXES = 100;
@@ -72,14 +73,16 @@ export interface Group {
     rows: number[];
 }
 
-export function groups(d: Data): Group[] {
+/** The categories in the order seen, each with its values and rows; `left` how many are past the first MAX_BOXES. */
+export function groups(d: Data): { groups: Group[]; left: number } {
     const out: Group[] = [];
     const vc = col(d, "value", 0);
     if (!vc) {
-        return out;
+        return { groups: out, left: 0 };
     }
     const cat = col(d, "category", 0);
     const index: { [k: string]: number } = {};
+    const over = new Set<string>();
     const n = rows(d);
     for (let i = 0; i < n; i++) {
         const v = num(vc, i);
@@ -94,9 +97,11 @@ export function groups(d: Data): Group[] {
         } else if (out.length < MAX_BOXES) {
             index[key] = out.length;
             out.push({ name: cat ? labelOf(cat, i) : "", values: [v], rows: [i] });
+        } else {
+            over.add(key);
         }
     }
-    return out;
+    return { groups: out, left: over.size };
 }
 
 /** Lays the box plot out (`draw`). Another visual's selection dims the boxes none of whose rows it highlights (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
@@ -126,14 +131,20 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const notch = optFlag(o, "box", "notch", false);
     const violin = optFlag(o, "box", "violin", false);
     const boxes: { g: Group; s: Stats }[] = [];
-    for (const g of groups(d)) {
+    const cuts = (out && out.cuts) || [];
+    const found = groups(d);
+    for (const g of found.groups) {
         const s = stats(g.values);
         if (s) {
             boxes.push({ g, s });
         }
     }
     if (boxes.length === 0) {
+        nothing(cuts, false);
         return prims;
+    }
+    if (showOut) {
+        cut(cuts, "Outliers not drawn: {0}", boxes.reduce((a, b) => a + Math.max(b.s.outliers.length - MAX_OUTLIERS, 0), 0));
     }
     const hasCat = col(d, "category", 0) !== null;
     const lang = langIn(d);
@@ -141,6 +152,11 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const tx = textAt(o, "x", k.tick, k.text);
     const ty = textAt(o, "y", k.tick, k.text);
     const showX = hasCat && shownOr(tx, true);
+    // the boxes that have the room to be read; the others are counted
+    const all = boxes.length + found.left;
+    const along = horizontal ? h - 2 * PAD - 18 : w - 2 * PAD - 36;
+    boxes.length = Math.min(boxes.length, roomFor(along, showX ? (horizontal ? tx.set.size * 0.9 : 14) : 6));
+    cut(cuts, "Categories not drawn: {0}", all - boxes.length);
     // the medians' values, beside their boxes
     const tl = textAt(o, "labels", k.value, k.label);
     const labels = shownOr(tl, false);

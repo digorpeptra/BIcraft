@@ -20,8 +20,9 @@ impl Encoding {
     }
 }
 
-/// Decodes a text part, detecting its encoding. Without a BOM, UTF-16LE is recognised by NUL
-/// bytes in odd positions (ASCII-range text is the norm for these parts).
+/// Decodes a text part, detecting its encoding. Without a BOM, UTF-16LE is recognised by its first
+/// character (the JSON, XML and version texts of these parts start in ASCII: a byte, then a NUL, the
+/// pattern of RFC 4627 section 3), else by NUL bytes in odd positions.
 pub fn decode_text(part: &str, bytes: &[u8]) -> Result<(String, Encoding)> {
     let enc = detect(bytes);
     let body = match enc {
@@ -108,6 +109,9 @@ fn detect(bytes: &[u8]) -> Encoding {
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return Encoding::Utf16LeBom;
+    }
+    if matches!(bytes, [first, 0, ..] if *first != 0) {
+        return Encoding::Utf16Le;
     }
     let sample = bytes.get(..bytes.len().min(256)).unwrap_or_default();
     let odd_nuls = sample.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
@@ -229,6 +233,21 @@ mod tests {
             let (back, got) = decode_text("p", &bytes).unwrap();
             assert_eq!(back, s);
             assert_eq!(got, enc);
+        }
+    }
+
+    /// Found by the generated reports (`crates/pbixwriter/tests/generated.rs`): a UTF-16LE text whose
+    /// first characters are mostly not Latin was taken for UTF-8.
+    #[test]
+    fn utf16_is_recognised_whatever_the_script() {
+        for name in ["מכירות", "売上高", "Продажи", "\u{1f600}"] {
+            let text = format!("{{\"name\":\"{}\"}}", name.repeat(60));
+            for enc in [Encoding::Utf16Le, Encoding::Utf8] {
+                assert_eq!(
+                    decode_text("p", &encode_text(&text, enc)).unwrap(),
+                    (text.clone(), enc)
+                );
+            }
         }
     }
 

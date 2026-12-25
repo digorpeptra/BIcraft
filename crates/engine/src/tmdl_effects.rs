@@ -108,7 +108,7 @@ fn problem(message: String, names: &[&str]) -> Broken {
 }
 
 /// The references of `m` to a table or a column it does not have, and the names it has twice.
-fn dangling(m: &SemanticModel) -> Vec<Broken> {
+pub(crate) fn dangling(m: &SemanticModel) -> Vec<Broken> {
     let tables: std::collections::HashMap<String, &Table> =
         m.tables.iter().map(|t| (t.name.to_lowercase(), t)).collect();
     let table = |n: &str| tables.get(&n.to_lowercase()).copied();

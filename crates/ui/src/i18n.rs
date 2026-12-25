@@ -205,6 +205,14 @@ impl Lang {
         }
     }
 
+    /// A number written with a point, with the language's decimal mark in its place.
+    pub fn decimals(self, n: String) -> String {
+        match self.separators().1 {
+            '.' => n,
+            mark => n.replace('.', mark.encode_utf8(&mut [0; 4])),
+        }
+    }
+
     /// The marks of a number on the screen: thousands, decimals.
     pub fn separators(self) -> (char, char) {
         match self {
@@ -324,6 +332,20 @@ pub fn cut_at<'a, const N: usize>(
     cut(phrase).or_else(|| cut(en)).unwrap_or(([""; N], en))
 }
 
+/// `n` with its thousands grouped (`100,000`, `100 000` in French).
+pub fn grouped(n: u64, l: Lang) -> String {
+    let digits = n.to_string();
+    let sep = l.separators().0;
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// A count [`trn!`] takes.
 pub trait Count {
     fn count(&self) -> u64;
@@ -365,7 +387,7 @@ macro_rules! tr {
     };
 }
 
-/// The phrase that counts `$n` things, with `{n}` and its other parameters:
+/// The phrase that counts `$n` things, with `{n}` (its thousands grouped) and its other parameters:
 /// `trn!(l, rows.len(), ["{n} row", "{n} rows"], ["{n} ligne", "{n} lignes"])`.
 macro_rules! trn {
     ($l:expr, $n:expr, [$one:literal, $en:literal], [$un:literal, $fr:literal]
@@ -375,7 +397,7 @@ macro_rules! trn {
             $l.plural(counted, [$one, $en], [$un, $fr]),
             &[
                 $((stringify!($name), &$crate::i18n::arg!($name $(= $value)?) as &dyn std::fmt::Display),)*
-                ("n", &counted as &dyn std::fmt::Display),
+                ("n", &$crate::i18n::grouped(counted, $l) as &dyn std::fmt::Display),
             ],
         )
     }};

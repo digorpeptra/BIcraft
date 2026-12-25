@@ -75,10 +75,23 @@ fn steps_json(st: &Steps, movable: &[(bool, bool)]) -> Value {
     )
 }
 
+/// A function query's parameters as answers list them (null: not a function).
+fn parameters_json(a: &bicraft_data::m::Analysis) -> Value {
+    match &a.parameters {
+        Some(ps) => json!(
+            ps.iter()
+                .map(|p| json!({"name": p.name, "type": p.ty}))
+                .collect::<Vec<_>>()
+        ),
+        None => Value::Null,
+    }
+}
+
 fn answer(s: &Session, name: &str, text: String, step: Option<&str>) -> Result<Value, String> {
     let st = steps::steps(&text, &limits())?;
     let movable = steps::movable(&text, &limits())?;
     let connectors = crate::query_folding::needed_connectors(s, &text);
+    let parameters = parameters_json(&bicraft_data::m::analyze(&text, &limits()));
     Ok(json!({
         "name": name,
         "expression": text,
@@ -88,13 +101,37 @@ fn answer(s: &Session, name: &str, text: String, step: Option<&str>) -> Result<V
         "result_step": st.last().map(|x| x.name.clone()),
         "step": step,
         "connectors": connectors,
+        "function_parameters": parameters,
     }))
+}
+
+/// The answer of a command that changed the query `kind` named in `p`, a draft until it is
+/// stored: what stores it, for a query of the model.
+fn draft(p: &Value, kind: &str, name: &str, mut answer: Value) -> Value {
+    if p.get("name").is_some_and(Value::is_string)
+        && let Some(o) = answer.as_object_mut()
+    {
+        let store = if kind == "table" {
+            format!("partition.set {{table: {}, expression}}", json!(name))
+        } else {
+            format!("expression.set {{name: {}, expression}}", json!(name))
+        };
+        o.insert("applied".into(), json!(false));
+        o.insert(
+            "next".into(),
+            json!(format!(
+                "the model still has the query as it was: store this one with {store}; in one batch, \
+                 \"expression\": {{\"$ref\": \"0.expression\"}} takes it from this step"
+            )),
+        );
+    }
+    answer
 }
 
 /// `query.list`: the model's queries and their M.
 pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &[])?;
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let mut out = Vec::new();
     for t in &model.tables {
         let Some(part) = t.partitions.iter().find(|x| is_m(&x.source_type)) else {
@@ -135,6 +172,15 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "include_in_refresh": Value::Null,
             "function_of": crate::query_function::exemplar_of(e),
         }));
+    }
+    // a function query's parameters: what Invoke custom function asks
+    let texts = out.iter().map(|q| {
+        let m = q.get("expression").and_then(Value::as_str);
+        m.unwrap_or_default().to_string()
+    });
+    let read = bicraft_data::m::analyze_all(texts.collect(), &limits());
+    for (q, a) in out.iter_mut().zip(read) {
+        q["function_parameters"] = parameters_json(&a);
     }
     // in the editor's order (`PBI_QueryOrder`, `query.move`); a query it does not list last
     let order = crate::mquery::query_order(model);
@@ -518,7 +564,7 @@ pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> 
         ],
     )?;
     let lang = opt_str(p, "ui_language")?.map_or_else(Default::default, StepLanguage::from_tag);
-    let (_, name, text) = query_text(s, p)?;
+    let (kind, name, text) = query_text(s, p)?;
     let mut t = transform(p.get("step").ok_or("`step` ({kind, …}) is required")?)?;
     let st = steps::steps(&text, &limits())?;
     let after = match opt_str(p, "after")? {
@@ -541,7 +587,7 @@ pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> 
     let out = steps::insert_step(&text, Some(&after.name), &step_name, &m, &limits())?;
     let mut v = answer(s, &name, out, Some(&step_name))?;
     v["kind"] = json!(t.kind());
-    Ok(v)
+    Ok(draft(p, kind, &name, v))
 }
 
 /// `query.edit_step`: a step's formula, or its name.
@@ -559,7 +605,7 @@ pub(crate) fn query_edit_step(s: &Session, p: &Value) -> Result<Value, String> {
             "description",
         ],
     )?;
-    let (_, name, text) = query_text(s, p)?;
+    let (kind, name, text) = query_text(s, p)?;
     let step = str_param(p, "step")?;
     let settings = p.get("settings").filter(|v| !v.is_null());
     let formula = match settings {
@@ -597,7 +643,7 @@ pub(crate) fn query_edit_step(s: &Session, p: &Value) -> Result<Value, String> {
     if let Some(d) = description {
         out = steps::set_description(&out, &current, d, &limits())?;
     }
-    answer(s, &name, out, Some(&current))
+    Ok(draft(p, kind, &name, answer(s, &name, out, Some(&current))?))
 }
 
 /// The M of step `step` written from `settings` (`{kind, …}` as `query.apply_step`'s `step`),
@@ -629,20 +675,20 @@ fn from_settings(text: &str, step: &str, settings: &Value) -> Result<String, Str
 /// `query.remove_step` (`until_end`: Delete until end, the step and every step after it).
 pub(crate) fn query_remove_step(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["name", "partition", "expression", "step", "until_end"])?;
-    let (_, name, text) = query_text(s, p)?;
+    let (kind, name, text) = query_text(s, p)?;
     let step = str_param(p, "step")?;
     let out = if opt_bool(p, "until_end")?.unwrap_or(false) {
         steps::remove_until_end(&text, step, &limits())?
     } else {
         steps::remove_step(&text, step, &limits())?
     };
-    answer(s, &name, out, None)
+    Ok(draft(p, kind, &name, answer(s, &name, out, None)?))
 }
 
 /// `query.move_step`: a step moved `to` a place (`up`, `down` or its index, 0 the first).
 pub(crate) fn query_move_step(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["name", "partition", "expression", "step", "to"])?;
-    let (_, name, text) = query_text(s, p)?;
+    let (kind, name, text) = query_text(s, p)?;
     let step = str_param(p, "step")?;
     let st = steps::steps(&text, &limits())?;
     let at = st
@@ -664,7 +710,7 @@ pub(crate) fn query_move_step(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let out = steps::move_step(&text, step, to, &limits())?;
     let moved = st.steps.get(at).map(|x| x.name.as_str());
-    answer(s, &name, out, moved)
+    Ok(draft(p, kind, &name, answer(s, &name, out, moved)?))
 }
 
 /// The M of query `name` at step `step` (`query.preview {step}`).
@@ -679,7 +725,7 @@ pub const BLANK: &str = "let\n    Source = \"\"\nin\n    Source";
 /// included) when given, else the model's queries; and the model's tables that no M query loads
 /// (calculated tables), whose names queries share.
 fn taken_names(s: &Session, p: &Value) -> Result<Vec<String>, String> {
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let mut out: Vec<String> = match p.get("names") {
         None | Some(Value::Null) => model
             .tables
@@ -719,10 +765,17 @@ fn free_query_name(taken: &[String], of: Option<&str>) -> Result<String, String>
 }
 
 /// `query.new`: a new query's name and M for the editor's draft (Blank query, Duplicate,
-/// Reference). Nothing in the model changes; `query.apply` loads it.
+/// Reference, Add as new query). Nothing in the model changes; `query.apply` loads it.
 pub(crate) fn query_new(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["kind", "of", "expression", "names"])?;
+    allow(p, &["kind", "of", "expression", "names", "step", "column"])?;
     let kind = opt_str(p, "kind")?.unwrap_or("blank");
+    if kind != "column"
+        && ["step", "column"]
+            .iter()
+            .any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+    {
+        return Err("`step` and `column` go with kind column".into());
+    }
     let taken = taken_names(s, p)?;
     let (name, m) = match kind {
         "blank" => {
@@ -766,9 +819,36 @@ pub(crate) fn query_new(s: &Session, p: &Value) -> Result<Value, String> {
             steps::steps(&m, &limits())?;
             (free_query_name(&taken, Some(of))?, m)
         }
+        "column" => {
+            let column = str_param(p, "column")?;
+            let text = match opt_str(p, "expression")? {
+                Some(x) => x.to_string(),
+                None => crate::query_preview::source(s, &json!({"name": str_param(p, "of")?}))?.2,
+            };
+            if text.len() > MAX_EXPRESSION {
+                return Err(format!("the query is longer than {MAX_EXPRESSION} bytes"));
+            }
+            // the steps up to `step`, then the column's values
+            let text = match opt_str(p, "step")? {
+                Some(st) => steps::at_step(&text, st, &limits())?,
+                None => text,
+            };
+            let st = steps::steps(&text, &limits())?;
+            let last = st.last().ok_or("the query has no steps")?;
+            let t = Transform::More(bicraft_data::m::transform_more::More::ToList(column.to_string()));
+            let name = st.free_name(&t.step_name());
+            let m = steps::insert_step(&text, Some(&last.name), &name, &t.m(&last.name)?, &limits())?;
+            // named after the column when a query can be
+            let name = match check_name("query", column) {
+                Ok(()) if !is_taken(&taken, column) => column.to_string(),
+                Ok(()) => free_query_name(&taken, Some(column))?,
+                Err(_) => free_query_name(&taken, None)?,
+            };
+            (name, m)
+        }
         other => {
             return Err(format!(
-                "unknown `kind` `{other}` (expected blank, duplicate or reference)"
+                "unknown `kind` `{other}` (expected blank, duplicate, reference or column)"
             ));
         }
     };
@@ -931,7 +1011,7 @@ pub(crate) fn query_create_function(s: &Session, p: &Value) -> Result<Value, Str
         let m = str_param(q, "expression").map_err(|e| format!("queries[{i}]: {e}"))?;
         known.push((n.to_string(), m.to_string()));
     }
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     for e in &model.expressions {
         if !known.iter().any(|(n, _)| n == &e.name) {
             known.push((e.name.clone(), e.expression.clone()));
@@ -948,13 +1028,8 @@ pub(crate) fn query_create_function(s: &Session, p: &Value) -> Result<Value, Str
     taken.push(name.clone());
     let new_name = new_query_name(&taken, p)?;
     let names: Vec<String> = args.into_iter().map(|(n, _)| n).collect();
-    // Desktop's new group, named after the function: the sample (unless it is a table of a PBIX
-    // with data, whose group BIcraft cannot change there), its parameters and the function
-    let mut grouped: Vec<Value> = Vec::new();
-    let sample_is_table = model.tables.iter().any(|t| t.name.eq_ignore_ascii_case(&name));
-    if !(sample_is_table && crate::partition::pbix_with_data(s)) {
-        grouped.push(json!(name));
-    }
+    // Desktop's new group, named after the function: the sample, its parameters and the function
+    let mut grouped: Vec<Value> = vec![json!(name)];
     for n in &names {
         if !grouped.iter().any(|g| g.as_str() == Some(n.as_str())) {
             grouped.push(json!(n));
@@ -1116,6 +1191,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             "renamed",
             "removed",
             "data_root",
+            "allow_connectors",
             "refresh",
             "groups",
             "moves",
@@ -1148,8 +1224,14 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
     let refresh = opt_bool(p, "refresh")?.unwrap_or(true);
     let mut edited: Vec<Edited> = Vec::with_capacity(list.len());
     for (i, q) in list.iter().enumerate() {
-        allow(q, &["name", "expression", "function_of"]).map_err(|e| format!("queries[{i}]: {e}"))?;
         let name = str_param(q, "name").map_err(|e| format!("queries[{i}]: {e}"))?;
+        // named by its new name, the query still has the old one
+        let old = renamed
+            .iter()
+            .find(|(_, to)| to == name)
+            .map_or(name, |(from, _)| from);
+        let q = &*crate::params::unless_changed(q, &format!("query `{old}`"), || current_m(s, old))?;
+        allow(q, &["name", "expression", "function_of"]).map_err(|e| format!("queries[{i}]: {e}"))?;
         let m = str_param(q, "expression").map_err(|e| format!("queries[{i}]: {e}"))?;
         let function_of = opt_str(q, "function_of").map_err(|e| format!("queries[{i}]: {e}"))?;
         if m.len() > MAX_EXPRESSION {
@@ -1176,7 +1258,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
         return Err(format!("query `{r}` is both written and deleted"));
     }
     if s.model.is_none() {
-        return Err("no model is open (file.open first)".into());
+        return Err("no model is open (run file.open or model.new first)".into());
     }
     let saved = (
         s.model.clone(),
@@ -1253,7 +1335,10 @@ fn current_m(s: &Session, name: &str) -> Option<String> {
 /// changed is untied, and each function tied to a changed sample is written anew from it.
 /// Returns the functions written anew.
 fn tie_functions(s: &mut Session, edited: &[Edited], changed: &[String]) -> Result<Vec<String>, String> {
-    let m = s.model.as_mut().ok_or("no model is open (file.open first)")?;
+    let m = s
+        .model
+        .as_mut()
+        .ok_or("no model is open (run file.open or model.new first)")?;
     for e in edited {
         let has_sample = e
             .function_of
@@ -1303,7 +1388,7 @@ enum Target {
 }
 
 fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
-    let m = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let m = crate::commands::model(s)?;
     if let Some(e) = m.expressions.iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
         if !(e.kind.is_empty() || e.kind.eq_ignore_ascii_case("m")) {
             return Err(format!("query `{}` is not Power Query (M)", e.name));
@@ -1435,8 +1520,10 @@ fn apply_all(
             }
             Target::New => {
                 let mut call = json!({"name": actual, "m": e.m});
-                if let Some(r) = p.get("data_root") {
-                    call["data_root"] = r.clone();
+                for k in ["data_root", "allow_connectors"] {
+                    if let Some(v) = p.get(k) {
+                        call[k] = v.clone();
+                    }
                 }
                 let v = crate::pbix_struct::import(s, &call, false, false)
                     .map_err(|err| format!("query `{actual}`: {err}"))?;
@@ -1489,11 +1576,11 @@ fn apply_all(
             }
         }
         // the calculated tables that read a reloaded table: recalculated over the new rows when
-        // the file's data is written (`pbix_struct::write_model`)
+        // the file's data is written (`pbix_struct::write_model_with`)
         if !reload.is_empty()
             && let Some(m) = s.model.as_ref()
         {
-            for name in calculated_readers(m, &reload) {
+            for name in crate::recalc::readers(m, &reload).tables {
                 results.push(
                     json!({"name": name, "source": "calculated", "changed": false, "recalculated": true}),
                 );
@@ -1551,73 +1638,6 @@ fn not_reloadable(parts: &[bicraft_model::Partition]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-/// Most calculated tables recalculated after one Close & Apply.
-const MAX_RECALC: usize = 1_000;
-
-/// The calculated tables (every partition DAX) whose expression reads one of the `reloaded`
-/// tables, directly, through a measure or through another of them, each after the ones it
-/// reads.
-pub(crate) fn calculated_readers(m: &bicraft_model::SemanticModel, reloaded: &[String]) -> Vec<String> {
-    use bicraft_dax::deps::{self, ObjectRef};
-    let graph = deps::dependencies(m);
-    let calculated: Vec<&bicraft_model::Table> = m
-        .tables
-        .iter()
-        .filter(|t| {
-            !t.partitions.is_empty()
-                && t.partitions
-                    .iter()
-                    .all(|x| x.source_type.eq_ignore_ascii_case("calculated"))
-                && !reloaded.iter().any(|r| r.eq_ignore_ascii_case(&t.name))
-        })
-        .take(MAX_RECALC)
-        .collect();
-    // the tables in `targets` that calculated table `from` reads, at any depth
-    let reads = |from: &str, targets: &[&str]| -> bool {
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![ObjectRef::Table {
-            name: from.to_string(),
-        }];
-        while let Some(node) = stack.pop() {
-            for d in graph.dependencies_of(&node) {
-                let table = match d {
-                    ObjectRef::Table { name } => Some(name),
-                    ObjectRef::Column { table, .. } => Some(table),
-                    _ => None,
-                };
-                if table.is_some_and(|t| targets.iter().any(|x| x.eq_ignore_ascii_case(t))) {
-                    return true;
-                }
-                if seen.insert(d.to_string()) && seen.len() < 100_000 {
-                    stack.push(d.clone());
-                }
-            }
-        }
-        false
-    };
-    let sources: Vec<&str> = reloaded.iter().map(String::as_str).collect();
-    let mut pending: Vec<&str> = calculated
-        .iter()
-        .map(|t| t.name.as_str())
-        .filter(|t| reads(t, &sources))
-        .collect();
-    // each after the pending tables it reads (a cycle keeps model order)
-    let mut out: Vec<String> = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let next = pending
-            .iter()
-            .position(|t| {
-                let others: Vec<&str> = pending.iter().copied().filter(|o| o != t).collect();
-                !reads(t, &others)
-            })
-            .unwrap_or(0);
-        if next < pending.len() {
-            out.push(pending.remove(next).to_string());
-        }
-    }
-    out
 }
 
 /// Writes `m` as table `name`'s M partition text (the reload checks and loads it).
@@ -1691,6 +1711,7 @@ fn set_policy_source(s: &mut Session, name: &str, m: &str) {
     };
 }
 
+/// Writes `m` as table `name`'s M partition text (the reload checks and loads it).
 fn set_partition_text(s: &mut Session, name: &str, m: &str) -> Result<(), String> {
     let t = s
         .model
@@ -1739,8 +1760,10 @@ fn reload_table(s: &mut Session, p: &Value, name: &str) -> Result<Value, String>
                 .ok_or_else(|| format!("partition `{}` of table `{name}` has no query", part.name))?
         };
         let mut call = json!({"name": name, "m": m});
-        if let Some(r) = p.get("data_root") {
-            call["data_root"] = r.clone();
+        for k in ["data_root", "allow_connectors"] {
+            if let Some(v) = p.get(k) {
+                call[k] = v.clone();
+            }
         }
         let v = crate::pbix_struct::import(s, &call, true, true).map_err(|e| {
             if old.len() > 1 {

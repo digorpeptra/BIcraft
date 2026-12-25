@@ -8,8 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
+use bicraft_data::Doubt;
 use bicraft_data::m::entered::{self, Cell, EnteredType};
-use bicraft_data::m::navigate::{NavKind, NavOptions};
+use bicraft_data::m::navigate::{Listed, NavKind, NavOptions};
 use bicraft_data::{Culture, Limits, SourceOptions};
 use serde_json::{Value, json};
 
@@ -20,6 +21,26 @@ use crate::params::{allow, opt_bool, opt_str, str_param};
 const MAX_LOAD: usize = 100;
 /// Longest query `source.load` takes, in bytes.
 const MAX_QUERY: usize = 1 << 20;
+
+/// What a Navigator lists, as `source.navigate` answers it.
+pub(crate) fn item_rows(items: Vec<bicraft_data::m::navigate::NavItem>) -> Vec<Value> {
+    items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect()
+}
+
+/// The options a navigation query is evaluated with: the connector `kind` of the session, and the
+/// culture.
+pub(crate) fn connector_opts(s: &Session, kind: &str) -> Result<SourceOptions, String> {
+    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
+    Ok(SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    })
+}
 
 /// The model's query culture (`sourceQueryCulture`, else `culture`), `en-US` without one.
 pub(crate) fn culture_name(s: &Session) -> String {
@@ -41,6 +62,99 @@ fn delimiter(p: &Value) -> Result<Option<char>, String> {
         (Some(c), None) if c != '"' && c != '\n' && c != '\r' => Ok(Some(c)),
         _ => Err("`delimiter` must be one character (or \"tab\")".into()),
     }
+}
+
+/// How `source.navigate` reads texts: `delimiter`, `encoding`, `culture` and `detect_types`.
+fn nav_options(p: &Value) -> Result<NavOptions, String> {
+    let culture = match opt_str(p, "culture")?.map(str::trim) {
+        None | Some("") => None,
+        Some(c) => match bicraft_locale::Locale::find(c).filter(|l| !l.is_invariant()) {
+            Some(_) => Some(c.to_string()),
+            None => {
+                return Err(format!(
+                    "`culture`: `{c}` is not a culture BIcraft knows (e.g. fr-FR)"
+                ));
+            }
+        },
+    };
+    let code_page = match p.get("encoding") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let name = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            Some(bicraft_data::codepage::named(&name).ok_or_else(|| {
+                format!(
+                    "`encoding`: `{name}` is not a code page BIcraft reads (e.g. 65001 or utf-8, 1200 or utf-16, \
+                     1250, 1252, 932 or shift_jis)"
+                )
+            })?)
+        }
+    };
+    Ok(NavOptions {
+        delimiter: delimiter(p)?,
+        no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
+        culture,
+        code_page,
+    })
+}
+
+/// A remark on a column of a text file, as commands answer it.
+pub(crate) fn doubt_json(d: &Doubt) -> Value {
+    let mut v = json!({
+        "column": d.column,
+        "kind": d.kind.name(),
+        "text": d.text,
+        "row": d.row,
+        "count": d.count,
+        "message": d.message(),
+    });
+    for (key, value) in [("read", &d.read), ("other", &d.other)] {
+        if !value.is_empty() {
+            v[key] = json!(value);
+        }
+    }
+    v
+}
+
+/// What to do with a file of a format BIcraft does not read.
+fn unread_file(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "7z" | "rar" | "bz2" | "xz" | "zst" | "tar" | "tgz" => {
+            "a compressed file is not read, but for .zip and .gz: extract it, then open the file in it"
+        }
+        _ => return None,
+    })
+}
+
+/// The items of `source.navigate`'s answer, each with its error, its `warnings` and, when some texts stand
+/// for a missing value, the query that makes them blank (`blank_marks`).
+fn items_json(listed: Listed) -> Vec<Value> {
+    let mut items: Vec<Value> = listed
+        .items
+        .into_iter()
+        .map(|i| {
+            let mut v = json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden});
+            if let Some(e) = i.error {
+                v["error"] = json!(e);
+            }
+            v
+        })
+        .collect();
+    for (place, d) in &listed.doubts {
+        if let Some(v) = items.get_mut(*place) {
+            match v["warnings"].as_array_mut() {
+                Some(all) => all.push(doubt_json(d)),
+                None => v["warnings"] = json!([doubt_json(d)]),
+            }
+        }
+    }
+    for (place, b) in &listed.blanked {
+        if let Some(v) = items.get_mut(*place) {
+            let left: Vec<Value> = b.doubts.iter().map(doubt_json).collect();
+            v["blank_marks"] = json!({"m": b.m, "warnings": left});
+        }
+    }
+    items
 }
 
 /// The folder file functions may read for `path`: the call's `data_root`, else the session's
@@ -103,6 +217,8 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "delimiter",
             "data_root",
             "detect_types",
+            "culture",
+            "encoding",
             "server",
             "database",
             "query",
@@ -112,6 +228,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "role",
             "http_path",
             "protocol",
+            "hierarchical",
             "port",
             "encrypted",
             "use_ssl",
@@ -268,6 +385,9 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if p.get("protocol").is_some() && !matches!(kind.as_deref(), Some("spark" | "hivellap")) {
         return Err("`protocol` is taken by kind spark or hivellap".into());
     }
+    if p.get("hierarchical").is_some() && kind.as_deref() != Some("spark") {
+        return Err("`hierarchical` is taken by kind spark or outlook_calendar".into());
+    }
     if p.get("encrypted").is_some() && kind.as_deref() != Some("exasol") {
         return Err("`encrypted` is taken by kind exasol".into());
     }
@@ -423,13 +543,14 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("path `{text}`: {e}"))?;
     let kind = match opt_str(p, "kind")? {
         Some(k) => NavKind::from_name(k).ok_or_else(|| {
-            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet, access, sqlite, duckdb, pdf or folder)")
+            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet, access, sqlite, duckdb, pdf, zip or folder)")
         })?,
         None if meta.is_dir() => NavKind::Folder,
-        None => NavKind::from_extension(text).ok_or_else(|| {
-            format!(
-                "`{text}`: pass `kind` (excel, csv, json, xml, parquet, access, sqlite, duckdb, pdf or folder); the extension does not say"
-            )
+        None => NavKind::from_extension(text).ok_or_else(|| match unread_file(text) {
+            Some(why) => format!("`{text}`: {why}"),
+            None => format!(
+                "`{text}`: pass `kind` (excel, csv, json, xml, parquet, access, sqlite, duckdb, pdf, zip or folder); the extension does not say"
+            ),
         })?,
     };
     if (kind == NavKind::Folder) != meta.is_dir() {
@@ -439,10 +560,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             format!("`{text}` is a file, not a folder")
         });
     }
-    let nav = NavOptions {
-        delimiter: delimiter(p)?,
-        no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
-    };
+    let nav = nav_options(p)?;
     let root = nav_root(s, p, &path, meta.is_dir())?;
     let culture = culture_name(s);
     let opts = SourceOptions {
@@ -452,19 +570,10 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         ..SourceOptions::default()
     };
     let path_text = path.display().to_string();
-    let items = bicraft_data::m::navigate::navigate(kind, &path_text, &opts, &nav)
+    let items = bicraft_data::m::navigate::list(kind, &path_text, &opts, &nav)
         .map_err(|e| crate::datasrc::describe(&e, Some(&root)))?;
-    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| {
-            let mut v = json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden});
-            if let Some(e) = i.error {
-                v["error"] = json!(e);
-            }
-            v
-        })
-        .collect();
+    let truncated = items.items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items = items_json(items);
     Ok(json!({
         "kind": kind.name(),
         "path": path_text,
@@ -555,7 +664,7 @@ fn navigate_pbids(s: &Session, p: &Value, path: &Path) -> Result<Value, String> 
     }
     if let Some(o) = params.as_object_mut() {
         o.insert("path".into(), json!(inner.display().to_string()));
-        for k in ["delimiter", "data_root", "detect_types"] {
+        for k in ["delimiter", "data_root", "detect_types", "culture", "encoding"] {
             if let Some(x) = p.get(k) {
                 o.insert(k.into(), x.clone());
             }
@@ -656,13 +765,7 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
             "{what} takes no SQL statement here; use kind {kind} for a native query"
         ));
     }
-    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, kind)?;
     let items = match (kind, variant) {
         (_, Variant::Redshift) => bicraft_data::m::navigate::amazon_redshift(server, database, &opts),
         (_, Variant::HorizonDb) => {
@@ -690,10 +793,7 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
     .map_err(|e| crate::datasrc::describe(&e, None))?;
     let (items, stopped) = items;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": match variant {
             Variant::Azure => format!("azure_{kind}"),
@@ -743,13 +843,7 @@ fn navigate_synapse(s: &Session, p: &Value) -> Result<Value, String> {
              before it"
         ));
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["synapse".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "synapse")?;
     let mut out = json!({
         "kind": "synapse_workspace",
         "allow_connectors": ["synapse"],
@@ -842,23 +936,14 @@ fn navigate_fabric(s: &Session, p: &Value, analytics: bool) -> Result<Value, Str
             "`workspace` and `database` must name a workspace id and a SQL database id".into()
         });
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["sqlserver".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "sqlserver")?;
     let items = match artifact {
         Some(a) => bicraft_data::m::navigate::fabric_sql_analytics(workspace, database, a, &opts),
         None => bicraft_data::m::navigate::fabric_sql(workspace, database, &opts),
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": kind,
         "workspace": workspace,
@@ -913,13 +998,7 @@ fn navigate_odbc(s: &Session, p: &Value) -> Result<Value, String> {
         return Err(format!("Odbc.Query: {why}"));
     }
     let database = target.database.clone();
-    let (connectors, _) = crate::refresh::connectors(s, &[target.kind.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, target.kind)?;
     let (items, truncated) = match (target.listing, query) {
         (Listing::Tree(levels), None) => bicraft_data::m::navigate::odbc_tree(connection, levels, &opts),
         _ => bicraft_data::m::navigate::odbc(connection, query, &opts).map(|items| {
@@ -928,10 +1007,7 @@ fn navigate_odbc(s: &Session, p: &Value) -> Result<Value, String> {
         }),
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "odbc",
         "connection_string": connection,
@@ -972,7 +1048,7 @@ pub(crate) fn odbc_credentials(s: &mut Session, p: &Value) -> Result<Value, Stri
             mapped[k] = v.clone();
         }
     }
-    crate::sqlserver::source_credentials(s, &mapped)
+    crate::kept_data::source_credentials(s, &mapped)
 }
 
 /// `source.navigate {kind: oledb, connection_string, query?}`: the tables and views of a database
@@ -1043,23 +1119,14 @@ fn navigate_oledb(s: &Session, p: &Value) -> Result<Value, String> {
         return Err(format!("OleDb.Query: {why}"));
     }
     let database = target.database.clone();
-    let (connectors, _) = crate::refresh::connectors(s, &[target.kind.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, target.kind)?;
     let levels = match target.listing {
         Listing::Tree(levels) => Some(levels),
         _ => None,
     };
     let (items, truncated) = bicraft_data::m::navigate::oledb(connection, query, levels, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "oledb",
         "connection_string": connection,
@@ -1087,21 +1154,12 @@ fn navigate_mariadb(s: &Session, p: &Value) -> Result<Value, String> {
             "the server text names the database `{a}` and `database` names `{b}`"
         ));
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["mariadb".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "mariadb")?;
     // the database written as given: an argument, or inside the server text
     let (items, stopped) = bicraft_data::m::navigate::mariadb(server, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "mariadb",
         "server": server,
@@ -1133,20 +1191,11 @@ fn navigate_clickhouse(s: &Session, p: &Value) -> Result<Value, String> {
             .ok_or("`port` must be a whole number from 1 to 65535")?,
     };
     let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
-    let (connectors, _) = crate::refresh::connectors(s, &["clickhouse".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "clickhouse")?;
     let (items, stopped) = bicraft_data::m::navigate::clickhouse(server, port, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "clickhouse",
         "server": server,
@@ -1225,23 +1274,14 @@ fn navigate_bigquery(s: &Session, p: &Value, entra: bool) -> Result<Value, Strin
         }
         (false, _) => None,
     };
-    let (connectors, _) = crate::refresh::connectors(s, &["bigquery".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "bigquery")?;
     let listed = match entra_billing {
         Some(b) => bicraft_data::m::navigate::bigquery_aad(b, &aad, project, &opts),
         None => bicraft_data::m::navigate::bigquery(billing, project, &opts),
     };
     let (items, stopped) = listed.map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": if entra { "bigquery_entra" } else { "bigquery" },
         "server": if entra { bicraft_bigquery::SOURCE_AAD } else { bicraft_bigquery::SOURCE },
@@ -1268,20 +1308,11 @@ fn navigate_dataverse(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["kind", "server"])?;
     let server = str_param(p, "server")?.trim();
     bicraft_sqlserver::server::parse(server)?;
-    let (connectors, _) = crate::refresh::connectors(s, &["sqlserver".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "sqlserver")?;
     let items = bicraft_data::m::navigate::dataverse(server, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "dataverse",
         "server": server,
@@ -1311,6 +1342,8 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
             "service",
             "delimiter",
             "detect_types",
+            "culture",
+            "encoding",
         ],
     )?;
     let service = opt_str(p, "service")?.map(str::to_ascii_lowercase);
@@ -1329,10 +1362,7 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
             ));
         }
     };
-    let nav = NavOptions {
-        delimiter: delimiter(p)?,
-        no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
-    };
+    let nav = nav_options(p)?;
     let files = |source: String, name: &str| storage_files(s, &source, name, &nav);
     // a Data Lake URL: its files, as a folder's
     if let Some(url) = opt_str(p, "url")?.map(str::trim) {
@@ -1442,13 +1472,7 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
 /// The items of a files table `source` of the Azure Storage connector, as a folder's: its file
 /// list and its CSV files appended (`navigate::file_list`).
 fn storage_files(s: &Session, source: &str, name: &str, nav: &NavOptions) -> Result<Vec<Value>, String> {
-    let (connectors, _) = crate::refresh::connectors(s, &["azurestorage".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "azurestorage")?;
     let items = bicraft_data::m::navigate::file_list(source, name, &opts, nav)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     Ok(items
@@ -1468,16 +1492,16 @@ fn storage_files(s: &Session, source: &str, name: &str, nav: &NavOptions) -> Res
 /// connector, whose credential for the account `onelake` is a Microsoft Entra token.
 fn navigate_onelake(s: &Session, p: &Value) -> Result<Value, String> {
     use bicraft_data::m::sources::text_literal;
-    allow(p, &["kind", "path", "delimiter", "detect_types"])?;
+    allow(
+        p,
+        &["kind", "path", "delimiter", "detect_types", "culture", "encoding"],
+    )?;
     let path = str_param(p, "path")?.trim();
     let segments = bicraft_azstorage::onelake_path(path)?;
     let name = segments
         .last()
         .ok_or("a OneLake `path` names a workspace and an item")?;
-    let nav = NavOptions {
-        delimiter: delimiter(p)?,
-        no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
-    };
+    let nav = nav_options(p)?;
     let source = format!("{}({})", bicraft_azstorage::ONELAKE_FUNCTION, text_literal(path));
     Ok(json!({
         "kind": "onelake",
@@ -1643,10 +1667,7 @@ fn navigate_cds(s: &Session, p: &Value) -> Result<Value, String> {
     let items = bicraft_data::m::navigate::cds_entities(url, &odata_listing(s)?)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "dataverse_legacy",
         "url": url,
@@ -1671,10 +1692,7 @@ fn navigate_business_central(s: &Session, p: &Value) -> Result<Value, String> {
         bicraft_data::m::navigate::business_central(environment, company, &odata_listing(s)?)
             .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = truncated || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "business_central",
         "environment": environment,
@@ -1703,10 +1721,7 @@ fn navigate_outlook_calendar(s: &Session, p: &Value) -> Result<Value, String> {
     let items = bicraft_data::m::navigate::outlook_calendar(hierarchical, all_columns, &odata_listing(s)?)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "outlook_calendar",
         "source": bicraft_data::m::sources::MICROSOFT_GRAPH,
@@ -1742,10 +1757,7 @@ fn navigate_dynamics_nav(s: &Session, p: &Value, on_premises: bool) -> Result<Va
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": if on_premises { "business_central_onprem" } else { "dynamics_nav" },
         "url": url,
@@ -1779,10 +1791,7 @@ fn navigate_intune(s: &Session, p: &Value) -> Result<Value, String> {
     let items = bicraft_data::m::navigate::intune(url, days, &odata_listing(s)?)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "intune",
         "url": url,
@@ -1815,10 +1824,7 @@ fn navigate_cognite(s: &Session, p: &Value) -> Result<Value, String> {
     let items = bicraft_data::m::navigate::cognite(project, environment, &odata_listing(s)?)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "cognite",
         "project": project,
@@ -1842,19 +1848,10 @@ fn navigate_datamarts(s: &Session, p: &Value) -> Result<Value, String> {
     if server.is_empty() {
         return Err("`server` must name a datamart's TDS endpoint".into());
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["sqlserver".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "sqlserver")?;
     let (items, truncated) = bicraft_data::m::navigate::datamarts(server, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "datamarts",
         "server": server,
@@ -1887,13 +1884,7 @@ fn navigate_sdmx(s: &Session, p: &Value) -> Result<Value, String> {
         .collect::<Vec<_>>()
         .join(", ");
     let m = format!("let\n    Source = SDMX.Contents({call})\nin\n    Source");
-    let (connectors, _) = crate::refresh::connectors(s, &["sdmx".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "sdmx")?;
     bicraft_data::m::load_m_with(&m, &opts).map_err(|e| crate::datasrc::describe(&e, None))?;
     let mut out = json!({
         "kind": "sdmx",
@@ -1954,20 +1945,11 @@ fn navigate_script(s: &Session, p: &Value, family: &str) -> Result<Value, String
             "a {label} script runs in your own {label} interpreter: it runs only with allow_connectors [\"{family}\"]"
         ));
     }
-    let (connectors, _) = crate::refresh::connectors(s, &[family.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, family)?;
     let items = bicraft_data::m::navigate::script(function, script, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": family,
         "items": items,
@@ -1996,20 +1978,11 @@ fn navigate_salesforce(s: &Session, p: &Value) -> Result<Value, String> {
             ));
         }
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["salesforce".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "salesforce")?;
     let (items, stopped) = bicraft_data::m::navigate::salesforce(reports, &login, version, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "salesforce",
         "url": login,
@@ -2035,20 +2008,11 @@ fn navigate_kusto(s: &Session, p: &Value) -> Result<Value, String> {
         format!("https://{}", bicraft_kusto::key(text))
     };
     let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
-    let (connectors, _) = crate::refresh::connectors(s, &["kusto".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "kusto")?;
     let (items, stopped) = bicraft_data::m::navigate::kusto(&cluster, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "kusto",
         "server": cluster,
@@ -2072,20 +2036,11 @@ fn navigate_cosmosdb(s: &Session, p: &Value) -> Result<Value, String> {
     if database.is_some_and(|d| !bicraft_cosmosdb::valid_id(d)) {
         return Err("`database` is an id of 1 to 255 characters without /, \\, ? or #".into());
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["cosmosdb".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "cosmosdb")?;
     let (items, stopped) = bicraft_data::m::navigate::cosmosdb(url, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "cosmosdb",
         "url": bicraft_cosmosdb::key(url),
@@ -2105,20 +2060,11 @@ fn navigate_cosmosdb(s: &Session, p: &Value) -> Result<Value, String> {
 fn navigate_activedirectory(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["kind", "domain", "server"])?;
     let domain = crate::activedirectory::domain_param(p)?.trim();
-    let (connectors, _) = crate::refresh::connectors(s, &["activedirectory".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "activedirectory")?;
     let (items, stopped) = bicraft_data::m::navigate::active_directory(domain, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "activedirectory",
         "domain": bicraft_ldap::key(domain),
@@ -2134,20 +2080,11 @@ fn navigate_activedirectory(s: &Session, p: &Value) -> Result<Value, String> {
 fn navigate_cosmosdb_v2(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["kind", "url", "server"])?;
     let url = crate::cosmosdb::url_param(p)?.trim();
-    let (connectors, _) = crate::refresh::connectors(s, &["cosmosdb".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "cosmosdb")?;
     let (items, stopped) =
         bicraft_data::m::navigate::cosmosdb_v2(url, &opts).map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "cosmosdb_v2",
         "url": bicraft_cosmosdb::key(url),
@@ -2167,20 +2104,11 @@ fn navigate_deltasharing(s: &Session, p: &Value) -> Result<Value, String> {
     if share.is_some_and(|d| d.chars().count() > 255 || d.chars().any(char::is_control)) {
         return Err("`share` must be a share name of at most 255 characters".into());
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["deltasharing".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "deltasharing")?;
     let (items, stopped) = bicraft_data::m::navigate::delta_sharing(url, share, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "deltasharing",
         "url": bicraft_deltasharing::key(url),
@@ -2206,20 +2134,11 @@ fn navigate_fhir(s: &Session, p: &Value) -> Result<Value, String> {
     if let Some(q) = search {
         bicraft_fhir::search_query(q).map_err(|m| format!("`search_query`: {m}"))?;
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["fhir".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "fhir")?;
     let (items, stopped) = bicraft_data::m::navigate::fhir(url, search, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": "fhir",
         "url": bicraft_fhir::key(url),
@@ -2244,20 +2163,11 @@ fn navigate_vertica(s: &Session, p: &Value) -> Result<Value, String> {
     if database.is_empty() {
         return Err("`database` must name a Vertica database".into());
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["vertica".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "vertica")?;
     let (items, stopped) = bicraft_data::m::navigate::vertica(server, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "vertica",
         "server": server,
@@ -2279,20 +2189,11 @@ fn navigate_datavirtuality(s: &Session, p: &Value) -> Result<Value, String> {
     if database.is_empty() {
         return Err("`database` must name a Data Virtuality virtual database".into());
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["datavirtuality".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, "datavirtuality")?;
     let (items, stopped) = bicraft_data::m::navigate::datavirtuality(server, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     Ok(json!({
         "kind": "datavirtuality",
         "server": server,
@@ -2346,23 +2247,14 @@ fn navigate_cloud(s: &Session, p: &Value, kind: &'static str) -> Result<Value, S
         bicraft_databricks::parse_host(server)?;
         bicraft_databricks::parse_warehouse(second)?;
     }
-    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = connector_opts(s, kind)?;
     let (items, stopped) = if snow {
         bicraft_data::m::navigate::snowflake(server, second, role, database, &opts)
     } else {
         bicraft_data::m::navigate::databricks(server, second, database, &opts)
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = item_rows(items);
     let mut out = json!({
         "kind": kind,
         "server": server,
@@ -2407,45 +2299,27 @@ fn navigate_url(s: &Session, p: &Value, kind: &str) -> Result<Value, String> {
     } else {
         kind
     };
-    let (connectors, _) = crate::refresh::connectors(s, &[family.to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
-    let nav = NavOptions {
-        delimiter: delimiter(p)?,
-        no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
-    };
+    let opts = connector_opts(s, family)?;
+    let nav = nav_options(p)?;
     let items = if kind == "web" {
-        bicraft_data::m::navigate::web(url, &opts, &nav)
+        bicraft_data::m::navigate::web_list(url, &opts, &nav)
     } else if kind == "sharepoint_folder" {
-        bicraft_data::m::navigate::sharepoint_folder(url, &opts, &nav)
+        bicraft_data::m::navigate::sharepoint_folder(url, &opts, &nav).map(Listed::from)
     } else if kind == "sharepoint_list" {
-        bicraft_data::m::navigate::sharepoint_list(url, &opts)
+        bicraft_data::m::navigate::sharepoint_list(url, &opts).map(Listed::from)
     } else if kind == "hdfs" {
-        bicraft_data::m::navigate::hdfs_folder(url, &opts, &nav)
+        bicraft_data::m::navigate::hdfs_folder(url, &opts, &nav).map(Listed::from)
     } else if kind == "googlesheets" {
-        bicraft_data::m::navigate::google_sheets(url, &opts, &nav)
+        bicraft_data::m::navigate::google_sheets(url, &opts, &nav).map(Listed::from)
     } else {
         if p.get("delimiter").is_some() {
             return Err("an OData feed takes no `delimiter`".into());
         }
-        bicraft_data::m::navigate::odata(url, &opts)
+        bicraft_data::m::navigate::odata(url, &opts).map(Listed::from)
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
-    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| {
-            let mut v = json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden});
-            if let Some(e) = i.error {
-                v["error"] = json!(e);
-            }
-            v
-        })
-        .collect();
+    let truncated = items.items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items = items_json(items);
     Ok(json!({
         "kind": kind,
         "url": url,
@@ -2657,12 +2531,12 @@ pub(crate) fn table_enter_data(s: &mut Session, p: &Value) -> Result<Value, Stri
 pub(crate) fn table_entered_data(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["name"])?;
     let name = str_param(p, "name")?;
-    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let model = crate::commands::model(s)?;
     let t = model
         .tables
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| format!("no table named `{name}`"))?;
+        .ok_or_else(|| crate::not_found::table(model, name))?;
     let [part] = t.partitions.as_slice() else {
         return Err(format!(
             "table `{}` has {} partitions, not one",

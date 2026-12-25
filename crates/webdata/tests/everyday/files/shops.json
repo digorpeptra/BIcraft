@@ -1,0 +1,56 @@
+{
+ "meta": {
+  "count": 3,
+  "at": "2024-06-30T12:00:00Z"
+ },
+ "shops": [
+  {
+   "id": 1,
+   "name": "Leeds",
+   "open": true,
+   "address": {
+    "street": "1 Hill St",
+    "zip": "LS1"
+   },
+   "tags": [
+    "big",
+    "city"
+   ],
+   "sales": [
+    {
+     "y": 2023,
+     "v": 10.5
+    },
+    {
+     "y": 2024,
+     "v": 12
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "name": "York",
+   "open": false,
+   "address": {
+    "street": "2 Mill Rd"
+   },
+   "tags": [],
+   "sales": [
+    {
+     "y": 2024,
+     "v": 7
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "name": "Hull",
+   "open": null,
+   "address": null,
+   "tags": [
+    "port"
+   ],
+   "sales": []
+  }
+ ]
+}

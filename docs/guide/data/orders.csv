@@ -1,0 +1,307 @@
+Order,Date,Product,Category,Store,Units,Amount,Cost
+1001,2025-01-02,Notebook,Paper,Station,7,45.50,14.70
+1002,2025-01-03,Mug,Kitchen,Station,2,18.00,7.20
+1003,2025-01-05,Desk lamp,Home,Harbour,4,180.00,88.00
+1004,2025-01-06,Mug,Kitchen,Harbour,2,18.00,7.20
+1005,2025-01-07,Mug,Kitchen,Old Town,1,9.00,3.60
+1006,2025-01-10,Mug,Kitchen,Station,1,9.00,3.60
+1007,2025-01-13,Desk lamp,Home,Harbour,4,180.00,88.00
+1008,2025-01-14,Desk lamp,Home,Station,5,225.00,110.00
+1009,2025-01-16,Teapot,Kitchen,Old Town,5,160.00,72.50
+1010,2025-01-19,Blanket,Home,Harbour,4,236.00,108.00
+1011,2025-01-21,Mug,Kitchen,Old Town,2,18.00,7.20
+1012,2025-01-24,Mug,Kitchen,Old Town,8,72.00,28.80
+1013,2025-01-27,Pen set,Paper,Old Town,8,112.00,41.60
+1014,2025-01-30,Pen set,Paper,Harbour,4,56.00,20.80
+1015,2025-01-31,Blanket,Home,Old Town,2,118.00,54.00
+1016,2025-02-03,Notebook,Paper,Old Town,6,39.00,12.60
+1017,2025-02-05,Notebook,Paper,Old Town,2,13.00,4.20
+1018,2025-02-06,Desk lamp,Home,Harbour,6,270.00,132.00
+1019,2025-02-07,Pen set,Paper,Harbour,2,28.00,10.40
+1020,2025-02-10,Desk lamp,Home,Old Town,6,270.00,132.00
+1021,2025-02-12,Blanket,Home,Harbour,8,472.00,216.00
+1022,2025-02-15,Pen set,Paper,Harbour,2,28.00,10.40
+1023,2025-02-17,Pen set,Paper,Old Town,2,28.00,10.40
+1024,2025-02-18,Blanket,Home,Old Town,8,472.00,216.00
+1025,2025-02-20,Blanket,Home,Harbour,6,354.00,162.00
+1026,2025-02-21,Pen set,Paper,Harbour,2,28.00,10.40
+1027,2025-02-23,Mug,Kitchen,Harbour,5,45.00,18.00
+1028,2025-02-24,Blanket,Home,Harbour,7,413.00,189.00
+1029,2025-02-26,Mug,Kitchen,Harbour,7,63.00,25.20
+1030,2025-03-01,Notebook,Paper,Station,7,45.50,14.70
+1031,2025-03-04,Notebook,Paper,Old Town,6,39.00,12.60
+1032,2025-03-06,Teapot,Kitchen,Harbour,3,96.00,43.50
+1033,2025-03-07,Teapot,Kitchen,Old Town,1,32.00,14.50
+1034,2025-03-09,Desk lamp,Home,Harbour,5,225.00,110.00
+1035,2025-03-10,Teapot,Kitchen,Harbour,6,192.00,87.00
+1036,2025-03-13,Desk lamp,Home,Harbour,3,135.00,66.00
+1037,2025-03-16,Desk lamp,Home,Old Town,1,45.00,22.00
+1038,2025-03-18,Blanket,Home,Old Town,7,413.00,189.00
+1039,2025-03-20,Pen set,Paper,Harbour,8,112.00,41.60
+1040,2025-03-22,Mug,Kitchen,Harbour,4,36.00,14.40
+1041,2025-03-24,Teapot,Kitchen,Harbour,1,32.00,14.50
+1042,2025-03-25,Mug,Kitchen,Old Town,2,18.00,7.20
+1043,2025-03-27,Desk lamp,Home,Harbour,4,180.00,88.00
+1044,2025-03-30,Pen set,Paper,Harbour,5,70.00,26.00
+1045,2025-04-01,Desk lamp,Home,Harbour,2,90.00,44.00
+1046,2025-04-02,Pen set,Paper,Station,8,112.00,41.60
+1047,2025-04-04,Pen set,Paper,Harbour,3,42.00,15.60
+1048,2025-04-05,Blanket,Home,Harbour,5,295.00,135.00
+1049,2025-04-07,Blanket,Home,Harbour,1,59.00,27.00
+1050,2025-04-08,Desk lamp,Home,Harbour,1,45.00,22.00
+1051,2025-04-11,Notebook,Paper,Station,2,13.00,4.20
+1052,2025-04-13,Desk lamp,Home,Harbour,3,135.00,66.00
+1053,2025-04-15,Teapot,Kitchen,Old Town,6,192.00,87.00
+1054,2025-04-16,Desk lamp,Home,Station,4,180.00,88.00
+1055,2025-04-17,Pen set,Paper,Old Town,4,56.00,20.80
+1056,2025-04-18,Desk lamp,Home,Harbour,1,45.00,22.00
+1057,2025-04-19,Notebook,Paper,Harbour,4,26.00,8.40
+1058,2025-04-22,Notebook,Paper,Harbour,6,39.00,12.60
+1059,2025-04-24,Mug,Kitchen,Harbour,4,36.00,14.40
+1060,2025-04-26,Teapot,Kitchen,Harbour,8,256.00,116.00
+1061,2025-04-29,Desk lamp,Home,Station,8,360.00,176.00
+1062,2025-05-01,Blanket,Home,Harbour,2,118.00,54.00
+1063,2025-05-03,Blanket,Home,Old Town,8,472.00,216.00
+1064,2025-05-04,Pen set,Paper,Old Town,6,84.00,31.20
+1065,2025-05-05,Blanket,Home,Harbour,7,413.00,189.00
+1066,2025-05-06,Blanket,Home,Harbour,3,177.00,81.00
+1067,2025-05-07,Teapot,Kitchen,Old Town,8,256.00,116.00
+1068,2025-05-08,Desk lamp,Home,Station,8,360.00,176.00
+1069,2025-05-10,Teapot,Kitchen,Old Town,3,96.00,43.50
+1070,2025-05-11,Mug,Kitchen,Old Town,2,18.00,7.20
+1071,2025-05-14,Blanket,Home,Station,7,413.00,189.00
+1072,2025-05-15,Teapot,Kitchen,Harbour,4,128.00,58.00
+1073,2025-05-17,Desk lamp,Home,Harbour,6,270.00,132.00
+1074,2025-05-19,Desk lamp,Home,Harbour,3,135.00,66.00
+1075,2025-05-20,Blanket,Home,Harbour,8,472.00,216.00
+1076,2025-05-23,Desk lamp,Home,Harbour,3,135.00,66.00
+1077,2025-05-26,Teapot,Kitchen,Old Town,1,32.00,14.50
+1078,2025-05-28,Teapot,Kitchen,Old Town,3,96.00,43.50
+1079,2025-05-29,Teapot,Kitchen,Harbour,2,64.00,29.00
+1080,2025-06-01,Mug,Kitchen,Harbour,8,72.00,28.80
+1081,2025-06-02,Desk lamp,Home,Harbour,4,180.00,88.00
+1082,2025-06-04,Mug,Kitchen,Old Town,8,72.00,28.80
+1083,2025-06-07,Mug,Kitchen,Old Town,2,18.00,7.20
+1084,2025-06-09,Notebook,Paper,Old Town,4,26.00,8.40
+1085,2025-06-11,Pen set,Paper,Old Town,8,112.00,41.60
+1086,2025-06-14,Teapot,Kitchen,Old Town,5,160.00,72.50
+1087,2025-06-17,Teapot,Kitchen,Station,3,96.00,43.50
+1088,2025-06-19,Mug,Kitchen,Harbour,6,54.00,21.60
+1089,2025-06-20,Blanket,Home,Harbour,2,118.00,54.00
+1090,2025-06-21,Blanket,Home,Harbour,2,118.00,54.00
+1091,2025-06-22,Blanket,Home,Old Town,6,354.00,162.00
+1092,2025-06-23,Notebook,Paper,Station,8,52.00,16.80
+1093,2025-06-24,Blanket,Home,Station,7,413.00,189.00
+1094,2025-06-26,Teapot,Kitchen,Station,4,128.00,58.00
+1095,2025-06-27,Blanket,Home,Harbour,7,413.00,189.00
+1096,2025-06-29,Pen set,Paper,Harbour,6,84.00,31.20
+1097,2025-06-30,Blanket,Home,Harbour,6,354.00,162.00
+1098,2025-07-03,Pen set,Paper,Harbour,1,14.00,5.20
+1099,2025-07-05,Notebook,Paper,Old Town,5,32.50,10.50
+1100,2025-07-08,Mug,Kitchen,Harbour,4,36.00,14.40
+1101,2025-07-09,Mug,Kitchen,Harbour,1,9.00,3.60
+1102,2025-07-10,Notebook,Paper,Old Town,7,45.50,14.70
+1103,2025-07-12,Pen set,Paper,Harbour,8,112.00,41.60
+1104,2025-07-14,Mug,Kitchen,Harbour,3,27.00,10.80
+1105,2025-07-16,Mug,Kitchen,Harbour,1,9.00,3.60
+1106,2025-07-17,Notebook,Paper,Harbour,4,26.00,8.40
+1107,2025-07-18,Notebook,Paper,Station,8,52.00,16.80
+1108,2025-07-19,Notebook,Paper,Station,7,45.50,14.70
+1109,2025-07-21,Desk lamp,Home,Harbour,4,180.00,88.00
+1110,2025-07-22,Teapot,Kitchen,Harbour,3,96.00,43.50
+1111,2025-07-23,Notebook,Paper,Old Town,4,26.00,8.40
+1112,2025-07-25,Pen set,Paper,Old Town,3,42.00,15.60
+1113,2025-07-27,Notebook,Paper,Station,5,32.50,10.50
+1114,2025-07-28,Mug,Kitchen,Harbour,4,36.00,14.40
+1115,2025-07-31,Pen set,Paper,Harbour,8,112.00,41.60
+1116,2025-08-01,Blanket,Home,Station,7,413.00,189.00
+1117,2025-08-03,Desk lamp,Home,Station,7,315.00,154.00
+1118,2025-08-06,Notebook,Paper,Old Town,4,26.00,8.40
+1119,2025-08-08,Teapot,Kitchen,Station,3,96.00,43.50
+1120,2025-08-10,Notebook,Paper,Station,3,19.50,6.30
+1121,2025-08-11,Mug,Kitchen,Old Town,5,45.00,18.00
+1122,2025-08-13,Teapot,Kitchen,Harbour,7,224.00,101.50
+1123,2025-08-16,Blanket,Home,Station,4,236.00,108.00
+1124,2025-08-18,Mug,Kitchen,Harbour,3,27.00,10.80
+1125,2025-08-20,Pen set,Paper,Harbour,6,84.00,31.20
+1126,2025-08-22,Desk lamp,Home,Harbour,1,45.00,22.00
+1127,2025-08-24,Teapot,Kitchen,Harbour,1,32.00,14.50
+1128,2025-08-26,Pen set,Paper,Harbour,5,70.00,26.00
+1129,2025-08-29,Blanket,Home,Harbour,1,59.00,27.00
+1130,2025-08-30,Notebook,Paper,Station,3,19.50,6.30
+1131,2025-09-01,Desk lamp,Home,Harbour,1,45.00,22.00
+1132,2025-09-03,Notebook,Paper,Old Town,2,13.00,4.20
+1133,2025-09-06,Desk lamp,Home,Station,3,135.00,66.00
+1134,2025-09-09,Pen set,Paper,Old Town,8,112.00,41.60
+1135,2025-09-10,Notebook,Paper,Old Town,3,19.50,6.30
+1136,2025-09-11,Blanket,Home,Station,7,413.00,189.00
+1137,2025-09-14,Teapot,Kitchen,Station,1,32.00,14.50
+1138,2025-09-17,Blanket,Home,Old Town,4,236.00,108.00
+1139,2025-09-18,Mug,Kitchen,Harbour,6,54.00,21.60
+1140,2025-09-19,Pen set,Paper,Station,1,14.00,5.20
+1141,2025-09-20,Blanket,Home,Old Town,4,236.00,108.00
+1142,2025-09-22,Notebook,Paper,Harbour,2,13.00,4.20
+1143,2025-09-25,Desk lamp,Home,Harbour,2,90.00,44.00
+1144,2025-09-27,Notebook,Paper,Station,5,32.50,10.50
+1145,2025-09-28,Blanket,Home,Old Town,4,236.00,108.00
+1146,2025-09-30,Pen set,Paper,Station,2,28.00,10.40
+1147,2025-10-02,Blanket,Home,Harbour,1,59.00,27.00
+1148,2025-10-05,Blanket,Home,Old Town,2,118.00,54.00
+1149,2025-10-08,Teapot,Kitchen,Harbour,5,160.00,72.50
+1150,2025-10-11,Desk lamp,Home,Harbour,8,360.00,176.00
+1151,2025-10-12,Pen set,Paper,Harbour,2,28.00,10.40
+1152,2025-10-13,Blanket,Home,Harbour,5,295.00,135.00
+1153,2025-10-15,Pen set,Paper,Harbour,2,28.00,10.40
+1154,2025-10-18,Teapot,Kitchen,Harbour,2,64.00,29.00
+1155,2025-10-20,Mug,Kitchen,Harbour,2,18.00,7.20
+1156,2025-10-23,Pen set,Paper,Station,7,98.00,36.40
+1157,2025-10-24,Teapot,Kitchen,Harbour,2,64.00,29.00
+1158,2025-10-25,Blanket,Home,Old Town,6,354.00,162.00
+1159,2025-10-26,Desk lamp,Home,Station,5,225.00,110.00
+1160,2025-10-27,Blanket,Home,Harbour,8,472.00,216.00
+1161,2025-10-29,Pen set,Paper,Harbour,1,14.00,5.20
+1162,2025-10-31,Blanket,Home,Harbour,5,295.00,135.00
+1163,2025-11-01,Pen set,Paper,Harbour,9,126.00,46.80
+1164,2025-11-02,Notebook,Paper,Harbour,9,58.50,18.90
+1165,2025-11-04,Mug,Kitchen,Station,6,54.00,21.60
+1166,2025-11-05,Blanket,Home,Harbour,9,531.00,243.00
+1167,2025-11-06,Pen set,Paper,Harbour,3,42.00,15.60
+1168,2025-11-08,Pen set,Paper,Old Town,2,28.00,10.40
+1169,2025-11-10,Mug,Kitchen,Harbour,8,72.00,28.80
+1170,2025-11-11,Teapot,Kitchen,Station,10,320.00,145.00
+1171,2025-11-14,Notebook,Paper,Harbour,9,58.50,18.90
+1172,2025-11-16,Mug,Kitchen,Station,10,90.00,36.00
+1173,2025-11-19,Desk lamp,Home,Harbour,3,135.00,66.00
+1174,2025-11-20,Blanket,Home,Harbour,4,236.00,108.00
+1175,2025-11-22,Pen set,Paper,Harbour,4,56.00,20.80
+1176,2025-11-23,Pen set,Paper,Harbour,8,112.00,41.60
+1177,2025-11-25,Notebook,Paper,Old Town,8,52.00,16.80
+1178,2025-11-27,Blanket,Home,Harbour,12,708.00,324.00
+1179,2025-11-30,Blanket,Home,Harbour,4,236.00,108.00
+1180,2025-12-01,Mug,Kitchen,Harbour,12,108.00,43.20
+1181,2025-12-04,Teapot,Kitchen,Harbour,9,288.00,130.50
+1182,2025-12-06,Pen set,Paper,Harbour,6,84.00,31.20
+1183,2025-12-07,Mug,Kitchen,Harbour,3,27.00,10.80
+1184,2025-12-09,Teapot,Kitchen,Harbour,6,192.00,87.00
+1185,2025-12-10,Blanket,Home,Station,10,590.00,270.00
+1186,2025-12-12,Blanket,Home,Old Town,10,590.00,270.00
+1187,2025-12-14,Notebook,Paper,Old Town,12,78.00,25.20
+1188,2025-12-16,Desk lamp,Home,Station,4,180.00,88.00
+1189,2025-12-19,Desk lamp,Home,Old Town,6,270.00,132.00
+1190,2025-12-20,Notebook,Paper,Station,10,65.00,21.00
+1191,2025-12-22,Blanket,Home,Harbour,8,472.00,216.00
+1192,2025-12-23,Teapot,Kitchen,Harbour,12,384.00,174.00
+1193,2025-12-26,Pen set,Paper,Harbour,10,140.00,52.00
+1194,2025-12-29,Pen set,Paper,Station,6,84.00,31.20
+1195,2025-12-30,Teapot,Kitchen,Harbour,3,96.00,43.50
+1196,2026-01-01,Mug,Kitchen,Old Town,1,9.00,3.60
+1197,2026-01-02,Teapot,Kitchen,Harbour,1,32.00,14.50
+1198,2026-01-04,Teapot,Kitchen,Old Town,9,288.00,130.50
+1199,2026-01-05,Mug,Kitchen,Harbour,5,45.00,18.00
+1200,2026-01-07,Notebook,Paper,Harbour,1,6.50,2.10
+1201,2026-01-08,Desk lamp,Home,Harbour,10,450.00,220.00
+1202,2026-01-10,Notebook,Paper,Old Town,5,32.50,10.50
+1203,2026-01-12,Desk lamp,Home,Harbour,5,225.00,110.00
+1204,2026-01-13,Pen set,Paper,Old Town,6,84.00,31.20
+1205,2026-01-14,Mug,Kitchen,Harbour,9,81.00,32.40
+1206,2026-01-15,Notebook,Paper,Harbour,9,58.50,18.90
+1207,2026-01-17,Teapot,Kitchen,Harbour,8,256.00,116.00
+1208,2026-01-19,Notebook,Paper,Old Town,5,32.50,10.50
+1209,2026-01-20,Notebook,Paper,Old Town,2,13.00,4.20
+1210,2026-01-21,Pen set,Paper,Station,6,84.00,31.20
+1211,2026-01-22,Teapot,Kitchen,Harbour,6,192.00,87.00
+1212,2026-01-24,Mug,Kitchen,Station,10,90.00,36.00
+1213,2026-01-27,Teapot,Kitchen,Station,10,320.00,145.00
+1214,2026-01-29,Blanket,Home,Harbour,4,236.00,108.00
+1215,2026-01-31,Mug,Kitchen,Harbour,4,36.00,14.40
+1216,2026-02-02,Mug,Kitchen,Old Town,4,36.00,14.40
+1217,2026-02-04,Pen set,Paper,Station,8,112.00,41.60
+1218,2026-02-05,Mug,Kitchen,Station,8,72.00,28.80
+1219,2026-02-06,Teapot,Kitchen,Old Town,10,320.00,145.00
+1220,2026-02-07,Notebook,Paper,Old Town,9,58.50,18.90
+1221,2026-02-09,Notebook,Paper,Harbour,2,13.00,4.20
+1222,2026-02-10,Mug,Kitchen,Harbour,8,72.00,28.80
+1223,2026-02-12,Mug,Kitchen,Old Town,5,45.00,18.00
+1224,2026-02-14,Notebook,Paper,Old Town,6,39.00,12.60
+1225,2026-02-16,Mug,Kitchen,Harbour,10,90.00,36.00
+1226,2026-02-17,Notebook,Paper,Old Town,10,65.00,21.00
+1227,2026-02-18,Notebook,Paper,Harbour,10,65.00,21.00
+1228,2026-02-19,Blanket,Home,Harbour,9,531.00,243.00
+1229,2026-02-20,Pen set,Paper,Harbour,2,28.00,10.40
+1230,2026-02-21,Notebook,Paper,Harbour,2,13.00,4.20
+1231,2026-02-24,Notebook,Paper,Harbour,8,52.00,16.80
+1232,2026-02-27,Mug,Kitchen,Harbour,8,72.00,28.80
+1233,2026-03-01,Notebook,Paper,Harbour,2,13.00,4.20
+1234,2026-03-02,Teapot,Kitchen,Harbour,10,320.00,145.00
+1235,2026-03-04,Notebook,Paper,Station,10,65.00,21.00
+1236,2026-03-05,Pen set,Paper,Harbour,6,84.00,31.20
+1237,2026-03-06,Desk lamp,Home,Harbour,8,360.00,176.00
+1238,2026-03-08,Notebook,Paper,Old Town,2,13.00,4.20
+1239,2026-03-11,Teapot,Kitchen,Harbour,4,128.00,58.00
+1240,2026-03-12,Pen set,Paper,Harbour,1,14.00,5.20
+1241,2026-03-14,Desk lamp,Home,Old Town,4,180.00,88.00
+1242,2026-03-16,Mug,Kitchen,Station,6,54.00,21.60
+1243,2026-03-19,Mug,Kitchen,Harbour,9,81.00,32.40
+1244,2026-03-21,Blanket,Home,Station,4,236.00,108.00
+1245,2026-03-22,Teapot,Kitchen,Harbour,5,160.00,72.50
+1246,2026-03-25,Blanket,Home,Old Town,6,354.00,162.00
+1247,2026-03-27,Notebook,Paper,Old Town,8,52.00,16.80
+1248,2026-03-29,Blanket,Home,Harbour,10,590.00,270.00
+1249,2026-03-30,Teapot,Kitchen,Harbour,4,128.00,58.00
+1250,2026-04-01,Desk lamp,Home,Harbour,2,90.00,44.00
+1251,2026-04-03,Notebook,Paper,Station,5,32.50,10.50
+1252,2026-04-04,Blanket,Home,Harbour,1,59.00,27.00
+1253,2026-04-05,Mug,Kitchen,Harbour,5,45.00,18.00
+1254,2026-04-07,Notebook,Paper,Harbour,6,39.00,12.60
+1255,2026-04-08,Mug,Kitchen,Harbour,5,45.00,18.00
+1256,2026-04-09,Notebook,Paper,Old Town,4,26.00,8.40
+1257,2026-04-11,Desk lamp,Home,Harbour,1,45.00,22.00
+1258,2026-04-12,Blanket,Home,Old Town,8,472.00,216.00
+1259,2026-04-13,Mug,Kitchen,Harbour,4,36.00,14.40
+1260,2026-04-14,Teapot,Kitchen,Station,1,32.00,14.50
+1261,2026-04-17,Blanket,Home,Old Town,5,295.00,135.00
+1262,2026-04-18,Notebook,Paper,Harbour,8,52.00,16.80
+1263,2026-04-19,Desk lamp,Home,Harbour,5,225.00,110.00
+1264,2026-04-20,Pen set,Paper,Old Town,2,28.00,10.40
+1265,2026-04-22,Mug,Kitchen,Old Town,4,36.00,14.40
+1266,2026-04-25,Mug,Kitchen,Old Town,9,81.00,32.40
+1267,2026-04-27,Pen set,Paper,Station,6,84.00,31.20
+1268,2026-04-29,Mug,Kitchen,Harbour,8,72.00,28.80
+1269,2026-05-01,Pen set,Paper,Harbour,8,112.00,41.60
+1270,2026-05-02,Pen set,Paper,Old Town,5,70.00,26.00
+1271,2026-05-03,Pen set,Paper,Station,9,126.00,46.80
+1272,2026-05-04,Mug,Kitchen,Harbour,8,72.00,28.80
+1273,2026-05-06,Teapot,Kitchen,Harbour,1,32.00,14.50
+1274,2026-05-09,Teapot,Kitchen,Old Town,9,288.00,130.50
+1275,2026-05-10,Desk lamp,Home,Old Town,8,360.00,176.00
+1276,2026-05-13,Teapot,Kitchen,Harbour,6,192.00,87.00
+1277,2026-05-14,Desk lamp,Home,Harbour,2,90.00,44.00
+1278,2026-05-15,Pen set,Paper,Harbour,5,70.00,26.00
+1279,2026-05-17,Teapot,Kitchen,Station,1,32.00,14.50
+1280,2026-05-19,Notebook,Paper,Harbour,9,58.50,18.90
+1281,2026-05-20,Blanket,Home,Old Town,4,236.00,108.00
+1282,2026-05-21,Desk lamp,Home,Harbour,5,225.00,110.00
+1283,2026-05-23,Teapot,Kitchen,Old Town,1,32.00,14.50
+1284,2026-05-25,Desk lamp,Home,Harbour,8,360.00,176.00
+1285,2026-05-26,Teapot,Kitchen,Harbour,5,160.00,72.50
+1286,2026-05-27,Desk lamp,Home,Station,1,45.00,22.00
+1287,2026-05-29,Mug,Kitchen,Harbour,10,90.00,36.00
+1288,2026-06-01,Blanket,Home,Old Town,9,531.00,243.00
+1289,2026-06-03,Desk lamp,Home,Harbour,9,405.00,198.00
+1290,2026-06-05,Pen set,Paper,Old Town,4,56.00,20.80
+1291,2026-06-06,Mug,Kitchen,Old Town,10,90.00,36.00
+1292,2026-06-08,Teapot,Kitchen,Harbour,10,320.00,145.00
+1293,2026-06-09,Pen set,Paper,Harbour,2,28.00,10.40
+1294,2026-06-10,Notebook,Paper,Harbour,2,13.00,4.20
+1295,2026-06-12,Desk lamp,Home,Old Town,1,45.00,22.00
+1296,2026-06-13,Blanket,Home,Harbour,8,472.00,216.00
+1297,2026-06-16,Mug,Kitchen,Harbour,9,81.00,32.40
+1298,2026-06-17,Mug,Kitchen,Station,2,18.00,7.20
+1299,2026-06-18,Teapot,Kitchen,Station,10,320.00,145.00
+1300,2026-06-20,Teapot,Kitchen,Old Town,5,160.00,72.50
+1301,2026-06-21,Notebook,Paper,Old Town,6,39.00,12.60
+1302,2026-06-22,Notebook,Paper,Station,6,39.00,12.60
+1303,2026-06-24,Teapot,Kitchen,Harbour,10,320.00,145.00
+1304,2026-06-25,Desk lamp,Home,Harbour,5,225.00,110.00
+1305,2026-06-27,Notebook,Paper,Harbour,4,26.00,8.40
+1306,2026-06-29,Teapot,Kitchen,Old Town,6,192.00,87.00

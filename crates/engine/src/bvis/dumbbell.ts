@@ -3,18 +3,23 @@
 "use strict";
 
 import { Prim, TextOpts, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, path, plotBack, rowColor, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, valueText, xAxis, xGrid, ownText } from "./common";
+import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
 import { legendFirst } from "./runtime/legend";
 import { Look, clipTo, color, dot, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { cut, nothing } from "./runtime/cuts";
+import { shift } from "./runtime/direction";
+import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
 
 export const MAX_ROWS = 200;
+/** The least pixels each row takes: those without room are left out. */
+const LEAST = 3;
 
 /** The roles whose format string writes the values' labels. */
 const VALUES = ["start", "end"];
 const LINE = "#A6A6A6";
 
-/** The text settings: the value labels, the category names (`x`), the value scale (`y`), the legend (the start and end names), the axis titles; the value axis's card, the lines and whether the legend is below. */
+/** The text settings: the value labels, the category names (`x`), the value scale (`y`), the legend (the start and end names), the axis titles; the value axis's card, the lines and the legend's place and title. */
 interface Texts {
     l: TextOpts;
     x: TextOpts;
@@ -26,7 +31,8 @@ interface Texts {
     /** The dumbbell's axis titles (the slope chart has no scale to title). */
     xt: Title;
     yt: Title;
-    below: boolean;
+    at: string;
+    title: string;
     /** The legend's first entry, as the reader scrolled it. */
     first: number;
 }
@@ -91,9 +97,16 @@ export function colorsOf(o: any, k: Look): Colors {
     return { start, end, line: optColor(o, "colors", "line", minimal(k) ? LINE : mix(mix(start, end, 0.5), k.surface, 0.55)), grid: optColor(o, "colors", "grid", k.grid) };
 }
 
-/** Whether the legend is under the plot (`legend.position` Bottom). */
-export function legendBelow(o: any): boolean {
-    return !!o && !!o.legend && typeof o.legend === "object" && o.legend.position === "Bottom";
+/** The legend's place (`legend.position`, Top by default). */
+export function legendAt(o: any): string {
+    const v = o && o.legend && typeof o.legend === "object" ? o.legend.position : undefined;
+    return PLACES.indexOf(v) >= 0 ? v : PLACES[0];
+}
+
+/** The legend's title as set (`legend.titleText`), "" when there is none. */
+export function legendTitleText(o: any): string {
+    const v = o && o.legend && typeof o.legend === "object" ? o.legend.titleText : undefined;
+    return typeof v === "string" ? Array.from(v).slice(0, 200).join("").trim() : "";
 }
 
 /** Lays the dumbbells or slopes out (`draw`). Another visual's selection dims the rows it does not highlight (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
@@ -110,15 +123,17 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims: Prim[] = [];
     const slopeMode = optFlag(o, "style", "slope", false);
     const r = new Rows(d, Math.min(rows(d), MAX_ROWS));
-    if (r.n === 0) {
+    if (r.values().length === 0) {
+        nothing((out && out.cuts) || [], false);
         return prims;
     }
     const k = lookOf(o && o.style, o && o.$theme);
     const c = colorsOf(o, k);
     const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", true));
-    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), yt: titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), below: legendBelow(o), first: legendFirst(o ? o.$legendFirst : 0) };
+    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), yt: titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), at: placed(legendAt(o), turnedOptions(o, d.locale)), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
     if (slopeMode) {
+        cut((out && out.cuts) || [], "Categories not drawn: {0}", rows(d) - r.n);
         slope(r, c, k, labels, tt, w, h, prims, out);
     } else {
         dumbbell(r, c, k, labels, tt, w, h, prims, out);
@@ -151,18 +166,25 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     const hasCat = col(r.d, "category", 0) !== null;
     const showX = hasCat && shownOr(tt.x, true);
     const showG = shownOr(tt.g, true);
+    // the legend at the left or right takes its column from the plot
+    const keys = [r.field("start", "Start"), r.field("end", "End")];
+    const side = showG && aside(tt.at) ? sideWidth(tt.title, keys, tt.g.set.size, w) : 0;
+    const full = w;
+    w -= side;
+    const rowed = showG && side === 0;
     const ls = tt.l.set.size;
     const lw = showX ? labelWidth(names, tt.x.set.size, (w - 2 * PAD) * 0.4) : 0;
-    const row = showG ? legendRow(k, tt.g) : 0;
-    const top = showG && !tt.below ? PAD + row : PAD + 6;
-    const bottom = h - PAD - 18 - rowExtra(k, tt.y) - tt.yt.h - (tt.below ? row : 0);
+    const row = rowed ? legendRow(k, tt.g) : 0;
+    const below = tt.at === "Bottom";
+    const top = rowed && !below ? PAD + row : PAD + 6;
+    const bottom = h - PAD - 18 - rowExtra(k, tt.y) - tt.yt.h - (below ? row : 0);
     if (bottom - top < 8) {
         return;
     }
+    // the rows that have the room to be read; the others are counted
+    r = new Rows(r.d, Math.min(r.n, roomFor(bottom - top, showX ? tt.x.set.size * 0.9 : LEAST)));
     const rh = (bottom - top) / r.n;
-    if (rh < 3) {
-        return;
-    }
+    cut((out && out.cuts) || [], "Categories not drawn: {0}", rows(r.d) - r.n);
     const rad = Math.min(Math.max(rh * 0.3, 2), minimal(k) ? 6 : 7);
     const stem = Math.min(stemWidth(k), rad * 1.2);
     const gap = rad + 4;
@@ -212,7 +234,11 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     if (right - left < 8) {
         return;
     }
-    pushCard(prims, k, w, h);
+    pushCard(prims, k, full, h);
+    if (side > 0) {
+        sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (p, i) => (i === 0 ? inked(p, "hollow") : p));
+    }
+    const plot = prims.length;
     const xs = (v: number) => scale(dom, left, right, v);
     plotBack(prims, tt.lines, left, right, top, bottom);
     if (tt.axis.gridlines) {
@@ -306,14 +332,17 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         unit(r, i, dots.concat(marks), out);
     }
     xAxis(prims, k, tt.lines.axis, dom, left, right, bottom, w, tt.y, tt.lang);
-    if (showG) {
-        const view = legend(prims, k, [[r.field("start", "Start"), c.start], [r.field("end", "End"), c.end]], tt.below ? h - PAD - row : PAD, w, tt.g, 0, tt.first);
+    if (rowed) {
+        const view = legend(prims, k, tt.title, [[keys[0], c.start], [keys[1], c.end]], below ? h - PAD - row : PAD, w, tt.g, 0, tt.first);
         if (out) {
             out.legend = view;
         }
     }
-    titleBelow(prims, k, tt.yt, left, right, h - PAD - (tt.below ? row : 0));
+    titleBelow(prims, k, tt.yt, left, right, h - PAD - (below ? row : 0));
     titleBeside(prims, k, tt.xt, top, bottom);
+    if (side > 0 && tt.at === "Left") {
+        shift(prims, plot, side);
+    }
 }
 
 /** A dumbbell's value label: its row, its dot's centre, its text and its side (`w` or `e`). */

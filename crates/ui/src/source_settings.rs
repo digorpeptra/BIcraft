@@ -16,7 +16,8 @@
 //! read again. Sign in… signs a web, SQL Server, Azure Data Explorer, Azure Storage, Azure Resource Graph, FHIR or Analysis Services source in with an organizational account
 //! (`source.sign_in`: the browser opens on the answer's page, or the device code is shown), the
 //! list is read again every second while the sign-in is pending; Sign out runs `source.sign_out`.
-//! Secrets are emptied from the form once sent. Privacy levels are the user's, never saved with
+//! A refresh refused for want of a credential opens the dialog on its source, and runs again once
+//! the credential is given ([`refused`]). Secrets are emptied from the form once sent. Privacy levels are the user's, never saved with
 //! the file (the desktop keeps them in its settings, [`crate::prefs::PrivacyLevel`]); the privacy
 //! firewall enforces them and refuses to combine a source without one (the dialog says so).
 
@@ -126,6 +127,8 @@ pub struct Edit {
     pub region: String,
     /// The level picked (`None`: not set).
     pub privacy: Option<&'static str>,
+    /// Its first box takes the focus at the next frame.
+    pub focus: bool,
 }
 
 /// Sign in… of one source: an organizational account (Microsoft Entra ID).
@@ -165,6 +168,10 @@ pub struct Dialog {
     pub error: Option<String>,
     /// Commands sent whose answers are awaited.
     pub pending: usize,
+    /// The source a refresh had no credential for: opened for editing once listed.
+    pub wanted: Option<String>,
+    /// That refresh, run again once the credential is given.
+    pub refresh: Option<Value>,
 }
 
 /// What an answer is for ([`Then::SourceSettings`]).
@@ -190,6 +197,37 @@ pub fn open(app: &mut App) {
     list(app);
 }
 
+/// Opens the dialog on the source a refresh had no credential for, as the engine names it (``no
+/// PostgreSQL credentials for `server` ``); false: `answer` is shown as any other.
+pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool {
+    let Err(e) = answer else { return false };
+    if id != "model.refresh" || crate::ribbon::state(app, LIST).is_err() {
+        return false;
+    }
+    let Some(source) = without_credential(e) else {
+        return false;
+    };
+    app.cmd.result = None;
+    let refresh = std::mem::take(&mut app.cmd.refreshed);
+    open(app);
+    if let Some(d) = app.cmd.source_settings.as_mut() {
+        d.wanted = Some(source);
+        d.refresh = Some(refresh);
+    }
+    true
+}
+
+/// How the engine's message about a missing user name and password starts.
+pub const NO_CREDENTIAL: &str = "connector error: no ";
+
+/// The source of the engine's message about a missing user name and password.
+fn without_credential(error: &str) -> Option<String> {
+    let (_, rest) = error.split_once(" credentials for `")?;
+    error.contains(NO_CREDENTIAL).then_some(())?;
+    let (source, _) = rest.split_once('`')?;
+    (!source.is_empty()).then(|| source.to_string())
+}
+
 fn list(app: &mut App) {
     if let Some(d) = app.cmd.source_settings.as_mut() {
         d.pending = d.pending.saturating_add(1);
@@ -209,6 +247,7 @@ fn text(v: &Value, k: &str) -> Option<String> {
 
 /// The answer of one of the dialog's commands.
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
+    let l = app.lang;
     let Some(d) = app.cmd.source_settings.as_mut() else {
         return;
     };
@@ -245,21 +284,38 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         account: text(v, "account"),
                         user_code: text(v, "user_code"),
                         verification_uri: text(v, "verification_uri"),
-                        error: text(v, "error"),
+                        error: text(v, "error").map(|e| crate::engine_words::said(l, &e).into_owned()),
                     }),
                 })
                 .collect();
             if d.selected.is_some_and(|i| i >= rows.len()) {
                 d.selected = None;
             }
+            let wanted = d.wanted.take();
+            let at = wanted.and_then(|w| rows.iter().position(|r| names(&r.source, &w)));
             d.rows = Some(rows);
+            if let Some(i) = at {
+                start_edit(app, i);
+            }
         }
         (Step::Saved, Ok(_)) => {
             d.error = None;
+            if d.pending == 0
+                && let Some(params) = d.refresh.take()
+            {
+                app.cmd.source_settings = None;
+                if let Some(c) = crate::registry::find("model.refresh") {
+                    crate::ribbon::send(app, c, params);
+                }
+                return;
+            }
             list(app);
         }
         (Step::SignIn, Ok(v)) => {
-            d.error = v.get("error").and_then(Value::as_str).map(|e| clip(e, 600));
+            d.error = v
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|e| clip(&crate::engine_words::said(l, e), 600));
             if let Some(u) = v.get("authorize_url").and_then(Value::as_str) {
                 d.open_url = Some(u.to_string());
                 d.opened = Some(u.to_string());
@@ -267,6 +323,16 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             list(app);
         }
     }
+}
+
+/// Whether the row `listed` is the source a message calls `named`: the message may add the port.
+fn names(listed: &str, named: &str) -> bool {
+    let named = named.to_lowercase();
+    let listed = listed.to_lowercase();
+    named == listed
+        || named
+            .strip_prefix(&listed)
+            .is_some_and(|port| port.starts_with(':'))
 }
 
 /// Whether a listed sign-in is still pending.
@@ -418,6 +484,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut close = false;
     let mut acts = Vec::new();
+    // Enter in a box of the form is its OK
+    let enter = d.edit.is_some()
+        && ctx.text_edit_focused()
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none());
     egui::Window::new(l.t("Data source settings", "Paramètres de source de données"))
         .id(egui::Id::unique("bicraft-source-settings"))
         .collapsible(false)
@@ -425,7 +495,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(640.0);
+            widgets::dialog_width(ui, 640.0);
             widgets::dialog_body(ui, "bicraft-source-settings-body", |ui| {
                 body(ui, &mut d, l, &t, &mut acts)
             });
@@ -433,6 +503,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     if crate::keyboard::escape(ctx) {
         close = true;
+    }
+    if enter && acts.is_empty() {
+        acts.push(Act::Ok);
     }
     // the sign-in page opens in the system browser
     if let Some(u) = d.open_url.take() {
@@ -460,6 +533,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if let Some(d) = app.cmd.source_settings.as_mut() {
                     d.edit = None;
                     d.sign_in = None;
+                    d.refresh = None;
                 }
             }
             Act::SignIn(i) => {
@@ -622,7 +696,10 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new(l.t("Data source", "Source de données")).font(theme::bold(13.0)));
-                    ui.label(RichText::new(l.t("Credentials", "Identification")).font(theme::bold(13.0)));
+                    ui.label(
+                        RichText::new(l.t("Credentials", "Informations d'identification"))
+                            .font(theme::bold(13.0)),
+                    );
                     ui.label(
                         RichText::new(l.t("Privacy level", "Niveau de confidentialité"))
                             .font(theme::bold(13.0)),
@@ -883,7 +960,7 @@ fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens) {
         &mut f.remember,
         l.t(
             "Stay signed in (kept in this computer's credential store)",
-            "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
+            "Rester connecté (gardé dans le magasin d'informations d'identification de cet ordinateur)",
         ),
     );
 }
@@ -938,6 +1015,10 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
     ui.label(RichText::new(clip(&r.source, 100)).font(theme::bold(14.0)));
     ui.add_space(4.0);
     ui.label(RichText::new(l.t("Credentials", "Informations d'identification")).font(theme::bold(13.0)));
+    let first = std::mem::take(&mut e.focus);
+    if first {
+        crate::text_box::focus_next(ui.ctx());
+    }
     match r.kind.as_str() {
         "web" => crate::get_data::auth_fields(ui, &mut e.auth, &r.source, "bicraft-source-settings", l, t),
         "sqlserver" => {
@@ -995,7 +1076,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 ui.label(
                     RichText::new(l.t(
                         "Empty: the credential stays as it is.",
-                        "Vide : l'identifiant reste tel quel.",
+                        "Vide : les informations d'identification restent telles quelles.",
                     ))
                     .color(t.text_dim),
                 );
@@ -1025,7 +1106,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             ui.label(
                 RichText::new(l.t(
                     "A primary or secondary key of the account. Empty: the credential stays as it is. The key held is never shown.",
-                    "Une clé primaire ou secondaire du compte. Vide : l'identifiant reste tel quel. La clé gardée n'est jamais affichée.",
+                    "Une clé primaire ou secondaire du compte. Vide : les informations d'identification restent telles quelles. La clé gardée n'est jamais affichée.",
                 ))
                 .color(t.text_dim),
             );
@@ -1049,47 +1130,47 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 RichText::new(if r.kind == "snowflake" {
                     l.t(
                         "A Snowflake programmatic access token. Empty: the credential stays as it is.",
-                        "Un jeton d'accès programmatique Snowflake. Vide : l'identifiant reste tel quel.",
+                        "Un jeton d'accès programmatique Snowflake. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if r.kind == "bigquery" {
                     l.t(
                         "A Google Cloud OAuth access token. Empty: the credential stays as it is.",
-                        "Un jeton d'accès OAuth Google Cloud. Vide : l'identifiant reste tel quel.",
+                        "Un jeton d'accès OAuth Google Cloud. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if r.kind == "googlesheets" {
                     l.t(
                         "A Google OAuth access token with a Drive read scope, for every spreadsheet. Empty: the credential stays as it is.",
-                        "Un jeton d'accès OAuth Google avec un droit de lecture Drive, pour toutes les feuilles de calcul. Vide : l'identifiant reste tel quel.",
+                        "Un jeton d'accès OAuth Google avec un droit de lecture Drive, pour toutes les feuilles de calcul. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if r.kind == "googleanalytics" {
                     l.t(
                         "A Google OAuth access token with the analytics.readonly scope, for every property. Empty: the credential stays as it is.",
-                        "Un jeton d'accès OAuth Google avec le droit analytics.readonly, pour toutes les propriétés. Vide : l'identifiant reste tel quel.",
+                        "Un jeton d'accès OAuth Google avec le droit analytics.readonly, pour toutes les propriétés. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if r.kind == "smartsheet" {
                     l.t(
                         "A Smartsheet API access token, for every sheet and report. Empty: the credential stays as it is.",
-                        "Un jeton d'accès à l'API Smartsheet, pour toutes les feuilles et tous les rapports. Vide : l'identifiant reste tel quel.",
+                        "Un jeton d'accès à l'API Smartsheet, pour toutes les feuilles et tous les rapports. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if r.kind == "salesforce" {
                     l.t(
                         "A Salesforce OAuth access token for the org, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
-                        "Un jeton d'accès OAuth Salesforce pour l'organisation, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+                        "Un jeton d'accès OAuth Salesforce pour l'organisation, utilisé tel quel jusqu'à son expiration. Vide : les informations d'identification restent telles quelles. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
                     )
                 } else if r.kind == "kusto" {
                     l.t(
                         "A Microsoft Entra access token for the cluster, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
-                        "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+                        "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Vide : les informations d'identification restent telles quelles. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
                     )
                 } else if r.kind == "resourcegraph" {
                     l.t(
                         "A Microsoft Entra access token for Azure Resource Manager, for every Resource Graph query, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
-                        "Un jeton d'accès Microsoft Entra pour Azure Resource Manager, pour toutes les requêtes Resource Graph, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+                        "Un jeton d'accès Microsoft Entra pour Azure Resource Manager, pour toutes les requêtes Resource Graph, utilisé tel quel jusqu'à son expiration. Vide : les informations d'identification restent telles quelles. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
                     )
                 } else {
                     l.t(
                         "A Databricks personal access token. Empty: the credential stays as it is.",
-                        "Un jeton d'accès personnel Databricks. Vide : l'identifiant reste tel quel.",
+                        "Un jeton d'accès personnel Databricks. Vide : les informations d'identification restent telles quelles.",
                     )
                 })
                 .color(t.text_dim),
@@ -1101,7 +1182,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             ui.label(
                 RichText::new(l.t(
                     "The bearer token of the provider's profile file. Empty: the credential stays as it is. The token held is never shown.",
-                    "Le jeton du porteur du fichier de profil du fournisseur. Vide : l'identifiant reste tel quel. Le jeton gardé n'est jamais affiché.",
+                    "Le jeton du porteur du fichier de profil du fournisseur. Vide : les informations d'identification restent telles quelles. Le jeton gardé n'est jamais affiché.",
                 ))
                 .color(t.text_dim),
             );
@@ -1111,7 +1192,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             ui.label(
                 RichText::new(l.t(
                     "An organizational account's Microsoft Entra access token for the FHIR server, used as given until it expires. Empty: the credential stays as it is. Without a token, the server is read anonymously. The token held is never shown.",
-                    "Un jeton d'accès Microsoft Entra d'un compte professionnel pour le serveur FHIR, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Sans jeton, le serveur est lu de façon anonyme. Le jeton gardé n'est jamais affiché.",
+                    "Un jeton d'accès Microsoft Entra d'un compte professionnel pour le serveur FHIR, utilisé tel quel jusqu'à son expiration. Vide : les informations d'identification restent telles quelles. Sans jeton, le serveur est lu de façon anonyme. Le jeton gardé n'est jamais affiché.",
                 ))
                 .color(t.text_dim),
             );
@@ -1121,7 +1202,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             ui.label(
                 RichText::new(l.t(
                     "An AWS access key that signs the DSN's requests in place of its own. Empty: the credential stays as it is. The secret held is never shown.",
-                    "Une clé d'accès AWS qui signe les requêtes du DSN à la place de la sienne. Vide : l'identifiant reste tel quel. Le secret gardé n'est jamais affiché.",
+                    "Une clé d'accès AWS qui signe les requêtes du DSN à la place de la sienne. Vide : les informations d'identification restent telles quelles. Le secret gardé n'est jamais affiché.",
                 ))
                 .color(t.text_dim),
             );
@@ -1179,72 +1260,72 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 RichText::new(if informix {
                     l.t(
                         "An Informix user id and password. Empty: the credential stays as it is.",
-                        "Un identifiant et un mot de passe Informix. Vide : l'identifiant reste tel quel.",
+                        "Un identifiant et un mot de passe Informix. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if db2 {
                     l.t(
                         "A Db2 user id and password. Empty: the credential stays as it is.",
-                        "Un identifiant et un mot de passe Db2. Vide : l'identifiant reste tel quel.",
+                        "Un identifiant et un mot de passe Db2. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if hana {
                     l.t(
                         "An SAP HANA user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe SAP HANA. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe SAP HANA. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if exasol {
                     l.t(
                         "An Exasol user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe Exasol. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe Exasol. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if netezza {
                     l.t(
                         "An IBM Netezza user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe IBM Netezza. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe IBM Netezza. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if oracle {
                     l.t(
                         "An Oracle user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe Oracle. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe Oracle. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if hive {
                     l.t(
                         "A Spark, Impala or Hive LLAP user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe Spark, Impala ou Hive LLAP. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe Spark, Impala ou Hive LLAP. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if clickhouse {
                     l.t(
                         "A ClickHouse user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe ClickHouse. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe ClickHouse. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if starburst {
                     l.t(
                         "A Starburst user and password (or a user alone). Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe Starburst (ou un utilisateur seul). Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe Starburst (ou un utilisateur seul). Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if vertica {
                     l.t(
                         "A Vertica user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe Vertica. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe Vertica. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if datavirtuality {
                     l.t(
                         "A Data Virtuality user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe Data Virtuality. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe Data Virtuality. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if mariadb {
                     l.t(
                         "A MariaDB user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe MariaDB. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe MariaDB. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else if my {
                     l.t(
                         "A MySQL user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe MySQL. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe MySQL. Vide : les informations d'identification restent telles quelles.",
                     )
                 } else {
                     l.t(
                         "A PostgreSQL user and password. Empty: the credential stays as it is.",
-                        "Un utilisateur et un mot de passe PostgreSQL. Vide : l'identifiant reste tel quel.",
+                        "Un utilisateur et un mot de passe PostgreSQL. Vide : les informations d'identification restent telles quelles.",
                     )
                 })
                 .color(t.text_dim),
@@ -1261,6 +1342,9 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
         }
     }
     ui.add_space(6.0);
+    if first {
+        crate::text_box::focus_done(ui.ctx());
+    }
     ui.horizontal(|ui| {
         let lb = ui.add_sized(
             [110.0, 20.0],
@@ -1325,19 +1409,19 @@ fn storage_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
     let note = match e.storage_auth {
         StorageAuth::Anonymous => l.t(
             "Anonymous: requests carry no credential (public containers only; Azure Table Storage has no anonymous access).",
-            "Anonyme : les requêtes ne portent aucun identifiant (conteneurs publics seulement ; Azure Table Storage n'a pas d'accès anonyme).",
+            "Anonyme : les requêtes ne portent aucune information d'identification (conteneurs publics seulement ; Azure Table Storage n'a pas d'accès anonyme).",
         ),
         StorageAuth::Organizational => l.t(
             "A Microsoft Entra access token for Azure Storage, used as given until it expires. Empty: the credential stays as it is; Sign in… signs in and renews the token itself.",
-            "Un jeton d'accès Microsoft Entra pour Azure Storage, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel ; Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+            "Un jeton d'accès Microsoft Entra pour Azure Storage, utilisé tel quel jusqu'à son expiration. Vide : les informations d'identification restent telles quelles ; Se connecter… ouvre la session et renouvelle le jeton lui-même.",
         ),
         _ if r.credential.is_some() && e.storage_auth == held => l.t(
             "Empty: the credential stays as it is. The secret held is never shown.",
-            "Vide : l'identifiant reste tel quel. Le secret gardé n'est jamais affiché.",
+            "Vide : les informations d'identification restent telles quelles. Le secret gardé n'est jamais affiché.",
         ),
         _ => l.t(
             "Type it to change the credential; nothing changes while it is empty.",
-            "Saisissez-le pour changer l'identifiant ; rien ne change tant qu'il est vide.",
+            "Saisissez-le pour changer les informations d'identification ; rien ne change tant qu'il est vide.",
         ),
     };
     ui.label(RichText::new(note).color(t.text_dim));
@@ -1411,14 +1495,14 @@ fn opensearch_ui(ui: &mut Ui, e: &mut Edit, l: Lang, t: &Tokens, aws: bool) {
     let note = match e.search_auth {
         SearchAuth::Anonymous => l.t(
             "Anonymous: requests carry no credential.",
-            "Anonyme : les requêtes ne portent aucun identifiant.",
+            "Anonyme : les requêtes ne portent aucune information d'identification.",
         ),
         SearchAuth::Basic => {
             text_line(ui, l.t("User name", "Nom d'utilisateur"), &mut e.sql_user, 255);
             secret_line(ui, l.t("Password", "Mot de passe"), &mut e.sql_password);
             l.t(
                 "Sent over HTTPS only. Empty: the credential stays as it is.",
-                "Envoyé en HTTPS seulement. Vide : l'identifiant reste tel quel.",
+                "Envoyé en HTTPS seulement. Vide : les informations d'identification restent telles quelles.",
             )
         }
         SearchAuth::Aws => {
@@ -1426,7 +1510,7 @@ fn opensearch_ui(ui: &mut Ui, e: &mut Edit, l: Lang, t: &Tokens, aws: bool) {
             text_line(ui, l.t("Region", "Région"), &mut e.region, 64);
             l.t(
                 "Signs each request, over HTTPS only; the region empty: the one the host names. Empty key: the credential stays as it is.",
-                "Signe chaque requête, en HTTPS seulement ; région vide : celle que nomme l'hôte. Clé vide : l'identifiant reste tel quel.",
+                "Signe chaque requête, en HTTPS seulement ; région vide : celle que nomme l'hôte. Clé vide : les informations d'identification restent telles quelles.",
             )
         }
     };
@@ -1473,19 +1557,19 @@ fn cube_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             secret_line(ui, l.t("Password", "Mot de passe"), &mut e.sql_password);
             l.t(
                 "Sent over HTTPS only. Empty user name: the credential stays as it is. The password held is never shown.",
-                "Envoyés en HTTPS seulement. Nom d'utilisateur vide : l'identifiant reste tel quel. Le mot de passe gardé n'est jamais affiché.",
+                "Envoyés en HTTPS seulement. Nom d'utilisateur vide : les informations d'identification restent telles quelles. Le mot de passe gardé n'est jamais affiché.",
             )
         }
         CubeAuth::Token => {
             secret_line(ui, CubeAuth::Token.text(source, l), &mut e.token);
             l.t(
                 "Sent over HTTPS only. Empty: the credential stays as it is. The token held is never shown.",
-                "Envoyé en HTTPS seulement. Vide : l'identifiant reste tel quel. Le jeton gardé n'est jamais affiché.",
+                "Envoyé en HTTPS seulement. Vide : les informations d'identification restent telles quelles. Le jeton gardé n'est jamais affiché.",
             )
         }
         CubeAuth::Anonymous => l.t(
             "Anonymous: requests carry no credential.",
-            "Anonyme : les requêtes ne portent aucun identifiant.",
+            "Anonyme : les requêtes ne portent aucune information d'identification.",
         ),
     };
     ui.label(RichText::new(note).color(t.text_dim));
@@ -1522,6 +1606,7 @@ fn start_edit(app: &mut App, i: usize) {
             _ => CubeAuth::Basic,
         },
         privacy: LEVELS.into_iter().find(|lv| r.privacy.as_deref() == Some(*lv)),
+        focus: true,
         ..Edit::default()
     });
     d.sign_in = None;

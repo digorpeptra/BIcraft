@@ -317,3 +317,82 @@ fn a_point_is_written_as_its_page_shows() {
         "\"POINT(-122.127222 47.641944)\"",
     );
 }
+
+/// An empty text converts to null, not to an error (an empty cell of a CSV file typed as a number):
+/// by the functions, by a column's type change row by row and by blocks, and while a file loads. A
+/// blank space is still no number.
+#[test]
+fn an_empty_text_converts_to_null() {
+    for f in [
+        "Number.From",
+        "Number.FromText",
+        "Int64.From",
+        "Currency.From",
+        "Logical.From",
+        "Logical.FromText",
+        "Date.From",
+        "Date.FromText",
+        "DateTime.From",
+        "DateTime.FromText",
+        "DateTimeZone.From",
+        "DateTimeZone.FromText",
+        "Time.From",
+        "Time.FromText",
+        "Duration.From",
+        "Duration.FromText",
+    ] {
+        eq(&format!("{f}(\"\")"), "null");
+        fails(&format!("{f}(\" x\")"));
+    }
+    let dir = crate::tempdir::TempDir::new("empty-text");
+    std::fs::write(dir.join("a.csv"), "v,w\n1,a\n,b\n3,c\n").unwrap();
+    for by_rows in [false, true] {
+        let opts = SourceOptions {
+            file_roots: vec![dir.to_path_buf()],
+            strict_errors: true,
+            by_rows,
+            ..SourceOptions::default()
+        };
+        for t in [
+            "Int64.Type",
+            "Currency.Type",
+            "type number",
+            "Percentage.Type",
+            "Int32.Type",
+        ] {
+            let typed = format!(
+                "Table.TransformColumnTypes(Table.PromoteHeaders(Csv.Document(File.Contents(\"a.csv\"))), {{{{\"v\", {t}}}}})"
+            );
+            // the file's own path, then the evaluator's steps
+            for e in [typed.clone(), format!("Table.Skip({typed}, each false)")] {
+                let blank =
+                    with(&e, &opts).map(|v| v.iter().map(|c| *c == CellValue::Null).collect::<Vec<_>>());
+                assert_eq!(blank, Ok(vec![false, true, false]), "{e} by_rows: {by_rows}");
+            }
+            eq_in(&opts, &format!("List.Sum({typed}[v])"), "4");
+        }
+    }
+}
+
+/// A column that some of the nested tables lack is null in their rows, and a list's items keep the type
+/// the column's list type gives them.
+#[test]
+fn expanded_columns_may_be_missing_and_keep_their_items_type() {
+    let t = "#table({\"t\"}, {{#table({\"a\"}, {{1}})}, {#table({\"a\", \"b\"}, {{2, 3}})}})";
+    eq(
+        &format!("Table.ToRows(Table.ExpandTableColumn({t}, \"t\", {{\"a\", \"b\"}}))"),
+        "{{1, null}, {2, 3}}",
+    );
+    let join = "Table.NestedJoin(#table({\"k\"}, {{1}, {2}}), \"k\", #table({\"j\"}, {{1}}), \"j\", \"n\")";
+    eq(
+        &format!("Table.ToRows(Table.ExpandTableColumn({join}, \"n\", {{\"j\", \"b\"}}))"),
+        "{{1, 1, null}, {2, null, null}}",
+    );
+    let days = "Table.AddColumn(#table({\"k\"}, {{1}}), \"d\", each {#date(2024, 1, 1), null}, type {date})";
+    let t = load_m(
+        &format!("Table.ExpandListColumn({days}, \"d\")"),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(t.date_kind(1), Some(crate::DateKind::Date));
+}

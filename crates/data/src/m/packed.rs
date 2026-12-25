@@ -14,7 +14,7 @@ use crate::value::{self as cv, Coercion};
 use crate::{CellValue, Chunk, ChunkColumn, ColumnData, DataType, Error, TableData, Values};
 
 /// A column being filled.
-pub(super) struct Filled {
+pub(crate) struct Filled {
     column: Column,
     /// Its type; for one without a declared type, the type of the values so far (`None`: only
     /// blanks, counted in `blanks`).
@@ -74,6 +74,11 @@ impl Filled {
             return self.push(CellValue::Text(t.to_string()));
         }
         self.column.push_text(t);
+    }
+
+    /// The type of the values so far, `None` while all are blank.
+    pub(super) fn kind(&self) -> Option<DataType> {
+        self.kind
     }
 
     /// Adds blanks up to `rows` rows.
@@ -235,12 +240,16 @@ impl<'s> Parts<'s> {
             return Ok((columns(cols, &types)?, self.rows));
         }
         let mut cells: Vec<Vec<CellValue>> = cols.iter().map(|_| Vec::with_capacity(self.rows)).collect();
+        let mut errors = Vec::new();
         for part in self.held {
+            crate::tally(&mut errors, &part.errors);
             for (all, col) in cells.iter_mut().zip(part.cols) {
                 all.append(&mut col.into_cells());
             }
         }
-        Ok((table(cols, cells)?, self.rows))
+        let mut data = table(cols, cells)?;
+        data.set_errors(errors);
+        Ok((data, self.rows))
     }
 }
 

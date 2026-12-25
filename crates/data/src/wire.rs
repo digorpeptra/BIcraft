@@ -91,6 +91,7 @@ impl<S> Timed<S> {
     }
 
     fn check(&self) -> std::io::Result<()> {
+        bicraft_env::deadline::check()?;
         match self.deadline {
             Some(d) if Instant::now() >= d => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -101,10 +102,20 @@ impl<S> Timed<S> {
     }
 }
 
-impl<S: Read> Read for Timed<S> {
+impl Read for Timed<TcpStream> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.check()?;
-        self.inner.read(buf)
+        // a server that says nothing holds a command no longer than the command has
+        let own = self.inner.read_timeout()?;
+        match bicraft_env::deadline::left().filter(|left| own.is_none_or(|own| own > *left)) {
+            None => self.inner.read(buf),
+            left => {
+                self.inner.set_read_timeout(left)?;
+                let r = self.inner.read(buf);
+                self.inner.set_read_timeout(own)?;
+                r
+            }
+        }
     }
 }
 
@@ -119,22 +130,34 @@ impl<S: Write> Write for Timed<S> {
     }
 }
 
-/// A TCP connection to `host:port`, trying at most 16 of its addresses, each within `timeout`.
+/// A TCP connection to `host:port`, trying at most 16 of its addresses, each within `timeout` and all
+/// within the time a server gives the command.
 pub fn tcp(product: &str, host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| network(format!("{product}: cannot resolve `{host}` ({e})")))?
+        .map_err(|_| {
+            network(format!(
+                "{product}: no server named `{host}` is found on the network: check the name, the connection and the VPN{}",
+                bicraft_env::proxy::not_for(host)
+            ))
+        })?
         .take(16)
         .collect();
+    let addrs = crate::reach::open(host, &addrs).map_err(|why| network(format!("{product}: {why}")))?;
     let mut last = None;
     for a in &addrs {
-        match TcpStream::connect_timeout(a, timeout) {
+        bicraft_env::deadline::check().map_err(|e| network(format!("{product}: {e}")))?;
+        let left = bicraft_env::deadline::left().map_or(timeout, |left| left.min(timeout));
+        match TcpStream::connect_timeout(a, left) {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
     }
     Err(network(match last {
-        Some(e) => format!("{product}: cannot connect to {host}:{port} ({e})"),
+        Some(e) => format!(
+            "{product}: cannot connect to {host}:{port} ({e}){}",
+            bicraft_env::proxy::not_for(host)
+        ),
         None => format!("{product}: `{host}` has no address"),
     }))
 }

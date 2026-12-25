@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::{Builtin, arg, b, text};
+use crate::m::convert::CultureInfo;
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MINUTE};
 use crate::m::lib::table::make;
 use crate::m::value::{Bin, Column, Kind, LazyFile, MType, Res, Value, err, fatal, unsupported};
@@ -134,10 +135,7 @@ pub(crate) fn database_companion(interp: &mut Interp, path: &str) -> Res<Value> 
     }
     interp.held.push(budget);
     interp.tick(len / 64)?;
-    Ok(Value::Binary(Rc::new(Bin::file(LazyFile {
-        path: full,
-        max: bytes,
-    }))))
+    Ok(Value::Binary(Rc::new(Bin::file(LazyFile::new(full, bytes)))))
 }
 
 /// The file at `full` (shown as `path` in errors), read when its bytes are used.
@@ -152,10 +150,10 @@ fn lazy_contents(interp: &mut Interp, path: &str, full: PathBuf) -> Res<Value> {
     interp.tick(meta.len() / 64)?;
     // read when its bytes are used, under the byte cap; a reader that streams the file (the
     // first rows of a CSV file, a Parquet file) reads only what it keeps (`Bin::file_path`)
-    Ok(Value::Binary(Rc::new(Bin::file(LazyFile {
-        path: full,
-        max: interp.limits.max_bytes,
-    }))))
+    Ok(Value::Binary(Rc::new(Bin::file(LazyFile::new(
+        full,
+        interp.limits.max_bytes,
+    )))))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,20 +226,19 @@ fn entries(interp: &mut Interp, roots: &[PathBuf], dir: &Path, shown: &Path) -> 
     Ok(out)
 }
 
-/// A file time as an M `datetime` in local time, as Desktop shows it: the UTC time plus
-/// `offset_min`, the caller's local offset (`SourceOptions::clock_local_offset_minutes`, 0 when
-/// it gives none).
-fn file_time(t: std::io::Result<std::time::SystemTime>, offset_min: i32) -> Value {
+/// A file time as an M `datetime` in local time, as Desktop shows it: the UTC time plus the
+/// caller's local offset at that time (`SourceOptions::local_zone`; UTC when it gives none). Part of the
+/// options a caller compares, not a clock reading.
+fn file_time(t: std::io::Result<std::time::SystemTime>, c: &CultureInfo) -> Value {
     let Ok(t) = t else { return Value::Null };
     let ticks = match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_nanos() / 100).ok(),
         Err(e) => i64::try_from(e.duration().as_nanos() / 100).ok().map(|t| -t),
     };
     let local = |t: i64| {
-        UNIX_EPOCH_DAYS
-            .checked_mul(TICKS_PER_DAY)?
-            .checked_add(t)?
-            .checked_add(i64::from(offset_min).checked_mul(TICKS_PER_MINUTE)?)
+        let utc = UNIX_EPOCH_DAYS.checked_mul(TICKS_PER_DAY)?.checked_add(t)?;
+        let offset = c.offset_at(utc).unwrap_or(0);
+        utc.checked_add(i64::from(offset).checked_mul(TICKS_PER_MINUTE)?)
     };
     match ticks.and_then(local) {
         Some(t) => Value::DateTime(t),
@@ -331,7 +328,7 @@ fn flags(e: &Entry) -> [bool; 14] {
     ]
 }
 
-fn attributes(e: &Entry, offset_min: i32) -> Value {
+fn attributes(e: &Entry, c: &CultureInfo) -> Value {
     let ext = extension(&e.name, e.is_dir);
     let (ctype, kind) = content_kind(&ext, e.is_dir);
     let f = flags(e);
@@ -365,7 +362,7 @@ fn attributes(e: &Entry, offset_min: i32) -> Value {
         fields.push((n, Value::Logical(v)));
     }
     // As Desktop 2.158 lists them; the change time is read as the modification time.
-    fields.push(("ChangeTime", file_time(e.meta.modified(), offset_min)));
+    fields.push(("ChangeTime", file_time(e.meta.modified(), c)));
     fields.push(("SymbolicLink", Value::Logical(e.link)));
     fields.push(("MountPoint", Value::Logical(false)));
     Value::record(fields)
@@ -407,24 +404,24 @@ fn folder_path(dir: &Path) -> String {
 }
 
 fn row(interp: &Interp, e: &Entry, content: Value, parent: &Path) -> Vec<Value> {
-    let off = interp.file_time_offset_minutes().unwrap_or(0);
+    let c = &interp.culture;
     vec![
         content,
         Value::text(e.name.as_str()),
         Value::text(extension(&e.name, e.is_dir)),
-        file_time(e.meta.accessed(), off),
-        file_time(e.meta.modified(), off),
-        file_time(e.meta.created(), off),
-        attributes(e, off),
+        file_time(e.meta.accessed(), c),
+        file_time(e.meta.modified(), c),
+        file_time(e.meta.created(), c),
+        attributes(e, c),
         Value::text(folder_path(parent)),
     ]
 }
 
 fn lazy(interp: &Interp, e: &Entry) -> Value {
-    Value::Binary(Rc::new(Bin::file(LazyFile {
-        path: e.resolved.clone(),
-        max: interp.limits.max_bytes,
-    })))
+    Value::Binary(Rc::new(Bin::file(LazyFile::new(
+        e.resolved.clone(),
+        interp.limits.max_bytes,
+    ))))
 }
 
 /// The folder a `Folder.*` call lists: resolved inside the roots, and a folder.
@@ -631,7 +628,7 @@ pub(crate) fn external_error(name: &str, what: &str) -> crate::Error {
         ));
     }
     crate::Error::ExternalSource(format!(
-        "`{name}` reads {what}; bicraft never connects to external sources (the query is kept as \
-         written)"
+        "`{name}` reads {what}; BIcraft connects to a source only when the refresh allows its connector \
+         (allow_connectors of model.refresh), and not every source has one (the query is kept as written)"
     ))
 }

@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteValue, Source,
+    RemoteType, RemoteValue, Source,
 };
 use rustls::ClientConfig;
 
@@ -427,6 +427,28 @@ fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
     }
 }
 
+/// Types the columns of an answer named by `logical` so: their places.
+fn as_logical(columns: &mut [RemoteColumn], logical: &[String]) -> Vec<usize> {
+    let mut at = Vec::new();
+    for (i, c) in columns.iter_mut().enumerate() {
+        if c.ty == RemoteType::Int16 && logical.contains(&c.name) {
+            c.ty = RemoteType::Logical;
+            at.push(i);
+        }
+    }
+    at
+}
+
+fn read_logical(row: &mut [RemoteValue], at: &[usize]) {
+    for i in at {
+        if let Some(v) = row.get_mut(*i)
+            && let RemoteValue::Int(n) = v
+        {
+            *v = RemoteValue::Logical(*n != 0);
+        }
+    }
+}
+
 impl Db2Source {
     /// The product named in messages.
     fn label(&self) -> &'static str {
@@ -530,15 +552,70 @@ impl Db2Source {
             return Ok(c.clone());
         }
         let described = self.connect()?.describe(&sql::columns(name));
-        let cols: Vec<RemoteColumn> = match described {
+        let mut cols: Vec<RemoteColumn> = match described {
             Ok(d) => d.iter().map(types::column).collect(),
             Err(e) => {
                 self.conn = None;
                 return Err(self.relabel(e));
             }
         };
+        self.say_booleans(name, &mut cols)?;
         self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
+    }
+
+    /// Db2 for Linux, UNIX and Windows describes and sends a `BOOLEAN` column as a `SMALLINT` to a client
+    /// of this level (observed on 11.5.8): its catalog tells which of the table's columns are.
+    fn say_booleans(&mut self, name: &str, cols: &mut [RemoteColumn]) -> Result<(), ConnectError> {
+        let small = |c: &RemoteColumn| c.ty == RemoteType::Int16;
+        if self.flavor != Flavor::Db2
+            || !cols.iter().any(small)
+            || !self.connect()?.product.starts_with("SQL")
+        {
+            return Ok(());
+        }
+        let Some(o) = self
+            .objects()?
+            .iter()
+            .find(|o| sql::path(&[&o.schema, &o.item]) == name)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let text = sql::booleans(&o.schema, &o.item)
+            .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+        // (a user may not read the catalog: the column stays a number)
+        let Ok(listed) = self.run(&text, MAX_LISTING) else {
+            return Ok(());
+        };
+        let booleans: Vec<String> = listed.rows.iter().filter_map(|r| text_at(r, 0)).collect();
+        for c in cols.iter_mut().filter(|c| small(c) && booleans.contains(&c.name)) {
+            c.ty = RemoteType::Logical;
+        }
+        Ok(())
+    }
+
+    /// The columns of the answer to `q` that are `BOOLEAN`s sent as numbers ([`Db2Source::say_booleans`]).
+    fn sent_as_numbers(&mut self, q: &RemoteQuery) -> Result<Vec<String>, ConnectError> {
+        let logical = |c: &RemoteColumn| c.ty == RemoteType::Logical;
+        if q.table.is_empty() {
+            return Ok(Vec::new());
+        }
+        let name = self.table(&q.table)?;
+        let mut out: Vec<String> = (self.table_columns(&name)?.into_iter())
+            .filter(logical)
+            .map(|c| c.name)
+            .collect();
+        for j in &q.joins {
+            let name = self.table(&j.table)?;
+            let theirs = self.table_columns(&name)?;
+            let of = |c: &str| theirs.iter().any(|x| x.name == c && logical(x));
+            out.extend(j.columns.iter().filter(|(c, _)| of(c)).map(|(_, n)| n.clone()));
+        }
+        if let Some(g) = &q.group {
+            out.retain(|c| g.keys.contains(c));
+        }
+        Ok(out)
     }
 
     /// The statement that reads `q`'s rows: the native query, or the folded one.
@@ -610,9 +687,14 @@ impl Source for Db2Source {
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let text = self.statement(q)?;
-        self.run(&text, max_rows).map(|r| RemoteRows {
-            columns: r.columns,
-            rows: r.rows,
+        let logical = self.sent_as_numbers(q)?;
+        self.run(&text, max_rows).map(|mut r| {
+            let at = as_logical(&mut r.columns, &logical);
+            r.rows.iter_mut().for_each(|row| read_logical(row, &at));
+            RemoteRows {
+                columns: r.columns,
+                rows: r.rows,
+            }
         })
     }
 
@@ -623,10 +705,25 @@ impl Source for Db2Source {
         chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
     ) -> Result<(), ConnectError> {
         let text = self.statement(q)?;
+        let logical = self.sent_as_numbers(q)?;
         let mut chunks = Chunks::new(chunk);
-        let r = self
-            .connect()?
-            .query_each(&text, max_rows, &mut |cols, row| chunks.row(cols, row));
+        let mut said: Option<(Vec<RemoteColumn>, Vec<usize>)> = None;
+        let r = self.connect()?.query_each(&text, max_rows, &mut |cols, mut row| {
+            if logical.is_empty() {
+                return chunks.row(cols, row);
+            }
+            let (cols, at) = said.get_or_insert_with(|| {
+                let mut cols = cols.to_vec();
+                let at = as_logical(&mut cols, &logical);
+                (cols, at)
+            });
+            read_logical(&mut row, at);
+            chunks.row(cols, row)
+        });
+        let r = r.map(|mut cols| {
+            as_logical(&mut cols, &logical);
+            cols
+        });
         if r.is_err() || chunks.failed() {
             // stopped in the middle of an answer: the connection is not reused
             self.conn = None;

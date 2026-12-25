@@ -35,6 +35,7 @@
 //!   [`MAX_APPLIED`]): a colour one of them gave is BIcraft's own and may be replaced; any other is
 //!   the author's (`value_styles_apply.rs`).
 
+use bicraft_daxlang::text_literal;
 use bicraft_model::{Column, DataType};
 use serde_json::{Map, Value, json};
 
@@ -895,13 +896,9 @@ pub(crate) fn uses(set: &RuleSet, attr: Attr) -> bool {
 // The generated measure (DAX)
 // ---------------------------------------------------------------------------------------------
 
-fn dax_text(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 fn dax_scalar(s: &Scalar) -> String {
     match s {
-        Scalar::Text(t) => dax_text(t),
+        Scalar::Text(t) => text_literal(t),
         Scalar::Num(n) => {
             let j = crate::visual_props::num_json(*n);
             j.to_string()
@@ -945,16 +942,16 @@ fn dax_cond(c: &Cond) -> String {
         Cond::StartsWith { text, ignore_case } => {
             let n = text.chars().count();
             if *ignore_case {
-                format!("LEFT(__v, {n}) = {}", dax_text(text))
+                format!("LEFT(__v, {n}) = {}", text_literal(text))
             } else {
-                format!("EXACT(LEFT(__v, {n}), {})", dax_text(text))
+                format!("EXACT(LEFT(__v, {n}), {})", text_literal(text))
             }
         }
         Cond::Contains { text, ignore_case } => {
             if *ignore_case {
-                format!("CONTAINSSTRINGEXACT(UPPER(__v), UPPER({}))", dax_text(text))
+                format!("CONTAINSSTRINGEXACT(UPPER(__v), UPPER({}))", text_literal(text))
             } else {
-                format!("CONTAINSSTRINGEXACT(__v, {})", dax_text(text))
+                format!("CONTAINSSTRINGEXACT(__v, {})", text_literal(text))
             }
         }
         Cond::Range { low, high } => {
@@ -982,7 +979,7 @@ pub(crate) fn measure_dax(
     let col = format!("'{}'[{}]", table.replace('\'', "''"), column.replace(']', "]]"));
     let color = |s: &Map<String, Value>| {
         attr.text(s, resolve)
-            .map_or_else(|| "BLANK()".to_string(), |h| dax_text(&h))
+            .map_or_else(|| "BLANK()".to_string(), |h| text_literal(&h))
     };
     let mut arms = Vec::new();
     for r in &set.rules {

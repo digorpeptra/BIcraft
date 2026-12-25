@@ -113,11 +113,13 @@ pub fn check_package(pkg: &Package) -> Vec<String> {
         // No minimum `Version` for PBIR: Desktop 2.158 opens a PBIR package marked 1.28 (oracle
         // case v07, packaging-verification.md PK-VER-PBIR). The writers still emit 1.32, as Desktop.
         for p in &pbir {
+            // the documents Desktop reads; another file is kept as it is
+            if !p.name.to_ascii_lowercase().ends_with(".json") {
+                continue;
+            }
             if let Err(e) = utf8_no_bom(&p.data) {
                 out.push(format!("`{}`: {e}", p.name));
-            } else if p.name.to_ascii_lowercase().ends_with(".json")
-                && serde_json::from_slice::<Value>(&p.data).is_err()
-            {
+            } else if serde_json::from_slice::<Value>(&p.data).is_err() {
                 out.push(format!("`{}`: invalid JSON", p.name));
             }
         }

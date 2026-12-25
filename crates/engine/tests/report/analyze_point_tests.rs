@@ -768,7 +768,7 @@ fn day_after(n: u32) -> (u32, u32, u32) {
 /// days with error bars, with anomalies and with a forecast by legend, `visual.analyze` and the
 /// key influencers estimate.
 #[test]
-#[ignore = "measure: cargo test -p bicraft-engine --test report a_million_rows -- --ignored --nocapture"]
+#[ignore = "measure: cargo test -p bicraft-engine-tests --test report a_million_rows -- --ignored --nocapture"]
 fn a_million_rows_are_analyzed_in_seconds() {
     let mut s = Session::new();
     let mut csv = String::from("Id,Day,Region,Channel,Age,Amount\n");

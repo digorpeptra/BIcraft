@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bicraft_scan::pool;
 
@@ -54,23 +55,37 @@ const LARGE_QUARTERS: usize = 3;
 /// The flags that stop an evaluation: raised by another thread, read where the evaluation checks
 /// its time budget. Clones share the flags.
 #[derive(Clone, Default)]
-pub struct Cancel(Vec<Arc<AtomicBool>>);
+pub struct Cancel {
+    flags: Vec<Arc<AtomicBool>>,
+    /// When the time a server gives the command is over.
+    until: Option<Instant>,
+}
 
 impl Cancel {
-    /// Stopped when any of `flags` is raised.
+    /// Stopped when any of `flags` is raised, or when the time of this thread's work is over.
     pub fn new(flags: Vec<Arc<AtomicBool>>) -> Self {
-        Self(flags)
+        Self {
+            flags,
+            until: bicraft_env::deadline::until(),
+        }
     }
 
-    /// Whether a flag is raised.
+    /// Whether a flag is raised or the time is over.
     pub fn is_raised(&self) -> bool {
-        self.0.iter().any(|f| f.load(Ordering::Relaxed))
+        self.flags.iter().any(|f| f.load(Ordering::Relaxed))
+            || self.until.is_some_and(|at| Instant::now() >= at)
     }
 }
 
 impl PartialEq for Cancel {
     fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+        self.until == other.until
+            && self.flags.len() == other.flags.len()
+            && self
+                .flags
+                .iter()
+                .zip(&other.flags)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 
@@ -450,7 +465,7 @@ fn context(opts: &crate::SourceOptions) -> String {
     // the time budget changes no value
     limits.max_millis = 0;
     format!(
-        "bicraft-steps/2 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "bicraft-steps/2 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         opts.culture,
         opts.file_roots,
         opts.shared,
@@ -458,6 +473,7 @@ fn context(opts: &crate::SourceOptions) -> String {
         opts.privacy,
         opts.stored_text,
         opts.clock_local_offset_minutes,
+        opts.local_zone,
         limits,
     )
 }
@@ -559,6 +575,7 @@ fn keep_table(t: &Table, max: usize, compacted: &mut Compacted) -> Option<KeptPa
     }
     let mut odds = Vec::with_capacity(t.columns.len());
     let mut flats = Vec::with_capacity(t.columns.len());
+    t.rows.read_whole();
     for c in t.rows.cols(t.columns.len())?.iter() {
         let c = c.cells()?;
         let mut odd = Vec::with_capacity(c.odd().len());

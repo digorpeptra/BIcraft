@@ -540,3 +540,246 @@ fn parse_json_reads_each_text_as_a_value() {
     assert_eq!(column(&p, "J")[1], json!("[1, 2]"));
     assert_eq!(column(&p, "JSON"), [json!("[Record]"), json!("[List]")]);
 }
+
+/// Add column › Standard with several columns picked: each operation between the row's values in
+/// the columns' order, a blank where one is.
+#[test]
+fn standard_over_several_columns_adds_a_column() {
+    let mut s = session();
+    let m = "#table(type table [A = number, B = number, C = number], {{7, 2, 10}, {9, null, 1}})";
+    let add = |s: &mut Session, op: &str, columns: Value| {
+        s.execute(
+            "query.apply_step",
+            &json!({"expression": m, "step": {"kind": "column_arithmetic", "op": op, "columns": columns}}),
+        )
+    };
+    for (op, name, want) in [
+        ("add", "Addition", 9.0),
+        ("subtract", "Subtraction", 5.0),
+        ("multiply", "Multiplication", 14.0),
+        ("divide", "Division", 3.5),
+        ("integer_divide", "Integer-Division", 3.0),
+        ("modulo", "Modulo", 1.0),
+        ("percentage", "Percentage", 0.14),
+        ("percent_of", "Percent Of", 350.0),
+    ] {
+        let v = add(&mut s, op, json!(["A", "B"])).unwrap();
+        let p = run(&mut s, "query.preview", json!({"expression": v["expression"]}));
+        let got = column(&p, name);
+        assert!((got[0].as_f64().unwrap() - want).abs() < 1e-9, "{op}: {got:?}");
+        assert_eq!(got[1], Value::Null, "{op}");
+        // the gear opens it as the custom column it is
+        let settings = &v["steps"][1]["settings"];
+        assert_eq!(
+            (&settings["kind"], &settings["name"]),
+            (&json!("add_column"), &json!(name))
+        );
+    }
+    let v = add(&mut s, "add", json!(["C", "A", "B"])).unwrap();
+    let p = run(&mut s, "query.preview", json!({"expression": v["expression"]}));
+    assert_eq!(column(&p, "Addition")[0], json!(19));
+    for (op, columns) in [
+        ("divide", json!(["A", "B", "C"])),
+        ("add", json!(["A"])),
+        ("power", json!(["A", "B"])),
+    ] {
+        assert!(add(&mut s, op, columns).is_err(), "{op}");
+    }
+}
+
+/// Invoke custom function: the functions among the queries with their parameters, and a column
+/// calling one for each row with columns and values, read back by the settings gear.
+#[test]
+fn a_custom_function_is_invoked_as_a_column() {
+    let mut s = session();
+    for (name, m) in [
+        (
+            "Label it",
+            "let\n    Source = (product as text, qty as nullable number, optional unit) => product & \" x\" & Text.From(qty) & (unit ?? \"\")\nin\n    Source",
+        ),
+        ("Two", "2"),
+    ] {
+        run(&mut s, "expression.add", json!({"name": name, "expression": m}));
+    }
+    let v = run(
+        &mut s,
+        "query.functions",
+        json!({"queries": [{"name": "Broken", "expression": "let in"}, {"name": "Draft", "expression": "() => 1"}]}),
+    );
+    assert_eq!(
+        v["functions"],
+        json!([
+            {"name": "Draft", "parameters": []},
+            {"name": "Label it", "parameters": [
+                {"name": "product", "type": "text", "nullable": false, "optional": false},
+                {"name": "qty", "type": "number", "nullable": true, "optional": false},
+                {"name": "unit", "type": "any", "nullable": true, "optional": true}]}
+        ])
+    );
+    let step = json!({"kind": "invoke_function", "function": "Label it", "name": "Label",
+        "arguments": [{"column": "Product"}, {"column": "Qty"}, {"value": " pcs"}]});
+    let (v, p) = step_preview(&mut s, step.clone());
+    assert_eq!(v["step"], "Invoked Custom Function");
+    assert_eq!(
+        column(&p, "Label")[..2],
+        [json!("Bike x2 pcs"), json!("Car x1 pcs")]
+    );
+    assert_eq!(v["steps"].as_array().unwrap().last().unwrap()["settings"], step);
+    for bad in [
+        json!({"kind": "invoke_function", "function": "", "arguments": []}),
+        json!({"kind": "invoke_function", "function": "F", "arguments": [{"column": "A", "value": 1}]}),
+        json!({"kind": "invoke_function", "function": "F", "arguments": "A"}),
+    ] {
+        assert!(
+            s.execute("query.apply_step", &json!({"name": "Sales", "step": bad}))
+                .is_err(),
+            "{bad}"
+        );
+    }
+    // a function of the library is a formula, not a query to invoke
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "add_column", "name": "X", "formula": "Text.Remove([City], \"a\")"}}),
+    );
+    assert_eq!(
+        v["steps"].as_array().unwrap().last().unwrap()["settings"]["kind"],
+        "add_column"
+    );
+}
+
+#[test]
+fn a_list_a_count_and_operations_between_columns_preview() {
+    let mut s = session();
+    let value = |s: &mut Session, step: Value| {
+        let v = run(s, "query.apply_step", json!({"name": "Sales", "step": step}));
+        let p = json!({"expression": v["expression"], "limit": 2, "scalar": true});
+        (v, run(s, "query.preview", p))
+    };
+    let (_, p) = value(&mut s, json!({"kind": "count_rows"}));
+    assert_eq!(p["rows"], json!([[3]]));
+    // a list previews as a column of its first values, not as one `[List]`
+    let (v, p) = value(&mut s, json!({"kind": "to_list", "column": "City"}));
+    assert_eq!(v["step"], "City");
+    assert_eq!(p["rows"], json!([["Paris"], ["Lyon"]]), "{p}");
+    assert_eq!(p["truncated"], true);
+    let (_, p) = step_preview(
+        &mut s,
+        json!({"kind": "calculate", "op": "multiply", "columns": ["Qty", "Qty"], "name": "Square"}),
+    );
+    assert_eq!(column(&p, "Square"), [json!(4), json!(1), json!(81)]);
+    for bad in [
+        json!({"kind": "to_list"}),
+        json!({"kind": "split_length", "column": "City", "length": 0}),
+        json!({"kind": "split_length", "column": "City", "length": 1, "parts": 100000}),
+        json!({"kind": "calculate", "op": "power", "columns": ["Qty", "Qty"]}),
+        json!({"kind": "calculate", "op": "divide", "columns": ["Qty"]}),
+        json!({"kind": "invoke_function", "function": ""}),
+        json!({"kind": "invoke_function", "function": "F", "args": [{"column": "Qty", "value": 1}]}),
+        json!({"kind": "invoke_function", "function": "F", "args": [{}]}),
+    ] {
+        let p = json!({"name": "Sales", "step": bad});
+        assert!(s.execute("query.apply_step", &p).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn an_invoked_function_query_reads_the_rows_columns() {
+    let mut s = session();
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Label of", "expression": "(city as text, optional mark) => city & \"/\" & mark"}),
+    );
+    let list = run(&mut s, "query.list", json!({}));
+    let of = |n: &str| {
+        let q = list["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["name"] == n);
+        q.unwrap()["function_parameters"].clone()
+    };
+    assert_eq!(
+        of("Label of"),
+        json!([{"name": "city", "type": "text"}, {"name": "mark", "type": "any"}])
+    );
+    assert_eq!(of("Sales"), Value::Null);
+    let (v, p) = step_preview(
+        &mut s,
+        json!({"kind": "invoke_function", "function": "Label of", "name": "Label",
+            "args": [{"column": "City"}, {"value": "x"}]}),
+    );
+    assert_eq!(v["step"], "Invoked Custom Function");
+    assert_eq!(column(&p, "Label")[1], json!("Lyon/x"));
+}
+
+#[test]
+fn types_are_detected_from_the_values_of_the_columns_asked() {
+    let mut s = session();
+    let m = "let Source = #table({\"N\", \"X\", \"D\", \"T\", \"In\"}, {{\"1\", \"1.5\", \"2024-01-31\", \"a\", [a = 1]}, {\"2\", \"3\", \"2024-02-01\", \"4\", null}}), Next = Table.RemoveColumns(Source, {\"N\"}) in Next";
+    let v = run(
+        &mut s,
+        "query.detect_types",
+        json!({"expression": m, "step": "Source"}),
+    );
+    assert_eq!(
+        v["columns"],
+        json!([{"column": "N", "type": "whole"}, {"column": "X", "type": "decimal"},
+            {"column": "D", "type": "date"}, {"column": "T", "type": "text"}]),
+        "{v}"
+    );
+    // a column of records has no type to give
+    assert_eq!(v["left_out"], json!(["In"]));
+    // the step it answers is one query.apply_step takes
+    let e = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": m, "after": "Source", "step": v["change_type"]}),
+    );
+    let p = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": e["expression"], "step": e["step"]}),
+    );
+    assert_eq!(p["columns"][0]["data_type"], "int64", "{p}");
+    let one = run(
+        &mut s,
+        "query.detect_types",
+        json!({"expression": m, "columns": ["X"]}),
+    );
+    assert_eq!(one["columns"], json!([{"column": "X", "type": "decimal"}]));
+    for bad in [
+        json!({"expression": m, "columns": ["N"]}),
+        json!({"expression": "1"}),
+        json!({"expression": m, "columns": []}),
+    ] {
+        assert!(s.execute("query.detect_types", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_column_becomes_a_new_query_named_after_it() {
+    let mut s = session();
+    let p = json!({"kind": "column", "of": "Sales", "column": "City", "step": "Source"});
+    let v = run(&mut s, "query.new", p);
+    assert_eq!(v["name"], "City");
+    let m = v["expression"].as_str().unwrap();
+    // the steps up to the one shown only
+    assert!(!m.contains("Kept"), "{m}");
+    let p = run(&mut s, "query.preview", json!({"expression": m, "scalar": true}));
+    assert_eq!(p["rows"], json!([["Paris"], ["Lyon"], ["Paris"]]));
+    let v = run(
+        &mut s,
+        "query.new",
+        json!({"kind": "column", "of": "Sales", "column": "City", "names": ["Sales", "city"]}),
+    );
+    assert_eq!(v["name"], "City (2)");
+    for bad in [
+        json!({"kind": "column", "of": "Sales"}),
+        json!({"kind": "column", "of": "Sales", "column": "City", "step": "Nope"}),
+        json!({"kind": "duplicate", "of": "Sales", "column": "City"}),
+    ] {
+        assert!(s.execute("query.new", &bad).is_err(), "{bad}");
+    }
+}

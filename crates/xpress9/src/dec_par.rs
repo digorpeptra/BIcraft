@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::Error;
 use crate::dec_fast::{
-    BlockRef, History, Job, Pending, Plan, Scratch, Source, Unit, decode_job, plan, replay,
+    BlockRef, History, Job, Pending, Plan, PlanState, Scratch, Source, Unit, decode_job, plan, plan_from,
+    replay,
 };
 
 /// Most threads a decode uses (0 = automatic picks `min(available parallelism, this)`).
@@ -320,6 +321,23 @@ pub(crate) fn verify(
     } else {
         Some(true)
     }
+}
+
+/// Whether `payload`, the blocks of one chunk numbered from 0, decodes to the bytes of `data` from
+/// `history` on when it follows those before.
+pub(crate) fn verify_after(payload: &[u8], data: &[u8], history: usize, max_window_log2: u32) -> bool {
+    let decoded = || {
+        let size = data.len().checked_sub(history)?;
+        let (plan, _) = plan_from(&[(0, payload, size)], max_window_log2, PlanState::after(history))?;
+        let (mut buffer, mut scratch) = (Vec::new(), Scratch::new());
+        for job in &plan.jobs(usize::MAX) {
+            if !verify_job(&plan, job, data, &mut buffer, &mut scratch)? {
+                return None;
+            }
+        }
+        Some(())
+    };
+    decoded().is_some()
 }
 
 /// Decodes one job with `expected` as its history and compares it with `expected`.

@@ -137,16 +137,17 @@ impl Exchange {
             })?),
         };
         let https = self.url.to_ascii_lowercase().starts_with("https://");
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .https_only(https)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_connect(Some(self.connect_timeout))
-            .timeout_global(Some(self.request_timeout))
-            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = bicraft_data::reach::http_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .https_only(https)
+                .max_redirects(0)
+                .proxy(None)
+                .timeout_connect(Some(self.connect_timeout))
+                .timeout_global(Some(self.request_timeout))
+                .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+                .build(),
+        );
         let started = Instant::now();
         let secrets = [entra.text()];
         let failed = |e: ureq::Error| {

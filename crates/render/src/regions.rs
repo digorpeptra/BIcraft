@@ -452,6 +452,23 @@ mod tests {
 
     /// Every country's own code leads to it, and no name of one country is a code of another.
     #[test]
+    fn a_region_that_groups_others_has_its_japanese_and_chinese_names() {
+        let r = regions();
+        for (key, iso) in [
+            ("ブルターニュ地域圏", "FR-BRE"),
+            ("ブルターニュ", "FR-BRE"),
+            ("托斯卡纳", "IT-52"),
+            ("スコットランド", "GB-SCT"),
+        ] {
+            assert_eq!(one(r, key).iso, iso, "{key}");
+        }
+        for x in r.regions.iter().filter(|x| x.level == 1) {
+            let cjk = |n: &&String| n.chars().any(|c| c > '\u{3000}');
+            assert!(x.names.iter().filter(cjk).count() > 1, "{}", x.iso);
+        }
+    }
+
+    #[test]
     fn a_country_is_found_by_its_code() {
         let r = regions();
         for (i, n) in r.nations.iter().enumerate().filter(|(_, n)| !n.iso3.is_empty()) {

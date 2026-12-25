@@ -446,3 +446,90 @@ fn every_table_says_what_to_put_in_it() {
         }
     }
 }
+
+/// The tables of facts of each template: emptied, the template has its lists and no data.
+const FACTS: [(&str, &[&str]); 14] = [
+    ("care", &["Visit", "Bed day", "Discharge"]),
+    ("cash-flow", &["Invoice", "Cash flow"]),
+    ("charity", &["Gift", "Grant", "Other income"]),
+    ("energy", &["Daily", "Weather"]),
+    ("finance-pnl", &["Actuals", "Budget"]),
+    ("marketing-campaigns", &["Performance", "Lead cohort"]),
+    ("people-analytics", &["Employee", "Engagement"]),
+    ("plant", &["Production", "Downtime"]),
+    ("project-portfolio", &["Cost", "Milestone", "Risk", "Project"]),
+    ("retail", &["Sales"]),
+    ("saas-metrics", &["MRR snapshot", "MRR movement"]),
+    ("sales-pipeline", &["Opportunity", "Quota"]),
+    ("supply-chain", &["Stock", "Weekly", "PO line"]),
+    ("support", &["Ticket"]),
+];
+
+/// The texts of both pages of template `id` once its tables of facts are empty.
+fn texts_without_data(id: &str, lang: &str, facts: &[&str]) -> Vec<String> {
+    let mut s = new(id, lang, DAYS[0]);
+    let batch = std::path::Path::new(crate::ENGINE).join(format!("../templates/templates/{id}/{lang}.json"));
+    let batch: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(batch).unwrap()).unwrap();
+    let mut emptied = 0;
+    for c in &batch {
+        let name = c["params"]["name"].as_str().unwrap_or_default();
+        if c["command"] == "table.enter_data" && facts.contains(&name) {
+            let columns = &c["params"]["columns"];
+            run(
+                &mut s,
+                "table.enter_data",
+                json!({"name": name, "columns": columns, "rows": [], "replace": true}),
+            );
+            emptied += 1;
+        }
+    }
+    assert_eq!(emptied, facts.len(), "{id}: its tables of facts");
+    let mut page = |page: usize| -> Vec<String> {
+        let r = run(
+            &mut s,
+            "report.render",
+            json!({"page": page, "system_fonts": false, "text_dump": true, "as_of": DAYS[0]}),
+        );
+        let texts = r["pages"][0]["texts"].as_array().unwrap();
+        texts
+            .iter()
+            .map(|t| t["t"].as_str().unwrap().to_string())
+            .collect()
+    };
+    [page(0), page(1)].concat()
+}
+
+/// A template whose tables hold no row yet (its reader is about to fill them) gives no verdict:
+/// no rise or fall, no goal missed, no comparison with a year before the data.
+#[test]
+fn without_data_no_page_gives_a_verdict() {
+    let check = |id: &str, lang: &str, facts: &[&str]| -> Vec<String> {
+        let texts = texts_without_data(id, lang, facts);
+        // a fall or a missed goal, a year before year 0, all of nothing (an axis' ticks have no decimals)
+        let verdicts = ["▼", "ACT", "AGIR", "-1", "100.0%", "100,0 %"];
+        texts
+            .iter()
+            .filter(|t| {
+                let word = t.trim_matches([' ', ',', '.', ';', '(', ')']);
+                verdicts.contains(&word) || word.starts_with("−100") || word.starts_with("-100")
+            })
+            .map(|t| format!("{id} {lang}: `{t}`"))
+            .collect()
+    };
+    let errors: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = ["en", "fr"]
+            .into_iter()
+            .map(|lang| {
+                let check = &check;
+                scope.spawn(move || {
+                    FACTS
+                        .iter()
+                        .flat_map(|(id, facts)| check(id, lang, facts))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(errors.is_empty(), "{errors:#?}");
+}

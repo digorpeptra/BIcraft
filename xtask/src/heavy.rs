@@ -22,12 +22,32 @@ pub struct Heavy {
 }
 
 /// Tests the gate leaves out (run by `cargo xtask heavy`).
-pub const HEAVY: &[Heavy] = &[Heavy {
-    package: "bicraft-ui",
-    test: "tests::speed_ui_tests::a_million_row_report_stays_responsive",
-    why: "the UI speed scenarios over a 1,000,000-row report (docs/ui-perf.md)",
-    covered_by: "tests::speed_ui_tests::a_large_report_stays_responsive (100,000 rows)",
-}];
+pub const HEAVY: &[Heavy] = &[
+    Heavy {
+        package: "bicraft-ui",
+        test: "tests::speed_ui_tests::a_million_row_report_stays_responsive",
+        why: "the UI speed scenarios over a 1,000,000-row report (docs/ui-perf.md)",
+        covered_by: "tests::speed_ui_tests::a_large_report_stays_responsive (100,000 rows)",
+    },
+    Heavy {
+        package: "bicraft-ui",
+        test: "tests::every_surface_ui_tests::every_surface_in_every_language_and_theme_in_the_smallest_window",
+        why: "about 500 dialogs, views, panes and menus in 7 languages and 3 themes",
+        covered_by: "tests::every_surface_ui_tests::every_surface_is_readable_and_reached_in_the_smallest_window (each once)",
+    },
+    Heavy {
+        package: "bicraft-ui",
+        test: "tests::every_surface_ui_tests::every_surface_in_every_language_and_theme_in_a_large_window",
+        why: "about 500 dialogs, views, panes and menus in 7 languages and 3 themes",
+        covered_by: "tests::every_surface_ui_tests::every_surface_is_readable_and_reached_in_a_large_window (each once)",
+    },
+    Heavy {
+        package: "bicraft-ui",
+        test: "tests::every_surface_ui_tests::every_surface_in_every_language_and_theme_at_150_percent",
+        why: "about 500 dialogs, views, panes and menus in 7 languages and 3 themes",
+        covered_by: "tests::every_surface_ui_tests::every_surface_is_readable_and_reached_at_150_percent (each once)",
+    },
+];
 
 /// One longer run of gate tests: the tests of `package` matching the nextest `filter`, with
 /// `env` (the loop sizes, about ten times the gate's).
@@ -130,7 +150,7 @@ pub const LONG_RUNS: &[LongRun] = &[
         env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")],
     },
     LongRun {
-        package: "bicraft-engine",
+        package: "bicraft-engine-tests",
         filter: "binary(fuzz_smoke)",
         env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")],
     },
@@ -160,11 +180,12 @@ pub const LONG_RUNS: &[LongRun] = &[
         env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")],
     },
     // The storage engine and aggregations against the reference evaluator on random models
-    // (gate: 240 and 120 cases).
+    // (gate: 240 and 120 cases; percentiles and sums of doubles 240).
     LongRun {
         package: "bicraft-engine",
         filter: "test(=preview::general::storage_fuzz::storage_fuzz_matches_the_reference_evaluator) \
-                 | test(=preview::general::aggs_tests::aggregations_fuzz_matches_the_fact)",
+                 | test(=preview::general::aggs_tests::aggregations_fuzz_matches_the_fact) \
+                 | test(/^preview::general::percentiles_tests::/)",
         env: &[("BICRAFT_FUZZ_CASES", "2400")],
     },
     // Every fast path against the general evaluator, saved and opened again, and a visual's rows
@@ -174,6 +195,33 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(/^preview::general::same_tests::/)",
         env: &[("BICRAFT_FUZZ_CASES", "2400")],
     },
+    // What report visuals ask of models drawn from a seed, against the general evaluator: the
+    // answers of the unseen-data bench, never its times (gate: 2 models of 300 rows).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::unseen_tests::unseen_/)",
+        env: &[("BICRAFT_UNSEEN_MODELS", "14"), ("BICRAFT_UNSEEN_ROWS", "2000")],
+    },
+    // The fast paths over the seven models the gate leaves out: 85 s for the last one's 12 queries.
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(=preview::general::same_tests::every_fast_path_answers_as_the_general_evaluator)",
+        env: &[("BICRAFT_FUZZ_SEED", "1514012673"), ("BICRAFT_FUZZ_CASES", "84")],
+    },
+    // The cells of a visual computed at once against the cells one by one, on random stars (gate:
+    // 160 queries).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(=preview::general::cells_tests::composite_cells_agree_with_the_cells_one_by_one)",
+        env: &[("BICRAFT_FUZZ_CASES", "800")],
+    },
+    // Random sequences of the commands that change the session, undone and redone (gate: 56; each
+    // command has a sequence of its own from 219 on).
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "test(/^undo::tests::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "1095")],
+    },
     // CSV and Parquet files read into packed columns against the value-by-value load (gate: 200
     // and 150 files).
     LongRun {
@@ -181,8 +229,20 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(/^m::tests_same::/)",
         env: &[("BICRAFT_FUZZ_CASES", "6000")],
     },
+    // Random pairs of changes to one project, merged both ways round (gate: 120 pairs a format).
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "test(/^merge::pairs::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "1200")],
+    },
+    // Generated files through chains of conversions (gate: 200 chains).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(=chains_tests::generated_files_survive_chains_of_conversions)",
+        env: &[("BICRAFT_GENERATED_CASES", "3000")],
+    },
     // The storage engine, the TOPN paths and a sorted export at full size (gate: 300 products for
-    // the rankings, 10,000 sales for the TOPN tests, 6,000 rows exported).
+    // the rankings, 10,000 sales for the TOPN tests, 3,000 rows exported).
     LongRun {
         package: "bicraft-engine",
         filter: "test(/^preview::general::(storage_tests::storage_engine_matches_the_reference_|mem_tests::topn_over_a_grouping_)/) \
@@ -192,6 +252,26 @@ pub const LONG_RUNS: &[LongRun] = &[
             ("BICRAFT_TOPN_ROWS", "30000"),
             ("BICRAFT_EXPORT_ROWS", "30000"),
         ],
+    },
+    // What every command, formatting property and template writes, against the published schemas
+    // (gate: the first value accepted of each parameter, four visual types and one template).
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "test(/^schemas_tests::/)",
+        env: &[("BICRAFT_SCHEMA_RUN", "all")],
+    },
+    // Every time function over odd calendars, each way it is answered (gate: one question of five,
+    // two ways of the five).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::odd_calendars_tests::/)",
+        env: &[("BICRAFT_CALENDARS", "all")],
+    },
+    // readers held to roles on 10 to 30 million rows (G484)
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/rls_large_tests::/)",
+        env: &[("BICRAFT_RLS_ROWS", "30000000")],
     },
     // The scan kernel against a naive loop on random shapes (gate: 64 cases).
     LongRun {
@@ -204,6 +284,12 @@ pub const LONG_RUNS: &[LongRun] = &[
         package: "bicraft-ui",
         filter: "test(=tests::speed_ui_tests::random_input_keeps_the_window_responsive)",
         env: &[("BICRAFT_UI_SOAK_ACTIONS", "1500")],
+    },
+    // The desktop app's window left open for days (docs/ui-perf.md; gate: 6 rounds).
+    LongRun {
+        package: "bicraft-desktop",
+        filter: "test(=a_window_open_for_days_holds_no_more_than_on_the_first)",
+        env: &[("BICRAFT_DAY_ROUNDS", "60")],
     },
 ];
 

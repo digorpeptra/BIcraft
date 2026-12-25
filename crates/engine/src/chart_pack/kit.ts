@@ -6,15 +6,17 @@
 // here touches the browser, so the tests run the layouts under Node.
 "use strict";
 
-import { GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, numText, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
-import { Look, clipTo, lookFlat, swatch, widthUnits } from "./runtime/style";
-import { Kept, mirror, turned } from "./runtime/direction";
+import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
+import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unread, whyEmpty, withRows } from "./runtime/cuts";
+import { Look, clipTo, lookFlat, mix, swatch, textW, widthUnits } from "./runtime/style";
+import { Kept, mirror, shift, turned } from "./runtime/direction";
 import { dateLabel, formatNumber } from "./runtime/format";
 import { Ink, inked } from "./runtime/contrast";
-import { langOf as langOfTag } from "./runtime/strings";
+import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
+import { langOf as langOfTag, word } from "./runtime/strings";
 import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
 
-export { GRID_STYLES, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
+export { GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
 /** Text element `part`'s settings from the input's `text` (the text cards), `size` and `color` by default. */
 export function textIn(input: any, part: string, size: number, color: string): TextOpts {
@@ -42,6 +44,68 @@ export interface Out {
     solid?: number[];
     /** The legend whose entries overflow its row. */
     legend?: LegendView;
+    /** The primitives from `from` on stand `by` pixels further right (a legend at the left). */
+    moved?: { from: number; by: number };
+    /** What the layout leaves out past its limits. */
+    cuts?: Cut[];
+    /** What is said of it on the line under the drawing, `h` the visual's height; `bare`: a visual without a drawing says nothing. */
+    said?: { cuts: Cut[]; h: number; bare: boolean };
+}
+
+/**
+ * The layout `lay` of an input in a visual `w`×`h`: what it leaves out, and the input's rows past
+ * `max`, is said on a line under it (`turn` draws the line), for which it is laid out again a line
+ * lower; an empty drawing says why it is, unless `bare` (a slicer without an item is a slicer)
+ * (chart_pack.rs `layout`).
+ */
+export function said<T extends Out>(input: any, h: number, max: number, lay: (h: number) => T, bare?: boolean): T {
+    const rows = unread(input, max);
+    // Scatter+ names the points it draws, of how many, in its own note
+    const own = max < MAX_ROWS && rows !== null && rows.length > 1;
+    const l = laidOver(lay, h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.prims);
+    l.out.said = { cuts: l.cuts, h, bare: !!bare };
+    return l.out;
+}
+
+/** Draws the line of `said`, or why there is no drawing, once the drawing is in place. */
+export function drawSaid(input: any, out: Out, w: number): void {
+    if (!out.said) {
+        return;
+    }
+    const { cuts, h, bare } = out.said;
+    const k = lookOfInput(input);
+    const why = whyEmpty(out.cuts);
+    if (why !== null) {
+        out.prims.length = 0;
+        out.hits.length = 0;
+        ((out as any).scroll || []).length = 0;
+    } else if (cuts.length > 0) {
+        sayCuts(cuts, out.prims, k, langOf(input), w, h);
+    }
+    if (!bare) {
+        sayEmpty(why, out.prims, k, langOf(input), w, h);
+    }
+}
+
+/** Each text's place among `most`, in the order seen: when there are more, those past the first `most - 1` share the last place, Other; `more` how many they are (0: every text has its own) (chart_pack.rs `places_of`). */
+export function placesOf(texts: string[], most: number): { at: Map<string, number>; more: number } {
+    const at = new Map<string, number>();
+    for (const t of texts) {
+        if (!at.has(t)) {
+            at.set(t, at.size);
+        }
+    }
+    if (at.size <= most) {
+        return { at, more: 0 };
+    }
+    const more = at.size - (most - 1);
+    at.forEach((i, t) => at.set(t, Math.min(i, most - 1)));
+    return { at, more };
+}
+
+/** The colour of what is grouped as Other: a grey of the look. */
+export function otherInk(k: Look): string {
+    return mix(k.text, k.surface, 0.5);
 }
 
 /** Whether the input's visual is read from right to left (the Style card's `direction` and the host's `locale`). */
@@ -51,6 +115,10 @@ export function turnedInput(input: any): boolean {
 
 /** A finished layout in the reading direction of its input, `w` pixels wide. */
 export function turn(input: any, out: Out, w: number): Out {
+    if (out.moved) {
+        shift(out.prims, out.moved.from, out.moved.by);
+    }
+    drawSaid(input, out, w);
     const rtl = turnedInput(input);
     return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend };
 }
@@ -90,8 +158,21 @@ export function cellText(v: any): string {
     return "";
 }
 
+/** Whether the input names the field of cell `k` (its `names`, or `categoryName` for the first cell when the names are those of a role of several fields). */
+function named(input: any, k: number): boolean {
+    const some = (v: any) => typeof v === "string" && v !== "";
+    if (input && input.categoryName !== undefined) {
+        return k === 0 && some(input.categoryName);
+    }
+    return !!input && Array.isArray(input.names) && some(input.names[k]);
+}
+
 /** Cell `k` of a row as a label: a date written with its column's format string (the input's `formats[k]`, `dateLabel`), else as cellText writes it. */
 export function cellLabel(input: any, k: number, v: any): string {
+    // a blank of a field that is there (an unbound role has no name)
+    if ((v === null || v === undefined) && named(input, k)) {
+        return word(langOf(input), "(Blank)");
+    }
     const formats: any[] = input && Array.isArray(input.formats) ? input.formats : [];
     const f = typeof formats[k] === "string" ? Array.from(formats[k] as string).slice(0, 200).join("") : "";
     if (typeof v === "string" && f !== "") {
@@ -280,15 +361,16 @@ export function civilFromDays(z: number): number[] {
 }
 
 /**
- * A legend row at `y` (swatch 10×10 and name in the legend's text `t`), from `x0`, from the entry
- * the reader scrolled to (the input's `legendFirst`) with how many are out of view when they do
- * not all fit; `ink` what tells the items apart in high contrast, the first being `from`.
+ * A legend row at `y` (swatch 10×10 and name in the legend's text `t`), from `x0`, after the
+ * legend's `title` (""), from the entry the reader scrolled to (the input's `legendFirst`) with
+ * how many are out of view when they do not all fit; `ink` what tells the items apart in high
+ * contrast, the first being `from`.
  */
-export function legend(out: Out, input: any, k: Look, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts, ink: Ink["kind"], from?: number): void {
+export function legend(out: Out, input: any, k: Look, title: string, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts, ink: Ink["kind"], from?: number): void {
     const size = t.set.size;
     const extra = legendExtra(k, t);
     const cy = y + 5 + extra / 2;
-    const at = { x0, right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size };
+    const at = { x0: titleBefore(out.prims, k, title, x0, cy, right, t), right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size };
     const row = legendRowOf(names, (s) => fit(s, size, 140), at, legendFirst(input ? input.legendFirst : 0), k.text);
     for (const e of row.entries) {
         out.prims.push(inked(swatch(k, e.x, cy - 5, 10, colors[e.i]), ink, e.i + (from || 0)));
@@ -302,6 +384,49 @@ export function legend(out: Out, input: any, k: Look, names: string[], colors: s
     }
 }
 
+/** A legend's title before its items, its middle at `cy`, when it fits; where the items start. */
+export function titleBefore(out: Prim[], k: Look, title: string, x0: number, cy: number, right: number, t: TextOpts): number {
+    const s = title === "" ? "" : fit(title, t.set.size, 140);
+    const wd = est(s, t.set.size);
+    if (s === "" || x0 + wd > right) {
+        return x0;
+    }
+    out.push(dressed(textW(x0, cy, s, t.set.size, k.label, "start", 0, 600), t));
+    return x0 + wd + 14;
+}
+
+/** The legend's place in the input's options (`legendPosition`, else `def`), before the layout is turned. */
+export function legendPlace(input: any, def: string): string {
+    return placed(optEnum(optionsOf(input), "legendPosition", PLACES, def), turnedInput(input));
+}
+
+/** The legend's title: the text set (`legendTitle`), else field `field`'s name; "" while its switch (`legendTitleShow`) is off. */
+export function legendTitle(input: any, field: number): string {
+    const o = optionsOf(input);
+    if (!optBool(o, "legendTitleShow", false)) {
+        return "";
+    }
+    const own = optText(o, "legendTitle", 200).trim();
+    return own !== "" ? own : namesOf(input, [field]);
+}
+
+/** Draws the legend at the left or right (`place`) of a visual `w` by `h` and moves over what is drawn after it; the width it takes (0: at the top or bottom, or no room). */
+export function legendAside(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number): number {
+    const wide = aside(place) ? sideWidth(title, names, t.set.size, w) : 0;
+    if (wide > 0) {
+        sideLegend(out.prims, k, place, wide, title, names, colors, t.set.size, k.label, w, h, (p) => dressed(p, t), (p, i) => inked(p, ink, i + (from || 0)));
+        beside(out, place, wide);
+    }
+    return wide;
+}
+
+/** What is drawn from now on stands beside a column `wide` pixels wide at `place`. */
+export function beside(out: Out, place: string, wide: number): void {
+    if (place === "Left") {
+        out.moved = { from: out.prims.length, by: wide };
+    }
+}
+
 /** One of `items` (`def` when the option is missing or not one of them). */
 export function optEnum(o: any, k: string, items: string[], def: string): string {
     const v = o[k];
@@ -312,17 +437,6 @@ export function optEnum(o: any, k: string, items: string[], def: string): string
 export function optText(o: any, k: string, max: number): string {
     const v = o[k];
     return typeof v === "string" ? Array.from(v).slice(0, max).join("") : "";
-}
-
-/** A number short enough for an axis or a label, as `lang`'s culture writes it: in thousands from 10,000, in millions or billions with its suffix (`1.5M`, `1,5 Mio.`; one decimal when not whole), else with `d` decimals (null: 0 or 2, as fmtAuto). */
-export function compact(v: number, d: number | null, lang: string): string {
-    const a = Math.abs(v);
-    const u = a >= 1e9 ? 1e9 : a >= 1e6 ? 1e6 : a >= 1e4 ? 1e3 : 1;
-    if (u === 1) {
-        return numText(v, d, 1, lang);
-    }
-    const x = v / u;
-    return numText(v, Math.abs(x - Math.floor(x)) < 1e-9 ? 0 : 1, u, lang);
 }
 
 /** A share in percent with `d` decimals: `42%`, `42,5 %` in French (a no-break space). */

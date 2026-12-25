@@ -39,8 +39,8 @@ use bicraft_auth::acl::{Access, Acl};
 use bicraft_auth::scope::{ENFORCES_HEADER, ENFORCES_SCOPE};
 use bicraft_auth::{Authenticator, Denial, GatewayScope, Identity};
 use bicraft_http::{
-    Connections, Handler, Head, Limits, ReadError, Status, accept_loop, finish, head_end, parse_head,
-    read_body, respond_status, write_response,
+    Conn, Connections, Handler, Head, Limits, Patience, ReadError, Status, accept_loop, finish, head_end,
+    parse_head, read_body, respond_status, write_response,
 };
 use serde_json::{Value, json};
 
@@ -51,6 +51,7 @@ use crate::config::{
 use crate::kube::Resource;
 use crate::reconcile::{Controller, Phase};
 use crate::render;
+use crate::replicas::Places;
 use crate::spec::{Object, WorkspaceSpec, claim_name, recovery_claim_name, resolve};
 use crate::waiting;
 
@@ -62,11 +63,15 @@ const MAX_API_BODY: usize = 64 * 1024;
 const API_BODY_DEADLINE: Duration = Duration::from_secs(10);
 /// How often a waking workspace's `/readyz` is polled.
 const READY_POLL: Duration = Duration::from_millis(500);
+/// Wait for a read replica to take a connection before the next one is tried.
+const READ_CONNECT: Duration = Duration::from_secs(2);
 /// Buffer of the byte pump.
 const PUMP_BUF: usize = 64 * 1024;
 
 /// Upstream address of a workspace (`bws-<id>.<ns>.svc:7878` in a cluster).
 pub type Upstream = Arc<dyn Fn(&str) -> String + Send + Sync>;
+/// The ready read replicas of a workspace (the addresses of its headless Service).
+pub type ReadUpstream = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>;
 
 /// The gateway's settings.
 #[derive(Clone)]
@@ -81,10 +86,13 @@ pub struct GatewayConfig {
     pub max_connections: usize,
     pub max_per_ip: Option<usize>,
     pub upstream: Upstream,
+    pub read_upstream: ReadUpstream,
     /// Longest silence of the upstream (the longest DAX query is 600 s).
     pub upstream_idle: Duration,
-    /// Longest wait to write to a slow client.
+    /// Longest wait for one write to a slow client.
     pub client_write: Duration,
+    /// What a slow client may keep the gateway waiting over a whole answer.
+    pub patience: Patience,
 }
 
 impl std::fmt::Debug for GatewayConfig {
@@ -103,8 +111,10 @@ impl GatewayConfig {
             max_connections: 512,
             max_per_ip: Some(64),
             upstream,
+            read_upstream: Arc::new(|_| Vec::new()),
             upstream_idle: Duration::from_secs(660),
             client_write: Duration::from_secs(120),
+            patience: Patience::default(),
         }
     }
 }
@@ -127,6 +137,8 @@ struct Ctx {
     ctl: Arc<Controller>,
     cfg: GatewayConfig,
     draining: Arc<AtomicBool>,
+    /// The read replica each reader is on.
+    places: Places,
 }
 
 impl Gateway {
@@ -140,6 +152,7 @@ impl Gateway {
             ctl,
             cfg,
             draining: Arc::clone(&stop),
+            places: Places::default(),
         });
         let handler: Handler = Arc::new(move |stream, peer| handle(&ctx, stream, peer));
         let (s, c) = (Arc::clone(&stop), Arc::clone(&conns));
@@ -298,14 +311,28 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
                 (Status::Unavailable, b"draining\n")
             } else if ctx.ctl.is_ready() {
                 (Status::Ok, b"ok\n")
-            } else {
+            } else if ctx.ctl.serves() {
                 (Status::Unavailable, b"starting\n")
+            } else {
+                (Status::Unavailable, b"standby\n")
             };
             let _ = write_response(&mut stream, s, "text/plain; charset=utf-8", &[], body);
             finish(stream);
             return;
         }
         _ => {}
+    }
+    // Another replica leads (its Service sends nothing here): this one knows no workspace, and
+    // would answer that they do not exist.
+    if !ctx.ctl.serves() {
+        json_response(
+            &mut stream,
+            Status::Unavailable,
+            &json!({"error": "this controller stands by for another one; retry"}),
+            &[("Retry-After", "2")],
+        );
+        finish(stream);
+        return;
     }
     if !host_ok(&ctx.cfg, head.header("host")) {
         error(&mut stream, Status::Forbidden, "unknown Host");
@@ -523,8 +550,8 @@ fn object_access(ctx: &Ctx, id: &Identity, o: &Object) -> Option<Access> {
     })
 }
 
-/// The API's view of a workspace for a caller of access `level`: a reader is not told the readers,
-/// whose model roles and custom data are not theirs to know.
+/// The API's view of a workspace for a caller of access `level`: a reader is not told who else may
+/// open it, the readers with their model roles and custom data, nor the editors.
 fn view(o: &Object, level: Option<Access>) -> Value {
     let mut spec = o
         .spec
@@ -534,11 +561,19 @@ fn view(o: &Object, level: Option<Access>) -> Value {
         && let Some(fields) = spec.as_object_mut()
     {
         fields.remove("readers");
+        fields.remove("grants");
     }
+    let phase = o.status.get("phase").cloned().unwrap_or(json!("Pending"));
+    // why it failed is a grant that does not parse, or what the cluster refused
+    let message = if level < Some(Access::Editor) && phase == "Failed" {
+        json!("the workspace could not be started: ask its editors or an administrator")
+    } else {
+        o.status.get("message").cloned().unwrap_or(json!(""))
+    };
     json!({
         "name": o.name,
-        "phase": o.status.get("phase").cloned().unwrap_or(json!("Pending")),
-        "message": o.status.get("message").cloned().unwrap_or(json!("")),
+        "phase": phase,
+        "message": message,
         "endpoint": o.status.get("endpoint").cloned().unwrap_or(Value::Null),
         "lastActivity": o.status.get("lastActivity").cloned().unwrap_or(Value::Null),
         "volumeClaim": o.status.get("volumeClaim").cloned().unwrap_or(Value::Null),
@@ -552,6 +587,20 @@ fn get_object(ctx: &Ctx, name: &str) -> Result<Option<Object>, String> {
         .get(Resource::Workspace, name)
         .map(|v| v.as_ref().and_then(Object::from_json))
         .map_err(|e| e.to_string())
+}
+
+/// Answers that the cluster refused or failed (`why`): to an admin with what it said, which names
+/// its accounts and objects; to anyone else without, the log keeping it.
+fn cluster_error(ctx: &Ctx, stream: &mut TcpStream, id: &Identity, status: Status, why: &str) {
+    if is_admin(ctx, id) {
+        return error(stream, status, why);
+    }
+    eprintln!("bicraft controller: a request of {}: {why}", id.label());
+    error(
+        stream,
+        status,
+        "the cluster did not carry this out: try again, or ask an administrator (the controller's log says why)",
+    );
 }
 
 fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Identity) {
@@ -574,16 +623,18 @@ fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Ident
                     .collect();
                 json_response(stream, Status::Ok, &json!({"workspaces": list}), &[]);
             }
-            Err(e) => error(stream, Status::InternalError, &e.to_string()),
+            Err(e) => cluster_error(ctx, stream, id, Status::InternalError, &e.to_string()),
         },
         ("", None, "POST") => create(ctx, stream, head, rest, id),
         ("", None, _) => error(stream, Status::MethodNotAllowed, "GET or POST"),
+        // the name becomes a part of the cluster API's address: only a workspace's goes there
+        (n, _, _) if !crate::spec::valid_name(n) => error(stream, Status::NotFound, "no such workspace"),
         (n, None, "GET") => match get_object(ctx, n) {
             Ok(o) => match o.and_then(|o| object_access(ctx, id, &o).map(|level| view(&o, Some(level)))) {
                 Some(body) => json_response(stream, Status::Ok, &body, &[]),
                 None => error(stream, Status::NotFound, "no such workspace"),
             },
-            Err(e) => error(stream, Status::InternalError, &e),
+            Err(e) => cluster_error(ctx, stream, id, Status::InternalError, &e),
         },
         (n, None, "DELETE") => {
             if !is_admin(ctx, id) {
@@ -634,7 +685,7 @@ fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Ident
                 );
             }
             if let Err(e) = ctx.ctl.set_awake(n, awake) {
-                return error(stream, Status::Conflict, &e);
+                return cluster_error(ctx, stream, id, Status::Conflict, &e);
             }
             if awake && !wait_ready(ctx, n) {
                 return error(
@@ -646,7 +697,7 @@ fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Ident
             match get_object(ctx, n) {
                 Ok(Some(o)) => json_response(stream, Status::Ok, &view(&o, Some(level)), &[]),
                 Ok(None) => error(stream, Status::NotFound, "no such workspace"),
-                Err(e) => error(stream, Status::InternalError, &e),
+                Err(e) => cluster_error(ctx, stream, id, Status::InternalError, &e),
             }
         }
         (_, Some(_), _) | (_, None, _) => error(stream, Status::NotFound, "not found"),
@@ -971,6 +1022,13 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forwa
         finish(stream);
         return;
     }
+    if let Who::Reader(id, scope) = &who
+        && state.info.is_some_and(|i| i.read_replicas > 0)
+        && let Some(up) = read_replica(ctx, ws, id, scope)
+    {
+        send_upstream(ctx, stream, up, raw, &rest, &who, ws);
+        return;
+    }
     let upstream = match connect(&addr) {
         Some(u) => u,
         // The pod may be restarting: wait for it once.
@@ -1001,6 +1059,23 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forwa
     send_upstream(ctx, stream, upstream, raw, &rest, &who, ws);
 }
 
+/// A connection to the read replica of `ws` that reader `id` is on, or to another one when it does
+/// not answer; `None`: the workspace's own pod serves them.
+fn read_replica(ctx: &Ctx, ws: &str, id: &Identity, scope: &Scope) -> Option<TcpStream> {
+    let mut ready = (ctx.cfg.read_upstream)(ws);
+    let reader = id.label();
+    loop {
+        let addr = ctx.places.place(ws, &reader, &ready, Instant::now())?;
+        // as for the workspace's own pod: only one that applies model roles gets a reader held by them
+        if (!scope.restricted || upstream_ready(&addr.to_string()).scope)
+            && let Ok(up) = TcpStream::connect_timeout(&addr, READ_CONNECT)
+        {
+            return Some(up);
+        }
+        ready.retain(|a| *a != addr);
+    }
+}
+
 /// Sends the request to the pod at `up` as `who`, and its answer back.
 fn send_upstream(
     ctx: &Ctx,
@@ -1024,11 +1099,11 @@ fn send_upstream(
         finish(stream);
         return;
     }
-    pump(stream, up, ctx.cfg.upstream_idle, ctx.cfg.client_write);
+    pump(stream, up, &ctx.cfg);
 }
 
 /// Copies until EOF or an error (a timeout ends the copy too).
-fn copy(mut from: TcpStream, mut to: TcpStream) -> u64 {
+fn copy(mut from: impl Read, mut to: impl Write) -> u64 {
     let mut buf = vec![0u8; PUMP_BUF];
     let mut total = 0u64;
     loop {
@@ -1046,31 +1121,66 @@ fn copy(mut from: TcpStream, mut to: TcpStream) -> u64 {
     }
 }
 
+/// How often the reader of a silent client looks whether the answer is over.
+const UPLOAD_LOOK: Duration = Duration::from_secs(1);
+
+/// A client's bytes until it closes or `done`: on Windows, shutting a socket down does not always
+/// end a read that waits on it.
+struct Until {
+    from: TcpStream,
+    done: Arc<AtomicBool>,
+}
+
+impl Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            // (looked at first: a wait that runs out takes nothing from the socket)
+            match self.from.peek(&mut [0u8; 1]) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if self.done.load(Ordering::SeqCst) {
+                        return Ok(0);
+                    }
+                }
+                Ok(0) => return Ok(0),
+                Ok(_) => return self.from.read(buf),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Streams the client's bytes to the pod and the pod's answer back, each on its own thread, until
 /// the pod closes (it answers `Connection: close`).
-fn pump(client: TcpStream, upstream: TcpStream, upstream_idle: Duration, client_write: Duration) {
-    let _ = upstream.set_read_timeout(Some(upstream_idle));
-    // The client side is read without a timeout: after its body the client is silent while the
-    // pod works (up to 600 s); the copy ends when the pod's answer is complete and both sockets
-    // are shut down below.
-    let _ = client.set_read_timeout(None);
-    let _ = client.set_write_timeout(Some(client_write));
+fn pump(client: TcpStream, upstream: TcpStream, cfg: &GatewayConfig) {
+    let _ = upstream.set_read_timeout(Some(cfg.upstream_idle));
+    // The client side is read for as long as the pod works (up to 600 s), the client being silent
+    // after its body; the copy ends when the pod's answer is complete and both sockets are shut
+    // down below.
+    let _ = client.set_write_timeout(Some(cfg.client_write));
     let (Ok(c_read), Ok(u_write)) = (client.try_clone(), upstream.try_clone()) else {
         return;
     };
+    let answered = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&answered);
+    // (on the handle that reads: on Windows a clone made before does not take a timeout set after)
+    let _ = c_read.set_read_timeout(Some(UPLOAD_LOOK));
     let upload = thread::Builder::new()
         .name("bicraft-gateway-upload".into())
         .spawn(move || {
             let u2 = u_write.try_clone();
-            copy(c_read, u_write);
+            copy(Until { from: c_read, done }, u_write);
             // The client finished sending (or left): tell the pod.
             if let Ok(u) = u2 {
                 let _ = u.shutdown(Shutdown::Write);
             }
         });
     if let Ok(c_write) = client.try_clone() {
-        copy(upstream.try_clone().unwrap_or(upstream), c_write);
+        copy(
+            upstream.try_clone().unwrap_or(upstream),
+            Conn::patient(c_write, cfg.patience),
+        );
     }
+    answered.store(true, Ordering::SeqCst);
     let _ = client.shutdown(Shutdown::Both);
     if let Ok(t) = upload {
         let _ = t.join();
@@ -1090,6 +1200,9 @@ mod tests {
     const OTHER: &str = "bicraft_other_token_0000000000000000000000";
     const VIEWER: &str = "bicraft_viewer_token_000000000000000000000";
 
+    /// More than the sockets of a connection hold between two ends.
+    const LARGE: usize = 64 << 20;
+
     fn token_entry(name: &str, token: &str) -> TokenEntry {
         TokenEntry {
             name: name.into(),
@@ -1100,7 +1213,8 @@ mod tests {
     }
 
     /// A fake pod: answers /readyz when `ready` (saying it applies scopes with `scope`, as a pod
-    /// of this version does), echoes what it received otherwise.
+    /// of this version does), streams [`LARGE`] bytes for `large.bin`, echoes what it received
+    /// otherwise.
     struct FakePod {
         addr: SocketAddr,
         ready: Arc<AtomicBool>,
@@ -1165,6 +1279,16 @@ mod tests {
                         return;
                     }
                     s.lock().unwrap().push(text.clone());
+                    if text.lines().next().is_some_and(|l| l.contains("large.bin")) {
+                        let _ = c.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {LARGE}\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = c.write_all(&vec![b'x'; LARGE]);
+                        return;
+                    }
                     let body = format!("echo {} bytes", text.len());
                     let _ = c.write_all(
                         format!(
@@ -1197,6 +1321,19 @@ mod tests {
 
     /// [`env`] with its controller configuration and its authentication changed by `f`.
     fn env_with(f: impl FnOnce(&mut crate::config::Config, &mut AuthConfig)) -> Env {
+        env_reading(f, Arc::new(|_| Vec::new()))
+    }
+
+    /// [`env_with`] with the read replicas `reads` tells.
+    fn env_reading(f: impl FnOnce(&mut crate::config::Config, &mut AuthConfig), reads: ReadUpstream) -> Env {
+        env_at(f, |gc| gc.read_upstream = reads)
+    }
+
+    /// [`env_with`] with the gateway's settings changed by `g`.
+    fn env_at(
+        f: impl FnOnce(&mut crate::config::Config, &mut AuthConfig),
+        g: impl FnOnce(&mut GatewayConfig),
+    ) -> Env {
         let kube = Arc::new(FakeKube::new());
         let mut cfg = sample();
         cfg.wake_timeout_seconds = 5;
@@ -1223,12 +1360,9 @@ mod tests {
         let pod = fake_pod();
         let pod_addr = pod.addr.to_string();
         let upstream: Upstream = Arc::new(move |_ws: &str| pod_addr.clone());
-        let gw = Gateway::start(
-            "127.0.0.1:0".parse().unwrap(),
-            ctl.clone(),
-            GatewayConfig::new(auth, admins, upstream),
-        )
-        .unwrap();
+        let mut gc = GatewayConfig::new(auth, admins, upstream);
+        g(&mut gc);
+        let gw = Gateway::start("127.0.0.1:0".parse().unwrap(), ctl.clone(), gc).unwrap();
         Env { kube, ctl, gw, pod }
     }
 
@@ -1299,6 +1433,96 @@ mod tests {
         );
         assert_eq!(s, 403);
         assert_eq!(send(&e.gw, "GET", "/elsewhere", Some(ADMIN), "", "").0, 404);
+    }
+
+    #[test]
+    fn readers_go_to_the_read_replicas_and_nobody_else() {
+        let pods = [fake_pod(), fake_pod()];
+        let listed = Arc::new(Mutex::new(Vec::new()));
+        let l = Arc::clone(&listed);
+        let e = env_reading(
+            |_, ac| {
+                let g = Grant::parse_text_as("token:other=sales:West", Access::Reader);
+                ac.acl.grants.push(g.unwrap());
+            },
+            Arc::new(move |_| l.lock().unwrap().clone()),
+        );
+        let spec = json!({"grants": ["token:agent"], "readers": ["token:viewer"], "readReplicas": 2});
+        e.kube
+            .create(
+                Resource::Workspace,
+                &json!({"metadata": {"name": "sales"}, "spec": spec}),
+            )
+            .unwrap();
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        e.pod.ready.store(true, Ordering::SeqCst);
+        let get = |who: &str| {
+            assert_eq!(send(&e.gw, "GET", "/w/sales/files/", Some(who), "", "").0, 200);
+        };
+        // the requests each pod got since last asked: the workspace's own, then the replicas
+        let seen = || -> Vec<usize> {
+            [&e.pod, &pods[0], &pods[1]]
+                .iter()
+                .map(|p| std::mem::take(&mut *p.seen.lock().unwrap()).len())
+                .collect()
+        };
+        // none ready: the workspace's own pod serves its readers
+        get(VIEWER);
+        assert_eq!(seen(), [1, 0, 0]);
+        *listed.lock().unwrap() = pods.iter().map(|p| p.addr).collect();
+        for _ in 0..3 {
+            get(OTHER);
+            get(AGENT);
+        }
+        let n = seen();
+        assert_eq!(n[0], 3, "an editor never reads from a replica");
+        assert!(n[1] == 3 || n[2] == 3, "a reader stays on one replica: {n:?}");
+        // that one no longer applies model roles: a reader held by them goes to the other
+        let (at, rest) = if n[1] == 3 { (0, 1) } else { (1, 0) };
+        pods[at].scope.store(false, Ordering::SeqCst);
+        get(OTHER);
+        assert_eq!(seen()[rest + 1], 1);
+        // no pod applies them: nothing is shown
+        pods[rest].scope.store(false, Ordering::SeqCst);
+        e.pod.scope.store(false, Ordering::SeqCst);
+        assert_eq!(send(&e.gw, "GET", "/w/sales/files/", Some(OTHER), "", "").0, 503);
+        assert_eq!(seen(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_standby_serves_nothing() {
+        let kube = Arc::new(FakeKube::new());
+        let clock: crate::leader::Clock = Arc::new(Instant::now);
+        let lead = |id: &str| crate::Leader::new(kube.clone(), "bi", "ctl", id, clock.clone());
+        let (other, mine) = (lead("other"), lead("mine"));
+        other.step();
+        mine.step();
+        let ctl = Controller::elected(sample(), kube.clone(), Vec::new(), mine.clone(), Duration::ZERO);
+        let mut ac = AuthConfig {
+            tokens: vec![token_entry("admin", ADMIN)],
+            ..AuthConfig::default()
+        };
+        let admins = Acl {
+            grants: vec![Grant::parse_text("token:admin=*").unwrap()],
+        };
+        ac.acl = admins.clone();
+        let upstream: Upstream = Arc::new(|_: &str| "127.0.0.1:9".into());
+        let gc = GatewayConfig::new(Arc::new(Authenticator::new(ac).unwrap()), admins, upstream);
+        let gw = Gateway::start("127.0.0.1:0".parse().unwrap(), ctl.clone(), gc).unwrap();
+        let ask = |path: &str| send(&gw, "GET", path, Some(ADMIN), "", "");
+        // alive, not ready; a request that comes anyway is told to come back, not that there is
+        // no such workspace
+        assert_eq!(ask("/healthz").0, 200);
+        assert_eq!(ask("/readyz"), (503, "standby\n".to_string()));
+        assert_eq!(ask("/w/sales/mcp").0, 503);
+        assert_eq!(ask("/api/v1/workspaces").0, 503);
+        // the other one stops: this one leads, and is ready once it knows the workspaces
+        assert!(other.release());
+        mine.step();
+        assert_eq!(ask("/readyz").0, 503);
+        ctl.reconcile_all(Instant::now(), 0).unwrap();
+        assert_eq!(ask("/readyz").0, 200);
+        assert_eq!(ask("/api/v1/workspaces").0, 200);
     }
 
     #[test]
@@ -1872,6 +2096,7 @@ mod tests {
                 b.contains("sales") && !b.contains("West") && !b.contains("t7"),
                 "{b}"
             );
+            assert!(!b.contains("token:agent"), "nor who edits it: {b}");
         }
         let (s, b) = send(
             &e.gw,
@@ -1886,6 +2111,85 @@ mod tests {
         let bad = r#"{"name": "hr", "readers": [{"subject": "token:other", "customData": "t7"}]}"#;
         let (s, b) = send(&e.gw, "POST", "/api/v1/workspaces", Some(ADMIN), "", bad);
         assert!(s == 400 && b.contains("modelRoles") && !b.contains("t7"), "{b}");
+    }
+
+    /// Why a workspace failed quotes the cluster or its grants: its editors read it, not its readers.
+    #[test]
+    fn a_reader_is_not_told_why_a_workspace_failed() {
+        let why = "applying Deployment bws-sales: forbidden: system:serviceaccount:bi:controller";
+        let o = Object::from_json(&json!({"metadata": {"name": "sales"}, "spec": {},
+            "status": {"phase": "Failed", "message": why}}))
+        .unwrap();
+        let said = |level| view(&o, Some(level))["message"].clone();
+        assert_eq!(said(Access::Editor), why);
+        assert!(!said(Access::Reader).to_string().contains("serviceaccount"));
+    }
+
+    /// A Kubernetes API that refuses everything, naming its service account, and what it was asked.
+    fn refusing_api() -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&asked);
+        thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                seen.lock().unwrap().push(line);
+                let body = r#"{"message": "forbidden: User system:serviceaccount:bi:controller"}"#;
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, asked)
+    }
+
+    /// What the cluster's API says goes to the admins; a name that no workspace has is not asked of
+    /// it, whoever asks.
+    #[test]
+    fn a_caller_reaches_the_clusters_api_by_workspace_names_only() {
+        let (url, asked) = refusing_api();
+        let kube = crate::kube::HttpKube::with_url(&url, "bicraft.dev", "bi").unwrap();
+        let ctl = Controller::new(sample(), Arc::new(kube), vec!["127.0.0.1/32".into()]);
+        let mut ac = AuthConfig {
+            tokens: vec![token_entry("admin", ADMIN), token_entry("agent", AGENT)],
+            ..AuthConfig::default()
+        };
+        let admin = Grant::parse_text("token:admin=*").unwrap();
+        ac.acl.grants = vec![admin.clone(), Grant::parse_text("token:agent=*").unwrap()];
+        let auth = Arc::new(Authenticator::new(ac).unwrap());
+        let admins = Acl { grants: vec![admin] };
+        let upstream: Upstream = Arc::new(|_ws: &str| "127.0.0.1:1".to_string());
+        let gw = Gateway::start(
+            "127.0.0.1:0".parse().unwrap(),
+            ctl,
+            GatewayConfig::new(auth, admins, upstream),
+        )
+        .unwrap();
+        for name in ["..", ".", "%2e%2e", "..%2Fsecrets", "a%2Fb", "Sales", "a_b"] {
+            for (method, tail) in [("GET", ""), ("DELETE", ""), ("POST", "/wake")] {
+                let path = format!("/api/v1/workspaces/{name}{tail}");
+                let (s, b) = send(&gw, method, &path, Some(ADMIN), "", "");
+                assert_eq!(s, 404, "{method} {path}: {b}");
+            }
+        }
+        assert_eq!(asked.lock().unwrap().clone(), Vec::<String>::new());
+        for path in ["/api/v1/workspaces", "/api/v1/workspaces/sales"] {
+            let (s, b) = send(&gw, "GET", path, Some(AGENT), "", "");
+            assert!(s == 500 && !b.contains("serviceaccount"), "{path}: {s} {b}");
+            let (s, b) = send(&gw, "GET", path, Some(ADMIN), "", "");
+            assert!(s == 500 && b.contains("serviceaccount"), "{path}: {s} {b}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 4);
     }
 
     /// A rollout: the pod answers from the old version, then the new one, then the old one again.
@@ -1979,6 +2283,47 @@ mod tests {
             .unwrap();
         assert!(n > body.len());
         assert!(e.gw.stop(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_client_that_takes_an_answer_too_slowly_is_let_go() {
+        // the client takes a little every 50 ms, well within the wait for one write; whether its
+        // connection still holds the gateway at the end
+        let held = |patience: Patience| {
+            let e = env_at(|_, _| {}, |gc| gc.patience = patience);
+            e.kube
+                .create(
+                    Resource::Workspace,
+                    &json!({"metadata": {"name": "big"}, "spec": {}}),
+                )
+                .unwrap();
+            e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+            e.pod.ready.store(true, Ordering::SeqCst);
+            let mut s = TcpStream::connect(e.gw.addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            write!(
+                s,
+                "GET /w/big/files/large.bin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN}\r\n\r\n"
+            )
+            .unwrap();
+            let mut some = vec![0u8; 64 * 1024];
+            assert!(s.read(&mut some).unwrap() > 0);
+            let started = Instant::now();
+            while e.gw.open_connections() > 0 && started.elapsed() < Duration::from_secs(4) {
+                // (an error: the gateway let it go, and gives its place back a moment later)
+                let _ = s.read(&mut some);
+                thread::sleep(Duration::from_millis(50));
+            }
+            e.gw.open_connections() > 0
+        };
+        // (what fills the system's buffers counts as taken: the rate asked for is past it)
+        let short = Patience {
+            grace: Duration::from_millis(200),
+            bytes_per_second: 1 << 30,
+        };
+        assert!(!held(short), "a slow reader holds the gateway");
+        // a slow line within its time is served on
+        assert!(held(Patience::default()));
     }
 
     #[test]

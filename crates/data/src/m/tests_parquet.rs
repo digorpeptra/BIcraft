@@ -118,7 +118,7 @@ fn a_parquet_file_loads_typed() {
             "Text.Type",
             "Double.Type",
             "Date.Type",
-            "Datetime.Type",
+            "DateTime.Type",
             "Decimal.Type",
             "Logical.Type",
             "Int16.Type"
@@ -162,17 +162,15 @@ fn bad_files_options_and_caps() {
     )
     .unwrap();
     assert_eq!(texts(&d, "R"), ["DataFormat.Error"]);
-    // a nested column is refused by name; an option BIcraft does not know is refused
+    // a nested column whose values are not in the file is damage too; an option BIcraft does not know is
+    // refused
     let nested = File::new()
         .column(C::int32("a", vec![Some(1)]))
         .nested_group("address")
         .to_bytes();
     let (_dir, opts, p) = setup(&nested);
     let e = super::load_m_with(&format!("Parquet.Document(File.Contents(\"{p}\"))"), &opts).unwrap_err();
-    assert!(
-        matches!(&e, Error::UnsupportedSource(m) if m.contains("'address'")),
-        "{e}"
-    );
+    assert!(e.to_string().contains("DataFormat.Error"), "{e}");
     let (_dir, mut opts, p) = setup(&sample());
     let e = super::load_m_with(
         &format!("Parquet.Document(File.Contents(\"{p}\"), [Compression = 1])"),
@@ -245,4 +243,201 @@ fn plain_text_and_a_wide_decimal_load_as_the_evaluator_makes_them() {
     assert_eq!(fast.column("T").unwrap().values[0], CellValue::Null);
     // the wide decimal is a double, as the evaluator loads it
     assert!(matches!(fast.column("D").unwrap().values[0], CellValue::Real(_)));
+}
+
+/// Every kind of column a refresh packs (dates with a time in each unit, times, true and false, decimals,
+/// 64-bit unsigned numbers, texts and binaries), plain and as a dictionary, with blanks and without, and
+/// moments no date holds: the evaluator's table (`Table.Buffer` does not take the fast path).
+#[test]
+fn packed_columns_are_the_evaluators_values() {
+    const N: i64 = 6_000;
+    let some = |i: i64, every: i64| every == 0 || i % every != 0;
+    let ints = |f: fn(i64) -> i64, every: i64| -> Vec<Option<i64>> {
+        (0..N).map(|i| some(i, every).then(|| f(i))).collect()
+    };
+    let stamp = |utc: bool, unit: Unit| Logical::Timestamp { utc, unit };
+    let decimal = |scale: i32| Logical::Decimal { scale, precision: 18 };
+    let time = Logical::Time {
+        utc: false,
+        unit: Unit::Micros,
+    };
+    let unsigned = Logical::Integer {
+        bits: 64,
+        signed: false,
+    };
+    for (every, dictionary) in [(0, false), (7, false), (0, true), (7, true)] {
+        let how = |c: C| {
+            if dictionary {
+                c.encoding(Encoding::Dictionary)
+            } else {
+                c
+            }
+        };
+        let names: Vec<String> = (0..N)
+            .map(|i| format!("n° {}", i * 31 % if i < 3_000 { 40 } else { N }))
+            .collect();
+        let names = names
+            .iter()
+            .zip(0..)
+            .map(|(s, i)| some(i, every).then_some(s.as_str()));
+        let file = File::new()
+            .group_rows(2_000)
+            .column(how(C::int64("Millis", ints(|i| i * 86_399_977 - 1_000, every))
+                .logical(stamp(false, Unit::Millis))))
+            .column(how(C::int64("Micros", ints(|i| i % 50 * 86_400_000_000, every))
+                .logical(stamp(false, Unit::Micros))))
+            .column(how(C::int64(
+                "Nanos",
+                ints(|i| 1_700_000_000_123_456_789 - i, every),
+            )
+            .logical(stamp(true, Unit::Nanos))))
+            // years 50 and 12000 beside ours
+            .column(how(C::int64(
+                "Far",
+                ints(
+                    |i| [0, -60_590_000_000, 316_500_000_000][(i % 3) as usize] * 1_000,
+                    every,
+                ),
+            )
+            .logical(stamp(false, Unit::Millis))))
+            .column(how(
+                C::int64("Time", ints(|i| i * 14_399_999, every)).logical(time)
+            ))
+            .column(how(
+                C::int64("Cents", ints(|i| i * 7_919 - 9_999_999, every)).logical(decimal(2))
+            ))
+            .column(how(
+                C::int64("Fine", ints(|i| i * 104_729 - 1, every)).logical(decimal(11))
+            ))
+            .column(how(C::int64(
+                "Unsigned",
+                ints(|i| if i % 2 == 0 { -1 - i } else { i }, every),
+            )
+            .logical(unsigned)))
+            .column(C::boolean(
+                "Flag",
+                (0..N).map(|i| some(i, every).then_some(i % 5 > 1)).collect(),
+            ))
+            .column(how(C::text("Name", names.collect())))
+            .to_bytes();
+        let (_dir, opts, p) = setup(&file);
+        let doc = format!("Parquet.Document(File.Contents(\"{p}\"))");
+        let steps = [
+            doc.clone(),
+            // steps to the types the columns have
+            format!(
+                "Table.TransformColumnTypes({doc}, {{{{\"Millis\", type datetime}}, {{\"Flag\", type logical}}, \
+                 {{\"Name\", type text}}, {{\"Fine\", type number}}, {{\"Micros\", type date}}}})"
+            ),
+        ];
+        for query in steps {
+            let want = super::load_m_with(&format!("Table.Buffer({query})"), &opts).unwrap();
+            let mut chunks = Vec::new();
+            let mut sink = |c: crate::Chunk| {
+                chunks.push(c);
+                Ok(())
+            };
+            let whole = super::load_m_chunks(&query, &opts, &mut sink).unwrap();
+            assert!(matches!(whole, super::Chunked::Streamed { .. }), "{query}");
+            if query == doc {
+                let cells = |c: &crate::Chunk| {
+                    let mut cells = c
+                        .columns()
+                        .iter()
+                        .filter(|c| matches!(c.values, crate::Values::Cells(_)));
+                    cells.next().map(|c| c.name.clone())
+                };
+                // the column with dates out of range and names that do not repeat too
+                assert!(
+                    chunks.iter().all(|c| cells(c).is_none()),
+                    "{:?}",
+                    cells(&chunks[0])
+                );
+            }
+            let mut at = 0;
+            for c in chunks {
+                let c = c.into_table().unwrap();
+                for (got, want) in c.columns().iter().zip(want.columns()) {
+                    assert_eq!((&got.name, got.data_type), (&want.name, want.data_type));
+                    assert_eq!(
+                        got.values,
+                        want.values[at..at + c.row_count()],
+                        "{} from row {at}",
+                        got.name
+                    );
+                }
+                for i in 0..want.columns().len() {
+                    assert_eq!(c.date_kind(i), want.date_kind(i));
+                }
+                at += c.row_count();
+            }
+            assert_eq!(at, want.row_count());
+        }
+    }
+}
+
+/// A file with nested columns: records, lists and maps in the editor, left out of a load as a binary
+/// column is, whichever path reads the others.
+#[test]
+fn nested_columns_are_records_and_lists_and_a_load_leaves_them_out() {
+    use bicraft_parquet::nested::Nested as N;
+    use bicraft_parquet::write_nested::{Field, Kind, Pages, to_bytes};
+    let value = N::Value;
+    let text = |s: &str| N::Value(bicraft_parquet::Value::Text(s.into()));
+    let group = |fields: Vec<(&str, N)>| N::Group(fields.into_iter().map(|(n, v)| (n.into(), v)).collect());
+    let list = |items: &[&str]| {
+        let items = items.iter().map(|s| group(vec![("element", text(s))]));
+        group(vec![("list", N::List(items.collect()))])
+    };
+    let fields = [
+        Field::value("Id", Kind::Int64),
+        Field::group(
+            "Place",
+            vec![Field::value("City", Kind::Text), Field::value("Zip", Kind::Int64)],
+        ),
+        Field::list("Tags"),
+        Field::map("Props"),
+        Field::value("Name", Kind::Text),
+    ];
+    let rows: Vec<N> = (0..3)
+        .map(|i| {
+            let int = |i: i64| value(bicraft_parquet::Value::Int(i));
+            let pair = group(vec![("key", text("k")), ("value", text(&format!("v{i}")))]);
+            let place = group(vec![("City", text("Lyon")), ("Zip", int(69_000 + i))]);
+            group(vec![
+                ("Id", int(i)),
+                ("Place", if i == 1 { N::Null } else { place }),
+                ("Tags", list(&["a", "b"][..i as usize])),
+                ("Props", group(vec![("key_value", N::List(vec![pair]))])),
+                ("Name", text(&format!("row {i}"))),
+            ])
+        })
+        .collect();
+    let (_dir, opts, p) = setup(&to_bytes(&fields, &rows, Pages::default()));
+    let doc = format!("Parquet.Document(File.Contents(\"{p}\"))");
+    let loaded = super::load_m_with(&doc, &opts).unwrap();
+    let evaluated = super::load_m_with(&format!("Table.Buffer({doc})"), &opts).unwrap();
+    assert_eq!(loaded, evaluated);
+    assert_eq!(loaded.left_out(), ["Place", "Tags", "Props"]);
+    assert_eq!(texts(&loaded, "Name"), ["row 0", "row 1", "row 2"]);
+    // the values the editor's steps work on
+    let steps = format!(
+        "let S = {doc}, P = Table.ExpandRecordColumn(S, \"Place\", {{\"City\", \"Zip\"}}), \
+         T = Table.TransformColumns(P, {{{{\"Tags\", each Text.Combine(_, \"+\"), type text}}, \
+         {{\"Props\", each _{{0}}[key] & \"=\" & _{{0}}[value], type text}}}}) \
+         in Table.TransformColumnTypes(T, {{{{\"City\", type text}}, {{\"Zip\", Int64.Type}}}})"
+    );
+    let t = super::load_m_with(&steps, &opts).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Id", "City", "Zip", "Tags", "Props", "Name"]);
+    assert_eq!(texts(&t, "Tags"), ["", "a", "a+b"]);
+    assert_eq!(texts(&t, "Props"), ["k=v0", "k=v1", "k=v2"]);
+    let zip = &t.column("Zip").unwrap().values;
+    assert_eq!(
+        zip[..],
+        [CellValue::Int(69_000), CellValue::Null, CellValue::Int(69_002)]
+    );
+    // its first rows
+    let first = super::load_m_with(&format!("Table.FirstN({doc}, 2)"), &opts).unwrap();
+    assert_eq!((first.row_count(), first.left_out().len()), (2, 3));
 }

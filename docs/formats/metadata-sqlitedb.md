@@ -44,13 +44,15 @@ General rules:
 - Every collection is sorted by `ID`; hierarchy levels by `Ordinal`, then `ID`.
 - Codes become the TMSL spellings TOM writes, and **a property at its TOM default is left out**,
   the way TOM serializes TMSL/TMDL. This makes the output equal to what `bicraft-tmsl` reads from
-  the same model's `model.bim` (no `"isHidden": false`, no `"summarizeBy": "default"`, …).
+  the same model's `model.bim` (no `"isHidden": false`, no `"summarizeBy": "default"`, …). A file
+  that spells a default out, or holds an empty text, means the same: both are cleared before a model
+  is compared with the stored one (`defaults.rs`), so they are never a change, nor a refused one.
 - Properties without a typed field go into the object's `extra` under their TMSL name, in a fixed
   order. Child collections the model does not type become JSON arrays in `extra`.
 - Annotations, extended properties and changed properties are child rows keyed by
   (`ObjectType`, `ObjectID`) and attach to the matching object (codes below).
-- The database name and compatibility level are **not** in `metadata.sqlitedb`; `name` stays
-  empty and `compatibility_level` `None` (see open questions).
+- The database name and compatibility level are **not** in `metadata.sqlitedb`: `name` stays
+  empty (see open questions), and `bicraft-pbix` reads the level from the backup's database document.
 
 | Source table | Model target | Notes |
 |---|---|---|
@@ -119,7 +121,7 @@ them.
 - Role `extra`: `description`, `members`. Table permission `extra`: `metadataPermission`
   (≠ default), `columnPermissions`, `annotations`.
 - Expression `extra`: `sourceLineageTag`, `queryGroup`, `expressionSource`,
-  `parameterValuesColumn: {name, table}`, `remoteParameterName`, `mAttributes`,
+  `parameterValuesColumn: {table, column}` (TOM's shape, as TMSL and TMDL read it), `remoteParameterName`, `mAttributes`,
   `excludedArtifacts`.
 - Table `extra` also holds `directLakeIndexingBehavior` (≠ default, code 3: the value the engine
   stores on every table, which TOM leaves out).
@@ -446,12 +448,12 @@ output).
 
 | Object | Written | Refused (`Error::UnsupportedChange`) |
 |---|---|---|
-| Model | `description`, annotations; the nested collections (cultures with translations and linguistic metadata, perspectives, query groups, functions, data sources) and extended / changed properties, see "Nested objects" | `culture`, scalar `extra` properties (data access options, default measure, …) |
-| Table | `description`, `isHidden`, annotations; nested: default detail rows, calculation group (description, precedence, item expressions, selection expressions, format strings), refresh policy, hierarchies (display properties), calendars, extended / changed properties | added, removed, renamed; `lineageTag`, partitions, scalar `extra` |
-| Column | `description`, `displayFolder`, `formatString`, `isHidden`, `summarizeBy`, `dataCategory`, `sortByColumn`, annotations; nested: variations, related column details, alternateOf, extended / changed properties | added, removed, renamed; `dataType`, `expression`, `sourceColumn`, `lineageTag`, scalar `extra` |
+| Model | `description`, `extra.defaultMeasure`, annotations; the nested collections (cultures with translations and linguistic metadata, perspectives, query groups, functions, data sources) and extended / changed properties, see "Nested objects"; the plain properties of `crates/metadata/src/scalars.rs` (data access options, implicit measures, parallelism, value filter behavior, …) | `culture`, `collation`, `defaultMode`, `storageLocation`: the stored rows follow them |
+| Table | `description`, `isHidden`, `lineageTag`, annotations, plain properties (`isPrivate`, `showAsVariationsOnly`, `sourceLineageTag`, …); nested: default detail rows, calculation group (description, precedence, item expressions, selection expressions, format strings), refresh policy, hierarchies (display properties), calendars, extended / changed properties; its partitions' names, query group, description, data view, annotations, data coverage definition, extended / changed properties | added, removed, renamed; what a partition loads |
+| Column | `description`, `displayFolder`, `formatString`, `isHidden`, `summarizeBy`, `dataCategory`, `sortByColumn`, `lineageTag`, annotations, plain properties (`isNullable`, `alignment`, `encodingHint`, `sourceProviderType`, …); nested: variations, related column details, alternateOf, extended / changed properties | added, removed, renamed; `dataType`, `expression`, `sourceColumn`, `isAvailableInMdx` |
 | Measure | added, removed (with its KPI, detail rows and format string definition), moved to another table, case-only rename; `expression`, `formatString`, `displayFolder`, `description`, `isHidden`, `lineageTag`, `extra.dataCategory` / `sourceLineageTag` / `isSimpleMeasure`, annotations; nested: `kpi`, `detailRowsDefinition`, `formatStringDefinition` (also on new measures), extended / changed properties | other `extra`; removing a measure that is still in a perspective or is the default measure |
-| Relationship | — | any difference |
-| Shared expression | `expression` (text only, no refresh semantics), `description`, annotations, extended / changed properties | added, removed, renamed; `kind`, `lineageTag`, other `extra` |
+| Relationship | extended / changed properties; `relationship.set`'s name, activity, filtering, integrity and date join | any other difference |
+| Shared expression | added, removed, renamed (the lineage tag of one whose name is gone); `expression` (text only, no refresh semantics), `description`, `kind`, `lineageTag`, query group, expression source, bound column, annotations, extended / changed properties | removed while a partition or another expression comes from it |
 | Role | added, removed, case-only rename; `modelPermission`, `extra.description`, annotations; nested: `members`, extended / changed properties | other `extra` |
 | Table permission | added, removed; `filterExpression`, `extra.metadataPermission`; nested: `columnPermissions`, annotations, extended / changed properties | other `extra`; a permission on a table the model does not have |
 
@@ -766,7 +768,9 @@ bicraft-generated files); Microsoft's public "Model relationships in Power BI De
 lists *Both* as the only cross filter option for one-to-one. BIcraft
 defaults one-to-one to both, refuses `single` and flags such a relationship in `model.validate`. The engine also re-encodes a value-encoded "many" end as hash when
 it builds a relationship; BIcraft keeps the stored encoding (the index then spans the column's
-value-encoded ids) and the engine loads it and answers the same queries.
+value-encoded ids) and the engine loads it and answers the same queries. When those ids lie far
+apart ([`vertipaq.md`](vertipaq.md), the encoder's rules), or the "one" end is value-encoded, BIcraft
+writes the table again from its stored rows and the column gets a dictionary, as the engine's does.
 
 ### Rows written for a new hierarchy
 
@@ -795,6 +799,24 @@ the encoder's for new ones. The level columns' own storage is not touched. Remov
 hierarchy drops its rows, its `U$` table and its `PerspectiveHierarchy` rows; changing its
 levels (names, columns, order) is a removal and an addition.
 
+### Rows written for new values of a kept column
+
+A column whose definition changed, or whose values another change moves, keeps its `Column` row and
+`ID`, so what refers to it (levels, sort-by, variations, perspectives, permissions) is left alone. Its
+storage is removed and written again as a new column's (above), but for:
+
+| Row | What differs |
+|---|---|
+| `Column` | `ColumnStorageID` and `AttributeHierarchyID` name the new rows; `ExplicitDataType`, `InferredDataType`, `Expression`, `SourceColumn` and `IsAvailableInMDX` follow the model; `State` 1, no `ErrorMessage`; both modification times become now |
+| `ColumnStorage` | the same `StoragePosition` |
+| `DictionaryStorage`, `ColumnPartitionStorage`, `AttributeHierarchyStorage` | `DataVersion` one more than the highest they had; the files' names start with it |
+
+The relationships that end on the column (but many-to-many ones, which store no index) and the user
+hierarchies with a level on it are removed and added back, their indexes holding the column's data
+ids, and the `Variation` rows that named them (`RelationshipID`, `DefaultHierarchyID`) are written
+again; a column sorted by it is written again too, for its order. Written by our own code and read back by it; not opened in
+Desktop yet (G479).
+
 ### Removals
 
 Removing an object deletes every row of its subtree in the graph above (system tables
@@ -804,26 +826,27 @@ goes to `plan.remove`.
 
 | Object | Also |
 |---|---|
-| column | `PerspectiveColumn`, `ColumnPermission`, `Variation` rows; other columns sorted by it get `SortByColumnID` 0; the table's remaining `StoragePosition`s are renumbered 0, 1, … (a removed column leaves no gap; a fresh load never has one); the table's `ModifiedTime`/`StructureModifiedTime` become now |
-| table | measures (with `KPI`, `DetailRowsDefinition`, `FormatStringDefinition`, `PerspectiveMeasure`), hierarchies (with `Level`, `HierarchyStorage`, the `U$` table), `TablePermission` + `ColumnPermission`, `PerspectiveTable` + children, `RefreshPolicy`, the default detail rows definition, a calculation group (`CalculationGroup`, its `CalculationItem` and `CalculationExpression` rows with their `FormatStringDefinition`s) |
+| column | `PerspectiveColumn`, `ColumnPermission`, `Variation`, `AlternateOf`, `GroupByColumn` and `CalendarColumnReference` rows, its own and those of other columns that name it; `ParameterValuesColumnID` 0; other columns sorted by it get `SortByColumnID` 0; the table's remaining `StoragePosition`s are renumbered 0, 1, … (a removed column leaves no gap; a fresh load never has one); the table's `ModifiedTime`/`StructureModifiedTime` become now |
+| table | measures (with `KPI`, `DetailRowsDefinition`, `FormatStringDefinition`, `PerspectiveMeasure`), hierarchies (with `Level`, `HierarchyStorage`, the `U$` table), `TablePermission` + `ColumnPermission`, `PerspectiveTable` + children, `Calendar` with its groups, the `AlternateOf` rows over it, `RefreshPolicy`, the default detail rows definition, a calculation group (`CalculationGroup`, its `CalculationItem` and `CalculationExpression` rows with their `FormatStringDefinition`s) |
 | relationship | `RelationshipStorage` (both IDs), `RelationshipIndexStorage`, `R$` tables; the former "one" end keeps its flags (its data is still unique) |
 
 ### Refused (`UnsupportedChange`)
 
 - removing the row-number column, a calculated-table column (the table expression defines the
   columns: the engine brings it back on the next calculation, engine-observed; the engine's
-  `column.remove` rewrites the expression instead, which replaces the table), a column or table a kept relationship uses, a column referenced by `Level`,
-  `Variation`, `AlternateOf`, `GroupByColumn`, `RelatedColumnDetails`,
+  `column.remove` rewrites the expression instead, which replaces the table), a column or table a kept relationship uses, a column
+  the edited model still names in a `Level`,
+  `Variation`, `AlternateOf`, `GroupByColumn`,
   `CalendarColumnReference`, `ColumnPermission`, `PerspectiveColumn` or an expression's
   `ParameterValuesColumnID`, a column still named as `sortByColumn` in the edited model;
-- removing a table with calendars or holding the default measure;
+- removing a table holding the measure the edited model still has as default;
 - adding a table without encoded data, whose partitions do not match the encoded ones (one,
   or several `m`/`query` partitions with `EncodedTable::partitions`), a partition source
   other than `calculated`/`m`/`query`/`calculationGroup` or with source properties (data
-  source, expression source), or with default detail rows;
+  source, expression source);
 - adding a hierarchy without encoded nodes, without levels, with a repeated level name or
   column, or a level on a column without attribute hierarchy; removing one a date variation
-  uses;
+  of the edited model uses;
 - adding a column without encoded data, to a table without a partition, a row-number or
   calculated-table column, encoded data whose row count differs from the partition's, or whose
   attribute hierarchy disagrees with `isAvailableInMdx`. A table of several partitions
@@ -835,7 +858,9 @@ goes to `plan.remove`.
 - adding a relationship without a name, whose ends do not resolve, of a cardinality other
   than many-to-one, one-to-one or many-to-many, or (many-to-one, one-to-one) without its
   encoded `R$` index(es) or whose "one" end(s) are not hash-encoded;
-- everything pass 2 refuses (renames, data type or expression changes, partition changes, …).
+- everything pass 2 refuses (renames, data type or expression changes of a column given no new data,
+  partition changes, …);
+- `isAvailableInMdx: false` on a column another is sorted by (the engine refuses it).
 
 ### Calculation groups and in-place relationship changes (M9.2)
 
@@ -893,7 +918,9 @@ on the axis and in the table, and the URL column is drawn as links.
 
 Removing a table that `Variation` rows reference (an auto date table) is refused by the structural
 writer only while the edited model keeps a variation that uses one of its columns; the
-variations `column.remove_variation` / `table.remove` drop go with the edit.
+variations `column.remove_variation` / `table.remove` drop go with the edit. A variation goes with its own
+column or table; when a table is given new rows, removed and added back, the variations of the
+other tables that go through it are left out of the first stage and written again by the second.
 
 ### Encoder adapter
 
@@ -950,8 +977,8 @@ adapter wrote `m5/add_table.pbix` this way):
 3. **Multi-partition tables**: done (G10 for new columns, 2026-10-14 for new and replaced
    tables, engine-checked).
 4. **New user hierarchies**: done (2026-10-14, engine-checked, see above).
-5. **Relationships to a value-encoded "one" end**: refused; the column would have to be
-   re-encoded as hash first. `RIViolationCount` stays 0 (referential-integrity violations are
+5. **Relationships to a value-encoded "one" end**: refused by the metadata writer; the structural
+   save writes that column again first, with a dictionary (G652; `pbix-package.md`, "Structural saves"). `RIViolationCount` stays 0 (referential-integrity violations are
    not counted).
 6. **Renames** (table, column): `write_structural_sqlitedb_renamed_at` renames the object rows
    only (`Table.Name`, `Column.ExplicitName`, times now); storage names, folders, files and
@@ -1037,9 +1064,10 @@ What BIcraft writes (same check, images loaded by the engine and its DMVs read b
 
 ## Open questions
 
-1. **Compatibility level and database name.** Not in `metadata.sqlitedb` (`DBPROPERTIES` has
-   `SCHEMAVERSION`, not the compatibility level). Probably in the ABF's database XML; the
-   container reader should fill them in.
+1. **Database name.** Not in `metadata.sqlitedb`. The backup's database document
+   (`<id>.<version>.db.xml`, [datamodel-fresh.md](datamodel-fresh.md)) holds it and the compatibility
+   level. The level is read from there, and raised there when an edit needs a higher one (a level never goes
+   down), since 2026-12-24 (`crates/abf/src/database.rs`); the name, a GUID in the files Desktop writes, is not read.
 2. **`IsAvailableInMDX`.** Why the reference TMDL omits `false` for columns where the database
    stores `0`: Desktop may set it as an engine optimization without exposing it through TOM, or
    the serializer may skip it for calculated-table columns. Needs a Desktop round trip. Settled

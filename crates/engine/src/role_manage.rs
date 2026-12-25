@@ -126,7 +126,7 @@ pub(crate) fn role_check_filter(s: &Session, p: &Value) -> Result<Value, String>
                 .iter()
                 .find(|x| x.name.eq_ignore_ascii_case(r))
                 .map(|x| x.name.clone())
-                .ok_or_else(|| format!("no role named `{r}`"))?,
+                .ok_or_else(|| crate::not_found::role(m, r))?,
         ),
     };
     if filter.trim().is_empty() {

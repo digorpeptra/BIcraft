@@ -1,0 +1,1492 @@
+{
+ "made": {
+  "model": {
+   "tables": [
+    {
+     "name": "Product",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Code",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Name",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Price",
+       "data_type": "double",
+       "hidden": false
+      },
+      {
+       "name": "Family",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Name (groups)",
+       "data_type": "string",
+       "expression": "SWITCH(\n    TRUE,\n    ISBLANK('Product'[Name]), \"(Blank)\",\n    'Product'[Name] IN {\"Thé vert\", \"Café\"}, \"Hot\",\n    \"Other\"\n)",
+       "hidden": false
+      }
+     ],
+     "measures": [],
+     "hierarchies": [
+      {
+       "name": "Families"
+      }
+     ]
+    },
+    {
+     "name": "Sales",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Date",
+       "data_type": "dateTime",
+       "hidden": false,
+       "format_string": "Long Date"
+      },
+      {
+       "name": "Code",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Quantity",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Amount",
+       "data_type": "decimal",
+       "hidden": false
+      },
+      {
+       "name": "Paid",
+       "data_type": "boolean",
+       "hidden": false,
+       "format_string": "\"TRUE\";\"TRUE\";\"FALSE\""
+      },
+      {
+       "name": "Twice",
+       "data_type": "int64",
+       "expression": "Sales[Quantity] * 2",
+       "hidden": false,
+       "format_string": "0"
+      }
+     ],
+     "measures": [
+      {
+       "name": "Total",
+       "expression": "SUM(Sales[Amount])",
+       "format_string": "#,0.00 €",
+       "display_folder": "Sales\\Base",
+       "description": "Sum of the amounts"
+      },
+      {
+       "name": "Average",
+       "expression": "DIVIDE([Total], SUM(Sales[Quantity]))",
+       "format_string_definition": "IF([Total]>100,\"0.0\",\"0.000\")"
+      },
+      {
+       "name": "Plus one",
+       "expression": "Help.Plus([Total])"
+      }
+     ],
+     "hierarchies": []
+    },
+    {
+     "name": "Date",
+     "kind": "calculated",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Date",
+       "data_type": "dateTime",
+       "hidden": false,
+       "format_string": "Long Date"
+      },
+      {
+       "name": "Year",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Quarter",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Month Number",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Month",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Month Number"
+      },
+      {
+       "name": "Month Year Number",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Month Year",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Month Year Number"
+      },
+      {
+       "name": "Week of Year",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Day of Week Number",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Day of Week",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Day of Week Number"
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "By family",
+     "kind": "calculated",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Family",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "T",
+       "data_type": "decimal",
+       "hidden": false
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "Csv",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "k",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "v",
+       "data_type": "double",
+       "hidden": false
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "Shown",
+     "kind": "calculation_group",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Name",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Ordinal"
+      },
+      {
+       "name": "Ordinal",
+       "data_type": "int64",
+       "hidden": true
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    }
+   ],
+   "relationships": [
+    {
+     "from": "Sales[Code]",
+     "to": "Product[Code]",
+     "is_active": true,
+     "cross_filter": "single"
+    },
+    {
+     "from": "Sales[Date]",
+     "to": "Date[Date]",
+     "is_active": true,
+     "cross_filter": "single"
+    }
+   ],
+   "roles": [
+    {
+     "name": "Drinks only",
+     "table_permissions": [
+      {
+       "table": "Product",
+       "filter_expression": "Product[Family] = \"Drinks\""
+      }
+     ]
+    }
+   ],
+   "expressions": [
+    {
+     "name": "Base",
+     "expression": "\"abc\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+    }
+   ],
+   "functions": [
+    {
+     "name": "Help.Plus",
+     "expression": "(x : NUMERIC) => x + 1"
+    }
+   ],
+   "cultures": [
+    {
+     "name": "fr-FR"
+    },
+    {
+     "name": "en-US"
+    }
+   ],
+   "perspectives": [
+    {
+     "name": "Simple"
+    }
+   ],
+   "annotations": [
+    {
+     "name": "House",
+     "value": "yes"
+    }
+   ]
+  },
+  "report": {
+   "pages": [
+    {
+     "display_name": "Home",
+     "visuals": [
+      "image",
+      "pageNavigator",
+      "textbox"
+     ]
+    },
+    {
+     "display_name": "Detail",
+     "visuals": [
+      "card|Values=[Total]",
+      "clusteredColumnChart|Category=Product[Name]|Rows=Product[Family]|Y=[Total]|Series=Product[Family]",
+      "group",
+      "lineChart|Category=Date[Date]|Y=[Total]",
+      "pieChart|Category=Product[Family]|Y=Sum(Sales[Quantity])",
+      "pivotTable|Rows=Product[Family]|Rows=Product[Name]|Columns=Sales[Paid]|Values=[Total]",
+      "scatterChart|Category=Product[Name]|X=[Total]|Y=Sum(Sales[Quantity])",
+      "slicer|Values=Product[Family]",
+      "tableEx|Values=Product[Name]|Values=Product[Family]|Values=[Total]|Values=sparkline of [Total] by Date[Date]|Values=visual calculation [So far]"
+     ]
+    },
+    {
+     "display_name": "Bubble",
+     "visuals": []
+    }
+   ],
+   "fields": [
+    "Date[Date]",
+    "Product[Family]",
+    "Product[Name]",
+    "Sales[Paid]",
+    "Sum(Sales[Quantity])",
+    "[Total]",
+    "sparkline of [Total] by Date[Date]",
+    "visual calculation [So far]"
+   ]
+  },
+  "bookmarks": [
+   {
+    "name": "9de2a9a32303058f04c6",
+    "display_name": "Start",
+    "group": "Views"
+   },
+   {
+    "name": "a16d5abac96ef4303eb0",
+    "display_name": "End",
+    "group": "Views"
+   }
+  ],
+  "theme": {
+   "theme_name": "House"
+  },
+  "report_measures": [
+   {
+    "name": "Threefold",
+    "expression": "[Total] * 3"
+   }
+  ],
+  "translations": [
+   {
+    "culture": "fr-FR",
+    "object": {
+     "table": "Sales"
+    },
+    "property": "caption",
+    "value": "Ventes"
+   }
+  ],
+  "queries": [
+   {
+    "query": "EVALUATE 'Product'",
+    "rows": [
+     {
+      "Product[Code]": "P1",
+      "Product[Name]": "Thé vert",
+      "Product[Price]": 3.5,
+      "Product[Family]": "Drinks",
+      "Product[Name (groups)]": "Hot"
+     },
+     {
+      "Product[Code]": "P2",
+      "Product[Name]": "Café",
+      "Product[Price]": 4.25,
+      "Product[Family]": "Drinks",
+      "Product[Name (groups)]": "Hot"
+     },
+     {
+      "Product[Code]": "P3",
+      "Product[Name]": "Sablé",
+      "Product[Price]": 2.0,
+      "Product[Family]": "Food",
+      "Product[Name (groups)]": "Other"
+     },
+     {
+      "Product[Code]": "P4",
+      "Product[Name]": "Miel",
+      "Product[Price]": 7.9,
+      "Product[Family]": "",
+      "Product[Name (groups)]": "Other"
+     },
+     {
+      "Product[Code]": "P5",
+      "Product[Name]": "日本茶",
+      "Product[Price]": 12.0,
+      "Product[Family]": "Drinks",
+      "Product[Name (groups)]": "Other"
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Sales'",
+    "rows": [
+     {
+      "Sales[Date]": "2025-01-01T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 1,
+      "Sales[Amount]": 3.1,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 2
+     },
+     {
+      "Sales[Date]": "2025-02-08T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 2,
+      "Sales[Amount]": 6.2,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 4
+     },
+     {
+      "Sales[Date]": "2025-03-15T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 3,
+      "Sales[Amount]": 9.3,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 6
+     },
+     {
+      "Sales[Date]": "2025-04-22T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 4,
+      "Sales[Amount]": 12.4,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 8
+     },
+     {
+      "Sales[Date]": "2025-05-01T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 5,
+      "Sales[Amount]": 15.5,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 10
+     },
+     {
+      "Sales[Date]": "2025-06-08T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 6,
+      "Sales[Amount]": 18.6,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 12
+     },
+     {
+      "Sales[Date]": "2025-07-15T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 7,
+      "Sales[Amount]": 21.7,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 14
+     },
+     {
+      "Sales[Date]": "2025-08-22T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 8,
+      "Sales[Amount]": 24.8,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 16
+     },
+     {
+      "Sales[Date]": "2025-09-01T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 9,
+      "Sales[Amount]": 27.9,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 18
+     },
+     {
+      "Sales[Date]": "2025-10-08T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 1,
+      "Sales[Amount]": 31.0,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 2
+     },
+     {
+      "Sales[Date]": "2025-11-15T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 2,
+      "Sales[Amount]": 34.1,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 4
+     },
+     {
+      "Sales[Date]": "2025-12-22T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 3,
+      "Sales[Amount]": 37.2,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 6
+     },
+     {
+      "Sales[Date]": "2025-01-01T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 4,
+      "Sales[Amount]": 40.3,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 8
+     },
+     {
+      "Sales[Date]": "2025-02-08T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 5,
+      "Sales[Amount]": 3.1,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 10
+     },
+     {
+      "Sales[Date]": "2025-03-15T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 6,
+      "Sales[Amount]": 6.2,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 12
+     },
+     {
+      "Sales[Date]": "2025-04-22T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 7,
+      "Sales[Amount]": 9.3,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 14
+     },
+     {
+      "Sales[Date]": "2025-05-01T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 8,
+      "Sales[Amount]": 12.4,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 16
+     },
+     {
+      "Sales[Date]": "2025-06-08T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 9,
+      "Sales[Amount]": 15.5,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 18
+     },
+     {
+      "Sales[Date]": "2025-07-15T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 1,
+      "Sales[Amount]": 18.6,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 2
+     },
+     {
+      "Sales[Date]": "2025-08-22T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 2,
+      "Sales[Amount]": 21.7,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 4
+     },
+     {
+      "Sales[Date]": "2025-09-01T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 3,
+      "Sales[Amount]": 24.8,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 6
+     },
+     {
+      "Sales[Date]": "2025-10-08T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 4,
+      "Sales[Amount]": 27.9,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 8
+     },
+     {
+      "Sales[Date]": "2025-11-15T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 5,
+      "Sales[Amount]": 31.0,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 10
+     },
+     {
+      "Sales[Date]": "2025-12-22T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 6,
+      "Sales[Amount]": 34.1,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 12
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'By family'",
+    "rows": [
+     {
+      "By family[Family]": "Drinks",
+      "By family[T]": 269.7
+     },
+     {
+      "By family[Family]": "Food",
+      "By family[T]": 120.9
+     },
+     {
+      "By family[Family]": "",
+      "By family[T]": 96.1
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Csv'",
+    "rows": [
+     {
+      "Csv[k]": "a",
+      "Csv[v]": 1.5
+     },
+     {
+      "Csv[k]": "b",
+      "Csv[v]": 2.25
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"days\", COUNTROWS('Date'))",
+    "rows": [
+     {
+      "[days]": 365
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Total])",
+    "rows": [
+     {
+      "[x]": 486.7
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Average])",
+    "rows": [
+     {
+      "[x]": 4.3847
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Plus one])",
+    "rows": [
+     {
+      "[x]": 487.7
+     }
+    ]
+   }
+  ]
+ },
+ "recovered": {
+  "model": {
+   "tables": [
+    {
+     "name": "Product",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Code",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Name",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Price",
+       "data_type": "double",
+       "hidden": false
+      },
+      {
+       "name": "Family",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Name (groups)",
+       "data_type": "string",
+       "expression": "SWITCH(\n    TRUE,\n    ISBLANK('Product'[Name]), \"(Blank)\",\n    'Product'[Name] IN {\"Thé vert\", \"Café\"}, \"Hot\",\n    \"Other\"\n)",
+       "hidden": false
+      }
+     ],
+     "measures": [],
+     "hierarchies": [
+      {
+       "name": "Families"
+      }
+     ]
+    },
+    {
+     "name": "Sales",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Date",
+       "data_type": "dateTime",
+       "hidden": false,
+       "format_string": "Long Date"
+      },
+      {
+       "name": "Code",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Quantity",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Amount",
+       "data_type": "decimal",
+       "hidden": false
+      },
+      {
+       "name": "Paid",
+       "data_type": "boolean",
+       "hidden": false,
+       "format_string": "\"TRUE\";\"TRUE\";\"FALSE\""
+      },
+      {
+       "name": "Twice",
+       "data_type": "int64",
+       "expression": "Sales[Quantity] * 2",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Amount (bins)",
+       "data_type": "double",
+       "expression": "IF(\n    ISBLANK('Sales'[Amount]),\n    BLANK(),\n    IF(\n        'Sales'[Amount] >= 0,\n        ROUNDDOWN('Sales'[Amount] / 10, 0) * 10,\n        ROUNDUP('Sales'[Amount] / 10, 0) * 10\n    )\n)",
+       "hidden": false
+      }
+     ],
+     "measures": [
+      {
+       "name": "Total",
+       "expression": "SUM(Sales[Amount])",
+       "format_string": "#,0.00 €",
+       "display_folder": "Sales\\Base",
+       "description": "Sum of the amounts"
+      },
+      {
+       "name": "Mean",
+       "expression": "DIVIDE([Total], SUM(Sales[Quantity]))",
+       "format_string_definition": "IF([Total]>100,\"0.0\",\"0.000\")"
+      },
+      {
+       "name": "Kept",
+       "expression": "[Total] * 4",
+       "format_string": "0.0"
+      }
+     ],
+     "hierarchies": []
+    },
+    {
+     "name": "Date",
+     "kind": "calculated",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Date",
+       "data_type": "dateTime",
+       "hidden": false,
+       "format_string": "Long Date"
+      },
+      {
+       "name": "Year",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Quarter",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "Month Number",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Month",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Month Number"
+      },
+      {
+       "name": "Month Year Number",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Month Year",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Month Year Number"
+      },
+      {
+       "name": "Week of Year",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Day of Week Number",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      },
+      {
+       "name": "Day of Week",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Day of Week Number"
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "By family",
+     "kind": "calculated",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Family",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "T",
+       "data_type": "decimal",
+       "hidden": false
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "Csv",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "key",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "v",
+       "data_type": "double",
+       "hidden": false
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "Shown",
+     "kind": "calculation_group",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Name",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Ordinal"
+      },
+      {
+       "name": "Ordinal",
+       "data_type": "int64",
+       "hidden": true
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "Kept table",
+     "kind": "data",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "a",
+       "data_type": "string",
+       "hidden": false
+      },
+      {
+       "name": "n",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    },
+    {
+     "name": "Discount",
+     "kind": "calculated",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Discount",
+       "data_type": "int64",
+       "hidden": false,
+       "format_string": "0"
+      }
+     ],
+     "measures": [
+      {
+       "name": "Discount Value",
+       "expression": "SELECTEDVALUE('Discount'[Discount], 5)"
+      }
+     ],
+     "hierarchies": []
+    },
+    {
+     "name": "Axis",
+     "kind": "calculated",
+     "hidden": false,
+     "columns": [
+      {
+       "name": "Axis",
+       "data_type": "string",
+       "hidden": false,
+       "sort_by_column": "Axis Order"
+      },
+      {
+       "name": "Axis Fields",
+       "data_type": "string",
+       "hidden": true,
+       "sort_by_column": "Axis Order"
+      },
+      {
+       "name": "Axis Order",
+       "data_type": "int64",
+       "hidden": true
+      }
+     ],
+     "measures": [],
+     "hierarchies": []
+    }
+   ],
+   "relationships": [
+    {
+     "from": "Sales[Code]",
+     "to": "Product[Code]",
+     "is_active": true,
+     "cross_filter": "single"
+    },
+    {
+     "from": "Sales[Date]",
+     "to": "Date[Date]",
+     "is_active": true,
+     "cross_filter": "both"
+    }
+   ],
+   "roles": [
+    {
+     "name": "Drinks only",
+     "table_permissions": [
+      {
+       "table": "Product",
+       "filter_expression": "Product[Family] = \"Drinks\""
+      }
+     ]
+    },
+    {
+     "name": "Kept role",
+     "table_permissions": []
+    }
+   ],
+   "expressions": [
+    {
+     "name": "Base",
+     "expression": "\"abc\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+    }
+   ],
+   "functions": [
+    {
+     "name": "Help.Plus",
+     "expression": "(x : NUMERIC) => x + 1"
+    }
+   ],
+   "cultures": [
+    {
+     "name": "fr-FR"
+    },
+    {
+     "name": "en-US"
+    }
+   ],
+   "perspectives": [
+    {
+     "name": "Simple"
+    }
+   ],
+   "annotations": [
+    {
+     "name": "House",
+     "value": "yes"
+    }
+   ]
+  },
+  "report": {
+   "pages": [
+    {
+     "display_name": "Home",
+     "visuals": [
+      "image",
+      "pageNavigator",
+      "slicer|Values=Discount[Discount]",
+      "textbox"
+     ]
+    },
+    {
+     "display_name": "Detail",
+     "visuals": [
+      "card|Values=[Total]",
+      "clusteredColumnChart|Category=Product[Name]|Rows=Product[Family]|Y=[Total]|Series=Product[Family]",
+      "group",
+      "lineChart|Category=Date[Date]|Y=[Total]",
+      "pieChart|Category=Product[Family]|Y=Sum(Sales[Quantity])",
+      "pivotTable|Rows=Product[Family]|Rows=Product[Name]|Columns=Sales[Paid]|Values=[Total]",
+      "scatterChart|Category=Product[Name]|X=[Total]|Y=Sum(Sales[Quantity])",
+      "slicer|Values=Product[Family]",
+      "tableEx|Values=Product[Name]|Values=Product[Family]|Values=[Total]|Values=sparkline of [Total] by Date[Date]|Values=visual calculation [So far]"
+     ]
+    },
+    {
+     "display_name": "Bubble",
+     "visuals": []
+    },
+    {
+     "display_name": "Kept page",
+     "visuals": [
+      "barChart|Category=Product[Name]|Y=[Kept]"
+     ]
+    }
+   ],
+   "fields": [
+    "Date[Date]",
+    "Discount[Discount]",
+    "Product[Family]",
+    "Product[Name]",
+    "Sales[Paid]",
+    "Sum(Sales[Quantity])",
+    "[Kept]",
+    "[Total]",
+    "sparkline of [Total] by Date[Date]",
+    "visual calculation [So far]"
+   ]
+  },
+  "bookmarks": [
+   {
+    "name": "9de2a9a32303058f04c6",
+    "display_name": "Start",
+    "group": "Views"
+   },
+   {
+    "name": "a16d5abac96ef4303eb0",
+    "display_name": "End",
+    "group": "Views"
+   },
+   {
+    "name": "24c9c1ec5424b5d7378b",
+    "display_name": "Kept view"
+   }
+  ],
+  "theme": {
+   "theme_name": "House"
+  },
+  "report_measures": [
+   {
+    "name": "Threefold",
+    "expression": "[Total] * 3"
+   }
+  ],
+  "translations": [
+   {
+    "culture": "fr-FR",
+    "object": {
+     "table": "Sales"
+    },
+    "property": "caption",
+    "value": "Ventes"
+   }
+  ],
+  "queries": [
+   {
+    "query": "EVALUATE 'Product'",
+    "rows": [
+     {
+      "Product[Code]": "P1",
+      "Product[Name]": "Thé vert",
+      "Product[Price]": 3.5,
+      "Product[Family]": "Drinks",
+      "Product[Name (groups)]": "Hot"
+     },
+     {
+      "Product[Code]": "P2",
+      "Product[Name]": "Café",
+      "Product[Price]": 4.25,
+      "Product[Family]": "Drinks",
+      "Product[Name (groups)]": "Hot"
+     },
+     {
+      "Product[Code]": "P3",
+      "Product[Name]": "Sablé",
+      "Product[Price]": 2.0,
+      "Product[Family]": "Food",
+      "Product[Name (groups)]": "Other"
+     },
+     {
+      "Product[Code]": "P4",
+      "Product[Name]": "Miel",
+      "Product[Price]": 7.9,
+      "Product[Family]": "",
+      "Product[Name (groups)]": "Other"
+     },
+     {
+      "Product[Code]": "P5",
+      "Product[Name]": "日本茶",
+      "Product[Price]": 12.0,
+      "Product[Family]": "Drinks",
+      "Product[Name (groups)]": "Other"
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Sales'",
+    "rows": [
+     {
+      "Sales[Date]": "2025-01-01T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 1,
+      "Sales[Amount]": 3.1,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 2,
+      "Sales[Amount (bins)]": 0.0
+     },
+     {
+      "Sales[Date]": "2025-02-08T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 2,
+      "Sales[Amount]": 6.2,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 4,
+      "Sales[Amount (bins)]": 0.0
+     },
+     {
+      "Sales[Date]": "2025-03-15T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 3,
+      "Sales[Amount]": 9.3,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 6,
+      "Sales[Amount (bins)]": 0.0
+     },
+     {
+      "Sales[Date]": "2025-04-22T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 4,
+      "Sales[Amount]": 12.4,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 8,
+      "Sales[Amount (bins)]": 10.0
+     },
+     {
+      "Sales[Date]": "2025-05-01T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 5,
+      "Sales[Amount]": 15.5,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 10,
+      "Sales[Amount (bins)]": 10.0
+     },
+     {
+      "Sales[Date]": "2025-06-08T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 6,
+      "Sales[Amount]": 18.6,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 12,
+      "Sales[Amount (bins)]": 10.0
+     },
+     {
+      "Sales[Date]": "2025-07-15T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 7,
+      "Sales[Amount]": 21.7,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 14,
+      "Sales[Amount (bins)]": 20.0
+     },
+     {
+      "Sales[Date]": "2025-08-22T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 8,
+      "Sales[Amount]": 24.8,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 16,
+      "Sales[Amount (bins)]": 20.0
+     },
+     {
+      "Sales[Date]": "2025-09-01T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 9,
+      "Sales[Amount]": 27.9,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 18,
+      "Sales[Amount (bins)]": 20.0
+     },
+     {
+      "Sales[Date]": "2025-10-08T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 1,
+      "Sales[Amount]": 31.0,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 2,
+      "Sales[Amount (bins)]": 30.0
+     },
+     {
+      "Sales[Date]": "2025-11-15T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 2,
+      "Sales[Amount]": 34.1,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 4,
+      "Sales[Amount (bins)]": 30.0
+     },
+     {
+      "Sales[Date]": "2025-12-22T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 3,
+      "Sales[Amount]": 37.2,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 6,
+      "Sales[Amount (bins)]": 30.0
+     },
+     {
+      "Sales[Date]": "2025-01-01T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 4,
+      "Sales[Amount]": 40.3,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 8,
+      "Sales[Amount (bins)]": 40.0
+     },
+     {
+      "Sales[Date]": "2025-02-08T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 5,
+      "Sales[Amount]": 3.1,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 10,
+      "Sales[Amount (bins)]": 0.0
+     },
+     {
+      "Sales[Date]": "2025-03-15T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 6,
+      "Sales[Amount]": 6.2,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 12,
+      "Sales[Amount (bins)]": 0.0
+     },
+     {
+      "Sales[Date]": "2025-04-22T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 7,
+      "Sales[Amount]": 9.3,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 14,
+      "Sales[Amount (bins)]": 0.0
+     },
+     {
+      "Sales[Date]": "2025-05-01T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 8,
+      "Sales[Amount]": 12.4,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 16,
+      "Sales[Amount (bins)]": 10.0
+     },
+     {
+      "Sales[Date]": "2025-06-08T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 9,
+      "Sales[Amount]": 15.5,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 18,
+      "Sales[Amount (bins)]": 10.0
+     },
+     {
+      "Sales[Date]": "2025-07-15T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 1,
+      "Sales[Amount]": 18.6,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 2,
+      "Sales[Amount (bins)]": 10.0
+     },
+     {
+      "Sales[Date]": "2025-08-22T00:00:00",
+      "Sales[Code]": "P5",
+      "Sales[Quantity]": 2,
+      "Sales[Amount]": 21.7,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 4,
+      "Sales[Amount (bins)]": 20.0
+     },
+     {
+      "Sales[Date]": "2025-09-01T00:00:00",
+      "Sales[Code]": "P1",
+      "Sales[Quantity]": 3,
+      "Sales[Amount]": 24.8,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 6,
+      "Sales[Amount (bins)]": 20.0
+     },
+     {
+      "Sales[Date]": "2025-10-08T00:00:00",
+      "Sales[Code]": "P2",
+      "Sales[Quantity]": 4,
+      "Sales[Amount]": 27.9,
+      "Sales[Paid]": true,
+      "Sales[Twice]": 8,
+      "Sales[Amount (bins)]": 20.0
+     },
+     {
+      "Sales[Date]": "2025-11-15T00:00:00",
+      "Sales[Code]": "P3",
+      "Sales[Quantity]": 5,
+      "Sales[Amount]": 31.0,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 10,
+      "Sales[Amount (bins)]": 30.0
+     },
+     {
+      "Sales[Date]": "2025-12-22T00:00:00",
+      "Sales[Code]": "P4",
+      "Sales[Quantity]": 6,
+      "Sales[Amount]": 34.1,
+      "Sales[Paid]": false,
+      "Sales[Twice]": 12,
+      "Sales[Amount (bins)]": 30.0
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'By family'",
+    "rows": [
+     {
+      "By family[Family]": "Drinks",
+      "By family[T]": 269.7
+     },
+     {
+      "By family[Family]": "Food",
+      "By family[T]": 120.9
+     },
+     {
+      "By family[Family]": "",
+      "By family[T]": 96.1
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Csv'",
+    "rows": [
+     {
+      "Csv[key]": "a",
+      "Csv[v]": 1.5
+     },
+     {
+      "Csv[key]": "b",
+      "Csv[v]": 2.25
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Kept table'",
+    "rows": [
+     {
+      "Kept table[a]": "x",
+      "Kept table[n]": 1
+     },
+     {
+      "Kept table[a]": "y",
+      "Kept table[n]": 2
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Discount'",
+    "rows": [
+     {
+      "Discount[Discount]": 0
+     },
+     {
+      "Discount[Discount]": 5
+     },
+     {
+      "Discount[Discount]": 10
+     },
+     {
+      "Discount[Discount]": 15
+     },
+     {
+      "Discount[Discount]": 20
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE 'Axis'",
+    "rows": [
+     {
+      "Axis[Axis]": "Name",
+      "Axis[Axis Fields]": "'Product'[Name]",
+      "Axis[Axis Order]": 0
+     },
+     {
+      "Axis[Axis]": "Family",
+      "Axis[Axis Fields]": "'Product'[Family]",
+      "Axis[Axis Order]": 1
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"days\", COUNTROWS('Date'))",
+    "rows": [
+     {
+      "[days]": 365
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Total])",
+    "rows": [
+     {
+      "[x]": 486.7
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Mean])",
+    "rows": [
+     {
+      "[x]": 4.3847
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Kept])",
+    "rows": [
+     {
+      "[x]": 1946.8
+     }
+    ]
+   },
+   {
+    "query": "EVALUATE ROW(\"x\", [Discount Value])",
+    "rows": [
+     {
+      "[x]": 5
+     }
+    ]
+   }
+  ]
+ }
+}

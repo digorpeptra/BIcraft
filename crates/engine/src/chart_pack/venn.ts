@@ -6,16 +6,12 @@
 // crates/render/src/chart_pack/venn.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendExtra, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
 import { TextOpts } from "./spec";
-
-/** Most membership rows read. */
-export const MAX_ROWS = 5000;
-/** Most distinct sets counted (four are drawn). */
-export const MAX_SETS = 50;
 
 /** Most sets the combination matrix draws (five sets or more). */
 export const MATRIX_SETS = 8;
@@ -226,11 +222,13 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     const tg = textIn(input, "legend", lk.name, lk.label);
     const showCounts = shownOr(tl, optBool(o, "showCounts", true));
     const showLegend = shownOr(tg, true);
-    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
+    const place = legendPlace(input, "Top");
+    const legendTop = place !== "Bottom";
     const proportional = optBool(o, "proportional", false);
     const size = tl.set.size;
     const lang = langOf(input);
-    const out: Out = { prims: [], hits: [] };
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], cuts };
     const sets: VennSet[] = [];
     const byName = new Map<string, number>();
     const rows = rowsOf(input, MAX_ROWS);
@@ -242,9 +240,6 @@ export function layoutVenn(input: any, w: number, h: number): Out {
         }
         let k = byName.get(name);
         if (k === undefined) {
-            if (sets.length >= MAX_SETS) {
-                continue;
-            }
             k = sets.length;
             byName.set(name, k);
             sets.push({ name: cellLabel(input, 1, rows[i][1]), first: i, items: new Set<string>() });
@@ -252,6 +247,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
         sets[k].items.add(item);
     }
     if (sets.length === 0) {
+        nothing(cuts, false);
         return out;
     }
     // five sets or more: the combination matrix, unless the four largest are asked for
@@ -276,11 +272,17 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     });
     const p = out.prims;
     pushCard(p, lk, w, h);
-    // the legend's row (the sets' names): at the top, or at the bottom
-    const legendRow = showLegend ? 20 + legendExtra(lk, tg) : 0;
+    const names = drawn.map((i) => sets[i].name);
+    const lgTitle = legendTitle(input, 1);
+    // the legend (the sets' names) at the left or right takes its column from the diagram
+    const side = showLegend ? legendAside(out, lk, place, lgTitle, names, colors, w, h, tg, "veil", 1) : 0;
+    w -= side;
+    // else its row: at the top, or at the bottom
+    const rowed = showLegend && side === 0;
+    const legendRow = rowed ? 20 + legendExtra(lk, tg) : 0;
     const bottom = legendTop ? 0 : legendRow;
-    if (showLegend) {
-        legend(out, input, lk, drawn.map((i) => sets[i].name), colors, PAD, legendTop ? PAD + 4 : h - PAD - legendRow + 4, w - PAD, tg, "veil", 1);
+    if (rowed) {
+        legend(out, input, lk, lgTitle, names, colors, PAD, legendTop ? PAD + 4 : h - PAD - legendRow + 4, w - PAD, tg, "veil", 1);
     }
     if (more > 0) {
         const note = leftOut(more, 0, lang);

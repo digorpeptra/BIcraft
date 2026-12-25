@@ -921,7 +921,7 @@ pub(crate) fn insert_ordered(map: &mut Map<String, Value>, key: &str, value: Val
     }
 }
 
-fn as_object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
+pub(crate) fn as_object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
     v.as_object().ok_or_else(|| format!("`{what}` must be an object"))
 }
 

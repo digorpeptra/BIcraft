@@ -2,12 +2,14 @@
 //! URIs and `version` values are documented in `docs/formats/pbip.md`.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use bicraft_env::changes::{Changes, Commit};
 use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report};
 use serde_json::{Value, json};
 
+use crate::save::write_all;
 use crate::{Error, ModelFormat, Project, locate, read_capped};
 
 // `$schema` URIs and `version` values: the single table in `bicraft-versions`.
@@ -104,21 +106,24 @@ pub fn create_project_with_ids(
     if format == ModelFormat::Missing {
         return Err(Error::NoFormat);
     }
-    std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.into(), e))?;
-    ensure_free(parent, name)?;
-
+    if !Commit::is_new(parent) {
+        return crate::create_whole(parent, name, |dir| {
+            create_project_with_ids(dir, name, model, format, ids)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+    }
+    // in the folder it is built in, which comes to its place whole
     let pbip = parent.join(format!("{name}.pbip"));
     let model_dir = parent.join(format!("{name}.SemanticModel"));
     let report_dir = parent.join(format!("{name}.Report"));
-    let mut created = Created::default();
-
-    created.dir(&model_dir)?;
-    created.dir(&report_dir)?;
+    std::fs::create_dir(&model_dir).map_err(|e| Error::Io(model_dir.clone(), e))?;
+    std::fs::create_dir(&report_dir).map_err(|e| Error::Io(report_dir.clone(), e))?;
     match format {
         ModelFormat::Tmdl => {
-            let definition = model_dir.join("definition");
-            created.dir(&definition)?;
-            bicraft_tmdl::write_folder(model, &definition)?;
+            let mut c = Changes::new();
+            bicraft_tmdl::plan_folder(model, &model_dir.join("definition"), &mut c)?;
+            c.apply_new().map_err(Error::Write)?;
         }
         _ => write_new(
             &model_dir.join("model.bim"),
@@ -134,21 +139,28 @@ pub fn create_project_with_ids(
     }
     let pbip_text = json_text(&pbip, &pbip_value(name))?;
     write_new(&pbip, &pbip_text)?;
-    created.file(&pbip);
-    ensure_gitignore(parent)?;
-    created.keep();
     locate(&pbip)
 }
 
 /// Writes `model` back into the project's semantic model folder in the project's model format
 /// (`model.bim` or the TMDL `definition/` folder). The report folder is never touched.
 pub fn save_model(project: &Project, model: &SemanticModel) -> Result<(), Error> {
+    let mut c = Changes::new();
+    plan_model(project, model, &mut c)?;
+    write_all(project, c)
+}
+
+pub(crate) fn plan_model(project: &Project, model: &SemanticModel, c: &mut Changes) -> Result<(), Error> {
     let Some(dir) = &project.semantic_model else {
         return Err(Error::NoModel(project.root.clone()));
     };
     match project.model_format {
-        ModelFormat::Tmsl => replace_file(&dir.join("model.bim"), &normalize(&bicraft_tmsl::write(model))),
-        ModelFormat::Tmdl => Ok(bicraft_tmdl::write_folder(model, &dir.join("definition"))?),
+        ModelFormat::Tmsl => {
+            let text = normalize(&bicraft_tmsl::write(model));
+            c.write(dir.join("model.bim"), text.into_bytes());
+            Ok(())
+        }
+        ModelFormat::Tmdl => Ok(bicraft_tmdl::plan_folder(model, &dir.join("definition"), c)?),
         ModelFormat::Missing => Err(Error::NoModel(project.root.clone())),
     }
 }
@@ -191,12 +203,17 @@ pub fn validate_project_name(name: &str) -> Result<(), Error> {
         .trim_end()
         .to_ascii_uppercase();
     let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((device.starts_with("COM") || device.starts_with("LPT"))
-            && device.len() == 4
-            && device
-                .as_bytes()
-                .get(3)
-                .is_some_and(|d| (b'1'..=b'9').contains(d)));
+        || device
+            .strip_prefix("COM")
+            .or_else(|| device.strip_prefix("LPT"))
+            // Windows takes the superscript digits for the digits
+            .is_some_and(|port| {
+                let mut digits = port.chars();
+                matches!(
+                    (digits.next(), digits.next()),
+                    (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+                )
+            });
     if reserved {
         return fail("the name is a reserved Windows device name");
     }
@@ -356,7 +373,7 @@ fn normalize(text: &str) -> String {
 
 /// Fails with [`Error::AlreadyExists`] when `parent` already holds an item of this project.
 /// Names are compared case-insensitively so a project made on Linux still opens on Windows.
-fn ensure_free(parent: &Path, name: &str) -> Result<(), Error> {
+pub(crate) fn ensure_free(parent: &Path, name: &str) -> Result<(), Error> {
     let taken = [".pbip", ".SemanticModel", ".Dataset", ".Report"].map(|s| format!("{name}{s}"));
     let entries = std::fs::read_dir(parent).map_err(|e| Error::Io(parent.into(), e))?;
     for entry in entries {
@@ -381,31 +398,15 @@ fn write_new(path: &Path, text: &str) -> Result<(), Error> {
         .map_err(|e| Error::Io(path.into(), e))
 }
 
-/// Replaces `path` through a sibling temporary file, so a failed write leaves the old file.
-pub(crate) fn replace_file(path: &Path, text: &str) -> Result<(), Error> {
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = path.with_file_name(format!(".{file_name}.bicraft-tmp"));
-    let _ = std::fs::remove_file(&temp);
-    let result = write_new(&temp, text)
-        .and_then(|()| std::fs::rename(&temp, path).map_err(|e| Error::Io(path.into(), e)));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
-}
-
-/// Creates `.gitignore` with the local-file patterns, or appends the missing ones.
-fn ensure_gitignore(parent: &Path) -> Result<(), Error> {
+/// Adds to `changes` a `.gitignore` with the local-file patterns, or the ones it misses.
+pub(crate) fn plan_gitignore(parent: &Path, changes: &mut Changes) -> Result<(), Error> {
     let path = parent.join(".gitignore");
-    if !path.exists() {
-        let text: String = GITIGNORE_LINES.iter().map(|l| format!("{l}\n")).collect();
-        return write_new(&path, &text);
-    }
-    let bytes = read_capped(&path)?;
-    let existing = String::from_utf8_lossy(&bytes);
+    let mut text = if path.exists() {
+        read_capped(&path)?
+    } else {
+        Vec::new()
+    };
+    let existing = String::from_utf8_lossy(&text).into_owned();
     let missing: Vec<&str> = GITIGNORE_LINES
         .iter()
         .copied()
@@ -414,58 +415,15 @@ fn ensure_gitignore(parent: &Path) -> Result<(), Error> {
     if missing.is_empty() {
         return Ok(());
     }
-    let mut text = String::new();
     if !existing.is_empty() && !existing.ends_with('\n') {
-        text.push('\n');
+        text.push(b'\n');
     }
     for line in missing {
-        text.push_str(line);
-        text.push('\n');
+        text.extend_from_slice(line.as_bytes());
+        text.push(b'\n');
     }
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .map_err(|e| Error::Io(path.clone(), e))?;
-    file.write_all(text.as_bytes()).map_err(|e| Error::Io(path, e))
-}
-
-/// What `create_project` made so far; removed again unless [`Created::keep`] is called. Only
-/// paths this call created are listed, so nothing pre-existing is ever deleted.
-#[derive(Default)]
-struct Created {
-    dirs: Vec<PathBuf>,
-    files: Vec<PathBuf>,
-    keep: bool,
-}
-
-impl Created {
-    fn dir(&mut self, path: &Path) -> Result<(), Error> {
-        std::fs::create_dir(path).map_err(|e| Error::Io(path.into(), e))?;
-        self.dirs.push(path.into());
-        Ok(())
-    }
-
-    fn file(&mut self, path: &Path) {
-        self.files.push(path.into());
-    }
-
-    fn keep(mut self) {
-        self.keep = true;
-    }
-}
-
-impl Drop for Created {
-    fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        for file in &self.files {
-            let _ = std::fs::remove_file(file);
-        }
-        for dir in self.dirs.iter().rev() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
+    changes.write(path, text);
+    Ok(())
 }
 
 /// 16 bytes for ids. Not cryptographic: it only has to make collisions practically impossible.

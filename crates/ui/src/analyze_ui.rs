@@ -79,7 +79,7 @@ pub fn show(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) -> Option<Act> {
                 ui.push_id(("report-finding", i), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{mark} {word}")).color(color).strong());
-                        ui.label(RichText::new(s("message")).color(t.text));
+                        ui.label(RichText::new(crate::engine_words::said(l, s("message"))).color(t.text));
                     });
                     ui.horizontal(|ui| {
                         let loc = f.get("location");

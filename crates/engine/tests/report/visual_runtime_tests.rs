@@ -29,8 +29,8 @@ fn package_capabilities() -> Value {
 #[test]
 fn the_spec_visual_capabilities_follow_the_api_schema() {
     let caps = package_capabilities();
-    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/report/powerbi-visuals-api/schema.capabilities.json");
+    let schema_path =
+        Path::new(crate::ENGINE).join("tests/report/powerbi-visuals-api/schema.capabilities.json");
     let schema: Value = serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
     let issues = bicraft_pbir::JsonSchema::new(schema.clone()).validate(&caps);
     assert!(issues.is_empty(), "{issues:?}\n{caps}");

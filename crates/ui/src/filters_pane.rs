@@ -1322,9 +1322,8 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     let revision = snap.get("revision").and_then(Value::as_u64).unwrap_or(0);
     let page = snap
         .pointer(&format!("/report/pages/{}", app.active_page()))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let page_name = s(&page, "name");
+        .unwrap_or(&Value::Null);
+    let page_name = s(page, "name");
     let sel = app
         .cmd
         .visual
@@ -1333,11 +1332,10 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     let visual = sel.as_ref().and_then(|sel| {
         arr(page.get("visuals"))
             .iter()
-            .find(|v| s(v, "name").as_deref() == Some(sel.visual.as_str()))
-            .cloned()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some(sel.visual.as_str()))
     });
     let mut sections: Vec<(Target, Vec<Card>)> = Vec::new();
-    if let (Some(sel), Some(v)) = (&sel, &visual)
+    if let (Some(sel), Some(v)) = (&sel, visual)
         && v.get("type").is_some_and(Value::is_string)
     {
         sections.push((
@@ -1356,7 +1354,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                 scope: Scope::Page,
                 page: Some(pg.clone()),
                 visual: None,
-                sort: sort_of(&page),
+                sort: sort_of(page),
             },
             cards_of(page.get("filters")),
         ));
@@ -1499,6 +1497,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
             Act::Run(id, p) => exec(app, id, p),
             Act::Values(field, table, column) => {
                 if ribbon::state(app, "column.values").is_ok() {
+                    app.filters.asked.retain(|(_, r)| *r == revision);
                     app.filters.asked.insert((field.clone(), revision));
                     app.run(
                         Call {

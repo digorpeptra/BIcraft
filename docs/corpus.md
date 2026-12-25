@@ -31,7 +31,7 @@ export BICRAFT_CORPUS=/path/to/corpus           # the folder of the files
 export BICRAFT_CORPUS_URL=https://host/corpus   # optional: another base URL than the manifest's
 cargo xtask corpus fetch     # downloads missing or wrong files
 cargo xtask corpus verify    # every file's size and SHA-256 against the manifest
-cargo test -p bicraft-engine --test corpus -- --nocapture
+cargo test -p bicraft-engine-tests --test files corpus -- --nocapture
 ```
 
 `verify` fails on a missing file or a mismatch and prints the size or hash it found. `fetch`

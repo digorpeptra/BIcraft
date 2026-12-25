@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::datetime::clock;
+use super::number::map;
 use super::{Builtin, arg, b, conv_err, count, items, list, native, opt_number, opt_text, record, text};
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, in_range};
 use crate::m::value::{Native, Num, Res, Value, expr_err};
@@ -39,23 +40,16 @@ pub(crate) static FUNCS: &[Builtin] = &[
 // ---------------------------------------------------------------------------
 // Numbers.
 
-fn unary(a: &[Value], f: fn(f64) -> f64) -> Res<Value> {
-    Ok(match opt_number(arg(a, 0))? {
-        None => Value::Null,
-        Some(n) => Value::num(f(n)),
-    })
-}
-
 fn sinh(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    unary(a, f64::sinh)
+    map(a, f64::sinh)
 }
 
 fn cosh(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    unary(a, f64::cosh)
+    map(a, f64::cosh)
 }
 
 fn tanh(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    unary(a, f64::tanh)
+    map(a, f64::tanh)
 }
 
 /// The angle of the point (x, y) from the x axis, in radians (`y` comes first).
@@ -337,12 +331,12 @@ fn file_time(interp: &mut Interp, v: &Value) -> Res<Option<(i64, i32)>> {
         _ => None,
     };
     let ticks = exact.unwrap_or(given as i64);
-    let (Some(offset), Some(_)) = (interp.clock_local_offset_minutes(), interp.clock_utc_ms()) else {
+    let (Some(now), Some(_)) = (interp.clock_local_offset_minutes(), interp.clock_utc_ms()) else {
         return clock(interp, &[]).map(|_| None);
     };
-    let local = ticks
-        .saturating_sub(FILE_TIME_EPOCH_DAYS * TICKS_PER_DAY)
-        .saturating_add(i64::from(offset).saturating_mul(TICKS_PER_MINUTE));
+    let utc = ticks.saturating_sub(FILE_TIME_EPOCH_DAYS * TICKS_PER_DAY);
+    let offset = interp.culture.offset_at(utc).unwrap_or(now);
+    let local = utc.saturating_add(i64::from(offset).saturating_mul(TICKS_PER_MINUTE));
     Ok(Some((local, offset)))
 }
 

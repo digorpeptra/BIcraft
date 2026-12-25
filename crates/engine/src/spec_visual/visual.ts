@@ -13,7 +13,8 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import DataView = powerbi.DataView;
-import { Cat, Extra, Hit, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
+import { unread, unreadOf } from "./runtime/cuts";
+import { Cat, Extra, Hit, MAX_ROWS, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { Table, boundRoles, rowFormat, tableOf } from "./runtime/data";
 import { turnRoot, turned } from "./runtime/direction";
@@ -192,6 +193,7 @@ export class Visual implements IVisual {
             const data = this.data(dataView, category, facet);
             this.shown = this.textShown(spec, data, look);
             data.legendFirst = this.legend.first;
+            data.unread = unread({ rows: data.cats, unread: unreadOf(dataView) }, MAX_ROWS);
             prims = layout(spec, data, w, h, hits, theme, extra);
         } catch (e) {
             showMessage(this.root, word(this.locale, "The spec cannot be drawn: {0}", faultText(this.locale, e)));
@@ -292,8 +294,8 @@ export class Visual implements IVisual {
     /** The categorical data view as the layout reads it (`category` and `facet`: the roles' columns). */
     private data(dataView: DataView | undefined, category: any, facet: any): SpecData {
         const categorical: any = dataView ? dataView.categorical : undefined;
-        const cats: Cat[] = category && Array.isArray(category.values) ? category.values.map((v: any) => catOf(v)) : [];
-        const facets: Cat[] = facet && Array.isArray(facet.values) ? facet.values.map((v: any) => catOf(v)) : [];
+        const cats: Cat[] = category && Array.isArray(category.values) ? category.values.map((v: any) => catOf(v === null || v === undefined ? word(this.locale, "(Blank)") : v)) : [];
+        const facets: Cat[] = facet && Array.isArray(facet.values) ? facet.values.map((v: any) => catOf(v === null || v === undefined ? word(this.locale, "(Blank)") : v)) : [];
         const values: (number | null)[][] = [];
         // a measure returning text: its cells' text, which a text mark shows
         const texts: (string | null)[][] = [];

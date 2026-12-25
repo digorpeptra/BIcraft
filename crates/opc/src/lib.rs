@@ -19,7 +19,7 @@ mod tempdir;
 mod text;
 mod zipwrite;
 
-pub use deferred::{ArchiveSource, Deferred, FileSource, ReadAt, ReadSeek, Window};
+pub use deferred::{ArchiveSource, Deferred, FileSource, MemorySource, ReadAt, ReadSeek, Window};
 pub use extract::{
     Entry as ZipEntry, ExtractError, Extracted, ZipLimits, for_each_entry as for_each_zip_entry,
 };
@@ -33,9 +33,9 @@ pub use zipwrite::WriteOptions;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("not a valid package: {0}")]
+    #[error("not a valid package: {}", zip_words(.0))]
     Zip(#[from] zip::result::ZipError),
-    #[error("i/o: {0}")]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("part `{part}` is larger than the {limit}-byte limit")]
     PartTooLarge { part: String, limit: u64 },
@@ -45,6 +45,18 @@ pub enum Error {
     MissingPart(String),
     #[error("part `{0}` is not valid {1} text")]
     BadText(String, &'static str),
+}
+
+/// What is wrong with a package, without the ZIP format's own terms (its "EOCD" is the list of the
+/// parts, at the end of the file).
+pub(crate) fn zip_words(e: &zip::result::ZipError) -> String {
+    match e {
+        zip::result::ZipError::InvalidArchive(why) if why.contains("EOCD") => {
+            "it has no list of its parts, so it is no ZIP package or was cut short".into()
+        }
+        zip::result::ZipError::InvalidArchive(why) => format!("it is damaged ({why})"),
+        e => e.to_string(),
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

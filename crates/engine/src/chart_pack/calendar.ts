@@ -5,13 +5,14 @@
 // The TypeScript twin of crates/render/src/chart_pack/calendar.rs.
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, dressed, est, fmtAuto, highlighted, localNum, hlNum, langOf, ownText, lerpColor, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, unitText } from "./kit";
+import { MS_PER_DAY, Out, PAD, Prim, beside, cellNum, civilFromDays, daysFromCivil, dressed, est, fit, fmtAuto, highlighted, localNum, hlNum, langOf, legendPlace, legendTitle, ownText, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, titleBefore, unitText } from "./kit";
 import { TextOpts } from "./spec";
 import { Look, color, dim, minimal, mix, onColor, part, pushCard, textW, tile } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { aside, sideHolds, sideLeft, sideTitle, sideWidth } from "./runtime/side_legend";
+import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { cultureOf, word } from "./runtime/strings";
 
-export const MAX_ROWS = 4000;
 /** Most years drawn (the latest ones). */
 export const MAX_YEARS = 4;
 
@@ -80,8 +81,9 @@ interface Grid {
     /** The first month of the year (1: calendar years). */
     fiscal: number;
     showLegend: boolean;
-    /** The legend is above the days. */
-    legendTop: boolean;
+    /** The legend's place: above the days (`Top`), under them, or at a side, and its title. */
+    place: string;
+    title: string;
     vmin: number;
     vmax: number;
     low: string;
@@ -168,7 +170,16 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     }
     const hdr = tick + 10;
     const yearGap = 12;
-    const legendH = g.showLegend ? 30 : 0;
+    // the scale at the left or right takes its column from the days
+    const full = w;
+    const lo = localNum(fmtAuto(g.vmin), lang);
+    const hi = localNum(fmtAuto(g.vmax), lang);
+    const flat = g.vmax <= g.vmin;
+    const side = g.showLegend ? scaleWidth(g.place, g.title, lo, hi, tg.set.size, 12 + 3, w, h) : 0;
+    w -= side;
+    const rowed = g.showLegend && side === 0;
+    const legendTop = g.place !== "Bottom";
+    const legendH = rowed ? 30 : 0;
     const aw = w - 2 * PAD - gutter;
     const ah = h - 2 * PAD - legendH - (years - 1) * yearGap;
     let cw = Math.min(aw / g.weeks, 48);
@@ -187,8 +198,11 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const x0 = PAD + gutter + Math.max((aw - gw) / 2, 0);
     // the legend's row is under the days, or above them
     const head = PAD + Math.max((h - 2 * PAD - legendH - total) / 2, 0);
-    const y0 = head + (g.legendTop ? legendH : 0);
-    pushCard(p, lk, w, h);
+    const y0 = head + (legendTop ? legendH : 0);
+    pushCard(p, lk, full, h);
+    if (side > 0) {
+        scaleAside(out, lk, g.place, side, g.title, lo, hi, g.low, g.high, tg, 12, 3, full, flat);
+    }
     for (let y = g.firstYear; y <= g.lastYear; y++) {
         const top = y0 + (y - g.firstYear) * (blockH + yearGap);
         const ty = top + hdr;
@@ -238,22 +252,49 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
             }
         }
     }
-    if (g.showLegend) {
+    if (rowed) {
         // the lowest value, five steps and the highest, right-aligned under the grid
-        const minText = localNum(fmtAuto(g.vmin), lang);
-        const maxText = localNum(fmtAuto(g.vmax), lang);
+        const minText = lo;
+        const maxText = hi;
         const s = 12;
-        const ly = (g.legendTop ? head : y0 + total) + (legendH - s) / 2;
+        const ly = (legendTop ? head : y0 + total) + (legendH - s) / 2;
         const right = Math.min(x0 + gw - gap, w - PAD);
         const xs = right - est(maxText, tg.set.size) - 6 - 5 * (s + 3) + 3;
         if (xs - 6 - est(minText, tg.set.size) >= PAD) {
-            p.push(dressed(text(xs - 6, ly + s / 2, minText, tg.set.size, lk.text, "end"), tg));
-            for (let k = 0; k < 5; k++) {
+            titleBefore(p, lk, g.title, PAD, ly + s / 2, xs - 6 - est(minText, tg.set.size) - 14, tg);
+            // every day with the same value: one step of the scale, and its value
+            if (!flat) {
+                p.push(dressed(text(xs - 6, ly + s / 2, minText, tg.set.size, lk.text, "end"), tg));
+            }
+            for (let k = flat ? 4 : 0; k < 5; k++) {
                 p.push(inked(tile(lk, xs + k * (s + 3), ly, s, s, lerpColor(g.low, g.high, k / 4), 3, false), "size", k / 4));
             }
             p.push(dressed(text(xs + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tg.set.size, lk.text, "start"), tg));
         }
     }
+}
+
+/** The width the scale takes at a side, its steps `pitch` pixels apart (0: in a row, above the days when the side has no room for it). */
+function scaleWidth(place: string, title: string, lo: string, hi: string, size: number, pitch: number, w: number, h: number): number {
+    return aside(place) && sideHolds(title, size, 2 * (size + 4) + 5 * pitch, h) ? sideWidth(title, [lo, hi], size, w) : 0;
+}
+
+/** The scale in its column at the side, from the highest value down: its title, `hi`, five steps of `s` pixels parted by `gap`, `lo`; the days drawn after it stand beside it. */
+function scaleAside(out: Out, lk: Look, place: string, wide: number, title: string, lo: string, hi: string, low: string, high: string, t: TextOpts, s: number, gap: number, w: number, flat: boolean): void {
+    const p = out.prims;
+    const size = t.set.size;
+    const x = sideLeft(place, wide, w);
+    let y = sideTitle(p, lk, title, x, wide, size, (q) => dressed(q, t));
+    p.push(dressed(text(x, y + size / 2, fit(hi, size, wide - PAD), size, lk.text, "start"), t));
+    y += size + 4;
+    for (let k = 4; k >= (flat ? 4 : 0); k--) {
+        p.push(inked(tile(lk, x, y, s, s, lerpColor(low, high, k / 4), 3, false), "size", k / 4));
+        y += s + gap;
+    }
+    if (!flat) {
+        p.push(dressed(text(x, y + size / 2, fit(lo, size, wide - PAD), size, lk.text, "start"), t));
+    }
+    beside(out, place, wide);
 }
 
 /** Lays out `{rows: [[date, value]], options, lang}` in a `w`×`h` visual. */
@@ -269,7 +310,9 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const tx9 = textOpts(text9, "x", 9, lk.text);
     const tg9 = textOpts(text9, "legend", 9, lk.text);
     const showX9 = shownOr(tx9, true);
-    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Bottom") === "Top";
+    const place = legendPlace(input, "Bottom");
+    const title = legendTitle(input, 1);
+    const legendTop = place !== "Bottom";
     const monthsOnly = optBool(o, "monthsOnly", false);
     const sundayFirst = optBool(o, "sundayFirst", false);
     const weeksOnly = optBool(o, "weeksOnly", false);
@@ -278,7 +321,8 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     // the row of a day: Monday (or Sunday) 0
     const row = (z: number) => (sundayFirst ? (((z + 4) % 7) + 7) % 7 : weekday(z));
     const lang = langOf(input);
-    const out: Out = { prims: [], hits: [] };
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], cuts };
     // the value (summed) and first row of each day, and its highlighted part
     const days = new Map<number, number[]>();
     const own = new Map<number, string | null>();
@@ -309,14 +353,25 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     const parts = highlighted(input) ? partOf : null;
     if (days.size === 0) {
+        nothing(cuts, false);
         return out;
     }
     const lastYear = yearOf(maxDay, fiscal);
     let firstYear = lastYear;
+    const seen = new Set<number>();
     days.forEach((d, z) => {
+        seen.add(yearOf(z, fiscal));
         firstYear = Math.min(firstYear, yearOf(z, fiscal));
     });
-    firstYear = Math.max(firstYear, lastYear - (MAX_YEARS - 1));
+    // the last years, as many as the height gives a day three pixels in
+    const tall = minimal(lk) ? 36 : 50;
+    const fits = Math.min(Math.max(Math.floor((h - 2 * PAD - (showLegend ? 30 : 0)) / tall), 1), 100);
+    firstYear = Math.max(firstYear, lastYear - (Math.min(MAX_YEARS, fits) - 1));
+    let left = 0;
+    seen.forEach((y) => {
+        left += y < firstYear ? 1 : 0;
+    });
+    cut(cuts, "Years not drawn: {0}", left);
     const from = yearStart(firstYear, fiscal);
     let vmin = Infinity;
     let vmax = -Infinity;
@@ -347,7 +402,6 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     const span = (y: number) => [Math.max(yearStart(y, fiscal), firstDay), Math.min(yearStart(y + 1, fiscal) - 1, lastDay)];
     const years = lastYear - firstYear + 1;
-    const legendH = showLegend ? 18 : 0;
     // a fiscal year's longer heading widens the gutter when it needs to
     const gutter = fiscal > 1 ? Math.max(30, est(yearLabel(lastYear, fiscal, lang), 11) + 4) : 30;
     let weeks = 0;
@@ -358,12 +412,19 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, legendTop, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, values, text: text9 };
+        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, values, text: text9 };
         modern(out, lk, g, days, row, span, lang, w, h);
         return out;
     }
+    // the scale at the left or right takes its column from the days
+    const lo = localNum(fmtAuto(vmin), lang);
+    const hi = localNum(fmtAuto(vmax), lang);
+    const flat = vmax <= vmin;
+    const side = showLegend ? scaleWidth(place, title, lo, hi, tg9.set.size, 10 + 2, w, h) : 0;
+    const rowed = showLegend && side === 0;
+    const legendH = rowed ? 18 : 0;
     const block = (h - 2 * PAD - legendH) / years;
-    const c = Math.min(24, (w - 2 * PAD - gutter) / weeks, (block - 22) / 7);
+    const c = Math.min(24, (w - side - 2 * PAD - gutter) / weeks, (block - 22) / 7);
     if (!(c >= 2)) {
         return out;
     }
@@ -372,6 +433,9 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const corner = Math.min(cs * 0.25, 3);
     const x0 = PAD + gutter;
     const p = out.prims;
+    if (side > 0) {
+        scaleAside(out, lk, place, side, title, lo, hi, low, high, tg9, 10, 2, w, flat);
+    }
     const { months, wds } = namesIn(lang);
     for (let y = firstYear; y <= lastYear; y++) {
         const top = PAD + (legendTop ? legendH : 0) + (y - firstYear) * (14 + 7 * c + 8);
@@ -406,14 +470,17 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             }
         }
     }
-    if (showLegend) {
+    if (rowed) {
         const ly = legendTop ? PAD : h - PAD - 12;
-        const minText = localNum(fmtAuto(vmin), lang);
-        const maxText = localNum(fmtAuto(vmax), lang);
+        const minText = lo;
+        const maxText = hi;
         const xs = w - PAD - est(maxText, tg9.set.size) - 4 - 5 * 12;
         if (xs - 4 - est(minText, tg9.set.size) >= PAD) {
-            p.push(dressed(text(xs - 4, ly + 5, minText, tg9.set.size, lk.text, "end"), tg9));
-            for (let k = 0; k < 5; k++) {
+            titleBefore(p, lk, title, PAD, ly + 5, xs - 4 - est(minText, tg9.set.size) - 14, tg9);
+            if (!flat) {
+                p.push(dressed(text(xs - 4, ly + 5, minText, tg9.set.size, lk.text, "end"), tg9));
+            }
+            for (let k = flat ? 4 : 0; k < 5; k++) {
                 p.push(inked(tile(lk, xs + k * 12, ly, 10, 10, lerpColor(low, high, k / 4), 2, false), "size", k / 4));
             }
             p.push(dressed(text(xs + 5 * 12 + 2, ly + 5, maxText, tg9.set.size, lk.text, "start"), tg9));

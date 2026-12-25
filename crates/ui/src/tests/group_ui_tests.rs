@@ -259,6 +259,20 @@ fn edit_groups_starts_from_the_group_and_speaks_french() {
         crate::app::Then::Nothing,
     );
     steps(&mut h, 6);
+    // the Data pane's menu on the group column says Edit groups, and on another New group
+    click(&mut h, "Sales");
+    for (column, says, not) in [
+        ("Product (groups)", "Modifier les groupes", "Nouveau groupe"),
+        ("Product", "Nouveau groupe", "Modifier les groupes"),
+    ] {
+        let at = h.get_all_by_label(column).next().unwrap().rect().center();
+        right_click(&mut h, at);
+        steps(&mut h, 2);
+        h.get_by_label(says);
+        assert!(h.query_by_label(not).is_none(), "{column}");
+        h.key_press(egui::Key::Escape);
+        steps(&mut h, 2);
+    }
     // the palette's entry (or a menu) on the group column: Edit groups
     crate::ribbon::invoke(
         h.state_mut(),

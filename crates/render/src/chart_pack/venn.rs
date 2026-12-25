@@ -10,8 +10,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_extra, line, look_of,
-    opt_bool, opt_color, opt_enum, opt_num, options_of, poly, rows_of, text, text_in,
+    Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_aside, legend_extra,
+    legend_place, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, poly,
+    rows_of, text, text_in,
 };
 use crate::inks::Ink;
 use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
@@ -28,9 +29,7 @@ fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
 }
 
 /// Most membership rows read.
-pub const MAX_ROWS: usize = 5000;
-/// Most distinct sets counted (four are drawn).
-pub const MAX_SETS: usize = 50;
+pub use crate::cuts::MAX_ROWS;
 
 /// Most sets the combination matrix draws (five sets or more).
 pub const MATRIX_SETS: usize = 8;
@@ -59,6 +58,24 @@ fn left_out(more: usize, cut: usize, lang: &str) -> String {
         )),
     }
     parts.join("; ")
+}
+
+/// The same for the visual's note.
+fn left_cuts(cuts: &mut crate::cuts::Cuts, more: usize, cut: usize) {
+    for (n, one, many) in [
+        (more, "1 more set not drawn", "{0} more sets not drawn"),
+        (
+            cut,
+            "1 more combination not drawn",
+            "{0} more combinations not drawn",
+        ),
+    ] {
+        match n {
+            0 => {}
+            1 => cuts.drawn(one, &[1]),
+            n => cuts.drawn(many, &[n]),
+        }
+    }
 }
 
 /// Five sets or more as a combination matrix (docs/formats/chart-pack.md "Venn diagram"): the
@@ -137,6 +154,7 @@ fn matrix(
     let shown = combos.len().min(fits).min(MATRIX_COMBOS);
     let cut = combos.len() - shown;
     let note = left_out(more, cut, lang);
+    left_cuts(&mut out.cuts, more, cut);
     if !note.is_empty() {
         out.prims
             .push(text(PAD, h - PAD - 6.0, note, lk.tick, lk.text, "start"));
@@ -322,7 +340,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let tg = text_in(input, "legend", lk.name, lk.label);
     let show_counts = tl.shown(opt_bool(o, "showCounts", true));
     let show_legend = tg.shown(true);
-    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let place = legend_place(input, "Top");
+    let legend_top = place != "Bottom";
     let proportional = opt_bool(o, "proportional", false);
     let size = tl.set.size;
     let lang = lang_of(input);
@@ -338,9 +357,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let k = match by_name.get(&name) {
             Some(&k) => k,
             None => {
-                if sets.len() >= MAX_SETS {
-                    continue;
-                }
                 by_name.insert(name, sets.len());
                 sets.push(VennSet {
                     name: cell_label(input, 1, r.get(1)),
@@ -355,6 +371,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     if sets.is_empty() {
+        out.cuts.nothing(false);
         return out;
     }
     // five sets or more: the combination matrix, unless the four largest are asked for
@@ -390,14 +407,30 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .filter_map(|d| sets.get(*d).map(|s| s.name.clone()))
         .collect();
     lk.push_card(&mut out.prims, w, h);
-    // the legend's row (the sets' names): at the top, or at the bottom
-    let legend_row = if show_legend {
-        20.0 + legend_extra(&lk, &tg)
+    let lg_title = legend_title(input, 1);
+    let ink = |j: usize| Ink::Veil(j + 1);
+    // the legend (the sets' names) at the left or right takes its column from the diagram
+    let side = if show_legend {
+        legend_aside(
+            &mut out,
+            &lk,
+            place,
+            &lg_title,
+            &names,
+            &colors,
+            (w, h),
+            &tg,
+            &ink,
+        )
     } else {
         0.0
     };
+    let w = w - side;
+    // else its row: at the top, or at the bottom
+    let rowed = show_legend && side == 0.0;
+    let legend_row = if rowed { 20.0 + legend_extra(&lk, &tg) } else { 0.0 };
     let bottom = if legend_top { 0.0 } else { legend_row };
-    if show_legend {
+    if rowed {
         let y = if legend_top {
             PAD + 4.0
         } else {
@@ -407,17 +440,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &lk,
+            &lg_title,
             &names,
             &colors,
             PAD,
             y,
             w - PAD,
             &tg,
-            &|j| Ink::Veil(j + 1),
+            &ink,
         );
     }
     if more > 0 {
         let note = left_out(more, 0, lang);
+        left_cuts(&mut out.cuts, more, 0);
         out.prims
             .push(text(PAD, h - PAD - 6.0 - bottom, note, lk.tick, lk.text, "start"));
     }

@@ -1,0 +1,11 @@
+Synthetic Zstandard frames for the page decoder (G724), written on 2026-12-24 by the reference encoder
+(the Python package `zstandard`, BSD-3-Clause, installed into a throwaway virtual environment) from
+bytes our own script drew: words of random letters, whole numbers of four bytes, runs of one byte,
+random bytes. Nothing comes from real data. The test compares what they hold with `ruzstd`'s reading,
+so the bytes compressed are not kept.
+
+Out of 448 frames of levels -5 to 19, with and without a checksum or a content size, some flushed
+into small blocks, these nine hold every form between them: raw, repeated and compressed blocks;
+literals raw, repeated, of one and four streams, with a table of their own (direct weights and
+coded ones) and with the table before; sequences whose three tables are the usual ones, of one
+symbol, given, and those of the block before.

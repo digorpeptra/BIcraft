@@ -36,11 +36,40 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod combined;
+pub mod count;
+mod counts;
+mod distinct;
+pub mod exact;
+mod grouped;
+mod idset;
+mod idtable;
+mod keep;
 pub mod lazy;
+mod members;
+mod ordered;
 mod packed;
 pub mod pool;
+mod reals;
+mod routed;
+mod sums;
+mod wide;
 
+pub use combined::Combined;
+pub use counts::{ValueCounts, value_counts};
+pub use distinct::{distinct_bits, distinct_bits_bytes, distinct_lists, distinct_own, distinct_own_bytes};
+pub use exact::{Grid, RealSum, cut_by_cell};
+pub use grouped::{GroupedValues, grouped_values, nth};
+pub use idset::IdSet;
+pub use idtable::IdTable;
+pub use keep::{Found, RowSet};
+pub use members::{MemberValues, Members, NONE as NO_MEMBER_VALUE};
+pub use ordered::{FloatTotals, float_sums, float_sums_bytes};
 pub use packed::{Col, Ids, Packed, Run, SegData, SegStats, Segment};
+pub use reals::{REAL_BYTES, RealRange, RealValues, real_squares, real_sums, squares_bytes, squares_fit};
+pub use routed::{scan_routed, scan_routed_bytes};
+pub use sums::{IdValues, SumScan, Sums, ValueTable};
+use wide::{wide, wide_or};
 
 /// Rows filtered at a time into a selection vector.
 const BLOCK: usize = 2048;
@@ -91,6 +120,15 @@ fn too_small(rows: usize) -> bool {
 /// per second on one thread), where waking a worker is worth fewer rows' work.
 const CHEAP_ROWS_PER_THREAD: usize = 1 << 18;
 
+/// The pieces `threads` workers take by turns: a few each, whose rows seldom cost the same.
+fn pieces(threads: usize) -> usize {
+    if threads <= 1 {
+        1
+    } else {
+        threads.saturating_mul(4)
+    }
+}
+
 /// Workers for one of the cheapest loops over `rows` rows, at most `threads`.
 fn cheap_threads(rows: usize, threads: usize) -> usize {
     if too_small(rows) {
@@ -102,6 +140,8 @@ fn cheap_threads(rows: usize, threads: usize) -> usize {
 
 /// Most bytes of sink state all the workers of one scan may hold together.
 const SINK_BUDGET: usize = 1 << 30;
+/// Bytes of a worker's sink that take as long to clear and merge as a row to read.
+const SINK_BYTES_PER_ROW: usize = 8;
 /// Most groups of a [`Key`].
 pub const MAX_GROUPS: usize = 1 << 26;
 
@@ -120,9 +160,13 @@ pub struct Selection<'a> {
     pub masks: Vec<&'a [bool]>,
     /// Nothing is selected (a predicate that allows no code at all).
     pub none: bool,
+    /// The rows the predicates and masks keep, when they are known: read in their place.
+    pub kept: Option<&'a RowSet>,
+    /// Where the scan notes them otherwise.
+    pub found: Option<&'a Found>,
 }
 
-/// How a scan reads one column: its codes, or the data ids of a compressed column, with the
+/// How a scan reads one column: its codes, or the places of a compressed column's data ids, with the
 /// operation's per-code table composed with the column's id → code table once per scan.
 #[derive(Clone, Copy)]
 enum Read<'a> {
@@ -135,7 +179,10 @@ impl Read<'_> {
     fn block<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
         match self {
             Read::Codes(c) => match c.get(start..start.saturating_add(len)) {
-                Some(s) => s,
+                Some(s) => {
+                    count::block(*c, start, len);
+                    s
+                }
                 None => {
                     buf.clear();
                     buf.extend((start..start.saturating_add(len)).map(|r| c.get(r).copied().unwrap_or(0)));
@@ -144,7 +191,7 @@ impl Read<'_> {
             },
             Read::Ids(p) => {
                 buf.resize(len, 0);
-                p.fill_ids(start, buf);
+                p.fill_places(start, buf);
                 buf
             }
         }
@@ -155,21 +202,25 @@ impl Read<'_> {
     fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
         match self {
             Read::Codes(c) => {
+                count::block(*c, start, rows.len());
                 out.clear();
                 out.extend(
                     rows.iter()
                         .map(|r| c.get(start.saturating_add(*r as usize)).copied().unwrap_or(0)),
                 );
             }
-            Read::Ids(p) => p.gather_ids(start, len, rows, out),
+            Read::Ids(p) => p.gather_places(start, len, rows, out),
         }
     }
 
     #[inline]
     fn get(&self, row: usize) -> u32 {
         match self {
-            Read::Codes(c) => c.get(row).copied().unwrap_or(0),
-            Read::Ids(p) => p.get_id(row),
+            Read::Codes(c) => {
+                count::value();
+                c.get(row).copied().unwrap_or(0)
+            }
+            Read::Ids(p) => p.get_place(row),
         }
     }
 }
@@ -177,7 +228,7 @@ impl Read<'_> {
 /// One grouping column of a [`Plan`]: (column, code or id → group code, codes, stride).
 /// (column, its code or id → the part's group number already multiplied by its stride, the
 /// number for codes past the table).
-type PlanKey<'a> = (Read<'a>, Vec<u32>, u32);
+type PlanKey<'a> = (Read<'a>, std::borrow::Cow<'a, [u32]>, u32);
 
 /// One predicate of a [`Plan`].
 struct PlanPred<'a> {
@@ -187,6 +238,11 @@ struct PlanPred<'a> {
     /// The first and the last allowed code or id when every one between them is allowed: a
     /// comparison per row, no lookup.
     range: Option<(u32, u32)>,
+    /// The table as bits ([`in_bits`]), when it is read.
+    bits: Vec<u32>,
+    /// The range is a small part of the ids: the few rows to keep are looked for in the packed words
+    /// first ([`Packed::few_within`]).
+    rare: bool,
     /// Segments of a compressed column where no row can be allowed: their statistics' id range
     /// holds no allowed id.
     dead: Vec<bool>,
@@ -197,58 +253,185 @@ struct PlanPred<'a> {
     folded: bool,
 }
 
-/// The first and the last allowed index when every index between them is allowed (`None`: gaps, or
-/// nothing allowed).
-fn allowed_range(t: &[bool]) -> Option<(u32, u32)> {
-    let lo = t.iter().position(|x| *x)?;
-    let hi = t.iter().rposition(|x| *x)?;
-    t.get(lo..=hi)?.iter().all(|x| *x).then_some(())?;
-    Some((u32::try_from(lo).ok()?, u32::try_from(hi).ok()?))
-}
-
-/// A block where a filter leaves at most one row in this many is read at those rows alone from
-/// then on, instead of being unpacked whole.
+/// A filter that allows fewer than one id in twice this many of the grouping's own column is not left to
+/// the grouping ([`Plan::fold_pred`]): the rows it keeps are listed and read alone.
 const FEW: usize = 4;
 
-/// The rows `ok` keeps, listed in `rows`, when they are few ([`FEW`]).
-fn few_rows(ok: &[bool], rows: &mut Vec<u32>) -> bool {
-    let kept: usize = ok.iter().map(|x| usize::from(*x)).sum();
-    if kept.saturating_mul(FEW) > ok.len() {
-        return false;
-    }
-    rows.clear();
-    // eight rows at a time: most hold none
-    let (eights, rest) = ok.as_chunks::<8>();
-    let mut at = 0u32;
-    for e in eights {
-        let mut bits = u64::from_le_bytes(e.map(u8::from));
-        while bits != 0 {
-            rows.push(at + bits.trailing_zeros() / 8);
-            bits &= bits - 1;
-        }
-        at += 8;
-    }
-    rows.extend((at..).zip(rest).filter(|(_, x)| **x).map(|(i, _)| i));
-    true
+/// A block where a filter drops fewer than one row in this many has its rows tested one by one: the
+/// processor foresees most tests, which then cost less than listing the rows kept. Listing them
+/// took 1/2 of the tests' time where half of the rows are kept, and as long where 9 in 10 are.
+const MOST: usize = 10;
+
+/// How many entries of `ok` hold (the rows of a block it keeps, the codes it allows).
+fn kept_rows(ok: &[bool]) -> usize {
+    // (sums of bytes, a vector at a time: at most 128 to a sum)
+    wide(
+        #[inline(always)]
+        || {
+            ok.chunks(128)
+                .map(|c| usize::from(c.iter().fold(0u8, |n, x| n.wrapping_add(u8::from(*x)))))
+                .sum()
+        },
+    )
 }
 
-/// Whether a table of allowed ids holds one in a range of ids, in constant time whatever the
-/// range: the table as bits, and the allowed ids before each word (a prefix sum).
-struct AllowedIds {
+/// At most 64 booleans as the bits of a word, the first the lowest.
+pub fn word_of(ok: &[bool]) -> u64 {
+    let (eights, rest) = ok.as_chunks::<8>();
+    let mut bits = 0u64;
+    for (i, e) in eights.iter().enumerate() {
+        // (the product brings the low bit of each of the eight bytes to the top one)
+        let byte = u64::from_le_bytes(e.map(u8::from)).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        bits |= byte << (8 * i);
+    }
+    for (i, x) in (8 * eights.len()..).zip(rest) {
+        bits |= u64::from(*x) << i;
+    }
+    bits
+}
+
+/// The places of the bits of each byte, a byte for each, those that are set first.
+const PLACES: [u64; 256] = {
+    let mut all = [0u64; 256];
+    let mut left = all.as_mut_slice();
+    let mut byte = 0u64;
+    while let Some((places, next)) = left.split_first_mut() {
+        let (mut bit, mut at) = (0u64, 0u32);
+        while bit < 8 {
+            if (byte >> bit) & 1 != 0 {
+                *places |= bit << at;
+                at += 8;
+            }
+            bit += 1;
+        }
+        byte += 1;
+        left = next;
+    }
+    all
+};
+
+/// The `kept` rows of a block (at most [`BLOCK`] rows) that `ok` keeps, listed in `rows`.
+fn list_rows(ok: &[bool], kept: usize, rows: &mut Vec<u32>) {
+    rows.clear();
+    let mut words = [0u64; BLOCK / 64];
+    wide::words_of(ok, &mut words);
+    let words = (0u32..).step_by(64).zip(words);
+    if kept.saturating_mul(SPARSE) <= ok.len() {
+        // bit by bit: one test in 64 rows the processor cannot foresee
+        for (first, mut bits) in words {
+            while bits != 0 {
+                rows.push(first + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        return;
+    }
+    // eight rows at a time, as many written whatever is kept: no test that depends on the rows
+    rows.resize(kept.saturating_add(8), 0);
+    wide(
+        #[inline(always)]
+        || list_words(words, rows),
+    );
+    rows.truncate(kept);
+}
+
+#[inline(always)]
+fn list_words(words: impl Iterator<Item = (u32, u64)>, rows: &mut [u32]) {
+    let mut n = 0usize;
+    for (first, bits) in words {
+        for (first, byte) in (first..).step_by(8).zip(bits.to_le_bytes()) {
+            if let Some(to) = rows.get_mut(n..).and_then(<[u32]>::first_chunk_mut::<8>) {
+                let places = PLACES.get(usize::from(byte)).copied().unwrap_or(0);
+                *to = places.to_le_bytes().map(|p| first + u32::from(p));
+            }
+            n += byte.count_ones() as usize;
+        }
+    }
+}
+
+/// A block with at most one row in this many kept has them listed bit by bit.
+const SPARSE: usize = 16;
+
+/// Drops from `ok` the rows whose code or id `table` does not allow; `bits`: the table as [`in_bits`]
+/// gives it.
+fn test_each(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
+    match bits.len() {
+        // the whole table in a register
+        2 => {
+            let bits = word_of(table.get(..64).unwrap_or(table));
+            wide(
+                #[inline(always)]
+                || {
+                    for (o, c) in ok.iter_mut().zip(codes) {
+                        *o &= (*c < 64) & ((bits >> (c % 64)) & 1 != 0);
+                    }
+                },
+            );
+        }
+        32 => test_bits::<32>(ok, codes, table, bits),
+        128 => test_bits::<128>(ok, codes, table, bits),
+        2048 => test_bits::<2048>(ok, codes, table, bits),
+        _ => test_table(ok, codes, table),
+    }
+}
+
+/// [`test_each`] through a table of `N` words of 32 bits where the processor reads sixteen of them at
+/// once.
+fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
+    let Some(words) = bits.first_chunk::<N>() else {
+        return test_table(ok, codes, table);
+    };
+    wide_or(
+        #[inline(always)]
+        |vectors| match vectors {
+            512 => test_words(ok, codes, words),
+            _ => test_table(ok, codes, table),
+        },
+    );
+}
+
+/// (A function of its own, as what [`wide`] runs is when it writes: the compiler then knows that what it
+/// writes is not what it reads.)
+#[inline(always)]
+fn test_words<const N: usize>(ok: &mut [bool], codes: &[u32], words: &[u32; N]) {
+    for (o, c) in ok.iter_mut().zip(codes) {
+        let at = (*c >> 5) as usize;
+        let word = words.get(at % N).copied().unwrap_or(0);
+        *o &= (at < N) & ((word >> (c % 32)) & 1 != 0);
+    }
+}
+
+#[inline(always)]
+fn test_table(ok: &mut [bool], codes: &[u32], table: &[bool]) {
+    for (o, c) in ok.iter_mut().zip(codes) {
+        *o &= table.get(*c as usize).copied().unwrap_or(false);
+    }
+}
+
+/// A table of allowed codes or ids as bits, in as many words as [`test_each`] has a loop for (none: it
+/// reads the table itself).
+fn in_bits(table: &[bool]) -> Vec<u32> {
+    let words = [2usize, 32, 128, 2048]
+        .into_iter()
+        .find(|n| table.len() <= n * 32);
+    let Some(n) = words else {
+        return Vec::new();
+    };
+    let mut bits: Vec<u32> = table.chunks(32).map(|t| word_of(t) as u32).collect();
+    bits.resize(n, 0);
+    bits
+}
+
+/// A table of allowed codes or ids as bits, and the allowed ones before each word (a prefix sum):
+/// tells in constant time whether a range of them holds one.
+struct Allowed {
     words: Vec<u64>,
     before: Vec<u64>,
 }
 
-impl AllowedIds {
-    fn new(t: &[bool]) -> AllowedIds {
-        let words: Vec<u64> = t
-            .chunks(64)
-            .map(|ch| {
-                ch.iter()
-                    .enumerate()
-                    .fold(0u64, |w, (i, x)| w | (u64::from(*x) << i))
-            })
-            .collect();
+impl Allowed {
+    fn new(t: &[bool]) -> Allowed {
+        let words: Vec<u64> = t.chunks(64).map(word_of).collect();
         let mut before = Vec::with_capacity(words.len().saturating_add(1));
         let mut n = 0u64;
         before.push(0);
@@ -256,7 +439,27 @@ impl AllowedIds {
             n = n.saturating_add(u64::from(w.count_ones()));
             before.push(n);
         }
-        AllowedIds { words, before }
+        Allowed { words, before }
+    }
+
+    fn count(&self) -> u64 {
+        self.before.last().copied().unwrap_or(0)
+    }
+
+    fn has(&self, x: u32) -> bool {
+        self.words
+            .get(x as usize / 64)
+            .is_some_and(|w| (w >> (x % 64)) & 1 != 0)
+    }
+
+    /// The first and the last allowed when every one between them is (`None`: gaps, or none is).
+    fn range(&self) -> Option<(u32, u32)> {
+        let first = self.words.iter().position(|w| *w != 0)?;
+        let last = self.words.iter().rposition(|w| *w != 0)?;
+        let lo = first * 64 + self.words.get(first)?.trailing_zeros() as usize;
+        let hi = last * 64 + 63 - self.words.get(last)?.leading_zeros() as usize;
+        (self.count() == (hi - lo + 1) as u64).then_some(())?;
+        Some((u32::try_from(lo).ok()?, u32::try_from(hi).ok()?))
     }
 
     /// Allowed ids below `x`.
@@ -277,54 +480,167 @@ impl AllowedIds {
     }
 }
 
+/// `f` of the code of each place of a data id of `column` ([`IdTable`]).
+fn by_id<T: Copy + Default + Send>(column: &Packed, f: impl Fn(u32) -> T + Sync) -> Vec<T> {
+    column.number();
+    let lut = column.lut();
+    pool::filled(lut.len(), |from, out| {
+        for (o, code) in out.iter_mut().zip(lut.get(from..).unwrap_or(&[])) {
+            *o = f(*code);
+        }
+    })
+}
+
+/// The places of the data ids of `column` whose code is allowed. The codes are tested as a range or as bits, not
+/// in the table of `codes`: a column of millions of values has as many entries, met in no order.
+fn allowed_ids(column: &Packed, codes: &[bool]) -> Vec<bool> {
+    let codes = Allowed::new(codes);
+    match codes.range() {
+        Some((lo, hi)) => by_id(column, |c| c.wrapping_sub(lo) <= hi - lo),
+        None => by_id(column, |c| codes.has(c)),
+    }
+}
+
+/// `f` of the code of each row of `column`, in parallel.
+pub fn mapped<T: Copy + Default + Send + Sync>(column: Col<'_>, f: impl Fn(u32) -> T + Sync) -> Vec<T> {
+    mapped_and(column, 0, f)
+}
+
+/// [`mapped`], with room for `more` rows after them, such as a table's blank row.
+pub fn mapped_and<T: Copy + Default + Send + Sync>(
+    column: Col<'_>,
+    more: usize,
+    f: impl Fn(u32) -> T + Sync,
+) -> Vec<T> {
+    let pk = match column {
+        Col::Plain(codes) => {
+            return pool::filled_and(codes.len(), more, |from, out| {
+                for (o, c) in out.iter_mut().zip(codes.get(from..).unwrap_or(&[])) {
+                    *o = f(*c);
+                }
+            });
+        }
+        Col::Packed(pk) => pk,
+    };
+    let of_id = by_id(pk, f);
+    pool::filled_and(pk.rows(), more, |from, out| {
+        let mut ids = [0u32; MAPPED_ROWS];
+        for (from, out) in (from..).step_by(MAPPED_ROWS).zip(out.chunks_mut(MAPPED_ROWS)) {
+            let Some(ids) = ids.get_mut(..out.len()) else {
+                return;
+            };
+            pk.fill_places(from, ids);
+            for (o, id) in out.iter_mut().zip(ids) {
+                *o = of_id.get(*id as usize).copied().unwrap_or_default();
+            }
+        }
+    })
+}
+
+/// Rows [`mapped`] unpacks at a time.
+const MAPPED_ROWS: usize = 1024;
+
+/// Entries of the tables [`Plan::pad`] makes: a loop knows them, and masks an id instead of testing it.
+const TABLE_SMALL: usize = 1 << 12;
+const TABLE_MIDDLE: usize = 1 << 16;
+const TABLE_LARGE: usize = 1 << 18;
+const TABLE_LARGEST: usize = 1 << 20;
+/// Rows for each entry of such a table, but for the shortest: making it costs less than it spares.
+const ROWS_PER_ENTRY: usize = 4;
+
+/// A key's data ids over a block, and the part of the group of each id.
+type Lookup<'b> = (&'b [u32], &'b [u32]);
+
+/// The groups of a block's rows, `K` lookups added, in tables of `N` entries past every id. `false`:
+/// some table has fewer.
+fn look_up<const K: usize, const N: usize>(keys: [Lookup<'_>; K], out: &mut Vec<u32>) -> bool {
+    let tables: Vec<&[u32; N]> = keys.iter().filter_map(|k| k.1.first_chunk()).collect();
+    let Ok(tables) = <[&[u32; N]; K]>::try_from(tables) else {
+        return false;
+    };
+    let len = keys.iter().map(|k| k.0.len()).min().unwrap_or(0);
+    let ids = keys.map(|k| k.0.get(..len).unwrap_or_default());
+    out.clear();
+    out.extend((0..len).map(|i| {
+        let of = |(ids, table): (&&[u32], &&[u32; N])| {
+            let id = ids.get(i).copied().unwrap_or(0) as usize;
+            table.get(id & (N - 1)).copied().unwrap_or(0)
+        };
+        ids.iter().zip(&tables).map(of).fold(0, u32::wrapping_add)
+    }));
+    true
+}
+
+/// [`look_up`] with the tables' length.
+fn look_up_keys<const K: usize>(keys: [Lookup<'_>; K], out: &mut Vec<u32>) -> bool {
+    match keys.iter().map(|k| k.1.len()).min() {
+        Some(TABLE_LARGEST..) => look_up::<K, TABLE_LARGEST>(keys, out),
+        Some(TABLE_LARGE..) => look_up::<K, TABLE_LARGE>(keys, out),
+        Some(TABLE_MIDDLE..) => look_up::<K, TABLE_MIDDLE>(keys, out),
+        _ => look_up::<K, TABLE_SMALL>(keys, out),
+    }
+}
+
 /// A [`Selection`] and a [`Key`] with their tables composed for the columns they read.
 struct Plan<'a> {
     none: bool,
     preds: Vec<PlanPred<'a>>,
     masks: Vec<&'a [bool]>,
     keys: Vec<PlanKey<'a>>,
+    kept: Option<&'a RowSet>,
+    found: Option<&'a Found>,
+    /// The keys' tables have one of the lengths the fast loops know, past every id ([`Plan::pad`]).
+    padded: bool,
 }
 
 impl<'a> Plan<'a> {
     fn new(sel: &Selection<'a>, key: &Key<'a>) -> Plan<'a> {
         use std::borrow::Cow;
-        let preds = sel
-            .preds
+        count::scan();
+        let kept = sel.kept.filter(|k| k.rows() == sel.rows);
+        let (preds, masks) = match kept {
+            Some(_) => (&[][..], Vec::new()),
+            None => (sel.preds.as_slice(), sel.masks.clone()),
+        };
+        let preds = preds
             .iter()
             .map(|p| match p.codes {
                 Col::Plain(c) => PlanPred {
                     col: Read::Codes(c),
                     table: Cow::Borrowed(p.allowed),
-                    range: allowed_range(p.allowed),
+                    range: Allowed::new(p.allowed).range(),
+                    bits: in_bits(p.allowed),
+                    rare: false,
                     dead: Vec::new(),
                     dead_zones: Vec::new(),
                     folded: false,
                 },
                 Col::Packed(pk) => {
-                    let t: Vec<bool> = pk
-                        .lut()
-                        .iter()
-                        .map(|code| p.allowed.get(*code as usize).copied().unwrap_or(false))
-                        .collect();
+                    let t = allowed_ids(pk, p.allowed);
                     // segment statistics and zone maps: skip what cannot match, whatever the
                     // width of the id range (a min-max skip index)
-                    let any = AllowedIds::new(&t);
-                    let dead: Vec<bool> = pk
-                        .segments()
-                        .iter()
-                        .map(|s| !any.any(s.min_id, s.max_id))
-                        .collect();
+                    let any = Allowed::new(&t);
+                    let none = |lo: u32, hi: u32| {
+                        let (lo, hi) = pk.places_within(lo, hi);
+                        !any.any(lo, hi)
+                    };
+                    let dead: Vec<bool> = pk.segments().iter().map(|s| none(s.min_id, s.max_id)).collect();
                     let dead_zones = dead
                         .iter()
                         .enumerate()
                         .map(|(si, d)| match d {
                             true => Vec::new(),
-                            false => pk.zones(si).iter().map(|(lo, hi)| !any.any(*lo, *hi)).collect(),
+                            false => pk.zones(si).iter().map(|(lo, hi)| none(*lo, *hi)).collect(),
                         })
                         .collect();
                     PlanPred {
                         col: Read::Ids(pk),
-                        range: allowed_range(&t),
+                        range: any.range(),
+                        bits: in_bits(&t),
+                        rare: pk.is_numbered()
+                            && any.range().is_some_and(|(lo, hi)| {
+                                ((hi - lo) as usize).saturating_mul(packed::ALONE) < pk.places()
+                            }),
                         table: Cow::Owned(t),
                         dead,
                         dead_zones,
@@ -339,7 +655,7 @@ impl<'a> Plan<'a> {
             .into_iter()
             .map(|p| {
                 let n = p.table.len();
-                let allowed = p.table.iter().filter(|x| **x).count();
+                let allowed = kept_rows(&p.table);
                 (allowed as f64 / n.max(1) as f64, n, p)
             })
             .collect();
@@ -366,12 +682,21 @@ impl<'a> Plan<'a> {
                         let n = p.lut.map_or(card, <[u32]>::len);
                         let t: Vec<u32> = (0..n).map(|k| of_code(u32::try_from(k).unwrap_or(0))).collect();
                         // codes past a lookup table had group 0 (they do not occur)
-                        (Read::Codes(c), t, if p.lut.is_some() { 0 } else { last })
+                        (
+                            Read::Codes(c),
+                            Cow::Owned(t),
+                            if p.lut.is_some() { 0 } else { last },
+                        )
                     }
-                    Col::Packed(pk) => {
-                        let t: Vec<u32> = pk.lut().iter().map(|code| of_code(*code)).collect();
-                        (Read::Ids(pk), t, 0)
+                    // (a column of about as many values as rows: its own table is as long as the scan)
+                    Col::Packed(pk)
+                        if p.lut.is_none()
+                            && stride == 1
+                            && pk.lut().iter().all(|c| (*c as usize) < card) =>
+                    {
+                        (Read::Ids(pk), Cow::Borrowed(pk.lut()), 0)
                     }
+                    Col::Packed(pk) => (Read::Ids(pk), Cow::Owned(by_id(pk, of_code)), 0),
                 }
             })
             .collect::<Vec<PlanKey<'a>>>();
@@ -384,7 +709,7 @@ impl<'a> Plan<'a> {
                 .find(|(c, _, _)| matches!((c, &col), (Read::Ids(a), Read::Ids(b)) if std::ptr::eq(*a, *b)));
             match same {
                 Some((_, sum, l)) => {
-                    for (x, y) in sum.iter_mut().zip(&table) {
+                    for (x, y) in sum.to_mut().iter_mut().zip(table.iter()) {
                         *x = x.wrapping_add(*y);
                     }
                     *l = l.wrapping_add(last);
@@ -394,14 +719,21 @@ impl<'a> Plan<'a> {
         }
         Plan {
             none: sel.none,
+            found: match kept.is_some() || sel.none || (preds.is_empty() && masks.is_empty()) {
+                true => None,
+                // (a scan of the first rows alone notes nothing)
+                false => sel.found.filter(|f| f.rows() == sel.rows),
+            },
             preds,
-            masks: sel.masks.clone(),
+            masks,
             keys,
+            kept,
+            padded: false,
         }
     }
 
     fn filtered(&self) -> bool {
-        !self.preds.is_empty() || !self.masks.is_empty()
+        !self.preds.is_empty() || !self.masks.is_empty() || self.kept.is_some()
     }
 
     /// A predicate on the only grouping column (a year on an axis of months, both read from the
@@ -416,9 +748,9 @@ impl<'a> Plan<'a> {
             if let Read::Ids(c) = p.col
                 && std::ptr::eq(c, *key)
                 // (few rows left: better listed by the predicate, then read alone)
-                && p.table.iter().filter(|x| **x).count().saturating_mul(2 * FEW) >= p.table.len()
+                && kept_rows(&p.table).saturating_mul(2 * FEW) >= p.table.len()
             {
-                for (g, keep) in table.iter_mut().zip(p.table.iter()) {
+                for (g, keep) in table.to_mut().iter_mut().zip(p.table.iter()) {
                     if !*keep {
                         *g = dropped;
                     }
@@ -426,27 +758,72 @@ impl<'a> Plan<'a> {
                 // (an id past the table is not allowed)
                 *last = dropped;
                 p.folded = true;
+                // (its rows are not marked)
+                self.found = None;
             }
         }
     }
 
-    /// Marks in `ok` the selected rows of `start..start + ok.len()`; `true`: every row is (no
-    /// predicate or mask removed one: the block lies in runs of allowed ids, or the grouping drops
-    /// the others, [`Plan::fold_pred`]).
-    fn block(&self, start: usize, ok: &mut [bool], bufs: &mut Vec<Vec<u32>>) -> bool {
+    /// Gives the keys' tables one of the lengths the fast loops know, when their columns are
+    /// compressed and hold no id past them, and the `rows` to read are worth it.
+    fn pad(&mut self, rows: usize) {
+        let known = |(col, table, _): &PlanKey<'_>| {
+            matches!(col, Read::Ids(c) if c.knows_ids()) && table.len() <= TABLE_LARGEST
+        };
+        if !self.keys.iter().all(known) {
+            return;
+        }
+        let most = self.keys.iter().map(|k| k.1.len()).max().unwrap_or(0);
+        let len = [TABLE_SMALL, TABLE_MIDDLE, TABLE_LARGE, TABLE_LARGEST]
+            .into_iter()
+            .find(|n| *n >= most)
+            .unwrap_or(most);
+        // (the tests' tables are small ones of every length: half of them are left as they are)
+        let dear = match cfg!(test) {
+            true => rows % 2 == 1,
+            false => len > TABLE_SMALL && len > rows / ROWS_PER_ENTRY,
+        };
+        if dear {
+            return;
+        }
+        for (_, table, _) in &mut self.keys {
+            // (no row reads the entries added)
+            table.to_mut().resize(len, 0);
+        }
+        self.padded = true;
+    }
+
+    /// Marks in `ok` the selected rows of `start..start + ok.len()`, and counts them (those the grouping
+    /// drops itself among them, [`Plan::fold_pred`]).
+    fn block(&self, start: usize, ok: &mut [bool], bufs: &mut Vec<Vec<u32>>) -> usize {
+        if let (Some(kept), false) = (self.kept, self.none) {
+            return match kept.fill(start, ok) {
+                true => ok.len(),
+                false => kept_rows(ok),
+            };
+        }
+        let left = self.tested(start, ok, bufs);
+        if let Some(found) = self.found {
+            found.note(start, ok);
+        }
+        left
+    }
+
+    /// [`Plan::block`] by the predicates and the masks.
+    fn tested(&self, start: usize, ok: &mut [bool], bufs: &mut Vec<Vec<u32>>) -> usize {
         ok.fill(!self.none);
         if self.none {
-            return false;
+            return 0;
         }
-        let mut all = true;
         let len = ok.len();
+        let mut kept = len;
         let end = start.saturating_add(len);
         // (one buffer more than the predicates: the rows left, when they are few)
         if bufs.len() <= self.preds.len() {
             bufs.resize_with(self.preds.len().saturating_add(1), Vec::new);
         }
         let Some((left, bufs)) = bufs.split_last_mut() else {
-            return false;
+            return 0;
         };
         let mut few = false;
         // first what costs no unpacking, for every predicate: a dead segment or zone, a run of
@@ -470,13 +847,13 @@ impl<'a> Plan<'a> {
                         .unwrap_or(false);
                 if dead_zone || p.dead.get(si).copied().unwrap_or(false) {
                     ok.fill(false);
-                    return false;
+                    return 0;
                 }
             }
-            if let Some(id) = pk.run_through(start, end) {
+            if let Some(id) = pk.place_through(start, end) {
                 if !p.table.get(id as usize).copied().unwrap_or(false) {
                     ok.fill(false);
-                    return false;
+                    return 0;
                 }
                 if i < 64 {
                     runs |= 1 << i;
@@ -496,11 +873,10 @@ impl<'a> Plan<'a> {
                     continue;
                 }
             } else if let Read::Ids(pk) = col
-                && pk.run_through(start, end).is_some()
+                && pk.place_through(start, end).is_some()
             {
                 continue;
             }
-            all = false;
             if few {
                 col.gather(start, len, left, buf);
                 for (r, c) in left.iter().zip(buf.iter()) {
@@ -510,30 +886,55 @@ impl<'a> Plan<'a> {
                         *o = false;
                     }
                 }
+                kept = kept_rows(ok);
+                if kept == 0 {
+                    return 0;
+                }
+                continue;
+            }
+            // the first condition, on few ids: the rows are found in the packed words
+            if p.rare
+                && kept == len
+                && let (Read::Ids(pk), Some(range)) = (col, p.range)
+                && pk.few_within(start, len, range, left).is_some()
+            {
+                ok.fill(false);
+                for r in left.iter() {
+                    if let Some(o) = ok.get_mut(*r as usize) {
+                        *o = true;
+                    }
+                }
+                kept = left.len();
+                if kept == 0 {
+                    return 0;
+                }
+                few = true;
                 continue;
             }
             let cs = col.block(start, len, buf);
             match p.range {
-                Some((lo, hi)) => {
-                    let span = hi.wrapping_sub(lo);
-                    for (o, c) in ok.iter_mut().zip(cs) {
-                        *o &= c.wrapping_sub(lo) <= span;
-                    }
-                }
-                None => {
-                    for (o, c) in ok.iter_mut().zip(cs) {
-                        *o &= table.get(*c as usize).copied().unwrap_or(false);
-                    }
-                }
+                Some((lo, hi)) => wide(
+                    #[inline(always)]
+                    || {
+                        let span = hi.wrapping_sub(lo);
+                        for (o, c) in ok.iter_mut().zip(cs) {
+                            *o &= c.wrapping_sub(lo) <= span;
+                        }
+                    },
+                ),
+                None => test_each(ok, cs, table, &p.bits),
             }
+            kept = kept_rows(ok);
             // no row left: the other predicates and masks are not read
-            if (i < last || !self.masks.is_empty()) && !ok.iter().any(|x| *x) {
-                return false;
+            if kept == 0 {
+                return 0;
             }
-            few = i < last && few_rows(ok, left);
+            few = i < last && kept.saturating_mul(packed::ALONE) <= len;
+            if few {
+                list_rows(ok, kept, left);
+            }
         }
         for m in &self.masks {
-            all = false;
             match m.get(start..end) {
                 Some(ms) => {
                     for (o, x) in ok.iter_mut().zip(ms) {
@@ -543,7 +944,10 @@ impl<'a> Plan<'a> {
                 None => ok.fill(false),
             }
         }
-        all
+        match self.masks.is_empty() {
+            true => kept,
+            false => kept_rows(ok),
+        }
     }
 
     /// The groups of rows `start..start + len` into `out`; `true`: they are all the same (the
@@ -552,6 +956,9 @@ impl<'a> Plan<'a> {
         if bufs.len() < self.keys.len() {
             bufs.resize_with(self.keys.len(), Vec::new);
         }
+        if self.groups_looked_up(start, len, bufs, out) {
+            return false;
+        }
         out.clear();
         // keys whose block is one run: their part of the group, the same on every row
         let end = start.saturating_add(len);
@@ -559,7 +966,7 @@ impl<'a> Plan<'a> {
         let mut varying = false;
         for (i, ((col, table, last), buf)) in self.keys.iter().zip(bufs.iter_mut()).enumerate() {
             if let Read::Ids(pk) = col
-                && let Some(id) = pk.run_through(start, end)
+                && let Some(id) = pk.place_through(start, end)
             {
                 same = same.wrapping_add(table.get(id as usize).copied().unwrap_or(*last));
                 if i == self.keys.len() - 1 && !varying {
@@ -569,19 +976,15 @@ impl<'a> Plan<'a> {
                 }
                 continue;
             }
-            let first = !varying;
-            varying = true;
-            let cs = col.block(start, len, buf);
-            if first {
-                out.extend(
-                    cs.iter()
-                        .map(|c| table.get(*c as usize).copied().unwrap_or(*last)),
-                );
-            } else {
-                for (g, c) in out.iter_mut().zip(cs) {
-                    *g = g.wrapping_add(table.get(*c as usize).copied().unwrap_or(*last));
-                }
+            if !varying {
+                varying = true;
+                out.resize(len, 0);
             }
+            let cs = col.block(start, len, buf);
+            wide(
+                #[inline(always)]
+                || add_groups(out, cs, table, *last),
+            );
         }
         out.resize(len, 0);
         if same != 0 {
@@ -592,6 +995,33 @@ impl<'a> Plan<'a> {
         !varying
     }
 
+    /// [`Plan::groups`] of one to four compressed keys whose tables are padded, none of them in one run over
+    /// the block: one loop over the rows. `false`: another case.
+    fn groups_looked_up(&self, start: usize, len: usize, bufs: &mut [Vec<u32>], out: &mut Vec<u32>) -> bool {
+        let end = start.saturating_add(len);
+        let ready =
+            |(col, ..): &PlanKey<'_>| matches!(col, Read::Ids(pk) if pk.place_through(start, end).is_none());
+        if !self.padded || self.keys.len() > 4 || !self.keys.iter().all(ready) {
+            return false;
+        }
+        for ((col, ..), buf) in self.keys.iter().zip(bufs.iter_mut()) {
+            col.block(start, len, buf);
+        }
+        let mut keys = self
+            .keys
+            .iter()
+            .zip(bufs.iter())
+            .map(|(k, ids)| (ids.as_slice(), &*k.1));
+        let mut next = || keys.next().unwrap_or_default();
+        match self.keys.len() {
+            1 => look_up_keys([next()], out),
+            2 => look_up_keys([next(), next()], out),
+            3 => look_up_keys([next(), next(), next()], out),
+            4 => look_up_keys([next(), next(), next(), next()], out),
+            _ => false,
+        }
+    }
+
     /// The groups of the rows `start + r` for each `r` of `rows` (ascending, below `len`) into
     /// `out`.
     fn groups_at(&self, start: usize, len: usize, rows: &[u32], buf: &mut Vec<u32>, out: &mut Vec<u32>) {
@@ -599,9 +1029,10 @@ impl<'a> Plan<'a> {
         out.resize(rows.len(), 0);
         for (col, table, last) in &self.keys {
             col.gather(start, len, rows, buf);
-            for (g, c) in out.iter_mut().zip(buf.iter()) {
-                *g = g.wrapping_add(table.get(*c as usize).copied().unwrap_or(*last));
-            }
+            wide(
+                #[inline(always)]
+                || add_groups(out, buf, table, *last),
+            );
         }
     }
 
@@ -631,6 +1062,28 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// Adds to each of `groups` the entry of its code or id in `table`, `last` for one past it.
+#[inline(always)]
+fn add_groups(groups: &mut [u32], codes: &[u32], table: &[u32], last: u32) {
+    for (g, c) in groups.iter_mut().zip(codes) {
+        *g = g.wrapping_add(table.get(*c as usize).copied().unwrap_or(last));
+    }
+}
+
+/// Sends the rows `ok` does not keep to the group `dropped`.
+fn drop_groups(groups: &mut [u32], ok: &[bool], dropped: u32) {
+    #[inline(always)]
+    fn each(groups: &mut [u32], ok: &[bool], dropped: u32) {
+        for (g, o) in groups.iter_mut().zip(ok) {
+            *g = if *o { *g } else { dropped };
+        }
+    }
+    wide(
+        #[inline(always)]
+        || each(groups, ok, dropped),
+    );
+}
+
 /// A worker's buffers: the codes of one block per column, the selection, the groups.
 #[derive(Default)]
 struct Scratch {
@@ -643,9 +1096,6 @@ struct Scratch {
     runs: Vec<(u32, u32, u32)>,
     /// The rows of the block a filter leaves, when they are few.
     rows: Vec<u32>,
-    /// Per column of [`sum_by_id_multi`]: its id when the block lies in one run of it, and
-    /// whether its ids there hold no blank.
-    cols: Vec<(Option<u32>, bool)>,
 }
 
 impl Selection<'_> {
@@ -657,7 +1107,7 @@ impl Selection<'_> {
     }
 
     fn filtered(&self) -> bool {
-        !self.preds.is_empty() || !self.masks.is_empty()
+        !self.preds.is_empty() || !self.masks.is_empty() || self.kept.is_some()
     }
 }
 
@@ -680,11 +1130,16 @@ pub struct Key<'a> {
 impl<'a> Key<'a> {
     /// `None` when the groups would be more than [`MAX_GROUPS`].
     pub fn new(parts: Vec<KeyPart<'a>>) -> Option<Key<'a>> {
+        Key::within(parts, MAX_GROUPS)
+    }
+
+    /// `None` when the groups would be more than `max` (at most what 32 bits number).
+    fn within(parts: Vec<KeyPart<'a>>, max: usize) -> Option<Key<'a>> {
         let mut groups = 1usize;
         for p in &parts {
             groups = groups.checked_mul(p.card.max(1))?;
         }
-        if groups > MAX_GROUPS {
+        if groups > max {
             return None;
         }
         let mut stride = groups;
@@ -708,6 +1163,13 @@ impl<'a> Key<'a> {
         self.groups
     }
 
+    /// These columns and `part`, which varies fastest: a scan that counts the rows of each group by
+    /// code is one over the groups of both, whose state can be shared out however few the groups.
+    pub fn and(&self, part: KeyPart<'a>) -> Option<Key<'a>> {
+        let own = self.parts.iter().map(|(p, _)| *p);
+        Key::new(own.chain(std::iter::once(part)).collect())
+    }
+
     /// The group of a combination of group codes (one per part, in order).
     pub fn id(&self, codes: &[u32]) -> Option<usize> {
         let mut g = 0usize;
@@ -723,13 +1185,17 @@ impl<'a> Key<'a> {
 
     /// The group codes (one per part, in order) of group `g`.
     pub fn codes(&self, g: usize) -> Vec<u32> {
-        self.parts
-            .iter()
-            .map(|(p, stride)| {
-                let c = g.checked_div(*stride).unwrap_or(0) % p.card.max(1);
-                u32::try_from(c).unwrap_or(u32::MAX)
-            })
-            .collect()
+        let mut out = vec![0; self.parts.len()];
+        self.codes_into(g, &mut out);
+        out
+    }
+
+    /// [`Key::codes`], written to `out`.
+    pub fn codes_into(&self, g: usize, out: &mut [u32]) {
+        for (o, (p, stride)) in out.iter_mut().zip(&self.parts) {
+            let c = g.checked_div(*stride).unwrap_or(0) % p.card.max(1);
+            *o = u32::try_from(c).unwrap_or(u32::MAX);
+        }
     }
 
     #[inline]
@@ -739,6 +1205,14 @@ impl<'a> Key<'a> {
             None => c,
         } as usize;
         c.min(p.card.saturating_sub(1))
+    }
+
+    /// The group of a row whose grouping columns all hold code `code` (they are one column).
+    #[inline]
+    fn of_code(&self, code: u32) -> usize {
+        self.parts.iter().fold(0usize, |g, (p, stride)| {
+            g.wrapping_add(Self::part_code(p, code).wrapping_mul(*stride))
+        })
     }
 
     /// The group of row `row`.
@@ -757,6 +1231,8 @@ impl<'a> Key<'a> {
 trait Values: Copy + Send + Sync {
     /// The values of rows `start..start + len`: a slice of the column, or unpacked into `buf`.
     fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32];
+    /// Those of the rows `start + r` for each `r` of `rows` (ascending, below `len`).
+    fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>);
 }
 
 impl Values for Col<'_> {
@@ -764,18 +1240,28 @@ impl Values for Col<'_> {
     fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
         self.block(start, len, buf)
     }
+
+    #[inline]
+    fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        Col::gather(self, start, len, rows, out);
+    }
 }
 
-/// A compressed column read by data id rather than by code ([`scan_groups_ids_within`]).
+/// A compressed column read by its data ids' places rather than by code ([`distinct_bits`]).
 #[derive(Debug, Clone, Copy)]
-pub struct DataIds<'a>(pub &'a Packed);
+struct DataIds<'a>(&'a Packed);
 
 impl Values for DataIds<'_> {
     #[inline]
     fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
         buf.resize(len, 0);
-        self.0.fill_ids(start, buf);
+        self.0.fill_places(start, buf);
         buf
+    }
+
+    #[inline]
+    fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        self.0.gather_places(start, len, rows, out);
     }
 }
 
@@ -793,29 +1279,28 @@ fn each_selected<W: Values>(
     if sel.none {
         return;
     }
+    // whether each row is tested: the filters drop some
+    let mut tested = false;
+    if sel.filtered() {
+        match each_listed(sel, &values, start, len, scr, &mut f) {
+            Some(some) => tested = some,
+            None => return,
+        }
+    }
     let Scratch {
         ok,
-        preds,
         keys,
         values: vbuf,
         groups,
         ..
     } = scr;
-    let filtered = sel.filtered();
-    if filtered {
-        ok.resize(len, false);
-        sel.block(start, ok, preds);
-        if !ok.iter().any(|x| *x) {
-            return;
-        }
-    }
     let vs: &[u32] = match &values {
         Some(v) => v.values(start, len, vbuf),
         None => &[],
     };
     if sel.keys.is_empty() {
         // one group: no group numbers to compute
-        match (filtered, values.is_some()) {
+        match (tested, values.is_some()) {
             (false, true) => {
                 for (i, v) in vs.iter().enumerate() {
                     f(start.wrapping_add(i), 0, *v);
@@ -834,7 +1319,7 @@ fn each_selected<W: Values>(
     }
     sel.groups(start, len, keys, groups);
     for (i, g) in groups.iter().enumerate() {
-        if filtered && !ok.get(i).copied().unwrap_or(false) {
+        if tested && !ok.get(i).copied().unwrap_or(false) {
             continue;
         }
         f(
@@ -845,12 +1330,61 @@ fn each_selected<W: Values>(
     }
 }
 
+/// [`each_selected`] in a block where the filters drop many rows ([`MOST`]): the others are visited from
+/// their list. `None`: they were, or none is left; else whether some row is dropped, for the caller to
+/// visit the others, tested one by one into `scr.ok`. Never inlined: with these loops among its own,
+/// the loop of a scan without filters lost a tenth of its speed.
+#[inline(never)]
+fn each_listed<W: Values>(
+    sel: &Plan<'_>,
+    values: &Option<W>,
+    start: usize,
+    len: usize,
+    scr: &mut Scratch,
+    f: &mut impl FnMut(usize, usize, u32),
+) -> Option<bool> {
+    let Scratch {
+        ok,
+        preds,
+        keys,
+        values: vbuf,
+        groups,
+        rows,
+        ..
+    } = scr;
+    ok.resize(len, false);
+    let kept = sel.block(start, ok, preds);
+    if kept == 0 {
+        return None;
+    }
+    if (len - kept).saturating_mul(MOST) < len {
+        return Some(kept < len);
+    }
+    list_rows(ok, kept, rows);
+    match values {
+        Some(v) => v.gather(start, len, rows, vbuf),
+        None => {
+            vbuf.clear();
+            vbuf.resize(kept, 0);
+        }
+    }
+    keys.resize_with(keys.len().max(1), Vec::new);
+    if let Some(buf) = keys.first_mut() {
+        sel.groups_at(start, len, rows, buf, groups);
+    }
+    for ((r, g), v) in rows.iter().zip(groups.iter()).zip(vbuf.iter()) {
+        f(start.wrapping_add(*r as usize), *g as usize, *v);
+    }
+    None
+}
+
 /// Per-group state of one scan.
 pub trait Sink: Send + Sized {
     /// The selected row `row` of group `group`, whose aggregated code is `value` (0 without one).
     fn add(&mut self, group: usize, value: u32, row: usize);
-    /// Folds the state of another worker in.
-    fn merge(&mut self, other: Self);
+    /// Folds the states of the other workers in, in their order, on the pool when they are large.
+    /// `None`: a worker failed.
+    fn merge(&mut self, others: &[Self]) -> Option<()>;
     /// Whether [`Sink::add`] reads the row rather than the value (a radix-partitioned scan then
     /// routes the row).
     const NEEDS_ROW: bool = false;
@@ -859,8 +1393,16 @@ pub trait Sink: Send + Sized {
 /// A sink whose groups can be split in ranges: one worker per range of groups, the ranges joined
 /// in order ([`scan_groups`]).
 pub trait Ranged: Sink {
-    /// Appends the groups of `other` after this sink's.
-    fn append(&mut self, other: Self);
+    /// Appends the groups of `others`, in turn, after this sink's.
+    fn append(&mut self, others: Vec<Self>);
+}
+
+/// The slots `of` each of `others` after those of `into`.
+fn join<S, T: Copy + Default + Send + Sync>(into: &mut Vec<T>, others: &[S], of: impl Fn(&S) -> &Vec<T>) {
+    let all: Vec<&[T]> = std::iter::once(into.as_slice())
+        .chain(others.iter().map(|o| of(o).as_slice()))
+        .collect();
+    *into = pool::concat(&all);
 }
 
 /// Sinks of more groups than this (per worker) are radix-partitioned by group.
@@ -868,8 +1410,46 @@ const RANGED_MIN_BYTES: usize = 8 << 20;
 /// One worker's rows of a radix-partitioned scan: per partition, (group in the partition,
 /// value or row).
 type Routed = Vec<Vec<(u32, u32)>>;
+/// `parts` lists for the rows of `rows` a task deals out, each with room for an even share and a quarter
+/// more: grown from nothing, they would take twice their pages from the system and be copied on the way.
+fn routes<T>(parts: usize, rows: usize) -> Vec<Vec<T>> {
+    let each = rows.div_ceil(parts.max(1)).saturating_mul(5) / 4;
+    (0..parts).map(|_| Vec::with_capacity(each)).collect()
+}
+
 /// State of one partition of a radix-partitioned scan.
 const PARTITION_BYTES: usize = 256 << 10;
+
+/// The states of the workers as one, folded in their order; `Some(None)`: there is none.
+fn merged<S: Sink>(mut states: Vec<S>) -> Option<Option<S>> {
+    if states.is_empty() {
+        return Some(None);
+    }
+    let others = states.split_off(1);
+    let mut all = states.pop()?;
+    all.merge(&others)?;
+    Some(Some(all))
+}
+
+/// Folds the slots `of` each of `others` into `into`, the others in their order: `f(slot, other)`.
+fn fold<S, T: Copy + Send + Sync>(
+    into: &mut [T],
+    others: &[S],
+    of: impl Fn(&S) -> &[T],
+    f: impl Fn(&mut T, T) + Sync,
+) -> Option<()> {
+    let others: Vec<&[T]> = others.iter().map(of).collect();
+    pool::parts(into, others.len(), |from, part| {
+        for o in &others {
+            for (a, b) in part.iter_mut().zip(o.get(from..).unwrap_or(&[])) {
+                f(a, *b);
+            }
+        }
+    })
+}
+
+/// Most partitions of a radix-partitioned scan, about.
+const PARTITIONS: usize = 1 << 11;
 
 /// Runs `work(start, end)` over morsels of `0..rows` on `threads` workers, each with its own
 /// state made by `make`; returns the states (`None`: a worker failed).
@@ -993,31 +1573,6 @@ pub fn scan_groups_within<S: Ranged>(
     )
 }
 
-/// [`scan_groups_within`] feeding the sinks each selected row's data id of `ids` instead of a
-/// code: the sums of a value-encoded column by a high-cardinality grouping ([`IdSums`]) read its
-/// ids as they are unpacked, with no id → code table and no value table per row.
-pub fn scan_groups_ids_within<S: Ranged>(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    ids: &Packed,
-    group_bytes: usize,
-    max_routed: usize,
-    make: impl Fn(usize) -> S + Sync,
-) -> Option<S> {
-    let groups = key.groups();
-    scan_groups_in::<S, false, _>(
-        sel,
-        key,
-        Some(DataIds(ids)),
-        group_bytes,
-        max_routed,
-        0,
-        groups,
-        usize::MAX,
-        make,
-    )
-}
-
 /// [`scan_groups_within`] keeping only the groups `lo..lo + len` of `key` (clamped to its
 /// groups), numbered from 0 in the sink made by `make(len)`; the rows of other groups are skipped
 /// (`docs/beyond-ram.md`, "Groupings by ranges"). The workers' states hold at most about
@@ -1063,11 +1618,25 @@ fn in_range<const RANGE: bool>(g: usize, lo: usize, len: usize) -> Option<usize>
 }
 
 /// Whether a grouped scan whose sink holds `bytes` gives each worker a sink of every group (else
-/// it is radix-partitioned): small sinks, unless their copies on the workers would not fit in
+/// it is radix-partitioned): sinks small beside the rows, unless their copies on the workers would not fit in
 /// `max_states` (a range of groups under a memory cap: partitioned states shared by every
 /// thread rather than one worker's sink).
 fn per_worker(rows: usize, bytes: usize, max_states: usize) -> bool {
-    bytes < RANGED_MIN_BYTES && bytes.saturating_mul(threads_for(rows, bytes)) <= max_states
+    let threads = threads_for(rows, bytes);
+    bytes < RANGED_MIN_BYTES && threads >= threads_for(rows, 0) && bytes.saturating_mul(threads) <= max_states
+}
+
+/// The threads of a scan of `sel` that gives each worker a sink of every group, of `bytes`; `None`: it is
+/// partitioned. As [`per_worker`] says, and under a filter with sinks large beside the rows too: the rows
+/// it keeps may be few, and partitions made for all of them then cost more than a scan by one or two
+/// threads, whose sinks take no more than what the partitions reserve ([`scan_groups_range_bytes`]).
+fn whole_states(sel: &Selection<'_>, bytes: usize, max_states: usize) -> Option<usize> {
+    let threads = range_threads(sel.rows, bytes, max_states);
+    if per_worker(sel.rows, bytes, max_states) {
+        return Some(threads);
+    }
+    let filtered = !sel.preds.is_empty() || !sel.masks.is_empty();
+    (filtered && bytes < RANGED_MIN_BYTES && bytes <= max_states).then_some(threads.min(2))
 }
 
 /// Threads of a scan whose workers each hold `bytes`, held to `max_states` bytes together.
@@ -1089,12 +1658,19 @@ fn scan_groups_in<S: Ranged, const RANGE: bool, W: Values>(
 ) -> Option<S> {
     let bytes = groups.saturating_mul(group_bytes);
     let threads = configured_threads();
-    if per_worker(sel.rows, bytes, max_states) || threads <= 1 || too_small(sel.rows) || groups < threads {
-        let t = range_threads(sel.rows, bytes, max_states);
+    let alone = threads <= 1 || too_small(sel.rows) || groups < threads;
+    let whole = match alone {
+        true => Some(range_threads(sel.rows, bytes, max_states)),
+        false => whole_states(sel, bytes, max_states),
+    };
+    if let Some(t) = whole {
         return scan_in::<S, RANGE, _>(sel, key, values, t, lo, groups, || make(groups));
     }
     // partitions of about 256 KiB of state each, a power of two of groups
-    let per = (PARTITION_BYTES / group_bytes.max(1)).max(64).next_power_of_two();
+    let per = (PARTITION_BYTES / group_bytes.max(1))
+        .max(groups / PARTITIONS)
+        .max(1)
+        .next_power_of_two();
     let shift = per.trailing_zeros();
     let parts = groups.div_ceil(per);
     let payload_is_row = S::NEEDS_ROW;
@@ -1184,22 +1760,20 @@ fn scan_groups_in<S: Ranged, const RANGE: bool, W: Values>(
             }
         }
     }
-    let mut out: Option<S> = None;
+    let mut all = Vec::with_capacity(parts);
     for (p, m) in sinks.into_iter().enumerate() {
-        let s = match m.into_inner() {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                let lo = p.saturating_mul(per);
-                make(per.min(groups.saturating_sub(lo)))
-            }
-            Err(_) => return None,
-        };
-        match &mut out {
-            None => out = Some(s),
-            Some(o) => o.append(s),
-        }
+        all.push(m.into_inner().ok()?.unwrap_or_else(|| {
+            let lo = p.saturating_mul(per);
+            make(per.min(groups.saturating_sub(lo)))
+        }));
     }
-    out.or_else(|| Some(make(0)))
+    if all.is_empty() {
+        return Some(make(0));
+    }
+    let others = all.split_off(1);
+    let mut out = all.pop()?;
+    out.append(others);
+    Some(out)
 }
 
 /// Threads a scan of `rows` rows may use when each worker's sink holds `sink_bytes`:
@@ -1212,9 +1786,14 @@ pub fn threads_for(rows: usize, sink_bytes: usize) -> usize {
     let max = configured_threads();
     let by_memory = SINK_BUDGET.checked_div(sink_bytes.max(1)).unwrap_or(1).max(1);
     // a worker is worth waking for `rows_per_thread()` rows, and when its rows outweigh the cost of
-    // clearing and merging its sink (~2 rows per byte of sink)
+    // clearing its sink and merging it (a row takes as long as some 8 bytes of sink: new memory is
+    // most of it, and the sinks are merged by all the workers)
     let by_rows = (rows / rows_per_thread()).max(1);
-    let by_merge = rows.checked_div(sink_bytes / 2).unwrap_or(usize::MAX).max(1);
+    let by_merge = rows
+        .saturating_mul(SINK_BYTES_PER_ROW)
+        .checked_div(sink_bytes)
+        .unwrap_or(usize::MAX)
+        .max(1);
     max.min(by_memory).min(by_rows).min(by_merge).max(1)
 }
 
@@ -1277,1001 +1856,7 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
             }
         },
     )?;
-    let mut out: Option<S> = None;
-    for (s, _) in states {
-        match &mut out {
-            None => out = Some(s),
-            Some(o) => o.merge(s),
-        }
-    }
-    out
-}
-
-/// The values a [`sum_by_id`] adds, by data id of a compressed column.
-#[derive(Debug, Clone, Copy)]
-pub enum IdValues<'a> {
-    /// A value-encoded column: the ids from `first` on (their sum; the value is an affine
-    /// function of the id), the ids below are blanks.
-    Affine { first: u32 },
-    /// The value of each id, and whether it has one (a blank has none).
-    Table { values: &'a [i64], valid: &'a [bool] },
-}
-
-/// Per group, the sum of a compressed column's values and how many there are, read by data id
-/// (no id → code lookup per row): one tight loop per block over the unpacked ids, the selection
-/// and the group numbers. `None`: a worker failed.
-pub fn sum_by_id(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    col: &Packed,
-    vals: IdValues<'_>,
-    threads: usize,
-) -> Option<(Vec<i128>, Vec<u64>)> {
-    sum_by_id_multi(sel, key, &[(col, vals)], threads)?
-        .into_iter()
-        .next()
-}
-
-/// Per group, a sum and a count (what [`sum_by_id_multi`] gives per column).
-pub type GroupSums = (Vec<i128>, Vec<u64>);
-
-/// A worker's sums of one column: of ids (value-encoded: exact in a u64 below 2^32 rows, ids
-/// being 32-bit), of values that cannot overflow an i64 over the table's rows, or of any values
-/// (i128).
-enum Part {
-    Ids(ColAcc<u64>),
-    Small(ColAcc<i64>),
-    Wide(ColAcc<i128>),
-}
-
-/// The integer types a column's sums are kept in. Sums of integers do not depend on their
-/// order, so the kernel's copies, blocks and workers may add in any order: the result is exact
-/// and the same on any number of threads.
-trait Num: Copy + Default + std::ops::AddAssign {
-    /// `n` times the value (`n` is at most a block's rows: exact within the callers' bounds).
-    fn times(self, n: u64) -> Self;
-    fn wide(self) -> i128;
-}
-
-impl Num for u64 {
-    fn times(self, n: u64) -> u64 {
-        self.saturating_mul(n)
-    }
-    fn wide(self) -> i128 {
-        i128::from(self)
-    }
-}
-
-impl Num for i64 {
-    fn times(self, n: u64) -> i64 {
-        self.saturating_mul(i64::try_from(n).unwrap_or(i64::MAX))
-    }
-    fn wide(self) -> i128 {
-        i128::from(self)
-    }
-}
-
-impl Num for i128 {
-    fn times(self, n: u64) -> i128 {
-        self.saturating_mul(i128::from(n))
-    }
-    fn wide(self) -> i128 {
-        self
-    }
-}
-
-/// Copies of the accumulators of the interleaved kernel: row `i` of a block adds to copy
-/// `i % 4`, so rows of one group in a row add to different copies and their adds do not wait on
-/// each other through memory (the store-to-load chain of `sums[g] += v` on the same `g`).
-const COPIES: usize = 4;
-/// Most group slots for which the copies are kept: with more groups, consecutive rows seldom
-/// share one (1 in the groups), and four copies would only crowd the cache (measured: ~10 %
-/// slower at 511 groups, with four copies).
-const COPIES_MAX_SLOTS: usize = 128;
-/// Elements left unused before and after a worker's accumulators (at least two cache lines of
-/// u64): small vectors allocated by different workers would otherwise share cache lines, and
-/// their adds would bounce the lines between cores (false sharing).
-const PAD: usize = 16;
-
-/// Where the interleaved kernel adds: `slots` per copy (the groups, then one slot for the rows a
-/// filter dropped, never read), and the offset of each lane's copy (after [`PAD`] elements).
-#[derive(Clone, Copy)]
-struct Lanes {
-    slots: usize,
-    copies: usize,
-    off: [usize; 4],
-}
-
-impl Lanes {
-    fn new(groups: usize) -> Option<Lanes> {
-        let slots = groups.checked_add(1)?;
-        Some(if slots <= COPIES_MAX_SLOTS {
-            Lanes {
-                slots,
-                copies: COPIES,
-                off: [
-                    PAD,
-                    PAD + slots,
-                    PAD + slots.saturating_mul(2),
-                    PAD + slots.saturating_mul(3),
-                ],
-            }
-        } else {
-            Lanes {
-                slots,
-                copies: 1,
-                off: [PAD; 4],
-            }
-        })
-    }
-
-    fn len(&self) -> usize {
-        self.slots.saturating_mul(self.copies).saturating_add(2 * PAD)
-    }
-}
-
-/// A worker's sums of one column.
-struct ColAcc<T> {
-    /// Per copy and slot.
-    sums: Vec<T>,
-    /// Per slot: counts added outside the interleaved kernel (blocks of one group without a
-    /// filter, blocks in runs of groups).
-    direct: Vec<u64>,
-    /// Per copy and slot: rows of the interleaved kernel without a value (blank). The column's
-    /// count there is the worker's rows of the group (counted once for all the columns) minus
-    /// these.
-    blanks: Vec<u64>,
-}
-
-impl<T: Num> ColAcc<T> {
-    fn new(l: &Lanes) -> ColAcc<T> {
-        ColAcc {
-            sums: vec![T::default(); l.len()],
-            direct: vec![0; l.slots.saturating_add(2 * PAD)],
-            blanks: vec![0; l.len()],
-        }
-    }
-
-    /// Adds this worker's sums and counts per group to `sums` / `counts` (`rows`: the worker's
-    /// rows of the interleaved kernel per copy and slot).
-    fn fold(&self, l: &Lanes, rows: &[u64], sums: &mut [i128], counts: &mut [u64]) {
-        for (g, (s, n)) in sums.iter_mut().zip(counts.iter_mut()).enumerate() {
-            let mut sum = 0i128;
-            let mut cnt = self.direct.get(PAD.saturating_add(g)).copied().unwrap_or(0);
-            let mut blank = 0u64;
-            for j in 0..l.copies {
-                let at = j.saturating_mul(l.slots).saturating_add(PAD).saturating_add(g);
-                sum = sum.saturating_add(self.sums.get(at).map_or(0, |x| x.wide()));
-                cnt = cnt.saturating_add(rows.get(at).copied().unwrap_or(0));
-                blank = blank.saturating_add(self.blanks.get(at).copied().unwrap_or(0));
-            }
-            *s = s.saturating_add(sum);
-            *n = n.saturating_add(cnt.saturating_sub(blank));
-        }
-    }
-}
-
-#[inline(always)]
-fn bump<T: Num>(s: &mut [T], at: usize, v: T) {
-    if let Some(x) = s.get_mut(at) {
-        *x += v;
-    }
-}
-
-/// The interleaved kernel: `sums[group of row i] += value(ids[i])`, row `i` on lane `i % 4`; with
-/// `ROWS`, also `rows[group] += 1` in the same loop (a block's rows are counted once, shared by
-/// every column).
-#[inline(never)]
-fn lanes_sum<T: Num, const ROWS: bool>(
-    gs: &[u32],
-    ids: &[u32],
-    l: &Lanes,
-    sums: &mut [T],
-    rows: &mut [u64],
-    value: impl Fn(u32) -> T,
-    grp: impl Fn(u32) -> usize + Copy,
-) {
-    let n = gs.len().min(ids.len());
-    // the same length for both, so that one bounds check covers the two adds
-    let m = if ROWS {
-        sums.len().min(rows.len())
-    } else {
-        sums.len()
-    };
-    let (Some(sums), Some(rows)) = (sums.get_mut(..m), rows.get_mut(..if ROWS { m } else { 0 })) else {
-        return;
-    };
-    let (Some(gs), Some(ids)) = (gs.get(..n), ids.get(..n)) else {
-        return;
-    };
-    let (gc, gr) = gs.as_chunks::<4>();
-    let (ic, ir) = ids.as_chunks::<4>();
-    let [o0, o1, o2, o3] = l.off;
-    for (g, i) in gc.iter().zip(ic) {
-        let [g0, g1, g2, g3] = g.map(grp);
-        let [i0, i1, i2, i3] = *i;
-        let (a0, a1, a2, a3) = (
-            g0.wrapping_add(o0),
-            g1.wrapping_add(o1),
-            g2.wrapping_add(o2),
-            g3.wrapping_add(o3),
-        );
-        for (a, i) in [(a0, i0), (a1, i1), (a2, i2), (a3, i3)] {
-            if ROWS {
-                if let (Some(s), Some(c)) = (sums.get_mut(a), rows.get_mut(a)) {
-                    *s += value(i);
-                    *c += 1;
-                }
-            } else {
-                bump(sums, a, value(i));
-            }
-        }
-    }
-    for (g, i) in gr.iter().zip(ir) {
-        let a = grp(*g).wrapping_add(o0);
-        bump(sums, a, value(*i));
-        if ROWS {
-            bump(rows, a, 1);
-        }
-    }
-}
-
-/// The interleaved kernel for ids that may be blanks: `value` gives the value (0 for a blank)
-/// and whether there is one; a blank row adds one to `blanks`.
-#[inline(never)]
-fn lanes_sum_blanks<T: Num>(
-    gs: &[u32],
-    ids: &[u32],
-    l: &Lanes,
-    sums: &mut [T],
-    blanks: &mut [u64],
-    value: impl Fn(u32) -> (T, bool),
-    grp: impl Fn(u32) -> usize + Copy,
-) {
-    let n = gs.len().min(ids.len());
-    let (Some(gs), Some(ids)) = (gs.get(..n), ids.get(..n)) else {
-        return;
-    };
-    let (gc, gr) = gs.as_chunks::<4>();
-    let (ic, ir) = ids.as_chunks::<4>();
-    let [o0, o1, o2, o3] = l.off;
-    for (g, i) in gc.iter().zip(ic) {
-        let [g0, g1, g2, g3] = g.map(grp);
-        for (gj, oj, ij) in [(g0, o0, i[0]), (g1, o1, i[1]), (g2, o2, i[2]), (g3, o3, i[3])] {
-            let a = gj.wrapping_add(oj);
-            let (v, k) = value(ij);
-            bump(sums, a, v);
-            bump(blanks, a, u64::from(!k));
-        }
-    }
-    for (g, i) in gr.iter().zip(ir) {
-        let a = grp(*g).wrapping_add(o0);
-        let (v, k) = value(*i);
-        bump(sums, a, v);
-        bump(blanks, a, u64::from(!k));
-    }
-}
-
-/// The interleaved kernel adding the same value on every row.
-#[inline(never)]
-fn lanes_const<T: Num>(gs: &[u32], l: &Lanes, out: &mut [T], v: T, grp: impl Fn(u32) -> usize + Copy) {
-    let (gc, gr) = gs.as_chunks::<4>();
-    let [o0, o1, o2, o3] = l.off;
-    for g in gc {
-        let [g0, g1, g2, g3] = g.map(grp);
-        bump(out, g0.wrapping_add(o0), v);
-        bump(out, g1.wrapping_add(o1), v);
-        bump(out, g2.wrapping_add(o2), v);
-        bump(out, g3.wrapping_add(o3), v);
-    }
-    for g in gr {
-        bump(out, grp(*g).wrapping_add(o0), v);
-    }
-}
-
-/// [`lanes_const`] that also counts the rows per slot in the same loop (a column in one run that
-/// counts the block's rows for every column: one pass instead of two).
-#[inline(never)]
-fn lanes_const_rows<T: Num>(
-    gs: &[u32],
-    l: &Lanes,
-    sums: &mut [T],
-    rows: &mut [u64],
-    v: T,
-    grp: impl Fn(u32) -> usize + Copy,
-) {
-    // the same length for both, so that one bounds check covers the two adds
-    let m = sums.len().min(rows.len());
-    let (Some(sums), Some(rows)) = (sums.get_mut(..m), rows.get_mut(..m)) else {
-        return;
-    };
-    let (gc, gr) = gs.as_chunks::<4>();
-    let [o0, o1, o2, o3] = l.off;
-    for g in gc {
-        let [g0, g1, g2, g3] = g.map(grp);
-        for a in [
-            g0.wrapping_add(o0),
-            g1.wrapping_add(o1),
-            g2.wrapping_add(o2),
-            g3.wrapping_add(o3),
-        ] {
-            if let (Some(s), Some(c)) = (sums.get_mut(a), rows.get_mut(a)) {
-                *s += v;
-                *c += 1;
-            }
-        }
-    }
-    for g in gr {
-        let a = grp(*g).wrapping_add(o0);
-        if let (Some(s), Some(c)) = (sums.get_mut(a), rows.get_mut(a)) {
-            *s += v;
-            *c += 1;
-        }
-    }
-}
-
-/// A block of rows with a group per row (the dropped rows in the dummy slot), for the
-/// interleaved kernel.
-struct KernelBlock<'b> {
-    at: usize,
-    len: usize,
-    /// The rows of `gs`, when they are not the whole block.
-    rows: Option<&'b [u32]>,
-    /// Per row, its group, or (with `map`) the data id of the only grouping column.
-    gs: &'b [u32],
-    /// The only grouping column's id → group table and the group of ids past it: the groups
-    /// are looked up in the kernel's loop instead of being written out first.
-    map: Option<(&'b [u32], u32)>,
-    lanes: &'b Lanes,
-    /// The column's id when the block lies in one run of it.
-    run: Option<u32>,
-    /// The column's ids in the block hold no blank (one run of an id with a value, or exact
-    /// segment statistics).
-    free: bool,
-    /// A column in one run of one id with a value is left to [`run_delta`].
-    defer: bool,
-}
-
-/// Runs `$body` with `$grp` bound to the block's row → group function (the identity, or the
-/// lookup of the only grouping column's id), each its own instance of the kernel's loops.
-macro_rules! with_groups {
-    ($map:expr, $grp:ident, $body:expr) => {
-        match $map {
-            None => {
-                let $grp = |g: u32| g as usize;
-                $body
-            }
-            Some((table, last)) => {
-                let $grp = move |id: u32| table.get(id as usize).copied().unwrap_or(last) as usize;
-                $body
-            }
-        }
-    };
-}
-
-/// One column over a [`KernelBlock`]: `value` reads a non-blank id, `checked` any id (its value,
-/// 0 for a blank, and whether it has one). `rows`: count the block's rows in the same loop when
-/// the column can (no blank); returns whether it did.
-#[inline]
-fn kernel_block<T: Num>(
-    a: &mut ColAcc<T>,
-    col: &Packed,
-    b: &KernelBlock<'_>,
-    rows: Option<&mut [u64]>,
-    ids: &mut Vec<u32>,
-    value: impl Fn(u32) -> T,
-    checked: impl Fn(u32) -> (T, bool),
-) -> bool {
-    let len = b.gs.len();
-    // the block in one run of one id: its value on every row (and the rows counted in the same
-    // loop when asked)
-    if let Some(id) = b.run {
-        match (checked(id), rows) {
-            ((_, true), _) if b.defer => {}
-            ((v, true), Some(r)) => {
-                with_groups!(
-                    b.map,
-                    grp,
-                    lanes_const_rows(b.gs, b.lanes, &mut a.sums, r, v, grp)
-                );
-                return true;
-            }
-            ((v, true), None) => with_groups!(b.map, grp, lanes_const(b.gs, b.lanes, &mut a.sums, v, grp)),
-            ((_, false), _) => with_groups!(b.map, grp, lanes_const(b.gs, b.lanes, &mut a.blanks, 1u64, grp)),
-        }
-        return false;
-    }
-    match b.rows {
-        Some(rows) => col.gather_ids(b.at, b.len, rows, ids),
-        None => {
-            ids.resize(len, 0);
-            col.fill_ids(b.at, ids);
-        }
-    }
-    if !b.free {
-        with_groups!(
-            b.map,
-            grp,
-            lanes_sum_blanks(b.gs, ids, b.lanes, &mut a.sums, &mut a.blanks, checked, grp)
-        );
-        return false;
-    }
-    match rows {
-        Some(r) => {
-            with_groups!(
-                b.map,
-                grp,
-                lanes_sum::<T, true>(b.gs, ids, b.lanes, &mut a.sums, r, &value, grp)
-            );
-            true
-        }
-        None => {
-            with_groups!(
-                b.map,
-                grp,
-                lanes_sum::<T, false>(b.gs, ids, b.lanes, &mut a.sums, &mut [], &value, grp)
-            );
-            false
-        }
-    }
-}
-
-/// Whether the columns in one run over a block of `len` rows (`runs` of them) are left to
-/// [`run_delta`] (`lanes`: accumulator elements; `counter`: another column counts the block's
-/// rows in its own loop). Without it, each such column adds once per row, except one that can
-/// count the rows in the same loop when no other column does ([`lanes_const_rows`]); with it,
-/// the counts are copied before the block and each column then walks every element. A cost in
-/// element steps, so that one run column by 1,001 groups (Q16: ~1,000 elements, the rows counted
-/// by no other column) keeps one fused pass, while two sums by 36 groups (Q04) take deltas.
-fn defer_runs(lanes: usize, len: usize, runs: usize, counter: bool) -> bool {
-    let per_row = runs.saturating_sub(usize::from(!counter));
-    runs > 0 && lanes.saturating_mul(runs.saturating_add(1)) < len.saturating_mul(per_row)
-}
-
-/// A column whose block (`d`: first row, end, the worker's rows per copy and slot after and
-/// before the block) lies in one run of one id with a value: that value times the block's rows
-/// of each slot.
-fn run_delta<T: Num>(
-    a: &mut ColAcc<T>,
-    col: &Packed,
-    d: (usize, usize, &[u64], &[u64]),
-    checked: impl Fn(u32) -> (T, bool),
-) {
-    let (at, end, rows, before) = d;
-    if let Some(id) = col.run_through(at, end)
-        && let (v, true) = checked(id)
-    {
-        for (s, (r, p)) in a.sums.iter_mut().zip(rows.iter().zip(before)) {
-            if *r != *p {
-                *s += v.times(r.saturating_sub(*p));
-            }
-        }
-    }
-}
-
-/// Whether a column's data id has a value (not a blank).
-fn has_value(vals: &IdValues<'_>, id: u32) -> bool {
-    match vals {
-        IdValues::Affine { first } => id >= *first,
-        IdValues::Table { valid, .. } => valid.get(id as usize).copied().unwrap_or(false),
-    }
-}
-
-/// A value-encoded column's id: its value (the id from `first` on) and whether it has one.
-fn affine_u64(first: u32) -> impl Fn(u32) -> (u64, bool) {
-    move |id| {
-        let k = id >= first;
-        (u64::from(id) * u64::from(k), k)
-    }
-}
-
-fn affine_i128(first: u32) -> impl Fn(u32) -> (i128, bool) {
-    move |id| {
-        let k = id >= first;
-        (i128::from(id) * i128::from(k), k)
-    }
-}
-
-/// A column's id read through a table: its value and whether it has one.
-fn table_i64<'a>(values: &'a [i64], valid: &'a [bool]) -> impl Fn(u32) -> (i64, bool) + 'a {
-    move |id| {
-        let k = valid.get(id as usize).copied().unwrap_or(false);
-        (values.get(id as usize).copied().unwrap_or(0) * i64::from(k), k)
-    }
-}
-
-fn table_i128<'a>(values: &'a [i64], valid: &'a [bool]) -> impl Fn(u32) -> (i128, bool) + 'a {
-    move |id| {
-        let k = valid.get(id as usize).copied().unwrap_or(false);
-        (
-            i128::from(values.get(id as usize).copied().unwrap_or(0)) * i128::from(k),
-            k,
-        )
-    }
-}
-
-/// A block of one group, or in runs of groups: (first row, rows, grouping,
-/// selected rows when not all, slots of a copy).
-struct OtherBlock<'b> {
-    at: usize,
-    len: usize,
-    grouping: Grouping<'b>,
-    ok: Option<&'b [bool]>,
-    slots: usize,
-}
-
-/// One column over an [`OtherBlock`], into the first copy and the direct counts.
-#[inline]
-fn other_block<T: Num>(
-    a: &mut ColAcc<T>,
-    col: &Packed,
-    b: &OtherBlock<'_>,
-    ids: &mut Vec<u32>,
-    checked: impl Fn(u32) -> (T, bool),
-) {
-    let ColAcc { sums, direct, .. } = a;
-    let s0: &mut [T] = sums.get_mut(PAD..PAD.saturating_add(b.slots)).unwrap_or(&mut []);
-    let direct: &mut [u64] = direct.get_mut(PAD..).unwrap_or(&mut []);
-    // the block in one run of one id: its value times the selected rows
-    if let Some(id) = col.run_through(b.at, b.at.saturating_add(b.len)) {
-        if let (v, true) = checked(id) {
-            add_run(b.len, b.grouping, b.ok, s0, direct, |n| v.times(n));
-        }
-        return;
-    }
-    ids.resize(b.len, 0);
-    col.fill_ids(b.at, ids);
-    let val = |id: u32| {
-        let (v, k) = checked(id);
-        (v, u64::from(k))
-    };
-    match b.grouping {
-        Grouping::Runs(rs) => add_ids_runs(ids, rs, b.ok, s0, direct, val),
-        Grouping::One(g0) => add_ids(ids, g0, b.ok, s0, direct, val),
-    }
-}
-
-/// Adds `val` of each selected row's id to group `g0`.
-#[inline(never)]
-fn add_ids<T: Copy + std::ops::AddAssign + Default>(
-    ids: &[u32],
-    g0: usize,
-    ok: Option<&[bool]>,
-    sums: &mut [T],
-    counts: &mut [u64],
-    val: impl Fn(u32) -> (T, u64),
-) {
-    let (Some(s0), Some(n0)) = (sums.get_mut(g0), counts.get_mut(g0)) else {
-        return;
-    };
-    match ok {
-        None => {
-            for id in ids {
-                let (v, k) = val(*id);
-                *s0 += v;
-                *n0 += k;
-            }
-        }
-        // no branch on the filter: a dropped row adds zero, in registers
-        Some(ok) => {
-            let (mut s, mut n) = (T::default(), 0u64);
-            for (id, o) in ids.iter().zip(ok) {
-                let (v, k) = val(*id);
-                s += if *o { v } else { T::default() };
-                n += if *o { k } else { 0 };
-            }
-            *s0 += s;
-            *n0 += n;
-        }
-    }
-}
-
-/// [`other_block`] for the ids of a value-encoded column in one group under a filter: the ids as
-/// 32-bit lanes, a dropped row or a blank masked to zero (no branch, no 64-bit product).
-#[inline(never)]
-fn add_masked(ids: &[u32], ok: &[bool], first: u32) -> (u64, u64) {
-    let (mut sum, mut n) = (0u64, 0u64);
-    // (a count per block in 32 bits: as wide as the ids)
-    for (ids, ok) in ids.chunks(BLOCK).zip(ok.chunks(BLOCK)) {
-        let mut rows = 0u32;
-        for (id, o) in ids.iter().zip(ok) {
-            let keep = u32::from(*o & (*id >= first));
-            sum += u64::from(*id & keep.wrapping_neg());
-            rows += keep;
-        }
-        n += u64::from(rows);
-    }
-    (sum, n)
-}
-
-/// Adds `val` of each selected row's id to the group of its run (`runs`: (offset, rows, group)),
-/// one tight loop per run.
-#[inline]
-fn add_ids_runs<T: Copy + std::ops::AddAssign + Default>(
-    ids: &[u32],
-    runs: &[(u32, u32, u32)],
-    ok: Option<&[bool]>,
-    sums: &mut [T],
-    counts: &mut [u64],
-    val: impl Fn(u32) -> (T, u64),
-) {
-    for (off, len, g) in runs {
-        let (off, end) = (*off as usize, *off as usize + *len as usize);
-        let Some(part) = ids.get(off..end) else {
-            continue;
-        };
-        let (mut s, mut n) = (T::default(), 0u64);
-        match ok.and_then(|o| o.get(off..end)) {
-            None => {
-                for id in part {
-                    let (v, k) = val(*id);
-                    s += v;
-                    n += k;
-                }
-            }
-            Some(o) => {
-                for (id, x) in part.iter().zip(o) {
-                    if *x {
-                        let (v, k) = val(*id);
-                        s += v;
-                        n += k;
-                    }
-                }
-            }
-        }
-        if let (Some(a), Some(b)) = (sums.get_mut(*g as usize), counts.get_mut(*g as usize)) {
-            *a += s;
-            *b += n;
-        }
-    }
-}
-
-/// The groups of a block's rows outside the interleaved kernel: one for all, or one per run of
-/// rows.
-#[derive(Clone, Copy)]
-enum Grouping<'a> {
-    One(usize),
-    Runs(&'a [(u32, u32, u32)]),
-}
-
-/// Adds the value of every selected row of a block that lies in one run of one id (`times(n)`:
-/// `n` times that value).
-#[inline]
-fn add_run<T: Copy + std::ops::AddAssign>(
-    len: usize,
-    grouping: Grouping<'_>,
-    ok: Option<&[bool]>,
-    sums: &mut [T],
-    counts: &mut [u64],
-    times: impl Fn(u64) -> T,
-) {
-    match grouping {
-        Grouping::Runs(runs) => {
-            for (off, rl, g) in runs {
-                let (off, end) = (*off as usize, *off as usize + *rl as usize);
-                let n = ok.map_or(end - off, |o| {
-                    o.get(off..end).map_or(0, |x| x.iter().filter(|b| **b).count())
-                }) as u64;
-                if let (Some(a), Some(b)) = (sums.get_mut(*g as usize), counts.get_mut(*g as usize)) {
-                    *a += times(n);
-                    *b += n;
-                }
-            }
-        }
-        Grouping::One(g0) => {
-            let n = ok.map_or(len, |o| o.iter().filter(|x| **x).count()) as u64;
-            if let (Some(a), Some(b)) = (sums.get_mut(g0), counts.get_mut(g0)) {
-                *a += times(n);
-                *b += n;
-            }
-        }
-    }
-}
-
-/// [`sum_by_id`] of several columns of one table over the same selection and grouping, in one
-/// pass (the selection and the groups computed once per block; a block of a column that lies in
-/// one run of one id is added without reading its rows). `None`: a worker failed.
-///
-/// A block of one group is summed in registers, a row a filter dropped adding zero. A block whose
-/// rows have their own groups goes through the
-/// **interleaved kernel**: the rows a filter dropped are sent to a dummy group slot instead of
-/// being branched around (no mispredictions at ~50 % selectivity); each row adds to one of 4
-/// copies of the accumulators (row `i` to copy `i % 4`, with up to 4,096 groups), so rows of one
-/// group in a row do not chain through memory; the rows per group are counted once per block,
-/// in the loop of the first column whose ids there hold no blank (exact segment statistics),
-/// and shared by every column, which then only counts its blanks. Integer sums: the result does
-/// not depend on the order of the adds.
-///
-/// The loops over a block's rows are functions of their own, never inlined: one call per block, and
-/// their code does not depend on the size of this one (inlined here, each path added made the
-/// others up to a tenth slower).
-pub fn sum_by_id_multi(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    cols: &[(&Packed, IdValues<'_>)],
-    threads: usize,
-) -> Option<Vec<GroupSums>> {
-    let mut plan = Plan::new(sel, key);
-    let groups = key.groups();
-    // the slot of the rows a filter drops, after the groups
-    let dummy = u32::try_from(groups).ok()?;
-    plan.fold_pred(dummy);
-    let grouped = !plan.keys.is_empty();
-    let filtered = plan.filtered();
-    let empty = || -> Vec<GroupSums> {
-        cols.iter()
-            .map(|_| (vec![0i128; groups], vec![0u64; groups]))
-            .collect()
-    };
-    if plan.none {
-        return Some(empty());
-    }
-    // no filter, no grouping, value-encoded columns: their segments' statistics
-    if !filtered && !grouped {
-        let whole: Option<Vec<GroupSums>> = cols
-            .iter()
-            .map(|(col, v)| match v {
-                IdValues::Affine { first } => col
-                    .id_sum(0, sel.rows, *first)
-                    .map(|(s, n)| (vec![i128::from(s)], vec![n])),
-                IdValues::Table { .. } => None,
-            })
-            .collect();
-        if let Some(w) = whole
-            && groups == 1
-        {
-            return Some(w);
-        }
-    }
-    let rows = u128::try_from(sel.rows).unwrap_or(u128::MAX);
-    // sums of ids in a u64 below 2^32 rows (ids are 32-bit)
-    let ids_fit = rows <= u128::from(u32::MAX);
-    // values whose sum over every row stays in an i64
-    let small: Vec<bool> = cols
-        .iter()
-        .map(|(_, v)| match v {
-            IdValues::Affine { .. } => false,
-            IdValues::Table { values, .. } => {
-                let max = values.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
-                u128::from(max).saturating_mul(rows) < (1u128 << 62)
-            }
-        })
-        .collect();
-    let lanes = Lanes::new(groups)?;
-    // per column, how a block is known to hold no blank: its ids from `first` on and below a
-    // limit (a table whose only ids without a value are the blank ids 0, 1 and 2)
-    let clean: Vec<Option<(u32, usize)>> = cols
-        .iter()
-        .map(|(_, v)| match v {
-            IdValues::Affine { first } => Some((*first, usize::MAX)),
-            IdValues::Table { values, valid } => valid
-                .iter()
-                .skip(3)
-                .all(|x| *x)
-                .then_some((3, valid.len().min(values.len()))),
-        })
-        .collect();
-    let parts = || -> Vec<Part> {
-        cols.iter()
-            .zip(&small)
-            .map(|((_, v), sm)| match v {
-                IdValues::Affine { .. } if ids_fit => Part::Ids(ColAcc::new(&lanes)),
-                IdValues::Table { .. } if *sm => Part::Small(ColAcc::new(&lanes)),
-                _ => Part::Wide(ColAcc::new(&lanes)),
-            })
-            .collect()
-    };
-    type State = (Vec<Part>, Scratch, Vec<u32>, Vec<u64>, Vec<u64>);
-    let states = morsels(
-        sel.rows,
-        threads,
-        || {
-            (
-                parts(),
-                Scratch::default(),
-                Vec::new(),
-                vec![0u64; lanes.len()],
-                Vec::new(),
-            )
-        },
-        |(acc, scr, ids, rows, snap): &mut State, start, end| {
-            let mut at = start;
-            while at < end {
-                let len = (end - at).min(BLOCK);
-                let block_at = at;
-                at = at.saturating_add(len);
-                // a block in runs of allowed ids is not filtered, a block in runs of the keys'
-                // columns has one group
-                let mut part = filtered;
-                if filtered {
-                    scr.ok.resize(len, false);
-                    if plan.block(block_at, &mut scr.ok, &mut scr.preds) {
-                        part = false;
-                    } else if !scr.ok.iter().any(|x| *x) {
-                        continue;
-                    }
-                }
-                let mut g0 = 0usize;
-                let mut many = grouped;
-                let mut in_runs = false;
-                let mut map = None;
-                let block_end = block_at.saturating_add(len);
-                // few rows left: their groups and values are read alone
-                let few = part && few_rows(&scr.ok, &mut scr.rows);
-                if few {
-                    many = true;
-                    plan.groups_at(block_at, len, &scr.rows, ids, &mut scr.groups);
-                } else if grouped && plan.group_runs(block_at, len, &mut scr.runs) {
-                    many = false;
-                    in_runs = true;
-                    if let [(_, _, g)] = scr.runs.as_slice() {
-                        in_runs = false;
-                        g0 = *g as usize;
-                    }
-                } else if !part
-                    && let [(Read::Ids(pk), table, last)] = plan.keys.as_slice()
-                    && pk.run_through(block_at, block_end).is_none()
-                {
-                    // one grouping column: its ids, looked up in the kernel's loop
-                    scr.groups.resize(len, 0);
-                    pk.fill_ids(block_at, &mut scr.groups);
-                    map = Some((table.as_slice(), *last));
-                } else if grouped && plan.groups(block_at, len, &mut scr.keys, &mut scr.groups) {
-                    many = false;
-                    g0 = scr.groups.first().copied().unwrap_or(0) as usize;
-                }
-                let ok = (part && !few).then_some(scr.ok.as_slice());
-                if many {
-                    // the interleaved kernel: a group per row, the dropped rows to the dummy slot
-                    if let Some(ok) = ok {
-                        for (g, o) in scr.groups.iter_mut().zip(ok) {
-                            *g = if *o { *g } else { dummy };
-                        }
-                    }
-                    let gs = scr.groups.as_slice();
-                    // per column: its id when the block lies in one run of it, and whether its
-                    // ids there hold no blank
-                    scr.cols.clear();
-                    scr.cols.extend(cols.iter().zip(&clean).map(|((col, vals), cl)| {
-                        let run = col.run_through(block_at, block_end);
-                        let free = match run {
-                            Some(id) => has_value(vals, id),
-                            None => cl.is_some_and(|(first, limit)| {
-                                col.ids_within(block_at, block_end, first, limit)
-                            }),
-                        };
-                        (run, free)
-                    }));
-                    // columns in one run of one id with a value: their value times the block's
-                    // rows per group, from the counts, when that costs fewer steps
-                    let runs = scr.cols.iter().filter(|(r, f)| r.is_some() && *f).count();
-                    let counter = scr.cols.iter().any(|(r, f)| r.is_none() && *f);
-                    let defer = defer_runs(lanes.len(), gs.len(), runs, counter);
-                    if defer {
-                        snap.clear();
-                        snap.extend_from_slice(rows);
-                    }
-                    let mut counted = false;
-                    for (((col, vals), state), (run, free)) in
-                        cols.iter().zip(acc.iter_mut()).zip(scr.cols.iter().copied())
-                    {
-                        let b = KernelBlock {
-                            at: block_at,
-                            len,
-                            rows: few.then_some(scr.rows.as_slice()),
-                            gs,
-                            map,
-                            lanes: &lanes,
-                            run,
-                            free,
-                            defer,
-                        };
-                        let count = (b.free && !counted).then_some(rows.as_mut_slice());
-                        counted |= match (vals, state) {
-                            (IdValues::Affine { first }, Part::Ids(a)) => {
-                                kernel_block(a, col, &b, count, ids, u64::from, affine_u64(*first))
-                            }
-                            (IdValues::Affine { first }, Part::Wide(a)) => {
-                                kernel_block(a, col, &b, count, ids, i128::from, affine_i128(*first))
-                            }
-                            (IdValues::Table { values, valid }, Part::Small(a)) => kernel_block(
-                                a,
-                                col,
-                                &b,
-                                count,
-                                ids,
-                                |id| values.get(id as usize).copied().unwrap_or(0),
-                                table_i64(values, valid),
-                            ),
-                            (IdValues::Table { values, valid }, Part::Wide(a)) => kernel_block(
-                                a,
-                                col,
-                                &b,
-                                count,
-                                ids,
-                                |id| i128::from(values.get(id as usize).copied().unwrap_or(0)),
-                                table_i128(values, valid),
-                            ),
-                            _ => false,
-                        };
-                    }
-                    if !counted {
-                        with_groups!(map, grp, lanes_const(gs, &lanes, rows, 1u64, grp));
-                    }
-                    if defer {
-                        let d = (block_at, block_end, rows.as_slice(), snap.as_slice());
-                        for ((col, vals), state) in cols.iter().zip(acc.iter_mut()) {
-                            match (vals, state) {
-                                (IdValues::Affine { first }, Part::Ids(a)) => {
-                                    run_delta(a, col, d, affine_u64(*first))
-                                }
-                                (IdValues::Affine { first }, Part::Wide(a)) => {
-                                    run_delta(a, col, d, affine_i128(*first))
-                                }
-                                (IdValues::Table { values, valid }, Part::Small(a)) => {
-                                    run_delta(a, col, d, table_i64(values, valid));
-                                }
-                                (IdValues::Table { values, valid }, Part::Wide(a)) => {
-                                    run_delta(a, col, d, table_i128(values, valid));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let b = OtherBlock {
-                    at: block_at,
-                    len,
-                    grouping: if in_runs {
-                        Grouping::Runs(scr.runs.as_slice())
-                    } else {
-                        Grouping::One(g0)
-                    },
-                    ok,
-                    slots: lanes.slots,
-                };
-                for ((col, vals), state) in cols.iter().zip(acc.iter_mut()) {
-                    match (vals, state) {
-                        (IdValues::Affine { first }, Part::Ids(a)) => {
-                            if let (Grouping::One(g), Some(ok)) = (b.grouping, b.ok)
-                                && col.run_through(block_at, block_end).is_none()
-                            {
-                                ids.resize(len, 0);
-                                col.fill_ids(block_at, ids);
-                                let (s, n) = add_masked(ids, ok, *first);
-                                bump(&mut a.sums, PAD.saturating_add(g), s);
-                                bump(&mut a.direct, PAD.saturating_add(g), n);
-                                continue;
-                            }
-                            other_block(a, col, &b, ids, affine_u64(*first))
-                        }
-                        (IdValues::Affine { first }, Part::Wide(a)) => {
-                            other_block(a, col, &b, ids, affine_i128(*first))
-                        }
-                        (IdValues::Table { values, valid }, Part::Small(a)) => {
-                            other_block(a, col, &b, ids, table_i64(values, valid));
-                        }
-                        (IdValues::Table { values, valid }, Part::Wide(a)) => {
-                            other_block(a, col, &b, ids, table_i128(values, valid));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        },
-    )?;
-    let mut out = empty();
-    for (acc, _, _, rows, _) in &states {
-        for ((s, n), part) in out.iter_mut().zip(acc) {
-            match part {
-                Part::Ids(a) => a.fold(&lanes, rows, s, n),
-                Part::Small(a) => a.fold(&lanes, rows, s, n),
-                Part::Wide(a) => a.fold(&lanes, rows, s, n),
-            }
-        }
-    }
-    Some(out)
+    merged(states.into_iter().map(|(s, _)| s).collect())?
 }
 
 /// [`scan`] whose result does not depend on how the rows are split among threads: each morsel
@@ -2336,14 +1921,7 @@ fn scan_ordered_in<S: Sink, const RANGE: bool>(
     )?;
     let mut all: Vec<(usize, S)> = states.into_iter().flat_map(|(d, _)| d).collect();
     all.sort_by_key(|(start, _)| *start);
-    let mut out: Option<S> = None;
-    for (_, s) in all {
-        match &mut out {
-            None => out = Some(s),
-            Some(o) => o.merge(s),
-        }
-    }
-    out.or_else(|| Some(make()))
+    merged(all.into_iter().map(|(_, s)| s).collect())?.or_else(|| Some(make()))
 }
 
 /// Morsels of a scan of `rows` rows (what [`scan_ordered`] keeps one sink for).
@@ -2401,14 +1979,7 @@ pub fn scan_list<S: Sink>(
             }
         },
     )?;
-    let mut out: Option<S> = None;
-    for (s, _) in states {
-        match &mut out {
-            None => out = Some(s),
-            Some(o) => o.merge(s),
-        }
-    }
-    out
+    merged(states.into_iter().map(|(s, _)| s).collect())?
 }
 
 /// The rows of `rows` (in order) whose group `keep` marks: [`scan_list`]'s reading, in parallel
@@ -2418,7 +1989,7 @@ pub fn filter_list(rows: &[u32], key: &Key<'_>, keep: &[bool], threads: usize) -
     let plan = Plan::new(&all_rows, key);
     let plan = &plan;
     let threads = if too_small(rows.len()) { 1 } else { threads.max(1) };
-    let chunk = rows.len().div_ceil(threads).max(1);
+    let chunk = rows.len().div_ceil(pieces(threads)).max(1);
     let one = |part: &[u32]| {
         let mut out = Vec::new();
         let mut scr = Scratch::default();
@@ -2461,7 +2032,7 @@ pub fn filter_list(rows: &[u32], key: &Key<'_>, keep: &[bool], threads: usize) -
     let chunks: Vec<&[u32]> = rows.chunks(chunk).collect();
     // a failed worker: the whole list again on this thread (never a partial answer)
     pool::map(chunks.len(), |i| chunks.get(i).map_or_else(Vec::new, |p| one(p)))
-        .map_or_else(|| one(rows), |parts| parts.concat())
+        .map_or_else(|| one(rows), |parts| pool::concat(&parts))
 }
 
 /// Rows per group and the first row of each (`u32::MAX`: none).
@@ -2491,13 +2062,14 @@ impl Sink for Tally {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.counts.iter_mut().zip(other.counts) {
-            *a = a.wrapping_add(b);
-        }
-        for (a, b) in self.first.iter_mut().zip(other.first) {
-            *a = (*a).min(b);
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(
+            &mut self.counts,
+            others,
+            |o| &o.counts,
+            |a, b| *a = a.wrapping_add(b),
+        )?;
+        fold(&mut self.first, others, |o| &o.first, |a, b| *a = (*a).min(b))
     }
 }
 
@@ -2513,7 +2085,7 @@ pub fn mask(sel: &Selection<'_>, threads: usize) -> Vec<bool> {
         return out;
     }
     let threads = cheap_threads(n, threads);
-    let chunk = n.div_ceil(threads).max(1).next_multiple_of(BLOCK);
+    let chunk = n.div_ceil(pieces(threads)).max(1).next_multiple_of(BLOCK);
     let plan = Plan::new(sel, &Key::single());
     let sel = &plan;
     let work = |i: usize, part: &mut [bool]| {
@@ -2532,6 +2104,43 @@ pub fn mask(sel: &Selection<'_>, threads: usize) -> Vec<bool> {
     out
 }
 
+/// Calls `f` with the codes of `cols` in each selected row, in the order of the rows.
+pub fn each_tuple(sel: &Selection<'_>, cols: &[Col<'_>], mut f: impl FnMut(&[u32])) {
+    let plan = Plan::new(sel, &Key::single());
+    if plan.none {
+        return;
+    }
+    let mut scr = Scratch::default();
+    let mut read: Vec<Vec<u32>> = vec![Vec::new(); cols.len()];
+    let mut tuple = vec![0u32; cols.len()];
+    for start in (0..sel.rows).step_by(BLOCK) {
+        let len = BLOCK.min(sel.rows.saturating_sub(start));
+        scr.ok.resize(len, false);
+        let kept = match plan.filtered() {
+            true => plan.block(start, &mut scr.ok, &mut scr.preds),
+            false => len,
+        };
+        if kept == len {
+            scr.rows.clear();
+            scr.rows.extend((0u32..).take(len));
+        } else {
+            list_rows(&scr.ok, kept, &mut scr.rows);
+        }
+        if scr.rows.is_empty() {
+            continue;
+        }
+        for (c, buf) in cols.iter().zip(&mut read) {
+            c.gather(start, len, &scr.rows, buf);
+        }
+        for i in 0..scr.rows.len() {
+            for (o, buf) in tuple.iter_mut().zip(&read) {
+                *o = buf.get(i).copied().unwrap_or(0);
+            }
+            f(&tuple);
+        }
+    }
+}
+
 /// The selected rows, in order, filled in parallel.
 pub fn rows(sel: &Selection<'_>, threads: usize) -> Vec<u32> {
     let n = sel.rows;
@@ -2542,7 +2151,7 @@ pub fn rows(sel: &Selection<'_>, threads: usize) -> Vec<u32> {
         return (0..n).filter_map(|r| u32::try_from(r).ok()).collect();
     }
     let threads = cheap_threads(n, threads);
-    let chunk = n.div_ceil(threads).max(1).next_multiple_of(BLOCK);
+    let chunk = n.div_ceil(pieces(threads)).max(1).next_multiple_of(BLOCK);
     let starts: Vec<usize> = (0..n).step_by(chunk).collect();
     let plan = Plan::new(sel, &Key::single());
     let sel = &plan;
@@ -2571,7 +2180,7 @@ pub fn rows(sel: &Selection<'_>, threads: usize) -> Vec<u32> {
     }
     // a failed worker: every chunk again on this thread (never a partial answer)
     pool::map(starts.len(), |i| starts.get(i).map_or_else(Vec::new, |s| one(*s)))
-        .map_or_else(serial, |parts| parts.concat())
+        .map_or_else(serial, |parts| pool::concat(&parts))
 }
 
 /// The first selected row of each group (`u32::MAX`: none), to list the groups in the order
@@ -2595,71 +2204,69 @@ impl Sink for FirstRow {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            *a = (*a).min(b);
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(&mut self.0, others, |o| &o.0, |a, b| *a = (*a).min(b))
     }
 }
 
 impl Ranged for FirstRow {
-    fn append(&mut self, other: Self) {
-        self.0.extend(other.0);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.0, &others, |o| &o.0);
     }
 }
 
 impl Ranged for Tally {
-    fn append(&mut self, other: Self) {
-        self.counts.extend(other.counts);
-        self.first.extend(other.first);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.counts, &others, |o| &o.counts);
+        join(&mut self.first, &others, |o| &o.first);
     }
 }
 
 impl Ranged for Counts {
-    fn append(&mut self, other: Self) {
-        self.0.extend(other.0);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.0, &others, |o| &o.0);
     }
 }
 
 impl Ranged for BlankCounts {
-    fn append(&mut self, other: Self) {
-        self.nonblank.extend(other.nonblank);
-        self.blank.extend(other.blank);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.nonblank, &others, |o| &o.nonblank);
+        join(&mut self.blank, &others, |o| &o.blank);
     }
 }
 
 impl Ranged for Histogram {
-    fn append(&mut self, other: Self) {
-        self.counts.extend(other.counts);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.counts, &others, |o| &o.counts);
     }
 }
 
 impl Ranged for IntSums<'_> {
-    fn append(&mut self, other: Self) {
-        self.sums.extend(other.sums);
-        self.counts.extend(other.counts);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.sums, &others, |o| &o.sums);
+        join(&mut self.counts, &others, |o| &o.counts);
     }
 }
 
 impl Ranged for FloatSums<'_> {
-    fn append(&mut self, other: Self) {
-        self.sums.extend(other.sums);
-        self.comp.extend(other.comp);
-        self.counts.extend(other.counts);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.sums, &others, |o| &o.sums);
+        join(&mut self.comp, &others, |o| &o.comp);
+        join(&mut self.counts, &others, |o| &o.counts);
     }
 }
 
 impl Ranged for Ranks<'_> {
-    fn append(&mut self, other: Self) {
-        self.min.extend(other.min);
-        self.max.extend(other.max);
-        self.seen.extend(other.seen);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.min, &others, |o| &o.min);
+        join(&mut self.max, &others, |o| &o.max);
+        join(&mut self.seen, &others, |o| &o.seen);
     }
 }
 
 impl Ranged for Distinct {
-    fn append(&mut self, other: Self) {
-        self.bits.extend(other.bits);
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.bits, &others, |o| &o.bits);
     }
 }
 
@@ -2681,10 +2288,8 @@ impl Sink for Counts {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            *a = a.wrapping_add(b);
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(&mut self.0, others, |o| &o.0, |a, b| *a = a.wrapping_add(b))
     }
 }
 
@@ -2717,13 +2322,19 @@ impl Sink for BlankCounts {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.nonblank.iter_mut().zip(other.nonblank) {
-            *a = a.wrapping_add(b);
-        }
-        for (a, b) in self.blank.iter_mut().zip(other.blank) {
-            *a = a.wrapping_add(b);
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(
+            &mut self.nonblank,
+            others,
+            |o| &o.nonblank,
+            |a, b| *a = a.wrapping_add(b),
+        )?;
+        fold(
+            &mut self.blank,
+            others,
+            |o| &o.blank,
+            |a, b| *a = a.wrapping_add(b),
+        )
     }
 }
 
@@ -2772,10 +2383,13 @@ impl Sink for Histogram {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.counts.iter_mut().zip(other.counts) {
-            *a = a.wrapping_add(b);
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(
+            &mut self.counts,
+            others,
+            |o| &o.counts,
+            |a, b| *a = a.wrapping_add(b),
+        )
     }
 }
 
@@ -2808,71 +2422,19 @@ impl Sink for IntSums<'_> {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.sums.iter_mut().zip(other.sums) {
-            *a = a.saturating_add(b);
-        }
-        for (a, b) in self.counts.iter_mut().zip(other.counts) {
-            *a = a.wrapping_add(b);
-        }
-    }
-}
-
-/// Exact sums of a compressed column's values read by data id ([`IdValues`]: for a value-encoded
-/// column, the sum of its ids from `first` on) and their counts per group, fed by
-/// [`scan_groups_ids_within`]. The same sums and counts as [`sum_by_id`] gives.
-#[derive(Debug, Clone)]
-pub struct IdSums<'a> {
-    pub vals: IdValues<'a>,
-    pub sums: Vec<i128>,
-    pub counts: Vec<u64>,
-}
-
-impl<'a> IdSums<'a> {
-    pub fn new(groups: usize, vals: IdValues<'a>) -> Self {
-        IdSums {
-            vals,
-            sums: vec![0; groups],
-            counts: vec![0; groups],
-        }
-    }
-}
-
-impl Sink for IdSums<'_> {
-    #[inline]
-    fn add(&mut self, group: usize, id: u32, _row: usize) {
-        let v = match self.vals {
-            IdValues::Affine { first } => (id >= first).then_some(i128::from(id)),
-            IdValues::Table { values, valid } => {
-                if valid.get(id as usize).copied().unwrap_or(false) {
-                    values.get(id as usize).map(|x| i128::from(*x))
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(v) = v
-            && let (Some(s), Some(n)) = (self.sums.get_mut(group), self.counts.get_mut(group))
-        {
-            *s = s.saturating_add(v);
-            *n = n.wrapping_add(1);
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.sums.iter_mut().zip(other.sums) {
-            *a = a.saturating_add(b);
-        }
-        for (a, b) in self.counts.iter_mut().zip(other.counts) {
-            *a = a.wrapping_add(b);
-        }
-    }
-}
-
-impl Ranged for IdSums<'_> {
-    fn append(&mut self, other: Self) {
-        self.sums.extend(other.sums);
-        self.counts.extend(other.counts);
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(
+            &mut self.sums,
+            others,
+            |o| &o.sums,
+            |a, b| *a = a.saturating_add(b),
+        )?;
+        fold(
+            &mut self.counts,
+            others,
+            |o| &o.counts,
+            |a, b| *a = a.wrapping_add(b),
+        )
     }
 }
 
@@ -2934,19 +2496,23 @@ impl Sink for FloatSums<'_> {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for ((s, c), (os, oc)) in self
-            .sums
-            .iter_mut()
-            .zip(self.comp.iter_mut())
-            .zip(other.sums.into_iter().zip(other.comp))
-        {
-            neumaier(s, c, os);
-            *c += oc;
-        }
-        for (a, b) in self.counts.iter_mut().zip(other.counts) {
-            *a = a.wrapping_add(b);
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        let part = |from: usize, (sums, comp): (&mut [f64], &mut [f64])| {
+            for o in others {
+                let of = o.sums.iter().zip(&o.comp).skip(from);
+                for ((s, c), (os, oc)) in sums.iter_mut().zip(comp.iter_mut()).zip(of) {
+                    neumaier(s, c, *os);
+                    *c += oc;
+                }
+            }
+        };
+        pool::parts_of_two(&mut self.sums, &mut self.comp, others.len(), part)?;
+        fold(
+            &mut self.counts,
+            others,
+            |o| &o.counts,
+            |a, b| *a = a.wrapping_add(b),
+        )
     }
 }
 
@@ -2989,100 +2555,10 @@ impl Sink for Ranks<'_> {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.min.iter_mut().zip(other.min) {
-            *a = (*a).min(b);
-        }
-        for (a, b) in self.max.iter_mut().zip(other.max) {
-            *a = (*a).max(b);
-        }
-        for (a, b) in self.seen.iter_mut().zip(other.seen) {
-            *a |= b;
-        }
-    }
-}
-
-/// Distinct codes per group as sorted `(group, code)` pairs: the state of a distinct count whose
-/// groups are too many for a bitmap each ([`Distinct`]): its size follows the pairs met (at most
-/// one per selected row), not groups × codes. [`DistinctPairs::finish`] gives [`SparseDistinct`].
-#[derive(Debug, Clone)]
-pub struct DistinctPairs {
-    groups: usize,
-    card: usize,
-    pairs: Vec<u64>,
-    /// Length at which the pairs are next sorted and deduplicated.
-    next_dedup: usize,
-}
-
-/// Pairs held before the first deduplication.
-const PAIRS_DEDUP_MIN: usize = 1 << 20;
-
-impl DistinctPairs {
-    pub fn new(groups: usize, card: usize) -> Self {
-        DistinctPairs {
-            groups,
-            card: card.max(1),
-            pairs: Vec::new(),
-            next_dedup: PAIRS_DEDUP_MIN,
-        }
-    }
-
-    fn dedup(&mut self) {
-        self.pairs.sort_unstable();
-        self.pairs.dedup();
-        self.next_dedup = self.pairs.len().saturating_mul(2).max(PAIRS_DEDUP_MIN);
-    }
-
-    /// The groups' distinct codes, sorted.
-    pub fn finish(mut self) -> SparseDistinct {
-        self.dedup();
-        let mut offsets = vec![0usize; self.groups.saturating_add(1)];
-        for p in &self.pairs {
-            let g = (p >> 32) as usize;
-            if let Some(o) = offsets.get_mut(g.saturating_add(1)) {
-                *o = o.saturating_add(1);
-            }
-        }
-        for i in 1..offsets.len() {
-            let prev = offsets.get(i - 1).copied().unwrap_or(0);
-            if let Some(o) = offsets.get_mut(i) {
-                *o = o.saturating_add(prev);
-            }
-        }
-        let codes: Vec<u32> = self.pairs.iter().map(|p| *p as u32).collect();
-        SparseDistinct {
-            card: self.card,
-            offsets,
-            codes,
-        }
-    }
-}
-
-impl Sink for DistinctPairs {
-    #[inline]
-    fn add(&mut self, group: usize, value: u32, _row: usize) {
-        // the same clamp as `Distinct`
-        let v = (value as usize).min(self.card.saturating_sub(1)) as u64;
-        self.pairs.push(((group as u64) << 32) | v);
-        if self.pairs.len() >= self.next_dedup {
-            self.dedup();
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.pairs.extend(other.pairs);
-        if self.pairs.len() >= self.next_dedup {
-            self.dedup();
-        }
-    }
-}
-
-impl Ranged for DistinctPairs {
-    fn append(&mut self, other: Self) {
-        let off = self.groups as u64;
-        self.pairs
-            .extend(other.pairs.iter().map(|p| p.wrapping_add(off << 32)));
-        self.groups = self.groups.saturating_add(other.groups);
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(&mut self.min, others, |o| &o.min, |a, b| *a = (*a).min(b))?;
+        fold(&mut self.max, others, |o| &o.max, |a, b| *a = (*a).max(b))?;
+        fold(&mut self.seen, others, |o| &o.seen, |a, b| *a |= b)
     }
 }
 
@@ -3091,15 +2567,62 @@ impl Ranged for DistinctPairs {
 /// 2 and 30 groups, and as long as the sort at one code per 256 to 512 (docs/benchmarks.md).
 const BITMAP_UNION: usize = 128;
 
-/// Distinct codes per group, sorted: group `g`'s are `codes[offsets[g]..offsets[g + 1]]`.
+/// Distinct codes per group, sorted: group `g`'s are `codes[offsets[g]..offsets[g + 1]]`. The state of
+/// a distinct count whose groups are too many for a bitmap each ([`distinct_lists`]): its size
+/// follows the codes met, not groups × codes.
 #[derive(Debug, Clone)]
 pub struct SparseDistinct {
     pub card: usize,
     pub offsets: Vec<usize>,
     pub codes: Vec<u32>,
+    /// Whether they are a compressed column's data ids ([`distinct_lists`]) and not its codes: 0 is the
+    /// blank all the same.
+    pub ids: bool,
 }
 
 impl SparseDistinct {
+    /// Lists of data ids: those out of `held` (no id of a value) become the blank, 0, once in a group.
+    fn blank_first(&mut self, held: &[u64]) {
+        self.ids = true;
+        let is_held = |id: u32| {
+            let word = held.get((id / 64) as usize);
+            word.is_some_and(|w| (w >> (id % 64)) & 1 != 0)
+        };
+        let parts: Vec<&[u32]> = self.codes.chunks(MORSEL).collect();
+        let all = pool::map(parts.len(), |i| {
+            parts.get(i).is_some_and(|ids| ids.iter().all(|id| is_held(*id)))
+        });
+        if all.is_some_and(|all| all.into_iter().all(|x| x)) {
+            return;
+        }
+        let mut codes = Vec::with_capacity(self.codes.len());
+        let mut from = 0usize;
+        for end in self.offsets.iter_mut().skip(1) {
+            let ids = self.codes.get(from..*end).unwrap_or(&[]);
+            from = *end;
+            // (id 0 is not held)
+            if ids.iter().any(|id| !is_held(*id)) {
+                codes.push(0);
+            }
+            codes.extend(ids.iter().copied().filter(|id| is_held(*id)));
+            *end = codes.len();
+        }
+        self.codes = codes;
+    }
+
+    /// Group `g`'s codes, ascending; `lut`: the code of each data id.
+    pub fn codes_of(&self, g: usize, lut: Option<&[u32]>) -> Vec<u32> {
+        let mut codes = self.group(g).to_vec();
+        if self.ids {
+            let lut = lut.unwrap_or(&[]);
+            for c in &mut codes {
+                *c = lut.get(*c as usize).copied().unwrap_or(0);
+            }
+            codes.sort_unstable();
+        }
+        codes
+    }
+
     pub fn groups(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
@@ -3162,17 +2685,18 @@ impl SparseDistinct {
 
     /// The groups merged by `map` (fine group → coarse group) into `coarse` groups.
     pub fn coarsen(&self, map: &[usize], coarse: usize) -> Option<SparseDistinct> {
-        let mut pairs = DistinctPairs::new(coarse, self.card);
+        let mut pairs = Vec::with_capacity(self.codes.len());
         for f in 0..self.groups() {
             let g = *map.get(f)?;
             if g >= coarse {
                 return None;
             }
-            for c in self.group(f) {
-                pairs.pairs.push(((g as u64) << 32) | u64::from(*c));
-            }
+            let g = u32::try_from(g).ok()?;
+            pairs.extend(self.group(f).iter().map(|c| (g, *c)));
         }
-        Some(pairs.finish())
+        let mut out = distinct::lists_from(pairs, coarse, self.card);
+        out.ids = self.ids;
+        Some(out)
     }
 
     pub fn bytes(&self) -> usize {
@@ -3183,98 +2707,15 @@ impl SparseDistinct {
     }
 }
 
-/// The codes each group holds, ascending, with their rows: what a [`Histogram`] counts, for groups
-/// and codes too many for one ([`value_counts`]).
-#[derive(Debug, Clone)]
-pub struct ValueCounts {
-    /// Group `g`'s are `codes[offsets[g]..offsets[g + 1]]`.
-    offsets: Vec<usize>,
-    codes: Vec<u32>,
-    rows: Vec<u32>,
-}
-
-impl ValueCounts {
-    /// Group `g`'s codes and the rows of each.
-    pub fn group(&self, g: usize) -> impl Iterator<Item = (u32, u64)> + Clone + '_ {
-        let at = self.offsets.get(g).zip(self.offsets.get(g.saturating_add(1)));
-        let (a, b) = at.map_or((0, 0), |(a, b)| (*a, *b));
-        let codes = self.codes.get(a..b).unwrap_or(&[]);
-        let rows = self.rows.get(a..b).unwrap_or(&[]);
-        codes.iter().zip(rows).map(|(c, n)| (*c, u64::from(*n)))
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.codes
-            .len()
-            .saturating_mul(8)
-            .saturating_add(self.offsets.len().saturating_mul(8))
-    }
-}
-
-/// Most parts the rows of [`value_counts`] are sorted by.
-const COUNT_PARTS: usize = 256;
-
-/// The rows of each code of `values` in each group of `key`, among the rows of `sel` (fewer than
-/// 2^32): the rows' groups and codes written by ranges of groups, each range then sorted by one
-/// task. Holds 16 bytes per row meanwhile. `None`: a worker failed, or too many rows or groups.
-pub fn value_counts(sel: &Selection<'_>, key: &Key<'_>, values: Col<'_>) -> Option<ValueCounts> {
-    u32::try_from(sel.rows).ok()?;
-    let groups = key.groups();
-    u32::try_from(groups).ok()?;
-    let plan = Plan::new(sel, key);
-    let per_part = groups.div_ceil(COUNT_PARTS).max(1);
-    let parts = groups.div_ceil(per_part);
-    let read = |task: usize| -> Vec<Vec<u64>> {
-        let mut out = vec![Vec::new(); parts];
-        let mut scr = Scratch::default();
-        let first = task.saturating_mul(MORSEL);
-        let end = first.saturating_add(MORSEL).min(sel.rows);
-        for at in (first..end).step_by(BLOCK) {
-            let len = BLOCK.min(end.saturating_sub(at));
-            each_selected(&plan, Some(values), at, len, &mut scr, |_, g, v| {
-                if let Some(p) = out.get_mut(g / per_part) {
-                    p.push(((g as u64) << 32) | u64::from(v));
-                }
-            });
-        }
-        out
-    };
-    let tasks = pool::map(sel.rows.div_ceil(MORSEL), read)?;
-    let sorted = pool::map(parts, |part| {
-        let mut pairs: Vec<u64> = Vec::new();
-        for t in &tasks {
-            pairs.extend(t.get(part).into_iter().flatten());
-        }
-        pairs.sort_unstable();
-        let same = pairs.chunk_by(|a, b| a == b);
-        same.filter_map(|s| Some((*s.first()?, u32::try_from(s.len()).unwrap_or(u32::MAX))))
-            .collect::<Vec<(u64, u32)>>()
-    })?;
-    drop(tasks);
-    let held = sorted.iter().map(Vec::len).sum();
-    let mut out = ValueCounts {
-        offsets: Vec::with_capacity(groups.saturating_add(1)),
-        codes: Vec::with_capacity(held),
-        rows: Vec::with_capacity(held),
-    };
-    for (pair, n) in sorted.into_iter().flatten() {
-        let g = (pair >> 32) as usize;
-        while out.offsets.len() <= g {
-            out.offsets.push(out.codes.len());
-        }
-        out.codes.push(pair as u32);
-        out.rows.push(n);
-    }
-    out.offsets.resize(groups.saturating_add(1), out.codes.len());
-    Some(out)
-}
-
 /// The distinct codes of each group, as a bitmap of `card` bits per group.
 #[derive(Debug, Clone)]
 pub struct Distinct {
     pub card: usize,
     words: usize,
     pub bits: Vec<u64>,
+    /// Whether the bits are a compressed column's data ids ([`distinct_bits`]) and not its codes: bit
+    /// 0 is the blank all the same.
+    pub ids: bool,
 }
 
 impl Distinct {
@@ -3289,6 +2730,7 @@ impl Distinct {
             card: card.max(1),
             words,
             bits: vec![0; total],
+            ids: false,
         })
     }
 
@@ -3298,12 +2740,81 @@ impl Distinct {
             card: card.max(1),
             words: card.max(1).div_ceil(64),
             bits: Vec::new(),
+            ids: false,
         }
     }
 
     /// Words of one group's bitmap.
     pub fn words(&self) -> usize {
         self.words
+    }
+
+    /// Bitmaps of data ids: those out of `held` (no id of a value) become the blank, bit 0.
+    fn blank_first(&mut self, held: &[u64]) {
+        // (the first word and the last, when the ids follow one another)
+        let some: Vec<(usize, u64)> = (0..self.words)
+            .map(|at| (at, held.get(at).copied().unwrap_or(0)))
+            .filter(|(_, h)| *h != u64::MAX)
+            .collect();
+        for group in self.bits.chunks_mut(self.words.max(1)) {
+            let mut blank = 0u64;
+            for (at, h) in &some {
+                if let Some(w) = group.get_mut(*at) {
+                    blank |= *w & !h;
+                    *w &= h;
+                }
+            }
+            if blank != 0
+                && let Some(w) = group.first_mut()
+            {
+                *w |= 1;
+            }
+        }
+        self.ids = true;
+    }
+
+    /// The same values as bitmaps of codes, of which the column has `card`; `lut`: the code of each
+    /// data id.
+    pub fn by_code(self, lut: &[u32], card: usize) -> Distinct {
+        if !self.ids {
+            return self;
+        }
+        let mut out = Distinct::empty(card);
+        for group in self.bits.chunks(self.words.max(1)) {
+            let first = out.bits.len();
+            out.bits.resize(first.saturating_add(out.words), 0);
+            let codes = out.bits.get_mut(first..).unwrap_or(&mut []);
+            for (at, w) in group.iter().enumerate() {
+                let mut w = *w;
+                while w != 0 {
+                    let id = at * 64 + w.trailing_zeros() as usize;
+                    let code = lut.get(id).copied().unwrap_or(0);
+                    if let Some(c) = codes.get_mut((code / 64) as usize) {
+                        *c |= 1 << (code % 64);
+                    }
+                    w &= w - 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The groups that hold each code, as bits: the bitmaps read across. `None`: more than 64 groups.
+    pub fn groups_of_codes(&self) -> Option<Vec<u64>> {
+        if self.bits.len() > self.words.saturating_mul(64) {
+            return None;
+        }
+        Some(pool::filled(self.card, |from, out| {
+            // (the parts of a table start at whole words)
+            for (at, out) in (from / 64..).zip(out.chunks_mut(64)) {
+                let mut square = [0u64; 64];
+                for (row, group) in square.iter_mut().zip(self.bits.chunks(self.words.max(1))) {
+                    *row = group.get(at).copied().unwrap_or(0);
+                }
+                flip(&mut square);
+                out.iter_mut().zip(square).for_each(|(o, x)| *o = x);
+            }
+        }))
     }
 
     /// (distinct codes, whether the blank code 0 is among them) of one group.
@@ -3335,6 +2846,23 @@ impl Distinct {
     }
 }
 
+/// Bit `j` of word `i` goes to bit `i` of word `j`: halves of squares of 64, 32, … 2 bits exchanged.
+fn flip(square: &mut [u64; 64]) {
+    let (mut half, mut low) = (32usize, u64::MAX >> 32);
+    while half > 0 {
+        for pair in square.chunks_mut(2 * half) {
+            let (a, b) = pair.split_at_mut(half);
+            for (x, y) in a.iter_mut().zip(b) {
+                let t = ((*x >> half) ^ *y) & low;
+                *x ^= t << half;
+                *y ^= t;
+            }
+        }
+        half /= 2;
+        low ^= low << half;
+    }
+}
+
 impl Sink for Distinct {
     #[inline]
     fn add(&mut self, group: usize, value: u32, _row: usize) {
@@ -3345,13 +2873,15 @@ impl Sink for Distinct {
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (a, b) in self.bits.iter_mut().zip(other.bits) {
-            *a |= b;
-        }
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(&mut self.bits, others, |o| &o.bits, |a, b| *a |= b)
     }
 }
 
+#[cfg(test)]
+mod filters_micro;
+#[cfg(test)]
+mod groups_tests;
 #[cfg(test)]
 mod kernel_tests;
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! A snapshot never fails: anything that cannot be computed becomes an `error` field. Lists are
 //! capped by [`SnapshotLimits`]; a capped list sets `"truncated": true` on its parent object.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -129,7 +130,7 @@ pub struct SnapshotStamp {
     last_seq: u64,
     /// The visuals' clock: the day (the `as_of` time when one is set), as the preview's result
     /// cache keys it.
-    clock: u64,
+    clock: [u64; 2],
 }
 
 impl Session {
@@ -148,17 +149,28 @@ impl Session {
             return None;
         }
         let now = preview::filters::clock(self);
+        let offset = preview::filters::utc_offset(self);
         let clock = if self.as_of_now().is_some() {
-            now.to_bits()
+            [now, offset]
         } else {
-            now.floor().to_bits()
-        };
+            // the day here, and at UTC (`UTCTODAY()`)
+            [now.floor(), (now - offset).floor()]
+        }
+        .map(f64::to_bits);
         Some(SnapshotStamp {
             instance: self.instance.0,
             revision: self.revision,
             last_seq: self.last_seq,
             clock,
         })
+    }
+
+    /// The minute of the visuals' clock, when what `view` shows changes within the day (a filter on the
+    /// last 60 minutes): a snapshot kept under [`Session::snapshot_stamp`] is then a minute's.
+    pub fn snapshot_minute(&self, view: &crate::Interactions) -> Option<i64> {
+        let changes = self.report.as_ref().is_some_and(|r| view.within_the_day(r));
+        // `as` saturates
+        changes.then(|| (preview::filters::clock(self) * 1440.0) as i64)
     }
 
     /// Work to run after a command's answer is sent, off the command's path: it starts the
@@ -188,7 +200,9 @@ impl Session {
 
     /// [`Session::snapshot_view`] with explicit caps.
     pub fn snapshot_view_with(&self, view: &crate::Interactions, limits: &SnapshotLimits) -> Value {
-        match catch_unwind(AssertUnwindSafe(|| build(self, view, limits))) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            crate::preview::ample(|| build(self, view, limits))
+        })) {
             Ok(v) => v,
             Err(_) => json!({
                 "version": SNAPSHOT_VERSION,
@@ -200,7 +214,7 @@ impl Session {
                 "model": null,
                 "report": null,
                 "validation": {"model": null, "report": null},
-                "error": "internal error while building the snapshot",
+                "error": crate::refusal::FAULT_IN_VIEW,
             }),
         }
     }
@@ -243,6 +257,13 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     );
                 }
             }
+            // the age of the rows a project keeps, and what makes them stale (kept_data.rs)
+            if let (Some(o), Ok(state)) = (
+                v.as_object_mut(),
+                crate::kept_data::model_data_state(s, &json!({})),
+            ) {
+                o.insert("data_state".into(), state);
+            }
             // where the Model view's cards sit (diagram_layout.rs)
             if let (Some(o), Some(d)) = (v.as_object_mut(), crate::diagram_layout::snapshot(s)) {
                 o.insert("diagram".into(), d);
@@ -259,7 +280,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     let ui = s.ui_language_now();
     let report = s.report.as_ref().map(|base| {
         let (data_r, r) = match &effective {
-            Some(e) => (&e.data, &e.display),
+            Some(e) => (&e.data, e.display.as_ref().unwrap_or(&e.data)),
             None => (base, base),
         };
         bicraft_env::timings::mark("snapshot: model described");
@@ -275,11 +296,17 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             now: preview::filters::clock(s),
             utc_offset: preview::filters::utc_offset(s),
         };
+        // a snapshot that reads no data leaves the refreshes asked for to the next one that does
+        let reads = limits.data_budget_ms > 0;
         // Pause visuals (optimize.rs): a refresh asked for evaluates once
-        let refresh = s.preview.take_refresh();
+        let refresh = reads && s.preview.take_refresh();
         let on = crate::optimize::paused(base) && !refresh;
         // a visual's own Refresh (visual.refresh): that visual once, the others still paused
-        let only = s.preview.take_refresh_one();
+        let only = if reads {
+            s.preview.take_refresh_one()
+        } else {
+            HashSet::new()
+        };
         // a refresh of a paused report is for every page, once
         let shown_page = limits.shown_page_only && !refresh;
         let mut data = preview::report_data(
@@ -331,7 +358,8 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         };
         bicraft_env::timings::mark("snapshot: visuals evaluated");
         let extras = Extras {
-            data,
+            today: preview.now.floor(),
+            data: RefCell::new(data),
             key_influencers,
             ki_estimate,
             bound: preview::report_bound(
@@ -355,7 +383,14 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             session: s,
             hidden,
         };
-        report_json(r, report_validation.as_ref(), limits, &extras)
+        // under a server's model roles, no value of the author's that the caller does not see
+        let told = s.told_report(r);
+        report_json(
+            told.as_ref().unwrap_or(r),
+            report_validation.as_ref(),
+            limits,
+            &extras,
+        )
     });
 
     let mut snap = json!({
@@ -396,6 +431,9 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         // under a server's model roles, no drill or interaction detail of a concealed visual
         if let Some(h) = hidden {
             crate::role_metadata::conceal_annotations(&mut snap, r, h);
+        }
+        if let Some(mut told) = crate::role_values::Told::of(s) {
+            told.snapshot(r, &mut snap);
         }
     }
     // the orders and spellings the web page cannot compute, of the values as the reader is shown them
@@ -481,6 +519,19 @@ fn disabled_commands(s: &Session) -> Map<String, Value> {
 fn display_captions(s: &Session) -> Option<crate::translations::Captions> {
     let (c, m) = (s.display_culture_now()?, s.model.as_ref()?);
     crate::translations::Captions::of(m, &c).ok()
+}
+
+/// The name each field of visual `v` is shown under: its rename in the visual, its translated caption,
+/// the measure or column, or the name of an aggregation in the UI language; `None` when unknown.
+pub(crate) fn shown_names(s: &Session, v: &Visual) -> Vec<Option<String>> {
+    let text = |t: &str, c: &str| {
+        s.model
+            .as_ref()
+            .and_then(|m| m.table(t)?.column(c))
+            .is_some_and(|c| c.data_type == bicraft_model::DataType::String)
+    };
+    let translated = display_captions(s).and_then(|c| c.translate_visual(v));
+    ui_lang::field_labels(&s.ui_language_now(), translated.as_ref().unwrap_or(v), &text)
 }
 
 pub(crate) fn source_json(s: &Session) -> Value {
@@ -587,6 +638,13 @@ fn model_json(
     let mut o = Map::new();
     o.insert("name".into(), json!(m.name));
     o.insert("culture".into(), json!(m.culture));
+    // the format string `Currency` stands for in that culture
+    let culture = m.culture.as_deref().and_then(bicraft_locale::Locale::find);
+    let culture = culture
+        .filter(|l| !l.is_invariant())
+        .unwrap_or_else(bicraft_locale::Locale::en_us);
+    let currency = bicraft_locale::cellformat::named_number("Currency", culture);
+    o.insert("currency_format".into(), json!(currency));
     // File › Options and settings: the model's settings saved with the file
     o.insert(
         "discourage_implicit_measures".into(),
@@ -1219,10 +1277,13 @@ type IssueMap<'a> = HashMap<(&'a str, &'a str), Vec<Value>>;
 
 /// M8.2 additions: the resolved theme and the visuals' data, keyed by (page name, visual name).
 struct Extras<'m> {
+    /// The session's today ([`preview::filters::clock`]), a serial day.
+    today: f64,
     theme: Option<Theme>,
     /// Wallpaper, backgrounds and image visuals (`images.rs`).
     images: Option<std::sync::Arc<ReportImages>>,
-    data: HashMap<(String, String), Value>,
+    /// Each visual takes its own: a result of many rows is not copied again.
+    data: RefCell<HashMap<(String, String), Value>>,
     /// Values of measure-bound properties (`bound_values.rs`), keyed like `data`.
     bound: HashMap<(String, String), Value>,
     /// For the visual details that name fields (`snapshot_visual.rs`).
@@ -1360,7 +1421,7 @@ fn page_json(
             if let Some(h) = extras.hidden
                 && concealed(v, h)
             {
-                return concealed_visual(v, h, extras.data.get(&(p.name.clone(), v.name.clone())));
+                return concealed_visual(v, h, extras.data.borrow().get(&(p.name.clone(), v.name.clone())));
             }
             let found = issues
                 .get(&(p.display_name.as_str(), v.name.as_str()))
@@ -1400,8 +1461,8 @@ fn page_json(
                     "data".into(),
                     extras
                         .data
-                        .get(&(p.name.clone(), v.name.clone()))
-                        .cloned()
+                        .borrow_mut()
+                        .remove(&(p.name.clone(), v.name.clone()))
                         .unwrap_or(Value::Null),
                 );
                 let st = bicraft_render::data_state_of(
@@ -1411,9 +1472,10 @@ fn page_json(
                 let mut ds = json!({"state": st.kind.as_str()});
                 crate::render::put_counts(&mut ds, &st);
                 o.insert("data_state".into(), ds);
-                details::add(o, v, extras.model, extras.theme.as_ref());
+                let today = extras.today;
+                details::add(o, v, extras.model, extras.theme.as_ref(), today);
                 // after the details: a button's state images go into its `button` object
-                images::visual_fields(o, p, v, extras.images.as_deref(), extras.theme.as_ref());
+                images::visual_fields(o, p, v, extras.images.as_deref(), extras.theme.as_ref(), today);
                 // a shape map's custom map, decoded (docs/formats/maps.md)
                 if let Some(m) = crate::shape_maps::snapshot(r, v) {
                     o.insert("shape_map".into(), m);
@@ -1432,7 +1494,7 @@ fn page_json(
                         let fv = preview::at_drill_level(&mv).unwrap_or(mv);
                         let mut f = Map::new();
                         f.insert("format".into(), theme::visual_format(&fv, extras.theme.as_ref()));
-                        details::add(&mut f, &fv, extras.model, extras.theme.as_ref());
+                        details::add(&mut f, &fv, extras.model, extras.theme.as_ref(), today);
                         mo.insert("format".into(), f.remove("format").unwrap_or(Value::Null));
                         mo.insert("title".into(), json!(visual_title(&fv)));
                     }
@@ -1721,13 +1783,15 @@ fn filter_cards(cfg: Option<&Value>, hidden: Option<&Result<Hidden, String>>) ->
 
 /// What object-level security shows of a visual that needs a hidden object (Microsoft Learn:
 /// the message of a field that cannot be found).
-const CONCEALED: &str = "View as: cannot find a field this visual uses (object-level security)";
+pub(crate) const CONCEALED: &str = "View as: cannot find a field this visual uses (object-level security)";
 
 /// A [`concealed`] visual: its place and type, no field, filter, title or formatting, and the
 /// error (the roles' own reason when they cannot be applied).
 fn concealed_visual(v: &Visual, hidden: &Result<Hidden, String>, data: Option<&Value>) -> Value {
     let data = match (hidden, data) {
         (Err(_), Some(d)) if d.get("status").and_then(Value::as_str) == Some("error") => d.clone(),
+        // not evaluated yet (another page is shown): it will say why the roles cannot be applied
+        (Err(why), None) => json!({"status": "error", "reason": why}),
         _ => json!({"status": "error", "reason": CONCEALED}),
     };
     let st = bicraft_render::data_state_of(&json!([]), &data);

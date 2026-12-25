@@ -476,3 +476,36 @@ fn hostile_dates_never_crash() {
         }
     }
 }
+
+/// A date wider than the room beside its tick is moved, never cut by the visual's edge.
+#[test]
+fn a_date_at_the_end_of_the_axis_is_whole() {
+    for rows in [
+        json!([["2026-04-01", 5.0], ["2026-04-02", 6.0]]),
+        json!([["2026-04-01", 5.0], ["2026-11-01", 6.0]]),
+        json!([["2026-04-01", 5.0]]),
+    ] {
+        for ty in ["lineChart", "clusteredColumnChart"] {
+            for width in [120, 200, 420] {
+                let mut v = chart(
+                    ty,
+                    "dddd, mmmm d, yyyy",
+                    rows.clone(),
+                    json!({"valueAxis": {"show": false}}),
+                );
+                v["width"] = json!(width);
+                let img = render_with(&page("en-US", json!([v])), true);
+                for t in img.texts.iter().filter(|t| t.rotate == 0.0) {
+                    let edge = width as f32;
+                    assert!(
+                        t.x >= 0.0 && t.x + t.w <= edge + 0.5,
+                        "{ty} {width}: `{}` {}..{}",
+                        t.text,
+                        t.x,
+                        t.x + t.w
+                    );
+                }
+            }
+        }
+    }
+}

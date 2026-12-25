@@ -14,10 +14,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::columns::{Dict, Groups, compare, hash, on_pool, same_key};
+use super::columns::{Dict, Groups, Seed, compare, hash, on_pool, same_key};
 use super::table::make_rows;
 use crate::m::ast::Expr;
-use crate::m::cols::{Cells, Col, Flat, Joined, Rows, View, gather, tag};
+use crate::m::cols::{Cells, Col, Flat, Joined, Rows, View, gather, ready, tag};
 use crate::m::eval::blocks::{BLOCK, CARRIED_BLOCK, CARRIED_MIN, fields_read, library};
 use crate::m::eval::carried::{Carried, Got, Plain, Simple};
 use crate::m::eval::{Env, Interp};
@@ -28,6 +28,8 @@ use crate::m::value::{Column, Func, Res, Table, Value};
 pub(super) enum Agg {
     /// `Table.RowCount`: the function itself, or `each Table.RowCount(_)` (`true`).
     Rows(bool),
+    /// `each Table.RowCount(Table.Distinct(_))`: the editor's Count Distinct Rows, of every column.
+    DistinctRows,
     /// `each List.Count([c])`, whatever the column.
     Count,
     NonNull(usize),
@@ -61,6 +63,32 @@ impl Made {
             Made::Row(r) => Some(cells.value(r as usize)),
             Made::Called(..) | Made::Slow => None,
         }
+    }
+}
+
+/// What a worker makes of a list of a column's values, and the steps of calling the aggregation.
+#[derive(Debug, Clone)]
+pub(super) struct Aggregated(Made, u64);
+
+impl Aggregated {
+    /// One the evaluator makes.
+    pub fn left() -> Self {
+        Self(Made::Slow, 0)
+    }
+
+    /// A null, without calling anything.
+    pub fn null() -> Self {
+        Self(Made::Null, 0)
+    }
+
+    /// The value of a row, without calling anything.
+    pub fn row(row: u32) -> Self {
+        Self(Made::Row(row), 0)
+    }
+
+    /// The value, `cells` being the column, and its steps; `None`: left to the evaluator.
+    pub fn value(self, cells: &Cells) -> Option<(Value, u64)> {
+        Some((self.0.value(cells)?, self.1))
     }
 }
 
@@ -177,7 +205,10 @@ impl Agg {
         let group = |e: &Expr| matches!(e, Expr::Ident(n) if *n == p.name);
         let (name, arg) = call(interp, env, &p.name, body)?;
         if name == "Table.RowCount" {
-            return group(arg).then_some(Agg::Rows(true));
+            return match call(interp, env, &p.name, arg) {
+                Some(("Table.Distinct", of)) => group(of).then_some(Agg::DistinctRows),
+                _ => group(arg).then_some(Agg::Rows(true)),
+            };
         }
         let (distinct, arg) = match call(interp, env, &p.name, arg) {
             Some(("List.Distinct", of)) if name == "List.Count" => (true, of),
@@ -215,21 +246,19 @@ impl Agg {
         })
     }
 
-    /// [`Self::of_list`] of the values `rows` of `cells`, and the steps of calling it; `None`: left to
-    /// the evaluator.
-    pub fn of_values(self, cells: &Cells, rows: &[u32], by: &std::hash::RandomState) -> Option<(Value, u64)> {
-        let v = self.run(Some(cells.view()), rows, by).value(cells)?;
+    /// [`Self::of_list`] of the values `rows` of a column, as a worker makes it.
+    pub fn of_rows(self, column: View<'_>, rows: &[u32], by: &Seed) -> Aggregated {
         let through = match self {
             Agg::Count | Agg::NonNull(_) => 0,
             _ => rows.len() as u64,
         };
-        Some((v, through.saturating_add(1)))
+        Aggregated(self.run(Some(column), rows, by), through.saturating_add(1))
     }
 
     /// The column whose cells are read.
     fn column(self) -> Option<usize> {
         match self {
-            Agg::Rows(_) | Agg::Count => None,
+            Agg::Rows(_) | Agg::Count | Agg::DistinctRows => None,
             Agg::NonNull(c)
             | Agg::Distinct(c)
             | Agg::Sum(c)
@@ -246,6 +275,7 @@ impl Agg {
         let (fixed, times) = match self {
             Agg::Rows(false) => (2, 0),
             Agg::Rows(true) => (6, 0),
+            Agg::DistinctRows => (9, 1),
             Agg::Count | Agg::NonNull(_) => (7, 1),
             Agg::Distinct(_) => (10, 2),
             Agg::Sum(_) | Agg::Average(_) | Agg::Min(_) | Agg::Max(_) => (7, 2),
@@ -253,8 +283,27 @@ impl Agg {
         (rows as u64).saturating_mul(times).saturating_add(fixed)
     }
 
+    /// How many rows of `rows` differ in one of `columns`.
+    fn distinct_rows(columns: &[Option<View<'_>>], rows: &[u32], by: &Seed) -> Made {
+        // nested tables, or a value only the evaluator compares
+        let odd =
+            |v: &Option<View<'_>>| v.is_none_or(|v| rows.iter().any(|&r| v.tag(r as usize) == tag::ODD));
+        if columns.iter().any(odd) {
+            return Made::Slow;
+        }
+        let keys: Vec<View<'_>> = columns.iter().copied().flatten().collect();
+        let mut seen = Dict::new(rows.len());
+        for &r in rows {
+            let row = r as usize;
+            seen.number(hash(&keys, row, by), r, |first| {
+                same_key(&keys, first, &keys, row)
+            });
+        }
+        Made::Number(seen.len() as f64)
+    }
+
     /// The aggregation of `rows` of its column.
-    fn run(self, column: Option<View<'_>>, rows: &[u32], by: &std::hash::RandomState) -> Made {
+    fn run(self, column: Option<View<'_>>, rows: &[u32], by: &Seed) -> Made {
         if let Agg::Rows(_) | Agg::Count = self {
             return Made::Number(rows.len() as f64);
         }
@@ -296,6 +345,7 @@ impl Agg {
                 best.map_or(Made::Null, Made::Row)
             }
             Agg::NonNull(_) => Made::Number(there.count() as f64),
+            Agg::DistinctRows => Made::Slow,
             _ => {
                 let (key, mut seen) = ([v], Dict::new(rows.len()));
                 for &r in rows {
@@ -309,7 +359,7 @@ impl Agg {
 }
 
 /// The groups in runs of about `size` rows.
-fn runs(groups: &Groups, size: usize) -> Vec<Range<usize>> {
+pub(super) fn runs(groups: &Groups, size: usize) -> Vec<Range<usize>> {
     let (mut out, mut from, mut rows) = (Vec::new(), 0, 0usize);
     for g in 0..groups.len() {
         rows = rows.saturating_add(groups.rows(g).len());
@@ -342,7 +392,24 @@ pub(super) fn group(
         .map(|a| cols.get(a.and_then(Agg::column)?)?.cells())
         .collect();
     let views: Vec<Option<View<'_>>> = read.iter().map(|c| c.as_ref().map(|c| c.view())).collect();
-    let cells: Vec<Option<Cow<'_, Cells>>> = cols.iter().map(|c| c.cells()).collect();
+    // the columns a function the workers call may read, the others are not made for it
+    let mut may = vec![false; cols.len()];
+    if aggs.iter().any(|a| matches!(a, Some(Agg::DistinctRows))) {
+        may.fill(true);
+    }
+    for (f, _) in fns.iter().zip(&aggs).filter(|(_, a)| a.is_none()) {
+        match fields_read(f, t) {
+            _ if is_itself(f) => {}
+            Some(used) => may.iter_mut().zip(used).for_each(|(m, u)| *m = *m || u),
+            None => may.fill(true),
+        }
+    }
+    ready(cols.iter().zip(&may).filter(|(_, m)| **m).map(|(c, _)| c));
+    let cells: Vec<Option<Cow<'_, Cells>>> = cols
+        .iter()
+        .zip(&may)
+        .map(|(c, m)| if *m { c.cells() } else { None })
+        .collect();
     let called: Vec<Option<Called<'_>>> = fns
         .iter()
         .zip(&aggs)
@@ -359,9 +426,10 @@ pub(super) fn group(
     } else {
         BLOCK
     };
+    let every: Vec<Option<View<'_>>> = cells.iter().map(|c| c.as_ref().map(|c| c.view())).collect();
     let runs = runs(groups, size);
     let stopped = interp.stopped();
-    let by = std::hash::RandomState::new();
+    let by = Seed::new();
     // a run of groups by one aggregation at a time
     let n = fns.len();
     let made: Vec<Vec<Made>> = on_pool(runs.len().saturating_mul(n), |i| {
@@ -373,6 +441,12 @@ pub(super) fn group(
         }
         let agg = f.and_then(|f| Some(((*aggs.get(f)?)?, *views.get(f)?)));
         let Some((agg, view)) = agg else { return Vec::new() };
+        if matches!(agg, Agg::DistinctRows) {
+            return run
+                .clone()
+                .map(|g| Agg::distinct_rows(&every, groups.rows(g), &by))
+                .collect();
+        }
         run.clone().map(|g| agg.run(view, groups.rows(g), &by)).collect()
     });
     interp.check_stop()?;

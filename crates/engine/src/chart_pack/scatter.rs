@@ -18,7 +18,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "1.0.16.0",
+    version: "1.0.17.0",
     description: "A scatter chart that draws every point up to 10,000, switches to a density view when dense, with marginal distributions, a trend line, quadrants and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -165,12 +165,9 @@ pub(crate) const DEF: Def = Def {
             display: "Legend",
             props: &[
                 prop("show", "Show", PropKind::Bool, "showLegend"),
-                prop(
-                    "position",
-                    "Position",
-                    PropKind::Enum(&[("Top", "Top"), ("Bottom", "Bottom")]),
-                    "legendPosition",
-                ),
+                super::LEGEND[0],
+                super::LEGEND[1],
+                super::LEGEND[2],
             ],
         },
         Object {
@@ -226,7 +223,7 @@ fn categorical() -> Value {
     json!({
         "categories": {
             "select": [{"bind": {"to": "details"}}, {"bind": {"to": "legend"}}],
-            "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::scatter::MAX_POINTS}}
+            "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::scatter::MAX_ROWS}}
         },
         "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}, {"bind": {"to": "tooltips"}}]}
     })

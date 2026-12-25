@@ -10,17 +10,16 @@
 // crates/render/src/chart_pack/waterfall.rs.
 "use strict";
 
-import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText } from "./kit";
+import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText } from "./kit";
 import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { word } from "./runtime/strings";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
+import { Cut, MAX_ROWS, cut, nothing, unread } from "./runtime/cuts";
 
-/** Most rows read. */
-export const MAX_ROWS = 1000;
-/** Most bars drawn (steps, subtotals and the total). */
+/** Most bars drawn (steps, subtotals and the total); the steps past them are one step, Other. */
 export const MAX_STEPS = 200;
 /** Most measures in the value role. */
 export const MAX_MEASURES = 8;
@@ -48,6 +47,8 @@ interface Item {
     index: number;
     /** The highlighted part of a step's change (null: none). */
     hl: number | null;
+    /** The step that adds up those past MAX_STEPS. */
+    other?: boolean;
 }
 
 /** A finite number of moderate size, else null. */
@@ -129,8 +130,29 @@ function measureTitle(input: any): string {
     return out.join(", ");
 }
 
-/** The steps, subtotals and total of the input. */
-function itemsOf(input: any, o: any, lang: string): Item[] {
+/** `items` within `most` bars: the steps past them become one, Other, so that the total stays the total of them all; how many steps it stands for (0: every step has its bar). */
+function grouped(items: Item[], most: number, lang: string): number {
+    if (items.length <= most) {
+        return 0;
+    }
+    const steps = items.splice(most - 1).filter((i) => i.kind === "step");
+    if (steps.length === 0) {
+        return 0;
+    }
+    let value = 0;
+    let hl: number | null = null;
+    for (const i of steps) {
+        value += i.value;
+        if (i.hl !== null) {
+            hl = (hl === null ? 0 : hl) + i.hl;
+        }
+    }
+    items.push({ kind: "step", label: word(lang, "Other"), value, start: steps[0].start, end: steps[steps.length - 1].end, row: -1, measure: 0, index: steps[0].index, hl, other: true });
+    return steps.length;
+}
+
+/** The steps, subtotals and total of the input. Without every row (the input's `unread`) there is no total: it would be the total of a part. */
+function itemsOf(input: any, o: any, lang: string, cuts: Cut[]): Item[] {
     const rows = rowsOf(input, MAX_ROWS);
     let nm = 0;
     for (const r of rows) {
@@ -142,10 +164,9 @@ function itemsOf(input: any, o: any, lang: string): Item[] {
     const items: Item[] = [];
     let run = 0;
     let steps = 0;
-    const room = () => items.length < MAX_STEPS - 1;
     const sub = (label: string) => {
         const last = items.length > 0 ? items[items.length - 1] : null;
-        if (last && last.kind === "step" && room()) {
+        if (last && last.kind === "step") {
             items.push({ kind: "sub", label, value: run, start: 0, end: run, row: -1, measure: 0, index: -1, hl: null });
         }
     };
@@ -157,7 +178,7 @@ function itemsOf(input: any, o: any, lang: string): Item[] {
     if (nm === 1) {
         let group: string | null = null;
         let groupLabel = "";
-        for (let i = 0; i < rows.length && room(); i++) {
+        for (let i = 0; i < rows.length; i++) {
             const r = rows[i];
             const v = numOf(r[FIRST_MEASURE]);
             if (v === null) {
@@ -166,9 +187,6 @@ function itemsOf(input: any, o: any, lang: string): Item[] {
             const g = cellText(r[1]);
             if (group !== null && g !== group) {
                 sub(groupLabel);
-            }
-            if (!room()) {
-                break;
             }
             step(cellLabel(input, 0, r[0]), v, i, 0, hlAt(input, i, 0));
             group = g;
@@ -181,7 +199,7 @@ function itemsOf(input: any, o: any, lang: string): Item[] {
         // each measure broken down by category: a step per row, a subtotal after each measure
         // named after it
         for (let m = 0; m < nm; m++) {
-            for (let i = 0; i < rows.length && room(); i++) {
+            for (let i = 0; i < rows.length; i++) {
                 const v = numOf(rows[i][FIRST_MEASURE + m]);
                 if (v === null) {
                     continue;
@@ -195,7 +213,7 @@ function itemsOf(input: any, o: any, lang: string): Item[] {
             sub(name !== "" ? name : subName);
         }
     } else if (nm > 1) {
-        for (let m = 0; m < nm && room(); m++) {
+        for (let m = 0; m < nm; m++) {
             let sum = 0;
             let any = false;
             let hs = 0;
@@ -221,11 +239,20 @@ function itemsOf(input: any, o: any, lang: string): Item[] {
             }
         }
     }
-    if (steps > 0 && optBool(o, "showTotal", true)) {
-        const last = items[items.length - 1];
-        if (last && last.kind === "sub") {
-            items.pop();
+    let large = 0;
+    for (const r of rows) {
+        for (let m = FIRST_MEASURE - 1; m < r.length && m < FIRST_MEASURE + nm; m++) {
+            const n = cellNum(r[m]);
+            large += n !== null && Math.abs(n) > MAX_ABS ? 1 : 0;
         }
+    }
+    const total = steps > 0 && optBool(o, "showTotal", true) && unread(input, MAX_ROWS) === null;
+    if (total && items[items.length - 1].kind === "sub") {
+        items.pop();
+    }
+    cut(cuts, "Steps grouped as Other: {0}", grouped(items, total ? MAX_STEPS - 1 : MAX_STEPS, lang));
+    cut(cuts, "Values too large to draw: {0}", large);
+    if (total) {
         items.push({ kind: "total", label: word(lang, "Total"), value: run, start: 0, end: run, row: -1, measure: 0, index: -1, hl: null });
     }
     return items;
@@ -311,14 +338,25 @@ function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, 
     return v;
 }
 
+/** The hit of item `i` on primitive `prim`. */
+function hitOf(it: Item, i: number, prim: number): any {
+    const hit: any = { row: it.row, prim, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
+    if (it.other) {
+        hit.other = true;
+    }
+    return hit;
+}
+
 /** Lays out `{rows: [[category, group, subtotal, target, value…]], names, categoryName, formats, options}` in a `w`×`h` visual. */
 export function layoutWaterfall(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
     const lang = langOf(input);
-    const out: Out = { prims: [], hits: [] };
-    const items = itemsOf(input, o, lang);
+    const cuts: Cut[] = [];
+    const out: Out = { prims: [], hits: [], cuts };
+    const items = itemsOf(input, o, lang, cuts);
     if (items.length === 0) {
+        nothing(cuts, false);
         return out;
     }
     const rows = rowsOf(input, MAX_ROWS);
@@ -348,6 +386,8 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     // the Data labels switch: off draws none, on draws the values when the mode is none
     const mode = !shownOr(tl, modeSet !== "none") ? "none" : modeSet === "none" ? "value" : modeSet;
     const horizontal = o.orientation === "horizontal";
+    // a target stands across the total: neither is drawn of a part of the rows
+    hasTarget = hasTarget && unread(input, MAX_ROWS) === null;
     const connectors = optBool(o, "showConnectors", true);
     const back = labelBack(o);
     const lit = highlighted(input);
@@ -442,6 +482,14 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
         const slot = pw / n;
         const bw = slot * barShare;
+        // a value too wide for its slot is written short (`9.9bn`) when its format only groups
+        for (let i = 0; i < n && mode === "value"; i++) {
+            const it = items[i];
+            if (lw(labels[i]) > slot && /^[#,0.]*$/.test(formatAt(input, FIRST_MEASURE + it.measure))) {
+                const short = compact(it.value, null, lang);
+                labels[i] = it.kind === "step" ? signed(it.value, short) : short;
+            }
+        }
         for (let i = 0; i < n; i++) {
             const it = items[i];
             const cx = x0 + slot * (i + 0.5);
@@ -451,7 +499,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             const bh = Math.max(Math.abs(a - b), 1);
             const fill = fillOf(input, k, o, it);
             const sq = it.kind === "step" ? "" : it.value >= 0 ? "b" : "t";
-            const hit = { row: it.row, prim: p.length, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
+            const hit = hitOf(it, i, p.length);
             out.hits.push(hit);
             const mark = outlined(bar(k, cx - bw / 2, y, bw, bh, fill, sq), o, k);
             p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, it, lit));
@@ -467,7 +515,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             }
             const s = labels[i];
             if (s !== "" && lw(s) <= slot) {
-                const at = it.value >= 0 ? valueLabel(p, k, cx, y, s, "n", 4, size) : valueLabel(p, k, cx, y + bh, s, "s", 4, size);
+                const at = it.value >= 0 ? valueLabel(p, k, cx, y, s, "n", 7, size) : valueLabel(p, k, cx, y + bh, s, "s", 7, size);
                 p[at] = dressed(p[at], tl);
                 if (back !== null) {
                     backLabel(p, at, back);
@@ -530,7 +578,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const bw = Math.max(Math.abs(a - b), 1);
         const fill = fillOf(input, k, o, it);
         const sq = it.kind === "step" ? "" : it.value >= 0 ? "l" : "r";
-        const hit = { row: it.row, prim: p.length, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
+        const hit = hitOf(it, i, p.length);
         out.hits.push(hit);
         const mark = outlined(bar(k, x, cy - bh / 2, bw, bh, fill, sq), o, k);
         p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, it, lit));

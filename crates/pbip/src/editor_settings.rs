@@ -5,8 +5,10 @@
 //!
 //! Role: parse json pbip
 
-use crate::create::replace_file;
+use bicraft_env::changes::Changes;
+
 use crate::extras::{check_json, read_text};
+use crate::save::write_all;
 use crate::{Error, Project};
 
 /// The file, relative to the semantic model folder.
@@ -37,16 +39,20 @@ pub fn read_editor_settings(project: &Project) -> Result<Option<String>, Error> 
 
 /// Writes `text` (a JSON object) as the project's `.pbi/editorSettings.json`, UTF-8 without BOM.
 pub fn write_editor_settings(project: &Project, text: &str) -> Result<(), Error> {
+    let mut c = Changes::new();
+    plan_editor_settings(project, text, &mut c)?;
+    write_all(project, c)
+}
+
+pub(crate) fn plan_editor_settings(project: &Project, text: &str, c: &mut Changes) -> Result<(), Error> {
     let dir = project
         .semantic_model
         .as_ref()
         .ok_or_else(|| Error::NoModel(project.root.clone()))?;
     let path = dir.join(EDITOR_SETTINGS);
     check_json(&path, text)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.into(), e))?;
-    }
-    replace_file(&path, text.strip_prefix('\u{feff}').unwrap_or(text))
+    c.write(path, text.strip_prefix('\u{feff}').unwrap_or(text).into());
+    Ok(())
 }
 
 #[cfg(test)]

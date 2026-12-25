@@ -13,13 +13,14 @@
 
 use bicraft_dax::types::{ScalarType, ValueType};
 use bicraft_dax::{ExprKind, Severity, Validation, Validator};
+use bicraft_daxlang::quote_table;
 use bicraft_model::{Measure, SemanticModel, Table};
 use bicraft_report::{FieldRef, Report, Resource};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::edit::{check_name, dax_measure};
-use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
+use crate::params::{allow, change_str, force, opt_bool, opt_str, opt_text, str_param};
 use crate::refs::{ParsedField, SiteKind, find_refs, parse_field, raw_documents_ref};
 use crate::report::parts;
 
@@ -86,10 +87,6 @@ impl ReportMeasure {
     fn id(&self) -> String {
         format!("{}{}", quote_table(&self.entity), dax_measure(&self.name))
     }
-}
-
-fn quote_table(t: &str) -> String {
-    format!("'{}'", t.replace('\'', "''"))
 }
 
 /// The document holding report measures and where it is (`Ok(None)`: the report has none).
@@ -193,6 +190,21 @@ pub(crate) fn report_measures(r: &Report) -> Vec<ReportMeasure> {
         Ok(Some((store, doc))) => measures_of(store, &doc),
         _ => Vec::new(),
     }
+}
+
+/// The first name a model edit gives a measure, or a column of its table, that a measure of the
+/// report has: the report measure would not be read any more.
+pub(crate) fn name_taken(r: &Report, before: &SemanticModel, after: &SemanticModel) -> Option<String> {
+    let measures = report_measures(r);
+    let taken = measures.iter().find(|x| hidden(after, x) && !hidden(before, x))?;
+    Some(taken.name.clone())
+}
+
+/// Whether the model has a measure, or the table of `x` a column, of the name of the report's measure `x`:
+/// it is the one read then.
+pub(crate) fn hidden(m: &SemanticModel, x: &ReportMeasure) -> bool {
+    let column = m.table(&x.entity).is_some_and(|t| t.column(&x.name).is_some());
+    column || m.measure(&x.name).is_some()
 }
 
 /// The binding of a report measure.
@@ -666,10 +678,10 @@ pub(crate) fn report_measure_add(s: &mut Session, p: &Value) -> Result<Value, St
     let name = str_param(p, "name")?;
     check_name("measure", name)?;
     let expression = str_param(p, "expression")?;
-    let format_string = opt_str(p, "format_string")?;
+    let format_string = opt_text(p, "format_string")?;
     let data_type = opt_str(p, "data_type")?.map(check_data_type).transpose()?;
-    let description = opt_str(p, "description")?;
-    let display_folder = opt_str(p, "display_folder")?;
+    let description = opt_text(p, "description")?;
+    let display_folder = opt_text(p, "display_folder")?;
     let hidden = opt_bool(p, "hidden")?;
     let force = force(p)?;
     let (model, r) = parts(s)?;

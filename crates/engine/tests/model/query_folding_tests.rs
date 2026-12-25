@@ -247,3 +247,36 @@ fn diagnose_times_the_steps_and_lists_the_source_requests() {
         assert!(s.execute("query.diagnose", &p).is_err(), "{p}");
     }
 }
+
+/// Start and Stop diagnostics hold the requests a preview sent, as the server saw them, and
+/// recording sends no other: the same preview asks the source the same things without it.
+#[test]
+fn diagnostics_over_a_session_hold_the_requests_each_preview_sends() {
+    let srv = fake::start_shop().unwrap();
+    let mut s = session();
+    let p = json!({"expression": products(&srv.url("/odata/")), "step": "Big", "of": "Products",
+        "allow_connectors": ["odata"], "refresh": true});
+    let plain = run(&mut s, "query.preview", p.clone());
+    let sent = srv.seen().len();
+    run(&mut s, "query.start_diagnostics", json!({}));
+    let same = run(&mut s, "query.preview", p);
+    let v = run(&mut s, "query.stop_diagnostics", json!({}));
+    assert_eq!(same["rows"], plain["rows"]);
+    assert_eq!(srv.seen().len(), 2 * sent);
+    let e = &v["evaluations"][0];
+    assert_eq!(
+        (&e["query"], &e["rows"]),
+        (&json!("Products"), &same["row_count"])
+    );
+    let requests = e["requests"].as_array().unwrap();
+    assert_eq!(e["requests_total"], json!(requests.len()));
+    let read = requests
+        .iter()
+        .find(|r| r["kind"] == "query")
+        .expect("the rows' request");
+    assert_eq!(read["connector"], "odata");
+    assert!(
+        read["text"].as_str().unwrap().contains("/odata/Products?"),
+        "{read}"
+    );
+}

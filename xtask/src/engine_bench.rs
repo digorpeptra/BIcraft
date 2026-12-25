@@ -64,6 +64,8 @@ BIcraft's wall times).
                                               OUT = IN with its DataModel part replaced by an
                                               engine image (AMO ImageSave, desktop.ps1 -ImageOut)
   queries [--variant V]                       list the queries
+  unseen models|gen|run|report|answers ARGS   fourteen other models drawn from a seed, against the
+                                              same kinds of queries on this one (engine_unseen.rs)
 ";
 
 const QUERIES: &str = include_str!("../engine-bench/queries.json");
@@ -100,7 +102,9 @@ pub const YEARS: i64 = 5;
 pub fn cmd(args: &[String]) -> Result<(), String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     // the timed client is optimized code
-    if cfg!(debug_assertions) && matches!(a.first().copied(), Some("bicraft" | "rounds")) {
+    let timed = matches!(a.first().copied(), Some("bicraft" | "rounds"))
+        || matches!(a.as_slice(), ["unseen", "run", ..]);
+    if cfg!(debug_assertions) && timed {
         let mut c = crate::cargo();
         c.args(["run", "--release", "--quiet", "-p", "xtask", "--", "engine-bench"]);
         c.args(args);
@@ -264,6 +268,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("unseen") => crate::engine_unseen::cmd(args.get(1..).unwrap_or(&[])),
         Some("queries") => {
             for q in queries_of(variant_of(&a)?)? {
                 println!("{}  {}", str_of(&q, "id"), str_of(&q, "title"));
@@ -404,7 +409,7 @@ pub(crate) fn plain_dir(out: &Path) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn generate(out: &Path, rows: u64, customers: u64) -> Result<(), String> {
+pub(crate) fn generate(out: &Path, rows: u64, customers: u64) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let out = plain_dir(out)?;
     let t0 = Instant::now();
@@ -807,9 +812,15 @@ pub(crate) struct Mcp {
 impl Mcp {
     /// `aggs`: report-derived aggregations on (else `BICRAFT_AGGREGATIONS=0`).
     pub(crate) fn start(bin: &Path, aggs: bool) -> Result<Self, String> {
+        Self::start_with(bin, aggs, &[])
+    }
+
+    /// [`Mcp::start`] with these environment variables.
+    pub(crate) fn start_with(bin: &Path, aggs: bool, env: &[(&str, String)]) -> Result<Self, String> {
         let mut child = Command::new(bin)
             .arg("mcp")
             .env("BICRAFT_AGGREGATIONS", if aggs { "1" } else { "0" })
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -882,6 +893,11 @@ impl Mcp {
             return Ok((wall, Err(text)));
         }
         Ok((wall, Ok(structured)))
+    }
+
+    /// The server process.
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Peak working set and, on Windows, peak private bytes of the server process, in bytes.

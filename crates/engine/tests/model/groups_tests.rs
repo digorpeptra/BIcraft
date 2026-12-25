@@ -877,3 +877,186 @@ fn group_data_groups_exactly_the_selected_points() {
     );
     assert_eq!(r["bound"], json!(["Series"]), "{r}");
 }
+
+/// The visual `name` of the session's report.
+fn visual_of<'a>(s: &'a Session, name: &str) -> &'a bicraft_report::Visual {
+    s.report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .flat_map(|p| p.visuals.iter())
+        .find(|v| v.name == name)
+        .unwrap()
+}
+
+/// Renaming a group column follows into the `GroupRef` of a chart saved to a file (its query is
+/// stored there): the field, its `queryRef`, and what the visual names by that `queryRef`, as for
+/// a plain column (G75).
+#[test]
+fn a_renamed_group_column_keeps_its_group_ref_and_its_query_ref() {
+    let dir = TempDir::new("bicraft-groups-rename");
+    let mut s = shop();
+    let (page, chart) = product_chart(&mut s);
+    run(
+        &mut s,
+        "visual.group_points",
+        json!({"page": page, "visual": chart, "points": [[{"c": 0, "v": "Bike"}], [{"c": 0, "v": "Car"}]]}),
+    );
+    let mut t = reopened(&mut s, &dir, "Shop.pbip");
+    // a series format, which names the group by its queryRef
+    let v = t.report.as_mut().unwrap().pages[0]
+        .visuals
+        .iter_mut()
+        .find(|v| v.name == chart)
+        .unwrap();
+    v.visual_extra.insert(
+        "objects".into(),
+        json!({"dataPoint": [{"properties": {}, "selector": {"metadata": "Sales.Product (groups)"}}]}),
+    );
+    let drawn = |s: &Session| {
+        let snap = s.snapshot();
+        snap["report"]["pages"][0]["visuals"][0]["data"]["rows"].clone()
+    };
+    let before = drawn(&t);
+    assert!(before.to_string().contains("Bike & Car"), "{before}");
+    run(
+        &mut t,
+        "column.rename",
+        json!({"table": "Sales", "name": "Product (groups)", "new_name": "Kind", "update_report": true}),
+    );
+    let v = visual_of(&t, &chart);
+    let q = bicraft_report::query::effective(v).unwrap();
+    let p = &q["queryState"]["Series"]["projections"][0];
+    assert_eq!(p["field"]["GroupRef"]["Property"], "Kind", "{p}");
+    assert_eq!(p["queryRef"], "Sales.Kind", "{p}");
+    assert_eq!(
+        v.visual_extra["objects"]["dataPoint"][0]["selector"]["metadata"],
+        "Sales.Kind"
+    );
+    assert_eq!(drawn(&t), before);
+    // and read back from the file
+    let u = reopened(&mut t, &dir, "Renamed.pbip");
+    assert_eq!(drawn(&u), before);
+}
+
+/// Group data on a chart that shows the column through a hierarchy level (G75): the group goes in
+/// the empty legend as on a chart of the column, and takes the level's place where there is none.
+#[test]
+fn group_data_shows_the_group_of_a_hierarchy_level() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "hierarchy.add",
+        json!({"table": "Sales", "name": "Range", "levels": ["Product", "Qty"]}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    for (kind, bound) in [
+        ("clusteredColumnChart", json!(["Series"])),
+        ("funnel", json!(["Category"])),
+    ] {
+        let y = json!([{"role": "Y", "field": "[Total]"}]);
+        let chart = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": kind, "x": 0, "y": 0, "width": 400, "height": 300, "fields": y}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(
+            &mut s,
+            "visual.bind_hierarchy",
+            json!({"page": page, "visual": chart, "role": "Category", "hierarchy": "Range", "levels": ["Product"]}),
+        );
+        let c = visual_of(&s, &chart)
+            .fields
+            .iter()
+            .position(|b| b.role == "Category")
+            .unwrap();
+        let r = run(
+            &mut s,
+            "visual.group_points",
+            json!({"page": page, "visual": chart, "points": [[{"c": c, "v": "Bike"}], [{"c": c, "v": "Car"}]]}),
+        );
+        assert_eq!(r["bound"], bound, "{kind}: {r}");
+        let snap = s.snapshot();
+        let v = snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == chart.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(v["data"]["status"], "ok", "{}", v["data"]);
+        assert!(
+            v["data"]["rows"].to_string().contains("Bike & Car"),
+            "{}",
+            v["data"]
+        );
+    }
+}
+
+/// Day and time bins (numbers stored in a date/time column) added to a PBIX opened from disk: a
+/// structural save writes them, and they read back equal, from the stored values (G75).
+#[test]
+fn day_and_time_bins_survive_a_structural_pbix_save() {
+    let dir = TempDir::new("bicraft-groups-time-bins");
+    let mut s = Session::new();
+    let sales = r#"#table(type table [At = datetime, Amount = number], {
+        {#datetime(2024, 1, 5, 8, 10, 20), 1}, {#datetime(2024, 1, 5, 9, 59, 59), 2},
+        {#datetime(2024, 1, 17, 23, 30, 0), 4}, {#datetime(2024, 2, 1, 0, 0, 0), 8},
+        {null, 16}, {#datetime(2025, 3, 9, 12, 0, 1), 32}})"#;
+    run(&mut s, "model.new", json!({"name": "Bins"}));
+    run(&mut s, "table.import", json!({"name": "Sales", "m": sales}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+    );
+    let mut t = reopened(&mut s, &dir, "Bins.pbix");
+    let bins = [
+        ("Days", json!({"unit": "day", "bin_size": 10})),
+        ("Hours", json!({"unit": "hour", "bin_size": 6})),
+        ("Minutes", json!({"unit": "minute", "bin_size": 15})),
+        ("Seconds", json!({"unit": "second", "bin_size": 30})),
+        ("Three", json!({"bin_count": 3})),
+    ];
+    for (name, how) in &bins {
+        let mut p = json!({"table": "Sales", "column": "At", "name": name});
+        for (k, v) in how.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        run(&mut t, "column.group", p);
+    }
+    let before: Vec<_> = bins.iter().map(|(n, _)| totals(&mut t, n)).collect();
+    let saved = t.model.as_ref().unwrap().table("Sales").unwrap().clone();
+    let mut u = reopened(&mut t, &dir, "Saved.pbix");
+    let back = u.model.as_ref().unwrap().table("Sales").unwrap().clone();
+    for ((name, _), was) in bins.iter().zip(&before) {
+        assert!(was.len() > 2, "{name}: {was:?}");
+        assert_eq!(&totals(&mut u, name), was, "{name}");
+        let (a, b) = (saved.column(name).unwrap(), back.column(name).unwrap());
+        assert_eq!(a.expression, b.expression, "{name}");
+        assert_eq!(a.data_type, b.data_type, "{name}");
+        assert_eq!(a.format_string, b.format_string, "{name}");
+        assert_eq!(
+            a.extra["extendedProperties"], b.extra["extendedProperties"],
+            "{name}"
+        );
+        assert_eq!(
+            snapshot_column(&t, name)["group"],
+            snapshot_column(&u, name)["group"],
+            "{name}"
+        );
+    }
+    // the file holds their values: without their expressions, the stored columns answer the same
+    for c in &mut u.model.as_mut().unwrap().tables[0].columns {
+        c.expression = None;
+    }
+    u.revision += 1;
+    for ((name, _), was) in bins.iter().zip(&before) {
+        assert_eq!(&totals(&mut u, name), was, "{name} as stored");
+    }
+}

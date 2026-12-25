@@ -380,14 +380,15 @@ impl Client {
                 base.chars().take(80).collect::<String>()
             )));
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_connect(Some(settings.connect_timeout))
-            .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = bicraft_data::reach::http_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .proxy(None)
+                .timeout_connect(Some(settings.connect_timeout))
+                .user_agent(concat!("bicraft/", env!("CARGO_PKG_VERSION")))
+                .build(),
+        );
         Ok(Self {
             api,
             agent,

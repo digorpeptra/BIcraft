@@ -25,6 +25,7 @@ use bicraft_report::{Page, Report, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::rich::resource_key;
 use crate::theme::{self, Theme};
 
 /// Largest image referenced (bigger ones are left out of the snapshot).
@@ -268,7 +269,7 @@ pub(crate) fn page_fields(
     if color.is_some() || wallpaper_image.is_some() {
         let mut w = Map::new();
         w.insert("color".into(), json!(color));
-        w.insert("transparency".into(), number(transparency.unwrap_or(0.0)));
+        w.insert("transparency".into(), theme::number(transparency.unwrap_or(0.0)));
         match wallpaper_image {
             Some(img) => {
                 w.extend(placed_json(img));
@@ -281,11 +282,14 @@ pub(crate) fn page_fields(
     }
     let bg_transparency = theme::page_background_transparency(p, theme);
     if let Some(t) = bg_transparency {
-        o.insert("background_transparency".into(), number(t));
+        o.insert("background_transparency".into(), theme::number(t));
     }
     if let Some(img) = found.and_then(|f| f.background.as_ref()) {
         let mut b = placed_json(img);
-        b.insert("transparency".into(), number(bg_transparency.unwrap_or(0.0)));
+        b.insert(
+            "transparency".into(),
+            theme::number(bg_transparency.unwrap_or(0.0)),
+        );
         o.insert("background_image".into(), Value::Object(b));
     }
 }
@@ -305,6 +309,7 @@ pub(crate) fn visual_fields(
     v: &Visual,
     images: Option<&ReportImages>,
     theme: Option<&Theme>,
+    today: f64,
 ) {
     // BIcraft's visuals read colours as literals: a colour Desktop saved from the theme's
     // swatches (`ThemeDataColor`) is read as the theme's colour, as Desktop draws it
@@ -325,7 +330,7 @@ pub(crate) fn visual_fields(
     // the BIcraft Spec visual: its spec, drawn by the renderer (docs/formats/spec-visual.md)
     crate::spec_visual::snapshot_fields(o, own);
     // BIcraft's chart pack: its layout's kind and options (docs/formats/chart-pack.md)
-    crate::chart_pack::snapshot_fields(o, own);
+    crate::chart_pack::snapshot_fields(o, own, today);
     // BIcraft's own chart visuals: their kind and options (docs/formats/bicraft-visuals.md)
     crate::bvis::snapshot_fields(o, own);
     // a custom visual: drawn as a labelled placeholder with its own icon and name
@@ -380,19 +385,22 @@ pub(crate) fn visual_fields(
     }
 }
 
-fn number(x: f64) -> Value {
-    if x.is_finite() && x.fract() == 0.0 && x.abs() < 9.0e15 {
-        json!(x as i64)
-    } else if x.is_finite() {
-        json!(x)
-    } else {
-        Value::Null
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // collection
 // ---------------------------------------------------------------------------------------------
+
+/// Which `ResourcePackageItem`s of a report name a file it holds.
+pub(crate) struct Lookup<'a>(Collector<'a>);
+
+impl<'a> Lookup<'a> {
+    pub(crate) fn new(report: &'a Report) -> Self {
+        Self(Collector::new(report))
+    }
+
+    pub(crate) fn has(&self, package: &str, item: &str) -> bool {
+        self.0.find_item(package, item).is_some()
+    }
+}
 
 /// Where an image's bytes come from.
 enum Source<'s> {
@@ -414,19 +422,13 @@ struct Collector<'a> {
     total: usize,
 }
 
-fn norm(path: &str) -> String {
-    path.replace('\\', "/")
-        .trim_start_matches('/')
-        .to_ascii_lowercase()
-}
-
 impl<'a> Collector<'a> {
     fn new(report: &'a Report) -> Self {
         let by_path = report
             .resources
             .iter()
             .enumerate()
-            .map(|(i, r)| (norm(&r.path), i))
+            .map(|(i, r)| (resource_key(&r.path), i))
             .collect();
         let mut items = HashMap::new();
         for pkg in report
@@ -486,8 +488,8 @@ impl<'a> Collector<'a> {
             .get(&(pkg.clone(), item.to_ascii_lowercase()))
             .map_or(item, String::as_str);
         let candidates = [
-            format!("staticresources/{pkg}/{}", norm(path)),
-            format!("staticresources/{pkg}/{}", norm(item)),
+            format!("staticresources/{pkg}/{}", resource_key(path)),
+            format!("staticresources/{pkg}/{}", resource_key(item)),
         ];
         candidates.iter().find_map(|c| self.by_path.get(c).copied())
     }
@@ -530,7 +532,7 @@ impl<'a> Collector<'a> {
                 found
             }
             Source::Data(text) => {
-                let key = (text.len(), fnv64(text.as_bytes()));
+                let key = (text.len(), bicraft_env::files::fnv(text.as_bytes()));
                 if let Some(found) = self.by_data.get(&key) {
                     return found.clone();
                 }
@@ -946,12 +948,6 @@ fn percent_decode(text: &str) -> Vec<u8> {
         i += 1;
     }
     out
-}
-
-fn fnv64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// SHA-256 (FIPS 180-4).

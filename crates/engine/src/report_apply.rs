@@ -1079,17 +1079,18 @@ fn build_visual(
 
     // Type: one of BIcraft's visuals by name or guid is its guid (its package goes in when the
     // plan is applied, as with visual.add)
-    let builtin = vs.visual_type.and_then(crate::builtin_visuals::find);
-    let visual_type = builtin.map(|b| b.guid).or(vs.visual_type);
+    let named = vs.visual_type.map(|t| {
+        crate::visual_type_names::resolve(t, |t| base.is_some_and(|b| b.visual_type.as_deref() == Some(t)))
+    });
+    let named = named.as_deref();
+    let builtin = named.and_then(crate::builtin_visuals::find);
+    let visual_type = builtin.map(|b| b.guid).or(named);
     match (visual_type, base) {
         (None, None) if !vs.group => plan.error(at, "a new visual needs a `type`"),
         (Some(t), _) if v.visual_type.as_deref() != Some(t) => match check_visual_type(t) {
             Ok(()) => {
                 if builtin.is_none() && !KNOWN_VISUAL_TYPES.contains(&t) {
-                    plan.warning(
-                        at,
-                        format!("`{t}` is not a built-in visual type; it must be a custom visual installed in the report"),
-                    );
+                    plan.warning(at, crate::visual_type_names::unknown_type(t));
                 }
                 v.visual_type = Some(t.to_string());
             }
@@ -1115,7 +1116,11 @@ fn build_visual(
         if ok {
             (pos.x, pos.y, pos.width, pos.height) = (r.x, r.y, r.width, r.height);
         } else {
-            plan.error(at, format!("the layout placed it out of range ({r:?})"));
+            plan.error(at, format!(
+                    "the layout gives it no room on the page (x {}, y {}, width {}, height {}): make the page \
+                     larger, or place fewer visuals",
+                    r.x, r.y, r.width, r.height
+                ));
         }
     }
     pos.x = vs.x.unwrap_or(pos.x);

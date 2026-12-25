@@ -12,7 +12,7 @@ exclude.workspace = true
 [dependencies]
 bicraft-locale.workspace = true
 bicraft-env.workspace = true
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 serde_json.workspace = true
 # Result partitions may come gzip-compressed (`Content-Encoding: gzip`); the workspace's flate2
 # (pure-Rust backend) decodes them.

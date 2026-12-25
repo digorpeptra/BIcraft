@@ -66,6 +66,9 @@ fn resolve_at(expr: &Value, aliases: &Aliases, depth: usize) -> Value {
 #[derive(Default)]
 pub(crate) struct FromBuilder {
     entries: Vec<(String, String, Option<String>)>,
+    /// Aliases of the entries kept as they are (a subquery, one with unknown properties), which
+    /// the expressions still name: no entity gets one of them.
+    reserved: Vec<String>,
 }
 
 impl FromBuilder {
@@ -84,13 +87,32 @@ impl FromBuilder {
             .unwrap_or_else(|| "t".to_string());
         let mut name = base.clone();
         let mut n = 1u32;
-        while self.entries.iter().any(|(a, _, _)| *a == name) {
+        while self.reserved.contains(&name) || self.entries.iter().any(|(a, _, _)| *a == name) {
             name = format!("{base}{n}");
             n = n.saturating_add(1);
         }
         self.entries
             .push((name.clone(), entity.to_string(), schema.map(str::to_string)));
         name
+    }
+
+    /// Reserves the aliases `expr` names.
+    fn reserve(&mut self, expr: &Value, depth: usize) {
+        match expr {
+            _ if depth > MAX_DEPTH => {}
+            Value::Object(m) => {
+                if let Some(alias) = m
+                    .get("SourceRef")
+                    .and_then(|s| s.get("Source"))
+                    .and_then(Value::as_str)
+                {
+                    self.reserved.push(alias.to_string());
+                }
+                m.values().for_each(|v| self.reserve(v, depth + 1));
+            }
+            Value::Array(a) => a.iter().for_each(|v| self.reserve(v, depth + 1)),
+            _ => {}
+        }
     }
 
     /// The `From` array.
@@ -414,6 +436,7 @@ pub(crate) fn to_legacy(query: &Value, sv: &mut Object, at: &str, errors: &mut V
         return;
     };
     let mut from = FromBuilder::default();
+    from.reserve(query, 0);
     let mut selects: Vec<Value> = Vec::new();
     let mut select_names: Vec<String> = Vec::new();
     let mut projections = Map::new();
@@ -580,6 +603,7 @@ pub(crate) fn unresolve_kept_selects(sv: &mut Object) {
         let mut list = original;
         let tail = FromBuilder {
             entries: from.entries.get(known..).map(<[_]>::to_vec).unwrap_or_default(),
+            reserved: Vec::new(),
         };
         if let Value::Array(added) = tail.from() {
             list.extend(added);

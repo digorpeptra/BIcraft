@@ -8,8 +8,17 @@
 //! goes through [`run`], [`map`] or [`each`], so the pool can be swapped without touching a
 //! kernel.
 //!
-//! - **Foreground pool**: one worker less than the scan threads (`BICRAFT_SCAN_THREADS`, else the
-//!   available parallelism), since the thread that starts a scan runs one of its tasks itself.
+//! - **Teams**: a loop has a team of workers to itself, one less than the scan threads
+//!   (`BICRAFT_SCAN_THREADS`, else the available parallelism), since the thread that starts a scan
+//!   works too. Two queries at once have a team each, started when first needed, and the system
+//!   shares the processors between them: with one team for all, the tasks of a short query stayed in
+//!   the queue until the long scan in front of them ended. The more loops run, the fewer workers
+//!   the next one takes ([`helpers`]).
+//! - **Tasks by turns**: the threads of a loop take its tasks from a counter, so tasks of unequal
+//!   cost are shared as they end, however many there are.
+//! - **Awake between loops**: a query is a chain of loops with little between them. A worker that
+//!   ends one looks for the next for [`LINGER`] before it parks, and the caller waits for the last
+//!   tasks without parking either: a wake-up costs tens of microseconds on a virtual machine.
 //! - **Background pool**: a thread marked by [`set_background`] (the aggregation build's) runs
 //!   its tasks on a small pool of its own, so a background job never queues work in front of a
 //!   query's.
@@ -20,15 +29,32 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 thread_local! {
     /// Threads of the background pool when this thread's loops go there ([`set_background`]).
     static BACKGROUND: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The team this thread works for: its nested loops go to the same one.
+    static TEAM: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Whether this worker is already awake between two loops ([`linger`]).
+    static LINGERING: Cell<bool> = const { Cell::new(false) };
+    /// The loops this worker is inside of.
+    static LOOPS: Cell<u32> = const { Cell::new(0) };
 }
 
-static FOREGROUND_POOL: OnceLock<Option<rayon_core::ThreadPool>> = OnceLock::new();
+/// Teams of workers for the loops of queries running at once. Past them a loop runs on its own
+/// thread: the processors have more than enough to do.
+const TEAMS: usize = 8;
+/// How long a worker looks for the next loop before it parks, and a caller for its workers' end.
+const LINGER: Duration = Duration::from_micros(80);
+
+static POOLS: [OnceLock<Option<rayon_core::ThreadPool>>; TEAMS] = [const { OnceLock::new() }; TEAMS];
+/// The workers of each team awake between two loops ([`linger`]).
+static AWAKE: [AtomicUsize; TEAMS] = [const { AtomicUsize::new(0) }; TEAMS];
+/// The teams a loop holds now.
+static HELD: [AtomicBool; TEAMS] = [const { AtomicBool::new(false) }; TEAMS];
 static BACKGROUND_POOL: OnceLock<Option<rayon_core::ThreadPool>> = OnceLock::new();
 
 /// Sends the parallel loops started from this thread to the background pool, sized for
@@ -57,30 +83,57 @@ pub(crate) fn process_threads() -> usize {
     })
 }
 
-fn build(name: &'static str, workers: usize, background: Option<usize>) -> Option<rayon_core::ThreadPool> {
+fn build(
+    name: String,
+    workers: usize,
+    background: Option<usize>,
+    team: Option<usize>,
+) -> Option<rayon_core::ThreadPool> {
     rayon_core::ThreadPoolBuilder::new()
         .num_threads(workers.max(1))
         .thread_name(move |i| format!("bicraft-{name}-{i}"))
         // a task that starts a loop of its own (nested) stays in the same pool
-        .start_handler(move |_| BACKGROUND.with(|b| b.set(background)))
+        .start_handler(move |_| {
+            BACKGROUND.with(|b| b.set(background));
+            TEAM.with(|t| t.set(team));
+        })
         .build()
         .ok()
 }
 
-/// The pool this thread's loops run on; `None` when it could not be started.
-fn pool() -> Option<&'static rayon_core::ThreadPool> {
-    match BACKGROUND.with(Cell::get) {
-        Some(n) => BACKGROUND_POOL
-            .get_or_init(|| build("bg", n.saturating_sub(1), Some(n)))
-            .as_ref(),
-        None => FOREGROUND_POOL
-            .get_or_init(|| build("scan", process_threads().saturating_sub(1), None))
-            .as_ref(),
+/// A team held by a loop, given back when it ends.
+struct Hold(usize);
+
+impl Hold {
+    /// A team no loop holds, the first ones first: their workers may still be awake.
+    fn free() -> Option<Hold> {
+        let team = HELD.iter().position(|h| !h.swap(true, Ordering::Acquire))?;
+        TEAM.with(|t| t.set(Some(team)));
+        Some(Hold(team))
     }
 }
 
-/// Runs `task(i)` for every `i` in `0..n`, in parallel: the calling thread runs `task(0)` and
-/// the pool the others. Returns when all are done; `false` when one of them panicked.
+impl Drop for Hold {
+    fn drop(&mut self) {
+        TEAM.with(|t| t.set(None));
+        if let Some(h) = HELD.get(self.0) {
+            h.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// The workers of a loop beside its caller when `loops` run at once, it included, on `threads`
+/// threads: all of them alone, then a share of them, none when each thread has a loop already.
+fn helpers(threads: usize, loops: usize) -> usize {
+    if loops > threads {
+        return 0;
+    }
+    threads.saturating_sub(1).div_ceil(loops.max(1))
+}
+
+/// Runs `task(i)` for every `i` in `0..n`, in parallel: the calling thread runs `task(0)`, then takes
+/// the others by turns with the workers. Returns when all are done; `false` when one of them
+/// panicked.
 pub fn run(n: usize, task: impl Fn(usize) + Sync) -> bool {
     run_dyn(n, &task)
 }
@@ -95,37 +148,151 @@ fn run_dyn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
             failed.store(true, Ordering::Relaxed);
         }
     };
-    let one = &one;
-    if n <= 1 {
+    // (counted work is the calling thread's: one thread is then that one alone, `count.rs`)
+    let alone = cfg!(feature = "count-work") && super::configured_threads() <= 1;
+    if n <= 1 || alone {
         (0..n).for_each(one);
-    } else if let Some(p) = pool() {
-        p.in_place_scope(|sc| fan(sc, 0, n, one));
+        return !failed.load(Ordering::Relaxed);
+    }
+    if let Some(threads) = BACKGROUND.with(Cell::get) {
+        let pool = BACKGROUND_POOL
+            .get_or_init(|| build("bg".into(), threads.saturating_sub(1), Some(threads), None))
+            .as_ref();
+        by_turns(pool, threads.saturating_sub(1).max(1), n, &one);
     } else {
-        std::thread::scope(|sc| {
-            for i in 1..n {
-                if std::thread::Builder::new()
-                    .spawn_scoped(sc, move || one(i))
-                    .is_err()
-                {
-                    one(i);
-                }
+        let nested = TEAM.with(Cell::get);
+        let hold = if nested.is_none() { Hold::free() } else { None };
+        match nested.or(hold.as_ref().map(|h| h.0)) {
+            Some(team) => {
+                let threads = process_threads();
+                let loops = HELD.iter().filter(|h| h.load(Ordering::Relaxed)).count();
+                let workers = threads.saturating_sub(1);
+                let start = || build(format!("scan-{team}"), workers, None, Some(team));
+                let few = helpers(threads, loops);
+                let pool = POOLS.get(team).filter(|_| few > 0);
+                by_turns(pool.and_then(|p| p.get_or_init(start).as_ref()), few, n, &one);
             }
-            one(0);
-        });
+            None => (0..n).for_each(one),
+        }
+        drop(hold);
     }
     !failed.load(Ordering::Relaxed)
 }
 
-/// Runs `one(i)` for `i` in `lo..hi`: hands the upper half to another worker, again and again,
-/// and runs `one(lo)` itself. Each woken worker wakes the next ones, so starting `n` tasks
-/// takes about log2(n) wake-ups in a row instead of `n` (a wake-up costs ~70 µs in a WSL 2 VM).
-fn fan<'s, F: Fn(usize) + Sync>(sc: &rayon_core::Scope<'s>, lo: usize, mut hi: usize, one: &'s F) {
+/// Runs `one(i)` for `i` in `0..n` on the calling thread and `helpers` workers of `pool`, on threads
+/// started for the call when it could not be.
+fn by_turns(pool: Option<&rayon_core::ThreadPool>, helpers: usize, n: usize, one: &(dyn Fn(usize) + Sync)) {
+    let helpers = helpers.min(n.saturating_sub(1));
+    let next = AtomicUsize::new(1);
+    let turns = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                return;
+            }
+            one(i);
+            // (the loops the tasks start hand theirs to this worker too; not while it is inside
+            // one of those, whose caller may hold what another task waits for)
+            if LOOPS.with(Cell::get) == 1 {
+                rayon_core::yield_now();
+            }
+        }
+    };
+    let own = || {
+        one(0);
+        turns();
+    };
+    if helpers == 0 {
+        own();
+    } else if let Some(p) = pool {
+        let left = AtomicUsize::new(helpers);
+        let help = || {
+            let outer = LOOPS.with(|l| l.replace(l.get().saturating_add(1)));
+            turns();
+            LOOPS.with(|l| l.set(outer));
+            if outer == 0 {
+                stay_awake();
+            }
+            left.fetch_sub(1, Ordering::Release);
+        };
+        p.in_place_scope(|sc| {
+            let mut hi = helpers;
+            while hi > 0 {
+                let lo = hi / 2;
+                let help = &help;
+                sc.spawn(move |sc| fan(sc, lo, hi, help));
+                hi = lo;
+            }
+            own();
+            let ended = Instant::now();
+            while left.load(Ordering::Acquire) > 0 && ended.elapsed() < LINGER {
+                std::thread::yield_now();
+            }
+        });
+    } else {
+        std::thread::scope(|sc| {
+            for _ in 0..helpers {
+                // (the threads that start do all the tasks)
+                if std::thread::Builder::new().spawn_scoped(sc, turns).is_err() {
+                    break;
+                }
+            }
+            own();
+        });
+    }
+}
+
+/// Runs `help` once for each of `lo..hi`: hands the upper half to another worker, again and again,
+/// then runs it itself. Each woken worker wakes the next ones, so starting `n` workers takes about
+/// log2(n) wake-ups in a row instead of `n` (a wake-up costs ~70 µs in a WSL 2 VM).
+fn fan<'s, F: Fn() + Sync>(sc: &rayon_core::Scope<'s>, lo: usize, mut hi: usize, help: &'s F) {
     while hi.saturating_sub(lo) > 1 {
         let mid = lo + (hi - lo) / 2;
-        sc.spawn(move |sc| fan(sc, mid, hi, one));
+        sc.spawn(move |sc| fan(sc, mid, hi, help));
         hi = mid;
     }
-    one(lo);
+    help();
+}
+
+/// Keeps this worker of a team awake once its task ends ([`linger`]).
+fn stay_awake() {
+    if TEAM.with(Cell::get).is_some() && !LINGERING.with(Cell::get) {
+        rayon_core::spawn(linger);
+    }
+}
+
+/// Runs the tasks of the loops that come until none has for [`LINGER`].
+fn linger() {
+    // (met by a worker that waits for a nested loop's end, it would hold it up)
+    if LOOPS.with(Cell::get) > 0 || LINGERING.with(|l| l.replace(true)) {
+        return;
+    }
+    let awake = TEAM.with(Cell::get).and_then(|t| AWAKE.get(t));
+    if let Some(a) = awake {
+        a.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut last = Instant::now();
+    while last.elapsed() < LINGER {
+        match rayon_core::yield_now() {
+            Some(rayon_core::Yield::Executed) => last = Instant::now(),
+            _ => std::thread::yield_now(),
+        }
+    }
+    if let Some(a) = awake {
+        a.fetch_sub(1, Ordering::Relaxed);
+    }
+    LINGERING.with(|l| l.set(false));
+}
+
+/// Whether a short loop of `steps` steps of a few nanoseconds is worth sharing: when it is as long as
+/// waking a worker, or the workers are awake.
+fn worth(steps: usize) -> bool {
+    if super::configured_threads() <= 1 {
+        return false;
+    }
+    let team = TEAM.with(Cell::get).unwrap_or(0);
+    let awake = || AWAKE.get(team).is_some_and(|a| a.load(Ordering::Relaxed) > 0);
+    steps >= super::rows_per_thread().saturating_mul(2) || awake()
 }
 
 /// The shortest of a few loops of two empty tasks, in nanoseconds, measured once per process: what
@@ -160,6 +327,210 @@ pub fn map<T: Send>(n: usize, task: impl Fn(usize) -> T + Sync) -> Option<Vec<T>
         return None;
     }
     slots.into_iter().map(|s| s.into_inner().ok().flatten()).collect()
+}
+
+/// Entries of a [`table`] one task makes: some tens of microseconds of work.
+const TABLE_PART: usize = 1 << 14;
+
+/// `f(i)` for every `i` in `0..n`: in parallel when they are many, such as a table over the values
+/// of a column of millions, which takes one thread as long as the scan it is made for takes them
+/// all.
+pub fn table<T: Copy + Default + Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    filled(n, |from, part| {
+        for (o, i) in part.iter_mut().zip(from..) {
+            *o = f(i);
+        }
+    })
+}
+
+/// [`table`], a part at a time: `fill(from, part)` writes the entries `from..` into `part`.
+pub fn filled<T: Copy + Default + Send>(n: usize, fill: impl Fn(usize, &mut [T]) + Sync) -> Vec<T> {
+    filled_and(n, 0, fill)
+}
+
+/// [`filled`], with room for `more` entries after them: one more would double a list of millions.
+pub fn filled_and<T: Copy + Default + Send>(
+    n: usize,
+    more: usize,
+    fill: impl Fn(usize, &mut [T]) + Sync,
+) -> Vec<T> {
+    let mut out = vec![T::default(); n.saturating_add(more)];
+    out.truncate(n);
+    if n >= 2 * TABLE_PART && worth(n) {
+        let parts: Vec<Mutex<&mut [T]>> = out.chunks_mut(TABLE_PART).map(Mutex::new).collect();
+        let done = map(parts.len(), |p| {
+            let mut part = parts.get(p)?.lock().ok()?;
+            fill(p.saturating_mul(TABLE_PART), &mut part);
+            Some(())
+        });
+        drop(parts);
+        if done.is_some_and(|d| d.iter().all(Option::is_some)) {
+            return out;
+        }
+    }
+    for (p, part) in out.chunks_mut(TABLE_PART).enumerate() {
+        fill(p.saturating_mul(TABLE_PART), part);
+    }
+    out
+}
+
+/// Slots folded one after the other below which it takes less than waking a worker.
+const FOLDED: usize = 1 << 15;
+/// Slots of a part of [`parts`].
+const PART: usize = 1 << 12;
+
+/// `f(from, part)` over the parts of `v`, each of the slots `from..`: in parallel when `times`
+/// passes over them make it long enough. `None`: a task failed.
+pub fn parts<T: Send>(v: &mut [T], times: usize, f: impl Fn(usize, &mut [T]) + Sync) -> Option<()> {
+    let steps = v.len().saturating_mul(times);
+    if steps < FOLDED || v.len() <= PART || !worth(steps) {
+        for (i, part) in v.chunks_mut(PART).enumerate() {
+            f(i.saturating_mul(PART), part);
+        }
+        return Some(());
+    }
+    each(v.chunks_mut(PART).collect(), |i, part| {
+        f(i.saturating_mul(PART), part)
+    })
+    .then_some(())
+}
+
+/// [`parts`] of two vectors at once, cut alike.
+pub(crate) fn parts_of_two<A: Send, B: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    times: usize,
+    f: impl Fn(usize, (&mut [A], &mut [B])) + Sync,
+) -> Option<()> {
+    let mut both: Vec<_> = a.chunks_mut(PART).zip(b.chunks_mut(PART)).collect();
+    let steps = both.len().saturating_mul(PART).saturating_mul(times);
+    if steps < FOLDED || both.len() <= 1 || !worth(steps) {
+        for (i, two) in both.drain(..).enumerate() {
+            f(i.saturating_mul(PART), two);
+        }
+        return Some(());
+    }
+    each(both, |i, two| f(i.saturating_mul(PART), two)).then_some(())
+}
+
+/// Elements joined below which one thread does it.
+const JOINED: usize = 1 << 15;
+
+/// The elements of `parts` one part after the other, copied on the pool when they are many: the pages
+/// of the new vector, touched for the first time, cost more than the copy.
+pub fn concat<T: Copy + Default + Send + Sync>(parts: &[impl AsRef<[T]> + Sync]) -> Vec<T> {
+    let n: usize = parts.iter().map(|p| p.as_ref().len()).sum();
+    let serial = || {
+        let mut out = Vec::with_capacity(n);
+        parts.iter().for_each(|p| out.extend_from_slice(p.as_ref()));
+        out
+    };
+    if n < JOINED || !worth(n) {
+        return serial();
+    }
+    let mut out = vec![T::default(); n];
+    let mut rest = out.as_mut_slice();
+    let mut pieces = Vec::new();
+    for p in parts {
+        for from in p.as_ref().chunks(JOINED / 2) {
+            let (to, after) = std::mem::take(&mut rest).split_at_mut(from.len());
+            pieces.push((to, from));
+            rest = after;
+        }
+    }
+    match each(pieces, |_, (to, from)| to.copy_from_slice(from)) {
+        true => out,
+        // a failed worker (never a partial answer)
+        false => serial(),
+    }
+}
+
+/// [`concat`] of lists that are given: one alone is given back, not copied.
+pub fn joined<T: Copy + Default + Send + Sync>(mut parts: Vec<Vec<T>>) -> Vec<T> {
+    match parts.len() {
+        1 => parts.pop().unwrap_or_default(),
+        _ => concat(&parts),
+    }
+}
+
+/// Rows of a part of [`fill_rows`].
+const ROWS: usize = 1 << 12;
+
+/// Fills the rows of `width` elements that make `out`, `f(i, row)` the `i`-th: in parallel when they
+/// are many.
+pub fn fill_rows<T: Send>(out: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let width = width.max(1);
+    let rows = |part: usize, out: &mut [T]| {
+        for (i, row) in (part.saturating_mul(ROWS)..).zip(out.chunks_mut(width)) {
+            f(i, row);
+        }
+    };
+    let part = width.saturating_mul(ROWS);
+    if out.len() < part.saturating_mul(2) || !worth(out.len()) {
+        rows(0, out);
+        return;
+    }
+    if !each(out.chunks_mut(part).collect(), rows) {
+        // a failed worker: every row again on this thread (never a partial answer)
+        rows(0, out);
+    }
+}
+
+/// Elements sorted by one task.
+const SORTED: usize = 1 << 14;
+
+/// `v` in ascending order, as `sort_unstable` gives it: on the pool when it is long. The elements
+/// are cut by sampled ones into ranges that follow one another, each sorted by one task (a sample
+/// sort).
+pub fn sort<T: Copy + Ord + Send + Sync>(v: &mut Vec<T>) {
+    let threads = super::configured_threads();
+    if v.len() < 2 * SORTED || threads <= 1 {
+        v.sort_unstable();
+        return;
+    }
+    let ranges = v.len().div_ceil(SORTED).min(threads.saturating_mul(8)).min(256);
+    let mut sample: Vec<T> = v
+        .iter()
+        .step_by((v.len() / (ranges * 16)).max(1))
+        .copied()
+        .collect();
+    sample.sort_unstable();
+    let step = sample.len().div_ceil(ranges).max(1);
+    let cuts: Vec<T> = sample.into_iter().skip(step).step_by(step).collect();
+    let share = v.len().div_ceil(threads.saturating_mul(4)).max(1);
+    let shares: Vec<&[T]> = v.chunks(share).collect();
+    let dealt = map(shares.len(), |i| {
+        let mut out: Vec<Vec<T>> = vec![Vec::new(); cuts.len().saturating_add(1)];
+        for x in shares.get(i).copied().unwrap_or(&[]) {
+            if let Some(o) = out.get_mut(cuts.partition_point(|c| c <= x)) {
+                o.push(*x);
+            }
+        }
+        out
+    });
+    let done = dealt.and_then(|dealt| {
+        let of = |r: usize| dealt.iter().filter_map(move |d| d.get(r));
+        let mut out = v.clone();
+        let mut rest = out.as_mut_slice();
+        let mut places = Vec::with_capacity(cuts.len().saturating_add(1));
+        for r in 0..=cuts.len() {
+            let n = of(r).map(Vec::len).sum();
+            let (place, after) = std::mem::take(&mut rest).split_at_mut_checked(n)?;
+            places.push(place);
+            rest = after;
+        }
+        each(places, |r, place| {
+            for (o, x) in place.iter_mut().zip(of(r).flatten()) {
+                *o = *x;
+            }
+            place.sort_unstable();
+        })
+        .then_some(out)
+    });
+    match done {
+        Some(out) => *v = out,
+        None => v.sort_unstable(),
+    }
 }
 
 /// `task(i, item)` for every item of `items`, each moved to its task, in parallel ([`run`]);

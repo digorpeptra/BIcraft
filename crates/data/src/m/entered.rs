@@ -16,7 +16,12 @@
 //! ones these shapes use ([`is_entered`]). The query is evaluated and its values written back as
 //! texts in the culture, so a value reads the same after an edit.
 
+use std::borrow::Cow;
+
+use super::convert::{self, CultureInfo};
 use super::lexer::{Tok, tokenize};
+use super::value::{Facet, Kind, MType, Value};
+use crate::textforms::{self, Inference};
 use crate::value::{self as cv, Culture};
 use crate::{CellValue, DataType, DateKind, Error, Limits, SourceOptions, TableData};
 
@@ -38,6 +43,8 @@ pub enum EnteredType {
     Number,
     /// Fixed decimal number (`Currency.Type`).
     Fixed,
+    /// Percentage (`Percentage.Type`): a decimal number shown as a percentage.
+    Percent,
     Date,
     /// Date/time (`type datetime`).
     DateTime,
@@ -46,23 +53,26 @@ pub enum EnteredType {
 }
 
 impl EnteredType {
-    pub const ALL: [EnteredType; 7] = [
+    pub const ALL: [EnteredType; 8] = [
         EnteredType::Text,
         EnteredType::Whole,
         EnteredType::Number,
         EnteredType::Fixed,
+        EnteredType::Percent,
         EnteredType::Date,
         EnteredType::DateTime,
         EnteredType::Logical,
     ];
 
-    /// The name in commands (`text`, `whole`, `number`, `fixed`, `date`, `datetime`, `logical`).
+    /// The name in commands (`text`, `whole`, `number`, `fixed`, `percentage`, `date`, `datetime`,
+    /// `logical`).
     pub fn name(self) -> &'static str {
         match self {
             EnteredType::Text => "text",
             EnteredType::Whole => "whole",
             EnteredType::Number => "number",
             EnteredType::Fixed => "fixed",
+            EnteredType::Percent => "percentage",
             EnteredType::Date => "date",
             EnteredType::DateTime => "datetime",
             EnteredType::Logical => "logical",
@@ -77,6 +87,7 @@ impl EnteredType {
             "whole" | "int64" | "integer" | "int" => EnteredType::Whole,
             "number" | "double" => EnteredType::Number,
             "fixed" | "decimal" | "currency" => EnteredType::Fixed,
+            "percentage" | "percent" => EnteredType::Percent,
             "date" => EnteredType::Date,
             "datetime" => EnteredType::DateTime,
             "logical" | "boolean" | "bool" => EnteredType::Logical,
@@ -91,10 +102,16 @@ impl EnteredType {
             EnteredType::Whole => "Int64.Type",
             EnteredType::Number => "type number",
             EnteredType::Fixed => "Currency.Type",
+            EnteredType::Percent => "Percentage.Type",
             EnteredType::Date => "type date",
             EnteredType::DateTime => "type datetime",
             EnteredType::Logical => "type logical",
         }
+    }
+
+    /// Whether its values are numbers.
+    pub fn is_number(self) -> bool {
+        matches!(self, Self::Whole | Self::Number | Self::Fixed | Self::Percent)
     }
 
     /// The model's data type of the column.
@@ -102,7 +119,7 @@ impl EnteredType {
         match self {
             EnteredType::Text => DataType::String,
             EnteredType::Whole => DataType::Int64,
-            EnteredType::Number => DataType::Double,
+            EnteredType::Number | EnteredType::Percent => DataType::Double,
             EnteredType::Fixed => DataType::Decimal,
             EnteredType::Date | EnteredType::DateTime => DataType::DateTime,
             EnteredType::Logical => DataType::Boolean,
@@ -114,6 +131,7 @@ impl EnteredType {
         Some(match data_type {
             DataType::String => EnteredType::Text,
             DataType::Int64 => EnteredType::Whole,
+            DataType::Double if date_kind == Some(DateKind::Percentage) => EnteredType::Percent,
             DataType::Double => EnteredType::Number,
             DataType::Decimal => EnteredType::Fixed,
             DataType::Boolean => EnteredType::Logical,
@@ -155,9 +173,10 @@ pub struct Entered {
     pub m: String,
 }
 
-/// The type Power Query detects for a column of texts: whole number, decimal number,
-/// true/false, date, date/time, else text (empty texts are skipped; a column of empty texts is
-/// text). Looks at the first [`DETECT_ROWS`] texts.
+/// The type a column of texts is given: whole number, decimal number, fixed decimal number (with
+/// the culture's currency symbol), date, date/time, true/false, else text (empty texts are skipped; a
+/// column of empty texts is text). Numbers may have groups, a per cent sign or brackets
+/// (`textforms`). Looks at the first [`DETECT_ROWS`] texts.
 pub fn infer_texts<'a>(texts: impl IntoIterator<Item = &'a str>, culture: Culture) -> EnteredType {
     let texts: Vec<&str> = texts
         .into_iter()
@@ -165,51 +184,165 @@ pub fn infer_texts<'a>(texts: impl IntoIterator<Item = &'a str>, culture: Cultur
         .filter(|t| !t.is_empty())
         .take(DETECT_ROWS)
         .collect();
-    if texts.is_empty() {
-        return EnteredType::Text;
+    let mut inference = Inference::new();
+    for t in &texts {
+        if !inference.add(t, culture) {
+            break;
+        }
     }
-    let all = |to: DataType| texts.iter().all(|t| cv::parse_text_as(t, to, culture).is_ok());
-    if texts.iter().all(|t| cv::parse_int(t).is_some()) {
-        return EnteredType::Whole;
+    match inference.result() {
+        DataType::Int64 => EnteredType::Whole,
+        DataType::Double if inference.is_percent() => EnteredType::Percent,
+        DataType::Double => EnteredType::Number,
+        DataType::Decimal => EnteredType::Fixed,
+        DataType::Boolean => EnteredType::Logical,
+        DataType::DateTime => {
+            let whole = texts.iter().all(|t| {
+                matches!(textforms::read(t, DataType::DateTime, culture), Ok(CellValue::DateTime(x)) if x.fract() == 0.0)
+            });
+            if whole {
+                EnteredType::Date
+            } else {
+                EnteredType::DateTime
+            }
+        }
+        _ => EnteredType::Text,
     }
-    let sep = culture.decimal_separator;
-    if texts.iter().all(|t| cv::parse_double(t, sep).is_some()) {
-        return EnteredType::Number;
-    }
-    if texts.iter().all(|t| cv::parse_bool(t).is_some()) {
-        return EnteredType::Logical;
-    }
-    if all(DataType::DateTime) {
-        let whole = texts.iter().all(|t| {
-            matches!(cv::parse_text_as(t, DataType::DateTime, culture), Ok(CellValue::DateTime(x)) if x.fract() == 0.0)
-        });
-        return if whole {
-            EnteredType::Date
-        } else {
-            EnteredType::DateTime
-        };
-    }
-    EnteredType::Text
 }
 
-/// The type Power Query detects for a loaded column: a text column by [`infer_texts`], a number
-/// column whole numbers or decimals, a date/time column dates when every value is a whole day.
+/// The value `Table.TransformColumnTypes` gives `text` in a column of type `ty`; `None`: an error.
+pub(super) fn converted(text: &str, ty: EnteredType, culture: &CultureInfo) -> Option<CellValue> {
+    let t = match ty {
+        EnteredType::Text => return Some(CellValue::Text(text.to_string())),
+        EnteredType::Whole => MType::facet(Kind::Number, Facet::Int64),
+        EnteredType::Number => MType::prim(Kind::Number),
+        EnteredType::Fixed => MType::facet(Kind::Number, Facet::Currency),
+        EnteredType::Percent => MType::facet(Kind::Number, Facet::Percentage),
+        EnteredType::Date => MType::prim(Kind::Date),
+        EnteredType::DateTime => MType::prim(Kind::DateTime),
+        EnteredType::Logical => MType::prim(Kind::Logical),
+    };
+    Some(match convert::text_to(text, &t, culture)?.ok()?? {
+        Value::Number(n) => CellValue::Real(n.f()),
+        Value::Logical(b) => CellValue::Bool(b),
+        Value::Date(d) => CellValue::DateTime(d as f64),
+        Value::DateTime(ticks) => CellValue::DateTime(convert::ticks_to_days(ticks)),
+        _ => return None,
+    })
+}
+
+/// Whether `Table.TransformColumnTypes` reads each of `texts` as [`infer_texts`] did. It does not
+/// read every form a file has: a plain space between thousands in fr-FR is an error.
+fn converts(texts: &[&str], ty: EnteredType, name: &str, culture: Culture) -> bool {
+    converts_cleaned(texts, &[], ty, name, culture)
+}
+
+/// [`converts`], the characters `chars` of the texts replaced before the step.
+fn converts_cleaned(texts: &[&str], chars: &[char], ty: EnteredType, name: &str, culture: Culture) -> bool {
+    let info = CultureInfo::from_name(name);
+    texts.iter().filter(|t| !t.trim().is_empty()).all(|t| {
+        let ours = textforms::read(t, ty.data_type(), culture).ok();
+        match (converted(&cleaned(t, chars), ty, &info), ours) {
+            (Some(CellValue::Real(a)), Some(CellValue::Real(b))) => a == b,
+            (Some(CellValue::Real(a)), Some(CellValue::Int(b))) => a == b as f64,
+            (Some(CellValue::Real(a)), Some(CellValue::Decimal(b))) => cv::decimal_from_f64(a) == Some(b),
+            (Some(CellValue::DateTime(a)), Some(CellValue::DateTime(b))) => {
+                cv::split_ole(a) == cv::split_ole(b)
+            }
+            (a, b) => a == b,
+        }
+    })
+}
+
+/// The type of a column of texts that a type step of the culture `name` reads; text when it would read
+/// one of the first otherwise.
+pub(super) fn infer_text_column(texts: &[&str], name: &str) -> EnteredType {
+    let texts = texts.get(..texts.len().min(DETECT_ROWS)).unwrap_or(texts);
+    let culture = Culture::from_name(name);
+    let ty = infer_texts(texts.iter().copied(), culture);
+    if converts(texts, ty, name, culture) {
+        ty
+    } else {
+        EnteredType::Text
+    }
+}
+
+/// The characters some files put in their numbers and the type step of a culture does not read: a space
+/// between thousands where the culture has another one, an apostrophe, U+2212 for the minus sign.
+const REPLACED: [char; 7] = [' ', '\u{a0}', '\u{2009}', '\u{202f}', '\'', '’', '\u{2212}'];
+
+/// What replaces one of [`REPLACED`].
+pub(super) fn replacement(c: char) -> &'static str {
+    if c == '\u{2212}' { "-" } else { "" }
+}
+
+/// `text` with the characters `chars` replaced ([`replacement`]).
+pub(super) fn cleaned<'a>(text: &'a str, chars: &[char]) -> Cow<'a, str> {
+    if !text.contains(chars) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if chars.contains(&c) {
+            out.push_str(replacement(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The type of a column of numbers whose texts the type step of the culture `name` reads only once some
+/// characters are replaced, and these characters: each text then has the value the file means.
+pub(super) fn infer_cleaned(texts: &[&str], name: &str) -> Option<(EnteredType, Vec<char>)> {
+    let used = |c: &char| texts.iter().any(|t| t.trim().contains(*c));
+    let mut chars: Vec<char> = REPLACED.into_iter().filter(used).collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let culture = Culture::from_name(name);
+    let ty = infer_texts(texts.iter().copied(), culture);
+    if !ty.is_number() {
+        return None;
+    }
+    let reads = |chars: &[char]| converts_cleaned(texts, chars, ty, name, culture);
+    if !reads(&chars) {
+        return None;
+    }
+    // only those that have to be
+    for c in chars.clone() {
+        let others: Vec<char> = chars.iter().copied().filter(|x| *x != c).collect();
+        if reads(&others) {
+            chars = others;
+        }
+    }
+    Some((ty, chars))
+}
+
+/// The type detected for a loaded column, whose texts a `Table.TransformColumnTypes` step of the
+/// culture `name` then reads: a text column by [`infer_texts`], text when that step would not read it
+/// so; a number column whole numbers or decimals, a date/time column dates when every value is a
+/// whole day.
 pub fn infer_column(
     data_type: DataType,
     date_kind: Option<DateKind>,
     values: &[CellValue],
-    culture: Culture,
+    name: &str,
 ) -> Option<EnteredType> {
     let head = values.get(..values.len().min(DETECT_ROWS)).unwrap_or(values);
     match data_type {
-        DataType::String => Some(infer_texts(
-            head.iter().filter_map(|v| match v {
-                CellValue::Text(t) => Some(t.as_str()),
-                _ => None,
-            }),
-            culture,
-        )),
+        DataType::String => {
+            let texts: Vec<&str> = head
+                .iter()
+                .filter_map(|v| match v {
+                    CellValue::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            Some(infer_text_column(&texts, name))
+        }
         DataType::Int64 => Some(EnteredType::Whole),
+        DataType::Double if date_kind == Some(DateKind::Percentage) => Some(EnteredType::Percent),
         DataType::Double => Some(
             if head
                 .iter()
@@ -257,7 +390,7 @@ fn typed(cell: &Cell, ty: EnteredType, culture: Culture) -> Result<CellValue, St
     let v = match cell {
         Cell::Null => return Ok(CellValue::Null),
         Cell::Text(t) if ty == EnteredType::Text => return Ok(CellValue::Text(t.clone())),
-        Cell::Text(t) => cv::parse_text_as(t, to, culture)?,
+        Cell::Text(t) => textforms::read(t, to, culture)?,
         Cell::Number(x) if !x.is_finite() => return Err(format!("{x} is not a number a cell can hold")),
         Cell::Number(x) => match ty {
             EnteredType::Text => {
@@ -267,7 +400,7 @@ fn typed(cell: &Cell, ty: EnteredType, culture: Culture) -> Result<CellValue, St
                 Some(n) => CellValue::Int(n),
                 None => return Err(format!("{x} is not a whole number")),
             },
-            EnteredType::Number => CellValue::Real(*x),
+            EnteredType::Number | EnteredType::Percent => CellValue::Real(*x),
             EnteredType::Fixed => match cv::decimal_from_f64(*x) {
                 Some(n) => CellValue::Decimal(n),
                 None => return Err(format!("{x} is out of the fixed decimal range")),
@@ -305,7 +438,8 @@ fn json_text(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// M text literal body (`"` doubled, control characters escaped).
+/// M text literal (`"` doubled, control characters escaped). Every `#` is escaped here,
+/// where [`super::sources::text_literal`] escapes only a `#(`: both read back the same.
 fn m_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -499,7 +633,7 @@ pub fn write(columns: &[(String, EnteredType)], texts: &[Vec<Option<String>>]) -
         json.push(']');
     }
     json.push(']');
-    let packed = miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 9);
+    let packed = miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 6);
     let b64 = super::lib::misc::base64_encode(&packed);
     let fields: Vec<String> = columns
         .iter()

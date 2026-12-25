@@ -1,0 +1,106 @@
+[package]
+name = "bicraft-engine-tests"
+description = "The integration tests of bicraft-engine, a package of their own so that they build unoptimised"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+# The files are in `crates/engine/tests/`. A profile sets one optimisation level for a whole package:
+# in `bicraft-engine`, which the tests need optimised, the code of the tests themselves was too, for
+# three times the processor time (docs/ci.md, "The engine's tests, a package of their own").
+# Every binary links the whole engine again (130 MB each), so the small files of `tests/` are
+# modules of the binaries below (docs/ci.md, "Where engine tests go"). A file no binary holds fails
+# `every_test_file_is_in_a_binary` (tests/commands/binaries_tests.rs).
+autotests = false
+
+[[test]]
+name = "commands"
+path = "../engine/tests/commands/main.rs"
+[[test]]
+name = "files"
+path = "../engine/tests/files/main.rs"
+[[test]]
+name = "fuzz_smoke"
+path = "../engine/tests/fuzz_smoke.rs"
+[[test]]
+name = "hostile_params"
+path = "../engine/tests/hostile_params.rs"
+[[test]]
+name = "model"
+path = "../engine/tests/model/main.rs"
+[[test]]
+name = "report"
+path = "../engine/tests/report/main.rs"
+[[test]]
+name = "work_counts"
+path = "../engine/tests/work_counts/main.rs"
+
+[dev-dependencies]
+# The bytes a question allocates (tests/work_counts/): MIT/Apache-2.0, no dependency of its own. A
+# binary has its allocator only when it names the crate.
+allocation-counter = "0.8"
+bicraft-abf.workspace = true
+bicraft-amazons3 = { workspace = true, features = ["fake-server"] }
+bicraft-athena = { workspace = true, features = ["fake-server"] }
+bicraft-auth = { workspace = true, features = ["fake-provider"] }
+bicraft-azstorage = { workspace = true, features = ["fake-server"] }
+bicraft-bigquery = { workspace = true, features = ["fake-server"] }
+bicraft-clickhouse = { workspace = true, features = ["fake-server"] }
+bicraft-cosmosdb = { workspace = true, features = ["fake-server"] }
+bicraft-data.workspace = true
+bicraft-dax.workspace = true
+bicraft-db2 = { workspace = true, features = ["fake-server"] }
+bicraft-deltasharing = { workspace = true, features = ["fake-server"] }
+bicraft-diff.workspace = true
+bicraft-engine.workspace = true
+bicraft-env.workspace = true
+bicraft-exasol = { workspace = true, features = ["fake-server"] }
+bicraft-fhir = { workspace = true, features = ["fake-server"] }
+bicraft-hana = { workspace = true, features = ["fake-server"] }
+bicraft-hive = { workspace = true, features = ["fake-server"] }
+bicraft-kusto = { workspace = true, features = ["fake-server"] }
+bicraft-layout.workspace = true
+bicraft-ldap = { workspace = true, features = ["fake-server"] }
+bicraft-locale.workspace = true
+bicraft-metadata.workspace = true
+bicraft-mlang.workspace = true
+bicraft-model = { workspace = true, features = ["count-lookups"] }
+bicraft-mysql = { workspace = true, features = ["fake-server"] }
+bicraft-opc.workspace = true
+bicraft-opensearch = { workspace = true, features = ["fake-server"] }
+bicraft-oracle = { workspace = true, features = ["fake-server"] }
+bicraft-parquet.workspace = true
+bicraft-pbip.workspace = true
+bicraft-pbir.workspace = true
+bicraft-pbix.workspace = true
+bicraft-pbixwriter.workspace = true
+bicraft-postgres = { workspace = true, features = ["fake-server"] }
+bicraft-render.workspace = true
+bicraft-report.workspace = true
+bicraft-resourcegraph = { workspace = true, features = ["fake-server"] }
+bicraft-salesforce = { workspace = true, features = ["fake-server"] }
+# what its scans read, counted (tests/work_counts/)
+bicraft-scan = { workspace = true, features = ["count-work"] }
+bicraft-sqlite.workspace = true
+bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
+bicraft-templates.workspace = true
+bicraft-tmdl.workspace = true
+bicraft-tmsl.workspace = true
+bicraft-trino = { workspace = true, features = ["fake-server"] }
+bicraft-versions.workspace = true
+bicraft-vertipaq.workspace = true
+bicraft-visuals.workspace = true
+bicraft-webdata = { workspace = true, features = ["fake-server"] }
+bicraft-xmla = { workspace = true, features = ["fake-server"] }
+bicraft-xpress9.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+flate2.workspace = true
+jiff.workspace = true
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+aws-lc-rs.workspace = true
+
+[lints]
+workspace = true

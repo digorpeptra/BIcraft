@@ -29,7 +29,7 @@ use super::super::super::{State, operand_field, plan};
 use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
 use super::{
     Agg, Func, Grouped, MAX_READ_WHOLE, SLOW_JOINS, answer, cell, data_column, dax_ref, dim_col, dim_key,
-    grouped, joins, others, runs_on, slim,
+    grouped, joins, others, runs_on, shows_all, slim,
 };
 use crate::Session;
 
@@ -199,15 +199,7 @@ fn single_groups(
     pushed: &[(&Table, Vec<Pushed>)],
     exact: bool,
 ) -> Option<Vec<String>> {
-    let query = v.visual_extra.get("query");
-    if g.passes != 1
-        || !g.strict
-        || !g.guards.is_empty()
-        || g.dims.iter().any(|d| d.apart)
-        || v.fields
-            .iter()
-            .any(|b| bicraft_report::query::show_all(query, &b.role))
-    {
+    if g.passes != 1 || !g.strict || !g.guards.is_empty() || g.dims.iter().any(|d| d.apart) || shows_all(v) {
         return None;
     }
     let source = |c: &Column| c.source_column.clone().unwrap_or_else(|| c.name.clone());
@@ -268,12 +260,23 @@ fn single_groups(
     Some(out)
 }
 
+/// Whether `c` holds where every value it reads is blank.
+fn holds_blank(model: &SemanticModel, c: &Cond) -> bool {
+    let lang = TextOrder::for_culture(model.culture.as_deref());
+    CCond::compile(c, &|_| Some(0), &|_| None, lang).is_none_or(|cc| cc.holds(&[V::Blank]))
+}
+
+/// Whether the conditions `values` (on measures and aggregations) keep a row that has no value: one
+/// the rows give and no group does.
+pub(super) fn blank_passes(model: &SemanticModel, values: &[Cond]) -> bool {
+    !values.is_empty() && values.iter().all(|c| holds_blank(model, c))
+}
+
 /// The M conditions on the groups of `g` that drop only groups the conditions `values` (on
 /// measures and aggregations) drop: the bounds of each comparison of one aggregate with a number,
 /// one unit wide where the value the model stores may be rounded. A comparison a blank passes is
 /// not sent.
 fn conditions(model: &SemanticModel, g: &Grouped<'_>, values: &[Cond]) -> Vec<String> {
-    let lang = TextOrder::for_culture(model.culture.as_deref());
     let mut found: Vec<&Cond> = Vec::new();
     for c in values {
         conjuncts(c, &mut found);
@@ -289,8 +292,7 @@ fn conditions(model: &SemanticModel, g: &Grouped<'_>, values: &[Cond]) -> Vec<St
             continue;
         };
         let Some(a) = value_of(g, left) else { continue };
-        let blank = CCond::compile(c, &|_| Some(0), &|_| None, lang).is_none_or(|cc| cc.holds(&[V::Blank]));
-        if blank || !x.is_finite() || x.abs() >= MAX_EXACT {
+        if holds_blank(model, c) || !x.is_finite() || x.abs() >= MAX_EXACT {
             continue;
         }
         let wide = if matches!(a.func, Func::Count | Func::Rows) {

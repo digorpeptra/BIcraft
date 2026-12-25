@@ -3,14 +3,10 @@
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
+#[path = "../../../testsupport/viewer_page.rs"]
+mod viewer_page;
 
-const PAGE: &str = include_str!("../src/page.html");
-
-fn script() -> &'static str {
-    let start = PAGE.find("<script>").expect("inline script") + "<script>".len();
-    let end = PAGE.rfind("</script>").expect("script end");
-    &PAGE[start..end]
-}
+use viewer_page::{PAGE, draw_with_node, script};
 
 #[test]
 fn no_html_injection_sinks() {
@@ -177,7 +173,7 @@ fn renders_subtitle_fonts_dividers_and_slicer_search() {
     // from a fixed list and its width clamped
     assert!(js.contains("function fontOf(o, title) {"));
     assert!(js.contains("font: fontOf(sub, false)"));
-    assert!(js.contains("divider: { show: dv.show === true, color: hexColor(dv.color, ctx.grid), width: clamp(num(dv.width, 1), 1, 12)"));
+    assert!(js.contains("divider: { show: dv.show === true, color: hexColor(dv.color, ctx.fluent2 ? FLUENT2_DIVIDER : ctx.grid), width: clamp(num(dv.width, 1), 1, 12)"));
     assert!(js.contains("['dashed', 'dotted'].includes(str(dv.style).toLowerCase())"));
     // a text slicer shows its typed text (a text node, clipped)
     assert!(js.contains("search: Array.from(str(sl.search)).slice(0, 200).join('')"));
@@ -201,8 +197,11 @@ fn slicers_and_buttons_follow_the_renderer() {
     // crates/render/src/slicers.rs and bodies.rs, drawn by hand at the renderer's positions
     let js = script();
     let body = function(js, "slicerBody");
+    assert!(function(js, "slMode").contains(
+        "isObj(st.range) || (numeric && vals.length > 1 && hh >= 60) ? 'between' : hh < 50 ? 'dropdown' : 'list'"
+    ));
     for needle in [
-        "isObj(st.range) || (numeric && vals.length > 1 && b.h >= 60) ? 'between' : b.h < 50 ? 'dropdown' : 'list'",
+        "mode = slMode(st, col, vals, b.h);",
         "slText(P, 9, 13.7, fitText(header, Math.max(b.w - 9, 0), hpx), hpx, p.header);",
         "if (!rc.fmt && /double|decimal|currency/i.test(rc.type)) rc.fmt = '#,0.00';",
         "lower.endsWith(' date') || lower.endsWith(' time') || isDateFmt(rc.fmt)",
@@ -325,8 +324,8 @@ fn numbers_and_chart_text_follow_desktop() {
     );
     assert!(js.contains(r".replace(/[\u202f\u2009]/g, NB)"));
     assert!(js.contains("return n > 0 && s && p.plus ? '+' + s : s;"));
-    // auto axis units from 10 000 (K) and 100 000 (M)
-    assert!(js.contains(": m >= 1e11 ? 4 : m >= 1e8 ? 3 : m >= 1e5 ? 2 : m >= 1e4 ? 1 : 0;"));
+    // auto axis units past 2 000 (K) and 100 000 (M)
+    assert!(js.contains(": m >= 1e11 ? 4 : m >= 1e8 ? 3 : m >= 1e5 ? 2 : m > 2e3 ? 1 : 0;"));
     // date values of a measure with a date format string
     assert!(js.contains("function isDateFmt(") && js.contains("function vbDate("));
     assert!(js.contains("const t = ok && isDateFmt(col.fmt) ? vbDate(d, str(col.fmt), ctx) : null;"));
@@ -338,7 +337,7 @@ fn numbers_and_chart_text_follow_desktop() {
     // their ticks instead)
     assert!(js.contains("fitW = step - px * 0.4;"));
     assert!(!js.contains("mode: 'skip'"));
-    assert!(js.contains("const deg = w < px * 1.9 ? 90 : 35"));
+    assert!(js.contains("const deg = w < px * 1.9 || F.x.upright ? 90 : 35"));
 }
 
 /// The body of the page's function `name` (from its declaration to the next top-level `}`).
@@ -362,8 +361,8 @@ fn value_axes_follow_the_renderer() {
         "const m = vertical ? (len < 150 ? 3 : len < 300 ? 5 : 8) : (len < 300 ? 3 : len < 500 ? 5 : 8);",
         "const sd = d3Step(hi - lo, m);",
         "const a = ax && ax.min != null ? lo : Math.floor(lo / sd + 1e-9) * sd;",
-        "let b = ax && ax.max != null ? hi : Math.ceil(hi / sd - 1e-9) * sd;",
-        "const st = Math.max(d3Increment(b - a, m < 4 ? 2 : m < 6 ? 3 : 5), sd);",
+        "let b = ax && (ax.max != null || ax.min != null) ? hi : Math.ceil(hi / sd - 1e-9) * sd;",
+        "const st = Math.max(m < 4 ? d3Step(b - a, 2) : d3Increment(b - a, m < 6 ? 3 : 5), sd);",
     ] {
         assert!(scale.contains(needle), "axisScale lacks {needle}");
     }
@@ -385,18 +384,18 @@ fn value_axes_follow_the_renderer() {
     // bands: d3 rangeBands with a 0.4 outer padding, Desktop's minimum category width and scroll
     // bar; Fluent 2 shows every category that fits, the classic theme one fewer
     assert!(js.contains("const OUTER_PAD = 0.4, INNER_PAD = 0.2, BAR_SLOT = 0.966, MIN_CATEGORY = 20, MAX_MARGIN = 0.25, SCROLL = 9;"));
-    assert!(function(js, "mkBands").contains("Math.floor(len / minW - pad) - (fluent2 ? 0 : 1)"));
+    assert!(function(js, "mkBands").contains("Math.floor(len / minW - pad) - 1"));
 }
 
 #[test]
 fn data_labels_follow_the_renderer() {
     // crates/render/src/axes.rs `label_text` / fmt.rs `fmt_label`: auto labels take the value
-    // axis' unit with two decimals; `labels.display_units` / `precision` and per-series
+    // axis' unit with two decimals (one in thousands); `labels.display_units` / `precision` and per-series
     // `series_labels` win; 100 % charts write shares with two decimals ("19,60%")
     let js = script();
     let text = function(js, "labelText");
     assert!(
-        text.contains("return unit > 1 ? fmtLabel(x, col, ctx, unit, 2) : fmtLabel(x, col, ctx, 1, null);")
+        text.contains("return unit > 1 ? fmtLabel(x, col, ctx, unit, unit === 1e3 ? 1 : 2) : fmtLabel(x, col, ctx, 1, null);")
     );
     assert!(function(js, "labelStyles").contains("e.column === se.j"));
     let bar = function(js, "barChart");
@@ -413,11 +412,12 @@ fn data_labels_follow_the_renderer() {
     ] {
         assert!(js.contains(pos), "label position {pos}");
     }
-    // inside labels stay legible; backgrounds are drawn behind the text
-    assert!(js.contains(
-        "const insideColor = (set, bar) => set && Math.abs(lum(set) - lum(bar)) >= 0.35 ? set : onColor(bar);"
-    ));
-    assert!(function(js, "drawLabels").contains("rx: 3, fill: l.bg.c"));
+    // inside labels take the report's colour, else the background's, as Desktop; backgrounds are drawn behind the text
+    assert!(js.contains("const insideColor = (st, ctx) => st.color || ctx.bg;"));
+    assert!(
+        function(js, "drawLabels").contains("labelBox(")
+            && function(js, "labelBox").contains("rx: 3, fill: bg.c")
+    );
     // line labels sit 9 px over their point (plus half the marker)
     assert!(function(js, "lineChart").contains("y: Y(x) - 9 - (ls.marker || 0) * 0.5"));
 }
@@ -428,7 +428,10 @@ fn date_axes_read_as_months() {
     let js = script();
     let cd = function(js, "chartData");
     assert!(cd.contains("const monthCat = ci >= 0 && /date|time/i.test(cols[ci].type);"));
-    assert!(cd.contains("mo && mo[3] === '01' ? monthName(clamp(+mo[2] - 1, 0, 11), ctx) + ' ' + mo[1]"));
+    assert!(
+        function(js, "catText")
+            .contains("mo && mo[3] === '01' ? monthName(clamp(+mo[2] - 1, 0, 11), ctx) + ' ' + mo[1]")
+    );
 }
 
 #[test]
@@ -461,7 +464,7 @@ fn continuous_axes_follow_the_renderer() {
     assert!(ticks.contains(
         "if ((ca.int && step < 1) || span / step > MAX_TICKS || !Number.isFinite(step)) continue;"
     ));
-    assert!(ticks.contains("if (dd < ca.gap * 0.9 || (tb - ta) / dd > MAX_TICKS) continue;"));
+    assert!(ticks.contains("if (dd < ca.gap * 0.9 || (b0 - a0) / dd > MAX_TICKS) continue;"));
     // the charts place categories at their values; lines join them in value order
     let line = function(js, "lineChart");
     assert!(
@@ -470,7 +473,7 @@ fn continuous_axes_follow_the_renderer() {
     assert!(line.contains("for (const i of order) {"));
     let bar = function(js, "barChart");
     assert!(bar.contains(
-        "bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw, ctx.fluent2));"
+        "bands = ca ? contBands(ca, r - l, ip) : scrolledBands(edge ? edgeBands(n, r - l, ip, minw) : mkBands(n, r - l, ip, minw, ctx.fluent2));"
     ));
     assert!(bar.contains(
         "const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw, ctx.fluent2))"
@@ -610,10 +613,15 @@ fn classic_look_follows_the_renderer() {
     assert!(js.contains("const CLASSIC_COLORS = ['#01b8aa', '#374649', '#fd625e', '#f2c80f',"));
     assert!(js.contains("const CLASSIC_TITLE = '#c8c8c8', CLASSIC_TITLE_PX = 12"));
     let ctx = function(js, "renderCtx");
-    assert!(ctx.contains("colors.length ? colors : classic ? CLASSIC_COLORS : DEFAULT_COLORS"));
-    assert!(ctx.contains("muted: classic ? '#777777'") && ctx.contains("grid: classic ? '#eaeaea'"));
-    let fmt = function(js, "visFormat");
-    assert!(fmt.contains("(ctx.classic ? CLASSIC_TITLE_PX : 14)"));
+    assert!(ctx.contains("colors.length ? colors : !themed ? CLASSIC_COLORS : DEFAULT_COLORS"));
+    assert!(
+        ctx.contains("muted: cls2 || (classic ? '#777777'")
+            && ctx.contains("grid: light || (classic ? '#eaeaea'")
+    );
+    // a custom theme without a base theme keeps the classic look under its colours
+    assert!(ctx.contains("classic = !themed || t.classic === true;"));
+    let fmt = function(js, "baseFormat");
+    assert!(fmt.contains(": ctx.classic ? CLASSIC_TITLE_PX : 14,"));
     assert!(fmt.contains("{ fontWeight: 400 }"));
     let b = function(js, "buildRendered");
     assert!(b.contains("CHARTS.has(kind) ? (ctx.classic ? 5 : 8)"));
@@ -642,11 +650,11 @@ fn part_charts_follow_the_renderer() {
         "['inside', 'insidecenter', 'preferinside']",
         "cy + si * r * 1.13",
         "p2[0] + dir * 13",
-        "const lineC = ctx.classic ? '#666666' : ctx.muted;",
+        "lineC = ctx.classic ? '#666666' : ctx.muted",
     ] {
         assert!(pie.contains(needle), "pieChart lacks {needle}");
     }
-    let st = function(js, "sliceText");
+    let st = function(js, "sliceParts");
     assert!(st.contains(
         "case 'category, data value, percent of total': return [x.name, val() + ' (' + pct() + ')'];"
     ));
@@ -742,9 +750,9 @@ fn grids_follow_the_renderer() {
         "Math.round(Math.round(hpx * 1.6) * 1.4)",
         "(arrowRoom ? SORT_ROOM : 0)",
         "return Math.min(m, px * 30) + pad * 2 + 1;",
-        "nRows > fitN && (classic || lay.rowPad != null)",
+        "nRows > fitN && (classic || fluent || lay.rowPad != null)",
         "clamp(Math.ceil(room / rowH), 0, 201)",
-        "Math.max(box.w - (classic ? THUMB_W : SCROLL_W), 1)",
+        "Math.max(box.w - (classic || fluent ? THUMB_W : SCROLL_W), 1)",
         "thumbLen(gridH, room, Math.max(nRows * rowH, 1))",
         "if (c.bar) pRect(P, x + w * c.bar.from",
     ] {
@@ -766,7 +774,7 @@ fn grids_follow_the_renderer() {
     assert!(
         d.contains("const totals = Array.isArray(d.totals)") && d.contains("rowLevels: nat(d.row_levels)")
     );
-    assert!(d.contains("Math.min(d.total_rows, 1e6)"));
+    assert!(d.contains("Math.min(d.total_rows, 2e9)"));
 }
 
 #[test]
@@ -800,7 +808,7 @@ fn expanded_matrices_follow_the_renderer() {
         "const filled = kind === 'shut' || (!opt.bottom && rowSub(d));",
         "filled ? cellsOf(p, bold) : blankCells()",
         "nr && rowSub(0) && (engine || (nTop > 1 && anyAdd))",
-        "return gridTable(box, ctx, heads, body, total, tops, true, lay);",
+        "const grid = gridTable(box, ctx, heads, body, total, tops, true, lay);",
     ] {
         assert!(m.contains(needle), "matrixBody lacks {needle}");
     }
@@ -829,7 +837,7 @@ fn matrix_plus_minus_buttons_follow_the_renderer() {
         "function matrixBody(ds, box, F, ctx, v) {",
         "const btns = t.expand_buttons === true, moreLevels = dr.matrix === true && str(dr.role).toLowerCase() === 'rows' && dr.can_down === true;",
         "if (btns && (d < nr || (d === nr && moreLevels))) row[0].btn = { open: kind === 'open', path: p.slice(),",
-        "const MAX_MATRIX_ROWS = 500, MAX_MATRIX_COLUMNS = 60, MAX_MATRIX_LEVELS = 8;",
+        "const MAX_MATRIX_ROWS = 2000, MAX_MATRIX_COLUMNS = 60, MAX_MATRIX_LEVELS = 8;",
     ] {
         assert!(
             m.contains(needle) || js.contains(needle),
@@ -955,7 +963,7 @@ fn a_data_points_menu_follows_the_app() {
     assert!(
         js.contains("if (!(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) || !ixOn()) return;")
     );
-    assert!(js.contains("ctxMenu(r.left + 8, r.top + 24, box.dataset.ixp, v, oneSelected(v), null, box);"));
+    assert!(js.contains("document.activeElement.ixPoint || oneSelected(v), null, box);"));
     // a point's hit carries its point; a matrix member's +/- its path
     assert!(function(js, "ptAct").contains("act.ixPoint = { page: pk, visual: name, point: wide };"));
     assert!(function(js, "matrixButton").contains("go.ixPath = c.btn.path;"));
@@ -976,7 +984,10 @@ fn report_page_tooltips_are_drawn_by_the_server_and_kept_per_point() {
     // shows under the pointer; each point's drawing is kept until the state or the file changes
     let js = script();
     let ask = function(js, "tipAsk");
-    assert!(ask.contains("ixSend({ action: 'tooltip', page: pk, visual: name, point }"));
+    assert!(ask.contains("action: 'tooltip', page: pk, visual: name, point }, points ? { points } : {})"));
+    // a mark of BIcraft's own visuals carries its point, or all of them
+    let own = function(js, "ownDrawing");
+    assert!(own.contains("points: Array.isArray(a.points) ? a.points : null };"));
     assert!(ask.contains("fetch('api/drawn/' + index + VQ"));
     assert!(ask.contains("TT.cache.set(key, d);"));
     assert!(js.contains("const kept = TT.cache.get(key);"));
@@ -1151,6 +1162,9 @@ fn the_servers_model_roles_show_in_a_live_banner() {
         "Model roles applied by the server: ",
         "Rôles du modèle appliqués par le serveur : ",
         "they cannot be turned off",
+        "obj(S.snap && S.snap.view).roles_refused",
+        "so nothing is shown",
+        "rien n’est affiché",
     ] {
         assert!(f.contains(want), "{want} not in renderRoles");
     }
@@ -1396,124 +1410,77 @@ fn high_contrast_tokens_meet_the_contrast_ratios() {
 
 // --- the page's charts drawn by node (#35) ------------------------------------------------------
 
-/// A minimal DOM for the page's drawing code, and a driver that draws each case's visual
-/// (`buildRendered`) with the reader's scroll position set, then reports the text drawn (in
-/// order), the scroll bars (their attributes), and the thumbs and tracks drawn (their rects).
-const DRAW_HARNESS: &str = r#"
-const fs = require('fs');
-class Node { constructor() { this.childNodes = []; this.parentNode = null; }
-  append(...k) { for (const c of k) { const n = typeof c === 'string' ? new Text(c) : c; n.parentNode = this; this.childNodes.push(n); } }
-  get textContent() { return this.childNodes.map(c => c.textContent).join(''); }
-  remove() { const p = this.parentNode; if (p) p.childNodes = p.childNodes.filter(c => c !== this); this.parentNode = null; } }
-class Text extends Node { constructor(t) { super(); this.t = String(t); } get textContent() { return this.t; } }
-class Element extends Node {
-  constructor(tag) { super(); this.tagName = tag; this.attrs = {}; this.style = { setProperty(k, v) { this[k] = v; } }; this.dataset = {};
-    this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false }; }
-  setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; } removeAttribute(k) { delete this.attrs[k]; }
-  get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
-  addEventListener() {} replaceChildren(...k) { this.childNodes = []; this.append(...k); }
-  all() { const out = []; const walk = n => { for (const c of n.childNodes) if (c instanceof Element) { out.push(c); walk(c); } }; walk(this); return out; }
-  querySelectorAll(sel) { const m = sel.split(',').map(s => s.trim()); return this.all().filter(e => m.some(s => s === e.tagName || (s.startsWith('.') && (e.attrs.class || '').split(' ').includes(s.slice(1))))); }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; } focus() {} contains() { return false; } }
-class SVGElement extends Element {}
-const document = { createElement: t => new Element(t), createElementNS: (ns, t) => new SVGElement(t), createTextNode: t => new Text(t),
-  addEventListener() {}, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
-  body: new Element('body'), documentElement: new Element('html'), activeElement: null };
-const WINDOW = {}, window = { addEventListener(k, f) { WINDOW[k] = f; }, matchMedia: () => ({ matches: false, addEventListener() {} }), location: { search: '', pathname: '/', href: 'http://localhost/' } };
-Object.assign(globalThis, { Node, Text, Element, SVGElement, document, window, location: window.location, matchMedia: window.matchMedia, requestAnimationFrame: () => 0 });
-Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true });
-eval(fs.readFileSync(process.argv[2], 'utf8'));
-const out = [];
-for (const c of JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))) {
-  // the scroll bar over a server's image, moved while that image stays: the position after each move
-  if (c.drawing) {
-    P.S.snap = { revision: 1, report: { pages: [{ name: 'p1', visuals: [] }] } };
-    P.SCROLLED.clear();
-    const root = P.ownDrawing(c, 'p1'), bar = root.all().find(e => e.attrs.role === 'scrollbar'), at = [], ev = { button: 0, preventDefault() {}, stopPropagation() {} };
-    for (const [kind, x] of c.moves) {
-      if (kind === 'wheel') root.onwheel.call(root, { ...ev, clientX: 5, clientY: 5, deltaX: 0, deltaY: x, deltaMode: 1 });
-      if (kind === 'key') bar.onkeydown({ ...ev, key: x });
-      if (kind === 'down') bar.onpointerdown({ ...ev, clientX: x, clientY: x });
-      if (kind === 'move') WINDOW.pointermove({ clientX: x, clientY: x });
-      if (kind === 'up') WINDOW.pointerup();
-      at.push(P.SCROLLED.get('p1/c') || 0);
-    }
-    const again = P.ownDrawing(c, 'p1').all(), thumb = again.find(e => e.attrs.class === 'sct');
-    out.push({ at, now: Number(again.find(e => e.attrs.role === 'scrollbar').attrs['aria-valuenow']), thumb: thumb ? parseFloat(thumb.style.left || thumb.style.top) : null });
-    continue;
-  }
-  P.S.snap = { revision: 1, model: { culture: c.culture || 'en-US', tables: c.format_string ? [{ name: 'T', measures: [{ name: 'V', format_string: c.format_string }] }] : [] }, report: { theme: c.theme || null, pages: [{ name: 'p1', visuals: [c.visual] }] } };
-  P.SCROLLED.clear();
-  if (c.scroll) P.SCROLLED.set('p1/' + c.visual.name, c.scroll);
-  if (c.legend) P.SCROLLED.set('p1/' + c.visual.name + '\u001flegend', c.legend);
-  // a window of small multiples read past the snapshot's (the view's `rows` answer)
-  P.SM_WIN.clear();
-  if (c.window) P.SM_WIN.set('p1/' + c.visual.name, { data: c.window, asked: c.asked || 0, of: c.visual.data });
-  const el = P.buildRendered(c.visual, c.kind, P.renderCtx(), 'p1').el, all = el.all();
-  out.push({ texts: all.filter(e => e.tagName === 'span').map(e => e.textContent),
-    bars: all.filter(e => e.attrs.role === 'scrollbar').map(e => e.attrs),
-    thumbs: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#c4c4c4').map(e => e.attrs),
-    tracks: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#f4f4f4').map(e => e.attrs),
-    rects: all.filter(e => e.tagName === 'rect').map(e => e.attrs),
-    lines: all.filter(e => e.tagName === 'line').map(e => e.attrs),
-    paths: all.filter(e => e.tagName === 'path').map(e => e.attrs),
-    // each text with its size, and where its anchor is
-    spans: all.filter(e => e.tagName === 'span').map(e => ({ text: e.textContent, px: parseFloat(e.style.fontSize), x: parseFloat(e.style.left), y: parseFloat(e.style.top) })),
-    titles: all.filter(e => e.attrs.class === 'smt').map(e => e.textContent),
-    heads: all.filter(e => e.attrs.class === 'rt' || e.attrs.class === 'rst').map(e => e.textContent),
-    // the marks that have a tooltip, and its last cells
-    tips: all.filter(e => P.TIP.has(e)).map(e => ({ tag: e.tagName, fill: e.attrs.fill, says: P.TIP.get(e).map(r => String(r[1])) })),
-    // what the pointer reads anywhere in a plot: its box, its categories and the dots of the lines
-    plots: all.flatMap(e => P.PLOT.get(e) || []).map(p => ({ area: p.area, stops: p.stops.map(t => t.x) })),
-    checks: all.filter(e => 'aria-checked' in e.attrs).map(e => [e.attrs['aria-label'], e.attrs['aria-checked']]) });
+/// An Arabic model's numbers and dates have the digits and the separators the renderer writes them with,
+/// not the browser's own.
+#[test]
+fn arabic_numbers_are_written_as_the_renderer_writes_them() {
+    let mut v = small_case(
+        "clusteredColumnChart",
+        (600, 300),
+        false,
+        serde_json::json!([["2025-01-03", 1234.5], ["2025-02-28", 2500.0]]),
+        serde_json::json!({"labels": {"show": true, "display_units": 1}}),
+    );
+    v["data"]["columns"][0]["data_type"] = "dateTime".into();
+    let cases =
+        serde_json::json!([{"kind": "col", "visual": v, "culture": "ar-EG", "format_string": "#,0.0"}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let drawn = texts(&out[0]);
+    assert!(drawn.iter().any(|t| t.contains("2,500.0")), "{drawn:?}");
+    let own = |c: char| matches!(c, '٠'..='٩' | '٫' | '٬');
+    assert!(!drawn.iter().any(|t| t.contains(own)), "{drawn:?}");
 }
-fs.writeFileSync(process.argv[4], JSON.stringify(out));
-"#;
 
-/// Draws each case (`{kind, visual, scroll, legend?, theme?, format_string?, culture?, window?,
-/// asked?}`) with the page's own code under node; `None` (and a
-/// note) when node is not on the PATH.
-fn draw_with_node(cases: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
-    let node = std::process::Command::new("node").arg("--version").output();
-    if !node.is_ok_and(|o| o.status.success()) {
-        eprintln!("note: node is not on the PATH; the page's charts are not drawn (development check)");
-        return None;
-    }
-    let anchor = "render();\nconnect();";
+/// A dropdown slicer in a drawing of the server: a click on its box lists its values, and one of them
+/// sends the selection.
+#[test]
+fn a_slicer_drawn_by_the_server_opens_its_list() {
+    let popup = serde_json::json!({"kind": "dropdown", "page": "p1", "visual": "c", "single": false,
+        "select_all": {"label": "All of them", "on": false},
+        "items": [{"label": "Riyadh", "value": "r", "on": true}, {"label": "Cairo", "value": "k", "on": false}]});
+    let case = serde_json::json!([{
+        "visual": {"name": "c", "type": "slicer", "rtl": true, "x": 0, "y": 0, "width": 200, "height": 80},
+        "turned": {"asset": "a".repeat(48), "width": 1280, "height": 720, "plots": [],
+                   "hits": [{"visual": "c", "shape": {"rect": [5, 20, 190, 26]}, "action": null, "tip": [],
+                             "popup": popup}]}}]);
+    let Some(out) = draw_with_node(&case) else { return };
     assert_eq!(
-        script().matches(anchor).count(),
-        1,
-        "the page no longer starts with {anchor:?}"
+        out[0]["list"],
+        serde_json::json!([["All of them", "false"], ["Riyadh", "true"], ["Cairo", "false"]])
     );
-    let js = script().replace(
-        anchor,
-        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED, SM_WIN, ownDrawing, TIP, PLOT };",
-    );
-    let dir = tempdir::TempDir::new("view-page");
-    let (page, harness, input, output) = (
-        dir.join("page.js"),
-        dir.join("draw.js"),
-        dir.join("cases.json"),
-        dir.join("out.json"),
-    );
-    std::fs::write(&page, js).unwrap();
-    std::fs::write(&harness, DRAW_HARNESS).unwrap();
-    std::fs::write(&input, cases.to_string()).unwrap();
-    let o = std::process::Command::new("node")
-        .arg(&harness)
-        .arg(&page)
-        .arg(&input)
-        .arg(&output)
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "node failed: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    let out: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
-    Some(out.as_array().cloned().unwrap_or_default())
+    assert_eq!(out[0]["dir"], "rtl");
+}
+
+/// A visual that reads from right to left shows its part of the page the server drew: the image moved
+/// by the visual's place under its box, and the regions and plots of that visual only.
+#[test]
+fn a_turned_visual_is_cut_out_of_the_page_the_server_drew() {
+    let hit = |visual: &str, cx: u32| {
+        serde_json::json!({"visual": visual, "shape": {"circle": [cx, 60, 4]}, "action": null,
+                           "tip": [["City", "Riyadh"]]})
+    };
+    let plot = |visual: &str, x: u32| {
+        serde_json::json!({"visual": visual, "area": [x, 50, 80, 40], "guide": "#605e5c",
+                           "stops": [{"x": x + 10, "head": "a", "rows": []}]})
+    };
+    let asset = "a".repeat(48);
+    let case = serde_json::json!([{
+        "visual": {"name": "c", "type": "lineChart", "rtl": true, "x": 300, "y": 40, "width": 100, "height": 80},
+        "turned": {"asset": asset, "width": 1280, "height": 720, "hits": [hit("c", 320), hit("other", 20)],
+                   "plots": [plot("c", 310), plot("other", 10)]}}]);
+    let Some(out) = draw_with_node(&case) else { return };
+    let el = &out[0];
+    assert_eq!(el["left"], "calc(var(--k) * -300px)");
+    assert_eq!(el["top"], "calc(var(--k) * -40px)");
+    assert_eq!(el["width"], "1280px");
+    assert!(el["image"].as_str().is_some_and(|s| s.contains(&asset)), "{el}");
+    assert_eq!(el["circles"], serde_json::json!(["320"]));
+    assert_eq!(el["plots"], serde_json::json!([[310, 50, 80, 40]]));
+    // the box takes it for a visual the snapshot calls turned, and says when no server draws it
+    let js = script();
+    let boxed = function(js, "renderedBox");
+    assert!(boxed.contains("v.rtl === true") && boxed.contains("rtlDrawing(v, pk, page.d)"));
+    assert!(function(js, "renderReport").contains("rtlError()"));
 }
 
 /// Visual `v` of type `ty`, `w` × `h` px: a text category, a legend when `series`, one measure.
@@ -1546,6 +1513,48 @@ fn texts(drawn: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
+/// A chart says what it shows and gives its first rows as a table, for a reader that does not see it
+/// (as `crates/render/src/told.rs` does in a PDF).
+#[test]
+fn a_chart_is_told_and_gives_its_values_as_a_table() {
+    let rows: Vec<serde_json::Value> = (0..150)
+        .map(|i| serde_json::json!([format!("R{i}"), (i * 7) % 150]))
+        .collect();
+    let mut v = small_case(
+        "clusteredColumnChart",
+        (400, 300),
+        false,
+        serde_json::json!(rows),
+        serde_json::json!({}),
+    );
+    v["data"]["total_rows"] = serde_json::json!(700);
+    let Some(out) = draw_with_node(&serde_json::json!([{"told": v}])) else {
+        return;
+    };
+    let t = &out[0];
+    let said = t["said"].as_str().unwrap();
+    assert!(
+        said.contains("highest R107 (149)") && said.contains("lowest R0 (0)"),
+        "{said}"
+    );
+    let caption = t["caption"].as_str().unwrap();
+    assert!(
+        caption.contains("Sales") && caption.ends_with("of 700"),
+        "{caption}"
+    );
+    let cells = t["cells"].as_array().unwrap();
+    assert_eq!(
+        cells[..4],
+        [
+            serde_json::json!(["th", "col", "K"]),
+            serde_json::json!(["th", "col", "V"]),
+            serde_json::json!(["th", "row", "R0"]),
+            serde_json::json!(["td", "", "0"]),
+        ]
+    );
+    assert!(cells.len() < 2 * 150, "{}", cells.len());
+}
+
 /// The data points drawn: the shapes with a tooltip that are filled.
 fn points(drawn: &serde_json::Value) -> usize {
     drawn["tips"]
@@ -1554,6 +1563,34 @@ fn points(drawn: &serde_json::Value) -> usize {
         .flatten()
         .filter(|t| t["fill"] != "transparent")
         .count()
+}
+
+/// What is told is what is drawn: each value has its own dynamic format (`data.formats`) in the sentence
+/// and in the table.
+#[test]
+fn a_told_charts_values_have_their_own_formats() {
+    let mut v = small_case(
+        "clusteredColumnChart",
+        (400, 300),
+        false,
+        serde_json::json!([["a", 0.5], ["b", 1200.0]]),
+        serde_json::json!({}),
+    );
+    v["data"]["formats"] = serde_json::json!({"texts": ["0.0%", "#,0 \"km\""],
+        "columns": [{"c": 1, "rows": [0, 1], "total": null}]});
+    let Some(out) = draw_with_node(&serde_json::json!([{"told": v}])) else {
+        return;
+    };
+    let said = out[0]["said"].as_str().unwrap();
+    assert!(
+        said.contains("highest b (1,200 km)") && said.contains("lowest a (50.0%)"),
+        "{said}"
+    );
+    let cells = out[0]["cells"].to_string();
+    assert!(
+        cells.contains("\"50.0%\"") && cells.contains("\"1,200 km\""),
+        "{cells}"
+    );
 }
 
 /// Each value is written with its own dynamic format (`data.formats`, G345), as the renderer writes it:
@@ -1875,6 +1912,151 @@ fn the_page_draws_every_series_and_says_the_negative_values_it_leaves_out() {
 }
 
 #[test]
+fn the_page_says_when_it_shows_the_first_rows_only() {
+    let rows: Vec<serde_json::Value> = (0..40)
+        .map(|i| serde_json::json!([format!("k{i:02}"), i]))
+        .collect();
+    let part = |ty: &str, kind: &str, total: serde_json::Value, truncated: bool| {
+        let mut v = small_case(
+            ty,
+            (300, 220),
+            false,
+            serde_json::json!(rows),
+            serde_json::json!({}),
+        );
+        v["data"]["total_rows"] = total;
+        v["data"]["truncated"] = serde_json::json!(truncated);
+        serde_json::json!({"kind": kind, "visual": v})
+    };
+    let slicer = |mode: &str| {
+        let mut c = part("slicer", "slicer", serde_json::json!(5_000), true);
+        c["visual"]["slicer"] = serde_json::json!({"mode": mode});
+        c
+    };
+    let cases = serde_json::json!([
+        part("tableEx", "table", serde_json::json!(6_000_000), true),
+        part("clusteredColumnChart", "col", serde_json::json!(null), true),
+        part("tableEx", "table", serde_json::json!(40), false),
+        slicer("dropdown"),
+        slicer("list"),
+    ]);
+    let Some(out) = draw_with_node(&cases) else {
+        return;
+    };
+    assert!(
+        texts(&out[0]).contains(&"First rows only: 40 / 6,000,000"),
+        "{:?}",
+        texts(&out[0])
+    );
+    assert!(
+        texts(&out[1]).contains(&"First rows only: 40"),
+        "{:?}",
+        texts(&out[1])
+    );
+    assert!(
+        texts(&out[4]).contains(&"First rows only: 40 / 5,000"),
+        "{:?}",
+        texts(&out[4])
+    );
+    // every row there, or no row listed
+    for d in [&out[2], &out[3]] {
+        assert!(
+            !texts(d).iter().any(|t| t.contains("First rows")),
+            "{:?}",
+            texts(d)
+        );
+    }
+}
+
+/// The thousandth row of a column of whole numbers read `1…`, its column being as wide as the
+/// first 201 rows ask (G556).
+#[test]
+fn a_scrolled_table_of_the_page_keeps_its_longest_values_whole() {
+    let rows: Vec<serde_json::Value> = (0..1000)
+        .map(|i| serde_json::json!(["x", if i == 700 { 1_234_567 } else { i % 10 }]))
+        .collect();
+    let mut v = small_case(
+        "tableEx",
+        (90, 220),
+        false,
+        serde_json::json!(rows),
+        serde_json::json!({}),
+    );
+    // a column of the model has no total, whose width would do
+    v["data"]["columns"][1] =
+        serde_json::json!({"name": "V", "role": "Values", "kind": "column", "data_type": "int64"});
+    v["fields"] = serde_json::json!([]);
+    let cases = [0, 700].map(|at| serde_json::json!({"kind": "table", "visual": v, "scroll": at}));
+    let Some(out) = draw_with_node(&serde_json::json!(cases)) else {
+        return;
+    };
+    assert!(
+        !texts(&out[0]).iter().any(|t| t.contains('…')),
+        "{:?}",
+        texts(&out[0])
+    );
+    let there = texts(&out[1]);
+    assert!(there.iter().any(|t| t.replace(',', "") == "1234567"), "{there:?}");
+}
+
+/// A pie draws the first rows, a chart its first 60 series, a matrix its first 60 column members
+/// and 2,000 rows: the page says what is left out (docs/drawing-limits.md).
+#[test]
+fn the_page_says_what_its_limits_leave_out() {
+    let none = serde_json::json!({});
+    let slices: Vec<serde_json::Value> = (0..40).map(|i| serde_json::json!([format!("k{i}"), 1])).collect();
+    let mut pie = small_case(
+        "pieChart",
+        (300, 220),
+        false,
+        serde_json::json!(slices),
+        none.clone(),
+    );
+    pie["data"]["truncated"] = serde_json::json!(true);
+    pie["data"]["total_rows"] = serde_json::json!(5_000);
+    let series: Vec<serde_json::Value> = (0..75)
+        .map(|s| serde_json::json!(["a", format!("s{s:02}"), 1]))
+        .collect();
+    let column = |name: &str, role: &str| serde_json::json!({"name": name, "role": role, "kind": "column", "data_type": "string"});
+    let matrix = |rows: usize, cols: usize| {
+        let cells: Vec<serde_json::Value> = (0..rows)
+            .flat_map(|r| {
+                (0..cols).map(move |c| serde_json::json!([format!("r{r:04}"), format!("c{c:03}"), 1]))
+            })
+            .collect();
+        serde_json::json!({"kind": "matrix", "visual": {"name": "m", "type": "pivotTable", "width": 400, "height": 300,
+            "fields": [{"role": "Values", "kind": "measure", "name": "V"}],
+            "data": {"status": "ok", "columns": [column("R", "Rows"), column("C", "Columns"),
+                {"name": "V", "role": "Values", "kind": "measure"}], "rows": cells}}})
+    };
+    let cases = serde_json::json!([
+        {"kind": "pie", "visual": pie},
+        {"kind": "colS", "visual": small_case("columnChart", (400, 300), true, serde_json::json!(series), none)},
+        matrix(1, 70),
+        matrix(2_100, 1),
+        matrix(5, 5),
+    ]);
+    let Some(out) = draw_with_node(&cases) else {
+        return;
+    };
+    for (d, says) in out.iter().zip([
+        "First rows only: 40 / 5,000",
+        "Series not drawn: 15",
+        "Columns not drawn: 10",
+        "First rows only: 2,000 / 2,100",
+    ]) {
+        assert!(texts(d).contains(&says), "{says}: {:?}", texts(d));
+    }
+    let whole = texts(&out[4]);
+    assert!(
+        !whole
+            .iter()
+            .any(|t| t.contains("only") || t.contains("not drawn")),
+        "{whole:?}"
+    );
+}
+
+#[test]
 fn a_funnel_of_many_stages_scrolls_in_the_page() {
     let rows: Vec<serde_json::Value> = (0..90)
         .map(|i| serde_json::json!([format!("stage {i:02}"), 900 - i]))
@@ -1954,7 +2136,7 @@ fn the_page_keeps_charts_readable_when_room_or_data_run_short() {
             small[k / 2]
         );
     }
-    for t in ["1.20K", "-300", "-15", "885"] {
+    for t in ["1.2K", "-300", "-15", "885"] {
         assert!(texts(&out[8]).contains(&t), "{t}: {:?}", texts(&out[8]));
     }
     assert!(texts(&out[9]).contains(&"(Blank)"), "{:?}", texts(&out[9]));
@@ -2161,6 +2343,50 @@ fn moves_over_an_older_image_add_up() {
     // the thumb is drawn where the pointer left it
     let thumb = out[2]["thumb"].as_f64().unwrap_or(f64::NAN);
     assert!((thumb - 40.0).abs() < 1.0, "{}", out[2]);
+}
+
+/// A map's places are reached by the keyboard over its picture: named by their tooltips, moved
+/// between by the arrows, chosen by Enter; an area of several rings is one shape.
+#[test]
+fn a_maps_places_are_reached_by_the_keyboard() {
+    let select = |name: &str| serde_json::json!({"action": "select", "page": "p1", "visual": "m", "point": [{"c": 0, "v": name}]});
+    let map = serde_json::json!({"name": "m", "type": "filledMap", "title": "Sales", "width": 100, "height": 100,
+        "interaction": {"selected": {"points": [[{"c": 0, "v": "Peru"}]]}},
+        "drawing": {"asset": "a", "hits": [
+            {"shape": {"poly": [[-20, 10], [30, 10], [30, 40]], "rings": [[[60, 60], [70, 60], [70, 70]]]},
+             "action": select("Chile"), "ctrl": true, "tip": [["Country", "Chile"], ["Total", "5"]]},
+            {"shape": {"circle": [50, 50, 5]}, "action": select("Peru"), "ctrl": true, "tip": [["Country", "Peru"]]},
+            {"shape": {"rect": [0, 90, 40, 10]}, "action": null, "ctrl": false, "tip": [["Nowhere", "not found"]]}]}});
+    let keys = serde_json::json!([[0, "ArrowRight"], [0, "Enter"], [1, " ", true]]);
+    let Some(out) = draw_with_node(&serde_json::json!([{"map": map, "keys": keys}])) else {
+        return;
+    };
+    let d = &out[0];
+    // the count of places not found is no place
+    let item = |k: usize, of: &str| d["items"][k][of].clone();
+    assert_eq!(d["items"].as_array().map(Vec::len), Some(2), "{d}");
+    assert_eq!(item(0, "label"), "Country Chile, Total 5");
+    assert_eq!(
+        (item(0, "checked"), item(1, "checked")),
+        ("false".into(), "true".into())
+    );
+    // the part of the area in the visual
+    assert_eq!((item(0, "left"), item(0, "width")), ("0px".into(), "70px".into()));
+    assert!(
+        d["group"]["aria-label"]
+            .as_str()
+            .is_some_and(|l| l.contains("Sales"))
+    );
+    assert_eq!(d["reached"], 1, "the arrow goes to the next place: {d}");
+    assert_eq!(d["sent"][0]["point"][0]["v"], "Chile", "{d}");
+    assert_eq!(d["sent"][0]["ctrl"], false);
+    assert_eq!(
+        (&d["sent"][1]["point"][0]["v"], &d["sent"][1]["ctrl"]),
+        (&"Peru".into(), &true.into())
+    );
+    let area = d["areas"][0]["d"].as_str().unwrap_or_default();
+    assert_eq!(area.matches('M').count(), 2, "both rings: {d}");
+    assert_eq!(d["areas"][0]["tip"][0][1], "Chile");
 }
 
 /// G256: the sideways bar of a visual read from right to left starts at its right; the left key, a drag
@@ -2908,4 +3134,407 @@ fn panels_share_one_value_scale_and_draw_every_category() {
         let zeros = texts(d).iter().filter(|t| **t == "0").count();
         assert_eq!(zeros, 2, "{:?}", texts(d));
     }
+}
+
+/// The panels of a small multiple write each value with its own dynamic format, as the whole chart
+/// does.
+#[test]
+fn a_panels_values_keep_their_own_formats() {
+    let mut v = multiples(0, 2, false);
+    v["data"]["rows"] = serde_json::json!([["M0", "C0", 250_000], ["M1", "C0", 2_500_000]]);
+    v["data"]["formats"] = serde_json::json!({"texts": ["#,0, \"k€\"", "#,0,,.0 \"M€\""],
+        "columns": [{"c": 2, "rows": [0, 1], "total": 1}]});
+    v["format"]["data_labels"] = serde_json::json!(true);
+    v["format"]["labels"] = serde_json::json!({"show": true, "display_units": 1});
+    let cases = serde_json::json!([{"kind": "col", "visual": v}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let told = out[0]["tips"].to_string().replace('\u{a0}', " ");
+    for t in ["250 k€", "2.5 M€"] {
+        assert!(told.contains(t), "{t} in {told}");
+        let drawn = texts(&out[0]).iter().any(|x| x.replace('\u{a0}', " ") == t);
+        assert!(drawn, "{t} in {:?}", texts(&out[0]));
+    }
+}
+
+/// A field hidden in the visual (a visual calculation's input) stays in the data and is not drawn, as
+/// in the renderer.
+#[test]
+fn a_hidden_field_is_not_drawn() {
+    let mut cases = Vec::new();
+    for (ty, kind) in [("clusteredColumnChart", "col"), ("tableEx", "table")] {
+        let mut v = small_case(
+            ty,
+            (500, 300),
+            false,
+            serde_json::json!([]),
+            serde_json::json!({}),
+        );
+        let cols = v["data"]["columns"].as_array_mut().unwrap();
+        cols.insert(
+            1,
+            serde_json::json!({"name": "Input", "role": "Y", "kind": "measure", "data_type": "double", "hidden": true}),
+        );
+        v["data"]["rows"] = serde_json::json!([["a", 777, 2], ["b", 888, 3]]);
+        v["data"]["totals"] = serde_json::json!([null, 1665, 5]);
+        v["data"]["cell_styles"] = serde_json::json!([{"r": 0, "c": 2, "bg": "#FF00FF", "fill": "#FF00FF"}]);
+        v["data"]["formats"] =
+            serde_json::json!({"texts": ["0 \"kg\""], "columns": [{"c": 2, "rows": [0, 0], "total": 0}]});
+        cases.push(serde_json::json!({"kind": kind, "visual": v}));
+    }
+    let Some(out) = draw_with_node(&serde_json::json!(cases)) else {
+        return;
+    };
+    for d in &out {
+        let all = d.to_string();
+        for hidden in ["Input", "777", "888", "1665", "1,665"] {
+            assert!(!all.contains(hidden), "{hidden} in {all}");
+        }
+        assert!(all.contains("2 kg") && all.contains("#ff00ff"), "{all}");
+    }
+}
+
+/// The parts of a whole, the ribbon's columns, the trends and the KPI read every category or series,
+/// as the renderer's.
+#[test]
+fn the_page_counts_every_category_and_series() {
+    let many: Vec<serde_json::Value> = (0..100)
+        .map(|i| serde_json::json!([format!("k{i:03}"), 10]))
+        .collect();
+    let by: Vec<serde_json::Value> = (0..100)
+        .map(|i| serde_json::json!([format!("k{i:03}"), "x", 10]))
+        .collect();
+    let days: Vec<serde_json::Value> = (0..365)
+        .map(|i| serde_json::json!([format!("d{i:03}"), 1000 + i]))
+        .collect();
+    let series: Vec<serde_json::Value> = (0..3)
+        .flat_map(|k| {
+            (0..20).map(move |s| serde_json::json!([format!("k{k}"), format!("s{s:02}"), 10 * s + k]))
+        })
+        .collect();
+    let none = serde_json::json!({"legend": {"show": false}});
+    let trend = serde_json::json!({"legend": {"show": false},
+        "reference_lines": [{"kind": "trend", "color": "#FF00FF"}]});
+    let mut kpi = small_case("kpi", (300, 200), false, serde_json::json!(days), none.clone());
+    kpi["data"]["columns"][0]["role"] = serde_json::json!("TrendLine");
+    kpi["data"]["columns"][1]["role"] = serde_json::json!("Indicator");
+    kpi["data"]["columns"][1]["format_string"] = serde_json::json!("0");
+    let size = (700, 420);
+    let cases = serde_json::json!([
+        {"kind": "pie", "visual": small_case("pieChart", size, false, serde_json::json!(many), none.clone())},
+        {"kind": "treemap", "visual": small_case("treemap", size, false, serde_json::json!(many), none.clone())},
+        {"kind": "ribbon", "visual": small_case("ribbonChart", size, true, serde_json::json!(by), none.clone())},
+        {"kind": "kpi", "visual": kpi},
+        {"kind": "line", "visual": small_case("lineChart", size, true, serde_json::json!(series), trend)},
+    ]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    for d in &out[..3] {
+        assert_eq!(points(d), 100);
+    }
+    // the last day's value with the column's own format, which has no decimals to scale it with
+    assert!(texts(&out[3]).contains(&"1364"), "{:?}", texts(&out[3]));
+    let all = |k: &str| out[4][k].as_array().cloned().unwrap_or_default();
+    let trends = all("paths").into_iter().chain(all("lines"));
+    let trends = trends.filter(|p| {
+        p["stroke"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("#FF00FF"))
+    });
+    assert_eq!(trends.count(), 20);
+}
+
+/// The first percentile is near the smallest value, not at the largest.
+#[test]
+fn a_percentile_is_out_of_a_hundred() {
+    let f = serde_json::json!({"y_axis": {"min": 0, "max": 100}, "reference_lines":
+        [{"kind": "percentile", "percentile": 1, "column": 1, "color": "#FF00FF"}]});
+    let rows = serde_json::json!([["a", 10], ["b", 50], ["c", 90]]);
+    let v = small_case("lineChart", (300, 300), false, rows, f);
+    let Some(out) = draw_with_node(&serde_json::json!([{"kind": "line", "visual": v}])) else {
+        return;
+    };
+    let lines = out[0]["lines"].as_array().unwrap();
+    let line = lines.iter().find(|l| {
+        l["stroke"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("#FF00FF"))
+    });
+    let y: f64 = line.and_then(|l| l["y1"].as_str()).unwrap().parse().unwrap();
+    assert!(y > 150.0, "{y}");
+}
+
+/// A thin column beside a legend at the left is read from near where it is drawn, not from where it
+/// would be without the legend.
+#[test]
+fn a_small_mark_beside_its_legend_is_read_where_it_is_drawn() {
+    let rows: Vec<serde_json::Value> = (0..12)
+        .flat_map(|k| ["North", "South"].map(|s| serde_json::json!([format!("k{k:02}"), s, 10])))
+        .collect();
+    let cases = ["right", "left"].map(|pos| {
+        let f = serde_json::json!({"legend": {"show": true, "position": pos}});
+        let v = small_case(
+            "clusteredColumnChart",
+            (400, 260),
+            true,
+            serde_json::json!(rows),
+            f,
+        );
+        serde_json::json!({"kind": "col", "visual": v})
+    });
+    let Some(out) = draw_with_node(&serde_json::json!(cases)) else {
+        return;
+    };
+    let first = |d: &serde_json::Value| {
+        let l = d["small"].as_array().unwrap();
+        assert_eq!(l.len(), rows.len(), "{d}");
+        l.iter()
+            .filter_map(|q| q[0].as_f64())
+            .fold(f64::INFINITY, f64::min)
+    };
+    let (right, left) = (first(&out[0]), first(&out[1]));
+    assert!(left > right + 20.0, "{right} {left}");
+}
+
+/// G315: a scatter takes the report's colours by legend value, draws no title the report turns off,
+/// and its constant lines on both axes.
+#[test]
+fn a_scatter_takes_its_colours_titles_and_lines_from_the_report() {
+    let cols = [
+        ("City", "Category", false),
+        ("Kind", "Series", false),
+        ("A", "X", true),
+        ("B", "Y", true),
+    ];
+    let rows = serde_json::json!([["a", "red", 1, 2], ["b", "sea", 5, 9], ["c", "sea", 7, 4]]);
+    let format = serde_json::json!({"x_axis": {"title": false}, "y_axis": {"title": false},
+        "series_colors": [{"value": "red", "color": "#AA0000"}, {"value": "sea", "color": "#0000AA"}],
+        "reference_lines": [{"kind": "constant", "axis": "x", "value": 4, "color": "#123456"},
+            {"kind": "average", "column": 3, "color": "#654321"}]});
+    let case = |f: &serde_json::Value| {
+        serde_json::json!({"kind": "scatter",
+        "visual": case_of("scatterChart", (400, 300), &cols, rows.clone(), f.clone())})
+    };
+    let Some(out) = draw_with_node(&serde_json::json!([case(&format), case(&serde_json::json!({}))])) else {
+        return;
+    };
+    let fills: Vec<&str> = out[0]["tips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["fill"].as_str())
+        .filter(|f| *f != "transparent")
+        .collect();
+    assert_eq!(fills, ["#aa0000", "#0000aa", "#0000aa"]);
+    for t in ["A", "B"] {
+        assert!(!texts(&out[0]).contains(&t), "{t}: {:?}", texts(&out[0]));
+        assert!(texts(&out[1]).contains(&t), "{t}: {:?}", texts(&out[1]));
+    }
+    let line = |c: &str| {
+        let all = out[0]["lines"].as_array().unwrap();
+        let l = all
+            .iter()
+            .find(|l| l["stroke"] == c)
+            .unwrap_or_else(|| panic!("no line {c}"));
+        (l["x1"] == l["x2"], l["y1"] == l["y2"])
+    };
+    assert_eq!(line("#123456"), (true, false), "upright");
+    assert_eq!(line("#654321"), (false, true), "across");
+}
+
+/// G315: under Fluent 2 the clustered bars of a category are apart, edge to edge in the other looks.
+#[test]
+fn fluent_2_parts_the_bars_of_a_category() {
+    let cols = [("K", "Category", false), ("V", "Y", true), ("W", "Y", true)];
+    let visual = case_of(
+        "clusteredColumnChart",
+        (400, 300),
+        &cols,
+        serde_json::json!([["a", 4, 5], ["b", 6, 7]]),
+        serde_json::json!({"legend": {"show": false}}),
+    );
+    let case =
+        |theme: serde_json::Value| serde_json::json!({"kind": "col", "visual": visual, "theme": theme});
+    let Some(out) = draw_with_node(&serde_json::json!([case(fluent2()), case(serde_json::json!({}))])) else {
+        return;
+    };
+    let gap = |d: &serde_json::Value| {
+        let n = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap().parse::<f64>().unwrap();
+        let bars: Vec<_> = d["rects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| n(r, "height") > 20.0)
+            .collect();
+        n(bars[1], "x") - n(bars[0], "x") - n(bars[0], "width")
+    };
+    assert!(gap(&out[0]) > 1.0, "{}", gap(&out[0]));
+    assert!(gap(&out[1]).abs() < 0.2, "{}", gap(&out[1]));
+}
+
+/// G315: a pie's values share one display unit, its largest slice's.
+#[test]
+fn a_pies_values_share_the_unit_of_the_largest() {
+    let visual = case_of(
+        "pieChart",
+        (400, 300),
+        &[("K", "Category", false), ("V", "Y", true)],
+        serde_json::json!([["a", 2001], ["b", 400]]),
+        serde_json::json!({"labels": {"label_style": "Data", "show": true}}),
+    );
+    let Some(out) = draw_with_node(
+        &serde_json::json!([{"kind": "pie", "visual": visual, "theme": fluent2(), "format_string": "#,0.0"}]),
+    ) else {
+        return;
+    };
+    for t in ["2K", "0.4K"] {
+        assert!(texts(&out[0]).contains(&t), "{t}: {:?}", texts(&out[0]));
+    }
+}
+
+/// A line chart of months with a legend or not, its analysis lines `lines` and what the data says of them.
+fn analysed(ty: &str, lines: serde_json::Value, more: serde_json::Value) -> serde_json::Value {
+    let mut v = case_of(
+        ty,
+        (400, 300),
+        &[("Month", "Category", false), ("Sales", "Y", true)],
+        serde_json::json!([["2025-01-01", 10], ["2025-02-01", 30], ["2025-03-01", 20]]),
+        serde_json::json!({"reference_lines": lines}),
+    );
+    v["data"]["columns"][0]["data_type"] = serde_json::json!("dateTime");
+    for (k, x) in more.as_object().unwrap() {
+        v["data"][k] = x.clone();
+    }
+    v
+}
+
+/// The forecast, the anomaly, the average and the error bars of [`analysed`].
+fn with_analysis() -> serde_json::Value {
+    analysed(
+        "lineChart",
+        serde_json::json!([{"kind": "average", "column": 1}, {"kind": "forecast", "column": 1},
+            {"kind": "anomaly_detection", "column": 1}, {"kind": "error_bars", "column": 1}]),
+        serde_json::json!({
+            "error_bars": [{"column": 1, "upper": [12, 33, null], "lower": [8, 27, 18]}],
+            "anomalies": {"column": 1, "expected": [10, 15, 20], "low": [5, 11, 16], "high": [14, 19, 24], "anomaly": [false, true, false]},
+            "forecast": {"column": 1, "series": [{"legend": null, "from": {"at": "2025-03-01", "value": 20},
+                "steps": [{"at": "2025-04-01", "value": 25, "low": 21, "high": 29}, {"at": "2025-05-01", "value": 26, "low": 17, "high": 35}]}]}
+        }),
+    )
+}
+
+/// G315: the keys reach every point of a chart and what its analysis shows, in words, where each is drawn.
+#[test]
+fn the_keys_read_a_charts_points_and_its_analysis() {
+    let multiples = {
+        let mut v = case_of(
+            "clusteredColumnChart",
+            (500, 300),
+            &[
+                ("K", "Category", false),
+                ("Region", "Rows", false),
+                ("V", "Y", true),
+            ],
+            serde_json::json!([
+                ["a", "East", 4],
+                ["b", "East", 6],
+                ["a", "West", 5],
+                ["b", "West", 3]
+            ]),
+            serde_json::json!({"small_multiples": {"column": 1}, "reference_lines": [{"kind": "constant", "value": 2}]}),
+        );
+        v["data"]["error_bars"] = serde_json::json!([]);
+        v
+    };
+    let Some(out) = draw_with_node(&serde_json::json!([{"reads": with_analysis()}, {"reads": multiples}]))
+    else {
+        return;
+    };
+    let said = |d: &serde_json::Value| -> Vec<String> {
+        d.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let one = said(&out[0]);
+    // a category's value with its bounds, the missing one left out
+    let has = |parts: &[&str]| one.iter().any(|t| parts.iter().all(|p| t.contains(p)));
+    assert!(
+        has(&["Feb 2025", "Sales: 30", "Upper bound: 33", "Lower bound: 27"]),
+        "{one:?}"
+    );
+    assert!(
+        one.iter()
+            .any(|t| t.contains("Mar 2025") && t.contains("Lower bound: 18") && !t.contains("Upper")),
+        "{one:?}"
+    );
+    assert!(has(&["Average line: 20"]), "{one:?}");
+    assert!(
+        has(&["Apr 2025", "Forecast", "25", "Confidence interval: 21 – 29"]),
+        "{one:?}"
+    );
+    assert_eq!(one.iter().filter(|t| t.contains("Anomaly")).count(), 1, "{one:?}");
+    assert!(has(&["Feb 2025", "Anomaly, expected range: 11 – 19"]), "{one:?}");
+    // the forecast lies past the last month, and a point can be chosen, a forecast not
+    let at = |t: &str| {
+        out[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["text"].as_str().unwrap().contains(t))
+            .unwrap()
+    };
+    assert!(at("Apr 2025")["x"].as_f64() > at("Mar 2025")["x"].as_f64());
+    assert!(at("Mar 2025")["act"].is_array() && at("Apr 2025")["act"].is_null());
+    // each small multiple's points say which it is, and a choice has the multiple's value too
+    let two = said(&out[1]);
+    assert_eq!(two.len(), 6, "{two:?}");
+    assert!(
+        two[..3].iter().all(|t| t.starts_with("East")) && two[3..].iter().all(|t| t.starts_with("West")),
+        "{two:?}"
+    );
+    assert!(out[1][3]["act"].to_string().contains("West"), "{}", out[1][3]);
+}
+
+/// G315: a chart's description says its lines, where its forecast ends, its anomalies and whose estimate they
+/// are; its table has the error bars' bounds.
+#[test]
+fn a_charts_analysis_is_in_its_description_and_table() {
+    let mut cut = analysed(
+        "lineChart",
+        serde_json::json!([{"kind": "forecast"}]),
+        serde_json::json!({}),
+    );
+    cut["data"]["analytics_limits"] =
+        serde_json::json!([{"kind": "forecast", "drawn": false, "text": "Too few values to forecast."}]);
+    let Some(out) = draw_with_node(&serde_json::json!([{"told": with_analysis()}, {"told": cut}])) else {
+        return;
+    };
+    let said = out[0]["said"].as_str().unwrap();
+    for t in [
+        "Average line: 20",
+        "Forecast · Sales: 26",
+        "17 – 35",
+        "Anomalies: 1 (Feb 2025",
+        "BIcraft's own estimate",
+    ] {
+        let found = said.contains(t) || t.starts_with("Anomalies") && said.contains("Anomalies: 1 (");
+        assert!(found, "{t}: {said}");
+    }
+    let cells: Vec<&str> = out[0]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c[2].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cells[..4],
+        ["Month", "Sales", "Sales · Upper bound", "Sales · Lower bound"]
+    );
+    assert_eq!(cells[13..16], ["20", "", "18"], "{cells:?}");
+    // what is not drawn is said, and nobody's estimate
+    let said = out[1]["said"].as_str().unwrap();
+    assert!(
+        said.contains("Too few values to forecast") && !said.contains("estimate"),
+        "{said}"
+    );
 }

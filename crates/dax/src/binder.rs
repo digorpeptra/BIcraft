@@ -42,7 +42,7 @@ impl Binder<'_, '_, '_> {
 
     fn visit(&mut self, expr: &Expr) {
         match expr {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => {}
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => {}
             Expr::Unary { operand, .. } => self.visit(operand),
             Expr::Binary { lhs, rhs, .. } => {
                 self.visit(lhs);
@@ -206,8 +206,8 @@ impl Binder<'_, '_, '_> {
                     "unknown-function",
                     name_span,
                     format!(
-                        "`{name}` is not a DAX function (not in the function catalog, nor a \
-                         user-defined function of the model)"
+                        "`{name}` is not a DAX function, nor a user-defined function of the model{}",
+                        near(name, crate::functions::all().iter().map(|f| f.name))
                     ),
                 )),
                 None => self.diags.push(Raw::warning(
@@ -255,7 +255,10 @@ impl Binder<'_, '_, '_> {
         self.diags.push(Raw::error(
             "unknown-table",
             span,
-            format!("unknown {what} `{name}`"),
+            format!(
+                "unknown {what} `{name}`{}",
+                near(name, table_names(names.model()))
+            ),
         ));
     }
 
@@ -289,7 +292,7 @@ impl Binder<'_, '_, '_> {
                     self.diags.push(Raw::error(
                         "unknown-table",
                         table_span.unwrap_or(span),
-                        format!("unknown table `{t}`"),
+                        format!("unknown table `{t}`{}", near(t, table_names(names.model()))),
                     ));
                     return;
                 };
@@ -301,7 +304,11 @@ impl Binder<'_, '_, '_> {
                     self.diags.push(Raw::error(
                         "unknown-column",
                         span,
-                        format!("table `{}` has no column or measure `{name}`", tbl.table.name),
+                        format!(
+                            "table `{}` has no column or measure `{name}`{}",
+                            tbl.table.name,
+                            near(name, field_names(tbl.table))
+                        ),
                     ));
                 }
             }
@@ -315,12 +322,38 @@ impl Binder<'_, '_, '_> {
                     self.diags.push(Raw::error(
                         "unknown-reference",
                         span,
-                        format!("`[{name}]` is not a measure or a column of any table"),
+                        format!(
+                            "`[{name}]` is not a measure or a column of any table{}",
+                            near(name, names.model().tables.iter().flat_map(field_names))
+                        ),
                     ));
                 }
             }
         }
     }
+}
+
+/// Most names compared with an unknown one: a large model may hold thousands of broken references.
+const MAX_NEAR: usize = 2_000;
+
+/// The end of a message about the unknown `name`: the closest of `names`, if one is close.
+fn near<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> String {
+    bicraft_visuals::suggest(name, names.take(MAX_NEAR))
+        .map(|n| format!("; did you mean `{n}`?"))
+        .unwrap_or_default()
+}
+
+fn table_names(m: &bicraft_model::SemanticModel) -> impl Iterator<Item = &str> {
+    m.tables.iter().map(|t| t.name.as_str())
+}
+
+fn field_names(t: &bicraft_model::Table) -> impl Iterator<Item = &str> {
+    t.measures.iter().map(|x| x.name.as_str()).chain(
+        t.columns
+            .iter()
+            .filter(|c| !c.is_row_number())
+            .map(|c| c.name.as_str()),
+    )
 }
 
 /// The measure a `[_<measure> FormatString]` reference names: the format string of that measure
@@ -367,9 +400,32 @@ pub(crate) fn model_function(model: &bicraft_model::SemanticModel, name: &str) -
         })
 }
 
+/// The columns of `COLUMNSTATISTICS` (learn.microsoft.com/dax/columnstatistics-function-dax).
+const STATISTICS: &[&str] = &[
+    "Table Name",
+    "Column Name",
+    "Min",
+    "Max",
+    "Cardinality",
+    "Max Length",
+];
+
+/// The columns of `LINEST` and `LINESTX` that are not numbered
+/// (learn.microsoft.com/dax/linest-function-dax).
+const LINE: &[&str] = &[
+    "Intercept",
+    "StandardErrorIntercept",
+    "CoefficientOfDetermination",
+    "StandardError",
+    "FStatistic",
+    "DegreesOfFreedom",
+    "RegressionSumOfSquares",
+    "ResidualSumOfSquares",
+];
+
 /// Column names an expression declares itself: string arguments of ADDCOLUMNS-like functions, the
-/// `Value`/`Value1..n` columns of table constructors, and the fixed names of GENERATESERIES and
-/// CALENDAR.
+/// `Value`/`Value1..n` columns of table constructors, and the fixed names of GENERATESERIES,
+/// CALENDAR, COLUMNSTATISTICS and LINEST.
 pub(crate) fn collect_declared_columns(expr: &Expr, out: &mut HashSet<String>) {
     let mut stack = vec![expr];
     while let Some(e) = stack.pop() {
@@ -387,6 +443,17 @@ pub(crate) fn collect_declared_columns(expr: &Expr, out: &mut HashSet<String>) {
                 }
                 if let Some(cols) = crate::info::info_columns(name) {
                     out.extend(cols.iter().map(|(c, _)| c.to_ascii_uppercase()));
+                }
+                if name.eq_ignore_ascii_case("COLUMNSTATISTICS") {
+                    out.extend(STATISTICS.iter().map(|c| c.to_ascii_uppercase()));
+                }
+                if name.eq_ignore_ascii_case("LINEST") || name.eq_ignore_ascii_case("LINESTX") {
+                    out.extend(LINE.iter().map(|c| c.to_ascii_uppercase()));
+                    // (as many as there are x: the arguments, but the table and y)
+                    for i in 1..args.len() {
+                        out.insert(format!("SLOPE{i}"));
+                        out.insert(format!("STANDARDERRORSLOPE{i}"));
+                    }
                 }
                 if name.eq_ignore_ascii_case("CALENDAR") || name.eq_ignore_ascii_case("CALENDARAUTO") {
                     out.insert("DATE".into());
@@ -428,6 +495,7 @@ pub(crate) fn collect_declared_columns(expr: &Expr, out: &mut HashSet<String>) {
             }
             Expr::Number { .. }
             | Expr::Str { .. }
+            | Expr::Date { .. }
             | Expr::Bool { .. }
             | Expr::Name { .. }
             | Expr::Column { .. } => {}

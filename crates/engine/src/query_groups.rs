@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::edit::{Edit, apply, check_name};
 use crate::mquery::is_m;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_text, str_param};
 
 /// Most query groups a model keeps.
 const MAX_GROUPS: usize = 10_000;
@@ -29,15 +29,7 @@ const SEP: char = '\\';
 
 /// The model's `queryGroups` list (created when absent).
 fn group_list(m: &mut SemanticModel) -> Result<&mut Vec<Value>, String> {
-    let v = m
-        .extra
-        .entry("queryGroups")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if !v.is_array() {
-        *v = Value::Array(Vec::new());
-    }
-    v.as_array_mut()
-        .ok_or_else(|| "internal: queryGroups is not a list".to_string())
+    crate::perspective_edit::model_list(m, "queryGroups")
 }
 
 fn folder_of(g: &Value) -> Option<&str> {
@@ -272,32 +264,12 @@ fn move_all(m: &mut SemanticModel, from: &str, to: Option<&str>) -> Result<Vec<S
     Ok(queries)
 }
 
-/// Whether a table's partition is in group `folder` or under it (a PBIX with data cannot
-/// change partitions in place).
-fn touches_partitions(m: &SemanticModel, folder: &str) -> bool {
-    m.tables.iter().any(|t| {
-        t.partitions.iter().any(|p| {
-            p.extra
-                .get("queryGroup")
-                .and_then(Value::as_str)
-                .is_some_and(|f| moved(f, folder, None).is_some())
-        })
-    })
-}
-
-fn refuse_partitions_on_pbix(s: &Session, what: &str) -> Result<(), String> {
-    crate::partition::refuse_on_pbix(
-        s,
-        &format!("{what} (a table's query group is kept on its partition)"),
-    )
-}
-
 /// `query_group.add {folder, description?}`.
 pub(crate) fn query_group_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["folder", "description"])?;
     let folder = str_param(p, "folder")?;
     check_folder(folder)?;
-    let description = opt_str(p, "description")?.map(str::to_string);
+    let description = opt_text(p, "description")?.map(str::to_string);
     if has_group(crate::commands::model(s)?, folder) {
         return Err(format!("a query group named `{folder}` already exists"));
     }
@@ -316,6 +288,15 @@ pub(crate) fn query_group_add(s: &mut Session, p: &Value) -> Result<Value, Strin
     })
 }
 
+fn no_group(m: &SemanticModel, folder: &str) -> String {
+    crate::not_found::with_names(
+        format!("no query group named {}", crate::not_found::quoted(folder)),
+        folder,
+        "groups",
+        groups(m).iter().filter_map(folder_of),
+    )
+}
+
 /// `query_group.rename {folder, new_folder}`: the queries and subgroups follow.
 pub(crate) fn query_group_rename(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["folder", "new_folder"])?;
@@ -324,16 +305,13 @@ pub(crate) fn query_group_rename(s: &mut Session, p: &Value) -> Result<Value, St
     check_folder(new_folder)?;
     let m = crate::commands::model(s)?;
     if !has_group(m, folder) {
-        return Err(format!("no query group named `{folder}`"));
+        return Err(no_group(m, folder));
     }
     if !same(folder, new_folder) && has_group(m, new_folder) {
         return Err(format!("a query group named `{new_folder}` already exists"));
     }
     if moved(new_folder, folder, None).is_some() && !same(folder, new_folder) {
         return Err(format!("query group `{folder}` cannot move under itself"));
-    }
-    if touches_partitions(m, folder) {
-        refuse_partitions_on_pbix(s, "renaming a table's query group")?;
     }
     apply(s, &Value::Null, |m| {
         // listed first, so a group only queries named keeps its place
@@ -352,10 +330,7 @@ pub(crate) fn query_group_remove(s: &mut Session, p: &Value) -> Result<Value, St
     let folder = str_param(p, "folder")?;
     let m = crate::commands::model(s)?;
     if !has_group(m, folder) {
-        return Err(format!("no query group named `{folder}`"));
-    }
-    if touches_partitions(m, folder) {
-        refuse_partitions_on_pbix(s, "removing a table's query group")?;
+        return Err(no_group(m, folder));
     }
     let parent = folder.rsplit_once(SEP).map(|(p, _)| p.to_string());
     apply(s, &Value::Null, |m| {
@@ -391,7 +366,7 @@ pub(crate) fn query_group_order(s: &mut Session, p: &Value) -> Result<Value, Str
         .iter()
         .find(|f| same(f, folder))
         .cloned()
-        .ok_or_else(|| format!("no query group named `{folder}`"))?;
+        .ok_or_else(|| no_group(m, folder))?;
     let parent = parent_of(&actual).map(str::to_string);
     let mut siblings: Vec<String> = all
         .into_iter()
@@ -512,11 +487,8 @@ pub(crate) fn query_set_group(s: &mut Session, p: &Value) -> Result<Value, Strin
         }
         true
     } else {
-        return Err(format!("the model has no query `{name}`"));
+        return Err(crate::not_found::query(m, name));
     };
-    if table {
-        refuse_partitions_on_pbix(s, "moving a table's query to a group")?;
-    }
     // a group named in another case is that group
     let group = group.map(|g| {
         groups(m)
@@ -651,7 +623,6 @@ pub(crate) fn query_set_load(s: &mut Session, p: &Value) -> Result<Value, String
     allow(p, &["name", "load", "data_root"])?;
     let name = str_param(p, "name")?;
     let load = opt_bool(p, "load")?.ok_or("missing parameter `load` (true or false)")?;
-    crate::partition::refuse_on_pbix(s, "turning a query's load on or off")?;
     let saved = crate::model_props::Saved::take(s);
     let root = s.data_root.clone();
     let r = if load {
@@ -680,7 +651,7 @@ fn load_off(s: &mut Session, name: &str) -> Result<Value, String> {
         .tables
         .iter()
         .find(|t| same(&t.name, name))
-        .ok_or_else(|| format!("the model has no query `{name}`"))?;
+        .ok_or_else(|| crate::not_found::query(m, name))?;
     let actual = t.name.clone();
     let [part] = t.partitions.as_slice() else {
         return Err(format!(
@@ -759,7 +730,7 @@ fn load_on(s: &mut Session, p: &Value, name: &str) -> Result<Value, String> {
         .expressions
         .iter()
         .find(|e| same(&e.name, name))
-        .ok_or_else(|| format!("the model has no query `{name}`"))?;
+        .ok_or_else(|| crate::not_found::query(m, name))?;
     if !(e.kind.is_empty() || is_m(&e.kind)) {
         return Err(format!("query `{}` is not Power Query (M)", e.name));
     }

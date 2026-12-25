@@ -9,6 +9,7 @@ mod idp;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
+use bicraft_auth::introspect::IntrospectionConfig;
 use bicraft_auth::{AuthConfig, Authenticator, Denial, Grant, IssuerConfig, Secret, Source};
 use idp::{Idp, Key, hmac_token, now};
 use serde_json::{Value, json};
@@ -349,7 +350,11 @@ fn discovery_must_name_the_same_issuer() {
     let a = auth(&idp);
     refused(&a, &ec.token(&idp.claims(AUD)), "issuer keys unavailable");
     assert_eq!(idp.jwks_fetches.load(Ordering::SeqCst), 0);
-    assert_eq!(a.prefetch(), std::slice::from_ref(&idp.issuer));
+    let unfetched = a.prefetch();
+    assert!(
+        unfetched.len() == 1 && unfetched[0].0 == idp.issuer && !unfetched[0].1.is_empty(),
+        "{unfetched:?}"
+    );
     // a configured jwks_uri skips discovery
     let mut c = issuer(&idp);
     c.jwks_uri = Some(format!("{}/certs", idp.issuer));
@@ -596,4 +601,141 @@ fn certificate_bound_tokens() {
         bicraft_auth::Cidr::parse("10.0.0.0/8").unwrap(),
     ]));
     assert!(Authenticator::new(no_source).unwrap_err().contains("OIDC"));
+}
+
+/// Keycloak's access tokens are JWTs whatever its settings: only asking it about them shows a
+/// session it ended (`cargo xtask idp-check`).
+#[test]
+fn signed_tokens_are_introspected_when_asked() {
+    let ec = Key::ec("k");
+    let idp = Idp::start(&[&ec]);
+    let make = |jwt: bool| {
+        let mut c = issuer(&idp);
+        c.introspection = Some(IntrospectionConfig {
+            endpoint: idp.introspection_endpoint(),
+            client_id: "bicraft".into(),
+            client_secret: Secret(b"secret".to_vec()),
+            cache_secs: 0,
+            jwt,
+        });
+        auth_with(vec![c], None)
+    };
+    let answer = |v: Value| *idp.introspection.lock().unwrap() = v;
+    let asked = || idp.introspections.load(Ordering::SeqCst);
+    let a = make(true);
+    assert!(a.prefetch().is_empty());
+    assert_eq!(
+        idp.jwks_fetches.load(Ordering::SeqCst),
+        1,
+        "its keys are needed from the start"
+    );
+
+    let claims = idp.claims(AUD);
+    let token = ec.token(&claims);
+    // an answer may say no more than `active`: the signed claims stand
+    answer(json!({"active": true}));
+    assert_eq!(check(&a, &token).unwrap().groups, ["bi-team"]);
+    // the session was ended at the provider
+    answer(json!({"active": false}));
+    refused(&a, &token, "token not active");
+    // without `jwt` the issuer is not asked, and the token holds until it expires
+    let before = asked();
+    check(&make(false), &token).unwrap();
+    // nor is it asked about a token refused here
+    refused(
+        &a,
+        &ec.token(&with(claims.clone(), "exp", json!(now() - 600))),
+        "token expired",
+    );
+    refused(&a, &Key::ec("k").token(&claims), "invalid signature");
+    assert_eq!(asked(), before);
+
+    // a lightweight token: who it is for and whom it names come from the answer
+    let light = ec.token(&without(without(without(claims.clone(), "aud"), "sub"), "groups"));
+    answer(json!({"active": true, "iss": idp.issuer, "aud": AUD, "sub": "user-2", "groups": ["bi-viewers"]}));
+    let id = check(&a, &light).unwrap();
+    assert_eq!(
+        (id.subject.as_str(), id.groups),
+        ("user-2", vec!["bi-viewers".to_string()])
+    );
+    // where both speak, the answer is right
+    answer(json!({"active": true, "aud": "someone-else"}));
+    refused(&a, &token, "token not issued for this resource");
+    // the certificate the token itself is bound to is never dropped
+    let x5t = bicraft_auth::b64::encode(&cert_thumbprint("server.pem"));
+    let bound = ec.token(&with(claims, "cnf", json!({"x5t#S256": x5t})));
+    answer(json!({"active": true}));
+    refused(&a, &bound, "token needs a client certificate");
+}
+
+/// A provider's logout token ends the access tokens of its session, or of the person when it names
+/// no session, and nothing else; a token that is not one, or is for another client, ends nothing.
+#[test]
+fn a_logout_token_ends_its_session_only() {
+    let (ec, forger) = (Key::ec("k"), Key::ec("k"));
+    let idp = Idp::start(&[&ec]);
+    let a = auth_with(
+        vec![IssuerConfig {
+            logout_clients: vec!["app".into()],
+            ..issuer(&idp)
+        }],
+        None,
+    );
+    let access = |sub: &str, sid: Option<&str>, iat: i64| {
+        let c = with(with(idp.claims(AUD), "sub", json!(sub)), "iat", json!(iat));
+        ec.token(&match sid {
+            Some(s) => with(c, "sid", json!(s)),
+            None => c,
+        })
+    };
+    let t = now();
+    let (one, two) = (access("ana", Some("s1"), t - 9), access("ana", Some("s2"), t - 9));
+    let (plain, bob) = (access("ana", None, t - 9), access("bob", None, t - 9));
+    let event = "http://schemas.openid.net/event/backchannel-logout";
+    let logout = json!({"iss": idp.issuer, "aud": "app", "iat": t, "exp": t + 60, "jti": "1",
+        "events": {event: {}}, "sid": "s1"});
+    // what is no logout token of this client: nothing ends
+    let bad = [
+        ("another client", with(logout.clone(), "aud", json!("other"))),
+        ("an ID token's nonce", with(logout.clone(), "nonce", json!("n"))),
+        ("no event", without(logout.clone(), "events")),
+        ("another event", with(logout.clone(), "events", json!({"x": {}}))),
+        ("no session nor person", without(logout.clone(), "sid")),
+        ("no expiry", without(logout.clone(), "exp")),
+        ("expired", with(logout.clone(), "exp", json!(t - 600))),
+        ("no issue time", without(logout.clone(), "iat")),
+        (
+            "another issuer",
+            with(logout.clone(), "iss", json!("https://x.example")),
+        ),
+        ("an access token", with(idp.claims("app"), "sid", json!("s1"))),
+    ];
+    for (what, claims) in &bad {
+        assert!(a.logout(&ec.token(claims)).is_err(), "{what}");
+    }
+    assert!(a.logout(&forger.token(&logout)).is_err(), "a forged one");
+    assert!(
+        auth(&idp).logout(&ec.token(&logout)).is_err(),
+        "no client configured"
+    );
+    check(&a, &one).unwrap();
+    // the session named, not the person's others
+    a.logout(&ec.token(&logout)).unwrap();
+    refused(&a, &one, "token not active");
+    for (who, token) in [("s2", &two), ("no session", &plain), ("bob", &bob)] {
+        assert!(check(&a, token).is_ok(), "{who}");
+    }
+    // the person: every session begun until then
+    let person = without(with(logout.clone(), "sub", json!("ana")), "sid");
+    a.logout(&ec.token(&person)).unwrap();
+    refused(&a, &two, "token not active");
+    refused(&a, &plain, "token not active");
+    check(&a, &bob).unwrap();
+    check(&a, &access("ana", Some("s3"), t + 1)).unwrap();
+    // and it is no access token, whoever its audience is
+    refused(
+        &a,
+        &ec.token(&with(with(logout, "aud", json!(AUD)), "sid", json!("s9"))),
+        "a logout token is no access token",
+    );
 }

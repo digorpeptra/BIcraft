@@ -1194,7 +1194,6 @@ fn large_models_rewrite_for_the_engine() {
                 replace_system(st, &u.table);
             }
         }
-        drop(replace_system);
         std::fs::write(
             out.join("rewrite.json"),
             serde_json::to_vec_pretty(&list).unwrap(),

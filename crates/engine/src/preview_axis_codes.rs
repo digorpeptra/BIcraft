@@ -16,8 +16,8 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Agg, Ctx, Eval, Fail, Field, GROUP_BLOCK, Grid, HIDDEN, Kind, Leaf, Miss, Out, Query, Total, cell_json,
-    compare, eval, model_table, order_spec, unsupported,
+    Agg, Ctx, Eval, Fail, Field, GROUP_BLOCK, Grid, HIDDEN, Kind, Leaf, LeafRead, LeafValue, Miss, Out,
+    Query, Total, add_row, cell_json, compare, eval, fill_codes, model_table, order_spec, unsupported,
 };
 
 /// Most slots (axis values × legend values) one chart fills: past it, the evaluated rows.
@@ -55,7 +55,7 @@ pub(super) fn first(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, row_reader: Op
                 }
                 return Some(g);
             }
-            Err(Fail::Unsupported(r) | Fail::Miss(Miss::Error(r) | Miss::Unavailable(r))) => r,
+            Err(f) => f.reason(),
         },
     };
     if let Some(t) = ctx.st.trace.as_mut() {
@@ -90,7 +90,7 @@ fn point_y(o: &Out) -> Option<f64> {
         Out::Cell(CellValue::Int(n)) => Some(*n as f64),
         Out::Cell(CellValue::Real(x)) => x.is_finite().then_some(*x),
         Out::Cell(CellValue::Decimal(n)) => Some(*n as f64 / 10_000.0),
-        Out::Blank | Out::Cell(_) => None,
+        Out::Blank | Out::Cell(_) | Out::Wrong(_) => None,
     }
 }
 
@@ -161,6 +161,74 @@ fn sorted_by_other(ev: &Eval<'_, '_>, table: &str, column: &str) -> bool {
         .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
         .and_then(|c| c.sort_by_column.as_deref())
         .is_some_and(|s| !s.eq_ignore_ascii_case(column))
+}
+
+/// Whether no slot has two rows (a line over a table's key: every point is one row).
+fn one_row_each(rows: &[u32], slots: usize) -> bool {
+    let mut met = vec![false; slots];
+    rows.iter().all(|slot| {
+        met.get_mut(*slot as usize)
+            .is_none_or(|met| !std::mem::replace(met, true))
+    })
+}
+
+/// Gives `set` the value of `leaf` in the slot of each row, `rows`, when no slot has two
+/// ([`one_row_each`]): what [`Eval::leaf_accs`] and [`LeafRead::finish`] give, without an
+/// accumulator kept for each slot. Returns how the leaf is read.
+fn values_alone(
+    ev: &mut Eval<'_, '_>,
+    leaf: &Leaf,
+    rows: &[u32],
+    set: &mut impl FnMut(usize, Out),
+) -> Result<LeafRead, Fail> {
+    let read = ev.leaf_read(leaf)?;
+    if read.views.iter().any(|view| view.col.rows() != rows.len()) {
+        return Err(Fail::Miss(Miss::Error(format!(
+            "columns of '{}' have different lengths",
+            leaf.table
+        ))));
+    }
+    // a sum or an average of one number is that number
+    let number = match (&read.value, leaf.agg, read.views.first()) {
+        (LeafValue::Code, Agg::Sum | Agg::Avg, Some(view))
+            if read.kind != Kind::Currency
+                && view.scaled.is_none()
+                && view.wholes.is_none()
+                && read.keep.iter().all(Option::is_none) =>
+        {
+            Some(&view.nums)
+        }
+        _ => None,
+    };
+    let block = GROUP_BLOCK.min(rows.len());
+    let mut codes: Vec<Vec<u32>> = read.views.iter().map(|_| vec![0u32; block]).collect();
+    let (mut buf, mut vals) = (Vec::new(), Vec::new());
+    for (b, slots) in rows.chunks(GROUP_BLOCK).enumerate() {
+        let start = b.saturating_mul(GROUP_BLOCK);
+        fill_codes(&read, &mut codes, start, slots.len(), &mut buf);
+        if let (Some(nums), Some(codes)) = (number, codes.first()) {
+            for (slot, code) in slots.iter().zip(codes) {
+                if *slot != HIDDEN
+                    && let Some(Some(x)) = nums.get(*code as usize)
+                {
+                    // (one zero and one NaN, as [`bicraft_scan::RealSum::value`] gives)
+                    set(
+                        *slot as usize,
+                        Out::Num(if x.is_nan() { f64::NAN } else { x + 0.0 }),
+                    );
+                }
+            }
+            continue;
+        }
+        for (i, slot) in slots.iter().enumerate() {
+            if *slot != HIDDEN {
+                let mut acc = read.acc(leaf.agg);
+                add_row(&mut acc, leaf.agg, &read, &codes, i, &mut vals);
+                set(*slot as usize, read.finish(leaf.agg, acc));
+            }
+        }
+    }
+    Ok(read)
 }
 
 /// The rows of a chart's whole range over a continuous axis whose points
@@ -280,9 +348,9 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
     };
 
     // each row's slot (axis code + legend code × axis values), per aggregated table
-    let mut slot_of: Vec<(String, Arc<Vec<u32>>)> = Vec::new();
+    let mut slot_of: Vec<(String, Arc<Vec<u32>>, bool)> = Vec::new();
     for leaf in leaves {
-        if slot_of.iter().any(|(t, _)| t.eq_ignore_ascii_case(&leaf.table)) {
+        if slot_of.iter().any(|(t, ..)| t.eq_ignore_ascii_case(&leaf.table)) {
             continue;
         }
         let rows = ev.ctx.rows(&leaf.table)?;
@@ -320,7 +388,8 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
             }
             start += len;
         }
-        slot_of.push((leaf.table.clone(), Arc::new(out)));
+        let alone = one_row_each(&out, slots);
+        slot_of.push((leaf.table.clone(), Arc::new(out), alone));
     }
 
     // each slot's leaf values, slot after slot
@@ -328,16 +397,12 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
     let mut leaf_vals: Vec<Out> = vec![Out::Blank; slots.saturating_mul(width)];
     let mut kinds = vec![Kind::Real; width];
     for (lx, leaf) in leaves.iter().enumerate() {
-        let Some((_, rows)) = slot_of.iter().find(|(t, _)| t.eq_ignore_ascii_case(&leaf.table)) else {
+        let Some((_, rows, alone)) = slot_of.iter().find(|(t, ..)| t.eq_ignore_ascii_case(&leaf.table))
+        else {
             continue;
         };
-        let rows = Arc::clone(rows);
-        let (accs, read) = ev.leaf_accs(leaf, &rows, slots)?;
-        if let Some(k) = kinds.get_mut(lx) {
-            *k = read.kind;
-        }
-        for (slot, acc) in accs.into_iter().enumerate() {
-            let out = read.finish(leaf.agg, acc);
+        let (rows, alone) = (Arc::clone(rows), *alone);
+        let mut set = |slot: usize, out: Out| {
             if out != Out::Blank
                 && let Some(x) = slot
                     .checked_mul(width)
@@ -346,6 +411,18 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
             {
                 *x = out;
             }
+        };
+        let read = if alone {
+            values_alone(ev, leaf, &rows, &mut set)?
+        } else {
+            let (accs, read) = ev.leaf_accs(leaf, &rows, slots)?;
+            for (slot, acc) in accs.into_iter().enumerate() {
+                set(slot, read.finish(leaf.agg, acc));
+            }
+            read
+        };
+        if let Some(k) = kinds.get_mut(lx) {
+            *k = read.result(leaf.agg);
         }
     }
     let leaves_of = |slot: usize| -> &[Out] {
@@ -372,7 +449,7 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
             continue;
         }
         for (i, ir) in &values {
-            let o = eval(ir, lv, &kinds);
+            let o = eval(ir, lv, &kinds).map_err(Fail::from)?;
             *shown_here |= o != Out::Blank;
             if let Some(j) = point_cols.iter().position(|p| p == i)
                 && let Some(y) = slot
@@ -446,13 +523,13 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
         if !*here || c == 0 {
             continue;
         }
-        let Some(value) = cdata.values.get(c) else {
+        if c >= cdata.values.len() {
             continue;
-        };
-        if matches!(value, CellValue::Null) {
+        }
+        if cdata.values.is_blank(c) {
             return unsupported("a blank axis value besides the blank");
         }
-        let (t, date) = place(value).map_err(|r| Fail::Unsupported(r.to_string()))?;
+        let (t, date) = place(&cdata.values.cell(c)).map_err(|r| Fail::Unsupported(r.to_string()))?;
         if *dates.get_or_insert(date) != date {
             return unsupported("dates and numbers on one axis");
         }
@@ -635,16 +712,14 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
                 continue;
             }
             let lv = leaves_of(slot);
-            rows.push(
-                fields
-                    .iter()
-                    .map(|f| match f {
-                        Field::Group(g) if *g == gc => cell_of(cvalues, *c),
-                        Field::Group(_) => cell_of(svalues, *s),
-                        Field::Value(ir) => eval(ir, lv, &kinds),
-                    })
-                    .collect(),
-            );
+            let row = fields.iter().map(|f| {
+                Ok(match f {
+                    Field::Group(g) if *g == gc => cell_of(cvalues, *c),
+                    Field::Group(_) => cell_of(svalues, *s),
+                    Field::Value(ir) => eval(ir, lv, &kinds)?,
+                })
+            });
+            rows.push(row.collect::<Result<_, super::currency::Wrong>>()?);
         }
     }
     let meta = reduced.then(|| {

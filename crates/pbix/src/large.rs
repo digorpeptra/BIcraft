@@ -101,8 +101,8 @@ impl Ranges for Streamed<'_> {
 
 /// Reads the model from a backup through `ranges`.
 fn read_model(ranges: &mut dyn Ranges) -> Result<SemanticModel, Error> {
-    let (_, sqlitedb) = read_index(ranges, LOOKBEHIND)?;
-    Ok(bicraft_metadata::read_sqlitedb(&sqlitedb)?)
+    let (index, sqlitedb) = read_index(ranges, LOOKBEHIND)?;
+    crate::model_from_sqlitedb(&sqlitedb, index.compatibility_level)
 }
 
 /// A backup read through a function of (offset, length).
@@ -163,7 +163,7 @@ fn read_index(
             &fetched_log
         }
     };
-    let index = bicraft_abf::streamed_index(header.clone(), directory, log)?;
+    let mut index = bicraft_abf::streamed_index(header.clone(), directory, log)?;
     let meta = index.metadata_entry().ok_or(Error::NoMetadata)?;
     let (meta_at, meta_len) = (meta.offset as u64, meta.size as u64);
     if meta_len > MAX_STREAMED_FILE_BYTES {
@@ -178,6 +178,12 @@ fn read_index(
         }
     };
     let sqlitedb = sqlitedb.to_vec();
+    if let Some((at, len)) = index.database_entry().map(|e| (e.offset as u64, e.size as u64)) {
+        index.compatibility_level = match within(at, len) {
+            Some(b) => bicraft_abf::compatibility_level(b),
+            None => bicraft_abf::compatibility_level(&ranges.fetch(at, len)?),
+        };
+    }
     Ok((index, sqlitedb))
 }
 
@@ -203,14 +209,14 @@ fn read_by_ranges(part: &[u8], limits: &crate::DataModelLimits) -> Option<(Seman
         return None;
     }
     ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
-    let (_, sqlitedb) = backup_index_at(&mut |at, n| {
+    let (index, sqlitedb) = backup_index_at(&mut |at, n| {
         let outside = || out_of_bounds("range", at, n, len as u64);
         let start = usize::try_from(at).map_err(|_| outside())?;
         let end = usize::try_from(n).ok().and_then(|n| start.checked_add(n));
         Ok(ranged.read(start..end.ok_or_else(outside)?)?)
     })
     .ok()?;
-    let model = bicraft_metadata::read_sqlitedb(&sqlitedb).ok()?;
+    let model = crate::model_from_sqlitedb(&sqlitedb, index.compatibility_level).ok()?;
     Some((model, ranged.decoded_jobs()))
 }
 
@@ -243,7 +249,7 @@ pub fn read_data_model_bytes_streamed(bytes: &[u8]) -> Result<SemanticModel, Err
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::structural::{ColumnValues, StructuralData, TableValues};
     use crate::{DataModelLimits, fresh};
@@ -254,6 +260,32 @@ mod tests {
     /// the limits, cut short or damaged is left to the usual reader.
     #[test]
     fn a_model_read_by_ranges_is_the_whole_ones() {
+        let part = random_part();
+        let limits = DataModelLimits::default();
+        let (whole, _) = crate::read_data_model_keeping(&part, &limits).unwrap();
+        let (ranged, (decoded, blocks)) = read_by_ranges(&part, &limits).unwrap();
+        assert_eq!(ranged, whole);
+        assert!(decoded * 2 < blocks, "{decoded} of {blocks}");
+        assert_eq!(
+            read_data_model_ranged(&part, &limits),
+            (part.len() >= RANGED_FROM).then_some(whole)
+        );
+
+        let small = DataModelLimits {
+            max_bytes: 100_000,
+            max_ratio: 1,
+            min_allowance: 0,
+        };
+        assert!(read_by_ranges(&part, &small).is_none());
+        assert!(read_by_ranges(&part[..part.len() - 1], &limits).is_none());
+        let mut bad = part.clone();
+        let end = bad.len();
+        bad[end - 3000..].fill(0xA5);
+        assert!(read_by_ranges(&bad, &limits).is_none());
+    }
+
+    /// A part of two columns of random numbers, of several chunks.
+    pub(crate) fn random_part() -> Vec<u8> {
         let mut x = 1u64;
         let rows = 400_000;
         let mut next = || {
@@ -287,33 +319,13 @@ mod tests {
             ..SemanticModel::default()
         };
         let data = StructuralData {
+            replaced_columns: Vec::new(),
             tables: vec![TableValues {
                 name: "T".into(),
                 columns: columns.to_vec(),
             }],
             columns: Vec::new(),
         };
-        let part = fresh::build_data_model_at(&model, &data, 134_364_379_681_883_581).unwrap();
-        let limits = DataModelLimits::default();
-        let (whole, _) = crate::read_data_model_keeping(&part, &limits).unwrap();
-        let (ranged, (decoded, blocks)) = read_by_ranges(&part, &limits).unwrap();
-        assert_eq!(ranged, whole);
-        assert!(decoded * 2 < blocks, "{decoded} of {blocks}");
-        assert_eq!(
-            read_data_model_ranged(&part, &limits),
-            (part.len() >= RANGED_FROM).then_some(whole)
-        );
-
-        let small = DataModelLimits {
-            max_bytes: 100_000,
-            max_ratio: 1,
-            min_allowance: 0,
-        };
-        assert!(read_by_ranges(&part, &small).is_none());
-        assert!(read_by_ranges(&part[..part.len() - 1], &limits).is_none());
-        let mut bad = part.clone();
-        let end = bad.len();
-        bad[end - 3000..].fill(0xA5);
-        assert!(read_by_ranges(&bad, &limits).is_none());
+        fresh::build_data_model_at(&model, &data, 134_364_379_681_883_581).unwrap()
     }
 }

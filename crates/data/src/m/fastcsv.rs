@@ -11,7 +11,11 @@
 //!     #"Changed Type"
 //! ```
 //!
-//! (also without the last step or the last two, and as nested calls). Instead of building an M
+//! (also without the last step or the last two, and as nested calls; with `Table.ReplaceValue` steps
+//! before the last one that make a mark such as `NA` null or rewrite a separator of its columns of
+//! numbers, and before or after it, that make a text null or rewrite a part of the texts of its columns of
+//! texts, [`Edit`]; of a file unpacked by `Binary.Decompress(…, Compression.GZip)`; and of a file the
+//! query takes out of an archive, [`archived`]). Instead of building an M
 //! value per cell, the file is read in blocks that end at a line break, each parsed on a worker
 //! thread ([`super::csvrows`], with `Csv.Document`'s rules for records) and typed straight into
 //! packed columns with the conversions `Table.TransformColumnTypes` and the load make
@@ -28,18 +32,19 @@
 //! by [`crate::Limits::max_bytes`] here but by `max_file_bytes` and the memory budget
 //! `max_load_bytes`.
 
-use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::{Mutex, mpsc};
 
-use super::ast::{Bindings, Expr};
+use super::ast::{Bindings, Expr, ListItem};
 use super::convert::{self, CultureInfo};
-use super::csvrows::{Part, Shape};
+use super::csvrows::{Edit, Part, Shape};
 use super::eval::{Env, Interp};
+use super::fastload::{Chosen, Columns, choices};
 use super::lib::{self, opt_number, text};
-use super::value::{Facet, Flow, Func, Kind, MType, Num, Value};
+use super::value::{Facet, Flow, Func, Kind, LazyFile, MType, Packing, Value};
+use super::written::{self, Moment};
 use crate::csvscan::{self, Budget, Dialect, Quoting, Rec, Scan, Stop};
 use crate::value::{self as cv, Coercion};
 use crate::{
@@ -55,7 +60,8 @@ const MIN_BLOCK: usize = if cfg!(test) { 97 } else { 256 << 10 };
 /// The recognised query.
 struct Plan {
     path: String,
-    full: PathBuf,
+    file: LazyFile,
+    /// The bytes of the text, about for a packed file.
     size: u64,
     delim: String,
     quoting: Quoting,
@@ -65,12 +71,17 @@ struct Plan {
     /// `ExtraValues.Error`: a record wider than the table falls back to the evaluator.
     extra_error: bool,
     promote: bool,
+    /// The `Table.ReplaceValue` steps before the types, and those after them, in order: the columns and
+    /// what each does.
+    edits: Vec<Replaced>,
+    edits_after: Vec<Replaced>,
     ops: Vec<(String, MType)>,
+    chosen: Chosen,
     culture: CultureInfo,
 }
 
 /// Why the fast path stops.
-enum Outcome {
+pub(super) enum Outcome {
     /// The evaluator runs the query.
     Fallback,
     /// The evaluator's error for this query.
@@ -92,6 +103,14 @@ impl From<Flow> for Outcome {
     }
 }
 
+/// Deepest expression read for its names.
+const MAX_NESTED: usize = 64;
+/// A `Table.ReplaceValue` step: its columns and what it does.
+type Replaced = (Vec<String>, Edit);
+
+/// Most `Table.ReplaceValue` steps read before the types, or after them.
+const MAX_EDITS: usize = 64;
+
 /// Loads `main` by the fast path when it has the shape; `None` otherwise (the caller evaluates
 /// it). `interp` is a fresh interpreter for `opts`.
 #[cfg(test)]
@@ -109,6 +128,21 @@ pub type Sink<'s> = &'s mut (dyn FnMut(TableData) -> Result<(), Error> + Send);
 /// A [`Sink`] also given, with each chunk, the error values each of its columns held (loaded
 /// as blanks).
 pub type CountSink<'s> = &'s mut (dyn FnMut(crate::Chunk, &[usize]) -> Result<(), Error> + Send);
+
+/// The bytes of the text `main` reads, about, and its columns, when it has the shape of a query read here.
+pub(super) fn columns(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<(u64, Columns)> {
+    let plan = plan(main, interp, opts).ok()?;
+    let (mut loader, blocks) = open(&plan, interp, opts, None, false).ok()?;
+    let mut blocks = Blocks {
+        size: MIN_BLOCK.min(1 << 16),
+        ..blocks
+    };
+    begin(&mut loader, interp, &mut blocks).ok()?;
+    let header = loader.header?;
+    let columns = header.names.iter().zip(&header.specs);
+    let columns = columns.map(|(name, spec)| (name.to_string(), spec.kind, spec.facet));
+    Some((plan.size, columns.collect()))
+}
 
 /// [`try_load`], handing the rows to `sink` block by block when there is one (`packed`: their
 /// columns may be packed, `super::load_m_chunks`): the table
@@ -190,6 +224,41 @@ impl<'e> Steps<'e> {
         }
     }
 
+    /// Whether `e`, with the steps it reads, only reads local files and takes their bytes apart: the
+    /// functions it names are `File.Contents`, `Folder.Files` and those of bytes, lists, numbers and texts.
+    pub(super) fn only_takes_apart(&self, e: &Expr) -> bool {
+        const FAMILIES: [&str; 8] = [
+            "Binary.",
+            "BinaryEncoding.",
+            "Compression.",
+            "List.",
+            "Number.",
+            "Occurrence.",
+            "Text.",
+            "Folder.Files",
+        ];
+        let mut names = Vec::new();
+        if !free_names(e, &mut Vec::new(), &mut names, 0) {
+            return false;
+        }
+        let mut seen: HashSet<Rc<str>> = HashSet::new();
+        while let Some(n) = names.pop() {
+            if !seen.insert(Rc::clone(&n)) {
+                continue;
+            }
+            let step = self.bindings.and_then(|b| b.iter().find(|(name, _)| *name == n));
+            let known = match step {
+                Some((_, x)) => free_names(x, &mut Vec::new(), &mut names, 0),
+                None if self.bound(&n) => false,
+                None => &*n == "File.Contents" || FAMILIES.iter().any(|f| n.starts_with(f)),
+            };
+            if !known {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The value of an argument (`None`: null); `None` when it raises.
     pub(super) fn value(&self, interp: &mut Interp, e: Option<&Expr>) -> Option<Value> {
         self.eval(interp, e).ok()
@@ -203,6 +272,48 @@ impl<'e> Steps<'e> {
     }
 }
 
+/// The names `e` reads that are not its own (`own`: those around it), added to `out`; `false` for an
+/// expression of a kind that taking a file out of an archive does not use.
+fn free_names(e: &Expr, own: &mut Vec<Rc<str>>, out: &mut Vec<Rc<str>>, depth: usize) -> bool {
+    if depth > MAX_NESTED {
+        return false;
+    }
+    let depth = depth + 1;
+    let kept = own.len();
+    let mut all =
+        |list: &[&Expr], own: &mut Vec<Rc<str>>| list.iter().all(|e| free_names(e, own, out, depth));
+    let read = match e {
+        Expr::Const(_) => true,
+        Expr::Ident(n) => {
+            if !own.contains(n) {
+                out.push(Rc::clone(n));
+            }
+            true
+        }
+        Expr::Let(b, body) => {
+            own.extend(b.iter().map(|(n, _)| Rc::clone(n)));
+            b.iter().all(|(_, x)| all(&[x], own)) && all(&[body], own)
+        }
+        Expr::Func(params, body) => {
+            own.extend(params.iter().map(|p| Rc::clone(&p.name)));
+            all(&[body], own)
+        }
+        // (a field's name hides nothing here: one read as a step is only one more name looked at)
+        Expr::Record(fields) => fields.iter().all(|(_, x)| all(&[x], own)),
+        Expr::If(a, b, c) => all(&[a, b, c], own),
+        Expr::Call(f, args) => all(&[f], own) && args.iter().all(|a| all(&[a], own)),
+        Expr::Field(x, ..) | Expr::Unary(_, x) | Expr::Error(x) => all(&[x], own),
+        Expr::Item(a, b, _) | Expr::Binary(_, a, b) => all(&[a, b], own),
+        Expr::List(items) => items.iter().all(|i| match i {
+            ListItem::One(x) => all(&[x], own),
+            ListItem::Range(a, b) => all(&[a, b], own),
+        }),
+        _ => false,
+    };
+    own.truncate(kept);
+    read
+}
+
 pub(super) fn supported(t: &MType) -> bool {
     t.fields.is_none()
         && matches!(
@@ -214,33 +325,127 @@ pub(super) fn supported(t: &MType) -> bool {
                 | Kind::Logical
                 | Kind::Date
                 | Kind::DateTime
+                | Kind::DateTimeZone
                 | Kind::Time
                 | Kind::Duration
         )
 }
 
+/// The replacement a `Table.ReplaceValue` call makes, and its columns, when [`Shape`] can make it on some
+/// of them ([`before_types`]): of a text by null, or of a part of the texts by another.
+fn edit(steps: &Steps<'_>, interp: &mut Interp, args: &[Expr]) -> Option<Replaced> {
+    let [_, old, new, replacer, columns] = args else {
+        return None;
+    };
+    let mut value = |e: &Expr| steps.value(interp, Some(e));
+    let old = text(&value(old)?).ok()?.to_string();
+    let new = value(new)?;
+    let Value::Function(f) = value(replacer)? else {
+        return None;
+    };
+    let Func::Builtin(replacer) = &*f else { return None };
+    let columns = match value(columns)? {
+        Value::List(names) => names
+            .iter()
+            .map(|n| text(n).ok().map(|n| n.to_string()))
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let edit = match (replacer.name, new) {
+        ("Replacer.ReplaceValue", Value::Null) => Edit::Blank(old),
+        ("Replacer.ReplaceText", Value::Text(new)) if !old.is_empty() => Edit::Part(old, new.to_string()),
+        _ => return None,
+    };
+    Some((columns, edit))
+}
+
+/// Whether `e` can be made on the texts of a column of type `fast` before they are converted: any on
+/// texts, else of a text without a digit by null, or of a character that numbers have neither as a digit,
+/// a sign nor a decimal separator.
+fn before_types(e: &Edit, fast: Fast) -> bool {
+    match (e, fast) {
+        (_, Fast::Text) => true,
+        (_, Fast::General) => false,
+        (Edit::Blank(old), _) => {
+            !old.is_empty()
+                && !old.bytes().any(|b| b.is_ascii_digit())
+                && cv::parse_bool(old.trim()).is_none()
+        }
+        (Edit::Part(old, _), Fast::Int | Fast::Number | Fast::Currency) => separator(old),
+        (Edit::Part(..), _) => false,
+    }
+}
+
+/// The `Table.ReplaceValue` steps that end with `top`, and the step they start from.
+fn replaced<'e>(
+    steps: &Steps<'e>,
+    interp: &mut Interp,
+    top: &'e Expr,
+) -> Result<(Vec<Replaced>, &'e Expr), Outcome> {
+    use Outcome::Fallback;
+    let (mut edits, mut from) = (Vec::new(), top);
+    while edits.len() < MAX_EDITS
+        && let Some(a) = steps.call(interp, from, "Table.ReplaceValue")
+    {
+        edits.push(edit(steps, interp, a).ok_or(Fallback)?);
+        from = steps.resolve(a.first().ok_or(Fallback)?);
+    }
+    edits.reverse();
+    Ok((edits, from))
+}
+
+/// Whether `old` is one character that no number read in place has ([`super::csvrows`]).
+fn separator(old: &str) -> bool {
+    let mut chars = old.chars();
+    let one = chars.next().filter(|_| chars.next().is_none());
+    one.is_some_and(|c| !c.is_ascii() || matches!(c, ' ' | '\''))
+}
+
 fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, Outcome> {
     use Outcome::Fallback;
     let (steps, body) = Steps::of(main, interp, opts);
-    let top = steps.resolve(body);
+    let (last, top) = choices(&steps, interp, steps.resolve(body)).ok_or(Fallback)?;
+    let (mut edits_after, top) = replaced(&steps, interp, top)?;
     let (types_args, after_types) = match steps.call(interp, top, "Table.TransformColumnTypes") {
         Some(a) => (Some(a), steps.resolve(a.first().ok_or(Fallback)?)),
         None => (None, top),
     };
-    let (promote_args, after_promote) = match steps.call(interp, after_types, "Table.PromoteHeaders") {
+    let (first, after_types) = choices(&steps, interp, after_types).ok_or(Fallback)?;
+    // (one of a column that is not there any more is the evaluator's to report)
+    let there = |name| first.iter().all(|(keep, names)| names.contains(name) == *keep);
+    if !edits_after.iter().flat_map(|(names, _)| names).all(there) {
+        return Err(Fallback);
+    }
+    // (columns chosen before replacements are the evaluator's)
+    let (edits, after_edits) = match types_args {
+        Some(_) => replaced(&steps, interp, after_types)?,
+        // no types: every column is one of texts
+        None => (std::mem::take(&mut edits_after), after_types),
+    };
+    let (promote_args, after_promote) = match steps.call(interp, after_edits, "Table.PromoteHeaders") {
         Some(a) => (Some(a), steps.resolve(a.first().ok_or(Fallback)?)),
-        None => (None, after_types),
+        None => (None, after_edits),
     };
     let csv_args = steps
         .call(interp, after_promote, "Csv.Document")
         .ok_or(Fallback)?;
-    let content = steps.resolve(csv_args.first().ok_or(Fallback)?);
-    let fc_args = steps.call(interp, content, "File.Contents").ok_or(Fallback)?;
-    if fc_args.len() != 1 {
-        return Err(Fallback);
+    let mut content = steps.resolve(csv_args.first().ok_or(Fallback)?);
+    let mut gzip = false;
+    if let Some(a) = steps.call(interp, content, "Binary.Decompress") {
+        gzip = matches!(steps.eval(interp, a.get(1))?, Value::Number(n) if n.f() == 0.0);
+        // (deflated data is a file of an archive's: [`archived`])
+        if gzip {
+            content = steps.resolve(a.first().ok_or(Fallback)?);
+        }
     }
-    let path_v = steps.eval(interp, fc_args.first())?;
-    let path = text(&path_v).map_err(|_| Fallback)?.to_string();
+    let path = match steps.call(interp, content, "File.Contents") {
+        Some([path]) => {
+            let path = steps.eval(interp, Some(path))?;
+            Ok(text(&path).map_err(|_| Fallback)?.to_string())
+        }
+        Some(_) => return Err(Fallback),
+        None => Err(archived(&steps, interp, content, gzip).ok_or(Fallback)?),
+    };
 
     // Csv.Document's options, read as `csv_document` reads them.
     let a: Vec<Value> = (1..5)
@@ -288,10 +493,7 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
     if extra == Some(0) {
         return Err(Fallback);
     }
-    if !matches!(
-        encoding.map(|c| c as i64),
-        None | Some(65001 | 1200 | 1201 | 1252 | 28591 | 20127)
-    ) {
+    if !encoding.map(|c| c as i64).is_none_or(read_by_blocks) {
         return Err(Fallback);
     }
 
@@ -300,6 +502,7 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
         lib::culture_arg(interp, &o).map_err(|_| Fallback)?;
     }
     let mut ops = Vec::new();
+    let mut named = HashSet::new();
     let mut culture = interp.culture.clone();
     if let Some(ta) = types_args {
         let list = steps.eval(interp, ta.get(1))?;
@@ -310,22 +513,41 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
                 .map_err(|_| Fallback)?
                 .to_string();
             let ty = lib::mtype(p.get(1).unwrap_or(&Value::Null)).map_err(|_| Fallback)?;
-            if !supported(&ty) || ops.iter().any(|(n, _): &(String, MType)| *n == name) {
+            if !supported(&ty) || !named.insert(name.clone()) {
                 return Err(Fallback);
             }
             ops.push((name, ty));
         }
     }
-    let (full, size) = lib::files::file_to_stream(interp, &path).map_err(|_| Fallback)?;
+    let (path, file, size) = match path {
+        Ok(path) => {
+            let (full, size) = lib::files::file_to_stream(interp, &path).map_err(|_| Fallback)?;
+            let whole = LazyFile::new(full, interp.limits.max_bytes);
+            let file = match gzip {
+                true => whole.unpacked(Packing::Gzip, whole.max).ok_or(Fallback)?,
+                false => whole,
+            };
+            (path, file, size)
+        }
+        Err(file) => {
+            let size = file.stored().map_err(|_| Fallback)?;
+            (file.path.display().to_string(), file, size)
+        }
+    };
     if size > interp.limits.max_file_bytes {
         return Err(Outcome::Fail(Error::LimitExceeded(format!(
             "file `{path}` is larger than {} bytes",
             interp.limits.max_file_bytes
         ))));
     }
+    let size = match file.packings() {
+        [] => size,
+        [Packing::Gzip] if !file.is_archived() => unpacked_size(&file.path, size),
+        _ => sampled_size(&file, size),
+    };
     Ok(Plan {
         path,
-        full,
+        file,
         size,
         delim,
         quoting: if quote_style == 1.0 {
@@ -337,9 +559,91 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
         width,
         extra_error: extra == Some(1),
         promote: promote_args.is_some(),
+        edits,
+        edits_after,
         ops,
+        chosen: Chosen { first, last },
         culture,
     })
+}
+
+/// About how many bytes the gzip file `path` of `size` bytes unpacks to: what its last member says of
+/// itself (the length modulo 2^32), and never less than the file.
+fn unpacked_size(path: &std::path::Path, size: u64) -> u64 {
+    let mut last = [0u8; 4];
+    let read = std::fs::File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::End(-4))?;
+        f.read_exact(&mut last)
+    });
+    match read {
+        Ok(()) => u64::from(u32::from_le_bytes(last)).clamp(size, size.saturating_mul(MOST_PACKED)),
+        Err(_) => size,
+    }
+}
+
+/// About how many bytes a packed file of an archive, `stored` bytes there, unpacks to: as many times more as
+/// its start.
+fn sampled_size(file: &LazyFile, stored: u64) -> u64 {
+    const SAMPLE: u64 = 64 << 10;
+    let mut unpacked = 0u64;
+    let mut buf = [0u8; 8192];
+    // (cut, it ends in an error)
+    if let Ok(mut from) = file.reader(SAMPLE) {
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            unpacked = unpacked.saturating_add(n as u64);
+        }
+    }
+    let ratio = unpacked / stored.clamp(1, SAMPLE);
+    stored.saturating_mul(ratio.clamp(1, MOST_PACKED))
+}
+
+/// How many times its packed size a file of an archive may take beyond the bytes held whole: more than
+/// tables of repeated values do, and far fewer than a file made to swell.
+pub(super) const MOST_SWOLLEN: u64 = 200;
+
+/// The file a query takes out of an archive in a file, to be read there: `content` read nothing else and
+/// calls only the functions that take bytes apart and find one of a list (docs/formats/archives.md).
+/// `gzip`: it is packed with gzip in the archive.
+fn archived(steps: &Steps<'_>, interp: &mut Interp, content: &Expr, gzip: bool) -> Option<LazyFile> {
+    if !steps.only_takes_apart(content) {
+        return None;
+    }
+    let Value::Binary(bin) = steps.value(interp, Some(content))? else {
+        return None;
+    };
+    let file = bin.origin().filter(|f| f.is_archived())?;
+    match gzip {
+        true => file.unpacked(Packing::Gzip, file.max),
+        false => Some(file.clone()),
+    }
+}
+
+/// How many times smaller than its text a file packed with gzip can be (RFC 1951: 258 bytes in two bits).
+const MOST_PACKED: u64 = 1032;
+
+/// What `from` gives, an error once it is more than `left` bytes (`Limits::max_file_bytes`).
+struct Capped<R> {
+    from: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(out)?;
+        self.left = self
+            .left
+            .checked_sub(n as u64)
+            .ok_or_else(|| std::io::Error::other("larger than the cap of a file"))?;
+        Ok(n)
+    }
+}
+
+/// Whether a text in code page `page` is read block by block: UTF-16, UTF-8, and the pages of one byte a
+/// character whose first half is ASCII.
+fn read_by_blocks(page: i64) -> bool {
+    let ascii: Vec<u8> = (0..128).collect();
+    let same = |t: String| t.as_bytes() == ascii;
+    matches!(page, 1200 | 1201) || lib::misc::decode_part(&ascii, Some(page)).is_some_and(same)
 }
 
 /// The fast form of a column's conversion.
@@ -350,8 +654,13 @@ pub(super) enum Fast {
     Int,
     Currency,
     Number,
+    /// A date, or one with its time.
     Date,
+    Time,
+    Logical,
     General,
+    /// The query does not keep the column: its texts are not read.
+    Skip,
 }
 
 /// One column's conversion.
@@ -375,7 +684,7 @@ impl Spec {
         }
     }
 
-    fn of(t: &MType) -> Result<Self, Outcome> {
+    pub(super) fn of(t: &MType) -> Result<Self, Outcome> {
         let declared = match super::column_type(t) {
             Ok(Some(d)) => d,
             Ok(None) => return Ok(Self::text()),
@@ -385,8 +694,10 @@ impl Spec {
             (Kind::Text, _) => Fast::Text,
             (Kind::Number, Facet::Int64) => Fast::Int,
             (Kind::Number, Facet::Currency) => Fast::Currency,
-            (Kind::Number, Facet::None | Facet::Double) => Fast::Number,
-            (Kind::Date | Kind::DateTime, _) => Fast::Date,
+            (Kind::Number, Facet::None | Facet::Double | Facet::Percentage) => Fast::Number,
+            (Kind::Date | Kind::DateTime | Kind::DateTimeZone, _) => Fast::Date,
+            (Kind::Time, _) => Fast::Time,
+            (Kind::Logical, _) => Fast::Logical,
             _ => Fast::General,
         };
         Ok(Spec {
@@ -396,6 +707,15 @@ impl Spec {
             declared,
             fast,
         })
+    }
+
+    pub(super) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// [`Moment::serial`] of the column's type.
+    pub(super) fn serial(&self, m: &Moment) -> Option<f64> {
+        m.serial(self.kind)
     }
 }
 
@@ -411,7 +731,7 @@ pub(super) enum CellErr {
 
 /// The evaluator's conversion of one text cell; `erred` is set when it is an error value
 /// (loaded as a blank).
-fn general(
+pub(super) fn general(
     s: &str,
     spec: &Spec,
     c: &CultureInfo,
@@ -425,7 +745,16 @@ fn general(
         fields: None,
         ext: None,
     };
-    let v = match Value::store(convert::convert_to(&Value::text(s), &ty, c)) {
+    let read = match convert::text_to(s, &ty, c) {
+        // an error loaded as a blank needs no message
+        Some(Ok(None) | Err(Flow::Err(_))) if nulls => {
+            *erred = true;
+            return Ok(CellValue::Null);
+        }
+        Some(Ok(Some(v))) => Ok(v),
+        _ => convert::convert_to(&Value::text(s), &ty, c),
+    };
+    let v = match Value::store(read) {
         Ok(v) => v,
         Err(_) => return Err(CellErr::Fatal),
     };
@@ -444,49 +773,23 @@ fn general(
     .map_err(CellErr::Coerce)
 }
 
-/// One text cell, as `TransformColumnTypes` and the load convert it; `erred` is set when it
-/// converts to an error value (loaded as a blank).
-pub(super) fn convert_cell(
-    s: &str,
-    spec: &Spec,
-    c: &CultureInfo,
-    (sep, nulls): (Option<u8>, bool),
-    buf: &mut String,
-    erred: &mut bool,
-) -> Result<CellValue, CellErr> {
-    match spec.fast {
-        Fast::Text => return Ok(CellValue::Text(s.to_string())),
-        Fast::General => {}
-        // An empty text converts to an error, loaded as a blank.
-        _ if s.is_empty() && nulls => {
-            *erred = true;
-            return Ok(CellValue::Null);
-        }
-        Fast::Int => {
-            if let Some(i) = cv::fast_int(s) {
-                return Ok(CellValue::Int(i));
-            }
-        }
-        Fast::Currency => {
-            if let Some(v) = sep.and_then(|sep| cv::fast_fixed(s, sep)) {
-                return Ok(CellValue::Decimal(v));
-            }
-        }
-        Fast::Number => {
-            if let Some(n) = sep
-                .and_then(|sep| cv::fast_plain_number(s, sep, buf))
-                .and_then(Num::parse)
-            {
-                return Ok(CellValue::Real(n.f()));
-            }
-        }
-        Fast::Date => {
-            if let Some(d) = cv::fast_iso_day(s) {
-                return Ok(CellValue::DateTime(d as f64));
-            }
-        }
+/// One text cell written plainly, as [`general`] converts it; `None` for any other text.
+pub(super) fn plain(s: &str, spec: &Spec, c: &CultureInfo) -> Option<CellValue> {
+    if spec.fast == Fast::Text {
+        return Some(CellValue::Text(s.to_string()));
     }
-    general(s, spec, c, nulls, erred)
+    if s.is_empty() && convert::empty_is_null(spec.kind) {
+        return Some(CellValue::Null);
+    }
+    match spec.fast {
+        Fast::Text | Fast::General | Fast::Skip => None,
+        Fast::Int => c.forms.number(s)?.int().map(CellValue::Int),
+        Fast::Currency => c.forms.number(s)?.ten_thousandths().map(CellValue::Decimal),
+        Fast::Number => c.forms.number(s)?.real().map(CellValue::Real),
+        Fast::Date => spec.serial(&c.forms.moment(s)?).map(CellValue::DateTime),
+        Fast::Time => written::time(s).map(|t| CellValue::DateTime(convert::ticks_to_ole(0, t))),
+        Fast::Logical => cv::parse_bool(s.trim()).map(CellValue::Bool),
+    }
 }
 
 /// The table being loaded.
@@ -504,17 +807,29 @@ struct Loader<'p, 's> {
     rows: usize,
     records: usize,
     text_bytes: usize,
-    /// Bytes held for the whole load: the table kept, a UTF-16 file's text.
+    /// Bytes held for the whole load: the table kept.
     held: usize,
     cell_errs: Vec<Option<(usize, String)>>,
     coerce_errs: Vec<Option<(usize, String)>>,
+    /// The error values of each column of a table kept whole.
+    errors: Vec<usize>,
     budget: Budget,
     sized: bool,
+    /// Bytes of the text the rows given to the sink were read from, and of the whole text.
+    read: (u64, u64),
 }
 
 struct Header {
+    /// The columns of the table.
     names: Vec<Rc<str>>,
     specs: Vec<Spec>,
+    /// The columns of the file, and the place among them of each of the table's.
+    fields: Vec<Spec>,
+    kept: Vec<usize>,
+    /// The replacements in each column of the file; empty: none at all.
+    edits: Vec<Vec<Edit>>,
+    /// The M date type each column is declared with.
+    kinds: Vec<Option<DateKind>>,
 }
 
 impl<'p> Loader<'p, '_> {
@@ -570,19 +885,64 @@ impl<'p> Loader<'p, '_> {
             names.extend((1..=width).map(|i| Rc::from(format!("Column{i}"))));
         }
         let mut specs = vec![Spec::text(); width];
+        let mut kinds = vec![None; width];
+        let mut places: HashMap<&str, usize> = HashMap::with_capacity(width);
+        for (i, n) in names.iter().enumerate() {
+            places.entry(n).or_insert(i);
+        }
         for (name, ty) in &self.plan.ops {
-            let i = names
-                .iter()
-                .position(|n| **n == **name)
-                .ok_or(Outcome::Fallback)?;
-            if let Some(s) = specs.get_mut(i) {
+            let i = *places.get(name.as_str()).ok_or(Outcome::Fallback)?;
+            if let (Some(s), Some(k)) = (specs.get_mut(i), kinds.get_mut(i)) {
                 *s = Spec::of(ty)?;
+                *k = ty.date_kind();
             }
         }
-        self.cols = (0..width).map(|_| Vec::new()).collect();
-        self.cell_errs = vec![None; width];
-        self.coerce_errs = vec![None; width];
-        self.header = Some(Header { names, specs });
+        let mut edits = Vec::new();
+        if !self.plan.edits.is_empty() || !self.plan.edits_after.is_empty() {
+            edits = vec![Vec::new(); width];
+        }
+        let before = self.plan.edits.iter().map(|e| (e, false));
+        for ((names, e), after) in before.chain(self.plan.edits_after.iter().map(|e| (e, true))) {
+            for name in names {
+                let i = *places.get(name.as_str()).ok_or(Outcome::Fallback)?;
+                let fast = specs.get(i).ok_or(Outcome::Fallback)?.fast;
+                let taken = match (after, fast, e) {
+                    // (a number or a date is no text)
+                    (true, Fast::Int | Fast::Number | Fast::Currency, Edit::Blank(_))
+                    | (true, Fast::Date | Fast::Time | Fast::Logical, Edit::Blank(_)) => continue,
+                    (true, fast, _) => fast == Fast::Text,
+                    (false, fast, e) => before_types(e, fast),
+                };
+                let of = edits.get_mut(i).filter(|_| taken).ok_or(Outcome::Fallback)?;
+                of.push(e.clone());
+            }
+        }
+        let all: Vec<(usize, Rc<str>)> = names.into_iter().enumerate().collect();
+        let chosen = self.plan.chosen.of(all, &self.plan.ops, |(_, name)| name);
+        let (kept, names): (Vec<usize>, Vec<_>) = chosen.ok_or(Outcome::Fallback)?.into_iter().unzip();
+        let mut fields = specs.clone();
+        let mut skipped = vec![true; width];
+        for at in &kept {
+            if let Some(skipped) = skipped.get_mut(*at) {
+                *skipped = false;
+            }
+        }
+        for (spec, _) in fields.iter_mut().zip(skipped).filter(|(_, skipped)| *skipped) {
+            spec.fast = Fast::Skip;
+        }
+        let specs: Vec<Spec> = kept.iter().filter_map(|at| specs.get(*at).copied()).collect();
+        let kinds = kept.iter().filter_map(|at| kinds.get(*at).copied()).collect();
+        self.cols = kept.iter().map(|_| Vec::new()).collect();
+        self.cell_errs = vec![None; kept.len()];
+        self.coerce_errs = vec![None; kept.len()];
+        self.header = Some(Header {
+            names,
+            specs,
+            fields,
+            kept,
+            edits,
+            kinds,
+        });
         Ok(Some(if self.plan.promote { next } else { 0 }))
     }
 
@@ -592,12 +952,14 @@ impl<'p> Loader<'p, '_> {
         let culture = &self.plan.culture;
         Ok(Shape {
             dialect: self.dialect(max_cell),
-            specs: h.specs.clone(),
+            specs: h.fields.clone(),
+            kept: h.kept.clone(),
             culture,
             sep: u8::try_from(culture.decimal).ok().filter(u8::is_ascii),
             nulls: self.nulls,
             extra_error: self.plan.extra_error,
             packed: self.packed && self.sink.is_some(),
+            edits: h.edits.clone(),
         })
     }
 
@@ -652,7 +1014,9 @@ impl<'p> Loader<'p, '_> {
                 .saturating_mul(csvscan::CELL_BYTES);
             self.need(cells.saturating_add(part.text_bytes).saturating_add(buffers))?;
             if part.records > 0 && width > 0 {
-                let chunk = self.chunk(part.cols)?;
+                self.read.0 = self.read.0.saturating_add(bytes as u64);
+                let mut chunk = self.chunk(part.cols)?;
+                chunk.set_read(self.read.0.min(self.read.1), self.read.1);
                 if let Some(sink) = self.sink.as_mut() {
                     sink(chunk, &part.errors).map_err(Outcome::Fail)?;
                 }
@@ -660,6 +1024,7 @@ impl<'p> Loader<'p, '_> {
             return Ok(());
         }
         self.text_bytes = self.text_bytes.saturating_add(part.text_bytes);
+        crate::tally(&mut self.errors, &part.errors);
         if self.sized {
             self.keep(part);
         } else {
@@ -724,7 +1089,8 @@ impl<'p> Loader<'p, '_> {
             }
         }
         let cols = std::mem::take(&mut self.cols);
-        let table = self.table(cols)?;
+        let mut table = self.table(cols)?;
+        table.set_errors(std::mem::take(&mut self.errors));
         // A table without columns has no rows, whatever the records.
         let rows = match (&self.sink, table.columns().is_empty()) {
             (_, true) => 0,
@@ -732,24 +1098,6 @@ impl<'p> Loader<'p, '_> {
             (None, false) => table.row_count(),
         };
         Ok((table, rows))
-    }
-
-    /// The M date type each column is declared with.
-    fn date_kinds(&self, h: &Header) -> Vec<Option<DateKind>> {
-        h.names
-            .iter()
-            .map(|n| {
-                let (_, ty) = self.plan.ops.iter().find(|(name, _)| **name == **n)?;
-                match ty.kind {
-                    Kind::Date => Some(DateKind::Date),
-                    Kind::Time => Some(DateKind::Time),
-                    Kind::DateTime => Some(DateKind::DateTime),
-                    Kind::DateTimeZone => Some(DateKind::DateTimeZone),
-                    Kind::Duration => Some(DateKind::Duration),
-                    _ => None,
-                }
-            })
-            .collect()
     }
 
     /// A block's columns `cols` (one per header column) as a chunk.
@@ -764,7 +1112,7 @@ impl<'p> Loader<'p, '_> {
             })
             .collect();
         let mut data = Chunk::new(columns).map_err(Outcome::Fail)?;
-        data.set_date_kinds(self.date_kinds(h));
+        data.set_date_kinds(h.kinds.clone());
         Ok(data)
     }
 
@@ -788,16 +1136,67 @@ impl<'p> Loader<'p, '_> {
             })
             .collect();
         let mut data = TableData::new(columns).map_err(Outcome::Fail)?;
-        data.set_date_kinds(self.date_kinds(h));
+        data.set_date_kinds(h.kinds.clone());
         Ok(data)
+    }
+}
+
+/// How the bytes of a file are its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bytes {
+    Utf8,
+    /// One byte a character, in a code page.
+    Page(i64),
+    /// Two bytes a unit, the low one first or not.
+    Utf16 {
+        low_first: bool,
+    },
+}
+
+impl Bytes {
+    /// The text of whole lines.
+    fn text(self, bytes: Vec<u8>) -> Option<String> {
+        match self {
+            Bytes::Utf16 { low_first } => {
+                let unit = |pair: &[u8; 2]| match low_first {
+                    true => u16::from_le_bytes(*pair),
+                    false => u16::from_be_bytes(*pair),
+                };
+                let units = bytes.as_chunks::<2>().0.iter().map(unit);
+                let mut out = String::with_capacity(bytes.len() / 2 + bytes.len() / 16);
+                for c in char::decode_utf16(units) {
+                    out.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+                Some(out)
+            }
+            Bytes::Page(page) if !bytes.is_ascii() => lib::misc::decode_part(&bytes, Some(page)),
+            _ => match String::from_utf8(bytes) {
+                Ok(s) => Some(s),
+                Err(e) => lib::misc::decode_part(e.as_bytes(), None),
+            },
+        }
+    }
+
+    /// [`block_end`] of these bytes.
+    fn block_end(self, b: &[u8], quoted: bool) -> Option<(usize, bool)> {
+        let Bytes::Utf16 { low_first } = self else {
+            return block_end(b.iter().copied(), quoted.then(|| quotes(b)));
+        };
+        // a unit beyond ASCII is no line break and no quote
+        let unit = |pair: &[u8; 2]| match (low_first, pair) {
+            (true, [c, 0]) | (false, [0, c]) => *c,
+            _ => b'x',
+        };
+        let units = b.as_chunks::<2>().0.iter().map(unit);
+        let quotes = quoted.then(|| units.clone().filter(|c| *c == b'"').count());
+        block_end(units, quotes).map(|(end, cr)| (end * 2, cr))
     }
 }
 
 /// The file's bytes in blocks that end at a line break.
 struct Blocks<'p> {
     from: Box<dyn Read>,
-    /// The code page of the bytes (`None`: UTF-8).
-    page: Option<i64>,
+    how: Bytes,
     /// Bytes per block.
     size: usize,
     /// `QuoteStyle.Csv`: a line break may sit inside a quoted field.
@@ -811,9 +1210,9 @@ struct Blocks<'p> {
 }
 
 impl Blocks<'_> {
-    /// The next block, or `None` after the last. `loader`'s budget covers a line longer than a
-    /// block, for which more is read.
-    fn next(&mut self, loader: &mut Loader<'_, '_>) -> Result<Option<Vec<u8>>, Outcome> {
+    /// The next block and whether a CR alone ends it, or `None` after the last. `loader`'s budget covers a
+    /// line longer than a block, for which more is read.
+    fn next(&mut self, loader: &mut Loader<'_, '_>) -> Result<Option<(Vec<u8>, bool)>, Outcome> {
         if self.done {
             return Ok(None);
         }
@@ -831,57 +1230,63 @@ impl Blocks<'_> {
                 .map_err(|_| Outcome::Fallback)?;
             if got < more {
                 self.done = true;
-                return Ok(Some(buf));
+                return Ok(Some((buf, false)));
             }
-            if let Some(end) = block_end(&buf, self.quoted) {
+            if let Some((end, cr)) = self.how.block_end(&buf, self.quoted) {
                 self.rest.extend_from_slice(buf.get(end..).unwrap_or_default());
                 buf.truncate(end);
-                return Ok(Some(buf));
+                return Ok(Some((buf, cr)));
             }
             loader.need(buf.capacity().saturating_mul(2))?;
         }
     }
-
-    /// The text of a block.
-    fn text(bytes: Vec<u8>, page: Option<i64>) -> Option<String> {
-        if page.is_none() || bytes.is_ascii() {
-            match String::from_utf8(bytes) {
-                Ok(s) => Some(s),
-                Err(e) => lib::misc::decode_part(e.as_bytes(), None),
-            }
-        } else {
-            lib::misc::decode_part(&bytes, page)
-        }
-    }
 }
 
-/// Where a block of `b` ends: after its last line break, the last one with an even number of
-/// quotes before it when a line break may be quoted (after a stray quote none may be: the last one
-/// then). Only a guess there, checked when the blocks are put together.
-fn block_end(b: &[u8], quoted: bool) -> Option<usize> {
-    let mut inside = quoted && b.iter().filter(|c| **c == b'"').count() % 2 == 1;
-    let mut last = None;
-    for (i, c) in b.iter().enumerate().rev() {
+/// How many quotes `b` has, counted by the thread that reads the file for all the others: many bytes at
+/// once, none of the counts of so few bytes being over 255.
+fn quotes(b: &[u8]) -> usize {
+    let few = |b: &[u8]| b.iter().fold(0u8, |n, c| n + u8::from(*c == b'"'));
+    b.chunks(255).map(|b| usize::from(few(b))).sum()
+}
+
+/// Where a block of `b` ends: after its last line feed with an even number of quotes before it when a line
+/// break may be quoted, else after its last CR alone with as many (a file whose lines end so); after a stray
+/// quote none may be there: after the last line break then. And whether that is a CR alone. Only a guess
+/// where breaks are quoted, checked when the blocks are put together.
+/// `quotes`: how many quotes there are, when a line break may be quoted.
+fn block_end(
+    b: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator,
+    quotes: Option<usize>,
+) -> Option<(usize, bool)> {
+    let quoted = quotes.is_some();
+    let mut inside = quotes.is_some_and(|n| n % 2 == 1);
+    let (mut cr, mut quoted_lf, mut quoted_cr) = (None, None, None);
+    let mut next = None;
+    for (i, c) in b.enumerate().rev() {
         match c {
-            b'\n' if !inside => return Some(i + 1),
-            b'\n' if last.is_none() => last = Some(i + 1),
+            b'\n' if !inside => return Some((i + 1, false)),
+            b'\n' => quoted_lf = quoted_lf.or(Some((i + 1, false))),
+            // what follows the last byte is not known
+            b'\r' if next.is_some_and(|n| n != b'\n') => {
+                let last = if inside { &mut quoted_cr } else { &mut cr };
+                *last = last.or(Some((i + 1, true)));
+            }
             b'"' if quoted => inside = !inside,
             _ => {}
         }
+        next = Some(c);
     }
-    // a file whose lines end with a CR alone: after one that no LF follows
-    last.or_else(|| {
-        let before = b.split_last().map_or(b, |(_, before)| before);
-        before.iter().rposition(|c| *c == b'\r').map(|i| i + 1)
-    })
+    cr.or(quoted_lf).or(quoted_cr)
 }
 
 /// A block a worker reads.
 struct Job {
     index: usize,
     bytes: Vec<u8>,
-    page: Option<i64>,
+    how: Bytes,
     last: bool,
+    /// A CR alone ends it.
+    cr: bool,
 }
 
 /// A block read: its text, the columns of its whole records, where the first record not read
@@ -889,6 +1294,8 @@ struct Job {
 struct Block {
     index: usize,
     text: String,
+    /// Whether the last byte of `text` is the LF of [`read_block`].
+    cr: bool,
     part: Part,
     end: usize,
     stop: Stop,
@@ -896,13 +1303,19 @@ struct Block {
 }
 
 /// Reads `text`, which starts at a record. With `QuoteStyle.None` a line break always ends a
-/// record, so a block is read as a text of its own; else a record may go on in the next one.
-fn read_block(index: usize, text: String, last: bool, shape: &Shape<'_>) -> Block {
+/// record, so a block is read as a text of its own; else a record may go on in the next one. A CR that
+/// ends the text is followed by no LF (`cr`): one is added, or the record would wait for it.
+fn read_block(index: usize, mut text: String, (last, cr): (bool, bool), shape: &Shape<'_>) -> Block {
+    let cr = cr && text.ends_with('\r');
+    if cr {
+        text.push('\n');
+    }
     let whole = last || shape.dialect.quoting == Quoting::MNone;
     let (part, end, stop) = shape.read(&text, whole);
     Block {
         index,
         text,
+        cr,
         part,
         end,
         stop,
@@ -913,10 +1326,10 @@ fn read_block(index: usize, text: String, last: bool, shape: &Shape<'_>) -> Bloc
 impl Job {
     /// `None`: the evaluator runs the query.
     fn read(self, shape: &Shape<'_>) -> Option<Block> {
-        let (index, last) = (self.index, self.last);
+        let (index, ends) = (self.index, (self.last, self.cr));
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let text = Blocks::text(self.bytes, self.page)?;
-            Some(read_block(index, text, last, shape))
+            let text = self.how.text(self.bytes)?;
+            Some(read_block(index, text, ends, shape))
         }))
         .ok()
         .flatten()
@@ -940,13 +1353,21 @@ fn put(
     mut block: Block,
     buffers: usize,
 ) -> Result<Vec<u8>, Outcome> {
+    if block.cr && (!tail.text.is_empty() || block.end < block.text.len()) {
+        // the record goes on: the LF added is not of the file
+        block.text.pop();
+    }
     if !tail.text.is_empty() {
         tail.text.push_str(&block.text);
         if !block.last && tail.text.len() < tail.goal {
             loader.need(tail.text.capacity().saturating_add(buffers))?;
             return Ok(block.text.into_bytes());
         }
-        block = read_block(block.index, std::mem::take(&mut tail.text), block.last, shape);
+        let ends = (block.last, block.cr);
+        block = read_block(block.index, std::mem::take(&mut tail.text), ends, shape);
+        if block.cr && block.end < block.text.len() {
+            block.text.pop();
+        }
     }
     let Block {
         text,
@@ -967,6 +1388,24 @@ fn put(
     Ok(text.into_bytes())
 }
 
+/// Reads the header: the text read for it, where the data starts in it and whether a CR alone ends it.
+fn begin(
+    loader: &mut Loader<'_, '_>,
+    interp: &mut Interp,
+    blocks: &mut Blocks<'_>,
+) -> Result<(String, usize, bool), Outcome> {
+    let mut text = String::new();
+    loop {
+        let Some((bytes, cr)) = blocks.next(loader)? else {
+            return Err(Outcome::Fallback);
+        };
+        text.push_str(&blocks.how.text(bytes).ok_or(Outcome::Fallback)?);
+        if let Some(start) = loader.header(interp, &text, blocks.done)? {
+            return Ok((text, start, cr));
+        }
+    }
+}
+
 /// Reads the header, then every record, the blocks parsed on `threads` workers.
 fn stream(
     loader: &mut Loader<'_, '_>,
@@ -974,16 +1413,7 @@ fn stream(
     mut blocks: Blocks<'_>,
     threads: usize,
 ) -> Result<(), Outcome> {
-    let mut text = String::new();
-    let start = loop {
-        let Some(bytes) = blocks.next(loader)? else {
-            return Err(Outcome::Fallback);
-        };
-        text.push_str(&Blocks::text(bytes, blocks.page).ok_or(Outcome::Fallback)?);
-        if let Some(start) = loader.header(interp, &text, blocks.done)? {
-            break start;
-        }
-    };
+    let (mut text, start, cr) = begin(loader, interp, &mut blocks)?;
     let shape = loader.shape(interp.limits.max_cell_bytes)?;
     let shape = &shape;
     let mut tail = Tail::default();
@@ -992,8 +1422,9 @@ fn stream(
     let first = Job {
         index: 0,
         bytes: text.into_bytes(),
-        page: None,
+        how: Bytes::Utf8,
         last: blocks.done,
+        cr,
     };
     let left = blocks.plan.size as usize / blocks.size;
     let workers = threads.min(left);
@@ -1004,11 +1435,12 @@ fn stream(
             let block = j.read(shape).ok_or(Outcome::Fallback)?;
             let spare = put(loader, interp, shape, &mut tail, block, held)?;
             blocks.spare.push(spare);
-            job = blocks.next(loader)?.map(|bytes| Job {
+            job = blocks.next(loader)?.map(|(bytes, cr)| Job {
                 index: index + 1,
                 bytes,
-                page: blocks.page,
+                how: blocks.how,
                 last: blocks.done,
+                cr,
             });
         }
         return Ok(());
@@ -1053,11 +1485,12 @@ fn stream(
                 if sent - taken >= window {
                     break;
                 }
-                job = blocks.next(loader)?.map(|bytes| Job {
+                job = blocks.next(loader)?.map(|(bytes, cr)| Job {
                     index: sent,
                     bytes,
-                    page: blocks.page,
+                    how: blocks.how,
                     last: blocks.done,
+                    cr,
                 });
             }
             if taken == sent {
@@ -1074,11 +1507,12 @@ fn stream(
             taken += 1;
             let spare = put(loader, interp, shape, &mut tail, block, held)?;
             blocks.spare.push(spare);
-            job = blocks.next(loader)?.map(|bytes| Job {
+            job = blocks.next(loader)?.map(|(bytes, cr)| Job {
                 index: sent,
                 bytes,
-                page: blocks.page,
+                how: blocks.how,
                 last: blocks.done,
+                cr,
             });
         }
     })
@@ -1092,8 +1526,21 @@ fn load(
     packed: bool,
 ) -> Result<(TableData, usize), Outcome> {
     interp.tick(plan.size / 64).map_err(Outcome::from)?;
+    let (mut loader, blocks) = open(plan, interp, opts, sink, packed)?;
+    stream(&mut loader, interp, blocks, csvscan::threads())?;
+    loader.finish()
+}
+
+/// The loader of a file, and its blocks from the start.
+fn open<'p, 's>(
+    plan: &'p Plan,
+    interp: &Interp,
+    opts: &SourceOptions,
+    sink: Option<CountSink<'s>>,
+    packed: bool,
+) -> Result<(Loader<'p, 's>, Blocks<'p>), Outcome> {
     let limits = interp.limits;
-    let mut loader = Loader {
+    let loader = Loader {
         plan,
         sink,
         packed,
@@ -1108,26 +1555,46 @@ fn load(
         held: 0,
         cell_errs: Vec::new(),
         coerce_errs: Vec::new(),
+        errors: Vec::new(),
         budget: Budget::new(&limits),
         sized: false,
+        read: (0, plan.size),
     };
-    let mut file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;
+    // data that does not unpack is the evaluator's to report
+    let mut file = plan.file.reader(u64::MAX).map_err(|_| Outcome::Fallback)?;
+    if !plan.file.packings().is_empty() {
+        let most = match plan.file.is_archived() {
+            true => {
+                let stored = plan.file.stored().map_err(|_| Outcome::Fallback)?;
+                stored.saturating_mul(MOST_SWOLLEN).max(limits.max_bytes as u64)
+            }
+            false => u64::MAX,
+        };
+        file = Box::new(Capped {
+            from: file,
+            left: most.min(limits.max_file_bytes),
+        });
+    }
     let mut rest = Vec::new();
     file.by_ref()
         .take(3)
         .read_to_end(&mut rest)
         .map_err(|_| Outcome::Fallback)?;
-    let utf16 = rest.starts_with(&[0xFF, 0xFE]) || rest.starts_with(&[0xFE, 0xFF]);
-    let mut page = plan.encoding.map(|c| c as i64).filter(|c| *c != 65001);
-    if rest == [0xEF, 0xBB, 0xBF] {
-        // a byte order mark wins over the code page
-        rest.clear();
-        page = None;
-    }
+    // a byte order mark wins over the code page
+    let (how, mark) = match (rest.as_slice(), plan.encoding.map(|c| c as i64)) {
+        ([0xEF, 0xBB, 0xBF], _) => (Bytes::Utf8, 3),
+        ([0xFF, 0xFE, ..], _) => (Bytes::Utf16 { low_first: true }, 2),
+        ([0xFE, 0xFF, ..], _) => (Bytes::Utf16 { low_first: false }, 2),
+        (_, Some(1200)) => (Bytes::Utf16 { low_first: true }, 0),
+        (_, Some(1201)) => (Bytes::Utf16 { low_first: false }, 0),
+        (_, None | Some(65001)) => (Bytes::Utf8, 0),
+        (_, Some(page)) => (Bytes::Page(page), 0),
+    };
+    rest.drain(..mark);
     let threads = csvscan::threads();
-    let mut blocks = Blocks {
-        from: Box::new(file),
-        page,
+    let blocks = Blocks {
+        from: file,
+        how,
         size: (plan.size as usize / threads.saturating_mul(2)).clamp(MIN_BLOCK, BLOCK),
         quoted: plan.quoting == Quoting::MCsv,
         rest,
@@ -1135,20 +1602,5 @@ fn load(
         done: false,
         plan,
     };
-    if utf16 || matches!(page, Some(1200 | 1201)) {
-        // two bytes a unit: decoded whole, as the evaluator does
-        let size = usize::try_from(plan.size).unwrap_or(usize::MAX);
-        loader.need(size.saturating_mul(4))?;
-        let mut bytes = std::mem::take(&mut blocks.rest);
-        blocks
-            .from
-            .read_to_end(&mut bytes)
-            .map_err(|_| Outcome::Fallback)?;
-        let text = lib::misc::decode(&bytes, plan.encoding).map_err(Outcome::from)?;
-        loader.held = text.capacity();
-        blocks.from = Box::new(std::io::Cursor::new(text.into_bytes()));
-        blocks.page = None;
-    }
-    stream(&mut loader, interp, blocks, threads)?;
-    loader.finish()
+    Ok((loader, blocks))
 }

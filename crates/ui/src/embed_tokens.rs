@@ -364,7 +364,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(520.0);
+            widgets::dialog_width(ui, 520.0);
             widgets::dialog_body(ui, "bicraft-embed-tokens-body", |ui| {
                 body(ui, &mut d, l, &mut act)
             });

@@ -259,15 +259,29 @@ fn set_dialogs(s: &mut Shell) {
     s.poll_dialogs = Some(Box::new(move |ctx| dialogs::poll(&all, ctx)));
 }
 
+/// A file the system does not let read.
+fn unread(path: &std::path::Path, e: &std::io::Error) -> String {
+    format!(
+        "{}: {}",
+        path.display(),
+        bicraft_env::files::plain(&e.to_string())
+    )
+}
+
+fn too_large(path: &std::path::Path, len: u64, max: usize) -> String {
+    let e = format!("the file is {len} bytes, and at most {max} bytes are taken");
+    format!("{}: {}", path.display(), bicraft_env::files::plain(&e))
+}
+
 /// A file's name and bytes for an upload, refused past `max` bytes before it is read.
 pub fn read_upload(path: &std::path::Path, max: usize) -> bicraft_ui::shell::Picked {
     use bicraft_ui::shell::Picked;
     let len = match std::fs::metadata(path) {
         Ok(m) => m.len(),
-        Err(e) => return Picked::Failed(format!("{}: {e}", path.display())),
+        Err(e) => return Picked::Failed(unread(path, &e)),
     };
     if len > max as u64 {
-        return Picked::Failed(format!("{}: {len} bytes; the limit is {max}", path.display()));
+        return Picked::Failed(too_large(path, len, max));
     }
     match std::fs::read(path) {
         Ok(bytes) => Picked::File {
@@ -277,20 +291,18 @@ pub fn read_upload(path: &std::path::Path, max: usize) -> bicraft_ui::shell::Pic
                 .unwrap_or_default(),
             bytes,
         },
-        Err(e) => Picked::Failed(format!("{}: {e}", path.display())),
+        Err(e) => Picked::Failed(unread(path, &e)),
     }
 }
 
 /// An image file's name and bytes, refused past the size cap before it is read.
 pub fn read_image(path: &std::path::Path) -> Result<(String, Vec<u8>), String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
+    let len = std::fs::metadata(path).map_err(|e| unread(path, &e))?.len();
     let cap = bicraft_ui::rich::MAX_IMAGE_BYTES;
     if len > cap as u64 {
-        return Err(format!("{}: {len} bytes; the limit is {cap}", path.display()));
+        return Err(too_large(path, len, cap));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| unread(path, &e))?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -308,5 +320,13 @@ pub fn now() -> u64 {
 #[cfg(test)]
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
+
+#[cfg(test)]
+#[path = "../../../testsupport/ocsp_pki.rs"]
+mod ocsp_pki;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../../../testsupport/tls_server.rs"]
+mod tls_server;

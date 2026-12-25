@@ -246,7 +246,7 @@ fn bad_translation_requests_change_nothing() {
         (set(json!({"table": "Nope"}), "caption"), "no table named `Nope`"),
         (
             set(json!({"table": "Sales", "column": "Nope"}), "caption"),
-            "no column 'Sales'[Nope]",
+            "table `Sales` has no column `Nope`",
         ),
         (
             set(

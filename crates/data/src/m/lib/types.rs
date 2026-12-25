@@ -51,7 +51,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
 ];
 
 /// A required type argument.
-fn type_arg(v: &Value) -> Res<MType> {
+pub(super) fn type_arg(v: &Value) -> Res<MType> {
     match v {
         Value::Type(t) => Ok((**t).clone()),
         other => conv_err(other, "Type"),
@@ -595,7 +595,7 @@ fn number_source(n: f64) -> String {
 }
 
 /// A text as an M text literal: quotes doubled, control characters as `#(cr)`, `#(lf)`,
-/// `#(tab)` or `#(XXXX)`.
+/// `#(tab)` or `#(XXXX)`. A `#(` stays as it is, unlike in [`crate::m::sources::text_literal`].
 fn text_source(t: &str) -> String {
     let mut s = String::with_capacity(t.len() + 2);
     s.push('"');
@@ -620,6 +620,17 @@ fn seconds(t: i64) -> String {
 /// `Expression.Constant(value)`: a primitive value written as M source.
 fn expression_constant(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let v = arg(a, 0).clone().check()?;
+    match source_of(&v) {
+        Some(s) => Ok(Value::text(s)),
+        None => expr_err(format!(
+            "Expression.Constant takes a primitive value, not a {}.",
+            v.type_name()
+        )),
+    }
+}
+
+/// A primitive value as M source; `None` for any other.
+pub(super) fn source_of(v: &Value) -> Option<String> {
     let date = |d: i64| {
         let (y, m, dd) = convert::ymd(d);
         format!("{y}, {m}, {dd}")
@@ -628,7 +639,7 @@ fn expression_constant(_: &mut Interp, a: &[Value]) -> Res<Value> {
         let (h, m) = (t / TICKS_PER_HOUR, t / TICKS_PER_MINUTE % 60);
         format!("{h}, {m}, {}", seconds(t))
     };
-    let s = match &v {
+    let s = match v {
         Value::Null => "null".into(),
         Value::Logical(b) => b.to_string(),
         Value::Number(n) => number_source(n.f()),
@@ -662,14 +673,9 @@ fn expression_constant(_: &mut Interp, a: &[Value]) -> Res<Value> {
                 part(m / TICKS_PER_MINUTE as u64 % 60)
             )
         }
-        other => {
-            return expr_err(format!(
-                "Expression.Constant takes a primitive value, not a {}.",
-                other.type_name()
-            ));
-        }
+        _ => return None,
     };
-    Ok(Value::text(s))
+    Some(s)
 }
 
 /// `Value.Optimize(value)`: a hint for engines that fold queries; the value comes back as it is.

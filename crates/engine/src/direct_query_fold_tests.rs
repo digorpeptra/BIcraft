@@ -215,7 +215,7 @@ const KANJI: &[Word] = &[
 ];
 
 /// A column's type: a whole number, a double, a decimal; a 32-bit `int` of a narrow dialect;
-/// text.
+/// text; a day and a logical (of the tables served from outside, [`Served`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Ty {
     I,
@@ -223,6 +223,8 @@ enum Ty {
     D,
     N,
     T,
+    Day,
+    B,
 }
 
 /// A SQL value of the fakes.
@@ -238,6 +240,8 @@ enum V {
     N(i64),
     /// A text, by its position among the texts met ([`text_id`]).
     T(usize),
+    /// A day, by its serial.
+    Day(i64),
 }
 
 impl V {
@@ -253,7 +257,7 @@ impl V {
             V::I(i) | V::N(i) => Some(i as f64),
             V::F(x) => Some(x),
             V::D(d) => Some(d as f64 / 10_000.0),
-            V::Null | V::B(_) | V::T(_) => None,
+            V::Null | V::B(_) | V::T(_) | V::Day(_) => None,
         }
     }
     fn text(self) -> Option<String> {
@@ -269,6 +273,10 @@ impl V {
             )),
             V::B(b) => Some(b.to_string()),
             V::T(i) => text_at(i),
+            V::Day(n) => {
+                let (y, m, d) = bicraft_locale::calendar::civil_from_serial(n);
+                Some(format!("{y:04}-{m:02}-{d:02}"))
+            }
         }
     }
     fn ty(self) -> Option<Ty> {
@@ -278,7 +286,9 @@ impl V {
             V::D(_) => Some(Ty::D),
             V::N(_) => Some(Ty::N),
             V::T(_) => Some(Ty::T),
-            V::Null | V::B(_) => None,
+            V::Day(_) => Some(Ty::Day),
+            V::B(_) => Some(Ty::B),
+            V::Null => None,
         }
     }
 }
@@ -327,14 +337,12 @@ fn arith(op: char, a: V, b: V, wrap: bool) -> Result<V, String> {
     };
     Ok(match (a, b) {
         (V::Null, _) | (_, V::Null) => V::Null,
-        (V::I(x), V::I(y)) => V::I(
-            match op {
-                '+' => x.checked_add(y),
-                '-' => x.checked_sub(y),
-                _ => x.checked_mul(y),
-            }
-            .ok_or("bigint out of range")?,
-        ),
+        (V::I(x), V::I(y)) => V::I(match op {
+            '+' if served().is_some_and(|s| s.saturates) => x.saturating_add(y),
+            '+' => x.checked_add(y).ok_or("bigint out of range")?,
+            '-' => x.checked_sub(y).ok_or("bigint out of range")?,
+            _ => x.checked_mul(y).ok_or("bigint out of range")?,
+        }),
         (V::F(_), _) | (_, V::F(_)) => {
             let (x, y) = (a.f().ok_or("not a number")?, b.f().ok_or("not a number")?);
             V::F(match op {
@@ -415,7 +423,7 @@ fn coll_of(e: &E, d: &Dialect) -> Option<(u8, Coll)> {
     match e {
         E::Collate(..) => Some((0, if d.pad { Coll::Pad } else { Coll::Exact })),
         E::Col(c) if c == "REGION" && d.region != Coll::Exact => Some((1, d.region)),
-        E::Cast(x, _) | E::Text(_, x) => coll_of(x, d),
+        E::Cast(x, _) | E::Text(_, x) | E::Filled(x) => coll_of(x, d),
         _ => None,
     }
 }
@@ -449,14 +457,31 @@ fn turkish(e: &E, d: &Dialect) -> bool {
     }
 }
 
+/// Whether `e` is an aggregate, cast or not.
+fn aggregates(e: &E) -> bool {
+    match e {
+        E::Agg(..) => true,
+        E::Cast(x, _) | E::Filled(x) => aggregates(x),
+        // a sum bounded to 64 bits, a maximum that gives NaN
+        E::Case(_, Some(x)) => aggregates(x),
+        _ => false,
+    }
+}
+
 fn compare(a: V, b: V) -> Option<std::cmp::Ordering> {
     match (a.wide(), b.wide()) {
         (V::Null, _) | (_, V::Null) => None,
         (V::I(x), V::I(y)) => Some(x.cmp(&y)),
         (V::D(x), V::D(y)) => Some(x.cmp(&y)),
+        (V::Day(x), V::Day(y)) => Some(x.cmp(&y)),
+        (V::B(x), V::B(y)) => Some(x.cmp(&y)),
         // texts byte for byte (a binary collation)
         (V::T(x), V::T(y)) => Some(text_order(&text_at(x)?, &text_at(y)?, Coll::Exact)),
-        _ => a.f()?.partial_cmp(&b.f()?),
+        _ => {
+            let (x, y) = (a.f()?, b.f()?);
+            // (a NaN equals another and comes after every number, as PostgreSQL has it)
+            x.partial_cmp(&y).or(Some(x.is_nan().cmp(&y.is_nan())))
+        }
     }
 }
 
@@ -477,10 +502,12 @@ enum E {
     Case(Vec<(E, E)>, Option<Box<E>>),
     Coalesce(Vec<E>),
     Cast(Box<E>, Ty),
+    /// The value of a `CAST` to a ClickHouse type that is not `Nullable`: never null.
+    Filled(Box<E>),
     /// `e COLLATE c` or `COLLATE(e, 'c')`: `e` under the explicit binary collation `c` (its
     /// name in capitals).
     Collate(Box<E>, String),
-    /// `SIGN`, `FLOOR` or `ABS` of a double.
+    /// `SIGN`, `FLOOR` or `ABS` of a double, ClickHouse's `isNaN` (1 or 0) and Trino's `is_nan`.
     Fn(String, Box<E>),
     /// `UPPER` (every letter, as a Unicode-aware source does; ASCII letters only of an operand
     /// under an explicit collation, PostgreSQL's `COLLATE "C"`) or `RTRIM` (trailing spaces) of a
@@ -520,7 +547,7 @@ enum Tok {
 }
 
 /// The functions the fakes know, in capitals and as ClickHouse's documentation spells them.
-const CLICKHOUSE_FUNCTIONS: [(&str, &str); 11] = [
+const CLICKHOUSE_FUNCTIONS: [(&str, &str); 13] = [
     ("COALESCE", "coalesce"),
     ("NULLIF", "nullIf"),
     ("SIGN", "sign"),
@@ -531,6 +558,8 @@ const CLICKHOUSE_FUNCTIONS: [(&str, &str); 11] = [
     ("MAX", "max"),
     ("COUNT", "count"),
     ("TODECIMAL128", "toDecimal128"),
+    ("TODECIMAL256", "toDecimal256"),
+    ("ISNAN", "isNaN"),
     ("TODATE32", "toDate32"),
 ];
 
@@ -944,6 +973,20 @@ impl Sql {
                 self.sym(")").then_some(e)?
             }
             Tok::Word(w) if w == "NULL" => E::Lit(V::Null),
+            Tok::Word(w) if w == "TRUE" || w == "FALSE" => E::Lit(V::B(w == "TRUE")),
+            // PostgreSQL's `make_date(y, m, d)`
+            Tok::Word(w) if w == "MAKE_DATE" => {
+                let mut parts = Vec::new();
+                for sym in ["(", ",", ","] {
+                    let (true, Some(Tok::Num(n))) = (self.sym(sym), self.peek().cloned()) else {
+                        return None;
+                    };
+                    self.at += 1;
+                    parts.push(n.parse::<i64>().ok()?);
+                }
+                let day = bicraft_locale::calendar::serial_from_civil(parts[0], parts[1], parts[2]);
+                self.sym(")").then_some(E::Lit(V::Day(day)))?
+            }
             // a text, or SQL Server's `N'…'`
             Tok::Str(t) => E::Lit(V::T(text_id(&t))),
             Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
@@ -998,6 +1041,12 @@ impl Sql {
                 if !self.word("AS") {
                     return None;
                 }
+                // ClickHouse's types hold no null but a `Nullable` one
+                let nullable = self.word("NULLABLE");
+                if nullable && !self.sym("(") {
+                    return None;
+                }
+                let filled = self.floats && !nullable;
                 let ty = if self.word("BIGINT") || self.word("SIGNED") || self.word("INT64") {
                     Ty::I
                 } else if self.word("DOUBLE") {
@@ -1034,7 +1083,11 @@ impl Sql {
                 } else {
                     return None;
                 };
-                self.sym(")").then(|| E::Cast(Box::new(e), ty))?
+                if nullable && !self.sym(")") {
+                    return None;
+                }
+                let e = self.sym(")").then(|| E::Cast(Box::new(e), ty))?;
+                if filled { E::Filled(Box::new(e)) } else { e }
             }
             // GoogleSQL's `NUMERIC '0.0001'`: the exact decimal of the text
             Tok::Word(w) if w == "NUMERIC" && matches!(self.peek(), Some(Tok::Str(_))) => {
@@ -1056,6 +1109,25 @@ impl Sql {
                 self.at += 1;
                 (scale == "4" && self.sym(")")).then_some(E::Lit(V::D(decimal_units(&t)?)))?
             }
+            // ClickHouse's `toDecimal256(1, 0)`, a whole number of more digits
+            Tok::Word(w) if w == "TODECIMAL256" => {
+                let (true, Some(Tok::Num(n))) = (self.sym("("), self.peek().cloned()) else {
+                    return None;
+                };
+                self.at += 1;
+                let (true, Some(Tok::Num(scale))) = (self.sym(","), self.peek().cloned()) else {
+                    return None;
+                };
+                self.at += 1;
+                (scale == "0" && self.sym(")")).then_some(E::Lit(V::I(n.parse().ok()?)))?
+            }
+            // ClickHouse's `nan`, Trino's `nan()`
+            Tok::Word(w) if w == "NAN" => {
+                if self.sym("(") && !self.sym(")") {
+                    return None;
+                }
+                E::Lit(V::F(f64::NAN))
+            }
             // Snowflake's `COLLATE(e, 'utf8')`
             Tok::Word(w) if w == "COLLATE" => {
                 if !self.sym("(") {
@@ -1069,7 +1141,7 @@ impl Sql {
                 self.sym(")")
                     .then(|| E::Collate(Box::new(e), name.to_uppercase()))?
             }
-            Tok::Word(w) if ["SIGN", "FLOOR", "ABS"].contains(&w.as_str()) => {
+            Tok::Word(w) if ["SIGN", "FLOOR", "ABS", "ISNAN", "IS_NAN"].contains(&w.as_str()) => {
                 if !self.sym("(") {
                     return None;
                 }
@@ -1104,7 +1176,7 @@ impl Sql {
                 }
                 self.sym(")").then_some(E::Coalesce(v))?
             }
-            Tok::Word(w) if ["SUM", "MIN", "MAX", "COUNT", "COUNT_BIG"].contains(&w.as_str()) => {
+            Tok::Word(w) if ["SUM", "MIN", "MAX", "COUNT", "COUNT_BIG", "BOOL_OR"].contains(&w.as_str()) => {
                 if !self.sym("(") {
                     return None;
                 }
@@ -1173,6 +1245,10 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                     &text_at(y).ok_or("no such text")?,
                     c,
                 )),
+                // PostgreSQL's `x <> 'NaN'` of a number, which no value of the fakes is
+                (x, V::T(y)) if x.f().is_some() && text_at(y).is_some_and(|t| *t == *"NaN") => {
+                    Some(std::cmp::Ordering::Less)
+                }
                 (x, y) => compare(keyed(x, c), keyed(y, c)),
             };
             match order {
@@ -1265,12 +1341,27 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             (V::D(x), Ty::D) => V::D(x),
             (_, Ty::D) => return Err("the fake casts only numbers without a fraction to a decimal".into()),
             (V::I(i), _) => V::I(i),
-            (v, _) => V::I(v.f().ok_or("not a number")?.round() as i64),
+            (v, _) => {
+                let x = v.f().ok_or("not a number")?;
+                if x.is_nan() {
+                    return Err("bigint out of range".into());
+                }
+                V::I(x.round() as i64)
+            }
+        },
+        E::Filled(x) => match eval(x, env, group, d)? {
+            V::Null => return Err("Cannot convert NULL value to non-Nullable type".into()),
+            v => v,
         },
         E::Fn(f, x) => match eval(x, env, group, d)? {
             V::Null => V::Null,
             v => {
                 let x = v.f().ok_or("not a number")?;
+                match f.as_str() {
+                    "ISNAN" => return Ok(V::I(i64::from(x.is_nan()))),
+                    "IS_NAN" => return Ok(V::B(x.is_nan())),
+                    _ => {}
+                }
                 V::F(match f.as_str() {
                     "SIGN" => {
                         if x == 0.0 {
@@ -1322,6 +1413,11 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             }
             match f.as_str() {
                 "COUNT" | "COUNT_BIG" => V::I(vals.len() as i64),
+                "BOOL_OR" => vals
+                    .iter()
+                    .find(|v| **v == V::B(true))
+                    .or(vals.first())
+                    .map_or(V::Null, |v| *v),
                 "SUM" => {
                     let mut acc = V::Null;
                     for v in vals {
@@ -1374,7 +1470,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
     match e {
         E::Col(c) => cols.iter().find(|(n, _)| n == c).map(|(_, t)| *t),
         E::Lit(v) => v.ty(),
-        E::Neg(x) | E::NullIf(x, _) | E::Collate(x, _) => t(x),
+        E::Neg(x) | E::NullIf(x, _) | E::Collate(x, _) | E::Filled(x) => t(x),
         E::Bin(_, a, b) => widest(&mut [t(a), t(b)].into_iter()),
         E::Case(arms, other) => widest(&mut arms.iter().map(|(_, v)| t(v)).chain(other.iter().map(|o| t(o)))),
         E::Coalesce(v) => widest(&mut v.iter().map(t)),
@@ -1384,6 +1480,23 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
+}
+
+/// Tables given from outside, in place of the ones above, to one fake server.
+#[derive(Default)]
+struct Served {
+    tables: HashMap<String, Rows>,
+    /// A sum past 64 bits is their bound (MySQL's `CAST(SUM(…) AS SIGNED)`).
+    saturates: bool,
+}
+
+thread_local! {
+    /// What the statement this thread of a fake server answers is asked of.
+    static SERVED: std::cell::RefCell<Option<Arc<Served>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn served() -> Option<Arc<Served>> {
+    SERVED.with(|s| s.borrow().clone())
 }
 
 /// A table's rows and columns; with `narrow`, its whole numbers but `ID` are 32-bit `int`s.
@@ -1400,6 +1513,9 @@ fn table(name: &str, narrow: bool, many: bool) -> Option<Rows> {
             },
         )
     };
+    if let Some(s) = served() {
+        return s.tables.get(name).cloned();
+    }
     match name {
         "sales" => Some((
             SALE_COLS.iter().map(|(n, t)| ty(n, *t)).collect(),
@@ -1616,7 +1732,7 @@ fn answer_select(q: &Select, d: &Dialect) -> Result<Rows, String> {
         .enumerate()
         .map(|(i, (e, a))| (name(i, e, a), ty_of(e, &cols).unwrap_or(Ty::I)))
         .collect();
-    let grouped = !q.group.is_empty() || q.items.iter().any(|(e, _)| matches!(e, E::Agg(..)));
+    let grouped = !q.group.is_empty() || q.items.iter().any(|(e, _)| aggregates(e));
     let groups: Vec<Vec<Env>> = if !grouped {
         rows.into_iter().map(|r| vec![r]).collect()
     } else {
@@ -2272,7 +2388,7 @@ fn session(
                 Ty::I | Ty::N => "int64",
                 Ty::F => "double",
                 Ty::D => "decimal",
-                Ty::T => "string",
+                Ty::T | Ty::Day | Ty::B => "string",
             };
             run(
                 &mut s,
@@ -3954,6 +4070,68 @@ fn two_facts(s: &mut Session, connector: &str) {
             );
         }
     }
+    // inactive, they give the same blank rows (G687): every visual shows what it showed
+    let shown = |answers: &[Value]| answers.iter().map(|d| d["rows"].clone()).collect::<Vec<_>>();
+    let before = shown(&compare_paths(s, connector, &alone));
+    for (from, to) in [
+        ("Returns[PK]", "Product[PK]"),
+        ("Kept[PK]", "Product[PK]"),
+        ("Kept[ID]", "Code[CAT]"),
+        ("Returns[ID]", "Line[ID]"),
+        ("Returns[QTY]", "Other[ID]"),
+    ] {
+        run(
+            s,
+            "relationship.set",
+            json!({"from": from, "to": to, "active": false}),
+        );
+    }
+    let after = compare_paths(s, connector, &alone);
+    assert_eq!(shown(&after), before);
+    for d in &after {
+        assert_eq!(path_of(d, "Sales"), "aggregate", "{d}");
+        assert!(
+            ["Returns", "Kept"].iter().all(|t| path_of(d, t).is_empty()),
+            "{d}"
+        );
+    }
+    // one of the fact the visual reads: every group of the returns is a key of Line, some quantity is none
+    let line = |s: &mut Session, from: &str, active: bool| {
+        let p = json!({"from": from, "to": "Line[ID]", "active": active});
+        let known = from == "Returns[ID]";
+        run(
+            s,
+            if known {
+                "relationship.set"
+            } else {
+                "relationship.add"
+            },
+            p,
+        );
+    };
+    line(s, "Returns[ID]", true);
+    run(
+        s,
+        "measure.add",
+        json!({"table": "Returns", "name": "Had", "expression": "COALESCE(SUM(Returns[QTY]), 0)"}),
+    );
+    let had = [table_visual(s, &["Line[ID]", "[Had]"])];
+    let blank = |s: &mut Session| {
+        let d = compare_paths(s, connector, &had).remove(0);
+        assert_eq!(path_of(&d, "Returns"), "aggregate", "{d}");
+        d["rows"].as_array().unwrap().iter().any(|r| r[0].is_null())
+    };
+    line(s, "Returns[GRP]", false);
+    assert!(!blank(s));
+    line(s, "Returns[QTY]", false);
+    assert!(blank(s));
+    // a filter that leaves only returns with a match is not sent: the blank row is there whatever it keeps
+    run(
+        s,
+        "visual.filter",
+        json!({"page": "Main", "visual": &had[0], "field": "Returns[QTY]", "op": "=", "value": 4}),
+    );
+    assert!(blank(s));
 }
 
 /// The path of table `name` in a visual's note.
@@ -4971,14 +5149,101 @@ fn related_lists(
     }
 }
 
-mod postgres {
+pub(crate) mod postgres {
     use super::*;
+    use bicraft_data::CellValue;
     use bicraft_postgres::fake::{self, Reply, Script};
     use bicraft_postgres::tls;
     use bicraft_postgres::types::oid;
 
     const USER: &str = "reader";
     const PASSWORD: &str = "fold-pg-s3cret";
+
+    /// A column of a table given to a [`Source`]: its name, its type in the model, its values.
+    pub(crate) type Given<'a> = (&'a str, &'a str, &'a [CellValue]);
+
+    /// A fake PostgreSQL server of the tables given to it, for the comparisons of random models.
+    pub(crate) struct Source {
+        server: fake::FakeServer,
+        tables: Arc<std::sync::Mutex<Arc<Served>>>,
+    }
+
+    impl Source {
+        pub(crate) fn start() -> Source {
+            let tables: Arc<std::sync::Mutex<Arc<Served>>> = Arc::default();
+            let held = Arc::clone(&tables);
+            let answer = move |q: &str| {
+                let now = Arc::clone(&held.lock().unwrap());
+                if q == bicraft_postgres::sql::OBJECTS {
+                    let names: Vec<[Option<&str>; 3]> = now
+                        .tables
+                        .keys()
+                        .map(|n| [Some("public"), Some(n.as_str()), Some("r")])
+                        .collect();
+                    let rows: Vec<&[Option<&str>]> = names.iter().map(|r| &r[..]).collect();
+                    let columns = [
+                        ("nspname", oid::NAME),
+                        ("relname", oid::NAME),
+                        ("relkind", oid::TEXT),
+                    ];
+                    return Reply::rows(&columns, &rows);
+                }
+                SERVED.with(|s| *s.borrow_mut() = Some(now));
+                let r = reply_in(&PG, q);
+                SERVED.with(|s| *s.borrow_mut() = None);
+                r
+            };
+            let server = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+            Source { server, tables }
+        }
+
+        /// `host:port`.
+        pub(crate) fn server(&self) -> String {
+            self.server.server()
+        }
+
+        /// The tables it holds from now on, by name; `saturates`: see [`Served`].
+        pub(crate) fn hold(&self, tables: &[(&str, Vec<Given<'_>>)], saturates: bool) {
+            let cell = |v: &CellValue| match v {
+                CellValue::Null => V::Null,
+                CellValue::Int(n) => V::I(*n),
+                CellValue::Real(x) => V::F(*x),
+                CellValue::Decimal(n) => V::D(i128::from(*n)),
+                CellValue::DateTime(x) => V::Day(x.floor() as i64),
+                CellValue::Bool(b) => V::B(*b),
+                CellValue::Text(t) => V::T(text_id(t)),
+            };
+            let ty = |t: &str| match t {
+                "int64" => Ty::I,
+                "double" => Ty::F,
+                "decimal" => Ty::D,
+                "dateTime" => Ty::Day,
+                "boolean" => Ty::B,
+                _ => Ty::T,
+            };
+            let tables = tables.iter().map(|(name, columns)| {
+                let types = columns.iter().map(|(n, t, _)| (n.to_string(), ty(t)));
+                let rows = columns.first().map_or(0, |c| c.2.len());
+                let row = |r: usize| columns.iter().map(|c| (c.0.to_string(), cell(&c.2[r]))).collect();
+                (name.to_string(), (types.collect(), (0..rows).map(row).collect()))
+            });
+            let tables = tables.collect();
+            *self.tables.lock().unwrap() = Arc::new(Served { tables, saturates });
+        }
+
+        /// Lets `s` read it.
+        pub(crate) fn allow(&self, s: &mut Session) {
+            s.pg_settings = Some(crate::PgSettings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..crate::PgSettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "postgresql", "server": self.server(), "user": USER, "password": PASSWORD}),
+            );
+        }
+    }
 
     /// The fake's answer in dialect `d`: 32-bit whole numbers are `integer` (`int4`) columns.
     fn reply(d: &'static Dialect) -> impl Fn(&str) -> Reply {
@@ -5015,9 +5280,21 @@ mod postgres {
                     Ty::F => oid::FLOAT8,
                     Ty::D => oid::NUMERIC,
                     Ty::T => oid::TEXT,
+                    Ty::Day => oid::DATE,
+                    Ty::B => oid::BOOL,
                 };
                 (n.as_str(), o)
             })
+            .collect();
+        // A server writes a boolean `t` or `f`.
+        let text = |v: &Option<String>, ty: u32| match v.as_deref() {
+            Some("true") if ty == oid::BOOL => Some("t".to_owned()),
+            Some("false") if ty == oid::BOOL => Some("f".to_owned()),
+            v => v.map(str::to_owned),
+        };
+        let out: Vec<Vec<Option<String>>> = out
+            .iter()
+            .map(|r| r.iter().zip(&cols).map(|(v, c)| text(v, c.1)).collect())
             .collect();
         let cells: Vec<Vec<Option<&str>>> = out
             .iter()
@@ -5447,7 +5724,10 @@ mod postgres {
             let (srv, _dir, s, visuals) = start("shop", &PG, &[*m]);
             for v in &visuals {
                 let d = data(&s, v);
-                if path(&d) != "rows" {
+                // (a Currency divided by a quantity of 0 is DAX's error, found in the rows)
+                if m.0 == "CurInf" {
+                    assert_eq!(d["error"]["why"], "division by zero", "{d}");
+                } else if path(&d) != "rows" {
                     folded.push((m.0, path(&d).to_string()));
                 }
             }
@@ -5746,7 +6026,7 @@ mod clickhouse {
                     Ty::N => "Nullable(Int32)",
                     Ty::F => "Nullable(Float64)",
                     Ty::D => "Nullable(Decimal(38, 4))",
-                    Ty::T => "Nullable(String)",
+                    Ty::T | Ty::Day | Ty::B => "Nullable(String)",
                 };
                 (n.as_str(), ty)
             })
@@ -5796,7 +6076,7 @@ mod clickhouse {
         check(&mut s, "clickhouse", &visuals);
         let queries = srv.seen().queries;
         for want in [
-            "sum(CAST(`QTY` AS Int64) * `bicraft_dq_d0_v0`) AS ",
+            "sum((CAST(`QTY` AS Nullable(Int64)) * `bicraft_dq_d0_v0`) * toDecimal256(1, 0)) AS ",
             "FROM `shop`.`product` WHERE `PK` IS NOT NULL) AS `bicraft_join0`",
         ] {
             assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
@@ -5831,7 +6111,7 @@ mod clickhouse {
     ];
 
     /// A Currency's ten-thousandths as an exact `Float64`.
-    const UNITS_CH: &str = "CAST(CAST((`AMOUNT`) * 10000 AS Int64) AS Float64)";
+    const UNITS_CH: &str = "CAST(CAST((`AMOUNT`) * 10000 AS Nullable(Int64)) AS Nullable(Float64))";
 
     /// DAX's Currency rounding (a Currency by a double, in [`DIVS`], [`ROUNDED_PLUS`] and
     /// [`MIXES`]) is sent in the grouped query and gives the values of the rows: the rounded
@@ -5842,7 +6122,7 @@ mod clickhouse {
         let (srv, _dir, mut s, visuals) = start(&[DIVS, ROUNDED_PLUS].concat());
         check(&mut s, "clickhouse", &visuals);
         let queries = srv.seen().queries;
-        let tail = " AS Int64) * toDecimal128('0.0001', 4))";
+        let tail = " AS Nullable(Int64)) * toDecimal128('0.0001', 4))";
         for want in ["floor(abs(", " THEN 1 ELSE 0 END", tail, UNITS_CH] {
             assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
         }
@@ -5900,7 +6180,7 @@ mod bigquery {
             Ty::I | Ty::N => "INT64",
             Ty::F => "FLOAT64",
             Ty::D => "NUMERIC",
-            Ty::T => "STRING",
+            Ty::T | Ty::Day | Ty::B => "STRING",
         }
     }
 
@@ -6078,7 +6358,7 @@ mod mysql {
                     Ty::I | Ty::N => field::LONGLONG,
                     Ty::F => field::DOUBLE,
                     Ty::D => field::NEWDECIMAL,
-                    Ty::T => field::VAR_STRING,
+                    Ty::T | Ty::Day | Ty::B => field::VAR_STRING,
                 };
                 Col::new(n, f)
             })
@@ -6107,7 +6387,14 @@ mod mysql {
         collation: Collation,
         many: bool,
     ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
-        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply(collation, many)))).unwrap();
+        start_answering(measures, reply(collation, many))
+    }
+
+    fn start_answering(
+        measures: &[(&str, &str)],
+        reply: impl Fn(&str) -> Reply + Send + Sync + 'static,
+    ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
         let server = srv.server();
         let query = |t: &str, _: &str| {
             format!(
@@ -6368,6 +6655,44 @@ mod mysql {
     fn mysql_text_conditions_read_the_rows() {
         let (srv, _dir, s, visuals) = start(TEXT_CONDS);
         text_kept(&s, &visuals, &|| srv.seen().queries);
+    }
+
+    /// Under a collation that finds `East` and `East ` equal, a text condition names one of them. Beside
+    /// a condition that does not fold (a `TINYINT(1)` column, which may hold a 2) it is still the
+    /// source's to apply: evaluated here it would drop the sales of the other (G482).
+    #[test]
+    fn mysql_a_text_condition_beside_one_that_does_not_fold_keeps_every_spelling() {
+        let answer = reply(Some(("utf8mb4", "utf8mb4_bin")), false);
+        let (srv, _dir, mut s, _) = start_answering(&[], move |q| match answer(q) {
+            Reply::Rows { mut columns, rows } => {
+                for c in columns.iter_mut().filter(|c| c.name == "ID") {
+                    (c.ty, c.length) = (field::TINY, 1);
+                }
+                Reply::Rows { columns, rows }
+            }
+            other => other,
+        });
+        let cols = [("ID", "boolean"), ("REGION", "string"), ("PK", "int64")];
+        over_source(&mut s, ("Flagged", "Sales", "sales"), None, &cols);
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Flagged", "name": "Flags", "expression": "COUNTROWS(Flagged)"}),
+        );
+        let visual = table_visual(&mut s, &["[Flags]"]);
+        for f in [
+            json!({"field": "Flagged[ID]", "op": "=", "value": true}),
+            json!({"field": "Flagged[REGION]", "in": ["East"]}),
+        ] {
+            let mut f = f;
+            (f["page"], f["visual"]) = (json!("Main"), json!(visual));
+            run(&mut s, "visual.filter", f);
+        }
+        // `East`, `east` and `East `
+        assert_eq!(data(&s, &visual)["rows"], json!([[3]]));
+        let queries = srv.seen().queries;
+        let sent = |q: &String| q.contains(" WHERE `REGION` IN (") && !q.contains("GROUP BY");
+        assert!(queries.iter().any(sent), "{queries:#?}");
     }
 
     /// A binary collation read from `information_schema.COLUMNS` (`utf8mb4_0900_bin`, exact;
@@ -7105,7 +7430,7 @@ mod sqlserver {
                 Ty::F => tok::FLOAT,
                 Ty::D if n == "AMOUNT" => MONEY,
                 Ty::D => DECIMAL,
-                Ty::T => text,
+                Ty::T | Ty::Day | Ty::B => text,
             })
             .collect();
         let names: Vec<(&str, &[u8])> = cols
@@ -7616,7 +7941,7 @@ mod databricks {
             .into_iter()
             .map(|(n, t, _)| {
                 let (ty, text) = match t {
-                    Ty::T => ("STRING", string_text),
+                    Ty::T | Ty::Day | Ty::B => ("STRING", string_text),
                     Ty::N => ("INT", "int"),
                     Ty::I => ("LONG", "bigint"),
                     Ty::F => ("DOUBLE", "double"),
@@ -8026,7 +8351,7 @@ mod hana {
                 Ty::N => Col::new(n, code::INT),
                 Ty::F => Col::new(n, code::DOUBLE),
                 Ty::D => Col::decimal(n, 38, 4),
-                Ty::T => Col::new(n, code::NVARCHAR),
+                Ty::T | Ty::Day | Ty::B => Col::new(n, code::NVARCHAR),
             })
             .collect();
         Reply::Rows { columns, rows: out }
@@ -8112,7 +8437,7 @@ mod exasol {
                 Ty::N => Col::decimal(n, 9, 0),
                 Ty::F => Col::of(n, "DOUBLE"),
                 Ty::D => Col::decimal(n, 36, 4),
-                Ty::T => Col::varchar(n),
+                Ty::T | Ty::Day | Ty::B => Col::varchar(n),
             })
             .collect();
         let rows = out
@@ -8186,7 +8511,7 @@ mod trino {
             Ty::N => "integer",
             Ty::F => "double",
             Ty::D => "decimal(38,4)",
-            Ty::T => "varchar",
+            Ty::T | Ty::Day | Ty::B => "varchar",
         }
     }
 
@@ -8328,7 +8653,7 @@ mod informix {
                 Ty::N => Col::new(n, sqltype::INTEGER),
                 Ty::F => Col::new(n, sqltype::FLOAT),
                 Ty::D => Col::decimal(n, 31, 4),
-                Ty::T => Col::new(n, sqltype::VARCHAR),
+                Ty::T | Ty::Day | Ty::B => Col::new(n, sqltype::VARCHAR),
             })
             .collect();
         Reply::Rows { columns, rows: out }
@@ -8399,7 +8724,7 @@ mod hive {
                 Ty::N => Col::new(n, id::INT),
                 Ty::F => Col::new(n, id::DOUBLE),
                 Ty::D => Col::decimal(n, 38, 4),
-                Ty::T => Col::new(n, id::STRING),
+                Ty::T | Ty::Day | Ty::B => Col::new(n, id::STRING),
             })
             .collect();
         Reply::Rows { columns, rows: out }

@@ -12,10 +12,11 @@
 use serde_json::{Value, json};
 
 use super::{
-    GRID_STYLES, Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted,
-    lang_of, line, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, options_of, outlined,
-    plot_back, rows_of, styled_line, text, text_in,
+    GRID_STYLES, Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, est, fit, grid_line,
+    highlighted, lang_of, line, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, options_of,
+    outlined, plot_back, rows_of, styled_line, text, text_in,
 };
+use crate::cuts::{Cuts, unread};
 use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
 use crate::look::{Look, dim, mix, part};
@@ -26,8 +27,8 @@ use crate::spec::{
 use crate::visual_words;
 
 /// Most rows read.
-pub const MAX_ROWS: usize = 1000;
-/// Most bars drawn (steps, subtotals and the total).
+pub use crate::cuts::MAX_ROWS;
+/// Most bars drawn (steps, subtotals and the total); the steps past them are one step, Other.
 pub const MAX_STEPS: usize = 200;
 /// Most measures in the value role.
 pub const MAX_MEASURES: usize = 8;
@@ -55,6 +56,8 @@ struct Item {
     index: usize,
     /// The highlighted part of a step's change (`None`: none).
     hl: Option<f64>,
+    /// The step that adds up those past [`MAX_STEPS`].
+    other: bool,
 }
 
 /// A finite number of moderate size.
@@ -140,8 +143,44 @@ fn hl_at(input: &Value, i: usize, m: usize) -> Option<f64> {
     num_of(input.get("highlights")?.get(i)?.as_array()?.get(m))
 }
 
-/// The steps, subtotals and total of the input.
-fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
+/// `items` within `most` bars: the steps past them become one, Other, so that the total stays the
+/// total of them all; how many steps it stands for (0: every step has its bar).
+fn grouped(items: &mut Vec<Item>, most: usize, lang: &str) -> usize {
+    if items.len() <= most {
+        return 0;
+    }
+    let rest = items.split_off(most.saturating_sub(1));
+    let steps: Vec<&Item> = rest.iter().filter(|i| i.kind == "step").collect();
+    let (Some(first), Some(last)) = (steps.first(), steps.last()) else {
+        return 0;
+    };
+    let hs: Vec<f64> = steps.iter().filter_map(|i| i.hl).collect();
+    let mut value = 0.0;
+    for i in &steps {
+        value += i.value;
+    }
+    let mut part = 0.0;
+    for h in &hs {
+        part += h;
+    }
+    items.push(Item {
+        kind: "step",
+        label: visual_words::word(lang, "Other").into(),
+        value,
+        start: first.start,
+        end: last.end,
+        row: -1,
+        measure: 0,
+        index: first.index,
+        hl: (!hs.is_empty()).then_some(part),
+        other: true,
+    });
+    steps.len()
+}
+
+/// The steps, subtotals and total of the input. Without every row (the input's `unread`) there is
+/// no total: it would be the total of a part.
+fn items_of(input: &Value, o: &Value, lang: &str, cuts: &mut Cuts) -> Vec<Item> {
     let rows = rows_of(input, MAX_ROWS);
     let mut nm = 0usize;
     for r in &rows {
@@ -162,9 +201,8 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut run = 0.0;
     let mut steps = 0usize;
-    let room = |items: &Vec<Item>| items.len() < MAX_STEPS - 1;
     let sub = |items: &mut Vec<Item>, label: String, run: f64| {
-        if items.last().is_some_and(|l| l.kind == "step") && items.len() < MAX_STEPS - 1 {
+        if items.last().is_some_and(|l| l.kind == "step") {
             items.push(Item {
                 kind: "sub",
                 label,
@@ -175,6 +213,7 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
                 measure: 0,
                 index: usize::MAX,
                 hl: None,
+                other: false,
             });
         }
     };
@@ -189,6 +228,7 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
             measure: m,
             index: steps,
             hl,
+            other: false,
         });
         *run += v;
         steps += 1;
@@ -198,18 +238,12 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
         let mut group: Option<String> = None;
         let mut group_label = String::new();
         for (i, r) in rows.iter().enumerate() {
-            if !room(&items) {
-                break;
-            }
             let Some(v) = num_of(r.get(FIRST_MEASURE)) else {
                 continue;
             };
             let g = cell_text(r.get(1));
             if group.as_ref().is_some_and(|x| *x != g) {
                 sub(&mut items, group_label.clone(), run);
-            }
-            if !room(&items) {
-                break;
             }
             let n = step(
                 &mut items,
@@ -231,9 +265,6 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
         // named after it
         for (m, name) in names.iter().enumerate() {
             for (i, r) in rows.iter().enumerate() {
-                if !room(&items) {
-                    break;
-                }
                 let Some(v) = num_of(r.get(FIRST_MEASURE + m)) else {
                     continue;
                 };
@@ -255,9 +286,6 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
         }
     } else if nm > 1 {
         for (m, name) in names.iter().enumerate() {
-            if !room(&items) {
-                break;
-            }
             let (mut sum, mut any, mut hs, mut lit) = (0.0, false, 0.0, false);
             for (i, r) in rows.iter().enumerate() {
                 if let Some(v) = num_of(r.get(FIRST_MEASURE + m)) {
@@ -278,10 +306,19 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
             }
         }
     }
-    if steps > 0 && opt_bool(o, "showTotal", true) {
-        if items.last().is_some_and(|l| l.kind == "sub") {
-            items.pop();
-        }
+    let large = rows
+        .iter()
+        .flat_map(|r| r.iter().skip(FIRST_MEASURE - 1).take(nm + 1))
+        .filter(|v| cell_num(Some(v)).is_some_and(|n| n.abs() > MAX_ABS))
+        .count();
+    let total = steps > 0 && opt_bool(o, "showTotal", true) && unread(input, MAX_ROWS).is_none();
+    if total && items.last().is_some_and(|l| l.kind == "sub") {
+        items.pop();
+    }
+    let most = if total { MAX_STEPS - 1 } else { MAX_STEPS };
+    cuts.add("Steps grouped as Other: {0}", grouped(&mut items, most, lang));
+    cuts.add("Values too large to draw: {0}", large);
+    if total {
         items.push(Item {
             kind: "total",
             label: visual_words::word(lang, "Total").into(),
@@ -292,6 +329,7 @@ fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
             measure: 0,
             index: usize::MAX,
             hl: None,
+            other: false,
         });
     }
     items
@@ -434,8 +472,12 @@ fn measure_title(input: &Value) -> String {
 }
 
 fn item_hit(i: usize, it: &Item) -> Value {
-    json!({"item": i, "kind": it.kind, "label": it.label, "value": it.value, "start": it.start,
-           "end": it.end, "measure": it.measure})
+    let mut hit = json!({"item": i, "kind": it.kind, "label": it.label, "value": it.value,
+           "start": it.start, "end": it.end, "measure": it.measure});
+    if it.other {
+        hit["other"] = json!(true);
+    }
+    hit
 }
 
 /// Lays out `{rows: [[category, group, subtotal, target, value…]], names, categoryName, formats,
@@ -445,8 +487,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let k = look_of(input);
     let lang = lang_of(input);
     let mut out = Out::default();
-    let items = items_of(input, o, lang);
+    let items = items_of(input, o, lang, &mut out.cuts);
     let Some(last) = items.last() else {
+        out.cuts.nothing(false);
         return out;
     };
     let mut target = 0.0;
@@ -457,6 +500,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             has_target = true;
         }
     }
+    // a target stands across the total: neither is drawn of a part of the rows
+    has_target = has_target && unread(input, MAX_ROWS).is_none();
     let tl = text_in(
         input,
         "labels",
@@ -525,7 +570,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .iter()
         .map(|t| unit_text(&tval, *t, max_abs, lang, tick_text(*t, dec, lang)))
         .collect();
-    let labels: Vec<String> = items
+    let mut labels: Vec<String> = items
         .iter()
         .map(|it| label_of(input, it, mode, lang, &tl, max_abs))
         .collect();
@@ -637,6 +682,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         let slot = pw / n as f64;
         let bw = slot * bar_share;
+        // a value too wide for its slot is written short (`9.9bn`) when its format only groups
+        for (it, s) in items.iter().zip(&mut labels).filter(|_| mode == "value") {
+            let f = format_at(input, FIRST_MEASURE + it.measure);
+            if lw(s) > slot && f.chars().all(|c| matches!(c, '#' | ',' | '0' | '.')) {
+                let short = compact(it.value, None, lang);
+                *s = if it.kind == "step" {
+                    signed(it.value, short)
+                } else {
+                    short
+                };
+            }
+        }
         for (i, (it, s)) in items.iter().zip(&labels).enumerate() {
             let cx = x0 + slot * (i as f64 + 0.5);
             let a = y_of(it.start);
@@ -678,9 +735,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
             if !s.is_empty() && lw(s) <= slot {
                 let at = if it.value >= 0.0 {
-                    k.value_label(&mut out.prims, cx, y, s.clone(), 'n', 4.0, size)
+                    k.value_label(&mut out.prims, cx, y, s.clone(), 'n', 7.0, size)
                 } else {
-                    k.value_label(&mut out.prims, cx, y + bh, s.clone(), 's', 4.0, size)
+                    k.value_label(&mut out.prims, cx, y + bh, s.clone(), 's', 7.0, size)
                 };
                 if let Some(q) = out.prims.get_mut(at) {
                     *q = dressed(q.clone(), &tl);
@@ -987,7 +1044,7 @@ mod tests {
     use super::*;
 
     fn kinds(input: Value) -> Vec<(String, f64)> {
-        items_of(&input, options_of(&input), "en")
+        items_of(&input, options_of(&input), "en", &mut Cuts::default())
             .into_iter()
             .map(|i| (format!("{}:{}", i.kind, i.label), i.value))
             .collect()

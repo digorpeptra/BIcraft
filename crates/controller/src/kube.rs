@@ -1,5 +1,5 @@
-//! A minimal Kubernetes API client: the five calls the controller needs (list, get, create,
-//! server-side apply of an object or its status, delete) on five resource types, over `ureq` with
+//! A minimal Kubernetes API client: the calls the controller needs (list, get, create,
+//! server-side apply of an object or its status, delete; a conditional update for the lease) on six resource types, over `ureq` with
 //! rustls. In a cluster it verifies the API server against the service account's CA and sends the
 //! projected service-account token, re-read from its file (the kubelet rotates it). Outside a
 //! cluster it talks to a URL such as `kubectl proxy`'s.
@@ -19,7 +19,7 @@ use crate::config::{MANAGER, PLURAL, VERSION};
 pub const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// How often the token file is read again (client-go re-reads it every minute).
 const TOKEN_REFRESH: Duration = Duration::from_secs(60);
-/// One API call's limit.
+/// One API call's limit ([`HttpKube::with_timeout`]).
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest API answer read.
 const MAX_ANSWER: u64 = 32 << 20;
@@ -34,6 +34,8 @@ pub enum Resource {
     Service,
     NetworkPolicy,
     Claim,
+    /// The lease the controller's replicas elect a leader by ([`crate::leader`]).
+    Lease,
 }
 
 impl Resource {
@@ -47,6 +49,7 @@ impl Resource {
                 format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies")
             }
             Resource::Claim => format!("/api/v1/namespaces/{ns}/persistentvolumeclaims"),
+            Resource::Lease => format!("/apis/coordination.k8s.io/v1/namespaces/{ns}/leases"),
         }
     }
 }
@@ -83,6 +86,8 @@ pub trait Kube: Send + Sync {
     fn get(&self, r: Resource, name: &str) -> Result<Option<Value>, KubeError>;
     /// Creates an object; 409 when it exists.
     fn create(&self, r: Resource, body: &Value) -> Result<Value, KubeError>;
+    /// Replaces an object; 409 when `body`'s `resourceVersion` is no longer the object's.
+    fn update(&self, r: Resource, name: &str, body: &Value) -> Result<Value, KubeError>;
     /// Server-side apply (field manager `bicraft-controller`, forced): creates or updates.
     fn apply(&self, r: Resource, name: &str, body: &Value) -> Result<Value, KubeError>;
     /// Server-side apply of the status subresource.
@@ -107,6 +112,8 @@ pub struct HttpKube {
     namespace: String,
     agent: ureq::Agent,
     token: Mutex<Token>,
+    /// The limit of one call, a retry included.
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for HttpKube {
@@ -154,13 +161,16 @@ impl HttpKube {
         let tls = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
             .build();
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .https_only(true)
-            .timeout_global(Some(TIMEOUT))
-            .tls_config(tls)
-            .build()
-            .into();
+        // the cluster it runs in is never behind a proxy
+        let agent = bicraft_env::authority::direct_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .proxy(None)
+                .https_only(true)
+                .timeout_global(Some(TIMEOUT))
+                .tls_config(tls)
+                .build(),
+        );
         let c = HttpKube {
             base: format!("https://{host}:{port}"),
             group: group.to_string(),
@@ -171,6 +181,7 @@ impl HttpKube {
                 value: String::new(),
                 read_at: None,
             }),
+            timeout: TIMEOUT,
         };
         c.bearer()?;
         Ok(c)
@@ -185,11 +196,13 @@ impl HttpKube {
         if namespace.is_empty() {
             return Err("--kube-api needs the namespace (--namespace or the configuration)".into());
         }
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(TIMEOUT))
-            .build()
-            .into();
+        let agent = bicraft_env::authority::http_agent(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .proxy(None)
+                .timeout_global(Some(TIMEOUT))
+                .build(),
+        );
         Ok(HttpKube {
             base: url.to_string(),
             group: group.to_string(),
@@ -200,7 +213,14 @@ impl HttpKube {
                 value: String::new(),
                 read_at: None,
             }),
+            timeout: TIMEOUT,
         })
+    }
+
+    /// The same client, giving a call up after `timeout`.
+    pub fn with_timeout(mut self, timeout: Duration) -> HttpKube {
+        self.timeout = timeout;
+        self
     }
 
     pub fn namespace(&self) -> &str {
@@ -243,31 +263,44 @@ impl HttpKube {
     /// One call; a 401 re-reads the token and retries once.
     fn call(&self, method: &str, url: &str, body: Option<(&str, String)>) -> Result<(u16, Value), KubeError> {
         let mut forced = false;
+        let start = Instant::now();
         loop {
             let token = self.token(forced)?;
+            let left = Some(self.timeout.saturating_sub(start.elapsed())).filter(|d| !d.is_zero());
+            if left.is_none() {
+                return Err(KubeError::new(
+                    None,
+                    format!("{method} {}: timed out", strip(url)),
+                ));
+            }
             let auth = token.map(|t| format!("Bearer {t}"));
             let result = match (method, &body) {
                 ("GET", _) => {
-                    let mut rq = self.agent.get(url).header("Accept", "application/json");
+                    let mut rq = self.agent.get(url).config().timeout_global(left).build();
+                    rq = rq.header("Accept", "application/json");
                     if let Some(a) = &auth {
                         rq = rq.header("Authorization", a);
                     }
                     rq.call()
                 }
                 ("DELETE", _) => {
-                    let mut rq = self.agent.delete(url).header("Accept", "application/json");
+                    let mut rq = self.agent.delete(url).config().timeout_global(left).build();
+                    rq = rq.header("Accept", "application/json");
                     if let Some(a) = &auth {
                         rq = rq.header("Authorization", a);
                     }
                     rq.call()
                 }
                 (m, Some((ct, text))) => {
-                    let mut rq = if m == "POST" {
-                        self.agent.post(url)
-                    } else {
-                        self.agent.patch(url)
+                    let rq = match m {
+                        "POST" => self.agent.post(url),
+                        "PUT" => self.agent.put(url),
+                        _ => self.agent.patch(url),
                     };
-                    rq = rq
+                    let mut rq = rq
+                        .config()
+                        .timeout_global(left)
+                        .build()
                         .header("Accept", "application/json")
                         .header("Content-Type", *ct);
                     if let Some(a) = &auth {
@@ -376,6 +409,16 @@ impl Kube for HttpKube {
         .map(|(_, v)| v)
     }
 
+    fn update(&self, r: Resource, name: &str, body: &Value) -> Result<Value, KubeError> {
+        let q = format!("fieldManager={MANAGER}");
+        self.call(
+            "PUT",
+            &self.url(r, Some(name), "", &q),
+            Some(("application/json", body.to_string())),
+        )
+        .map(|(_, v)| v)
+    }
+
     fn apply(&self, r: Resource, name: &str, body: &Value) -> Result<Value, KubeError> {
         let q = format!("fieldManager={MANAGER}&force=true");
         self.call(
@@ -414,12 +457,13 @@ struct FakeState {
     objects: BTreeMap<(Resource, String), Value>,
     calls: Vec<String>,
     next_uid: u64,
+    version: u64,
     fail: Option<(Resource, u16)>,
 }
 
 /// An in-memory API server for tests: objects keyed by resource and name, server-side apply as
 /// "replace everything but the status", the garbage collector on delete (owner references by
-/// uid), and an optional injected failure.
+/// uid), a new `resourceVersion` at every change, and an optional injected failure.
 #[derive(Default)]
 pub struct FakeKube {
     state: Mutex<FakeState>,
@@ -467,6 +511,14 @@ impl FakeKube {
         }
     }
 
+    /// The next `resourceVersion`, given to `v`.
+    fn stamp(st: &mut FakeState, v: &mut Value) {
+        st.version = st.version.saturating_add(1);
+        if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+            m.insert("resourceVersion".into(), json!(st.version.to_string()));
+        }
+    }
+
     /// The calls so far (`apply Deployment bws-a`), then forgets them.
     pub fn take_calls(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().calls)
@@ -491,6 +543,7 @@ impl FakeKube {
             m.insert("uid".into(), json!(format!("uid-{}", st.next_uid)));
             m.insert("generation".into(), json!(1));
         }
+        Self::stamp(st, &mut v);
         st.objects.insert((r, name.to_string()), v.clone());
         v
     }
@@ -527,6 +580,25 @@ impl Kube for FakeKube {
         Ok(Self::insert_new(&mut st, r, &name, body))
     }
 
+    fn update(&self, r: Resource, name: &str, body: &Value) -> Result<Value, KubeError> {
+        let mut st = self.lock();
+        Self::check_fail(&st, r)?;
+        st.calls.push(format!("update {r:?} {name}"));
+        let key = (r, name.to_string());
+        let sent = body.pointer("/metadata/resourceVersion");
+        match st.objects.get(&key) {
+            None => return Err(KubeError::new(Some(404), "not found")),
+            Some(old) if sent.is_some() && old.pointer("/metadata/resourceVersion") != sent => {
+                return Err(KubeError::new(Some(409), "the object has been modified"));
+            }
+            Some(_) => {}
+        }
+        let mut v = body.clone();
+        Self::stamp(&mut st, &mut v);
+        st.objects.insert(key, v.clone());
+        Ok(v)
+    }
+
     fn apply(&self, r: Resource, name: &str, body: &Value) -> Result<Value, KubeError> {
         let mut st = self.lock();
         Self::check_fail(&st, r)?;
@@ -546,6 +618,7 @@ impl Kube for FakeKube {
         if let (Some(s), Some(m)) = (old.get("status"), v.as_object_mut()) {
             m.insert("status".into(), s.clone());
         }
+        Self::stamp(&mut st, &mut v);
         st.objects.insert(key, v.clone());
         Ok(v)
     }

@@ -399,6 +399,7 @@ pub fn bar(app: &mut App, ui: &mut Ui) {
             ),
         ] {
             let r = widgets::small_button(ui, icon, label, true, f.beside == beside);
+            widgets::switches(&r, f.beside == beside);
             if r.clicked() && f.beside != beside {
                 lay_out(app, &f, beside);
             }

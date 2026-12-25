@@ -14,7 +14,7 @@ exclude.workspace = true
 fake-server = ["bicraft-data/fake-server"]
 
 [dependencies]
-bicraft-data = { workspace = true, features = ["tls"] }
+bicraft-data = { workspace = true, features = ["http", "tls"] }
 bicraft-env.workspace = true
 # TLS of the TCP transports without an async runtime and without OpenSSL, configured as
 # crates/hana does: rustls with aws-lc-rs and the bundled Mozilla roots. Licences: Apache-2.0/ISC/MIT

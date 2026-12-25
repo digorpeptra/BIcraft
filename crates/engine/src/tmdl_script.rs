@@ -158,8 +158,10 @@ fn name_eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// The name of a model object; a query group's is its folder.
 fn json_name(v: &Value) -> &str {
-    v.get("name").and_then(Value::as_str).unwrap_or_default()
+    let name = v.get("name").or_else(|| v.get("folder"));
+    name.and_then(Value::as_str).unwrap_or_default()
 }
 
 /// Replaces (by name) or appends `item` in the model collection `key`. Whether it replaced.
@@ -1383,21 +1385,20 @@ pub(crate) fn tmdl_check(s: &Session, p: &Value) -> Result<Value, String> {
         .into_iter()
         .enumerate()
         .map(|(i, mut a)| {
-            if i < MAX_PREVIEWED {
-                let renamed = a.get("action").and_then(Value::as_str) == Some("renamed");
-                let old = scripted_of(&a, renamed).and_then(|o| object_text(before, &o));
-                let new = scripted_of(&a, false).and_then(|o| object_text(&next, &o));
-                let same = !renamed && old.is_some() && old == new;
-                if let Some(o) = a.as_object_mut() {
-                    if let Some(t) = old {
-                        o.insert("before".into(), json!(t));
-                    }
-                    if let Some(t) = new {
-                        o.insert("after".into(), json!(t));
-                    }
-                    if same {
-                        o.insert("unchanged".into(), json!(true));
-                    }
+            let renamed = a.get("action").and_then(Value::as_str) == Some("renamed");
+            let old = scripted_of(&a, renamed).and_then(|o| object_text(before, &o));
+            let new = scripted_of(&a, false).and_then(|o| object_text(&next, &o));
+            let same = !renamed && old.is_some() && old == new;
+            if let Some(o) = a.as_object_mut() {
+                // the texts of the first changes only, the comparison for all
+                if let Some(t) = old.filter(|_| i < MAX_PREVIEWED) {
+                    o.insert("before".into(), json!(t));
+                }
+                if let Some(t) = new.filter(|_| i < MAX_PREVIEWED) {
+                    o.insert("after".into(), json!(t));
+                }
+                if same {
+                    o.insert("unchanged".into(), json!(true));
                 }
             }
             a

@@ -7,10 +7,11 @@ import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit
 import { styled } from "./spec";
 import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
 import { BAR, Drawn, firstOf, scrollBar } from "./parts";
 
-/** Most nodes read. */
+/** Most nodes drawn. */
 export const MAX_NODES = 1000;
 /** Most ids kept in the toggled list. */
 export const MAX_TOGGLED = 500;
@@ -224,23 +225,31 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     const toggled = optTexts(o, "toggled", MAX_TOGGLED);
     const compact = optBool(o, "compact", true);
     const ltr = optBool(o, "leftToRight", false);
-    const out: Drawn = { prims: [], hits: [], scroll: [] };
+    const cuts: Cut[] = [];
+    const out: Drawn = { prims: [], hits: [], scroll: [], cuts };
     const nodes: OrgNode[] = [];
     const index = new Map<string, number>();
     const parents: string[] = [];
-    const rows = rowsOf(input, MAX_NODES);
+    const rows = rowsOf(input, MAX_ROWS);
+    const left = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
         const id = cellText(r[0]);
         if (id === "" || index.has(id)) {
             continue;
         }
-        const label = cellLabel(input, 2, r[2]);
+        if (nodes.length >= MAX_NODES) {
+            left.add(id);
+            continue;
+        }
+        const label = cellText(r[2]) === "" ? "" : cellLabel(input, 2, r[2]);
         index.set(id, nodes.length);
         parents.push(cellText(r[1]));
         nodes.push({ id, label: label === "" ? cellLabel(input, 0, r[0]) : label, value: cellNum(r[3]), row: i, parent: -1, kids: [], tree: [], depth: 0, shown: [], x: 0, image: cellText(r[4]) !== "", picture: isPicture(r[4]) });
     }
+    cut(cuts, "Nodes not drawn: {0}", left.size);
     if (nodes.length === 0) {
+        nothing(cuts, false);
         return out;
     }
     for (let i = 0; i < nodes.length; i++) {

@@ -8,8 +8,9 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::{Codes, ColData};
+use super::storage::blocks::blocks_hits;
 use super::storage::cells::set_cells_off;
-use super::storage::iterx::iterx_hits;
+use super::storage::iterx::{iterx_hits, numbered_hits, set_tally_few};
 use super::storage_tests::{evaluate, same};
 use crate::Session;
 
@@ -243,6 +244,9 @@ const BODIES: &[&str] = &[
     "F[Amt] * RELATED(D[Prix])",
     "RELATED(S[Region]) & F[Qty]",
     "DIVIDE(F[Qty], RELATED(D[Poids]))",
+    // (sums whose last digits follow the order of the rows)
+    "F[Real] / 3 * RELATED(D[Poids])",
+    "DIVIDE(F[Real], RELATED(D[Poids]) * 0.7)",
 ];
 
 /// Sums and differences of exact products: all Currency, all whole numbers, then of both types
@@ -344,14 +348,12 @@ fn random_query(r: &mut Rng) -> String {
     }
 }
 
-/// Equal values; doubles within a few ulps of the terms they add (the reference adds row by row,
-/// the storage engine's double sums are compensated: a sum that cancels to `-1.8e-17` in the
-/// reference is 0 there, with or without this path).
+/// Equal values, doubles to the last bit.
 fn close(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
             let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
-            same(a, b) || (x - y).abs() <= 1e-9
+            x == y
         }
         (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| close(a, b)),
         (Value::Object(x), Value::Object(y)) => {
@@ -373,7 +375,7 @@ fn check(s: &mut Session, q: &str) {
     let cold = evaluate(s, q, true);
     let warm = evaluate(s, q, true);
     match (&before, &cold) {
-        (Ok(a), Ok(b)) => assert!(same(a, b), "cells one by one / grouped: {q}\n{a}\n{b}"),
+        (Ok(a), Ok(b)) => assert!(a == b, "cells one by one / grouped: {q}\n{a}\n{b}"),
         (Err(_), Err(_)) => {}
         (a, b) => panic!("cells one by one / grouped: {q}\n{a:?}\n{b:?}"),
     }
@@ -417,13 +419,90 @@ fn grouped_iterators_match_the_reference_evaluator() {
             s = snowflake(r.next(), 500 + r.below(3_000), false);
         }
         let q = random_query(&mut r);
+        // (the combinations of each cell sorted, as when cells and combinations are too many)
+        set_tally_few(i % 3 == 0);
         check(&mut s, &q);
     }
+    set_tally_few(false);
     let after = iterx_hits();
     assert!(
         after.0 > before.0 && after.1 > before.1,
         "both grouped paths taken: {before:?} -> {after:?}"
     );
+}
+
+/// Decimals whose compensated sum follows their order: each cell adds its combinations in the order of
+/// their first rows, two products of one weight as one combination, as a cell on its own does.
+#[test]
+fn grouped_iterators_add_in_the_order_of_the_rows() {
+    let mut s = snowflake(1, 300, false);
+    let ints = |v: &[i64]| col(v.iter().map(|x| CellValue::Int(*x)).collect());
+    let texts = |v: &[&str]| col(v.iter().map(|x| CellValue::Text((*x).into())).collect());
+    super::super::inject_table(
+        &s,
+        "G",
+        2,
+        vec![
+            ("GKey".into(), ints(&[1, 2])),
+            ("Taux".into(), ints(&[1, 1])),
+            ("GName".into(), texts(&["repeated", "ordered"])),
+        ],
+    );
+    super::super::inject_table(
+        &s,
+        "D",
+        3,
+        vec![
+            ("DKey".into(), ints(&[1, 2, 3])),
+            ("DName".into(), texts(&["P1", "P2", "P3"])),
+            ("GKey".into(), ints(&[1, 1, 2])),
+            ("Prix".into(), col(vec![CellValue::Decimal(10_000); 3])),
+            ("Poids".into(), ints(&[1, 1, 1])),
+        ],
+    );
+    let (large, small) = (2f64.powi(100), 2f64.powi(-60));
+    let mut rows = vec![
+        // (the small number comes back by the other product once the ones are gone)
+        (1, large),
+        (1, small),
+        (1, 1.0),
+        (1, -1.0),
+        (2, small),
+        (1, -large),
+        (3, large),
+        (3, small),
+        (3, 1.0),
+        (3, -1.0),
+        (3, -large),
+    ];
+    rows.resize(300, (3, 0.0));
+    let n = rows.len();
+    let one = |v: i64| packed(vec![CellValue::Int(v); n], 64);
+    super::super::inject_table(
+        &s,
+        "F",
+        n,
+        vec![
+            (
+                "DKey".into(),
+                packed(rows.iter().map(|(d, _)| CellValue::Int(*d)).collect(), 64),
+            ),
+            ("SKey".into(), one(1)),
+            ("Alt".into(), one(1)),
+            ("Qty".into(), one(1)),
+            ("Amt".into(), packed(vec![CellValue::Decimal(10_000); n], 64)),
+            (
+                "Real".into(),
+                packed(rows.iter().map(|(_, x)| CellValue::Real(*x)).collect(), 64),
+            ),
+        ],
+    );
+    let before = iterx_hits();
+    check(
+        &mut s,
+        "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, F[Real] * RELATED(D[Poids]))) ORDER BY G[GName]",
+    );
+    assert!(iterx_hits().1 > before.1, "the weighted path taken");
 }
 
 /// The same iterators evaluated one cell at a time, as a visual on the canvas and `CALCULATE` do:
@@ -556,12 +635,28 @@ fn grouped_iterator_shapes_take_their_paths() {
         "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Real] * RELATED(D[Poids])), \
          \"y\", MINX(F, F[Qty] * 1.5 + RELATED(D[Poids]))) ORDER BY S[Region]",
         "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, IF(RELATED(G[GName]) = \"G1\", F[Amt]))) ORDER BY G[GName]",
+        // (few enough for the rows)
+        "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Qty] / 7)) ORDER BY S[Region]",
     ];
+    let mut numbered = 0;
     for q in weighted {
-        let before = iterx_hits();
+        let before = (iterx_hits().1, blocks_hits().1);
         check(&mut s, q);
-        assert!(iterx_hits().1 > before.1, "weighted path: {q}");
+        // (by blocks when the combinations of values are many beside the rows)
+        let after = (iterx_hits().1, blocks_hits().1);
+        assert!(after.0 > before.0 || after.1 > before.1, "weighted path: {q}");
+        // (too many to count in one table: numbered, or by blocks as above)
+        let before = (numbered_hits(), blocks_hits().1);
+        set_tally_few(true);
+        check(&mut s, q);
+        set_tally_few(false);
+        numbered += usize::from(numbered_hits() > before.0);
+        assert!(
+            numbered_hits() > before.0 || blocks_hits().1 > before.1,
+            "numbered combinations: {q}"
+        );
     }
+    assert!(numbered > 0, "no combinations were numbered");
     // one cell at a time: the first scans, the others read it (the rows of `ADDCOLUMNS` are one
     // grouping otherwise, `preview_eval_over.rs`)
     set_cells_off(true);

@@ -28,6 +28,9 @@ other.
 | `parquet_read` | parquet | `read`, the footer's metadata and `nested::read` with small caps (100,000 rows, 64 columns, 1 MiB metadata, 4 MiB pages, 64 KiB values) | Parquet file |
 | `access_read` | access | `Database::open`, `objects` and `read` of every table with small caps (10,000 rows, 64 KiB long values, 1 MiB of texts a table) | Access database (`.accdb`, `.mdb`) |
 | `rdata_read` | rdata | `read` with small caps (4 MiB decompressed, 10,000 rows a frame, 64 levels of nesting) | R workspace (`.RData`) or `.rds` file, gzip or not |
+| `xls_read` | data | `m::workbooks`: an Excel 5 to 2003 workbook opened (compound file, code page, shared strings, names), the tables and the first 100,000 cells of each sheet | `.xls` file, or its bare records |
+| `zip_read` | data | `m::navigate::archive`: a ZIP archive's list of files (Zip64 too), and each file unpacked, 1 MiB in all | ZIP bytes |
+| `xlsb_read`, `ods_read` | data | the same of an Excel binary workbook and of an OpenDocument sheet, repeated cells held to 1 MiB | documents: the package's parts |
 | `powerpivot_workbook` | powerpivot | `read_workbook` and `read_backup` with small caps (4 MiB files, 1 MiB XML, 65,536 cells) | `.xlsx` package or `item.data` backup |
 | `abf_parse` | abf | `Abf::parse`, every accessor, `to_writer().finish()`, which must parse again with the same file count | ABF bytes |
 | `sqlite_database` | sqlite | `Database::from_bytes`, `column_names` and every row of every table (and `sqlite_master`) | SQLite image |
@@ -42,8 +45,8 @@ other.
 | `metadata_rows` | metadata | `build_model` then `apply_model_at` on the fixture rows edited by a byte script (6-byte ops: set int/text/real/blob/null, remove or duplicate a row) | script |
 | `tmsl_read` | tmsl | `read`; a model that reads must `write` and read back | JSON (lossy UTF-8) |
 | `tmdl_read` | tmdl | `parse` per file, `read_documents`; a model that reads must `write_documents` and read back | documents |
-| `tmdl_merge` | tmdl | `merge` (the three-way merge by object, `file.merge`); a merge of three readable versions without conflicts must parse | frames `[base, ours, theirs]` (lossy UTF-8) |
-| `json_merge` | diff | `merge::merge_json` (`file.merge` of `model.bim` and PBIR files); a merge of three valid JSON versions must be JSON | frames `[base, ours, theirs]` (lossy UTF-8) |
+| `tmdl_merge` | tmdl | `merge` (the three-way merge by object, `file.merge`); a merge of three readable versions must parse, with ours' side of its conflicts and with theirs' | frames `[base, ours, theirs]` (lossy UTF-8) |
+| `json_merge` | diff | `merge::merge_json` (`file.merge` of `model.bim` and PBIR files); a merge of three valid JSON versions must be JSON, and so must what one part of every marked conflict leaves | frames `[base, ours, theirs]` (lossy UTF-8) |
 | `pbir_read` | pbir | `validate_documents`, `read_documents`, `check_names`; a report that reads must write and read back | documents |
 | `layout_read` | layout | `read_layout`, `read_layout_with_summary` | JSON (lossy UTF-8) |
 | `dax_expression` | dax | `parse_expression`, `validate` (no model), `validate_as` against a model, kind chosen by input length | text (lossy UTF-8) |
@@ -117,18 +120,16 @@ the filter.
 
 ## Smoke tests (stable Rust)
 
-The crates that got their first smoke test on 2026-12-23 include the engine below from
-`testsupport/smoke.rs` by a `#[path]` attribute instead of holding a copy.
-
 Each `fuzz_smoke.rs` runs every seed, then N mutated inputs, through the target's logic. The mutation engine
-is ~150 lines copied in each file (crates cannot share test code without a new crate; keep the copies
-identical): a xorshift64 PRNG seeded from the target name, and 1–6 mutations per input (bit flip, random
+is `testsupport/smoke.rs`, which each includes by a `#[path]` attribute (43 of them held a copy until
+2026-12-24): a xorshift64 PRNG seeded from the target name, and 1–6 mutations per input (bit flip, random
 byte, truncation, insertion, range deletion, interesting integers at widths 1/2/4/8, splice and crossover with
 another seed, chunk duplication, dictionary tokens, small increments). Deterministic: the same inputs on every
 run and platform.
 
 Each run fails when an input **panics** (the input is saved to `<temp>/bicraft-fuzz-smoke-<target>-crash.bin`),
-takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress for **60 s** (a watchdog saves
+takes longer than **3 s** in a debug build on a quiet machine (`-slow.bin`; an input over it is timed again
+beside a fixed piece of work, which says how much slower the machine is just then: `testsupport/pace.rs`), or makes no progress for **60 s** (a watchdog saves
 `-hang.bin` and aborts the process).
 
 | Crate | Targets | Inputs per run | Debug time (Windows) |
@@ -177,6 +178,8 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | http | ocsp_answer | 20 000 | 0.15 s |
 | render | report_image, font_faces, org_pictures, long_images | 3 000 + 1 500 | 0.5 s (Linux, 4 cores) |
 | data | arrow_read, data_snapshot, local_files, and long_documents (long inputs, once each) | 20 000 + 15 000 + 1 500 | 3 s (Linux; estimated from the longer runs) |
+| data | xls_read, xlsb_read, ods_read | 3 × 20 000 | 1 s (Linux, 4 cores) |
+| data | zip_read | 20 000 | not timed |
 | bpa | bpa_rules, long_rules_and_expressions | 6 000 | not timed |
 | dax | long_expressions (long inputs, once each) | — | not timed |
 | scripts, locale, tsbuild, auth | script_exchange, format_strings, visual_sources, auth_tokens | 30 000, 40 000, 1 500, 30 000 | not timed |
@@ -249,8 +252,10 @@ plus files built in the smoke tests (synthetic ABF backups, VertiPaq column file
 `docs/formats/vertipaq.md`, `bicraft_pbix::synthetic::pbix`, ZIP packages, MCP sessions). **Never put files
 from `$BICRAFT_TESTDATA` (client material) in `fuzz/corpus`.**
 
-`fuzz/corpus/<target>/` holds the seeds (8.1 MB, measured 2026-12-23). The corpus libFuzzer grows during a campaign goes to a
+`fuzz/corpus/<target>/` holds the seeds (9 MB, measured 2026-12-23). The corpus libFuzzer grows during a campaign goes to a
 separate directory outside the repo (see below), never into `fuzz/corpus`.
+Every target has some since that day (29 had none, and cargo-fuzz does not start without the folder), except
+`access_read`, whose seeds are the crate's own files: give it `crates/access/tests/data` instead.
 
 ## cargo-fuzz campaigns (Linux)
 
@@ -388,6 +393,7 @@ mashup_read 3 000 000 each, data_snapshot 1 500 000, bpa_rules 600 000, pdf_read
 | F15 | (probe) every XML reader | quadratic time in the XML parser: attributes, namespaces | `xml_of_too_many_attributes_or_namespaces_does_not_fit` (`crates/opc/src/text.rs`) | `crates/opc/src/text.rs`, `xml_fits` | fixed (2026-12-23) |
 | F16 | (long inputs) web | quadratic time: the event stream of an embedded report searched again from its start at each chunk | `long_event_streams` (`apps/bicraft-web/tests/fuzz_smoke.rs`) | `apps/bicraft-web/src/protocol.rs`, `EventReader::push` | fixed (2026-12-23) |
 | F17 | (measured) bpa | quadratic time: rules that compare each object with every other, stopped by their step budget and so incomplete past 1,000 measures or so | `the_default_rules_finish_on_a_model_of_thousands_of_objects` (`crates/bpa/tests/fuzz_smoke.rs`) | `crates/bpa/src/pairs.rs`, `names.rs` | fixed (2026-12-23) |
+| F18 | package_ranges | allocation: a part left in the file, or a large stored one, was given the size its header declares, 4 GB for a few bytes | `a_part_is_given_the_room_its_compressed_bytes_can_fill`, `a_part_past_the_end_of_the_archive_is_refused` (`crates/opc/src/package.rs`) | `crates/opc/src/package.rs`, `read_parts`; `deferred.rs`, `most_bytes` | fixed (2026-12-23) |
 
 **F1: TMDL writer emits a fence the reader cannot close.** The reader accepts an indented multi-line
 expression containing a line that is just ```` ``` ````. When the writer fences that expression (because it

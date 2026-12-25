@@ -9,7 +9,7 @@
 //!   for the count a zip64 end record declares, so that count is checked before it opens;
 //! - only plain files and folders: symbolic links and every other special entry (devices, FIFOs,
 //!   sockets, by their Unix mode) are refused, and so are encrypted entries;
-//! - names: relative, no `..`, no root or drive, no NUL, no empty component (the zip crate's
+//! - names: relative, no `..`, no root or drive, no control character, no empty component (the zip crate's
 //!   `enclosed_name` plus our own component check); two entries whose names differ only in
 //!   ASCII case are refused (they would collide on Windows and macOS);
 //! - sizes are counted on the bytes actually decompressed, never trusted from the headers: each
@@ -21,7 +21,7 @@
 //! Where the bytes go is the caller's business: `bicraft-cli serve` resolves every name with the
 //! engine's workspace sandbox and writes plain files only (never links).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek};
 
 use zip::ZipArchive;
@@ -206,7 +206,9 @@ fn declared_zip64_entries<R: Read + Seek>(reader: &mut R) -> io::Result<u64> {
     let len = reader.seek(io::SeekFrom::End(0))?;
     let tail_start = len.saturating_sub(22 + 0xffff + 20);
     let tail = read_at(reader, tail_start, len - tail_start)?;
-    let mut most = 0u64;
+    // each locator's place, and the offset it gives; the tail has room for thousands, so the
+    // archive is read once for all of them
+    let mut locators: BTreeMap<u64, u64> = BTreeMap::new();
     for e in 20..tail.len() {
         if tail.get(e..e + 4) != Some(EOCD) || tail.get(e - 20..e - 16) != Some(LOCATOR) {
             continue;
@@ -215,33 +217,37 @@ fn declared_zip64_entries<R: Read + Seek>(reader: &mut R) -> io::Result<u64> {
             continue;
         };
         let locator = tail_start.saturating_add(u64::try_from(e - 20).unwrap_or(u64::MAX));
-        let mut start = offset;
-        while start < locator {
-            let end = start.saturating_add(CHUNK).min(locator);
-            let chunk = read_at(
-                reader,
-                start,
-                end.saturating_add(COUNTS_END as u64).min(locator) - start,
-            )?;
-            let candidates = usize::try_from(end - start)
-                .unwrap_or(usize::MAX)
-                .min(chunk.len());
-            for i in 0..candidates {
-                if chunk.get(i..i + 4) != Some(EOCD64) {
-                    continue;
-                }
-                let at = start.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-                let ends_at_locator = le64(&chunk, i + 4)
-                    .and_then(|size| size.checked_add(12))
-                    .is_some_and(|size| Some(size) == locator.checked_sub(at));
-                if ends_at_locator {
-                    for field in [i + 24, i + 32] {
-                        most = most.max(le64(&chunk, field).unwrap_or(0));
-                    }
+        locators.insert(locator, offset);
+    }
+    let mut most = 0u64;
+    let last = locators.keys().next_back().copied().unwrap_or(0);
+    let mut start = locators.values().min().copied().unwrap_or(0);
+    while start < last {
+        let end = start.saturating_add(CHUNK).min(last);
+        let chunk = read_at(
+            reader,
+            start,
+            end.saturating_add(COUNTS_END as u64).min(last) - start,
+        )?;
+        let candidates = usize::try_from(end - start)
+            .unwrap_or(usize::MAX)
+            .min(chunk.len());
+        for i in 0..candidates {
+            if chunk.get(i..i + 4) != Some(EOCD64) {
+                continue;
+            }
+            let at = start.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+            let ends_at_locator = le64(&chunk, i + 4)
+                .and_then(|size| size.checked_add(12)?.checked_add(at))
+                .and_then(|end| locators.get(&end))
+                .is_some_and(|offset| *offset <= at);
+            if ends_at_locator {
+                for field in [i + 24, i + 32] {
+                    most = most.max(le64(&chunk, field).unwrap_or(0));
                 }
             }
-            start = end;
         }
+        start = end;
     }
     reader.seek(io::SeekFrom::Start(0))?;
     Ok(most)
@@ -251,7 +257,11 @@ fn declared_zip64_entries<R: Read + Seek>(reader: &mut R) -> io::Result<u64> {
 fn clean_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.strip_suffix('/').unwrap_or(raw);
     let bad = || format!("entry name `{}` is not a plain relative path", raw.escape_debug());
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+    if trimmed.is_empty()
+        || trimmed.contains(char::is_control)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
         return Err(bad());
     }
     for part in trimmed.split(['/', '\\']) {
@@ -298,7 +308,7 @@ where
                 limits.max_entries
             ))
         } else {
-            ExtractError::Invalid(e.to_string())
+            ExtractError::Invalid(crate::zip_words(&e))
         }
     })?;
     // the directory is read: the entries stream without a budget (their own caps apply)
@@ -440,6 +450,10 @@ mod tests {
             "c:/x",
             "a\\..\\b",
             "a/b:c",
+            "a\nb",
+            "a\r\nSet-Cookie: x=1",
+            "a\u{1b}[2J",
+            "a\u{85}b",
         ] {
             let z = zip_of(&[(name, b"x")]);
             let e = walk(&z, &ZipLimits::default());
@@ -556,6 +570,46 @@ mod tests {
         // within the cap, the same damaged archive is merely invalid
         let e = walk(&zip64_declaring(5), &limits).unwrap_err();
         assert!(matches!(e, ExtractError::Invalid(_)), "{e:?}");
+    }
+
+    /// Counts the bytes read through it.
+    struct Metered<R> {
+        inner: R,
+        read: u64,
+    }
+
+    impl<R: Read> Read for Metered<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for Metered<R> {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn an_archive_with_many_directory_ends_is_read_once_for_all() {
+        // each pair names the start of the file: read again for each, a small upload would be
+        // hours of reading
+        let mut z = vec![0u8; 1 << 20];
+        for _ in 0..1000 {
+            z.extend_from_slice(b"PK\x06\x07");
+            z.extend_from_slice(&[0; 16]);
+            z.extend_from_slice(b"PK\x05\x06");
+            z.extend_from_slice(&[0; 18]);
+        }
+        let len = z.len() as u64;
+        let mut r = Metered {
+            inner: Cursor::new(z),
+            read: 0,
+        };
+        assert_eq!(declared_zip64_entries(&mut r).unwrap(), 0);
+        assert!(r.read < 4 * len, "{} bytes read of {len}", r.read);
     }
 
     #[test]

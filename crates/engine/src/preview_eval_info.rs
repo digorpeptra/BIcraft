@@ -1,6 +1,7 @@
 //! INFO functions of the preview evaluator ([`super`]): `INFO.TABLES`, `INFO.PARTITIONS`,
 //! `INFO.MODEL`, `INFO.COLUMNS`, `INFO.MEASURES`, `INFO.RELATIONSHIPS` (the `TMSCHEMA_*` schema
-//! rowsets as DAX tables) and the four `INFO.VIEW.*` (names instead of IDs).
+//! rowsets as DAX tables) and the four `INFO.VIEW.*` (names instead of IDs); the functions over the
+//! model's other objects take their rows from [`super::metadata`].
 //!
 //! Columns, their order and their types follow Microsoft's DAX reference pages of each function
 //! (`docs/formats/dax-functions.md`, "INFO functions", which marks what is documented and what
@@ -237,11 +238,13 @@ fn security_filter(v: Option<&str>) -> (&'static str, i64) {
 }
 
 /// The refresh state of each table, when the session has one: the backup's, or bicraft's own
-/// snapshot (all its tables refreshed at its `refreshed_at`, state Ready).
+/// snapshot (each table it holds with the time its rows were read, state Ready).
 struct Times {
     backup: Option<std::sync::Arc<RefreshInfo>>,
-    /// `model.refresh`'s snapshot: its time and the tables it holds.
-    own: Option<(Option<f64>, Vec<String>)>,
+    /// `model.refresh`'s snapshot: the tables it holds and their times.
+    own: Option<Vec<(String, Option<f64>)>>,
+    /// The ranges of the refresh policy of the tables the snapshot holds by ranges.
+    ranges: Vec<(String, crate::refresh_ranges::State)>,
 }
 
 impl Times {
@@ -251,11 +254,11 @@ impl Times {
 
     /// The snapshot's refresh time of a table it holds.
     fn own_time(&self, table: &str) -> Option<Option<f64>> {
-        let (at, tables) = self.own.as_ref()?;
+        let tables = self.own.as_ref()?;
         tables
             .iter()
-            .any(|t| t.eq_ignore_ascii_case(table))
-            .then_some(*at)
+            .find(|(t, _)| t.eq_ignore_ascii_case(table))
+            .map(|(_, at)| *at)
     }
 
     /// A partition's refresh time and state.
@@ -273,6 +276,39 @@ impl Times {
             ),
             None => (V::Blank, V::Blank, V::Blank, V::Blank),
         }
+    }
+
+    /// `t`'s partitions when the snapshot holds its rows by the ranges of its refresh policy: a row
+    /// of `INFO.PARTITIONS` each, numbered from `first`.
+    fn range_rows(&self, t: &Table, table: &V, first: usize) -> Option<Vec<Vec<V>>> {
+        let (_, state) = self
+            .ranges
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&t.name))?;
+        let row = |(n, h): (usize, &crate::refresh_ranges::Held)| {
+            let at = parse_date_text(h.refreshed.trim_end_matches('Z')).map_or(V::Blank, V::Date);
+            let mut row = vec![V::Blank; 23];
+            for (at, v) in [
+                (0, id(first.saturating_add(n))),
+                (1, table.clone()),
+                (2, V::Text(h.name.clone())),
+                (6, i(1)),
+                (7, i(partition_type("policyRange"))),
+                (9, i(mode(Some("import")).1)),
+                (11, at.clone()),
+                (12, at),
+                (13, i(0)),
+                (15, b(false)),
+                (16, V::Text(h.start_text())),
+                (17, V::Text(h.end_text())),
+            ] {
+                if let Some(cell) = row.get_mut(at) {
+                    *cell = v;
+                }
+            }
+            row
+        };
+        Some(state.parts.iter().enumerate().map(row).collect())
     }
 
     /// A table's `ModifiedTime` and `StructureModifiedTime`.
@@ -383,6 +419,11 @@ fn rows_for(up: &str, m: &SemanticModel, times: &Times) -> Vec<Vec<V>> {
         "INFO.PARTITIONS" => {
             let mut n = 0usize;
             for t in &m.tables {
+                if let Some(own) = times.range_rows(t, &ids.table(&t.name), n) {
+                    n = n.saturating_add(own.len());
+                    rows.extend(own);
+                    continue;
+                }
                 for p in &t.partitions {
                     let (refreshed, modified, state, error) = times.partition(&t.name, &p.name);
                     rows.push(vec![
@@ -709,7 +750,7 @@ fn rows_for(up: &str, m: &SemanticModel, times: &Times) -> Vec<Vec<V>> {
 }
 
 /// A TMSL expression (a string, or an array of lines) as text.
-fn expression_text(e: &Value) -> String {
+pub(super) fn expression_text(e: &Value) -> String {
     match e {
         Value::String(t) => t.clone(),
         Value::Array(lines) => lines
@@ -750,8 +791,13 @@ impl Engine<'_, '_> {
             ));
         }
         let Some(layout) = layout(up) else {
-            return super::unsupported(format!("{up}() is not evaluated by bicraft"));
+            return super::unsupported(format!(
+                "{up}() lists what a running engine holds or works out, which bicraft does not have"
+            ));
         };
+        if super::metadata::handles(up) && self.ctx.s.security_now().is_some() {
+            return super::unsupported(format!("{up}() under the roles of the model"));
+        }
         if up.starts_with("INFO.VIEW.") && !args.is_empty() {
             return dax_error(format!("{up}() takes no argument"));
         }
@@ -779,14 +825,31 @@ impl Engine<'_, '_> {
         let times = Times {
             backup: crate::refresh_info::load(session),
             own: self.ctx.own().map(|o| {
-                let at = parse_date_text(o.snapshot.refreshed_at.trim_end_matches('Z'));
-                (at, o.snapshot.tables.iter().map(|t| t.name.clone()).collect())
+                let times = crate::refresh::TableTimes::of(&o.snapshot);
+                let time = |t: &str| parse_date_text(times.get(t).trim_end_matches('Z'));
+                o.snapshot
+                    .tables
+                    .iter()
+                    .map(|t| (t.name.clone(), time(&t.name)))
+                    .collect()
+            }),
+            ranges: self.ctx.own().map_or_else(Vec::new, |o| {
+                self.model
+                    .tables
+                    .iter()
+                    .filter(|t| o.fresh(self.model, t).is_some())
+                    .filter_map(|t| Some((t.name.clone(), o.ranges(t)?)))
+                    .collect()
             }),
         };
         // under View as or a server's model roles: what the roles may see (role_metadata.rs)
         let secured = session.secured_model();
         let model = secured.as_ref().or(session.model.as_ref()).unwrap_or(self.model);
-        let mut rows = rows_for(up, model, &times);
+        let mut rows = if super::metadata::handles(up) {
+            super::metadata::rows(up, model)
+        } else {
+            rows_for(up, model, &times)
+        };
         rows.truncate(MAX_ROWS);
         rows.retain(|r| {
             restrictions
@@ -843,6 +906,7 @@ mod tests {
         let times = Times {
             backup: None,
             own: None,
+            ranges: Vec::new(),
         };
         for up in [
             "INFO.TABLES",
@@ -875,6 +939,126 @@ mod tests {
             }
         }
         assert!(layout("INFO.CALCDEPENDENCY").is_none());
+    }
+
+    /// The functions over the model's other objects: each object once, its identifiers those of the
+    /// functions that list what it points at.
+    #[test]
+    fn the_models_other_objects_are_listed_and_point_at_each_other() {
+        let m = bicraft_tmsl::read(
+            r#"{"name": "m", "compatibilityLevel": 1702, "model": {
+              "dataSources": [{"type": "structured", "name": "src", "connectionDetails": {"protocol": "tds"},
+                "credential": {"Password": "secret"}}],
+              "queryGroups": [{"folder": "Staging"}],
+              "expressions": [{"name": "Param", "kind": "m", "expression": "1", "queryGroup": "Staging"}],
+              "cultures": [{"name": "fr-FR", "linguisticMetadata": {"content": {"Version": "1.0.0"},
+                  "contentType": "json"},
+                "translations": {"model": {"name": "m", "tables": [{"name": "Sales",
+                  "translatedCaption": "Ventes", "columns": [{"name": "Amount",
+                  "translatedCaption": "Montant"}]}]}}}],
+              "perspectives": [{"name": "Short", "tables": [{"name": "Sales",
+                  "columns": [{"name": "Amount"}], "measures": [{"name": "Total"}],
+                  "hierarchies": [{"name": "H"}]}]}],
+              "roles": [{"name": "East", "modelPermission": "read",
+                "members": [{"memberName": "ann@contoso.test", "memberType": "user"}],
+                "tablePermissions": [{"name": "Sales", "filterExpression": "Sales[Id] = 1",
+                  "columnPermissions": [{"name": "Amount", "metadataPermission": "none"}]}]}],
+              "functions": [{"name": "Twice", "expression": "(x) => 2 * x"}],
+              "tables": [
+                {"name": "Dates", "columns": [{"name": "Date", "dataType": "dateTime"}],
+                 "partitions": [{"name": "Dates", "source": {"type": "m", "expression": "1"}}],
+                 "calendars": [{"name": "Cal", "calendarColumnGroups": [
+                   {"timeUnit": "date", "primaryColumn": "Date"}]}]},
+                {"name": "Sales", "columns": [{"name": "Id", "dataType": "int64"},
+                   {"name": "Amount", "dataType": "double",
+                    "annotations": [{"name": "Note", "value": "checked"}],
+                    "extendedProperties": [{"type": "json", "name": "P", "value": {"a": 1}}]}],
+                 "measures": [{"name": "Total", "expression": "SUM(Sales[Amount])",
+                   "formatStringDefinition": {"expression": "\"0\""},
+                   "detailRowsDefinition": {"expression": "Sales"},
+                   "kpi": {"targetExpression": "10", "statusGraphic": "Three Circles Colored"}}],
+                 "hierarchies": [{"name": "H", "levels": [{"ordinal": 0, "name": "L", "column": "Amount"}]}],
+                 "partitions": [{"name": "Sales", "source": {"type": "m", "expression": "1"}}]},
+                {"name": "Items", "calculationGroup": {"precedence": 7, "calculationItems": [
+                   {"name": "Same", "expression": "SELECTEDMEASURE()", "ordinal": 0}]},
+                 "columns": [{"name": "Item", "dataType": "string", "sourceColumn": "Name"}],
+                 "partitions": [{"name": "Items", "source": {"type": "calculationGroup"}}]}]}}"#,
+        )
+        .unwrap();
+        let one = |up: &str, column: &str| -> V {
+            let rows = super::super::metadata::rows(up, &m);
+            assert_eq!(rows.len(), 1, "{up}");
+            let at = layout(up)
+                .unwrap()
+                .iter()
+                .position(|(n, _)| *n == column)
+                .unwrap();
+            rows[0][at].clone()
+        };
+        // Sales is the second table, Amount the third column, Total and H the first of their kind
+        for (up, column, want) in [
+            ("INFO.ROLES", "ModelPermission", 2.0),
+            ("INFO.ROLEMEMBERSHIPS", "MemberType", 2.0),
+            ("INFO.TABLEPERMISSIONS", "TableID", 2.0),
+            ("INFO.TABLEPERMISSIONS", "RoleID", 1.0),
+            ("INFO.COLUMNPERMISSIONS", "ColumnID", 3.0),
+            ("INFO.COLUMNPERMISSIONS", "MetadataPermission", 1.0),
+            ("INFO.PERSPECTIVETABLES", "TableID", 2.0),
+            ("INFO.PERSPECTIVECOLUMNS", "ColumnID", 3.0),
+            ("INFO.PERSPECTIVEMEASURES", "MeasureID", 1.0),
+            ("INFO.PERSPECTIVEHIERARCHIES", "HierarchyID", 1.0),
+            ("INFO.HIERARCHIES", "TableID", 2.0),
+            ("INFO.LEVELS", "ColumnID", 3.0),
+            ("INFO.CALENDARS", "TableID", 1.0),
+            ("INFO.CALENDARCOLUMNGROUPS", "TimeUnit", 16.0),
+            ("INFO.CALENDARCOLUMNREFERENCES", "ColumnID", 1.0),
+            ("INFO.CALCULATIONGROUPS", "Precedence", 7.0),
+            ("INFO.CALCULATIONGROUPS", "TableID", 3.0),
+            ("INFO.CALCULATIONITEMS", "CalculationGroupID", 1.0),
+            ("INFO.KPIS", "MeasureID", 1.0),
+            ("INFO.ANNOTATIONS", "ObjectID", 3.0),
+            ("INFO.ANNOTATIONS", "ObjectType", 4.0),
+            ("INFO.EXTENDEDPROPERTIES", "Type", 1.0),
+            ("INFO.FORMATSTRINGDEFINITIONS", "ObjectType", 8.0),
+            ("INFO.EXPRESSIONS", "QueryGroupID", 1.0),
+            ("INFO.CULTURES", "LinguisticMetadataID", 1.0),
+            ("INFO.LINGUISTICMETADATA", "ContentType", 1.0),
+        ] {
+            assert_eq!(one(up, column), V::Num(want), "{up}[{column}]");
+        }
+        for (up, column, want) in [
+            ("INFO.ROLEMEMBERSHIPS", "MemberName", "ann@contoso.test"),
+            ("INFO.TABLEPERMISSIONS", "FilterExpression", "Sales[Id] = 1"),
+            ("INFO.USERDEFINEDFUNCTIONS", "Expression", "(x) => 2 * x"),
+            ("INFO.DETAILROWSDEFINITIONS", "ObjectType", "Measure"),
+            ("INFO.KPIS", "TargetExpression", "10"),
+            ("INFO.QUERYGROUPS", "Folder", "Staging"),
+            ("INFO.DATASOURCES", "Type", "Structured"),
+        ] {
+            assert_eq!(one(up, column), V::Text(want.into()), "{up}[{column}]");
+        }
+        // no secret of a data source
+        assert_eq!(one("INFO.DATASOURCES", "Credential"), V::Blank);
+        assert!(!format!("{:?}", super::super::metadata::rows("INFO.DATASOURCES", &m)).contains("secret"));
+        let told: Vec<(V, V, V)> = super::super::metadata::rows("INFO.OBJECTTRANSLATIONS", &m)
+            .into_iter()
+            .map(|r| (r[2].clone(), r[3].clone(), r[5].clone()))
+            .collect();
+        let text = |t: &str| V::Text(t.into());
+        assert_eq!(
+            told,
+            [
+                (V::Num(2.0), V::Num(3.0), text("Ventes")),
+                (V::Num(3.0), V::Num(4.0), text("Montant"))
+            ]
+        );
+        for up in bicraft_dax::all_functions().iter().map(|f| f.name) {
+            if super::super::metadata::handles(up) {
+                for r in super::super::metadata::rows(up, &m) {
+                    assert_eq!(r.len(), layout(up).unwrap().len(), "{up}");
+                }
+            }
+        }
     }
 
     #[test]

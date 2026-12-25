@@ -37,6 +37,7 @@ use crate::ast::Expr;
 use crate::binder::{Resolved, Scope, collect_declared_columns, resolve};
 use crate::functions::{declares_columns, is_keyword_argument};
 use crate::index::{Names, Variables};
+use crate::rename::param_index;
 use crate::types::{ParamKind, Returns, ScalarType, Signature, ValueType};
 use crate::{ExprKind, Raw, Span, lexer, parser};
 
@@ -423,6 +424,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                 })
             }
             Expr::Str { .. } => Info::scalar(ScalarType::String),
+            Expr::Date { .. } => Info::scalar(ScalarType::DateTime),
             Expr::Bool { .. } => Info::scalar(ScalarType::Boolean),
             Expr::Name { name, .. } => self.name(name),
             Expr::Column {
@@ -454,7 +456,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                 if op.eq_ignore_ascii_case("IN") {
                     self.infer(lhs, true);
                     let r = self.infer(rhs, false);
-                    self.check_in(lhs, rhs, r);
+                    self.check_in(row_width(lhs), rhs, r);
                     self.check_in_types(lhs, rhs, *span);
                     return Info::scalar(ScalarType::Boolean);
                 }
@@ -465,23 +467,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                 self.check_operands(op, lhs, rhs, *span);
                 Info::scalar(binary_type(op, l.ty, r.ty))
             }
-            Expr::Chain { operands, ops, .. } => {
-                let mut ty: Option<ValueType> = None;
-                for (i, x) in operands.iter().enumerate() {
-                    let info = self.infer(x, true);
-                    self.expect_scalar(info, x.span(), "scalar-expected", "an operator");
-                    self.check_arithmetic_operand(x);
-                    let op = i.checked_sub(1).and_then(|k| ops.get(k)).copied();
-                    ty = Some(match (ty, op) {
-                        (Some(t), Some(op)) => ValueType::Scalar(binary_type(op, t, info.ty)),
-                        _ => info.ty,
-                    });
-                }
-                match ty {
-                    Some(ValueType::Scalar(t)) => Info::scalar(t),
-                    _ => Info::scalar(ScalarType::Variant),
-                }
-            }
+            Expr::Chain { ops, operands, span } => self.chain(ops, operands, *span),
             Expr::Tuple { items, .. } => {
                 for i in items {
                     self.infer(i, true);
@@ -1182,12 +1168,47 @@ impl<'s, 'm> Checker<'s, 'm> {
         }
     }
 
-    /// `x IN t`: `t` is a table with as many columns as `x` has values.
-    fn check_in(&mut self, lhs: &Expr, rhs: &Expr, r: Info) {
-        let left = match lhs {
-            Expr::Tuple { items, .. } => items.len(),
-            _ => 1,
+    /// The type of an [`Expr::Chain`], each operator checked as the [`Expr::Binary`] it stands for:
+    /// what stands before the second operator on is the value of an operator (a number or a
+    /// boolean), so only the first operand and the right sides have a form to check.
+    fn chain(&mut self, ops: &[&'static str], operands: &[Expr], span: Span) -> Info {
+        let mut rest = operands.iter();
+        let Some(first) = rest.next() else {
+            return Info::UNKNOWN;
         };
+        let mut before = self.infer(first, true);
+        for (i, (op, rhs)) in ops.iter().zip(rest).enumerate() {
+            let at = Span {
+                start: span.start,
+                end: rhs.span().end,
+            };
+            let left = (i == 0).then_some(first);
+            if *op == "IN" {
+                let r = self.infer(rhs, false);
+                self.check_in(left.map_or(1, row_width), rhs, r);
+                match left {
+                    Some(l) => self.check_in_types(l, rhs, at),
+                    None => self.check_boolean_in(rhs, at),
+                }
+                before = Info::scalar(ScalarType::Boolean);
+                continue;
+            }
+            let r = self.infer(rhs, true);
+            if let Some(l) = left {
+                self.expect_scalar(before, l.span(), "scalar-expected", "an operator");
+            }
+            self.expect_scalar(r, rhs.span(), "scalar-expected", "an operator");
+            match left {
+                Some(l) => self.check_operands(op, l, rhs, at),
+                None => self.check_right_operand(op, rhs, at),
+            }
+            before = Info::scalar(binary_type(op, before.ty, r.ty));
+        }
+        before
+    }
+
+    /// `x IN t`: `t` is a table with as many columns as `x` has values (`left`).
+    fn check_in(&mut self, left: usize, rhs: &Expr, r: Info) {
         if matches!(r.ty, ValueType::Scalar(_)) && !matches!(r.shape, Shape::Column | Shape::LocalColumn) {
             self.error(
                 "table-expected",
@@ -1599,13 +1620,13 @@ impl<'s, 'm> Checker<'s, 'm> {
                 info
             }
             Some(ParamKind::Filter) => {
-                // A text or number constant filters no column (M11.40 signature probes). A
+                // A text, date or number constant filters no column (M11.40 signature probes). A
                 // year-end date may stand in the filter's place (`TOTALYTD(e, d, "6/30")`).
                 let year_end = self
                     .signature(fname)
                     .is_some_and(|s| s.params.iter().any(|p| p.name == "year_end_date"));
                 let constant = match arg {
-                    Expr::Number { .. } => true,
+                    Expr::Number { .. } | Expr::Date { .. } => true,
                     Expr::Str { .. } => !year_end,
                     _ => false,
                 };
@@ -1868,7 +1889,9 @@ impl<'s, 'm> Checker<'s, 'm> {
         match arg {
             // A constant is a (rejected) boolean filter in CALCULATE; elsewhere it may be another
             // optional argument (`TOTALYTD(e, dates, "6/30")`).
-            Expr::Number { .. } | Expr::Str { .. } => matches!(fname, "CALCULATE" | "CALCULATETABLE"),
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } => {
+                matches!(fname, "CALCULATE" | "CALCULATETABLE")
+            }
             // So is a scalar variable, even one named like a table (`VAR Customer = 2 RETURN
             // CALCULATE(…, 'Customer')`, engine verdict `var-shadowing-011`).
             Expr::Name { name, .. } => {
@@ -1912,7 +1935,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                         "runtime-multiple-values",
                         span,
                         format!(
-                            "{what} needs a single value here, but this table has several rows:                              it fails at run time"
+                            "{what} needs a single value here, but this table has several rows: it fails at run time"
                         ),
                     );
                 }
@@ -1948,6 +1971,7 @@ impl<'s, 'm> Checker<'s, 'm> {
             Expr::TableCtor { .. } => Some("a table constructor"),
             Expr::Number { .. }
             | Expr::Str { .. }
+            | Expr::Date { .. }
             | Expr::Bool { .. }
             | Expr::Unary { .. }
             | Expr::Binary { .. }
@@ -2020,47 +2044,20 @@ impl<'s, 'm> Checker<'s, 'm> {
     }
 }
 
-/// A constant: a number (signed or not), a string or a boolean literal.
-fn is_literal(e: &Expr) -> bool {
-    match e {
-        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => true,
-        Expr::Unary { operand, .. } => matches!(**operand, Expr::Number { .. }),
-        _ => false,
+/// How many values stand on the left of `IN`.
+fn row_width(lhs: &Expr) -> usize {
+    match lhs {
+        Expr::Tuple { items, .. } => items.len(),
+        _ => 1,
     }
 }
 
-/// Maps argument `i` (of `argc`) to the index of its parameter, following the catalog's
-/// conventions: `params[..repeat_from]` is a fixed prefix, then a repeating unit (the run of
-/// `repeating` params), then an optional non-repeating tail. A unit of several optional params is
-/// matched by argument shape in the engine (`SUMMARIZECOLUMNS`), so its arguments are left
-/// unmapped (`None`, unchecked), as are argument counts that fit no layout.
-fn param_index(sig: &Signature, i: usize, argc: usize) -> Option<usize> {
-    let params = sig.params;
-    let Some(r) = sig.repeat_from.map(usize::from) else {
-        return (i < params.len()).then_some(i);
-    };
-    if i < r {
-        return (i < params.len()).then_some(i);
-    }
-    let rest = params.get(r..)?;
-    let unit = rest.iter().take_while(|p| p.repeating).count();
-    if unit == 0 {
-        return (i < params.len()).then_some(i);
-    }
-    let (group, tail) = rest.split_at(unit);
-    if group.len() > 1 && group.iter().any(|p| p.optional) {
-        return None;
-    }
-    let region = argc.checked_sub(r)?;
-    let required_tail = tail.iter().filter(|p| !p.optional).count();
-    let t = (required_tail..=tail.len()).find(|&t| t <= region && (region - t) % group.len() == 0)?;
-    let j = i.checked_sub(r)?;
-    let in_group = region - t;
-    if j < in_group {
-        Some(r + j % group.len())
-    } else {
-        let k = j - in_group;
-        (k < tail.len()).then_some(r + group.len() + k)
+/// A constant: a number (signed or not), a string or a boolean literal.
+fn is_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
+        Expr::Unary { operand, .. } => matches!(**operand, Expr::Number { .. }),
+        _ => false,
     }
 }
 
@@ -2290,7 +2287,7 @@ fn first_non_constant(data: &Expr) -> Option<Span> {
         match e {
             Expr::TableCtor { rows, .. } => stack.extend(rows.iter()),
             Expr::Tuple { items, .. } => stack.extend(items.iter()),
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => {}
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => {}
             Expr::Unary { op, operand, .. }
                 if (op == "-" || op == "+") && matches!(**operand, Expr::Number { .. }) => {}
             Expr::Call { name, args, .. }

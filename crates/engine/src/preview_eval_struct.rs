@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_model::{DataType, SemanticModel};
-use bicraft_vertipaq::CellValue;
+use bicraft_pbix::structural::EncodedTable;
+use bicraft_vertipaq::{CellValue, CodedColumn};
 
-use super::super::store::{ColData, LiteralTable, Miss, VertipaqStore, literal_key, model_table};
+use super::super::store::{ColData, LateColumn, LiteralTable, Miss, VertipaqStore, literal_key, model_table};
 use super::super::{Ctx, Fail, MAX_BACKUP_BYTES, PreviewLimits, State};
-use super::{Engine, Env, FCtx, RowB, Scope, V};
+use super::{Engine, Env, FCtx, RowB, Scope, Tab, V};
 
 /// Longest time spent evaluating one calculated table or column.
 const MAX_TOTAL: Duration = Duration::from_secs(120);
@@ -38,19 +39,21 @@ pub(crate) struct StructEval {
     limits: PreviewLimits,
 }
 
-fn fail_text(f: Fail) -> String {
-    match f {
-        Fail::Unsupported(r) => format!("not supported by bicraft's DAX evaluator: {r}"),
-        Fail::Miss(Miss::Unavailable(r)) => format!("{}: {r}", super::query::DATA_UNAVAILABLE),
-        Fail::Miss(Miss::Error(r)) => r,
-    }
-}
-
 impl StructEval {
     /// `data_model`: the package's `DataModel` part (its columns are read when needed).
     pub(crate) fn new(data_model: Option<&[u8]>, model: SemanticModel, max_rows: usize) -> Self {
+        let store = data_model.map(|p| VertipaqStore::open(p, MAX_BACKUP_BYTES));
+        Self::over(store, model, max_rows)
+    }
+
+    /// [`StructEval::new`] over the stored data `store` reads.
+    pub(crate) fn over(
+        store: Option<Result<VertipaqStore, String>>,
+        model: SemanticModel,
+        max_rows: usize,
+    ) -> Self {
         let st = State {
-            store: data_model.map(|p| VertipaqStore::open(p, MAX_BACKUP_BYTES).map(Arc::new)),
+            store: store.map(|s| s.map(Arc::new)),
             ..State::default()
         };
         let mut ev = Self {
@@ -126,35 +129,50 @@ impl StructEval {
         columns: &[(String, Vec<CellValue>)],
         stored: bool,
     ) -> Result<(), String> {
-        let owned = columns.iter().map(|(n, v)| (n.clone(), v.clone()));
-        self.provide_owned(table, rows, owned, stored)
+        let made = columns
+            .iter()
+            .map(|(n, v)| (n.as_str(), ColData::from_stored(v.clone())));
+        self.provide_made(table, rows, made, stored)
     }
 
-    /// [`Self::provide`] of coded columns (each one expanded to a value per row).
+    /// [`Self::provide`] of coded columns, and of those of `encoded`, decoded when they are first read.
     pub(crate) fn provide_coded(
         &mut self,
         table: &str,
         rows: usize,
-        columns: &[(String, bicraft_vertipaq::CodedColumn)],
+        columns: &[(String, CodedColumn)],
+        encoded: Option<&Arc<EncodedTable>>,
         stored: bool,
     ) -> Result<(), String> {
-        let owned = columns.iter().map(|(n, v)| (n.clone(), v.to_vec()));
-        self.provide_owned(table, rows, owned, stored)
+        let lower = table.to_lowercase();
+        self.st.late.retain(|(t, _), _| *t != lower);
+        let held = |name: &str| columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+        if let (Some(encoded), Some(t)) = (encoded, model_table(&self.model, table)) {
+            for c in t
+                .columns
+                .iter()
+                .filter(|c| encoded.has(&c.name) && !held(&c.name))
+            {
+                let (from, name) = (Arc::clone(encoded), c.name.clone());
+                let key = (lower.clone(), c.name.to_lowercase());
+                self.st.late.insert(key, Arc::new(LateColumn::new(from, name)));
+            }
+        }
+        let made = columns.iter().map(|(n, v)| (n.as_str(), ColData::of_coded(v)));
+        self.provide_made(table, rows, made, stored)
     }
 
-    fn provide_owned(
+    fn provide_made<'c>(
         &mut self,
         table: &str,
         rows: usize,
-        columns: impl Iterator<Item = (String, Vec<CellValue>)>,
+        columns: impl Iterator<Item = (&'c str, Result<ColData, Miss>)>,
         stored: bool,
     ) -> Result<(), String> {
         let lower = table.to_lowercase();
         let mut map = HashMap::new();
-        for (name, values) in columns {
-            let data = ColData::from_stored(values).map_err(|m| match m {
-                Miss::Unavailable(r) | Miss::Error(r) => r,
-            })?;
+        for (name, data) in columns {
+            let data = data.map_err(miss_text)?;
             map.insert(name.to_lowercase(), Arc::new(data));
         }
         if stored {
@@ -187,11 +205,9 @@ impl StructEval {
         &mut self,
         table: &str,
         column: &str,
-        values: Vec<CellValue>,
+        values: &CodedColumn,
     ) -> Result<(), String> {
-        let data = Arc::new(ColData::from_stored(values).map_err(|m| match m {
-            Miss::Unavailable(r) | Miss::Error(r) => r,
-        })?);
+        let data = Arc::new(ColData::of_coded(values).map_err(miss_text)?);
         let lower = table.to_lowercase();
         if let Some((_, Ok(lit))) = self.st.literal.get_mut(&lower) {
             let mut next = LiteralTable {
@@ -206,9 +222,46 @@ impl StructEval {
         Ok(())
     }
 
+    /// Marks a column as not computed yet: what is stored under its name is not read.
+    pub(crate) fn pending_column(&mut self, table: &str, column: &str) {
+        let lower = table.to_lowercase();
+        if !self.st.literal.contains_key(&lower) {
+            let why = format!("column '{table}'[{column}] is not computed yet");
+            self.st
+                .columns
+                .insert((lower, column.to_lowercase()), Err(Miss::Unavailable(why)));
+        }
+    }
+
+    /// Reads a column as stored again.
+    pub(crate) fn forget_column(&mut self, table: &str, column: &str) {
+        self.st
+            .columns
+            .remove(&(table.to_lowercase(), column.to_lowercase()));
+    }
+
+    /// Reads a table as stored again.
+    pub(crate) fn forget_table(&mut self, table: &str) {
+        let lower = table.to_lowercase();
+        self.st.provided_rows.remove(&lower);
+        self.st.columns.retain(|(t, _), _| *t != lower);
+    }
+
     /// Evaluates a calculated table expression.
     pub(crate) fn table(&mut self, expression: &str) -> Result<EvalTable, String> {
-        let expr = parse(expression)?;
+        let expression = &crate::udf::expand_calls(&self.model, expression);
+        let mut ctx = Ctx {
+            s: &self.session,
+            st: &mut self.st,
+            model: &self.model,
+            limits: &self.limits,
+        };
+        calculated_table(&mut ctx, expression)
+    }
+
+    /// Evaluates a calculated column of `table`: one value per row.
+    pub(crate) fn column(&mut self, table: &str, expression: &str) -> Result<CodedColumn, String> {
+        let expr = parse(&crate::udf::expand_calls(&self.model, expression))?;
         let mut ctx = Ctx {
             s: &self.session,
             st: &mut self.st,
@@ -216,76 +269,34 @@ impl StructEval {
             limits: &self.limits,
         };
         let mut eng = Engine::new(&mut ctx);
+        let expr = eng.with_variables(expr);
+        let t = eng
+            .table_id(table)
+            .ok_or_else(|| format!("table '{table}' is not in the model"))?;
+        let n = eng.rows(t).map_err(Fail::told)?;
         let fc = FCtx::default();
         let env = Env::new();
-        let scope = Scope {
+        let start = Instant::now();
+        let mut out = CodedColumn::with_capacity(n);
+        // the rows at once, when what the expression asks for each can be (`preview_eval_over.rs`)
+        let all: Vec<u32> = (0..u32::try_from(n).map_err(|_| "too many rows".to_string())?).collect();
+        let around = Scope {
             fc: &fc,
             rc: &[],
             env: &env,
             depth: 0,
             mdepth: 0,
         };
-        let tab = eng.table(&expr, &scope).map_err(fail_text)?;
-        // Rows of a model table: its columns but the hidden row number, then the added ones.
-        let cols = eng.tab_cols(&tab);
-        let rows = eng.tab_values(&tab).map_err(fail_text)?;
-        let mut columns: Vec<(String, Option<DataType>, Vec<CellValue>)> = Vec::new();
-        let mut sources = Vec::new();
-        for (i, c) in cols.iter().enumerate() {
-            let lineage = c.lin.and_then(|l| eng.cols.get(l)).map(|info| {
-                let table = eng.tabs.get(info.table).map_or("", |t| t.name.as_str());
-                (table.to_string(), info.name.clone())
-            });
-            // A column that lost its lineage (`UNION` of different columns) keeps the first
-            // table's column as its source.
-            let origin = c.origin.and_then(|l| eng.cols.get(l)).map(|info| {
-                let table = eng.tabs.get(info.table).map_or("", |t| t.name.as_str());
-                format!("{table}[{}]", info.name)
-            });
-            let (name, source) = match lineage {
-                None if origin.is_some() => (eng.tcol_name(c), origin),
-                // An unnamed `SELECTCOLUMNS` column `T[C]` becomes `T_C` in a calculated table.
-                Some((table, column)) if c.qualified => {
-                    (format!("{table}_{column}"), Some(format!("{table}[{column}]")))
-                }
-                Some((table, column)) if c.name.is_none() => {
-                    (column.clone(), Some(format!("{table}[{column}]")))
-                }
-                _ => (eng.tcol_name(c), None),
-            };
-            sources.push(source);
-            let data_type = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
-            if columns.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
-                return Err(format!("the result has two columns named `{name}`"));
-            }
-            let values = rows
-                .iter()
-                .map(|r| r.get(i).map_or(CellValue::Null, V::to_cell))
-                .collect();
-            columns.push((name, data_type, values));
+        let (time, work) = (eng.max_time, eng.max_work);
+        (eng.max_time, eng.max_work) = (MAX_TOTAL, u64::MAX);
+        let at_once = eng.each_cells(&Tab::rows_of(t, all), &expr, &around);
+        (eng.max_time, eng.max_work) = (time, work);
+        let known = at_once.map_err(Fail::told)?;
+        for v in known.iter().flatten() {
+            out.push(v.to_cell()).map_err(|e| e.to_string())?;
         }
-        Ok(EvalTable { columns, sources })
-    }
-
-    /// Evaluates a calculated column of `table`: one value per row.
-    pub(crate) fn column(&mut self, table: &str, expression: &str) -> Result<Vec<CellValue>, String> {
-        let expr = parse(expression)?;
-        let mut ctx = Ctx {
-            s: &self.session,
-            st: &mut self.st,
-            model: &self.model,
-            limits: &self.limits,
-        };
-        let mut eng = Engine::new(&mut ctx);
-        let t = eng
-            .table_id(table)
-            .ok_or_else(|| format!("table '{table}' is not in the model"))?;
-        let n = eng.rows(t).map_err(fail_text)?;
-        let fc = FCtx::default();
-        let env = Env::new();
-        let start = Instant::now();
-        let mut out = Vec::with_capacity(n);
-        for row in 0..n {
+        let left = if known.is_some() { 0..0 } else { 0..n };
+        for row in left {
             if start.elapsed() > MAX_TOTAL {
                 return Err(format!(
                     "evaluating the column over {n} rows takes more than {} s",
@@ -308,12 +319,76 @@ impl StructEval {
             };
             let v = eng
                 .scalar(&expr, &scope)
-                .map_err(|f| format!("row {}: {}", row.saturating_add(1), fail_text(f)))?;
-            out.push(v.to_cell());
+                .map_err(|f| format!("row {}: {}", row.saturating_add(1), f.told()))?;
+            out.push(v.to_cell()).map_err(|e| e.to_string())?;
         }
-        super::super::whole::one_kind(&mut out);
-        Ok(out)
+        out.map_distinct(|d| {
+            let mut d = d.to_vec();
+            super::super::whole::one_kind(&mut d);
+            d
+        })
+        .map_err(|e| e.to_string())
     }
+}
+
+fn miss_text(m: Miss) -> String {
+    match m {
+        Miss::Unavailable(r) | Miss::Error(r) => r,
+    }
+}
+
+/// Evaluates calculated table `expression` over the data of `ctx`, in an empty filter context.
+pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<EvalTable, String> {
+    let expr = parse(expression)?;
+    let mut eng = Engine::new(ctx);
+    let expr = eng.with_variables(expr);
+    let fc = FCtx::default();
+    let env = Env::new();
+    let scope = Scope {
+        fc: &fc,
+        rc: &[],
+        env: &env,
+        depth: 0,
+        mdepth: 0,
+    };
+    let tab = eng.table(&expr, &scope).map_err(Fail::told)?;
+    // Rows of a model table: its columns but the hidden row number, then the added ones.
+    let cols = eng.tab_cols(&tab);
+    let rows = eng.tab_values(&tab).map_err(Fail::told)?;
+    let mut columns: Vec<(String, Option<DataType>, Vec<CellValue>)> = Vec::new();
+    let mut sources = Vec::new();
+    for (i, c) in cols.iter().enumerate() {
+        let lineage = c.lin.and_then(|l| eng.cols.get(l)).map(|info| {
+            let table = eng.tabs.get(info.table).map_or("", |t| t.name.as_str());
+            (table.to_string(), info.name.clone())
+        });
+        // A column that lost its lineage (`UNION` of different columns) keeps the first
+        // table's column as its source.
+        let origin = c.origin.and_then(|l| eng.cols.get(l)).map(|info| {
+            let table = eng.tabs.get(info.table).map_or("", |t| t.name.as_str());
+            format!("{table}[{}]", info.name)
+        });
+        let (name, source) = match lineage {
+            None if origin.is_some() => (eng.tcol_name(c), origin),
+            // An unnamed `SELECTCOLUMNS` column `T[C]` becomes `T_C` in a calculated table.
+            Some((table, column)) if c.qualified => {
+                (format!("{table}_{column}"), Some(format!("{table}[{column}]")))
+            }
+            Some((table, column)) if c.name.is_none() => (column.clone(), Some(format!("{table}[{column}]"))),
+            _ => (eng.tcol_name(c), None),
+        };
+        sources.push(source);
+        let data_type = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
+        if columns.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
+            return Err(format!("the result has two columns named `{name}`"));
+        }
+        let values = rows
+            .iter()
+            .map(|r| r.get(i).map_or(CellValue::Null, V::to_cell))
+            .collect();
+        columns.push((name, data_type, values));
+    }
+    Ok(EvalTable { columns, sources })
 }
 
 fn parse(expression: &str) -> Result<bicraft_dax::ast::Expr, String> {
@@ -353,5 +428,34 @@ mod tests {
         let second = eng.col_arg(&slot, &[], "t").unwrap();
         assert_ne!(first, second);
         assert_eq!(Some(second), eng.col_id("Region", "Manager"));
+    }
+
+    /// Rows read by passes over a table's columns count for less than rows visited one by one: ten passes fit where
+    /// three visits of every row do not.
+    #[test]
+    fn a_pass_over_the_rows_counts_for_less_than_visiting_them() {
+        let model = bicraft_tmsl::read(
+            r#"{"name": "m", "model": {"tables": [{"name": "T", "columns": [
+                {"name": "Id", "dataType": "int64", "sourceColumn": "Id"}]}]}}"#,
+        )
+        .unwrap();
+        let mut ev = StructEval::new(None, model, 10_000);
+        let ids: Vec<CellValue> = (0..5000).map(CellValue::Int).collect();
+        ev.provide("T", ids.len(), &[("Id".to_string(), ids)], false)
+            .unwrap();
+        let mut ctx = Ctx {
+            s: &ev.session,
+            st: &mut ev.st,
+            model: &ev.model,
+            limits: &ev.limits,
+        };
+        let mut eng = Engine::new(&mut ctx);
+        let t = eng.table_id("T").unwrap();
+        eng.max_work = 2 * 5000;
+        for _ in 0..10 {
+            assert_eq!(eng.visible_rows(&FCtx::default(), t).unwrap().len(), 5000);
+        }
+        eng.work = 0;
+        assert!((0..3).any(|_| eng.tick(5000).is_err()));
     }
 }

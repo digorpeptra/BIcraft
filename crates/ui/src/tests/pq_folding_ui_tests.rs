@@ -182,8 +182,8 @@ fn view_native_query_is_greyed_out_with_why_when_the_step_does_not_fold() {
 #[test]
 fn the_indicators_and_the_menu_speak_french() {
     let (_srv, mut h) = opened("fr-FR", "Transformer les données");
-    assert_eq!(h.get_all_by_label("Plié").count(), 3);
-    h.get_by_label("Partiellement plié");
+    assert_eq!(h.get_all_by_label("Pliée").count(), 3);
+    h.get_by_label("Partiellement pliée");
     step_menu(&mut h, "Renamed");
     assert!(
         h.get_by_label("Afficher la requête native")

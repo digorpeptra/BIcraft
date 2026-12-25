@@ -14,7 +14,7 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
 # Basic sign-in's header and xsd:base64Binary cells (already in the build: crates/azstorage,
 # crates/bigquery).

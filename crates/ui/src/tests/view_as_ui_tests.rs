@@ -342,6 +342,14 @@ fn a_reader_under_the_servers_model_roles_sees_and_hears_the_banner() {
             .any(|n| n.accesskit_node().role() != egui::accesskit::Role::Status),
         "no French banner"
     );
+    // roles that cannot be applied: why there is no page
+    let mut h = served("en-US", Some(&["East"]));
+    let l = h.state_mut().loaded.as_mut().unwrap();
+    let mut snap = (*l.snap).clone();
+    snap["view"]["roles_refused"] = json!("the model has no role `East`");
+    l.snap = std::sync::Arc::new(snap);
+    steps(&mut h, 3);
+    assert!(live_text(&h).contains("nothing is shown"), "{}", live_text(&h));
     // an editor has none
     let h = served("en-US", None);
     assert!(h.query_by_label_contains("Model roles applied").is_none());

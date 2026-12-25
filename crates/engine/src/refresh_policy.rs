@@ -14,14 +14,14 @@
 //!   time with DirectQuery* is `mode: hybrid` and turns it on too;
 //! - *Detect data changes* names a date/time column (not the one the range filters): its maximum
 //!   per period is the `pollingExpression`;
-//! - `sourceExpression` is the table's query; the policy applies when the service refreshes the
-//!   model: Desktop, and BIcraft, keep the table's partition as it is.
+//! - `sourceExpression` is the table's query. The service applies the policy when it refreshes the
+//!   model, Desktop never; BIcraft does when `model.refresh` is asked to (`refresh_ranges.rs`).
 //!
 //! Compatibility levels: 1550 for an import policy, 1565 for a hybrid one (raised when lower).
 
 use bicraft_data::Limits;
 use bicraft_data::m::analyze_all;
-use bicraft_model::{DataType, SemanticModel, Table};
+use bicraft_model::{DataType, Partition, SemanticModel, Table};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -112,27 +112,88 @@ fn parameter_problem(m: &SemanticModel, name: &str) -> Option<String> {
     None
 }
 
-/// The table's query: its M partition's text, or the policy's `sourceExpression` when the
-/// service already applied it (policy-range partitions).
-fn query_of(t: &Table) -> Option<String> {
-    if let Some(v) = t
-        .extra
-        .get("refreshPolicy")
-        .and_then(|p| p.get("sourceExpression"))
-    {
-        match v {
-            Value::String(s) => return Some(s.clone()),
-            Value::Array(a) => {
-                let lines: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-                return Some(lines.join("\n"));
-            }
-            _ => {}
-        }
-    }
-    match t.partitions.as_slice() {
-        [p] if is_m(&p.source_type) => p.expression.clone(),
+/// The M texts a policy holds: the table's query, and what tells whether a period changed.
+const TEXTS: [&str; 2] = ["sourceExpression", POLLING];
+pub(crate) const POLLING: &str = "pollingExpression";
+
+/// A text TMSL holds whole or as lines.
+pub(crate) fn text_of(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")),
         _ => None,
     }
+    .filter(|s| !s.trim().is_empty())
+}
+
+/// The table's query: its M partition's text, or the policy's `sourceExpression` when a refresh
+/// already applied it (policy-range partitions).
+pub(crate) fn query_of(t: &Table) -> Option<String> {
+    let query = match t.partitions.as_slice() {
+        [p] if is_m(&p.source_type) => p.expression.clone(),
+        _ => None,
+    };
+    query.or_else(|| text_of(t.extra.get("refreshPolicy")?.get("sourceExpression")))
+}
+
+/// The M texts of `t`'s policy that no partition holds too: what they are, and the text. Once the policy
+/// is applied its query is there alone, and whatever reads the model's M reads it with the partitions'.
+pub(crate) fn own_texts(t: &Table) -> Vec<(&'static str, String)> {
+    let Some(policy) = t.extra.get("refreshPolicy") else {
+        return Vec::new();
+    };
+    let held = |text: &str| t.partitions.iter().any(|p| p.expression.as_deref() == Some(text));
+    TEXTS
+        .into_iter()
+        .filter_map(|k| Some((k, text_of(policy.get(k))?)))
+        .filter(|(_, text)| !held(text))
+        .collect()
+}
+
+/// `f` on each M text of `t`'s policy, kept as lines when it was.
+pub(crate) fn each_text<E>(
+    t: &mut Table,
+    mut f: impl FnMut(&'static str, &mut String) -> Result<(), E>,
+) -> Result<(), E> {
+    let Some(policy) = t.extra.get_mut("refreshPolicy") else {
+        return Ok(());
+    };
+    for k in TEXTS {
+        let Some(v) = policy.get_mut(k) else { continue };
+        let Some(mut text) = text_of(Some(v)) else {
+            continue;
+        };
+        let before = text.clone();
+        f(k, &mut text)?;
+        if text != before {
+            *v = if v.is_array() {
+                json!(text.lines().collect::<Vec<_>>())
+            } else {
+                json!(text)
+            };
+        }
+    }
+    Ok(())
+}
+
+/// The policy of `t`, whose partitions become its ranges, holds the table's query.
+pub(crate) fn keep_query(t: &mut Table, query: &str) {
+    let Some(p) = t.extra.get_mut("refreshPolicy").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if text_of(p.get("sourceExpression")).as_deref() != Some(query) {
+        p.insert("sourceExpression".into(), json!(query));
+    }
+}
+
+/// The query of `t`'s partition went from `old` to `new`: the policy's copy of it follows.
+pub(crate) fn follow_query(t: &mut Table, old: &str, new: &str) {
+    let _ = each_text::<()>(t, |_, text| {
+        if text == old {
+            new.clone_into(text);
+        }
+        Ok(())
+    });
 }
 
 /// Whether M `query` filters on both parameters in a `Table.SelectRows` step.
@@ -158,17 +219,16 @@ fn field(name: &str) -> String {
     if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         name.to_string()
     } else {
-        format!("#\"{}\"", name.replace('"', "\"\""))
+        bicraft_mlang::quoted_identifier(name)
     }
 }
 
 /// The policy's polling expression for "Detect data changes": the column's maximum (BIcraft's
 /// own text: the latest value of the column, or a fixed date when it has none).
 fn polling(table: &str, column: &str) -> String {
-    let q = |s: &str| format!("#\"{}\"", s.replace('"', "\"\""));
     format!(
         "let\n    MaxValue = List.Max({}[{}]),\n    Result = if MaxValue = null then #datetime(1901, 1, 1, 0, 0, 0) else MaxValue\nin\n    Result",
-        q(table),
+        bicraft_mlang::quoted_identifier(table),
         field(column)
     )
 }
@@ -311,8 +371,8 @@ pub(crate) fn table_set_refresh_policy(s: &mut Session, p: &Value) -> Result<Val
             );
         }
         notes.push(
-            "the policy applies when the Power BI service refreshes the published model; the table \
-             keeps its partition here"
+            "the table keeps its partitions until a refresh applies the policy: the Power BI service's, or \
+             model.refresh {apply_refresh_policy: true}"
                 .into(),
         );
         let mut policy = Map::new();
@@ -366,6 +426,8 @@ pub(crate) fn table_remove_refresh_policy(s: &mut Session, p: &Value) -> Result<
     apply(s, p, |m| {
         let ti = table_index(m, table)?;
         let t = m.tables.get_mut(ti).ok_or("internal: table index out of range")?;
+        // a table whose only partitions are the policy's ranges keeps its query in the policy
+        let query = crate::refresh_ranges::ranged(t).then(|| query_of(t)).flatten();
         if t.extra.remove("refreshPolicy").is_none() {
             return Err(format!(
                 "{} has no incremental refresh policy",
@@ -373,7 +435,21 @@ pub(crate) fn table_remove_refresh_policy(s: &mut Session, p: &Value) -> Result<
             ));
         }
         let mut edit = Edit::new(json!({"table": t.name}));
-        if t.partitions.len() > 1 {
+        if let Some(q) = query {
+            let ranges = t.partitions.len();
+            t.partitions = vec![Partition {
+                name: t.name.clone(),
+                mode: Some("import".into()),
+                source_type: "m".into(),
+                expression: Some(q),
+                ..Partition::default()
+            }];
+            edit.notes.push(format!(
+                "the {ranges} partitions of {} made from the policy are one again, over RangeStart to RangeEnd: \
+                 its rows are read again",
+                dax_table(&t.name)
+            ));
+        } else if t.partitions.len() > 1 {
             edit.notes.push(format!(
                 "{} keeps the {} partitions the service created from the policy",
                 dax_table(&t.name),
@@ -394,14 +470,18 @@ pub(crate) fn summary(t: &Table) -> Option<Value> {
         let at = e.find("List.Max(")?;
         let rest = e.get(at..)?;
         let open = rest.find('[')?;
-        let close = rest.get(open..)?.find(']')?;
-        rest.get(open + 1..open + close).map(|f| {
-            let f = f
-                .strip_prefix("#\"")
-                .and_then(|f| f.strip_suffix('"'))
-                .unwrap_or(f);
-            f.replace("\"\"", "\"")
-        })
+        let name = rest.get(open.saturating_add(1)..)?;
+        match name.strip_prefix("#\"") {
+            // a quoted name may hold a bracket: it ends at `"]`, its own quotes being doubled
+            Some(quoted) => {
+                let end = quoted.match_indices("\"]").map(|(i, _)| i).find(|i| {
+                    let quotes = quoted.get(..*i).unwrap_or_default();
+                    quotes.chars().rev().take_while(|c| *c == '"').count() % 2 == 0
+                })?;
+                quoted.get(..end).map(bicraft_mlang::unescaped)
+            }
+            None => name.split_once(']').map(|(n, _)| n.to_string()),
+        }
     });
     Some(json!({
         "store": {"n": num("rollingWindowPeriods"), "unit": text("rollingWindowGranularity")},

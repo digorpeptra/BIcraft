@@ -104,7 +104,8 @@ fn pdf_tables_honours_start_and_end_page() {
         ),
         "3",
     );
-    // the version Desktop's navigator writes runs BIcraft's detection; other versions are refused
+    // the version Desktop's navigator writes runs BIcraft's detection; the older ones Learn lists
+    // are refused by name, any other is an error
     eq(
         &format!(
             "Table.RowCount({})",
@@ -112,12 +113,12 @@ fn pdf_tables_honours_start_and_end_page() {
         ),
         "3",
     );
-    refused(&tables(&file, ", [Implementation = \"1.1\"]"), "Implementation");
-    refused(
-        &tables(&file, ", [EnforceBorderLines = false]"),
-        "EnforceBorderLines",
-    );
+    refused(&tables(&file, ", [Implementation = \"1.1\"]"), "\"1.1\"");
+    refused(&tables(&file, ", [Implementation = \"1.2\"]"), "\"1.2\"");
+    fails(&tables(&file, ", [Implementation = \"2.0\"]"));
+    fails(&tables(&file, ", [Implementation = 1.3]"));
     fails(&tables(&file, ", [MultiPageTables = 1]"));
+    fails(&tables(&file, ", [EnforceBorderLines = 1]"));
     refused(&tables(&file, ", [Pages = 1]"), "Pages");
 }
 
@@ -190,5 +191,32 @@ fn pdf_tables_gives_the_tables_found_in_pages() {
     eq(
         &format!("Table.SelectRows({t}, each [Kind] = \"Table\")[Id]"),
         "{\"Table001\", \"Table002\", \"Table003\"}",
+    );
+}
+
+#[test]
+fn pdf_tables_takes_border_lines_as_hints_unless_they_are_enforced() {
+    // two records in one ruled row: lines between the columns and under the header only
+    let mut page = ruled_grid(72.0, 700.0, 60.0, &[&["Item", "Qty"]]);
+    for x in [72.0, 132.0] {
+        page.push_str(&format!("{x} 640 60 40 re S\n"));
+    }
+    for (y, item, n) in [(666.0, "Nut", "4"), (646.0, "Bolt", "7")] {
+        page.push_str(&(text(74.0, y, item) + &text(134.0, y, n)));
+    }
+    let file = simple(&[&page]);
+    let data = |options: &str| format!("{}{{[Id = \"Table001\"]}}[Data]", tables(&file, options));
+    let records =
+        "#table({\"Column1\", \"Column2\"}, {{\"Item\", \"Qty\"}, {\"Nut\", \"4\"}, {\"Bolt\", \"7\"}})";
+    for hints in [
+        "",
+        ", [EnforceBorderLines = false]",
+        ", [EnforceBorderLines = null]",
+    ] {
+        eq(&data(hints), records);
+    }
+    eq(
+        &data(", [EnforceBorderLines = true]"),
+        "#table({\"Column1\", \"Column2\"}, {{\"Item\", \"Qty\"}, {\"Nut Bolt\", \"4 7\"}})",
     );
 }

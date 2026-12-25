@@ -126,7 +126,14 @@ const BAD: &str = r##"{
           {"name": "Ratio", "expression": "1 - SUM('Fact'[Price]) / 2", "formatString": "#,0"},
           {"name": "Log", "expression": "EVALUATEANDLOG(1)", "formatString": "#,0"},
           {"name": "Empty", "expression": "", "formatString": "#,0"},
-          {"name": "Pct", "expression": "0.5", "formatString": "0%"},
+          {"name": "Pct", "expression": "0.5", "formatString": "#%"},
+          {"name": "Rate", "expression": "0.5", "formatString": "0.0%"},
+          {"name": "Per Row", "expression": "SUM('Fact'[Price]) / COUNTROWS('Fact')", "formatString": "#,0"},
+          {"name": "Zero", "expression": "SUM('Fact'[Price]) / 0", "formatString": "#,0"},
+          {"name": "Rows", "expression": "COUNTROWS('Fact')", "formatString": "0"},
+          {"name": "Rows Counted", "expression": "COUNTROWS('Fact')", "formatString": "#,0 \"rows\""},
+          {"name": "Euros", "expression": "SUM('Fact'[Price]) + 0", "formatString": "€0.00"},
+          {"name": "Caption", "expression": "\"Fact\" & 1"},
           {"name": "TI", "expression": "TOTALYTD(SUM('Fact'[Price]), 'Fact'[Order Date])", "formatString": "#,0"},
           {"name": "Hidden Unused Measure", "expression": "1", "isHidden": true, "formatString": "#,0"},
           {"name": "lower measure", "expression": "2", "formatString": "#,0"},
@@ -205,7 +212,7 @@ const BAD: &str = r##"{
        "isActive": false}
     ],
     "roles": [
-      {"name": "Dyn", "modelPermission": "read", "tablePermissions": [
+      {"name": "Dyn", "modelPermission": "read", "members": [{"memberName": "reader@example.com"}], "tablePermissions": [
         {"name": "Customer", "filterExpression": "UPPER(Customer[Email]) = UPPER(USERPRINCIPALNAME())"},
         {"name": "Calendar", "filterExpression": "TRUE()"}]},
       {"name": "No Members", "modelPermission": "read"}
@@ -345,4 +352,54 @@ fn severity_and_id_filters() {
     );
     assert_eq!(capped.findings.len(), 5);
     assert!(capped.findings_omitted > 0);
+}
+
+/// What a rule of the default file says of a sound Power BI model, wrongly or for nothing, is left
+/// out and counted; what the same rule finds rightly stays.
+#[test]
+fn findings_wrong_or_useless_in_power_bi_are_left_out() {
+    let a = run(BAD);
+    let on = |rule: &str| -> Vec<&str> {
+        let found = a.findings.iter().filter(|f| f.rule_id == rule);
+        found.map(|f| f.object.as_str()).collect()
+    };
+    // a text has no number format
+    let formats = on("PROVIDE_FORMAT_STRING_FOR_MEASURES");
+    assert_eq!(formats, ["[Total Price]"]);
+    // an amount is no whole number, and a unit beside the digits changes nothing
+    assert_eq!(on("INTEGER_FORMATTING"), ["[Rows]"]);
+    assert_eq!(on("PERCENTAGE_FORMATTING"), ["[Pct]"]);
+    // dividing by a number that is not zero cannot fail
+    assert_eq!(
+        on("USE_THE_DIVIDE_FUNCTION_FOR_DIVISION"),
+        ["[Per Row]", "[Zero]"]
+    );
+    // the key of a table has the name of the column that points at it
+    let keys = on("HIDE_FOREIGN_KEYS");
+    assert!(keys.contains(&"'Customer'[Segment]"), "{keys:?}");
+    assert!(!keys.contains(&"'Region'[Id]"), "{keys:?}");
+    // the date of a date table is its key
+    let integers = on("RELATIONSHIP_COLUMNS_SHOULD_BE_OF_INTEGER_DATA_TYPE");
+    assert!(!integers.contains(&"'Calendar'[Date]"), "{integers:?}");
+    assert!(integers.contains(&"'Customer'[Segment]"), "{integers:?}");
+    let left = |rule: &str| a.rules.iter().find(|r| r.rule_id == rule).unwrap().left_out;
+    assert_eq!(left("PROVIDE_FORMAT_STRING_FOR_MEASURES"), 1);
+
+    // a Power BI file has no members in its roles
+    let nobody = run(&BAD.replace("\"members\"", "\"membersOnce\""));
+    assert!(
+        !nobody
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "REMOVE_ROLES_WITH_NO_MEMBERS")
+    );
+
+    // a rule of the caller's own is never second-guessed
+    let own = crate::parse_rules(crate::DEFAULT_RULES_JSON, "own.json").unwrap();
+    let a = analyze(&model(BAD), &own.rules, &Options::default());
+    let of_formats = a
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "PROVIDE_FORMAT_STRING_FOR_MEASURES");
+    assert_eq!(of_formats.count(), 2);
 }

@@ -133,22 +133,6 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// The `w`-bit value at bit `bit` of `buf` (LSB first); bytes past the end read as zero.
-fn bits(buf: &[u8], bit: usize, w: u32) -> u64 {
-    if w == 0 {
-        return 0;
-    }
-    let first = bit / 8;
-    let shift = bit % 8;
-    let nbytes = (shift + w as usize).div_ceil(8);
-    let mut v: u128 = 0;
-    for i in 0..nbytes {
-        v |= u128::from(buf.get(first + i).copied().unwrap_or(0)) << (8 * i);
-    }
-    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-    ((v >> shift) as u64) & mask
-}
-
 /// The eight `w`-bit values (w ≤ 32) at the start of `group`, the least significant bit first. Up
 /// to eight bits all of them are in one word, up to sixteen each half is in one.
 #[inline(always)]
@@ -172,16 +156,40 @@ fn unpack8(group: &[u8; 40], w: usize) -> [u32; 8] {
 
 /// The bytes of `data` from `at`, those past its end zero.
 #[inline(always)]
-fn group_at(data: &[u8], at: usize) -> [u8; 40] {
+fn group_at<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
     let left = data.get(at..).unwrap_or_default();
-    if let Some(group) = left.first_chunk::<40>() {
+    if let Some(group) = left.first_chunk::<N>() {
         return *group;
     }
-    let mut group = [0u8; 40];
+    let mut group = [0u8; N];
     for (to, from) in group.iter_mut().zip(left) {
         *to = *from;
     }
     group
+}
+
+/// The values unpacked together.
+const RUN: usize = 256;
+
+/// The first [`RUN`] values of `W` bits of `data`: a width the compiler knows takes no shift worked out
+/// for each value.
+fn unpack_run<const W: usize>(data: &[u8], out: &mut [u32; RUN]) {
+    for (group, to) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        *to = unpack8(&group_at(data, group * W), W);
+    }
+}
+
+/// [`unpack_run`] of `w` bits, 1 to 32.
+fn unpack(data: &[u8], w: usize, out: &mut [u32; RUN]) {
+    macro_rules! of_width {
+        ($($known:literal)*) => {
+            match w {
+                $($known => unpack_run::<$known>(data, out),)*
+                _ => out.fill(0),
+            }
+        };
+    }
+    of_width!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
 }
 
 /// The RLE / bit-packing hybrid: `n` values of `w` bits (w ≤ 32).
@@ -208,8 +216,8 @@ fn all_of<T: Copy>(codes: [u32; 8], value: &mut impl FnMut(u32) -> Result<T>) ->
 }
 
 /// [`hybrid`]'s values, each appended to `out` as what `value` makes of it: a dictionary's entry,
-/// `None` for an index the dictionary does not have.
-pub fn hybrid_into<T: Copy>(
+/// `None` for an index the dictionary does not have (what is in `out` is then of no use).
+pub fn hybrid_into<T: Copy + Default>(
     cur: &mut Cur,
     w: u32,
     n: usize,
@@ -264,7 +272,22 @@ pub fn hybrid_into<T: Copy>(
             }
             // a bit-packed group holds 8 values in its `w` bytes
             let w = w as usize;
-            for group in 0..take / 8 {
+            let runs = take / RUN;
+            let (mut codes, mut outside) = ([0u32; RUN], false);
+            for run in 0..runs {
+                unpack(data.get(run * (RUN / 8 * w)..).unwrap_or_default(), w, &mut codes);
+                // (no way out for each value: one look at the end)
+                out.extend(codes.iter().map(|code| {
+                    value(*code).unwrap_or_else(|_| {
+                        outside = true;
+                        T::default()
+                    })
+                }));
+                if outside {
+                    return Err(bad("a dictionary index out of range"));
+                }
+            }
+            for group in runs * (RUN / 8)..take / 8 {
                 let codes = unpack8(&group_at(data, group * w), w);
                 out.extend_from_slice(&all_of(codes, &mut value)?);
             }
@@ -288,6 +311,28 @@ pub fn fixed_into<const N: usize, T>(
     let size = n.checked_mul(N).filter(|size| *size <= cur.left());
     let size = size.ok_or_else(|| bad("a page holds fewer values than it says"))?;
     out.extend(cur.take(size)?.as_chunks::<N>().0.iter().map(|b| value(*b)));
+    Ok(())
+}
+
+/// `n` `PLAIN` fixed-length values of `len` bytes (at most 16), each a big-endian two's complement
+/// whole number, appended to `out`.
+pub fn big_endian_into(cur: &mut Cur, len: usize, n: usize, out: &mut Vec<i128>) -> Result<()> {
+    let bytes = cur.take(n.checked_mul(len).ok_or_else(|| bad("length overflow"))?)?;
+    if len == 0 {
+        out.resize(out.len().saturating_add(n), 0);
+        return Ok(());
+    }
+    // a value is the end of the sixteen bytes up to its last, but for the first ones
+    let shift = 128 - 8 * len.min(16) as u32;
+    out.extend(bytes.chunks_exact(len).enumerate().map(|(i, b)| {
+        let end = (i + 1) * len;
+        let word = end.checked_sub(16).and_then(|from| bytes.get(from..end));
+        if let Some(word) = word.and_then(<[u8]>::first_chunk::<16>) {
+            return i128::from_be_bytes(*word) << shift >> shift;
+        }
+        let sign = b.first().map_or(0, |x| i128::from(x.cast_signed()) >> 7);
+        b.iter().fold(sign, |v, x| (v << 8) | i128::from(*x))
+    }));
     Ok(())
 }
 
@@ -341,7 +386,12 @@ pub fn plain(t: PhysType, cur: &mut Cur, n: usize) -> Result<Phys> {
     Ok(match t {
         PhysType::Boolean => {
             let data = cur.take(n.div_ceil(8))?;
-            Phys::Bool((0..n).map(|i| bits(data, i, 1) == 1).collect())
+            let mut out = Vec::with_capacity(data.len() * 8);
+            for b in data {
+                out.extend_from_slice(&std::array::from_fn::<_, 8, _>(|k| b >> k & 1 == 1));
+            }
+            out.truncate(n);
+            Phys::Bool(out)
         }
         PhysType::Int32 => {
             need(4)?;
@@ -414,6 +464,34 @@ pub fn plain(t: PhysType, cur: &mut Cur, n: usize) -> Result<Phys> {
 /// `DELTA_BINARY_PACKED`: the integers of one stream (at most `max` of them); the cursor ends
 /// after the stream's last miniblock.
 pub fn delta_binary_packed(cur: &mut Cur, max: usize) -> Result<Vec<i64>> {
+    let mut out = Vec::new();
+    delta_into(cur, max, &mut out, |v| v)?;
+    Ok(out)
+}
+
+/// The eight `w`-bit values (w ≤ 64) at the start of `group`, the least significant bit first.
+#[inline(always)]
+fn unpack8_wide(group: &[u8; 72], w: usize) -> [u64; 8] {
+    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    std::array::from_fn(|k| {
+        let (at, shift) = (k * w / 8, k * w % 8);
+        let word = group.get(at..).and_then(<[u8]>::first_chunk::<8>);
+        let low = word.map_or(0, |b| u64::from_le_bytes(*b)) >> shift;
+        // a value of more than 57 bits may go on in the ninth byte
+        let high = group.get(at + 8).map_or(0, |b| u64::from(*b));
+        let high = if shift == 0 { 0 } else { high << (64 - shift) };
+        (low | high) & mask
+    })
+}
+
+/// [`delta_binary_packed`]'s integers, each appended to `out` as what `value` makes of it; how many
+/// there are.
+pub fn delta_into<T: Copy>(
+    cur: &mut Cur,
+    max: usize,
+    out: &mut Vec<T>,
+    value: impl Fn(i64) -> T,
+) -> Result<usize> {
     let block = usize::try_from(cur.uleb()?).map_err(|_| bad("bad delta block size"))?;
     let minis = usize::try_from(cur.uleb()?).map_err(|_| bad("bad delta miniblock count"))?;
     let total = usize::try_from(cur.uleb()?).map_err(|_| bad("bad delta value count"))?;
@@ -430,34 +508,50 @@ pub fn delta_binary_packed(cur: &mut Cur, max: usize) -> Result<Vec<i64>> {
             "a DELTA_BINARY_PACKED stream holds more values than its page",
         ));
     }
-    let mut out = Vec::with_capacity(total);
     if total == 0 {
-        return Ok(out);
+        return Ok(0);
     }
-    out.push(first);
+    out.reserve(total);
+    out.push(value(first));
     let mut prev = first;
-    while out.len() < total {
+    let mut want = total - 1;
+    while want > 0 {
         let min_delta = cur.zigzag()?;
         let widths = cur.take(minis)?;
         for &w in widths {
-            if out.len() >= total {
+            if want == 0 {
                 break;
             }
             if w > 64 {
                 return Err(bad("a DELTA_BINARY_PACKED bit width is over 64"));
             }
-            let data = cur.take(per_mini * usize::from(w) / 8)?;
-            for j in 0..per_mini {
-                if out.len() >= total {
-                    break;
-                }
-                let d = bits(data, j * usize::from(w), u32::from(w));
-                prev = prev.wrapping_add(min_delta).wrapping_add(d as i64);
-                out.push(prev);
+            let w = usize::from(w);
+            let size = per_mini.checked_mul(w).ok_or_else(|| bad("length overflow"))? / 8;
+            let data = cur.take(size)?;
+            let take = per_mini.min(want);
+            want -= take;
+            let mut next = |delta: u64| {
+                prev = prev.wrapping_add(min_delta).wrapping_add(delta.cast_signed());
+                value(prev)
+            };
+            if w == 0 {
+                out.extend((0..take).map(|_| next(0)));
+                continue;
             }
+            // eight values take `w` bytes
+            for group in 0..take / 8 {
+                let deltas = if w <= 32 {
+                    unpack8(&group_at(data, group * w), w).map(u64::from)
+                } else {
+                    unpack8_wide(&group_at(data, group * w), w)
+                };
+                out.extend_from_slice(&deltas.map(&mut next));
+            }
+            let deltas = unpack8_wide(&group_at(data, take / 8 * w), w);
+            out.extend(deltas.into_iter().take(take % 8).map(next));
         }
     }
-    Ok(out)
+    Ok(total)
 }
 
 fn lengths(v: Vec<i64>) -> Result<Vec<usize>> {
@@ -502,6 +596,115 @@ pub fn delta_byte_array(cur: &mut Cur, n: usize, budget: &mut Budget) -> Result<
         out.push(v);
     }
     Ok(out)
+}
+
+/// [`delta_length`]'s values appended to `bytes`, the end of each to `ends`, without a buffer per
+/// value; each is checked against the budget's length and they are charged together.
+pub fn delta_length_flat(
+    cur: &mut Cur,
+    n: usize,
+    ends: &mut Vec<u32>,
+    bytes: &mut Vec<u8>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let lens = lengths(delta_binary_packed(cur, n)?)?;
+    if lens.len() != n {
+        return Err(bad(
+            "a DELTA_LENGTH_BYTE_ARRAY page holds another number of values",
+        ));
+    }
+    // the values follow one another
+    let total = lens.iter().try_fold(0usize, |sum, len| sum.checked_add(*len));
+    let values = cur.take(total.ok_or_else(|| bad("length overflow"))?)?;
+    let mut end = bytes.len();
+    for len in lens {
+        budget.check_value(len)?;
+        end = end.saturating_add(len);
+        ends.push(text_end(end)?);
+    }
+    budget.charge(values.len())?;
+    bytes.extend_from_slice(values);
+    Ok(())
+}
+
+/// Where a value ends in a column's buffer of texts.
+fn text_end(end: usize) -> Result<u32> {
+    u32::try_from(end).map_err(|_| bad("a column's text is over 4 GiB"))
+}
+
+/// [`delta_byte_array`]'s values appended to `bytes`, the end of each to `ends`, without a buffer per
+/// value; charged to `budget` before they are built.
+pub fn delta_byte_array_flat(
+    cur: &mut Cur,
+    n: usize,
+    ends: &mut Vec<u32>,
+    bytes: &mut Vec<u8>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let prefixes = lengths(delta_binary_packed(cur, n)?)?;
+    let suffixes = lengths(delta_binary_packed(cur, n)?)?;
+    if suffixes.len() != n {
+        return Err(bad(
+            "a DELTA_LENGTH_BYTE_ARRAY page holds another number of values",
+        ));
+    }
+    let total = suffixes.iter().try_fold(0usize, |sum, len| sum.checked_add(*len));
+    let mut rest = Cur::new(cur.take(total.ok_or_else(|| bad("length overflow"))?)?);
+    if prefixes.len() != n {
+        return Err(bad("a DELTA_BYTE_ARRAY page holds another number of values"));
+    }
+    let mut all = 0usize;
+    for (prefix, suffix) in prefixes.iter().zip(&suffixes) {
+        let len = prefix.saturating_add(*suffix);
+        budget.check_value(len)?;
+        all = all.saturating_add(len);
+    }
+    budget.charge(all)?;
+    // the previous value is `bytes[start..]`
+    let mut start = bytes.len();
+    for (prefix, suffix) in prefixes.into_iter().zip(suffixes) {
+        if prefix > bytes.len().saturating_sub(start) {
+            return Err(bad("a DELTA_BYTE_ARRAY prefix is longer than the previous value"));
+        }
+        let next = bytes.len();
+        bytes.extend_from_within(start..start + prefix);
+        bytes.extend_from_slice(rest.take(suffix)?);
+        start = next;
+        ends.push(text_end(bytes.len())?);
+    }
+    Ok(())
+}
+
+/// `BYTE_STREAM_SPLIT` values of `N` bytes, each appended to `out` as what `value` makes of it.
+pub fn split_into<const N: usize, T>(
+    cur: &mut Cur,
+    n: usize,
+    out: &mut Vec<T>,
+    value: impl Fn([u8; N]) -> T,
+) -> Result<()> {
+    const ROWS: usize = 16;
+    let data = cur.take(n.checked_mul(N).ok_or_else(|| bad("length overflow"))?)?;
+    out.reserve(n);
+    // `N` streams of `n` bytes, taken sixteen values at a time
+    for first in (0..n).step_by(ROWS) {
+        let streams: [[u8; ROWS]; N] = std::array::from_fn(|j| {
+            let stream = data.get(j * n + first..).unwrap_or_default();
+            stream
+                .first_chunk()
+                .copied()
+                .unwrap_or_else(|| group_at(stream, 0))
+        });
+        let mut joined = [[0u8; N]; ROWS];
+        for (j, stream) in streams.iter().enumerate() {
+            for (to, from) in joined.iter_mut().zip(stream) {
+                if let Some(to) = to.get_mut(j) {
+                    *to = *from;
+                }
+            }
+        }
+        out.extend(joined.into_iter().take(n - first).map(&value));
+    }
+    Ok(())
 }
 
 /// `BYTE_STREAM_SPLIT`: `n` values whose bytes are stored as one stream per byte position.
@@ -577,7 +780,7 @@ mod tests {
             (seed >> 32) as u32 >> (32 - w)
         };
         for w in 1..=32 {
-            for n in [1, 7, 8, 9, 15, 64, 201] {
+            for n in [1, 7, 8, 9, 15, 64, 201, 256, 779] {
                 let values: Vec<u32> = (0..n).map(|_| next(w)).collect();
                 let packed = crate::write::hybrid_packed(&values, w);
                 assert_eq!(hybrid(&mut Cur::new(&packed), w, n).unwrap(), values, "{w} bits");
@@ -674,6 +877,119 @@ mod tests {
             .collect::<Vec<_>>()));
         amp.extend(vec![b'z'; 1000]);
         assert!(delta_byte_array(&mut Cur::new(&amp), n, &mut Budget::new(1 << 20, 50_000)).is_err());
+    }
+
+    /// Every way to read whole numbers given by their differences, texts and numbers whose bytes are
+    /// apart gives the same values: differences of every width, counts around those of a group of eight
+    /// and a block, lengths from none on.
+    #[test]
+    fn values_read_straight_into_a_column_are_the_same() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for width in 0..=64u32 {
+            for n in [1usize, 2, 8, 9, 33, 128, 129, 400] {
+                let mask = if width == 0 { 0 } else { u64::MAX >> (64 - width) };
+                let mut v = 0i64;
+                let values: Vec<i64> = (0..n)
+                    .map(|_| {
+                        v = v.wrapping_add((next() & mask).cast_signed());
+                        v
+                    })
+                    .collect();
+                let bytes = dbp(&values);
+                let mut cur = Cur::new(&bytes);
+                let mut out = vec![-7];
+                assert_eq!(delta_into(&mut cur, n, &mut out, |v| v).unwrap(), n);
+                assert_eq!(out[1..], values, "{n} values, {width} bits");
+                assert_eq!(cur.left(), 0);
+            }
+        }
+        for n in [0usize, 1, 15, 16, 17, 100] {
+            let values: Vec<i64> = (0..n).map(|_| next().cast_signed()).collect();
+            let split: Vec<u8> = (0..8)
+                .flat_map(|j| values.iter().map(move |v| v.to_le_bytes()[j]))
+                .collect();
+            let mut out = Vec::new();
+            split_into(&mut Cur::new(&split), n, &mut out, i64::from_le_bytes).unwrap();
+            assert_eq!(out, values);
+            assert!(
+                n == 0 || split_into(&mut Cur::new(&split[1..]), n, &mut out, i64::from_le_bytes).is_err()
+            );
+
+            let texts: Vec<Vec<u8>> = values
+                .iter()
+                .map(|v| format!("{:x}", v.unsigned_abs() >> (v & 63)).into_bytes())
+                .collect();
+            let shared = |a: &[u8], b: &[u8]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+            let prefixes: Vec<usize> = (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        0
+                    } else {
+                        shared(&texts[i - 1], &texts[i])
+                    }
+                })
+                .collect();
+            let lens = |v: &[usize]| dbp(&v.iter().map(|l| *l as i64).collect::<Vec<_>>());
+            let mut whole = lens(&texts.iter().map(Vec::len).collect::<Vec<_>>());
+            whole.extend(texts.concat());
+            let mut parts = lens(&prefixes);
+            parts.extend(lens(
+                &texts
+                    .iter()
+                    .zip(&prefixes)
+                    .map(|(t, p)| t.len() - p)
+                    .collect::<Vec<_>>(),
+            ));
+            parts.extend(texts.iter().zip(&prefixes).flat_map(|(t, p)| t[*p..].to_vec()));
+            type Read = fn(&mut Cur, usize, &mut Vec<u32>, &mut Vec<u8>, &mut Budget) -> Result<()>;
+            for (page, read) in [
+                (&whole, delta_length_flat as Read),
+                (&parts, delta_byte_array_flat as Read),
+            ] {
+                let mut budget = Budget::new(1 << 10, 1 << 20);
+                // after the texts of a page before
+                let (mut ends, mut bytes) = (vec![0, 3], b"abc".to_vec());
+                read(&mut Cur::new(page), n, &mut ends, &mut bytes, &mut budget).unwrap();
+                let got: Vec<&[u8]> = ends[1..]
+                    .windows(2)
+                    .map(|w| &bytes[w[0] as usize..w[1] as usize])
+                    .collect();
+                assert_eq!(got, texts);
+                let mut small = Budget::new(1 << 10, texts.concat().len().saturating_sub(1));
+                assert!(n < 2 || read(&mut Cur::new(page), n, &mut ends, &mut bytes, &mut small).is_err());
+                assert!(
+                    n == 0
+                        || read(
+                            &mut Cur::new(&page[..page.len() - 1]),
+                            n,
+                            &mut ends,
+                            &mut bytes,
+                            &mut budget
+                        )
+                        .is_err()
+                );
+            }
+        }
+        // the first text has no text before it to begin like, whatever the pages before hold
+        let mut bad = dbp(&[2]);
+        bad.extend(dbp(&[0]));
+        let mut budget = Budget::new(1 << 10, 1 << 20);
+        assert!(
+            delta_byte_array_flat(
+                &mut Cur::new(&bad),
+                1,
+                &mut vec![0, 3],
+                &mut b"abc".to_vec(),
+                &mut budget
+            )
+            .is_err()
+        );
     }
 
     #[test]

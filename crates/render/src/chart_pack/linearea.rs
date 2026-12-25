@@ -8,15 +8,16 @@
 //! [`crate::timeaxis`] (`steps_of`), labelled with estimated widths as the TypeScript does.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
 use super::{
     MS_PER_DAY, Out, PAD, axis_ink, cell_label, cell_num, cell_text, circle, compact, dashes, est, fit,
-    grid_line, highlighted, hl_num, lang_of, legend, legend_extra, line, look_of, names_of, opt_bool,
-    opt_color, opt_enum, opt_num, opt_num_or_none, opt_text, options_of, plot_back, poly, respelled, rows_of,
-    text, text_in, title_above, title_below, title_row,
+    grid_line, highlighted, hl_num, lang_of, legend, legend_aside, legend_extra, legend_place, legend_title,
+    line, look_of, names_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, opt_text, options_of,
+    other_ink, places_of, plot_back, poly, respelled, rows_of, text, text_in, title_above, title_below,
+    title_row,
 };
 use crate::inks::Ink;
 use crate::look::{dim, mix, text_w};
@@ -27,9 +28,11 @@ use crate::spec::{
 use crate::timeaxis::{MAX_TICKS, STEPS, Unit, approx_days, steps_of};
 use crate::visual_words;
 
-pub const MAX_ROWS: usize = 20_000;
+pub use crate::cuts::MAX_ROWS;
+/// Most series; stacked, the last one past them, Other, adds up the rest, so that a stack and its
+/// shares are of all the data.
 pub const MAX_SERIES: usize = 12;
-/// Most points of one series (distinct axis values).
+/// Most points of one series (distinct axis values; of all of them together when stacked).
 pub const MAX_POINTS: usize = 2000;
 /// Most points with their own hit target (above it, each line is one target).
 pub const MAX_HIT_POINTS: usize = 3000;
@@ -162,6 +165,8 @@ struct Lp {
     text: Option<String>,
     /// The point's own value (`v` is its top when stacked).
     own: Option<f64>,
+    /// The values of its rows added up, before a share of 100 % is made of it.
+    sum: Option<f64>,
     /// Stacked: the top of the series below at this point (0 for the first).
     base: f64,
 }
@@ -329,6 +334,9 @@ enum Kind {
     Category,
 }
 
+/// The width a category's name is given at least, in its text size: some 14 letters.
+const LONG_NAME: f64 = 7.7;
+
 /// Lays out `{rows: [[axis, series, value, value2]], formats, options, today?}` in a `w`×`h`
 /// visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
@@ -365,6 +373,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut cat_ix: HashMap<String, usize> = HashMap::new();
     let mut series: Vec<String> = Vec::new();
     let mut ser_ix: HashMap<String, usize> = HashMap::new();
+    // stacked: the series past the last place are one, Other
+    let stacks = opt_bool(o, "stacked", false);
+    let (places, more) = if stacks {
+        places_of(rows.iter().map(|r| cell_text(r.get(1))), MAX_SERIES)
+    } else {
+        (HashMap::new(), 0)
+    };
+    let grouped = |place: usize| more > 0 && place + 1 == MAX_SERIES;
+    let mut others: Vec<bool> = Vec::new();
+    let mut axis_keys: HashSet<u64> = HashSet::new();
+    // the series and the points past the limits
+    let mut left_series: HashSet<String> = HashSet::new();
+    let mut left_points: HashSet<(String, String)> = HashSet::new();
     let mut pts: Vec<Vec<Lp>> = Vec::new();
     let mut key_ix: Vec<HashMap<u64, usize>> = Vec::new();
     let lit = highlighted(input);
@@ -385,6 +406,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     Some(&ci) => ci as f64,
                     None => {
                         if cats.len() >= MAX_POINTS {
+                            left_points.insert((cell_text(r.get(1)), t));
                             continue;
                         }
                         cat_ix.insert(t, cats.len());
@@ -394,15 +416,32 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 }
             }
         };
-        let sk = cell_text(r.get(1));
+        let name = cell_text(r.get(1));
+        let point = |name: &str| (name.to_string(), cell_text(c));
+        if stacks && !axis_keys.contains(&key.to_bits()) {
+            if axis_keys.len() >= MAX_POINTS {
+                left_points.insert(point(&name));
+                continue;
+            }
+            axis_keys.insert(key.to_bits());
+        }
+        let place = places.get(&name).copied();
+        let other = place.is_some_and(grouped);
+        let sk = if other { "\u{1}".to_string() } else { name.clone() };
         let si = match ser_ix.get(&sk) {
             Some(&si) => si,
             None => {
                 if series.len() >= MAX_SERIES {
+                    left_series.insert(sk);
                     continue;
                 }
                 ser_ix.insert(sk, series.len());
-                series.push(cell_label(input, 1, r.get(1)));
+                others.push(other);
+                series.push(if other {
+                    visual_words::word(lang, "Other").to_string()
+                } else {
+                    cell_label(input, 1, r.get(1))
+                });
                 pts.push(Vec::new());
                 key_ix.push(HashMap::new());
                 series.len() - 1
@@ -415,6 +454,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             Some(&pi) => pi,
             None => {
                 if l.len() >= MAX_POINTS {
+                    left_points.insert(point(&name));
                     continue;
                 }
                 ix.insert(key.to_bits(), l.len());
@@ -426,6 +466,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     row: i,
                     text: None,
                     own: None,
+                    sum: None,
                     base: 0.0,
                 });
                 l.len() - 1
@@ -444,15 +485,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             q.hl = add(q.hl, hv);
         }
     }
+    out.cuts.add("Series grouped as Other: {0}", more);
+    out.cuts.add("Series not drawn: {0}", left_series.len());
+    out.cuts.add("Points not drawn: {0}", left_points.len());
+    let is_other = |si: usize| others.get(si) == Some(&true);
     for l in &mut pts {
         l.sort_by(|a, b| a.key.partial_cmp(&b.key).unwrap_or(Ordering::Equal));
     }
     // stacked: each series' values on the ones before it at the same axis value (rises on the
     // rises, falls under the falls), no second measure; labels keep each point's own value
-    let stacked = opt_bool(o, "stacked", false) && pts.len() > 1;
+    let stacked = stacks && pts.len() > 1;
     // stacked to 100 %: each value (and its second value and highlight) as its share of the
     // values' sizes at its axis value
     let percent = stacked && opt_bool(o, "percent", false);
+    for q in pts.iter_mut().flatten() {
+        q.sum = q.v;
+    }
     if percent {
         let mut tot: HashMap<u64, f64> = HashMap::new();
         for q in pts.iter().flatten() {
@@ -502,6 +550,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     if count == 0 {
+        out.cuts.nothing(false);
         return out;
     }
     let area = opt_bool(o, "area", false);
@@ -522,7 +571,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let end_labels = opt_bool(o, "endLabels", true);
     let tg = text_in(input, "legend", k.name, k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
-    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let place = legend_place(input, "Top");
+    let legend_top = place != "Bottom";
+    let lg_title = legend_title(input, 1);
     let tx = text_in(input, "x", k.tick, k.text);
     let ty = text_in(input, "y", k.tick, k.text);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
@@ -578,6 +629,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the palette's
     let colors: Vec<String> = (0..series.len())
         .map(|i| {
+            if is_other(i) {
+                return other_ink(&k);
+            }
             let def = if !line_color.is_empty() && !named {
                 line_color.clone()
             } else {
@@ -588,8 +642,27 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .collect();
     k.push_card(&mut out.prims, w, h);
     let mut top = PAD;
-    // the legend's row: at the top, or at the bottom under the x labels
-    let legend_row = if named && !end_labels && show_legend {
+    // the legend at the left or right takes its column from the plot
+    let listed = named && !end_labels && show_legend;
+    let side = if listed {
+        let size = (w, h);
+        legend_aside(
+            &mut out,
+            &k,
+            place,
+            &lg_title,
+            &series,
+            &colors,
+            size,
+            &tg,
+            &Ink::Dash,
+        )
+    } else {
+        0.0
+    };
+    let w = w - side;
+    // else its row: at the top, or at the bottom under the x labels
+    let legend_row = if listed && side == 0.0 {
         20.0 + legend_extra(&k, &tg)
     } else {
         0.0
@@ -599,6 +672,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &k,
+            &lg_title,
             &series,
             &colors,
             PAD,
@@ -740,6 +814,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     for t in &xt {
         widest = widest.max(est(&t.1, tx.set.size));
     }
+    if kind == Kind::Category {
+        // a long name is cut rather than the only one written
+        widest = widest.min(LONG_NAME * tx.set.size);
+    }
     let room = if xt.len() > 1 {
         (x1 - x0) / (xt.len() - 1) as f64
     } else {
@@ -750,22 +828,30 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         ((widest + 6.0) / room.max(1.0)).ceil().max(1.0) as usize
     };
+    let mut end = f64::NEG_INFINITY;
     for (i, (x, l)) in xt.iter().enumerate().filter(|_| show_x) {
         if i % every != 0 {
             continue;
         }
         let s = if kind == Kind::Category {
-            fit(l, tx.set.size, (room * every as f64 - 4.0).max(0.0))
+            let long = (LONG_NAME * tx.set.size).max(room * every as f64 - 4.0);
+            fit(l, tx.set.size, long.min(x1 - x0).max(0.0))
         } else {
             l.clone()
         };
         if s.is_empty() {
             continue;
         }
+        // (the first name, moved inside the visual, can reach the second)
+        let (mid, half) = (inside(*x, &s, tx.set.size, w), est(&s, tx.set.size) / 2.0);
+        if mid - half < end {
+            continue;
+        }
+        end = mid + half;
         p.push(line(*x, y1, *x, y1 + 3.0, &axis, 1.0));
         p.push(dressed(
             text(
-                inside(*x, &s, tx.set.size, w),
+                mid,
                 y1 + 10.0 + (tx.set.size - k.tick) / 2.0,
                 s,
                 tx.set.size,
@@ -782,6 +868,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &mut out,
             input,
             &k,
+            &lg_title,
             &series,
             &colors,
             PAD,
@@ -1084,7 +1171,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     for (si, l) in pts.iter().enumerate() {
         if !hit_points {
             if let (Some(Some(fp)), Some(q)) = (first_prim.get(si), l.first()) {
-                hits.push((q.row as i64, *fp, json!({"series": si, "line": true})));
+                let row = if is_other(si) { -1 } else { q.row as i64 };
+                hits.push((row, *fp, json!({"series": si, "line": true})));
             }
             continue;
         }
@@ -1103,12 +1191,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if fade {
                 extra["fade"] = json!(true);
             }
+            if is_other(si) {
+                // several series' values: no row's own
+                extra["other"] = json!(true);
+                extra["value"] = json!(q.sum);
+            }
             hits.push((q.row as i64, p.len(), extra));
             p.push(if fade { dim(m) } else { m });
         }
     }
-    // value labels
+    // value labels: the series' own order, one that would run into a label written goes under its
+    // point, or is left out
     if show_labels {
+        let mut boxes: Vec<[f64; 4]> = Vec::new();
         for (si, l) in pts.iter().enumerate() {
             let (mut last, mut lo2, mut hi2): (Option<usize>, Option<usize>, Option<usize>) =
                 (None, None, None);
@@ -1163,8 +1258,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     )
                 };
                 let half = est(&s, font_size) / 2.0 + if k.pills { 5.0 } else { 0.0 };
-                let x = xs_of(si).get(i).copied().unwrap_or(x0).min(w - half).max(half);
-                let at2 = k.value_label(p, x, sy(top), s, side, 6.0, font_size);
+                // clear of the names at the lines' ends
+                let edge = if end_w > 0.0 { x1 + 3.0 } else { w };
+                let x = xs_of(si).get(i).copied().unwrap_or(x0).min(edge - half).max(half);
+                let tall = font_size / 2.0 + if k.pills { 3.0 } else { 0.0 };
+                let away = 7.0 + tall - 5.0;
+                let free = |side: char| {
+                    let y = sy(top) + if side == 'n' { -away } else { away };
+                    let b = [x - half, y - tall, x + half, y + tall];
+                    let clear = !boxes.iter().any(|q| super::scatter::meets(&b, q));
+                    (clear && (side == 'n' || b[3] <= y1)).then_some((side, b))
+                };
+                let Some((side, b)) = free(side).or_else(|| free(if side == 'n' { 's' } else { 'n' })) else {
+                    continue;
+                };
+                boxes.push(b);
+                let at2 = k.value_label(p, x, sy(top), s, side, 7.0, font_size);
                 if let Some(q) = p.get_mut(at2) {
                     *q = dressed(q.clone(), &tl);
                 }
@@ -1236,7 +1345,7 @@ pub(super) fn stops(
     ctx: &crate::data::Ctx<'_>,
 ) {
     use crate::hover::{MAX_ROWS as MAX_TIP, Plot, Stop};
-    use crate::own_hits::{role_col, tip_line};
+    use crate::own_hits::role_col;
     let axis = role_col(ds, "axis");
     let named = role_col(ds, "series").is_some();
     let mut at: Vec<(f32, usize)> = Vec::new();
@@ -1256,13 +1365,13 @@ pub(super) fn stops(
             continue;
         };
         let mark = target.prims.first().and_then(|p| out.prims.get(*p));
-        let (Some((_, y, color)), Some(row)) = (mark.and_then(mark_at), target.rows.first().copied()) else {
+        let Some((_, y, color)) = mark.and_then(mark_at) else {
             continue;
         };
         if stops.last().is_none_or(|s| (s.x - x).abs() > 0.05) {
             stops.push(Stop {
                 x,
-                head: tip_line(ds, axis, row, ctx).pop().map(|l| l.1),
+                head: target.tip.first().filter(|_| axis.is_some()).map(|l| l.1.clone()),
                 ..Stop::default()
             });
         }

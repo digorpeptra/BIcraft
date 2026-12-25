@@ -1,0 +1,220 @@
+//! What visual calculations ask of the evaluator (`preview_viscalc.rs`): the types of a
+//! calculation's expressions, and its functions of values, which mean there what they mean in a
+//! measure (docs/formats/visual-calculations.md, "Types").
+//!
+//! Role: evaluate dax-expression visual
+
+use std::collections::HashMap;
+
+use bicraft_dax::ast::Expr;
+use bicraft_model::DataType;
+
+use super::currency::Kind;
+use super::tables::ChainType;
+use super::{Bind, Ctx, Engine, Env, FCtx, Fail, MAX_EXPR_DEPTH, Scope, TCol, Tab, V};
+
+/// The types of the expressions of one calculation, by their place in memory.
+#[derive(Debug, Default)]
+pub(in super::super) struct Types(HashMap<usize, Told>);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Told {
+    ty: Option<DataType>,
+    /// Its type for arithmetic, where a decimal number among the results of an `IF` makes it one.
+    kind: Option<Kind>,
+}
+
+fn place<T>(x: &T) -> usize {
+    std::ptr::from_ref(x) as usize
+}
+
+impl Types {
+    /// The type of `e`, when it can be told.
+    pub(in super::super) fn of(&self, e: &Expr) -> Option<DataType> {
+        self.0.get(&place(e))?.ty
+    }
+
+    /// Whether the values of `e` are whole numbers (a condition counts as one).
+    pub(in super::super) fn is_whole(&self, e: &Expr) -> Option<bool> {
+        self.of(e).map(is_whole)
+    }
+
+    pub(in super::super) fn kind(&self, e: &Expr) -> Option<Kind> {
+        self.0.get(&place(e))?.kind
+    }
+
+    /// [`Types::kind`] of what stands before the operator `op` of a chain.
+    pub(in super::super) fn before(&self, op: &&'static str) -> Option<Kind> {
+        self.0.get(&place(op))?.kind
+    }
+}
+
+pub(in super::super) fn is_whole(t: DataType) -> bool {
+    matches!(t, DataType::Int64 | DataType::Boolean)
+}
+
+/// A named value a function reads, and its type when it is known.
+pub(in super::super) type Named = (String, Option<DataType>, V);
+
+/// The rows an iterator walks: their columns, and their values.
+#[derive(Debug, Default)]
+pub(in super::super) struct Cells {
+    pub(in super::super) columns: Vec<(String, Option<DataType>)>,
+    pub(in super::super) rows: Vec<Vec<V>>,
+}
+
+pub(in super::super) trait Evaluator {
+    /// The types of `e` and of all it is made of, `[Name]` being a value of `fields`.
+    fn types(&mut self, e: &Expr, fields: &[(String, Option<DataType>)]) -> Types;
+
+    /// The value of `call`, whose variables are `values` and, when it iterates, `cells`.
+    fn function(
+        &mut self,
+        call: &Expr,
+        values: Vec<Named>,
+        cells: Option<(String, Cells)>,
+    ) -> Result<V, Fail>;
+}
+
+/// The date `text` writes, as the data writes one (`2024-01-15`, `2024-01-15T14:30:00`).
+pub(in super::super) fn written_date(text: &str) -> Option<f64> {
+    super::tables::parse_date_text(text)
+}
+
+/// Whether `up` is a function of values alone: no column, no filter and no table of the model.
+pub(in super::super) fn of_values(up: &str) -> bool {
+    super::text::handles(up)
+        || super::math::handles(up)
+        || super::finance::handles(up)
+        || super::stats::handles(up)
+        || matches!(
+            up,
+            "DATE"
+                | "YEAR"
+                | "MONTH"
+                | "DAY"
+                | "QUARTER"
+                | "EOMONTH"
+                | "EDATE"
+                | "TODAY"
+                | "NOW"
+                | "UTCTODAY"
+                | "UTCNOW"
+                | "DATEDIFF"
+                | "CURRENCY"
+        )
+}
+
+/// `f`, given the evaluator over `ctx`.
+pub(in super::super) fn with_evaluator<R>(ctx: &mut Ctx<'_>, f: impl FnOnce(&mut dyn Evaluator) -> R) -> R {
+    f(&mut Engine::new(ctx))
+}
+
+impl Evaluator for Engine<'_, '_> {
+    fn types(&mut self, e: &Expr, fields: &[(String, Option<DataType>)]) -> Types {
+        let scope = fields.iter().map(|(n, t)| TCol::named(n.clone(), *t)).collect();
+        let saved = std::mem::replace(&mut self.type_scope, scope);
+        let noted = self.noted_types();
+        let mut out = Types::default();
+        self.tell_types(e, &mut out, 0);
+        self.forget_types(noted);
+        self.type_scope = saved;
+        out
+    }
+
+    fn function(
+        &mut self,
+        call: &Expr,
+        values: Vec<Named>,
+        cells: Option<(String, Cells)>,
+    ) -> Result<V, Fail> {
+        let noted = self.noted_types();
+        let mut env = Env::with_capacity(values.len().saturating_add(1));
+        for (name, ty, v) in values {
+            self.type_tables.push((name.clone(), None, ty));
+            env.push((name, Bind::S(v)));
+        }
+        if let Some((name, cells)) = cells {
+            let cols: Vec<TCol> = cells
+                .columns
+                .into_iter()
+                .map(|(n, t)| TCol::named(n, t))
+                .collect();
+            self.type_tables.push((name.clone(), Some(cols.clone()), None));
+            env.push((name, Bind::T(Tab::tuples(cols, cells.rows))));
+        }
+        let fc = FCtx::default();
+        let scope = Scope {
+            fc: &fc,
+            rc: &[],
+            env: &env,
+            depth: 0,
+            mdepth: 0,
+        };
+        let v = self.scalar(call, &scope);
+        self.forget_types(noted);
+        v
+    }
+}
+
+impl Engine<'_, '_> {
+    /// [`Evaluator::types`] of `e`, which stands `depth` deep.
+    fn tell_types(&mut self, e: &Expr, out: &mut Types, depth: usize) {
+        if depth > MAX_EXPR_DEPTH {
+            return;
+        }
+        let d = depth.saturating_add(1);
+        let none = Env::new();
+        let branches = self.typing(&none, true, (&[], None), |eng| eng.static_type(e, 0));
+        let told = Told {
+            // (a branch that is `BLANK()` has no type of its own)
+            ty: self
+                .typing(&none, false, (&[], None), |eng| eng.static_type(e, 0))
+                .or(branches),
+            kind: branches.map(super::tables::number_kind),
+        };
+        out.0.insert(place(e), told);
+        match e {
+            Expr::Unary { operand, .. } => self.tell_types(operand, out, d),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.tell_types(lhs, out, d);
+                self.tell_types(rhs, out, d);
+            }
+            Expr::Chain { operands, ops, .. } => {
+                for x in operands {
+                    self.tell_types(x, out, d);
+                }
+                let mut known = ChainType::default();
+                for (i, op) in ops.iter().enumerate() {
+                    let kind = match i {
+                        0 => operands.first().and_then(|x| out.kind(x)),
+                        _ => self.kind_before(ops, operands, i.saturating_add(1), &mut known),
+                    };
+                    out.0.insert(place(op), Told { ty: None, kind });
+                }
+            }
+            Expr::Var { bindings, body, .. } => {
+                let noted = self.noted_types();
+                for b in bindings {
+                    self.tell_types(&b.value, out, d);
+                    // as the evaluator notes it ([`Engine::note_type`])
+                    let ty = self.typing(&none, true, (&[], None), |eng| eng.static_type(&b.value, 0));
+                    self.type_tables.push((b.name.clone(), None, ty));
+                }
+                self.tell_types(body, out, d);
+                self.forget_types(noted);
+            }
+            Expr::Call { args, .. } => {
+                for a in args.iter().flatten() {
+                    self.tell_types(a, out, d);
+                }
+            }
+            Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
+                for x in items {
+                    self.tell_types(x, out, d);
+                }
+            }
+            _ => {}
+        }
+    }
+}

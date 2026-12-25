@@ -78,6 +78,7 @@ fn tips(s: &Session) -> Vec<String> {
     let assets = std::collections::HashMap::<String, Vec<u8>>::new();
     let opts = bicraft_render::RenderOptions {
         hits: true,
+        raw: true,
         ..Default::default()
     };
     let page = bicraft_render::render_page(&s.snapshot(), 0, &assets, &fonts, &opts).unwrap();

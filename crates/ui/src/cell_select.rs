@@ -38,6 +38,9 @@ pub struct CellSel {
     pub visual: String,
     /// (row in the whole grid, grid column), in reading order.
     pub cells: BTreeSet<(usize, usize)>,
+    /// Cells asked for past [`MAX_CELLS`], which it does not hold: of the last Shift range, and those
+    /// added since.
+    past: usize,
     /// Where a Shift range starts.
     anchor: Option<(usize, usize)>,
     /// Where the keyboard's Shift+arrows got to.
@@ -56,6 +59,20 @@ pub struct CellSel {
     read: (usize, u64),
     /// A copy waiting for rows not drawn ([`answer`]): the windows asked so far.
     fetching: Option<usize>,
+}
+
+impl CellSel {
+    /// Adds the cell `at`, or takes it out.
+    fn toggle(&mut self, at: (usize, usize)) {
+        if self.cells.remove(&at) {
+            return;
+        }
+        if self.cells.len() < MAX_CELLS {
+            self.cells.insert(at);
+        } else {
+            self.past = self.past.saturating_add(1);
+        }
+    }
 }
 
 /// Most windows of rows a copy reads ([`answer`]): past them, the cells left are left out.
@@ -124,14 +141,18 @@ fn start(app: &App, visual: &str, cell: (usize, usize), rows: usize) -> CellSel 
     s
 }
 
-/// The cells from `a` to `b` (a rectangle of rows and columns).
-fn range(a: (usize, usize), b: (usize, usize)) -> BTreeSet<(usize, usize)> {
+/// The cells from `a` to `b` (a rectangle of rows and columns), the first [`MAX_CELLS`] of them, and
+/// how many more there are.
+fn range(a: (usize, usize), b: (usize, usize)) -> (BTreeSet<(usize, usize)>, usize) {
     let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
     let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
-    (r0..=r1)
+    let of = |from: usize, to: usize| to.saturating_sub(from).saturating_add(1);
+    let cells: BTreeSet<_> = (r0..=r1)
         .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
         .take(MAX_CELLS)
-        .collect()
+        .collect();
+    let past = of(r0, r1).saturating_mul(of(c0, c1)).saturating_sub(cells.len());
+    (cells, past)
 }
 
 /// A click at screen point `pos`: a cell selects it (Ctrl: adds or removes it; Shift: the cells
@@ -149,15 +170,13 @@ pub fn click(app: &mut App, pos: Pos2, ctrl: bool, shift: bool) -> bool {
     match app.cells.as_mut().filter(|_| mine) {
         Some(s) if shift => {
             let from = s.anchor.unwrap_or(at);
-            s.cells = range(from, at);
+            (s.cells, s.past) = range(from, at);
             s.anchor = Some(from);
             s.cursor = Some(at);
             return true;
         }
         Some(s) if ctrl => {
-            if !s.cells.remove(&at) && s.cells.len() < MAX_CELLS {
-                s.cells.insert(at);
-            }
+            s.toggle(at);
             s.anchor = Some(at);
             s.cursor = None;
         }
@@ -219,7 +238,11 @@ pub fn frame(app: &mut App) {
         hits(app)
             .iter()
             .filter(|h| h.visual == s.visual)
-            .filter_map(|h| body_cell(h).map(|(r, c)| (r, c.col, c.text.clone(), c.head.clone(), c.rows)))
+            .filter_map(|h| {
+                let (r, c) = body_cell(h)?;
+                let text = bicraft_render::hits::whole_text(&c.text, c.value.as_deref());
+                Some((r, c.col, text.to_string(), c.head.clone(), c.rows))
+            })
             .take(MAX_TEXTS)
             .collect()
     };
@@ -263,7 +286,7 @@ fn take_grid(s: &mut CellSel, g: &bicraft_render::hits::GridRows) {
             .rows
             .get(r.saturating_sub(g.offset))
             .and_then(|row| row.iter().find(|(i, ..)| *i == c))
-            .map(|(_, t, _)| t.clone());
+            .map(|(_, t, v)| bicraft_render::hits::whole_text(t, v.as_deref()).to_string());
         if let Some(t) = text
             && s.texts.len() < MAX_TEXTS
         {
@@ -316,6 +339,7 @@ fn rows_of(app: &App, visual: &str, data: Value) -> Option<bicraft_render::hits:
         visuals: std::iter::once(visual.to_string()).collect(),
         windows: std::iter::once((visual.to_string(), std::sync::Arc::new(data))).collect(),
         key: 1,
+        ..Default::default()
     };
     let img = crate::pages::render_at(
         &l.snap,
@@ -370,16 +394,32 @@ pub fn answer(app: &mut App, step: Fetch, r: Result<Value, String>) {
     if let Some(s) = app.cells.as_mut() {
         s.fetching = None;
     }
-    let Some((t, missing)) = app.cells.as_ref().map(text) else {
+    let Some((t, missing, past)) = app.cells.as_ref().map(copied) else {
         return;
     };
     app.copy_out = Some(t);
-    app.status = copied_status(app.lang, missing);
+    app.status = copied_status(app.lang, missing, past);
 }
 
-/// The status bar's line once a selection is copied (`missing` cells left out).
-fn copied_status(l: crate::i18n::Lang, missing: usize) -> String {
-    if missing == 0 {
+/// The text of selection `s`, how many of its cells are left out ([`text`]), and how many of the range
+/// asked for it does not hold.
+fn copied(s: &CellSel) -> (String, usize, usize) {
+    let (t, missing) = text(s);
+    (t, missing, s.past)
+}
+
+/// The status bar's line once a selection is copied (`missing` cells left out, `past` cells of the
+/// range past the most a selection holds).
+fn copied_status(l: crate::i18n::Lang, missing: usize, past: usize) -> String {
+    if past > 0 {
+        let past = missing.saturating_add(past);
+        crate::tr!(
+            l,
+            "Copied the first cells only; cells left out: {past}. Export data gives every row.",
+            "Seules les premières cellules sont copiées ; cellules laissées de côté : {past}. Exporter les données donne toutes les lignes.",
+            past
+        )
+    } else if missing == 0 {
         l.t("Copied", "Copié").to_string()
     } else {
         crate::tr!(
@@ -393,9 +433,18 @@ fn copied_status(l: crate::i18n::Lang, missing: usize) -> String {
 
 /// The selection as tab-separated text: one line per row, one field per column (a cell left
 /// out of a Ctrl selection is an empty field), under the columns' headers when every row of its
-/// columns is selected; and the number of selected cells whose text was never drawn (left out).
+/// columns is selected; and the number of selected cells whose text was never drawn (left out). In a
+/// table, a text a spreadsheet would run as a formula gets a `'`; one cell alone is copied as it is.
 pub fn text(s: &CellSel) -> (String, usize) {
-    let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
+    let one = s.cells.len() == 1;
+    let clean = |t: &str| {
+        let t = if one {
+            t.into()
+        } else {
+            bicraft_locale::cellformat::unrun_shown(t)
+        };
+        t.replace(['\t', '\n', '\r'], " ")
+    };
     let rows: BTreeSet<usize> = s.cells.iter().map(|(r, _)| *r).collect();
     let cols: BTreeSet<usize> = s.cells.iter().map(|(_, c)| *c).collect();
     let whole = s.rows > 0
@@ -457,11 +506,11 @@ pub fn copy(app: &mut App, ctx: &egui::Context, visual: &str) -> bool {
             .to_string();
         return true;
     }
-    let Some((t, missing)) = of(app, visual).map(text) else {
+    let Some((t, missing, past)) = of(app, visual).map(copied) else {
         return false;
     };
     ctx.copy_text(t);
-    app.status = copied_status(app.lang, missing);
+    app.status = copied_status(app.lang, missing, past);
     true
 }
 
@@ -483,6 +532,12 @@ fn focused_hit<'a>(app: &'a App, visual: &str, at: usize) -> Option<&'a Hit> {
 fn focused_cell(app: &App, visual: &str, at: usize) -> Option<(usize, usize, usize)> {
     let (r, c) = body_cell(focused_hit(app, visual, at)?)?;
     Some((r, c.col, c.rows))
+}
+
+/// The header and the text of the cell of the focused data point `at` of a table or matrix.
+pub fn focused_text(app: &App, visual: &str, at: usize) -> Option<(String, String)> {
+    let cell = focused_hit(app, visual, at)?.cell.as_ref()?;
+    Some((cell.head.clone(), cell.text.clone()))
 }
 
 /// Where Shift+F10 opens the menu of the focused data point `at` of a table or matrix: its
@@ -557,7 +612,7 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     }
     if let Some(s) = app.cells.as_mut() {
         let anchor = s.anchor.unwrap_or((r, c));
-        s.cells = range(anchor, (nr, nc));
+        (s.cells, s.past) = range(anchor, (nr, nc));
         s.cursor = Some((nr, nc));
     }
     ui.ctx().request_repaint();
@@ -618,5 +673,74 @@ pub fn paint(app: &App, ui: &Ui, page: Rect, zoom: f32) {
         resp.widget_info(|| WidgetInfo::labeled(Role::Cell, true, text));
         ui.ctx()
             .accesskit_node_builder(id, |node| node.set_selected(true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_table_runs_nothing_in_a_spreadsheet() {
+        let mut s = CellSel {
+            cells: [(0, 0), (0, 1)].into(),
+            texts: [((0, 0), "=1+1".to_string()), ((0, 1), "-2.5 €".to_string())].into(),
+            rows: 9,
+            ..CellSel::default()
+        };
+        assert_eq!(text(&s).0, "'=1+1\t-2.5 €");
+        // one cell alone is its text
+        s.cells = [(0, 0)].into();
+        assert_eq!(text(&s).0, "=1+1");
+    }
+
+    #[test]
+    fn a_copy_of_more_cells_than_a_selection_holds_says_how_many_are_left_out() {
+        let all = 3 * (MAX_CELLS + 1);
+        let (cells, past) = range((MAX_CELLS, 2), (0, 0));
+        assert_eq!(cells.len() + past, all);
+        let l = crate::i18n::Lang::En;
+        let said = copied_status(l, 0, past);
+        assert!(said.contains(&past.to_string()), "{said}");
+        assert_ne!(copied_status(l, 0, range((0, 0), (5, 2)).1), said);
+    }
+
+    /// Ctrl+click after a range that a selection does not hold whole: the copy said nothing was left out.
+    #[test]
+    fn a_cell_added_to_a_range_cut_short_keeps_what_is_left_out() {
+        let (cells, past) = range((0, 0), (MAX_CELLS + 4, 0));
+        let mut s = CellSel {
+            cells,
+            past,
+            ..CellSel::default()
+        };
+        assert_eq!(copied(&s).2, 5);
+        s.toggle((0, 1));
+        assert_eq!(copied(&s).2, 6, "the cell added is not held");
+        s.toggle((3, 0));
+        s.toggle((3, 0));
+        assert_eq!((s.cells.len(), copied(&s).2), (MAX_CELLS, 6));
+    }
+
+    #[test]
+    fn a_long_text_is_copied_whole() {
+        let long = "word ".repeat(100);
+        let drawn: String = long.chars().take(bicraft_render::hits::CELL_CHARS).collect();
+        let mut s = CellSel {
+            cells: [(0, 0), (0, 1)].into(),
+            ..CellSel::default()
+        };
+        take_grid(
+            &mut s,
+            &bicraft_render::hits::GridRows {
+                total: 9,
+                rows: vec![vec![
+                    (0, drawn, Some(long.clone())),
+                    (1, "2.5".into(), Some("2.54".into())),
+                ]],
+                ..Default::default()
+            },
+        );
+        assert_eq!(text(&s).0, format!("{long}\t2.5"));
     }
 }

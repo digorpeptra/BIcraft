@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::nested::{Nested as N, Reader, read};
+use crate::nested::{Kind as Of, Nested as N, Reader, read};
 use crate::write_nested::{Field, Kind, Occurs, Pages, to_bytes};
 use crate::{Caps, Error, Value};
 
@@ -170,4 +170,57 @@ fn nested_reads_are_capped() {
     let file = to_bytes(&[deep], &[], Pages::default());
     let got = Reader::open(&file[..], &Caps::default(), &|_| true);
     assert!(matches!(got, Err(Error::Limit(_))));
+}
+
+/// The flat reader over the same file: its flat columns, those asked for, and the names of the others in
+/// schema order; the nested columns say what they are.
+#[test]
+fn flat_columns_are_read_beside_nested_ones() {
+    let file = to_bytes(&fields(), &rows(), Pages::default());
+    assert!(matches!(
+        crate::Reader::open(&file[..], &Caps::default()),
+        Err(Error::Unsupported(_))
+    ));
+    let mut reader = crate::Reader::open_some(&file[..], &Caps::default(), &|_| true).unwrap();
+    assert_eq!(reader.left(), ["add", "names"]);
+    assert_eq!(
+        reader.order(),
+        [Err("add".to_string()), Err("names".to_string()), Ok(0)]
+    );
+    let doc = reader.read_rows(None).unwrap();
+    let ints = [Value::Int(1), Value::Null, Value::Int(-3), Value::Int(4)];
+    assert_eq!((doc.columns.len(), &doc.columns[0].values[..]), (1, &ints[..]));
+    let mut none = crate::Reader::open_some(&file[..], &Caps::default(), &|_| false).unwrap();
+    assert_eq!(none.left(), ["add", "names", "n"]);
+    assert!(none.read_rows(None).unwrap().columns.is_empty());
+
+    let nested = Reader::open(&file[..], &Caps::default(), &|_| true).unwrap();
+    let kinds = |fields: &[crate::nested::Node]| -> Vec<Of> { fields.iter().map(|f| f.kind()).collect() };
+    let [add, names, n] = nested.fields() else {
+        panic!()
+    };
+    assert_eq!((add.kind(), names.kind()), (Of::Group, Of::List));
+    assert_eq!(n.kind(), Of::Value(crate::ColumnType::Int32));
+    let (text, int) = (
+        Of::Value(crate::ColumnType::Text),
+        Of::Value(crate::ColumnType::Int64),
+    );
+    assert_eq!(kinds(add.fields()), [text, Of::Map, int, Of::Group]);
+    assert!(names.fields()[0].is_repeated());
+}
+
+#[test]
+fn the_first_rows_of_a_group_are_read_without_the_others() {
+    let file = to_bytes(&fields(), &rows(), Pages::default());
+    let whole = Reader::open(&file[..], &Caps::default(), &|_| true)
+        .unwrap()
+        .read_group(0)
+        .unwrap();
+    // too few rows allowed for the group, enough for its first ones
+    let caps = Caps {
+        max_rows: 2,
+        ..Caps::default()
+    };
+    let mut reader = Reader::open(&file[..], &caps, &|_| true).unwrap();
+    assert_eq!(reader.read_first(0, 2).unwrap(), whole[..2]);
 }

@@ -1,6 +1,6 @@
 //! PBIR documents → `Report`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bicraft_report::{NamedDocument, Page, Position, Report, Resource, Visual};
 use serde_json::{Map, Value};
@@ -198,8 +198,11 @@ fn build(mut c: Collected) -> Result<Report, Error> {
     let visual_schema = schema_of("visual");
     let mut pages: Vec<Page> = Vec::new();
     let mut page_names = HashSet::new();
+    // where the folders of the pages and visuals go when the report is written (see `follow`)
+    let mut moved: HashMap<String, String> = HashMap::new();
     for (folder, doc) in std::mem::take(&mut c.pages) {
         let visuals = c.visuals.remove(&folder).unwrap_or_default();
+        let visual_folders: Vec<String> = visuals.keys().cloned().collect();
         let page = read_page(
             &folder,
             doc,
@@ -207,6 +210,17 @@ fn build(mut c: Collected) -> Result<Report, Error> {
             page_schema.as_deref(),
             visual_schema.as_deref(),
         )?;
+        for (vfolder, visual) in visual_folders.iter().zip(&page.visuals) {
+            if vfolder != &visual.name || folder != page.name {
+                moved.insert(
+                    format!("{folder}/visuals/{vfolder}"),
+                    format!("{}/visuals/{}", page.name, visual.name),
+                );
+            }
+        }
+        if folder != page.name {
+            moved.insert(folder.clone(), page.name.clone());
+        }
         if !page_names.insert(page.name.clone()) {
             return Err(invalid(
                 &format!("definition/pages/{folder}/page.json"),
@@ -253,7 +267,7 @@ fn build(mut c: Collected) -> Result<Report, Error> {
         }
         bookmarks.push(NamedDocument {
             name,
-            document: Value::Object(map),
+            document: std::sync::Arc::new(Value::Object(map)),
         });
     }
     let mut ordered = Vec::with_capacity(bookmarks.len());
@@ -265,9 +279,43 @@ fn build(mut c: Collected) -> Result<Report, Error> {
     ordered.extend(bookmarks);
     report.bookmarks = ordered;
 
+    if !moved.is_empty() {
+        let to: Vec<Option<String>> = c.resources.iter().map(|r| follow(&r.path, &moved)).collect();
+        // a file that stays keeps its path
+        let mut taken: HashSet<String> = c
+            .resources
+            .iter()
+            .zip(&to)
+            .filter(|(_, to)| to.is_none())
+            .map(|(r, _)| r.path.to_lowercase())
+            .collect();
+        for (r, to) in c.resources.iter_mut().zip(to) {
+            if let Some(to) = to
+                && taken.insert(to.to_lowercase())
+            {
+                r.path = to;
+            }
+        }
+    }
     c.resources.sort_by(|a, b| a.path.cmp(&b.path));
     report.resources = c.resources;
     Ok(report)
+}
+
+/// The path of a resource kept in the folder of a page or a visual, once that folder is named as the
+/// object is: a rename on a disk that ignores letter case leaves the old folder's name, and what is
+/// kept beside the object (its mobile layout) must not stay behind in it.
+fn follow(path: &str, moved: &HashMap<String, String>) -> Option<String> {
+    let rest = path.strip_prefix("definition/pages/")?;
+    let ends: Vec<usize> = rest.match_indices('/').map(|(i, _)| i).collect();
+    // `<page>/visuals/<visual>` first, then `<page>`
+    [ends.get(2), ends.first()]
+        .into_iter()
+        .flatten()
+        .find_map(|&end| {
+            let (folder, tail) = rest.split_at_checked(end)?;
+            Some(format!("definition/pages/{}{tail}", moved.get(folder)?))
+        })
 }
 
 /// Bookmark names in `bookmarks.json` order, group children flattened.

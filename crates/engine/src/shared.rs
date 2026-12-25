@@ -33,7 +33,7 @@ const SWAPS: &[&str] = &["cache_abf"];
 /// Read-only commands that always run exclusively, with why.
 const EXCLUSIVE_READS: &[(&str, &str)] = &[(
     "project.test",
-    "runs its gates as commands of its own (`Session::execute`: DAX assertions, validations), on \n     the open session or on a private one",
+    "runs its gates as commands of its own (`Session::execute`: DAX assertions, validations), on the open session or on a private one",
 )];
 
 /// Every read-only command's shared run (a test checks it matches [`Effect::ReadOnly`]).
@@ -70,6 +70,7 @@ static SHARED: &[Entry] = &[
         crate::cache_abf::storage_stats_shared,
         SWAPS,
     ),
+    ("model.data_state", crate::kept_data::model_data_state, &[]),
     ("dax.validate", crate::commands::dax_validate, &[]),
     ("m.validate", crate::mquery::m_validate, &[]),
     ("m.format", crate::mquery::m_format_shared, &[]),
@@ -85,6 +86,7 @@ static SHARED: &[Entry] = &[
         crate::query_expand::query_expand_columns,
         &[],
     ),
+    ("query.detect_types", crate::query_detect::query_detect_types, &[]),
     ("query.folding", crate::query_folding::query_folding, &[]),
     ("query.native", crate::query_folding::query_native, &[]),
     ("query.diagnose", crate::query_diagnose::query_diagnose, &[]),
@@ -109,6 +111,12 @@ static SHARED: &[Entry] = &[
     (
         "query.create_function",
         crate::query_steps::query_create_function,
+        &[],
+    ),
+    ("query.functions", crate::query_function::query_functions, &[]),
+    (
+        "query.column_from_examples",
+        crate::query_by_example::query_column_from_examples,
         &[],
     ),
     ("query.rename", crate::query_steps::query_rename, &[]),
@@ -159,6 +167,7 @@ static SHARED: &[Entry] = &[
     ("report.export_pdf", crate::export_pdf::report_export_pdf, &[]),
     ("visual.export_data", crate::export_data::visual_export_data, &[]),
     ("visual.props", crate::visual_props::visual_props, &[]),
+    ("shape_map.properties", crate::shape_maps::map_properties, &[]),
     ("visual.records", crate::see_records::visual_records, &[]),
     ("visual.rows", crate::visual_rows::visual_rows, &[]),
     ("visual.analyze", crate::visual_analyze::visual_analyze, &[]),
@@ -241,23 +250,29 @@ impl Session {
             ));
         }
         let (Some(cmd), Some(run)) = (find_command(id), shared_fn(id)) else {
-            return Err(format!("unknown command `{id}` (see `list_commands`)"));
+            return Err(crate::repair_hints::unknown_command(id));
         };
         let _cancel = crate::call_scope::cancel(cancel);
+        let _within = self.within_limits([id]);
         let result = match crate::sandbox::prepare(self.server.as_ref(), cmd, params) {
             Err(e) => Err(e),
             Ok(params) => {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, &params))) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::preview::ample(|| run(self, &params))
+                })) {
                     Ok(r) => r,
-                    Err(_) => Err(format!("internal error in `{id}`")),
+                    Err(_) => Err(crate::refusal::fault(id, "")),
                 }
             }
         };
+        let result =
+            crate::server_limits::in_time(id, params, result).map_err(|e| crate::refusal::said(id, e));
         self.record_shared(LastCommand {
             id: id.to_string(),
             ok: result.is_ok(),
             error: result.as_ref().err().cloned(),
             at_ms: crate::now_ms(),
+            dry: crate::is_dry(params),
         });
         result
     }

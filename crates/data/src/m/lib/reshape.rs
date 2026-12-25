@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::columns::{self, Groups, Matched, on_pool};
-use super::grouped::Agg;
+use super::columns::{self, Groups, Matched, Seed, by_blocks, on_pool};
+use super::grouped::{Agg, Aggregated, runs};
 use super::misc::Split;
 use super::table::TOO_MANY;
-use crate::m::cols::{Cell, Cells, Col, Joined, NONE, Rows, concat, gather, span, tag};
+use crate::m::cols::{Cell, Cells, Col, Joined, Lists, NONE, Rows, concat, gather, span, tag};
 use crate::m::eval::Interp;
 use crate::m::eval::blocks::{BLOCK, Stop, Worker};
 use crate::m::value::{Column, Func, Native, Places, Res, Table, Value, expr_err};
@@ -44,6 +44,8 @@ pub(super) fn combine(interp: &mut Interp, tables: &[Rc<Table>], made: &[Column]
         return Ok(None);
     }
     interp.tick(rows as u64)?;
+    interp.check_room(rows.saturating_mul(made.len()).saturating_mul(9))?;
+    tables.iter().for_each(|t| t.rows.read_whole());
     let of = |c: &Column| -> Vec<Option<_>> {
         let each = tables.iter().zip(&cols);
         each.map(|(t, cols)| cols.get(t.index(&c.name)?)?.cells())
@@ -84,6 +86,8 @@ pub(super) fn unpivot(interp: &mut Interp, t: &Table, keep: &[usize], pivot: &[u
         return Ok(None);
     }
     interp.tick((rows as u64).saturating_mul(pivot.len() as u64))?;
+    // the values of every column in one, then in the order of the rows, and the names
+    interp.check_room(from.len().saturating_mul(27))?;
     let mut names = String::new();
     let mut spans = Vec::with_capacity(pivot.len());
     for &p in pivot {
@@ -140,42 +144,68 @@ pub(super) fn pivot(
     let Some(groups) = columns::groups(interp, t, keep, false)? else {
         return Ok(None);
     };
+    // the column each row goes to
     let attr = attr.view();
-    let agg_of = Agg::of_list(agg);
-    let by = std::hash::RandomState::new();
+    let to = by_blocks(t.rows.len(), |r| match attr.cell(r) {
+        Some(Cell::Text(name)) => place.get(&*name).map_or(NONE, |&i| i as u32),
+        _ => NONE,
+    });
+    let split = |g: usize, hits: &mut Vec<Vec<u32>>| {
+        hits.iter_mut().for_each(Vec::clear);
+        for &r in groups.rows(g) {
+            if let Some(h) = to.get(r as usize).and_then(|&i| hits.get_mut(i as usize)) {
+                h.push(r);
+            }
+        }
+    };
+    let (agg_of, view, plain) = (Agg::of_list(agg), val.view(), agg.is_null());
+    let (by, stopped) = (Seed::new(), interp.stopped());
+    let (runs, width) = (runs(&groups, BLOCK), values.len());
+    let blocks: Vec<Vec<Aggregated>> = on_pool(runs.len(), |i| {
+        let mut hits: Vec<Vec<u32>> = vec![Vec::new(); width];
+        let mut out = Vec::new();
+        for g in runs.get(i).cloned().unwrap_or_default() {
+            if stopped() {
+                // the caller stops there too
+                break;
+            }
+            split(g, &mut hits);
+            out.extend(hits.iter().map(|hits| match (hits.as_slice(), agg_of) {
+                ([], _) if plain => Aggregated::null(),
+                ([r], _) if plain => Aggregated::row(*r),
+                (hits, Some(a)) => a.of_rows(view, hits, &by),
+                _ => Aggregated::left(),
+            }));
+        }
+        out
+    });
+    interp.check_stop()?;
     let mut out: Vec<Joined> = values
         .iter()
         .map(|_| Joined::with_capacity(groups.len()))
         .collect();
     let mut hits: Vec<Vec<u32>> = vec![Vec::new(); values.len()];
+    let mut made = blocks.into_iter().flatten();
     for g in 0..groups.len() {
-        let rows = groups.rows(g);
-        hits.iter_mut().for_each(Vec::clear);
-        for &r in rows {
-            if let Some(Cell::Text(name)) = attr.cell(r as usize)
-                && let Some(h) = place.get(&*name).and_then(|&i| hits.get_mut(i))
-            {
-                h.push(r);
+        // whether `hits` has the group's rows
+        let mut ready = false;
+        for (i, out) in out.iter_mut().enumerate() {
+            interp.tick(groups.rows(g).len() as u64)?;
+            if let Some((v, steps)) = made.next().and_then(|m| m.value(&val)) {
+                interp.tick(steps)?;
+                out.push(&v);
+                continue;
             }
-        }
-        for (hits, out) in hits.iter().zip(&mut out) {
-            interp.tick(rows.len() as u64)?;
-            let made = match (agg, hits.as_slice()) {
-                (Value::Null, []) => Value::Null,
-                (Value::Null, [r]) => val.value(*r as usize),
-                (Value::Null, _) => Value::store(expr_err(TOO_MANY))?,
-                _ => match agg_of.and_then(|a| a.of_values(&val, hits, &by)) {
-                    Some((v, steps)) => {
-                        interp.tick(steps)?;
-                        v
-                    }
-                    None => {
-                        let list = hits.iter().map(|&r| val.value(r as usize)).collect();
-                        Value::store(interp.call(agg, vec![Value::list(list)]))?
-                    }
-                },
-            };
-            out.push(&made);
+            if plain {
+                out.push(&Value::store(expr_err(TOO_MANY))?);
+                continue;
+            }
+            if !std::mem::replace(&mut ready, true) {
+                split(g, &mut hits);
+            }
+            let hits = hits.get(i).map(Vec::as_slice).unwrap_or_default();
+            let list = hits.iter().map(|&r| val.value(r as usize)).collect();
+            out.push(&Value::store(interp.call(agg, vec![Value::list(list)]))?);
         }
     }
     let kept: Vec<Rc<Col>> = keep.iter().filter_map(|&c| cols.get(c).cloned()).collect();
@@ -203,8 +233,8 @@ pub(super) struct Splits {
     pub most: usize,
 }
 
-/// The parts of column `c` by the splitter `f`.
-pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value) -> Res<Option<Splits>> {
+/// The parts of column `c` by the splitter `f`; `each`: called on the nulls too, not only on the texts.
+pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value, each: bool) -> Res<Option<Splits>> {
     let Value::Function(f) = f else { return Ok(None) };
     let Func::Native(n) = &**f else { return Ok(None) };
     let Some(by) = Split::of(n) else { return Ok(None) };
@@ -246,8 +276,11 @@ pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value) -> Res<
     };
     let null: Vec<bool> = (0..rows).map(|r| view.tag(r) == tag::NULL).collect();
     // the row; and for a text the call of the splitter and its parts
-    let texts = null.iter().filter(|n| !**n).count();
+    let texts = null.iter().filter(|n| each || !**n).count();
     let parts = blocks.iter().fold(0usize, |n, b| n.saturating_add(b.spans.len()));
+    if parts >= NONE as usize {
+        return Ok(None);
+    }
     let read = blocks.iter().fold(0u64, |n, b| n.saturating_add(b.steps));
     interp.tick(
         (rows as u64)
@@ -268,6 +301,36 @@ pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value) -> Res<
 }
 
 impl Splits {
+    /// The parts of each row as a list; a splitter gives the null alone of a null.
+    pub fn lists(self) -> Lists {
+        let parts = self.blocks.iter().map(|b| b.spans.len()).sum::<usize>();
+        let (mut items, mut starts) = (
+            Joined::with_capacity(parts.saturating_add(1)),
+            Vec::with_capacity(self.null.len().saturating_add(2)),
+        );
+        starts.push(0u32);
+        for b in self.blocks {
+            let from = starts.last().copied().unwrap_or(0);
+            starts.extend(b.ends.iter().map(|&e| from.saturating_add(e as u32)));
+            items.append_texts(b.text, b.spans);
+        }
+        // the nulls share one list, after the others
+        let shared = self.null.len() as u32;
+        if self.null.contains(&true) {
+            items.push(&Value::Null);
+            starts.push(starts.last().copied().unwrap_or(0).saturating_add(1));
+        }
+        let list = (0u32..)
+            .zip(self.null)
+            .map(|(l, null)| if null { shared } else { l })
+            .collect();
+        Lists {
+            items: Rc::new(items.finish()),
+            starts: Rc::new(starts),
+            list,
+        }
+    }
+
     /// The first `width` parts of each row, a column each; `default` for those a row has not.
     pub fn columns(&self, width: usize, default: &Value) -> Vec<Rc<Col>> {
         let part = |b: &Parts, row: usize, i: usize| {
@@ -431,15 +494,14 @@ pub(super) fn join(
         _ => {
             for (i, &g) in (0u32..).zip(&group) {
                 let hits = hits(g);
+                // before they are made: two tables of one key each make the product of their rows
+                interp.check_rows(l.len().saturating_add(hits.len()))?;
                 if hits.is_empty() && matches!(kind, 1 | 3) {
                     l.push(i);
                     r.push(NONE);
                 }
                 l.extend(std::iter::repeat_n(i, hits.len()));
                 r.extend_from_slice(hits);
-                if fits(interp, l.len()).is_none() {
-                    return Ok(None);
-                }
             }
         }
     }

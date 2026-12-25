@@ -128,15 +128,24 @@ the Gantt chart's time line is moved by its x in the app. Their title and frame 
 aligns its paragraphs from the right. An icon of a conditional format moves with its cell but is not
 reflected (an arrow up to the right stays so).
 
+**The legend of a map is turned** (2026-12-24), its places are not.
+
+**The plain HTML page** (`bicraft-cli view`, `page.html`; 2026-12-24) draws with its own code, from left to right, so it
+takes a turned visual from the renderer: the page drawn by the server (`api/drawn/<page>`), of which each visual's
+box shows its part with its own regions ([view-snapshot.md](view-snapshot.md#visuals-read-from-right-to-left-2026-12-24)).
+The box keeps its buttons (drill, More options), focus and scroll bars, and a slicer opens its list, range, period or
+search. Where the server draws no page, the visuals stay from left to right and the page says so.
+
+**An exported sheet** (`visual.export_data` to XLSX; 2026-12-24) of a turned visual has its first column at the right
+(`rightToLeft` of its view); the cells are the same.
+
 **The visuals keep their place on the page.** The author placed them; the direction does not move them.
 
 ## What is left in stage 1
 
-- The Gantt chart's body, and the legends of maps.
-- `bicraft-cli view`'s plain HTML page (`page.html`), which draws with its own code, from left to right;
-  the pages it has drawn by the server (high contrast, report-page tooltips) are turned, scroll bars included.
-  The browser app, the embedded reports, the images and the PDF use the renderer and are turned.
-- Slicer lists that open over the page, drawn by the app's own controls.
+- The Gantt chart's body.
+- The app's boxes for a range and a period that open over the page. A dropdown slicer's list has its boxes at the right
+  since 2026-12-24 (`crates/ui/src/slicer_dropdown.rs`), a label cut at the width of the search box.
 
 ## Stage 2: the file turned for Desktop
 

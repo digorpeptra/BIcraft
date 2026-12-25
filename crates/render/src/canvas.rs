@@ -13,6 +13,7 @@ use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, StrokeDash, Transform,
 };
 
+use crate::bidi;
 use crate::fonts::{Font, FontBook, VecGlyph};
 use crate::inks;
 
@@ -21,6 +22,42 @@ thread_local! {
     static VECTOR: Cell<usize> = const { Cell::new(0) };
     /// Canvases on this thread paint with the high-contrast palette ([`ContrastScope`]).
     static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
+    /// Canvases created on this thread that record do not paint ([`RecordOnly`]).
+    static RECORD_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// A canvas that did not paint was to be placed as an image ([`RecordOnly::missed`]).
+    static MISSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While this lives (on this thread), the canvases that record ([`VectorScope`]) paint no pixels,
+/// for a drawing nobody reads the pixels of (a PDF page). When one of them recorded too much and
+/// is to be placed as an image, [`RecordOnly::missed`] says so: the page is then drawn again,
+/// painted.
+pub(crate) struct RecordOnly {
+    was: (bool, bool),
+}
+
+impl RecordOnly {
+    pub(crate) fn new() -> RecordOnly {
+        RecordOnly {
+            was: (
+                RECORD_ONLY.with(|r| r.replace(true)),
+                MISSED.with(|m| m.replace(false)),
+            ),
+        }
+    }
+
+    /// Whether pixels that were not painted were asked for since this was made.
+    pub(crate) fn missed(&self) -> bool {
+        MISSED.with(Cell::get)
+    }
+}
+
+impl Drop for RecordOnly {
+    fn drop(&mut self) {
+        let (on, missed) = self.was;
+        RECORD_ONLY.with(|r| r.set(on));
+        MISSED.with(|m| m.set(missed));
+    }
 }
 
 /// While this lives (on this thread), every colour a canvas paints goes through
@@ -149,28 +186,60 @@ pub(crate) enum Op {
     Begin(Part),
     /// The end of the part opened by the last [`Op::Begin`].
     End,
+    /// A paragraph of the open part that is read, not seen, and the language it is written in when
+    /// it is not the document's. Draws nothing.
+    Say(String, Option<&'static str>),
+    /// A chart's values as a table that is read, not seen. Draws nothing.
+    Values(Box<crate::told::Values>),
 }
 
 /// A part of the page for the PDF's structure tree ([`Op::Begin`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Part {
-    /// A visual: its title, its alternative text (which stands for all its content), the label
-    /// of its graphics when it has no alternative text (its title, for a chart), and its place
-    /// in the reading order (smaller first).
+    /// A visual: its title, its alternative text (which stands for all its content but its
+    /// header), the label of its graphics when it has no alternative text (its title, for a
+    /// chart), the language of either when it is not the document's, and its place in the reading
+    /// order (smaller first).
     Visual {
         title: String,
         alt: Option<String>,
         label: Option<String>,
+        lang: Option<&'static str>,
         order: (f32, f32, f32),
     },
-    /// A table of rows and cells.
-    Table,
+    /// The title drawn over the open visual (a heading), or its subtitle: read before the rest,
+    /// beside its alternative text.
+    Header { title: bool },
+    /// A table of rows and cells, and which of its rows these are when it has more.
+    Table(Option<String>),
     /// A row of the open table.
     Row,
     /// A header cell of the open row.
     HeadCell(CellTag),
     /// A data cell of the open row.
     Cell(CellTag),
+    /// A link: where it goes, and the rectangle a click takes on the canvas that records it.
+    Link { to: LinkTo, rect: (f32, f32, f32, f32) },
+}
+
+/// Where a link of a PDF goes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LinkTo {
+    Url(String),
+    /// A page of the report, by name.
+    Page(String),
+}
+
+impl LinkTo {
+    /// The web address `url`, when it is one a reader may follow from a file.
+    pub(crate) fn web(url: &str) -> Option<LinkTo> {
+        let l = url.trim().to_ascii_lowercase();
+        let known = ["http://", "https://", "mailto:"]
+            .iter()
+            .any(|s| l.starts_with(s));
+        (known && url.len() <= 2048 && !url.chars().any(char::is_control))
+            .then(|| LinkTo::Url(url.trim().to_string()))
+    }
 }
 
 /// How a table cell relates to the table's headers (ISO 32000-1 §14.8.5.7, the `Table`
@@ -186,6 +255,8 @@ pub(crate) struct CellTag {
     pub key: Option<usize>,
     /// The keys of the header cells that head it.
     pub headers: Vec<usize>,
+    /// What it holds, when it is drawn without its text (a data bar or an icon alone).
+    pub said: Option<String>,
 }
 
 /// What a composited canvas holds: its operations, or its raster when they are not available.
@@ -208,6 +279,8 @@ pub(crate) struct TextOp {
     pub alpha: f32,
     pub glyphs: Vec<VecGlyph>,
     pub text: String,
+    /// The whole text, when what is drawn was cut to fit.
+    pub whole: Option<String>,
     /// The run's advance (pixels).
     pub width: f32,
 }
@@ -294,7 +367,7 @@ impl Rgb {
         let (max, min) = (r.max(g).max(b), r.min(g).min(b));
         let chroma = max - min;
         let light = (max + min) / 2.0;
-        if chroma < 0.2 || light > 0.9 || light < 0.1 {
+        if chroma < 0.2 || !(0.1..=0.9).contains(&light) {
             return if self.lum() > 0.4 {
                 Rgb(0, 0, 0)
             } else {
@@ -377,6 +450,8 @@ pub struct Text<'a> {
     pub rotate: f32,
     pub underline: bool,
     pub text: &'a str,
+    /// The text before it was cut to fit ([`Text::cut_from`]).
+    pub whole: Option<&'a str>,
 }
 
 impl<'a> Text<'a> {
@@ -390,7 +465,13 @@ impl<'a> Text<'a> {
             rotate: 0.0,
             underline: false,
             text,
+            whole: None,
         }
+    }
+    /// What is drawn was cut from `whole` to fit: a PDF says it whole.
+    pub fn cut_from(mut self, whole: &'a str) -> Self {
+        self.whole = (whole != self.text).then_some(whole);
+        self
     }
     pub fn anchor(mut self, a: Anchor) -> Self {
         self.anchor = a;
@@ -449,6 +530,9 @@ struct Place {
 /// A drawing surface in logical (report) pixels.
 pub struct Canvas {
     pub pm: Pixmap,
+    /// Whether drawing changes `pm`: not on a canvas that only records ([`RecordOnly`]), whose
+    /// pixels stay transparent.
+    painted: bool,
     pub scale: f32,
     /// Logical size.
     pub w: f32,
@@ -471,7 +555,7 @@ pub struct Canvas {
     /// Upright text gets subpixel (LCD) antialiasing where it lands on opaque pixels
     /// ([`Canvas::set_lcd_text`]).
     lcd: bool,
-    /// With `lcd`, a layer's knowledge of what it will be composited over: per device pixel of
+    /// With `lcd` or in high contrast, a layer's knowledge of what it will be composited over: per device pixel of
     /// this canvas, the opaque colour beneath it (alpha 255), or nothing known (alpha 0).
     backdrop: Option<Pixmap>,
     /// The LCD filter (tests compare it with others).
@@ -520,6 +604,7 @@ impl Canvas {
         let pm = Pixmap::new(pw as u32, ph as u32)?;
         Some(Canvas {
             pm,
+            painted: VECTOR.with(Cell::get) == 0 || !RECORD_ONLY.with(Cell::get),
             scale,
             w: finite(w).max(0.0),
             h: finite(h).max(0.0),
@@ -612,16 +697,16 @@ impl Canvas {
 
     /// A transparent canvas of `w`×`h` logical pixels that will be composited at (`x`, `y`) on
     /// this one ([`Canvas::draw`] with opacity 1): [`Canvas::new`] at this scale, and with
-    /// subpixel text on, it keeps a copy of the opaque pixels it will be drawn over, so that
-    /// its text is antialiased against them (this canvas must not change under it before the
-    /// layer is drawn).
+    /// subpixel text or high contrast on, it keeps a copy of the opaque pixels it will be drawn
+    /// over, so that its text is antialiased against them and takes the ink that reads on them
+    /// (this canvas must not change under it before the layer is drawn).
     pub fn layer(&self, x: f32, y: f32, w: f32, h: f32) -> Option<Canvas> {
         let mut c = Canvas::new(w, h, self.scale)?;
         c.set_mirrored(self.place.flip);
-        if !self.lcd {
+        if !self.lcd && !high_contrast_on() {
             return Some(c);
         }
-        c.lcd = true;
+        c.lcd = self.lcd;
         c.lcd_taps = self.lcd_taps;
         let (cw, ch) = (c.pm.width(), c.pm.height());
         if u64::from(cw) * u64::from(ch) > LCD_MAX_BACKDROP {
@@ -712,11 +797,13 @@ impl Canvas {
                     title,
                     alt,
                     label,
+                    lang,
                     order,
                 } => Part::Visual {
                     title: cap(title, 500),
                     alt: alt.map(|a| cap(a, 2000)),
                     label: label.map(|a| cap(a, 2000)),
+                    lang,
                     order,
                 },
                 p => p,
@@ -729,6 +816,42 @@ impl Canvas {
     pub(crate) fn end_part(&self) {
         if self.recording() {
             self.push(Op::End, 0);
+        }
+    }
+
+    /// Records a paragraph that is read, not seen ([`Op::Say`]).
+    pub(crate) fn say(&self, text: &str, lang: Option<&'static str>) {
+        if self.recording() && !text.trim().is_empty() {
+            self.push(Op::Say(text.chars().take(2000).collect(), lang), 0);
+        }
+    }
+
+    /// Records a chart's values as a table that is read, not seen ([`Op::Values`]).
+    pub(crate) fn values(&self, values: crate::told::Values) {
+        self.push(Op::Values(Box::new(values)), 0);
+    }
+
+    /// Runs `draw`; in a PDF, what it draws is a link to `to` that a click in the rectangle (`x`,
+    /// `y`, `w`, `h`) follows.
+    pub(crate) fn link(
+        &mut self,
+        to: Option<LinkTo>,
+        (x, y, w, h): (f32, f32, f32, f32),
+        draw: impl FnOnce(&mut Canvas),
+    ) {
+        let to = to.filter(|_| self.recording());
+        let linked = to.is_some();
+        if let Some(to) = to {
+            let Place { flip, dx } = self.place;
+            let x = if flip { dx - x - w } else { x + dx };
+            self.begin_part(Part::Link {
+                to,
+                rect: (finite(x), finite(y), finite(w), finite(h)),
+            });
+        }
+        draw(self);
+        if linked {
+            self.end_part();
         }
     }
 
@@ -750,6 +873,9 @@ impl Canvas {
     pub(crate) fn take_ops(&self) -> Option<(LayerBody, usize)> {
         let r = self.rec.borrow_mut().take()?;
         Some(if r.overflow {
+            if !self.painted {
+                MISSED.with(|m| m.set(true));
+            }
             (LayerBody::Raster(Arc::new(self.pm.clone())), 1)
         } else {
             (LayerBody::Vector(r.ops), r.count.max(1))
@@ -789,6 +915,9 @@ impl Canvas {
         {
             self.push_fill(&p, Transform::identity(), c, alpha);
         }
+        if !self.painted {
+            return;
+        }
         let r = alpha.clamp(0.0, 1.0);
         let c = c.shown();
         self.pm.fill(tiny_skia::Color::from_rgba8(
@@ -810,7 +939,9 @@ impl Canvas {
             if self.recording() {
                 self.push_fill(&PathBuilder::from_rect(r), Transform::identity(), c, alpha);
             }
-            self.pm.fill_rect(r, &c.paint(alpha), self.tf(), None);
+            if self.painted {
+                self.pm.fill_rect(r, &c.paint(alpha), self.tf(), None);
+            }
         }
     }
 
@@ -859,7 +990,9 @@ impl Canvas {
             st.dash = StrokeDash::new(vec![on.max(0.1), off.max(0.1)], 0.0);
         }
         self.push_stroke(path, Transform::identity(), c, alpha, st.width, dash, round);
-        self.pm.stroke_path(path, &c.paint(alpha), &st, self.tf(), None);
+        if self.painted {
+            self.pm.stroke_path(path, &c.paint(alpha), &st, self.tf(), None);
+        }
     }
 
     fn push_stroke(
@@ -935,8 +1068,10 @@ impl Canvas {
     /// Fills `p` in one colour, whatever it stands for.
     pub(crate) fn fill_plain(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32) {
         self.push_fill(p, Transform::identity(), c, alpha);
-        self.pm
-            .fill_path(p, &c.paint(alpha), FillRule::Winding, self.tf(), None);
+        if self.painted {
+            self.pm
+                .fill_path(p, &c.paint(alpha), FillRule::Winding, self.tf(), None);
+        }
     }
 
     /// Fills `p` with a vertical gradient from `top` (at `y0`) to `bottom` (at `y1`); in high
@@ -973,6 +1108,9 @@ impl Canvas {
                 1,
             );
         }
+        if !self.painted {
+            return;
+        }
         let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         let stop = |c: Rgb, at: f32| {
             tiny_skia::GradientStop::new(at, tiny_skia::Color::from_rgba8(c.0, c.1, c.2, a))
@@ -1002,13 +1140,15 @@ impl Canvas {
 
     pub fn fill_path_tf(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32, t: Transform) {
         self.push_fill(p, t, c, alpha);
-        self.pm.fill_path(
-            p,
-            &c.paint(alpha),
-            FillRule::Winding,
-            self.tf().pre_concat(t),
-            None,
-        );
+        if self.painted {
+            self.pm.fill_path(
+                p,
+                &c.paint(alpha),
+                FillRule::Winding,
+                self.tf().pre_concat(t),
+                None,
+            );
+        }
     }
 
     /// Strokes `p`; in high contrast a series' line with its own dash ([`crate::inks`]).
@@ -1054,8 +1194,10 @@ impl Canvas {
             ..Stroke::default()
         };
         self.push_stroke(p, t, c, 1.0, st.width, None, true);
-        self.pm
-            .stroke_path(p, &c.paint(1.0), &st, self.tf().pre_concat(t), None);
+        if self.painted {
+            self.pm
+                .stroke_path(p, &c.paint(1.0), &st, self.tf().pre_concat(t), None);
+        }
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, fill: Option<(Rgb, f32)>, stroke: Option<(Rgb, f32)>) {
@@ -1082,7 +1224,9 @@ impl Canvas {
         }
         let Place { flip, dx } = self.place;
         if flip {
+            let text = bidi::in_turned(t.text);
             let mirrored = Text {
+                text: &text,
                 anchor: match t.anchor {
                     Anchor::Start => Anchor::End,
                     Anchor::Middle => Anchor::Middle,
@@ -1091,7 +1235,13 @@ impl Canvas {
                 rotate: -t.rotate,
                 ..t.clone()
             };
-            return self.placed(|cv| cv.text(fonts, &mirrored, dx - finite(x), y));
+            let before = self.texts.len();
+            let width = self.placed(|cv| cv.text(fonts, &mirrored, dx - finite(x), y));
+            // what is listed is the text itself, without the mark
+            if let Some(run) = self.texts.get_mut(before) {
+                run.text = t.text.to_string();
+            }
+            return width;
         }
         if dx != 0.0 {
             return self.placed(|cv| cv.text(fonts, t, finite(x) + dx, y));
@@ -1149,6 +1299,7 @@ impl Canvas {
                     alpha: t.alpha.clamp(0.0, 1.0),
                     glyphs: vg,
                     text: t.text.to_string(),
+                    whole: t.whole.map(|w| w.chars().take(2000).collect()),
                     width,
                 }),
                 n,
@@ -1163,6 +1314,10 @@ impl Canvas {
             {
                 self.push_fill_shown(&PathBuilder::from_rect(r), lbase, color, t.alpha);
             }
+        }
+        if !self.painted {
+            self.record_text(t, color, x, y, dx, dy, width, asc, desc);
+            return width;
         }
         let placed: Vec<(&tiny_skia::Path, Transform)> = glyphs
             .iter()
@@ -1528,8 +1683,10 @@ impl Canvas {
             opacity: opacity.clamp(0.0, 1.0),
             ..PixmapPaint::default()
         };
-        self.pm
-            .draw_pixmap(px, py, other.pm.as_ref(), &paint, Transform::identity(), None);
+        if self.painted {
+            self.pm
+                .draw_pixmap(px, py, other.pm.as_ref(), &paint, Transform::identity(), None);
+        }
         // the composited canvas's text, where it is visible (centre inside that canvas)
         if opacity > 0.0 {
             let (ox, oy) = (px as f32 / self.scale.max(1e-6), py as f32 / self.scale.max(1e-6));
@@ -1601,6 +1758,9 @@ impl Canvas {
                 },
                 1,
             );
+        }
+        if !self.painted {
+            return;
         }
         let paint = PixmapPaint {
             opacity: opacity.clamp(0.0, 1.0),
@@ -1967,6 +2127,42 @@ mod tests {
         };
         let shown = path.clone().transform(*tf).expect("a rectangle").bounds();
         assert_eq!(x + shown.left(), 75.0);
+    }
+
+    /// An amount without letters takes the direction of the canvas: its currency sign is at the left
+    /// of a mirrored one. What is recorded of it is the text itself.
+    #[test]
+    fn an_amount_on_a_mirrored_canvas_is_read_from_the_right() {
+        let _recording = VectorScope::new();
+        let fonts = FontBook::bundled_only();
+        // the glyphs from left to right
+        let drawn = |mirrored: bool| -> Vec<u16> {
+            let mut cv = Canvas::new(120.0, 40.0, 1.0).expect("canvas");
+            cv.set_mirrored(mirrored);
+            let t = Text::new("12.50 $", Font::new("Segoe UI", 12.0), Rgb(0, 0, 0));
+            cv.text(&fonts, &t, 4.0, 20.0);
+            assert_eq!(cv.texts[0].text, "12.50 $");
+            let Some((LayerBody::Vector(mut ops), _)) = cv.take_ops() else {
+                panic!("nothing recorded");
+            };
+            let Some(Op::Text(op)) = ops.pop() else {
+                panic!("no text");
+            };
+            let mut glyphs = op.glyphs;
+            glyphs.sort_by(|a, b| a.x.total_cmp(&b.x));
+            glyphs.iter().map(|g| g.gid).collect()
+        };
+        let (ltr, rtl) = (drawn(false), drawn(true));
+        assert_eq!(
+            ltr.first(),
+            rtl.get(2),
+            "the digits keep their order: {ltr:?} {rtl:?}"
+        );
+        assert_eq!(
+            ltr.last(),
+            rtl.first(),
+            "the sign is at the left: {ltr:?} {rtl:?}"
+        );
     }
 
     #[test]

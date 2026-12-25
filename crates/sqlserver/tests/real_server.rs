@@ -10,6 +10,9 @@ use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, Error, SourceOptions, TableData};
 use bicraft_sqlserver::{Credential, Password, Settings, SqlServerConnector};
 
+#[path = "../../../testsupport/folding.rs"]
+mod folding;
+
 struct Real {
     server: String,
     options: SourceOptions,
@@ -217,4 +220,23 @@ fn time_outs_and_refusals() {
     let srv = real(Some(wrong)).unwrap();
     let e = srv.sql("SELECT 1 AS a").unwrap_err().to_string();
     assert!(e.contains("Microsoft SQL: ") && !e.contains(wrong), "{e}");
+}
+
+/// G482: random queries over difficult tables give, folded, what they give over the rows imported.
+/// The tables `dbo.bicraft_fold_a`, `_b` and `_c` are made in `tempdb` and dropped.
+#[test]
+fn folded_queries_are_those_of_the_rows_imported() {
+    let Some(srv) = real(None) else { return };
+    folding::check(&folding::Server {
+        dialect: folding::Dialect::SqlServer,
+        options: srv.options.clone(),
+        source: format!("Sql.Database(\"{}\", \"tempdb\")", srv.server),
+        table: &|t| format!("Source{{[Schema=\"dbo\",Item=\"{t}\"]}}[Data]"),
+        name: &|t| format!("dbo.{t}"),
+        run: &|statement| {
+            if let Err(e) = srv.sql(&format!("SET NOCOUNT ON; {statement}; SELECT 1 AS ok")) {
+                panic!("{statement}: {e}");
+            }
+        },
+    });
 }

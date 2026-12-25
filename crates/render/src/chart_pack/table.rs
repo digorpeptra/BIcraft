@@ -132,11 +132,12 @@ pub(crate) fn scroll_regions(cv: &mut Canvas, ctx: &Ctx<'_>, out: &Out, all: usi
     }
 }
 
-/// A text's settings in the flat options `<prefix>Family`, `<prefix>Size` and `<prefix>Color`,
-/// `size` and `ink` by default.
+/// A text's settings in the flat options `<prefix>Family`, `<prefix>Size`, `<prefix>Color`,
+/// `<prefix>Bold`, `<prefix>Italic` and `<prefix>Underline`, `size` and `ink` by default.
 pub(crate) fn opts_of(o: &Value, prefix: &str, size: f64, ink: &str) -> TextOpts {
     let at = |k: &str| o.get(format!("{prefix}{k}")).cloned().unwrap_or(Value::Null);
-    let t = json!({"t": {"family": at("Family"), "size": at("Size"), "color": at("Color")}});
+    let t = json!({"t": {"family": at("Family"), "size": at("Size"), "color": at("Color"),
+                          "bold": at("Bold"), "italic": at("Italic"), "underline": at("Underline")}});
     crate::spec::text_opts(&t, "t", size, ink)
 }
 

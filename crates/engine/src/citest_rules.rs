@@ -10,12 +10,14 @@ use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report, Visual};
 use serde_json::{Value, json};
 
-use crate::citest::{Case, Finding, Level, Status, Target, TestSource, elapsed};
+use crate::citest::{Case, Finding, Level, Status, Target, TestSource};
 use crate::citest_spec::{
     BpaSpec, ModelRule, ModelRuleKind, ModelSpec, Property, ReportRule, ReportRuleKind, ReportSpec, Scope,
     UsageSpec, Where,
 };
 use crate::contrast::Limits;
+use crate::pbix_struct::millis_since;
+use crate::rich::lit_text;
 use crate::{Session, citest_layout};
 
 /// Deepest JSON walked looking for hard-coded colors.
@@ -109,7 +111,7 @@ pub(crate) fn model_cases(
             )
             .at(r.severity)
             .conclude(findings, what);
-            c.elapsed_ms = elapsed(started);
+            c.elapsed_ms = millis_since(started);
             out.push(c);
         }
     }
@@ -201,7 +203,7 @@ fn validate_cases(s: &Session) -> Vec<Case> {
             )
         })
         .collect();
-    let ms = elapsed(started);
+    let ms = millis_since(started);
     let mut out = vec![
         conclude_mixed(
             Case::new("model", "validate-dax", "DAX expressions are valid", "validate"),
@@ -316,13 +318,15 @@ fn bpa_cases(s: &mut Session, b: &BpaSpec, tests: &TestSource) -> Result<Vec<Cas
         "default_rules": b.default_rules,
         "rules": rules,
         "severity_min": b.min_severity,
+        // a case for each rule, those without findings too
+        "all_rules": true,
     });
     let a = match crate::analyze::model_analyze(s, &params) {
         Ok(a) => a,
         // an unreadable or invalid rule file is a configuration error
         Err(e) => return Err(format!("model.bpa: {e}")),
     };
-    let ms = elapsed(started);
+    let ms = millis_since(started);
     let mut out = Vec::new();
     let invalid: Vec<Finding> = a["invalid_rules"]
         .as_array()
@@ -701,7 +705,7 @@ struct Issue {
 }
 
 fn validation_issues(s: &Session) -> Result<Vec<Issue>, String> {
-    let v = crate::report::report_checked(s)?;
+    let v = crate::report::report_checked(s, false)?;
     let mut out = Vec::new();
     for i in v["schema_issues"].as_array().into_iter().flatten() {
         let path = i["path"].as_str().unwrap_or_default().to_string();
@@ -810,7 +814,7 @@ pub(crate) fn report_cases(s: &Session, spec: &ReportSpec) -> Vec<Case> {
     } else {
         None
     };
-    let ms = elapsed(started);
+    let ms = millis_since(started);
     let from_issues = |case: Case, cats: &[&'static str], pages: &[String], level: Option<Level>| -> Case {
         match &issues {
             Some(Ok(list)) => {
@@ -859,13 +863,13 @@ pub(crate) fn report_cases(s: &Session, spec: &ReportSpec) -> Vec<Case> {
             ReportRuleKind::Contrast { limits, theme } => {
                 let t = Instant::now();
                 let mut c = contrast_case(s, r, rule, case, limits, *theme);
-                c.elapsed_ms = elapsed(t);
+                c.elapsed_ms = millis_since(t);
                 c
             }
             _ => {
                 let t = Instant::now();
                 let mut c = case.conclude(report_rule(r, rule), "report problems");
-                c.elapsed_ms = elapsed(t);
+                c.elapsed_ms = millis_since(t);
                 c
             }
         };
@@ -955,15 +959,6 @@ fn is_tooltip(p: &Page) -> bool {
     p.extra.get("type").and_then(Value::as_str) == Some("Tooltip")
 }
 
-fn literal(prop: Option<&Value>) -> Option<String> {
-    let s = prop?.get("expr")?.get("Literal")?.get("Value")?.as_str()?;
-    Some(
-        s.strip_prefix('\'')
-            .and_then(|x| x.strip_suffix('\''))
-            .map_or_else(|| s.to_string(), |x| x.replace("''", "'")),
-    )
-}
-
 /// A visual's alt text (`general.altText`, a literal), when set and not blank.
 pub(crate) fn alt_text(v: &Visual) -> Option<String> {
     for key in ["visualContainerObjects", "vcObjects", "objects"] {
@@ -976,7 +971,7 @@ pub(crate) fn alt_text(v: &Visual) -> Option<String> {
             continue;
         };
         for e in list {
-            if let Some(t) = literal(e.get("properties").and_then(|p| p.get("altText")))
+            if let Some(t) = lit_text(e.get("properties").and_then(|p| p.get("altText")))
                 && !t.trim().is_empty()
             {
                 return Some(t);
@@ -994,7 +989,7 @@ fn hardcoded_colors(v: &Value, depth: usize, out: &mut Vec<String>) {
     match v {
         Value::Object(o) => {
             if let Some(c) = o.get("solid").and_then(|s| s.get("color"))
-                && let Some(text) = literal(Some(c))
+                && let Some(text) = lit_text(Some(c))
                 && !out.contains(&text)
             {
                 out.push(text);
@@ -1010,15 +1005,6 @@ fn hardcoded_colors(v: &Value, depth: usize, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-fn theme_name<'a>(r: &'a Report, key: &str) -> Option<&'a str> {
-    r.theme_collection
-        .as_ref()?
-        .get(key)?
-        .get("name")?
-        .as_str()
-        .filter(|n| !n.is_empty())
 }
 
 fn report_rule(r: &Report, rule: &ReportRule) -> Vec<Finding> {
@@ -1135,7 +1121,7 @@ fn report_rule(r: &Report, rule: &ReportRule) -> Vec<Finding> {
         } => {
             let file = Target::ReportFile("definition/report.json".into());
             if let Some(want) = custom {
-                match (theme_name(r, "customTheme"), want) {
+                match (crate::theme::theme_ref(r, "customTheme"), want) {
                     (None, _) => out.push(Finding::new(sev, "the report has no custom theme", file.clone())),
                     (Some(got), Some(w)) if !got.eq_ignore_ascii_case(w) && !glob(w, got) => {
                         out.push(Finding::new(
@@ -1148,7 +1134,7 @@ fn report_rule(r: &Report, rule: &ReportRule) -> Vec<Finding> {
                 }
             }
             if let Some(w) = base {
-                match theme_name(r, "baseTheme") {
+                match crate::theme::theme_ref(r, "baseTheme") {
                     Some(got) if got.eq_ignore_ascii_case(w) || glob(w, got) => {}
                     got => out.push(Finding::new(
                         sev,
@@ -1252,7 +1238,7 @@ pub(crate) fn usage_cases(s: &mut Session, spec: &UsageSpec) -> (Vec<Case>, Opti
         Err(e) => return (vec![case.error(e)], None),
     };
     let mut c = case.conclude(unused_measures(&v, level), "unused measures");
-    c.elapsed_ms = elapsed(started);
+    c.elapsed_ms = millis_since(started);
     (vec![c], None)
 }
 

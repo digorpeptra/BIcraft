@@ -326,14 +326,14 @@ it no longer matches the checklist.
 <!-- HEADLINE -->
 | Number | Value | Kind |
 |---|---|---|
-| **Authoring features done** | **128 of 145 (88%)**; 16 partial, 1 missing | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| Authoring, weighted by priority | **96%** (P0 99%, P1 97%, P2 87%) | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Authoring features done** | **135 of 145 (93%)**; 9 partial, 1 missing | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| Authoring, weighted by priority | **97%** (P0 99%, P1 97%, P2 93%) | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | Authoring items with a button in the app | **144 of 144** BIcraft has | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Viewer: `bicraft-cli render` (PNG)** | **25 of 33 (76%)** done, weighted 90% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **30 of 56 (54%)** done, weighted 68% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Viewer: BIcraft app (egui, desktop and browser)** | **47 of 56 (84%)** done, weighted 93% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Desktop UI controls covered** | **66%** of 1488 in-scope controls (646 done, 664 partial, 178 missing; 183 groups, 1615 controls read, 127 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
-| Engine commands | **367** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
+| **Viewer: `bicraft-cli render` (PNG)** | **27 of 33 (82%)** done, weighted 92% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **33 of 56 (59%)** done, weighted 77% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Viewer: BIcraft app (egui, desktop and browser)** | **48 of 56 (86%)** done, weighted 94% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Desktop UI controls covered** | **72%** of 1488 in-scope controls (776 done, 585 partial, 127 missing; 185 groups, 1615 controls read, 127 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
+| Engine commands | **378** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
 <!-- /HEADLINE -->
 
 | Number | Value | Kind |
@@ -538,6 +538,7 @@ Desktop's feature list, by checklist area (pages read on 2026-11-04; the last ro
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | Headline figures after the checklist was read again row by row (authoring 128 to 135 of 145, UI controls 66% to 72%); the readiness estimates not revised |
 | 2026-12-02 | minor | Readiness re-estimated for ROADMAP.md's headline (agent ~80%, person ~75%), the person's figure now also weighed by the 2.160 inventory; viewer rows that had stayed behind the code rescored (Gantt in render and the app; the HTML viewer's exports and high contrast): render weighted 90%, HTML viewer 68%, app 93% |
 | 2026-12-02 | minor | Desktop UI inventory read again on Desktop 2.160.1151.0: 183 groups, 1615 controls, coverage 64%; the service each group needs and BIcraft's placement (G127, G128) |
 | 2026-11-23 | minor | Desktop UI inventory (M11.28) read from Desktop 2.159.1231.0 as a black box; its control-weighted ledger in the headline (M11.29) |

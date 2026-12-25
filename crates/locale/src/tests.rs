@@ -387,6 +387,33 @@ fn the_cldr_only_cultures_write_cldrs_formats() {
             "วันพฤหัสบดีที่ 29 กุมภาพันธ์ พ.ศ. 2567",
             "1.2M",
         ),
+        (
+            "ar-SA",
+            "-1,234,567.89",
+            "-1,234,567.89\u{a0}ر.س.",
+            "25.6%",
+            "29/2/2024",
+            "الخميس، 29 فبراير 2024",
+            "1.2\u{a0}مليون",
+        ),
+        (
+            "ar-MA",
+            "-1.234.567,89",
+            "-1.234.567,89\u{a0}د.م.",
+            "25,6%",
+            "29/2/2024",
+            "الخميس، 29 فبراير 2024",
+            "1,2\u{a0}مليون",
+        ),
+        (
+            "he-IL",
+            "-1,234,567.89",
+            "-1,234,567.89\u{a0}\u{200f}₪",
+            "25.6%",
+            "29.2.2024",
+            "יום חמישי, 29 בפברואר 2024",
+            "1.2M",
+        ),
     ] {
         let l = Locale::get(culture);
         assert_eq!(l.name, culture);
@@ -427,6 +454,23 @@ fn thai_years_are_of_the_buddhist_era() {
     let us = Locale::en_us();
     assert_eq!(us.gregorian_year(2567), 2567);
     assert_eq!(us.two_digit_year(24), 2024);
+    assert_eq!(us.two_digit_year(49), 2049);
+    assert_eq!(us.two_digit_year(50), 1950);
+    assert_eq!(us.two_digit_year(93), 1993);
+}
+
+/// An Arabic country without data of its own takes the first Arabic culture, not English.
+#[test]
+fn arabic_and_hebrew_are_found_by_their_language() {
+    for (name, want, lcid) in [
+        ("ar", "ar-SA", 1025),
+        ("ar-KW", "ar-SA", 1025),
+        ("ar-EG", "ar-EG", 3073),
+        ("he", "he-IL", 1037),
+    ] {
+        assert_eq!(Locale::get(name).name, want, "{name}");
+        assert_eq!(lcid::lcid(name), Some(lcid), "{name}");
+    }
 }
 
 /// The two scripts of Serbian are two cultures; a name without a script stays Latin, as before.

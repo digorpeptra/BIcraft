@@ -138,6 +138,29 @@ fn the_cells_hits_are_under_their_texts() {
     }
 }
 
+/// The legend of a map starts at the right, a mark before its name; the places stay where they are.
+#[test]
+fn a_maps_legend_is_turned_and_its_places_are_not() {
+    let map = json!({"type": "map", "format": {"legend": {"show": true}}, "data": rows(
+        json!([{"name": "City", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Country", "role": "Series", "kind": "column", "data_type": "string"},
+               {"name": "Lat", "role": "Y", "kind": "column", "data_type": "double"},
+               {"name": "Lon", "role": "X", "kind": "column", "data_type": "double"}]),
+        json!([["Rabat", "First", 34.0, -6.8], ["Cairo", "Second", 30.0, 31.2]]))});
+    swaps(&map, "First", "Second");
+    let places = |rtl: bool| {
+        let hits = draw(&map, rtl).hits;
+        let at = |h: &Hit| match h.shape {
+            HitShape::Circle { cx, .. } => Some(cx),
+            _ => None,
+        };
+        hits.iter().filter_map(at).collect::<Vec<f32>>()
+    };
+    let west_to_east = places(false);
+    assert!(west_to_east.len() >= 2, "{west_to_east:?}");
+    assert_eq!(west_to_east, places(true));
+}
+
 /// A map's places, a picture's pixels and a shape keep their left and right.
 #[test]
 fn a_shape_is_not_turned() {

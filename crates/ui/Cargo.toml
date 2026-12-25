@@ -39,6 +39,8 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "pn
 # `monochrome_emoji_fonts` Noto Emoji and the emoji icon font.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 egui = { version = "0.38", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+# The emoji icon font's bytes, whose full-width marks are left out (crates/ui/src/fonts.rs).
+epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 
 # The browser app holds Hack alone and gets the glyphs of the others from its server.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

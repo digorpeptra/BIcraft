@@ -8,7 +8,7 @@ use bicraft_model::{
 use bicraft_report::{FieldBinding, FieldRef, NamedDocument, Page, Position, Report, Resource, Visual};
 use serde_json::{Value, json};
 
-use crate::{Change, Diff, How, Input, Kind, Options, Scope, diff, render};
+use crate::{Change, Diff, How, Input, Kind, Options, Scope, diff, pace, render};
 
 fn col(name: &str, ty: DataType, tag: &str) -> Column {
     Column {
@@ -204,7 +204,7 @@ fn report() -> Report {
         theme_collection: Some(json!({"baseTheme": {"name": "CY24SU10", "reportVersionAtImport": "5.55"}})),
         bookmarks: vec![NamedDocument {
             name: "b1".into(),
-            document: json!({"displayName": "Q1", "explorationState": {"activeSection": "p1"}}),
+            document: json!({"displayName": "Q1", "explorationState": {"activeSection": "p1"}}).into(),
         }],
         resources: vec![Resource {
             path: "StaticResources/RegisteredResources/theme.json".into(),
@@ -480,7 +480,8 @@ fn every_report_change_kind() {
         ..Default::default()
     });
     rb.theme_collection = Some(json!({"baseTheme": {"name": "CY25SU01"}}));
-    rb.bookmarks[0].document["explorationState"]["activeSection"] = json!("p2");
+    std::sync::Arc::make_mut(&mut rb.bookmarks[0].document)["explorationState"]["activeSection"] =
+        json!("p2");
     rb.resources[0].bytes = br##"{"name": "Mine", "dataColors": ["#222222"]}"##.to_vec();
     rb.filter_config = Some(
         json!({"filters": [{"name": "rf", "field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}]}),
@@ -664,11 +665,76 @@ fn hostile_inputs_stay_bounded() {
     }
     b.extra.insert("deep".into(), deep);
     let r = report();
-    let start = std::time::Instant::now();
-    let d = run(&a, &r, &b, &r, &Options::default());
-    let text = render::text(&d, "a", "b");
-    let md = render::markdown(&d, "a", "b");
-    assert!(start.elapsed().as_secs() < 30);
+    let (d, text, md) = pace::within(std::time::Duration::from_secs(30), || {
+        let d = run(&a, &r, &b, &r, &Options::default());
+        let (text, md) = (render::text(&d, "a", "b"), render::markdown(&d, "a", "b"));
+        (d, text, md)
+    })
+    .unwrap();
     assert!(d.summary.added >= 3000);
     assert!(text.len() < 50 << 20 && md.len() < 50 << 20);
+}
+
+/// Found by the generated reports (`crates/pbixwriter/tests/generated.rs`): PBIR writes a display
+/// option for every page and no size for a dynamic one, which the diff of the two files reported.
+#[test]
+fn a_page_as_pbir_writes_it_is_the_same_page() {
+    let page = |option: Option<&str>, width: f64| Report {
+        pages: vec![bicraft_report::Page {
+            name: "p".into(),
+            display_option: option.map(str::to_string),
+            width,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let same = |a: &Report, b: &Report| {
+        let input = |r| Input {
+            report: Some(r),
+            ..Input::default()
+        };
+        diff(&input(a), &input(b), &Options::default()).identical
+    };
+    assert!(same(&page(None, 10.0), &page(Some("FitToPage"), 10.0)));
+    assert!(!same(&page(None, 10.0), &page(Some("ActualSize"), 10.0)));
+    assert!(!same(&page(None, 10.0), &page(None, 11.0)));
+    let dynamic = |width| page(Some("DeprecatedDynamic"), width);
+    assert!(same(&dynamic(1280.0), &dynamic(0.0)));
+}
+
+/// Found by the generated reports: a PBIR writer lists the bookmarks of a report that had no list,
+/// which the diff reported as a file added.
+#[test]
+fn a_made_bookmark_list_is_no_change() {
+    let bookmark = |n: &str| NamedDocument {
+        name: n.into(),
+        document: json!({"name": n}).into(),
+    };
+    let mut a = Report {
+        bookmarks: vec![bookmark("b1"), bookmark("b2")],
+        ..Default::default()
+    };
+    let mut b = a.clone();
+    let mut listed = |items: Value| {
+        b.resources = vec![Resource {
+            path: "definition/bookmarks/bookmarks.json".into(),
+            bytes: json!({"$schema": "x", "items": items}).to_string().into_bytes(),
+        }];
+        b.clone()
+    };
+    let same = |a: &Report, b: &Report| {
+        let input = |r| Input {
+            report: Some(r),
+            ..Input::default()
+        };
+        diff(&input(a), &input(b), &Options::default()).identical
+    };
+    let plain = listed(json!([{"name": "b1"}, {"name": "b2"}]));
+    let group = json!([{"name": "g", "children": ["b1", "b2"]}]);
+    let grouped = listed(group.clone());
+    assert!(same(&a, &plain));
+    assert!(!same(&a, &grouped));
+    // a legacy layout holds the list with its report
+    a.extra.insert("legacy:bookmarks".into(), json!({"items": group}));
+    assert!(same(&a, &grouped) && !same(&a, &plain));
 }

@@ -36,6 +36,14 @@ pub(crate) struct Faint {
     pub unchecked: usize,
 }
 
+/// Whether a snapshot's visual is a chart with bars that shows labels.
+fn is_labelled(v: &Value) -> bool {
+    v["type"].as_str().is_some_and(has_bars)
+        && (v.pointer("/format/data_labels") == Some(&json!(true))
+            || v.pointer("/format/labels/show") == Some(&json!(true))
+            || v.pointer("/format/series_labels").is_some_and(Value::is_array))
+}
+
 /// The series of `r` (the session's report) whose labels do not read on their bars.
 pub(crate) fn faint_labels(s: &Session, r: &Report) -> Faint {
     let mut out = Faint::default();
@@ -47,11 +55,28 @@ pub(crate) fn faint_labels(s: &Session, r: &Report) -> Faint {
     if !any || s.model.is_none() {
         return out;
     }
-    let mut snap = s.snapshot_with(&SnapshotLimits {
+    let limits = SnapshotLimits {
         data_budget_ms: DATA_BUDGET_MS,
         validate: false,
         ..SnapshotLimits::default()
+    };
+    // a report whose charts show no labels has nothing to draw: no visual's data is read
+    let undrawn = s.snapshot_with(&SnapshotLimits {
+        data_budget_ms: 0,
+        ..limits
     });
+    if !undrawn
+        .pointer("/report/pages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["visuals"].as_array())
+        .flatten()
+        .any(is_labelled)
+    {
+        return out;
+    }
+    let mut snap = s.snapshot_with(&limits);
     let mut left = MAX_CHARTS;
     let mut names = Vec::new();
     for page in snap
@@ -65,10 +90,7 @@ pub(crate) fn faint_labels(s: &Session, r: &Report) -> Faint {
             continue;
         };
         visuals.retain(|v| {
-            let labelled = v.pointer("/format/data_labels") == Some(&json!(true))
-                || v.pointer("/format/labels/show") == Some(&json!(true))
-                || v.pointer("/format/series_labels").is_some_and(Value::is_array);
-            if !v["type"].as_str().is_some_and(has_bars) || !labelled {
+            if !is_labelled(v) {
                 return false;
             }
             let ready = v.pointer("/data/status") == Some(&json!("ok"));

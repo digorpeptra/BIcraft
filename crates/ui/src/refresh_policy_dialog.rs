@@ -356,7 +356,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     .open(&mut open)
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
-        ui.set_width(600.0);
+        widgets::dialog_width(ui, 600.0);
         widgets::dialog_body(ui, "bicraft-incremental-refresh-body", |ui| {
             body(ui, &mut d, blocked.as_deref(), &date_columns, l)
         });
@@ -423,8 +423,8 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
     let t = Tokens::get(ui.ctx());
     ui.label(
         RichText::new(l.t(
-            "The policy applies when the Power BI service refreshes the published model; BIcraft and Power BI Desktop keep the table's data as it is.",
-            "La stratégie s'applique quand le service Power BI actualise le modèle publié ; BIcraft et Power BI Desktop gardent les données de la table telles quelles.",
+            "The policy applies when the Power BI service refreshes the published model, or when a BIcraft refresh is asked to apply it; until then the table's data stays as it is.",
+            "La stratégie s'applique quand le service Power BI actualise le modèle publié, ou quand on demande à une actualisation de BIcraft de l'appliquer ; d'ici là, les données de la table restent telles quelles.",
         ))
         .color(t.text_dim),
     );

@@ -91,6 +91,8 @@ impl Row {
 pub struct Manage {
     /// `None` while the list is read.
     pub rows: Option<Vec<Row>>,
+    /// The model's relationships, those past the ones listed too.
+    pub total: usize,
     /// The selected row.
     pub sel: Option<usize>,
     /// The snapshot revision the list was read at.
@@ -239,6 +241,8 @@ pub struct Editor {
     pub card: Card,
     /// Cross filter in both directions.
     pub both: bool,
+    /// Many to many in one direction: the first table filters the second (else the reverse).
+    pub first_filters: bool,
     pub active: bool,
     /// A new relationship's activity is the engine's (active when it can be) until the box is
     /// clicked: `active` is then left out of the calls.
@@ -295,8 +299,34 @@ impl Editor {
             Card::ManyToOne => (a, b, "many", "one"),
             Card::OneToMany => (b, a, "many", "one"),
             Card::OneToOne => (a, b, "one", "one"),
+            // the "to" end filters the "from" end
+            Card::ManyToMany if self.first_filters => (b, a, "many", "many"),
             Card::ManyToMany => (a, b, "many", "many"),
         })
+    }
+
+    /// Who filters whom in one direction: the "one" side the "many" side.
+    fn one_way(&self, first_filters: bool, l: Lang) -> String {
+        let name = |i: usize| self.sides.get(i).map_or("", |s| s.table.as_str());
+        let (filters, filtered) = if first_filters { (0, 1) } else { (1, 0) };
+        let (a, b) = (name(filters), name(filtered));
+        if a.is_empty() || b.is_empty() {
+            return l.t("Single", "Unique").to_string();
+        }
+        let (a, b) = (crate::app::clip(a, 40), crate::app::clip(b, 40));
+        crate::tr!(l, "Single: {a} filters {b}", "Unique : {a} filtre {b}", a, b)
+    }
+
+    /// The directions offered, each with `both` and `first_filters`.
+    fn directions(&self, l: Lang) -> Vec<(String, bool, bool)> {
+        let ways: &[bool] = match self.card {
+            Card::ManyToMany => &[true, false],
+            Card::OneToMany => &[true],
+            _ => &[false],
+        };
+        let one = ways.iter().map(|w| (self.one_way(*w, l), false, *w));
+        let both = (l.t("Both", "Les deux").to_string(), true, self.first_filters);
+        one.chain([both]).collect()
     }
 
     /// The command and parameters OK runs (`check` adds `check: true`).
@@ -466,6 +496,28 @@ fn list(app: &mut App) {
     );
 }
 
+/// Opens the New relationship window with a column (table, name) picked at each end: its review
+/// says why they do not relate as they are and suggests the cardinality.
+pub fn open_new(app: &mut App, ends: [(String, String); 2]) {
+    let looked_up = |t: &str| {
+        let rels = model(app).and_then(|m| m.get("relationships"));
+        let mut rels = rels.and_then(Value::as_array).into_iter().flatten();
+        rels.any(|r| text(r, "to_table").eq_ignore_ascii_case(t))
+    };
+    // many to many: a table that already filters another (products) filters one that does not (targets)
+    let [first, second] = [&ends[0].0, &ends[1].0].map(|t| looked_up(t));
+    app.cmd.rel_edit = Some(Editor {
+        first_filters: first && !second,
+        sides: ends.map(|(table, column)| Side {
+            table,
+            column: Some(column),
+            ..Side::default()
+        }),
+        adopt: true,
+        ..Editor::new_one()
+    });
+}
+
 /// Opens the Edit relationship window on the relationship `r` names (`{name}` or `{from, to}`),
 /// as a double click on a relationship line does. Unknown: the Manage list opens instead.
 pub fn edit(app: &mut App, r: &Value) {
@@ -521,6 +573,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     if m.sel.is_some_and(|i| i >= rows.len()) {
                         m.sel = None;
                     }
+                    let total = v.get("count").and_then(Value::as_u64).unwrap_or(0);
+                    m.total = usize::try_from(total).unwrap_or(usize::MAX).max(rows.len());
                     m.rows = Some(rows);
                 }
                 Err(e) => {
@@ -566,7 +620,9 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             .and_then(Value::as_array)
                             .into_iter()
                             .flatten()
-                            .map(|f| crate::app::clip(&text(f, "message"), 400))
+                            .map(|f| {
+                                crate::app::clip(&crate::engine_words::said(l, &text(f, "message")), 400)
+                            })
                             .collect()
                     };
                     if std::mem::take(&mut e.adopt) {
@@ -696,7 +752,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(720.0);
+                widgets::dialog_width(ui, 720.0);
                 widgets::dialog_body(ui, "bicraft-manage-relationships-body", |ui| {
                     manage_body(ui, &mut m, l, &mut calls, &mut edit_row)
                 });
@@ -743,7 +799,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(720.0);
+                widgets::dialog_width(ui, 720.0);
                 widgets::dialog_body(ui, "bicraft-edit-relationship-body", |ui| {
                     editor_body(ui, &mut e, &all, l)
                 });
@@ -818,7 +874,7 @@ fn manage_body(
             "{shown} of {total} relationships",
             "{shown} relations sur {total}",
             shown = shown.len(),
-            total = rows.len()
+            total = m.total
         );
         let r = ui.label(RichText::new(&count).color(t.text_dim));
         crate::keyboard::live_region(ui.ctx(), r.id, &count);
@@ -1158,12 +1214,13 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
                 RichText::new(l.t("Cross-filter direction", "Direction du filtrage croisé"))
                     .font(theme::bold(12.0)),
             );
-            let labels = vec![
-                l.t("Single", "Unique").to_string(),
-                l.t("Both", "Les deux").to_string(),
-            ];
-            let cur = if e.both || e.card == Card::OneToOne { 1 } else { 0 };
-            let shown = labels.get(cur).cloned().unwrap_or_default();
+            let ways = e.directions(l);
+            let labels: Vec<String> = ways.iter().map(|w| w.0.clone()).collect();
+            let both = e.both || e.card == Card::OneToOne;
+            let cur = ways
+                .iter()
+                .position(|w| w.1 == both && (both || e.card != Card::ManyToMany || w.2 == e.first_filters));
+            let shown = cur.and_then(|i| labels.get(i)).cloned().unwrap_or_default();
             if let Some(i) = combo(
                 ui,
                 "bicraft-rel-cross",
@@ -1177,8 +1234,10 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
                     )
                 }),
                 260.0,
-            ) {
-                e.both = i == 1;
+            ) && let Some((_, both, first)) = ways.get(i)
+            {
+                e.both = *both;
+                e.first_filters = *first;
             }
         });
     });

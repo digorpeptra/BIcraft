@@ -75,6 +75,7 @@ pub fn dax_key(text: &str) -> String {
             Ident(s) | QuotedTable(s) => format!("i:{}", s.to_lowercase()),
             Bracket(s) => format!("b:{}", s.to_lowercase()),
             Str(s) => format!("s:{s}"),
+            Date(s) => format!("d:{s}"),
             Number(s) => format!("n:{s}"),
             Param(s) => format!("p:{s}"),
             Op(s) => format!("o:{s}"),

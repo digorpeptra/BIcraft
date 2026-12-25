@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bicraft_data::{Limits, SourceOptions};
 use bicraft_postgres::netezza::{NetezzaConnector, PASSWORD_ENV, USER_ENV};
 use bicraft_postgres::{Credential, Password, Settings};
 use serde_json::{Value, json};
@@ -63,14 +62,12 @@ fn credential(store: &NetezzaCredentials, server: &str) -> Result<Credential, St
     if let Some(c) = store.get(server) {
         return Ok(c);
     }
-    let user = bicraft_env::var(USER_ENV).ok().filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(PASSWORD_ENV).ok();
-    match (user, password) {
-        (Some(user), Some(password)) => Ok(Credential {
+    match bicraft_env::sign_in(USER_ENV, PASSWORD_ENV) {
+        Some((user, password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
-        _ => Err(format!(
+        None => Err(format!(
             "no IBM Netezza credentials for `{server}`: enter them with source.credentials {{kind: netezza}}, \
              or set {USER_ENV} and {PASSWORD_ENV} in the shell that runs bicraft; they are kept in memory \
              only, never stored"
@@ -148,20 +145,11 @@ pub(crate) fn navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if database.is_empty() {
         return Err("`database` must name a Netezza database".into());
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["netezza".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "netezza")?;
     let items = bicraft_data::m::navigate::netezza(server, database, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     Ok(json!({
         "kind": "netezza",
         "server": server,

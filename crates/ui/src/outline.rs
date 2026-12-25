@@ -530,8 +530,8 @@ fn entry(app: &App, l: Lang, name: &str) -> Option<Entry> {
             let date = p.spec.get("is_date").and_then(Value::as_bool) == Some(true);
             let kind = if date { FieldKind::Date } else { FieldKind::Number };
             vec![
-                field("from", l.t("From", "De"), kind.clone(), &p.from),
-                field("to", l.t("To", "À"), kind, &p.to),
+                field("from", l.t("From", "De##start of a range"), kind.clone(), &p.from),
+                field("to", l.t("To", "À##end of a range"), kind, &p.to),
             ]
         }
         "relative" => {

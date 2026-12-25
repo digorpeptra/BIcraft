@@ -16,9 +16,8 @@
 //! pending in the editor), and the engine does not check: a metadata-only change would show
 //! the old rows under the new query. So on a PBIX with data, `file.save` reloads a table whose
 //! partitions changed (bicraft's M and DAX evaluators), and a source bicraft cannot run (a
-//! connector) is refused up front, with the advice to edit a PBIP. Shared expressions that a
-//! loaded table depends on are refused for the same reason; adding, renaming or removing one is
-//! refused on a PBIX because its metadata writer edits expressions in place only.
+//! connector) is refused up front, with the advice to edit a PBIP. Another text for a shared
+//! expression that a loaded table depends on is refused for the same reason.
 
 use std::collections::HashSet;
 
@@ -29,7 +28,7 @@ use serde_json::{Value, json};
 
 use crate::edit::{Edit, apply, check_name, dax_table, new_guid, table_index};
 use crate::mquery::{check_edit, is_m, query_names};
-use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
+use crate::params::{allow, change_str, force, opt_bool, opt_str, opt_text, str_param, unless_changed};
 use crate::{Session, Source};
 
 /// Partition modes TMSL knows.
@@ -159,7 +158,7 @@ fn pbix_source_check(
     }
     Err(format!(
         "{what}: this PBIX stores the rows its queries loaded, so file.save reloads a table whose \
-         source changed, and bicraft never runs external sources ({}); keeping the old rows under \
+         source changed, and a save reads no external source ({}); keeping the old rows under \
          the new query would be wrong (Power BI Desktop never does that). To change it, {PBIX_ADVICE}",
         found.join(", ")
     ))
@@ -176,7 +175,7 @@ fn partition_index(t: &Table, name: Option<&str>) -> Result<Option<usize>, Strin
             .iter()
             .position(|p| p.name.eq_ignore_ascii_case(n))
             .map(Some)
-            .ok_or_else(|| format!("table `{}` has no partition named `{n}`", t.name)),
+            .ok_or_else(|| crate::not_found::partition(t, n)),
         None => match t.partitions.len() {
             0 => Ok(None),
             1 => Ok(Some(0)),
@@ -224,6 +223,14 @@ fn check_source(
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn partition_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*unless_changed(p, "the table's source", || {
+        let table = p.get("table")?.as_str()?;
+        let mut tables = s.model.as_ref()?.tables.iter();
+        let t = tables.find(|t| t.name.eq_ignore_ascii_case(table))?;
+        let partition = p.get("partition").and_then(Value::as_str);
+        let i = partition_index(t, partition).ok()??;
+        t.partitions.get(i)?.expression.clone()
+    })?;
     allow(
         p,
         &[
@@ -378,7 +385,7 @@ fn rederive(
     let t = m.tables.get_mut(ti).ok_or("internal: table index out of range")?;
     let table = t.name.clone();
     let (mut added, mut retyped, mut kept) = (Vec::new(), Vec::new(), Vec::<String>::new());
-    let data = |c: &bicraft_model::Column| c.expression.is_none() && !is_row_number(c);
+    let data = |c: &bicraft_model::Column| c.expression.is_none() && !c.is_row_number();
     for d in derived {
         let free =
             |c: &bicraft_model::Column| data(c) && !kept.iter().any(|k| k.eq_ignore_ascii_case(&c.name));
@@ -441,10 +448,6 @@ fn rederive(
         p.expression = Some(expression.to_string());
     }
     Ok((added, removed, retyped))
-}
-
-fn is_row_number(c: &bicraft_model::Column) -> bool {
-    c.extra.get("type").and_then(Value::as_str) == Some("rowNumber")
 }
 
 fn set_source(s: &mut Session, p: &Value) -> Result<Value, String> {
@@ -512,7 +515,11 @@ fn set_source(s: &mut Session, p: &Value) -> Result<Value, String> {
                 if let Some(mode) = &mode {
                     part.mode = Some(mode.clone());
                 }
-                (part.name.clone(), previous)
+                let name = part.name.clone();
+                if let Some(old) = &previous {
+                    crate::refresh_policy::follow_query(t, old, expression);
+                }
+                (name, previous)
             }
             None => {
                 t.partitions.push(Partition {
@@ -695,7 +702,14 @@ fn expression_index(m: &SemanticModel, name: &str) -> Result<usize, String> {
     m.expressions
         .iter()
         .position(|e| e.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| format!("no shared expression named `{name}`"))
+        .ok_or_else(|| {
+            crate::not_found::with_names(
+                format!("no shared expression named {}", crate::not_found::quoted(name)),
+                name,
+                "shared expressions",
+                m.expressions.iter().map(|e| e.name.as_str()),
+            )
+        })
 }
 
 /// Query names are unique across tables and shared expressions (case-insensitive).
@@ -714,29 +728,22 @@ fn check_query_name_free(m: &SemanticModel, name: &str, except: Option<usize>) -
     Ok(())
 }
 
-pub(crate) fn refuse_on_pbix(s: &Session, what: &str) -> Result<(), String> {
-    if pbix_with_data(s) {
-        return Err(format!(
-            "{what} is not written into a PBIX's DataModel by bicraft (it edits shared \
-             expressions in place only); {PBIX_ADVICE}"
-        ));
-    }
-    Ok(())
-}
-
 /// The M objects that use `name` as a free name: `(kind, table, object name)`.
 pub(crate) fn m_users(m: &SemanticModel, name: &str) -> Vec<Value> {
-    let mut objects: Vec<(&str, Option<&str>, &str, &str)> = Vec::new();
+    let mut objects: Vec<(&str, Option<&str>, &str, std::borrow::Cow<'_, str>)> = Vec::new();
     for t in &m.tables {
         for p in &t.partitions {
             if let (true, Some(e)) = (is_m(&p.source_type), p.expression.as_deref()) {
-                objects.push(("partition", Some(&t.name), &p.name, e));
+                objects.push(("partition", Some(&t.name), &p.name, e.into()));
             }
+        }
+        for (what, text) in crate::refresh_policy::own_texts(t) {
+            objects.push(("refresh_policy", Some(&t.name), what, text.into()));
         }
     }
     for e in &m.expressions {
         if is_m(&e.kind) && e.name != name {
-            objects.push(("expression", None, &e.name, &e.expression));
+            objects.push(("expression", None, &e.name, e.expression.as_str().into()));
         }
     }
     let analyses = analyze_all(
@@ -803,10 +810,9 @@ pub(crate) fn expression_add(s: &mut Session, p: &Value) -> Result<Value, String
             "unknown kind `{k}` (shared expressions are M: kind \"m\")"
         ));
     }
-    let description = opt_str(p, "description")?.map(str::to_string);
+    let description = opt_text(p, "description")?.map(str::to_string);
     let group = opt_str(p, "query_group")?.map(str::to_string);
     let force = force(p)?;
-    refuse_on_pbix(s, "adding a shared expression")?;
     let (diags, analysis) = {
         let m = crate::commands::model(s)?;
         check_query_name_free(m, &name, None)?;
@@ -951,7 +957,24 @@ pub(crate) fn expression_rename(s: &mut Session, p: &Value) -> Result<Value, Str
     let new_name = str_param(p, "new_name")?.to_string();
     check_name("shared expression", &new_name)?;
     let update_m = opt_bool(p, "update_m")?.unwrap_or(true);
-    refuse_on_pbix(s, "renaming a shared expression")?;
+    if update_m && pbix_with_data(s) {
+        // the queries of the loaded tables that use it are rewritten: the save runs them again
+        let m = crate::commands::model(s)?;
+        let users: Vec<&Partition> = m
+            .tables
+            .iter()
+            .flat_map(|t| &t.partitions)
+            .filter(|x| is_m(&x.source_type))
+            .filter(|x| x.expression.as_deref().is_some_and(|e| reaches(m, e, name)))
+            .collect();
+        for x in users {
+            let what = format!(
+                "renaming shared expression `{name}` rewrites the query of `{}`",
+                x.name
+            );
+            pbix_source_check(s, m, &what, Kind::M, x.expression.as_deref().unwrap_or_default())?;
+        }
+    }
     apply(s, p, |m| {
         let i = expression_index(m, name)?;
         check_query_name_free(m, &new_name, Some(i))?;
@@ -998,6 +1021,18 @@ pub(crate) fn follow_rename(m: &mut SemanticModel, old: &str, new: &str) -> (Vec
                 &mut not_rewritten,
             );
         }
+        let (table, own) = (t.name.clone(), crate::refresh_policy::own_texts(t));
+        let _ = crate::refresh_policy::each_text::<()>(t, |what, text| {
+            let id = json!({"kind": "refresh_policy", "table": table, "name": what});
+            // (a copy of a partition's query is told with it)
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            follow(text, old, new, id, &mut done, &mut failed);
+            if own.iter().any(|(k, _)| *k == what) {
+                rewritten.append(&mut done);
+                not_rewritten.append(&mut failed);
+            }
+            Ok(())
+        });
     }
     for x in &mut m.expressions {
         if is_m(&x.kind) {
@@ -1024,7 +1059,8 @@ fn follow(
     done: &mut Vec<Value>,
     failed: &mut Vec<Value>,
 ) {
-    if !text.contains(old) && !text.contains(&identifier(old)) {
+    // a name may be written with escapes
+    if !text.contains(old) && !text.contains(&identifier(old)) && !text.contains("#(") {
         return;
     }
     match rewrite(text, old, new) {
@@ -1043,7 +1079,6 @@ pub(crate) fn expression_remove(s: &mut Session, p: &Value) -> Result<Value, Str
     allow(p, &["name", "force"])?;
     let name = str_param(p, "name")?;
     let force = force(p)?;
-    refuse_on_pbix(s, "removing a shared expression")?;
     let (actual, users) = {
         let m = crate::commands::model(s)?;
         let e = m

@@ -2,8 +2,7 @@ ne_50m_basemap.bin: the detailed layers of the renderer's open basemap (crates/r
 made by `cargo xtask geo-bundle --basemap DIR` (xtask/src/geo_bundle.rs) from Natural Earth.
 
 Upstream:  Natural Earth, 1:50m Cultural and Physical Vectors (https://www.naturalearthdata.com/):
-           Admin 0 - Countries, Lakes, Admin 1 - States, Provinces (boundary lines),
-           Populated Places (simple)
+           Admin 0 - Countries, Lakes, Admin 1 - States, Provinces (boundary lines)
 Mirror:    https://github.com/nvkelso/natural-earth-vector, commit ca96624a56bd078437bca8184e78163e5039ad19
 Sources:
            geojson/ne_50m_admin_0_countries.geojson (3083490 bytes)
@@ -12,12 +11,9 @@ Sources:
              SHA-256 d350b75978b26fe839b797c2c529b2fb8f47fb3983c03f4964e36d5df9378a52
            geojson/ne_50m_admin_1_states_provinces_lines.geojson (882513 bytes)
              SHA-256 72cca93c850d412628a5da4bc5ebfe21ba4d376eb34611bde6b623ee73f0fdcf
-           geojson/ne_50m_populated_places_simple.geojson (850767 bytes)
-             SHA-256 8e70756b39fae9bcdc1e332bfc510c024c5edd3a13203ffd20092ee37b61d978
 Licence:   public domain (https://www.naturalearthdata.com/about/terms-of-use/)
 Kept:      countries ISO_A3_EH / ISO_A3 / ADM0_A3 and ADMIN with their polygons; lake polygons;
-           admin-1 boundary lines; places name, nameascii, adm0_a3, adm1name, longitude,
-           latitude, scalerank, adm0cap, pop_max; coordinates quantized to 0.01 degree,
-           consecutive repeated points dropped
-Output:    242 countries, 411 lake polygons, 591 admin-1 lines, 1251 places, 132318 points, 329555 bytes
-           SHA-256 05e4d2e4ee8bb3177ca73754afa06c9ea1a58e060da86402da22112a79c11f0d
+           admin-1 boundary lines; coordinates quantized to 0.01 degree, consecutive
+           repeated points dropped
+Output:    242 countries, 411 lake polygons, 591 admin-1 lines, 132318 points, 286024 bytes
+           SHA-256 a277fb5cb0b171724bcc97c839ff31a52109be78dc812dc803d38b2a39bd2f8d

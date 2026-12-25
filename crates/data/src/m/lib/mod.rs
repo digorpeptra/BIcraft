@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::described::Meta;
-use super::eval::{Interp, title, whole};
-use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, expr_err};
+use super::eval::{Interp, whole};
+use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, err_about, expr_err};
 
 pub(crate) mod access;
 pub(crate) mod arrow;
@@ -45,6 +45,7 @@ pub(crate) mod random;
 pub(crate) mod rdata;
 pub(crate) mod reshape;
 pub(crate) mod script;
+pub(crate) mod sorting;
 pub(crate) mod source;
 pub(crate) mod spatial;
 pub(crate) mod table;
@@ -52,6 +53,7 @@ pub(crate) mod table_more;
 pub(crate) mod text;
 pub(crate) mod traits;
 pub(crate) mod types;
+pub(crate) mod unfold;
 pub(crate) mod uri;
 pub(crate) mod views;
 pub(crate) mod webpage;
@@ -97,54 +99,58 @@ pub(crate) const fn b(
     }
 }
 
-pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
-    let mut m = HashMap::new();
-    for group in [
-        table::FUNCS,
-        list::FUNCS,
-        text::FUNCS,
-        number::FUNCS,
-        datetime::FUNCS,
-        misc::FUNCS,
-        source::FUNCS,
-        files::FUNCS,
-        list_more::FUNCS,
-        table_more::FUNCS,
-        misc_more::FUNCS,
-        clock::FUNCS,
-        extra::FUNCS,
-        types::FUNCS,
-        binfmt::FUNCS,
-        uri::FUNCS,
-        xmldoc::FUNCS,
-        random::FUNCS,
-        views::FUNCS,
-        fuzzy::FUNCS,
-        cube::FUNCS,
-        partition::FUNCS,
-        profile::FUNCS,
-        traits::FUNCS,
-        host::FUNCS,
-        exprtree::FUNCS,
-        spatial::FUNCS,
-        infer::FUNCS,
-        webpage::FUNCS,
-        parquet::FUNCS,
-        parquet_meta::FUNCS,
-        native_query::FUNCS,
-        arrow::FUNCS,
-        pdf_tables::FUNCS,
-        access::FUNCS,
-        odbc::FUNCS,
-        oledb::FUNCS,
-        rdata::FUNCS,
-        delta::FUNCS,
-    ] {
-        for f in group {
-            m.insert(f.name, f);
+/// The functions by name. Made once: an evaluation has an interpreter for each of its threads.
+pub(crate) fn table() -> &'static HashMap<&'static str, &'static Builtin> {
+    static TABLE: std::sync::OnceLock<HashMap<&'static str, &'static Builtin>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut m = HashMap::new();
+        for group in [
+            table::FUNCS,
+            list::FUNCS,
+            text::FUNCS,
+            number::FUNCS,
+            datetime::FUNCS,
+            misc::FUNCS,
+            source::FUNCS,
+            files::FUNCS,
+            list_more::FUNCS,
+            table_more::FUNCS,
+            misc_more::FUNCS,
+            clock::FUNCS,
+            extra::FUNCS,
+            types::FUNCS,
+            binfmt::FUNCS,
+            uri::FUNCS,
+            xmldoc::FUNCS,
+            random::FUNCS,
+            views::FUNCS,
+            fuzzy::FUNCS,
+            cube::FUNCS,
+            partition::FUNCS,
+            profile::FUNCS,
+            traits::FUNCS,
+            host::FUNCS,
+            exprtree::FUNCS,
+            spatial::FUNCS,
+            infer::FUNCS,
+            webpage::FUNCS,
+            parquet::FUNCS,
+            parquet_meta::FUNCS,
+            native_query::FUNCS,
+            arrow::FUNCS,
+            pdf_tables::FUNCS,
+            access::FUNCS,
+            odbc::FUNCS,
+            oledb::FUNCS,
+            rdata::FUNCS,
+            delta::FUNCS,
+        ] {
+            for f in group {
+                m.insert(f.name, f);
+            }
         }
-    }
-    m
+        m
+    })
 }
 
 /// The primitive type each parameter of a builtin must have, from BIcraft's catalogue
@@ -393,16 +399,49 @@ pub(crate) fn arg(args: &[Value], i: usize) -> &Value {
     args.get(i).unwrap_or(&Value::Null)
 }
 
+/// The error of a value that is not of the type `to`: a scalar is shown as M writes it, any other
+/// by its type.
 pub(crate) fn conv_err<T>(v: &Value, to: &str) -> Res<T> {
     let shown = match v {
-        Value::Text(t) => format!("\"{}\"", crate::value::truncate(t)),
-        Value::Number(n) => format!("{}", n.f()),
-        Value::Null => "null".into(),
-        Value::Logical(b) => b.to_string(),
-        other => format!("of type {}", title(other.type_name())),
+        Value::Text(t) => Some(format!("\"{}\"", crate::value::truncate(t))),
+        other => types::source_of(other),
     };
-    expr_err(format!("We cannot convert the value {shown} to type {to}."))
+    expr_err(match shown {
+        Some(shown) => format!("We cannot convert the value {shown} to type {to}."),
+        None => format!(
+            "We cannot convert a value of type {} to type {to}.",
+            kind_title(v.kind())
+        ),
+    })
 }
+
+/// The error of an argument outside the values it may have, its parameter named.
+pub(crate) fn out_of_range<T>(name: &str, v: &Value) -> Res<T> {
+    let message = format!("The '{name}' argument is out of range.");
+    err_about("Expression.Error", message, v.clone())
+}
+
+/// The error of a record's field, or a table's column, given a name another one has.
+pub(crate) fn name_taken<T>(name: &str) -> Res<T> {
+    expr_err(format!("The field '{name}' already exists in the record."))
+}
+
+/// `r`, unless two of its fields have one name.
+pub(crate) fn distinct_fields(r: Record) -> Res<Value> {
+    let mut seen = std::collections::HashSet::with_capacity(r.names.len());
+    if let Some(n) = r.names.iter().find(|n| !seen.insert(&***n)) {
+        return name_taken(n);
+    }
+    drop(seen);
+    Ok(Value::Record(Rc::new(r)))
+}
+
+/// The error of a list or a table with fewer items than an operation reads.
+pub(crate) const NOT_ENOUGH: &str =
+    "There weren't enough elements in the enumeration to complete the operation.";
+/// The error of one with more.
+pub(crate) const TOO_MANY: &str =
+    "There were too many elements in the enumeration to complete the operation.";
 
 pub(crate) fn text(v: &Value) -> Res<&str> {
     match v {
@@ -416,6 +455,11 @@ pub(crate) fn opt_text(v: &Value) -> Res<Option<&str>> {
         Value::Null => Ok(None),
         other => text(other).map(Some),
     }
+}
+
+/// The text a `FromText` function reads; `None` for a null and for an empty text, which both give null.
+pub(crate) fn text_read(v: &Value) -> Res<Option<&str>> {
+    Ok(opt_text(v)?.filter(|t| !t.is_empty()))
 }
 
 pub(crate) fn number(v: &Value) -> Res<f64> {
@@ -448,10 +492,14 @@ pub(crate) fn opt_number(v: &Value) -> Res<Option<f64>> {
 
 /// A whole, non-negative count.
 pub(crate) fn count(v: &Value) -> Res<usize> {
-    let n = number(v)?;
-    match whole(n) {
+    position(v, "count")
+}
+
+/// A whole, non-negative argument, `name` in its error.
+pub(crate) fn position(v: &Value, name: &str) -> Res<usize> {
+    match whole(number(v)?) {
         Some(i) if i >= 0 => Ok(usize::try_from(i).unwrap_or(usize::MAX)),
-        _ => expr_err(format!("The count {n} must be a non-negative whole number.")),
+        _ => out_of_range(name, v),
     }
 }
 

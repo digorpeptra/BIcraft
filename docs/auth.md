@@ -71,9 +71,19 @@ Per issuer:
   `jwks_refresh_secs` (3600). A token whose `kid` is unknown refetches the keys once (rotation),
   at most every `jwks_min_refetch_secs` (30) so random `kid`s cannot flood the issuer; an
   unreachable issuer is retried at most every 10 s. Old keys stay in use while a refresh fails.
-- **Fetching**: blocking HTTPS (`ureq` + rustls/aws-lc-rs + bundled Mozilla roots, no proxy, 10 s
+- **Fetching**: blocking HTTPS (`ureq` + rustls/aws-lc-rs + bundled Mozilla roots and the
+  [organization's own](#an-organizations-own-authority), no proxy, 10 s
   timeout, 1 MiB cap, up to 3 HTTPS-only redirects). `http://` only for loopback hosts (a local
   Keycloak, tests).
+- **A private authority** (2026-12-24, G434): an issuer whose certificate the organization's own
+  authority signed names that authority's certificates in `ca_file`, a PEM file relative to the
+  configuration file. That issuer's requests (discovery, keys, introspection) then trust these
+  authorities **and no other**, `BICRAFT_CA_FILE`'s included; the other issuers keep the bundled roots
+  and that file. When its keys are on
+  another host, the file holds the authority of that host too. The certificate is always checked:
+  no option turns that off. A file that cannot be read or holds no certificate stops the start;
+  a changed one is read at the next start. In the Helm charts: `auth.config.ca`, or
+  `auth.config.caKey` with an existing Secret; the issuer then says `"ca_file": "ca.pem"`.
 - **Algorithms**: RS256/384/512, PS256/384/512, ES256, ES384, EdDSA (Ed25519) by default.
   `none` is always refused (any case). HS256/384/512 only when listed in `algorithms` **and**
   `hmac_secret_file` or `hmac_secret_env` is set (32 bytes at least); listing them is never the
@@ -92,12 +102,38 @@ Per issuer:
 Without `--public-url`, the public URL is `http://<Host>` (loopback development only); set it on
 any real deployment so resource URLs, metadata URLs and audiences are the ones clients see.
 
+### An organization's own authority
+
+Status: implemented 2026-12-24 (G434; code `crates/env/src/authority.rs`). A company whose servers have
+certificates of its own authority, or whose network opens TLS and signs it again, names that authority
+once: `BICRAFT_CA_FILE`, a PEM file of one or more certificates (4 MiB at most). Every TLS client of
+BIcraft then trusts them **besides** the bundled Mozilla roots: the connectors of data sources, the
+sign-ins to them (`source.sign_in`), the requests to OIDC issuers, the desktop app's and
+`bicraft-cli ui`'s to a server, the controller's to `--kube-api`.
+
+- **The certificate is always checked**: no value of this variable turns that off, and a server signed
+  by no authority named is refused before it is sent anything. The error then names the variable; at a
+  server's start, the warning about an issuer's keys says why they could not be fetched.
+- **A file that cannot be read, holds no certificate or holds one that cannot be an authority** is an
+  error of every TLS connection, and stops `bicraft-cli serve` at its start. It is read when a client is
+  made, so a running server keeps the authorities it started with for its issuers.
+- **A narrower setting stays narrower.** A client confined to the authorities a setting of its own names
+  (an issuer's `ca_file`; `BICRAFT_<SOURCE>_CA_FILE` of the connectors over HTTP, `BICRAFT_WEB_CA_FILE`
+  excepted) trusts those alone. The databases' and the web's add theirs to the bundled roots and to
+  this file.
+- **The system's certificate store** is trusted too, and requests go through the proxy the network needs
+  ([proxy.md](proxy.md)).
+- **Tested** by `apps/bicraft-cli/tests/own_authority.rs`: each client connects to a server on loopback
+  signed by an authority the test makes, with the variable, without it, and with another authority of
+  the same name. The test lists the source files that make a client, and fails when a new one is not in
+  its table or is made another way.
+
 ### Introspection (RFC 7662)
 
 Status: implemented 2026-12-11 (code `crates/auth/src/introspect.rs`). Some issuers hand out opaque
 access tokens that only they can read. An issuer with an `introspection` entry in the file asks its
 introspection endpoint about each bearer token that is not a JWT (API tokens are matched first, so
-they never leave the server):
+they never leave the server), and, with `"jwt": true`, about its JWTs as well (below):
 
 ```json
 {"oidc": [{"issuer": "https://idp.example.com", "audiences": ["bicraft"],
@@ -120,8 +156,15 @@ they never leave the server):
 - Answers are cached by the token's SHA-256 for `cache_secs` (60 by default, 300 at most, 0: no
   cache) and never past the token's `exp`; at most 4096 entries, the expired ones dropped first,
   then the oldest. A revoked token is therefore refused at most `cache_secs` later.
-- An issuer with introspection still validates JWTs with its keys when it has them; its keys are
-  not fetched at start.
+- An issuer with introspection still validates JWTs with its keys when it has them; without `jwt`
+  its keys are not fetched at start.
+- **`"jwt": true`** (2026-12-23; default `false`) asks about the issuer's JWTs too. A JWT is
+  otherwise accepted until its `exp`, whatever happened to the session it came from: a person
+  signed out or disabled at the provider keeps access for the life of the token. The signature
+  and the times are checked first, so a forged or expired token is never sent. The claims checked,
+  and the identity, are then the answer's; where the answer is silent (its members but `active` are
+  optional, RFC 7662 §2.2) the token's own claims stand, and a certificate the token is bound to is
+  always required. Each request then depends on the provider, at most every `cache_secs` per token.
 
 ### Certificate-bound tokens (RFC 8705)
 
@@ -409,7 +452,9 @@ fails when a command is added without being classified there.
 
 | Effect | Commands | Reader |
 |---|---|---|
-| read-only | `file.inspect`, `model.summary`, `model.get`, `table.get`, `column.get`, `measure.get`, `relationship.list`, `translation.list`, `model.validate`, `model.analyze`, `model.storage_stats`, `dax.validate`, `dax.validate_query`, `m.validate`, `m.complete`, `m.signature`, `m.hover`, `dax.evaluate`, `report.summary`, `report.validate`, `report.check`, `report.extract`, `report_measure.list`, `report.custom_visuals`, `visual.props`, `visual.options`, `theme.get`, `edit.history`, `view.interactions` | allowed |
+| read-only | `file.inspect`, `model.summary`, `model.get`, `table.get`, `column.get`, `measure.get`, `relationship.list`, `translation.list`, `model.validate`, `model.analyze`, `model.storage_stats`, `dax.validate`, `dax.validate_query`, `m.validate`, `m.complete`, `m.signature`, `m.hover`, `dax.evaluate`, `report.summary`, `report.validate`, `report.check`, `report.extract`, `report_measure.list`, `report.custom_visuals`, `visual.props`, `visual.options`, `theme.get` | allowed |
+| read-only, about the session | `edit.history`, `recovery.list`, `view.interactions`: what the session's editors did, have to recover or have selected | refused over MCP HTTP, and not listed (2026-12-23): a reader reads the session the editors work in |
+| read-only, on the session's queries | `dax.cancel` | stops the reader's own queries only (2026-12-23); an editor's stops the session's. Refused as a step of a `batch` |
 | read-only unless a writing parameter is given | `report.render` (`out`), `report.export_pdf` and `visual.export_data` (`out`: without it the file comes back in the answer; server-mode.md "Exports from the viewer"), `dax.memory` (`budget`, `query_budget`), `dax.aggregations` (`enabled`, `build`), `m.format` (`apply`) | allowed without them; a run that names one (even as `null`) is refused |
 | opens | `file.open` | over MCP HTTP: private to the reader (below), never on the editor session; the engine's own check (allowed only on a session without unsaved changes) still guards any other front end |
 | mutating (default) | every other command: model, report, page and visual edits, `file.save`/`save_as`/`convert`/`set_cache_abf`, `project.new`, `model.new`, `model.export_vpax` and `theme.export` (they write a file), `report.print`, `model.refresh` (network, data snapshot), `view.interact` and `view.set_*` (the shared session's view state), the Performance analyzer's `perf.*` (the shared session's recording; `perf.refresh` evaluates afresh), `dax.clear_cache`, `edit.undo`/`redo` | refused |
@@ -421,10 +466,13 @@ reader may download anyway.
 `crates/mcp/src/http/readview.rs`). A workspace has one editor session (the editors' MCP calls,
 unsaved edits included). A reader's calls never run on those edits:
 
-- while the editor session is clean (nothing unsaved) and has the reader's file open, the reader's
+- while the editor session is clean (nothing unsaved, the DAX query and TMDL script tabs included),
+  has the reader's file open and no document view saved it or refreshed its rows since, the reader's
   call runs on it, under its read lock (since `feat/concurrency`, beside other reads, up to
   `--max-concurrent-reads`; an editor's command waits until the reads are over, so the check and
   the read cannot be split by an edit). No extra memory in the common case;
+- while `model.refresh` runs on the editor session, the call runs on the copy below at once: readers
+  keep the last good data and its date however long a source takes (G518);
 - otherwise the call runs on a **read-only copy** of the saved file, opened from disk and shared by
   every reader of that file (one copy per file, `--viewer-copies` at most, default 1). Its memory
   counts against `BICRAFT_MEMORY_LIMIT` like any session's. Past the cap, when every copy is in
@@ -478,7 +526,7 @@ to its viewers. In the configuration file:
 On the command line and in the variables (2026-12-22), after the workspaces and a `:`, the names
 separated by commas:
 
-```sh
+```sh needs-server
 bicraft-cli serve --root /srv/ws --api-tokens tokens.json \
   --reader-grant 'group:sales-west=sales:West' --reader-grant 'email:ana@example.com=sales:West,North'
 BICRAFT_AUTH_READER_GRANTS='group:sales-west=sales:West;group:north=sales:North%20West'
@@ -511,8 +559,15 @@ without roles.
   row filters and object security, as View as does (`view-snapshot.md`, "View as"): the viewer's
   visuals, slicers and cards, its exports (Export data, Export to PDF), and over MCP
   `dax.evaluate`, `table.rows`, `visual.records` and `visual.export_data`. They fail closed (the start does not know the
-  models, so a role is checked when a report is read): a role the model does not have, an error in a role's filter, or roles the engine refuses show nothing,
-  and each visual or call says why.
+  models, so a role is checked when a report is read): a role the model does not have, an error in a role's filter, or roles the engine refuses show nothing.
+  The report opens without its pages and its model roles banner says why nothing is shown; an MCP call
+  answers with the error (2026-12-24, G484: each visual used to say it). The server's log names the roles
+  (event `model_roles`) when a file is opened, for what the model alone tells (a role it lacks, a filter that
+  does not parse, security the engine refuses), and when a reader opens a report whose filter fails on the
+  data.
+- **What it does not tell.** Over MCP, `dax.evaluate` and `table.rows` answer these readers without `elapsed_ms` nor
+  the times of a `detail`: a first query reads every row to find the reader's, so its time would size the others. A
+  limit is counted on the rows the reader sees, and a column that cannot be read says so without its size.
 - **What is refused.** Over MCP such a reader may run only those commands, `file.open` (its
   answer then has no `summary`, whose counts are the stored rows') and `list_commands`; every other
   tool or command could read rows, counts or the model's metadata outside the roles, so it is a
@@ -536,10 +591,18 @@ without roles.
   never another role and never another user (refused, the view unchanged); stopping View as goes
   back to the reader's roles, never to the data as stored.
 - **Per caller.** Each request applies its caller's roles on the thread that runs it
-  (`bicraft_engine::served_roles`); the evaluations run on a secured state of the caller's roles,
-  user and custom data, never shared with another of any of them. A session keeps up to 8 of them,
-  one per set of roles, user and custom data (2026-12-13), so readers with different roles taking turns build
-  none again; together they hold at most a quarter of the session's memory budget when there is
+  (`bicraft_engine::served_roles`); the evaluations run on a secured state that holds only the rows
+  its roles keep. Callers share one, and the answers computed on it, when it holds the same rows for them
+  (2026-12-24, `crates/engine/src/preview_rls.rs`): those with the same roles, and, when a role's filter
+  reads who the caller is (`USERPRINCIPALNAME()`, `USERNAME()`, `CUSTOMDATA()`), those with the same roles for
+  whom it keeps exactly the same rows, compared one by one. An evaluation that reads the caller's name or
+  text answers that caller alone, and the shared state it ran on is dropped; a model with a measure that
+  reads them keeps a state for each caller. Tests:
+  `readers_with_the_same_roles_share_a_state_until_one_reads_who_they_are`,
+  `users_a_filter_keeps_the_same_rows_for_share_a_state`,
+  `a_visuals_answer_is_shared_under_the_same_roles_only`. How fast an answer comes can tell a reader that
+  someone with the same rows asked the same before; nothing tells who. A session keeps up to 32 states (8 before), so
+  readers with different roles taking turns build none again; together they hold at most a quarter of the session's memory budget when there is
   one (their filtered copies of the secured columns and their own caches), the least recently
   used going first, and any model or data change (an edit, an undo, a refresh) builds them
   again. `dax.memory` reports them under `secured` (`states`, `bytes`, `builds`, `evictions`), and
@@ -571,7 +634,7 @@ without roles.
   - **removed:** the measures, calculated columns, calculated tables, calculation items and
     user-defined functions whose expression reads a hidden object (a measure calling such a
     function included); a query reading a derived calculated column fails as for the secured
-    column, since under the roles it is computed from it;
+    column, whether the data holds it or not (`role_metadata::derived_data`);
   - **expression removed, object kept:** a kept measure's KPI, detail rows and format string
     expression, a kept table's default detail rows expression, a kept calculation group's
     selection expressions and an item's format string expression, when they read a hidden object;
@@ -618,6 +681,36 @@ without roles.
   roles' reason and no filter card is sent. Under the server's roles an object-level security
   error names no object ("cannot find a table or column this needs"), so a measure's error does
   not tell what it reads; under View as alone it still names it.
+- **Values the author wrote in the report (2026-12-24, G566).** The roles filter the model's rows, not the
+  report's text, and an author writes values of rows into it: a filter's items, a picked slicer item,
+  excluded points, a member's colour, expanded members, a bookmark's selection. Under the server's roles
+  a value of a column whose rows they restrict, that no row they keep holds, is replaced by "(a value you
+  cannot see)" (in the interface's language) in the filter cards, slicers, formats, expansions, the state an
+  action answers, the filters handed to another report, and an export's "Applied filters". The same words
+  stand for a value no row holds, so they do not say that a hidden row exists. The filters still apply as
+  written; a filter the reader changes sends the phrase back harmlessly. A bound on a number or a date
+  (`>= 100`) is the author's rule and stays, and so does text typed as such: titles, text boxes, the names
+  of pages, bookmarks and groups, and a condition on a measure (`crates/engine/src/role_values.rs`).
+- **Errors (2026-12-24, G566).** When a role's row filter fails, the reader reads that the filters of its
+  roles cannot be applied, never why: the reason quoted the row the filter failed on. The author sees it
+  with View as. A query or `table.rows` that names a hidden table, column or measure gets the answer of a
+  name the model does not have, and so does nothing to say that it exists.
+- **Aggregation tables (2026-12-24, G566).** A user-defined aggregation table holds sums over every row of its
+  detail table, which a role's filter does not reach. The server's roles hide it as object security does: no
+  query or visual of the reader reads it, and what is computed from it goes too (Microsoft Learn,
+  "User-defined aggregations", has it closed to users with read-only access).
+- **DirectQuery tables (2026-12-24, G566).** Under roles, View as included, a visual over a DirectQuery table
+  is evaluated over the table read whole, then filtered by the roles: no filter, group or top N of it is
+  sent to the source. Until then such a visual read its columns apart, without the roles' row filters. A
+  reader's answer names the table read, not how many rows the source gave nor the statement sent.
+- **What the roles do not filter.** As in Power BI, a calculated table or column holds what its formula gave over
+  every row when the data was refreshed: a total per region stored in a column shows to who sees the
+  region, whatever sales the roles hide. Secure the calculated table, or use a measure.
+- **How it is checked.** `crates/mcp/tests/http_viewer/unseen.rs` serves one report to a reader of six roles
+  and asks everything a client can send: the page and its views, windows, searches, See records, tooltips,
+  drillthrough, bookmarks, filters, exports, some 130 DAX queries, `table.rows`, and an embed frame. An evaluator
+  of the test's own says which rows each role keeps; and the same questions to a file whose hidden rows
+  are other rows must have the same answers to the last count.
 - **Bookmarks and the viewer's state.** A bookmark applies whole for such a reader: its filter on
   a hidden column stays in force, so the visuals it reaches show the error, as with a report
   filter, and its other state (page, visibility, other filters) still applies. What the viewer
@@ -662,7 +755,10 @@ nothing, and the `POST` routes need the CSRF checks below.
 **What a reader's snapshot leaves out** (2026-12-23). A session is shared by its callers, so a
 reader's snapshot has no `last_command` and no `recovery`: they tell what someone else did. Of a
 filter card the author hid from readers it has the field and the flags, not the condition. The app
-never showed these to a reader; now the server does not send them.
+never showed these to a reader; now the server does not send them. **See records** tells a reader how
+many filters it applied and how many it could not, as the app shows it, not their text nor its
+query's: a condition may be a hidden card's, and a formula the model's. Over MCP this holds for a
+reader under model roles; any other reader may read the file whole.
 
 **A reader's report as they left it** (G41, 2026-12-23). A signed-in reader who comes back to a
 report finds the page, the slicers and the filters they had set
@@ -699,7 +795,31 @@ request.
 of the token it was made with (also in the logins file); on every request it takes the groups and
 roles of the tokens file's current entry for that name, and it ends when the entry is gone or holds
 another secret, after a reload of the file or a restart with `--viewer-logins-dir`. Rotating a token
-signs its browser logins out. Logins from the other modes keep the identity they were made with.
+signs its browser logins out. Logins from the other modes keep the identity they were made with:
+one made with an OIDC access token outlives the token, until 12 h have passed or its provider says that
+the session ended (next).
+
+**A sign-out at the provider** (G435, 2026-12-24; code `crates/auth/src/logout.rs`). OpenID Connect
+Back-Channel Logout 1.0: the provider posts a signed logout token to
+`POST <public URL>/oidc/backchannel-logout`. It is on for an issuer whose entry lists the client ids
+whose logout tokens the server takes, the clients people sign in with (404 otherwise):
+
+```json
+{"oidc": [{"issuer": "https://kc.example.com/realms/bi", "audiences": ["bicraft"],
+           "backchannel_logout_clients": ["my-cli"]}]}
+```
+
+- **What ends**: the browser logins and the login links made with that session's access tokens (the token's
+  `sid`), their open streams within a second or so, and the access tokens themselves, refused with
+  `token not active` on every route before their `exp`. A logout token without `sid`, or a login whose
+  token had none, is matched by person (`sub`): every session begun until then.
+- **What is checked** (§2.6): the signature with the issuer's keys, `iss`, `aud` (one of the clients
+  listed), `iat`, `exp`, the logout event, no `nonce`, and `sid` or `sub`. A refused one is a 400 and
+  counts as a failed sign-in of its address. A logout token is never an access token.
+- **Limits**: sessions that ended are remembered in memory, 4096 per issuer for 24 h, so after a restart
+  an access token of a session signed out is good again until its `exp` (its browser logins stay
+  ended). The provider must reach the server, so an ingress that routes paths needs this one (the Helm
+  charts' do not have it yet), and its call reaches one process: replicas do not tell each other. A login kept by a server older than this one has no session to match.
 
 **Signing out.** `POST /w/<id>/view/api/logout?v=<view>` (the page's view id and interaction token,
 with the CSRF checks below) ends the browser login whose cookie came with it, closes the page's own
@@ -710,6 +830,21 @@ login of the workspace (403 for anyone else). The browser app shows **Sign out**
 its status bar (a shell action of the browser page, `Shell::sign_out` in `crates/ui`: it is not an
 engine command because it ends the page's own HTTP login, which no engine session knows about);
 once the login ended, the page reloads and gets the server's sign-in answer.
+
+**What an ended right closes** (2026-12-23). Every request is authenticated and checked against the
+ACL again, so nothing is answered to a right that ended. A page also holds event streams open: its
+own, and the control channel's. Each looks every second at what let it in, and ends when the browser
+login has ended (signed out, expired, unused for 2 h, or ended by an owner), when the API token is
+gone from its file or holds another secret, or when the ACL no longer lets the identity in. What only
+a request can say, an OIDC token's expiry or a proxy's headers, is asked again at the latest an hour
+after the stream opened: it ends, and the page opens the next one. `{"all": true}` ends the login
+links not opened yet too.
+
+**Shares** (2026-12-23). The server keeps 1024 login links, 4096 logins, `--max-viewers` page views
+and 8 exports waiting to be fetched per workspace. One identity has an eighth of the links and of the
+logins at most, its oldest going first; when a workspace has no room for a page view or an export,
+the identity that holds the most gives up its oldest. So one identity, a script that asks for a page
+in a loop for instance, does not close what the others have open.
 
 **CSRF.** Each page load gets a private view id (`?v=`, bound to the identity that loaded the
 page: another identity's requests with it answer 404) and an interaction token (32 hex digits,
@@ -845,7 +980,7 @@ manifest set `requestedAccessTokenVersion` (`accessTokenAcceptedVersion`) to `2`
 carry the v2 issuer. A v2 access token's `aud` is the API's client id. Request tokens for this API,
 never for Microsoft Graph (Graph tokens are not meant to be validated by others).
 
-```sh
+```sh needs-server
 bicraft-cli serve --listen 0.0.0.0:7878 --public-url https://bicraft.example.com --root /data/workspaces \
   --auth-config /etc/bicraft/entra.json
 ```
@@ -872,18 +1007,63 @@ To restrict to a Workspace domain, use the file: `"required_claims": {"hd": "exa
 
 ### Keycloak
 
-Issuer `https://kc.example.com/realms/<realm>`. Add an **Audience** mapper to the client scope so
-access tokens carry `aud: bicraft` (by default they say `account`), and a group mapper for
-`groups` if wanted.
+Checked with Keycloak 26.8.0 on 2026-12-23 ("Checked against real providers"). Issuer
+`https://kc.example.com/realms/<realm>`, exactly as its discovery document writes it. In the realm:
+
+1. A **client scope** `bicraft`, *Include in token scope* on, with an **Audience** mapper whose
+   *Included Custom Audience* is `bicraft` (by default a token says `account`, or has no `aud` at all,
+   and is refused with `token not issued for this resource`), and, if groups are wanted, a **Group
+   Membership** mapper with the claim name `groups`. Turn its *Full group path* **off**: when on,
+   the group `bi-team` arrives as `/bi-team` and the grant is `group:/bi-team`.
+2. The scope added to the clients people sign in with, as a default scope.
+3. Realm roles (`bicraft-editor`) given to people; they arrive in `realm_access.roles`.
 
 ```json
 {"oidc": [{"issuer": "https://kc.example.com/realms/bi", "audiences": ["bicraft"],
-           "roles_claim": "realm_access.roles", "email_claim": "email"}],
+           "roles_claim": "realm_access.roles", "required_scopes": ["bicraft"],
+           "introspection": {"endpoint": "https://kc.example.com/realms/bi/protocol/openid-connect/token/introspect",
+                             "client_id": "bicraft", "client_secret_file": "/etc/bicraft/introspection-secret",
+                             "jwt": true}}],
  "acl": [{"subject": "role:bicraft-editor", "workspaces": "*"}]}
 ```
 
+The `introspection` part is optional. Keycloak's access tokens are all JWTs, so it does nothing
+without `"jwt": true`; with it, a session ended in Keycloak is refused at the next question
+(`cache_secs`). It needs a confidential client (`bicraft` here) that the token's audience names:
+Keycloak calls any other token inactive. **Lightweight access tokens** (a client's *Always use
+lightweight access token*) carry no audience, subject, role or group: they work only this way.
+
+Keys: RS256, PS256, ES256, ES384 and EdDSA (Ed25519) work, ES512 does not. A new key is picked up by
+the first token it signs; two changes within `jwks_min_refetch_secs` (30) leave the tokens of the
+second refused until it has passed. A key removed from the realm stays accepted until the keys are
+next fetched: `jwks_refresh_secs` (3600) at most.
+
+A sign-out in Keycloak ends the viewer logins made with its tokens when the client people sign in with
+has the *Backchannel logout URL* `https://bicraft.example.com/oidc/backchannel-logout`, *Backchannel
+logout session required* on, and its id in `backchannel_logout_clients`.
+
 Client roles: `"roles_claim": "resource_access.bicraft.roles"`. Keycloak also brokers SAML and
 LDAP identities, so they reach BIcraft as OIDC tokens.
+
+### Dex
+
+Checked with Dex 2.47.0 on 2026-12-23. Its access tokens are JWTs whose `aud` is the client the
+person signed in with. Give BIcraft a client of its own, name the sign-in clients in its
+`trustedPeers`, and have them ask for the scope `audience:server:client_id:bicraft` besides `groups`
+and `email`:
+
+```yaml
+staticClients:
+  - {id: bicraft, name: BIcraft, secretEnv: BICRAFT_CLIENT_SECRET, trustedPeers: [cli]}
+  - {id: cli, name: Command line, public: true}
+```
+
+```sh
+bicraft-cli serve ... --oidc-issuer https://dex.example.com/dex --oidc-audience bicraft --grant 'group:bi-team=*'
+```
+
+Dex tokens carry no `scope` claim (leave `required_scopes` out) and no roles. Dex keeps one
+refresh token per person and client: signing in again with the same client ends the previous one.
 
 ### Okta and Auth0
 
@@ -913,10 +1093,16 @@ Custom namespaced claims work as claim names: `"groups_claim": "https://example.
 oauth2-proxy in reverse-proxy mode sends `X-Forwarded-User`, `X-Forwarded-Email` and
 `X-Forwarded-Groups` (`--pass-user-headers`, on by default): the defaults.
 
-```sh
+```sh needs-server
 bicraft-cli serve --listen 0.0.0.0:7878 --allow-host bicraft.example.com --root /data/workspaces \
   --trusted-proxy 10.42.0.0/16 --grant 'group:bi-team@example.com=*'
 ```
+
+**Signing out** (seen with oauth2-proxy 7.13.0 and Keycloak): `/oauth2/sign_out` ends the proxy's
+own session only. The provider's goes on, so the next page signs the same person in again without a
+question. Give the proxy the provider's logout address too, for Keycloak
+`--backend-logout-url 'https://kc.example.com/realms/bi/protocol/openid-connect/logout?id_token_hint={id_token}'`.
+`X-Forwarded-User` is the token's `sub`, an opaque id with Keycloak: grant by e-mail or group.
 
 Behind ingress-nginx with `auth-url` (oauth2-proxy as the auth service), the identity comes back
 as `X-Auth-Request-User`/`-Email`/`-Groups` through `auth-response-headers`, and the trusted peer
@@ -934,6 +1120,59 @@ bicraft-cli serve ... --api-tokens /etc/bicraft/tokens.json --grant 'role:agent=
 ```
 
 Mixed modes are common: OIDC for people, tokens for agents, in one file or with both flag sets.
+
+## Checked against real providers
+
+The gate tests the server against a provider written with it (`testsupport/idp.rs`). This command
+repeats the checks against real ones, run on loopback as black boxes; it is not part of the gate, and
+a provider that is not named is skipped with a note:
+
+```sh
+cargo xtask idp-check --keycloak keycloak-26.8.0 --oauth2-proxy ./oauth2-proxy --dex ./dex
+```
+
+`--keycloak` is an unpacked release from Keycloak's download page (Java 21 on `PATH`; `openssl`
+for the certificate-bound tokens and `faketime` for the clocks, each skipped without it);
+`oauth2-proxy` is a release binary; `dex` comes out of its image:
+
+```sh
+docker create --name dex-copy dexidp/dex:latest && docker cp dex-copy:/usr/local/bin/dex . && docker rm dex-copy
+```
+
+The command makes the realm, the people, the passwords and the certificates for the run, prints
+none of them, and stops what it started. Results on 2026-12-23, Linux:
+
+| Checked | Keycloak 26.8.0 | Dex 2.47.0 |
+|---|---|---|
+| From the 401 to the issuer's metadata (RFC 9728, RFC 8414) | yes | |
+| Browser sign-in with PKCE and refresh, by BIcraft's own client ([sign-in.md](sign-in.md)) | yes | yes |
+| Device code | yes | |
+| Access by role; by group | yes; yes | none; yes |
+| Sign-out: refresh refused, token inactive when introspected | yes | no sign-out |
+| Tokens signed RS256; PS256, ES256, ES384, EdDSA | yes; yes | yes |
+| Another audience, none, an ID or a refresh token: refused | yes | another audience |
+| Expired token; clock 30 s and 3 min off, leeway 60 and 300 s | yes | |
+| Introspection of JWTs; lightweight tokens | yes; yes | yes |
+| New key while the server runs; a second within 30 s; a withdrawn key | yes | new key |
+| Certificate-bound tokens on the server's own TLS: its certificate, another, none | yes | not offered |
+| The viewer: login link, its sign-out | yes | |
+| oauth2-proxy 7.13.0 in front: sign-in, editor and reader, sign-out | yes | |
+
+What the run changed: introspection of JWTs (`"jwt": true`) was missing, so a session ended in
+Keycloak could not be seen; the setup steps above lacked the group path, the introspecting client's
+audience and the proxy's sign-out. Not checked: DPoP, a cloud provider
+([G435](gaps-open.md#g435-sign-in-not-checked-with-a-cloud-identity-provider-2026-12-23)).
+
+Run again on 2026-12-24 with Keycloak 26.8.0 alone, on Linux (48 checks passed; the clocks, oauth2-proxy
+and Dex skipped, not on that machine), with these added:
+
+- **A sign-out at Keycloak** ends the viewer login of that session and its access token, not the person's
+  other session; an administrator's sign-out of the person ends that one too (back-channel logout).
+- **Opaque tokens.** Keycloak issues none: a small gateway of the check's hands out handles for its tokens and
+  passes their introspection on, so the answers read are Keycloak's. Accepted, unknown, and refused after the
+  sign-out.
+- **HTTPS under the run's own authority**: Keycloak's keys and its introspection are read when
+  `BICRAFT_CA_FILE` names the authority, and refused without it.
 
 ## Security notes
 
@@ -957,7 +1196,8 @@ Mixed modes are common: OIDC for people, tokens for agents, in one file or with 
   again), certificate-bound JWTs in `crates/auth/tests/oidc.rs` (the matching certificate in
   base64url and hex, another one, none, the header from an untrusted address, unbound tokens with
   and without `--require-bound-tokens`, confirmation methods BIcraft cannot check, a malformed
-  header, the configuration refusals), `crates/mcp/tests/http_auth.rs` (the same over real sockets:
+  header, the configuration refusals), JWTs introspected when `jwt` asks (there too: a session ended
+  at the provider, a lightweight token, the token's own binding kept), `crates/mcp/tests/http_auth.rs` (the same over real sockets:
   401/403/400 with `WWW-Authenticate`, both metadata documents, ACL 404 identical to a missing
   workspace, duplicate credentials, non-loopback binding refused without authentication, hostile
   headers, 429 with `Retry-After` per identity and per address, a changed tokens file applied
@@ -981,6 +1221,7 @@ Mixed modes are common: OIDC for people, tokens for agents, in one file or with 
 
 ## Left for later
 
+- A cloud provider (G435).
 - The server's own TLS: the reason OCSP refused a client certificate is not logged; OCSP over
   HTTPS and for intermediate CAs (`--tls-client-ocsp` asks about the end-entity certificate over
   plain HTTP; "Client certificates checked by OCSP").

@@ -16,7 +16,8 @@ Learn, *Microsoft identity platform* (the v2.0 authorize, token and device code 
 scope); `[MS-TDS]` 2.2.6.4 (`LOGIN7`: `FeatureExt`, `FEDAUTH`, `SSPI`), 2.2.6.5 (`PRELOGIN`:
 `FEDAUTHREQUIRED`, `NONCEOPT`), 2.2.6.8 (SSPI message), 2.2.7.22 (`SSPI` token); `[MS-NLMP]` for
 the NTLM messages of the test server. Tested only against local test servers: a provider of our
-own (`bicraft_auth::fake_provider`), the scripted TDS server and the test HTTP server. No real
+own (`bicraft_auth::fake_provider`), the scripted TDS server and the test HTTP server; the OAuth
+client itself (browser flow, refresh, device code) also against Keycloak and Dex, below. No real
 tenant, Azure SQL database, SharePoint site or domain controller was used.
 
 ## Organizational account (Microsoft Entra ID)
@@ -109,7 +110,7 @@ Tokens, codes and verifiers have a `Debug` that hides them; answers (`source.sig
 never hold one; an error from the provider shows its code and the first line of its
 description. Both commands are refused in server mode (a shared session would lend its
 sign-in to every user) and to readers. Requests go over HTTPS (rustls with the bundled Mozilla
-roots, no proxy, 30 s timeout, 256 KiB answers, no redirects); `http://` only to a loopback host.
+roots and an [organization's own](auth.md#an-organizations-own-authority), no proxy, 30 s timeout, 256 KiB answers, no redirects); `http://` only to a loopback host.
 
 ## SQL Server: the access token in TDS
 
@@ -159,6 +160,20 @@ Permissions › *Windows: use my current credentials* / *use alternate credentia
   forgets both. A web source signed in with a device code sends the bearer token. The refusals.
 - `bicraft-ui` (`src/tests/signin_ui_tests.rs`): Sign in… runs `source.sign_in`, the page is
   opened, the list follows the sign-in to *Signed in as …*, Sign out runs `source.sign_out`.
+
+## The OAuth client against real providers
+
+`cargo xtask idp-check` ([auth.md](auth.md#checked-against-real-providers)) runs this client against
+Keycloak 26.8.0 and Dex 2.47.0 on loopback (2026-12-23): the browser flow with PKCE, the refresh, a
+refresh after the sign-out (`invalid_grant`), and with Keycloak the device code. No fault was found in
+it. `source.sign_in` itself addresses Microsoft Entra ID's paths, so these providers cannot be
+named there; what they ask of any client of this kind:
+
+- Keycloak matches the redirect's path: register `http://localhost/` (any port), not `http://localhost`.
+- The person needs the realm role `offline_access` (a default role), since BIcraft asks for that
+  scope; else Keycloak answers `not_allowed`.
+- A Keycloak client that requires PKCE wants a challenge with the device code too, which RFC 8628
+  does not have and BIcraft does not send: use a client without that requirement for the device flow.
 
 ## What needs a real tenant to verify
 

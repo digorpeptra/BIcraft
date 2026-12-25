@@ -246,6 +246,8 @@ pub enum Then {
     Nothing,
     /// Keep it as the Info page's `file.inspect`.
     Inspect,
+    /// The other program's changes brought in, or not ([`crate::other_program::answer`]).
+    Outside { over: bool },
     /// Keep it as the output of a Backstage Export task (its id).
     Output(&'static str),
     /// As [`Then::Output`], then the shell's download of the workspace file written (the
@@ -264,6 +266,8 @@ pub enum Then {
     Form,
     /// The names a picker of the open form asked for ([`crate::form::looked_up`]).
     Lookup(crate::registry::Obj),
+    /// What the map of the Add a map type form can be matched by (`map_keys.rs`).
+    MapKeys,
     /// The answer of a `recovery.*` command or an automatic save ([`crate::recovery::answer`]).
     Recovery(&'static str),
     /// The values of a column for the Filters pane (field text, the snapshot revision asked at).
@@ -328,6 +332,10 @@ pub enum Then {
     DateTable,
     /// The databases of the Model view's cards, for this revision of the model (`sources.list`).
     Databases(u64),
+    /// The sources of a report whose refresh was refused its files ([`crate::file_access::answer`]).
+    FileAccess,
+    /// The rows of tables just loaded, and what their load said ([`crate::data_load::answer`]).
+    Loaded(String),
     /// The answers of Mark as date table ([`crate::mark_date_dialog::answer`]).
     MarkDate(crate::mark_date_dialog::Step),
     /// The answer of Manage aggregations' Apply all ([`crate::aggs_dialog::answer`]).
@@ -341,6 +349,8 @@ pub enum Then {
     Roles(crate::roles_dialog::Step),
     /// The values of the column the Groups dialog groups ([`crate::group_dialog::values_answer`]).
     GroupValues,
+    /// The measure the Quick measures dialog made ([`crate::quick_dialog::made`]).
+    QuickMade,
     /// The values of the Quick measures dialog's filter column ([`crate::quick_dialog::values_answer`]).
     QuickValues(String),
     /// The answer of the DAX query view's Run or Update model ([`crate::dax_query::answer`]).
@@ -395,6 +405,7 @@ pub struct Doc {
     error: Option<String>,
     offline: Offline,
     status: String,
+    status_seen: Option<(String, f64, Option<u64>)>,
     access: Option<String>,
     shown: Option<Rendered>,
     texture: Option<(Key, TextureHandle)>,
@@ -411,7 +422,21 @@ pub struct Doc {
     cmd: crate::ribbon::DocUi,
     refused: bool,
     ended: bool,
+    failed: Option<(&'static str, String)>,
+    outside: Option<crate::other_program::Ask>,
     autosave: crate::recovery::Clock,
+    formula: crate::formula::FormulaBar,
+    filters: crate::filters_pane::FiltersUi,
+    selection: crate::selection_pane::SelectionUi,
+    format: crate::format_pane::FormatUi,
+    bookmarks: crate::bookmarks_pane::BookmarksUi,
+    sync: crate::sync_pane::SyncUi,
+    scroll: crate::pages::Scrolls,
+    gantt: crate::pages::GanttViews,
+    rows: crate::visual_rows::Rows,
+    cells: Option<crate::cell_select::CellSel>,
+    words: crate::outline::Places,
+    drill_role: std::collections::HashMap<String, String>,
 }
 
 impl Doc {
@@ -448,6 +473,8 @@ struct Offline {
     wait_ms: Option<u64>,
     /// When the wait ends (egui's time).
     until: Option<f64>,
+    /// What it said of its failure ([`Update::Error`]).
+    said: Option<String>,
 }
 
 impl Offline {
@@ -470,8 +497,18 @@ impl Offline {
 pub const DOC_TABS_H: f32 = 30.0;
 /// Most commands kept in [`App::sent`].
 const MAX_SENT: usize = 500;
-/// The first frames `BICRAFT_TIMINGS` tells ([`bicraft_env::timings`]).
-const TIMED_FRAMES: u32 = 12;
+
+/// How many of the window's frames `BICRAFT_TIMINGS` tells ([`bicraft_env::timings`]): the first
+/// 12, or `BICRAFT_TIMINGS_FRAMES` (a run of hours followed frame by frame).
+fn timed_frames() -> u32 {
+    static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        bicraft_env::var("BICRAFT_TIMINGS_FRAMES")
+            .ok()
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(12)
+    })
+}
 
 pub struct App {
     pub lang: Lang,
@@ -488,6 +525,11 @@ pub struct App {
     pub loaded: Option<Loaded>,
     pub error: Option<String>,
     pub status: String,
+    /// The status message seen last, when it came and the document's revision then
+    /// ([`App::age_status`]).
+    status_seen: Option<(String, f64, Option<u64>)>,
+    /// A status message that the focused control says by its own state: shown, not said again.
+    pub said_by_focus: Option<String>,
     /// Text to put on the clipboard at the next frame ([`crate::backstage::diagnostics_answer`]).
     pub copy_out: Option<String>,
     /// A server's answer: `reader`, `editor` or `owner`.
@@ -515,6 +557,10 @@ pub struct App {
     /// The caller's access to the active document ended ([`Update::Ended`]): the window shows
     /// only that ([`crate::reading::ended_view`]).
     pub ended: bool,
+    /// The last command that failed and what [`App::error`] said of it.
+    pub(crate) failed: Option<(&'static str, String)>,
+    /// What the window asks about the file another program changed ([`crate::other_program`]).
+    pub(crate) outside: Option<crate::other_program::Ask>,
     /// The active document's source failed and has sent nothing since ([`Update::Error`]); a
     /// refused command is not one of its failures.
     offline: Offline,
@@ -525,7 +571,7 @@ pub struct App {
     /// state is in the fields above.
     docs: Vec<Doc>,
     active: usize,
-    /// Frames begun, up to [`TIMED_FRAMES`], and the page drawing last told, for
+    /// Frames begun, up to [`timed_frames`], and the page drawing last told, for
     /// [`bicraft_env::timings`].
     frames: u32,
     timed_page: Option<Key>,
@@ -572,6 +618,8 @@ pub struct App {
     pub shell: Shell,
     fonts: bool,
     pub(crate) pages: Option<Pages>,
+    /// The snapshots and the visuals' rows received, freed off the window's thread.
+    pub(crate) kept: crate::discard::Kept,
     sync_render: bool,
     pub(crate) texture: Option<(Key, TextureHandle)>,
     /// The page on screen (rendered image and hit map).
@@ -669,6 +717,8 @@ impl App {
             prefs.tab = Tab::Report.name().to_string();
         }
         App {
+            failed: None,
+            outside: None,
             lang: Lang::from_tag(&tag),
             os: egui::os::OperatingSystem::from_target_os(),
             ui_tag: tag,
@@ -679,6 +729,8 @@ impl App {
             loaded: None,
             error: None,
             status: String::new(),
+            status_seen: None,
+            said_by_focus: None,
             copy_out: None,
             access: None,
             said: Default::default(),
@@ -721,6 +773,7 @@ impl App {
             shell,
             fonts: false,
             pages: None,
+            kept: crate::discard::Kept::default(),
             sync_render: false,
             texture: None,
             shown: None,
@@ -774,6 +827,9 @@ impl App {
     /// Opens a file or project (the worker starts on the next frame).
     pub fn open_path(&mut self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if crate::get_data::opened(self, &path) {
+            return;
+        }
         let now = self.now();
         self.prefs.add_recent(&path, now);
         self.save_prefs();
@@ -920,6 +976,7 @@ impl App {
         swap(&mut self.error, &mut d.error);
         swap(&mut self.offline, &mut d.offline);
         swap(&mut self.status, &mut d.status);
+        swap(&mut self.status_seen, &mut d.status_seen);
         swap(&mut self.access, &mut d.access);
         swap(&mut self.shown, &mut d.shown);
         swap(&mut self.texture, &mut d.texture);
@@ -936,7 +993,22 @@ impl App {
         swap(&mut self.cmd, &mut d.cmd);
         swap(&mut self.refused, &mut d.refused);
         swap(&mut self.ended, &mut d.ended);
+        swap(&mut self.failed, &mut d.failed);
+        swap(&mut self.outside, &mut d.outside);
         swap(&mut self.autosave, &mut d.autosave);
+        // what is typed, read or scrolled goes by names two documents may share
+        swap(&mut self.formula, &mut d.formula);
+        swap(&mut self.filters, &mut d.filters);
+        swap(&mut self.selection, &mut d.selection);
+        swap(&mut self.panes.format, &mut d.format);
+        swap(&mut self.bookmarks, &mut d.bookmarks);
+        swap(&mut self.sync, &mut d.sync);
+        swap(&mut self.scroll, &mut d.scroll);
+        swap(&mut self.gantt, &mut d.gantt);
+        swap(&mut self.rows, &mut d.rows);
+        swap(&mut self.cells, &mut d.cells);
+        swap(&mut self.words, &mut d.words);
+        swap(&mut self.drill.role, &mut d.drill_role);
     }
 
     /// The active document's state, leaving the fields empty.
@@ -1000,6 +1072,25 @@ impl App {
         self.page_tabs = PageTabs::default();
         if let Some(Confirm::CloseDoc(_)) = self.confirm {
             self.confirm = None;
+        }
+        self.let_go();
+    }
+
+    /// A document closed: what the window's caches hold of it goes too, instead of staying until
+    /// another report takes its place.
+    fn let_go(&mut self) {
+        self.visual_values.forget();
+        self.focus_view = crate::focus::FocusCache::default();
+        self.mobile.forget();
+        self.panes.forget_trees();
+        self.canvas.forget();
+        let shown = self.loaded.iter();
+        let seqs: Vec<u64> = shown
+            .chain(self.docs.iter().filter_map(|d| d.loaded.as_ref()))
+            .map(|l| l.seq)
+            .collect();
+        if let Some(p) = &mut self.pages {
+            p.keep_only(&seqs);
         }
     }
 
@@ -1109,7 +1200,7 @@ impl App {
         }
         let mut c = c;
         // a password, key or token goes to the session, never into this history
-        if c.id == crate::get_data::CREDENTIALS {
+        if [crate::get_data::CREDENTIALS, crate::options_dialog::NETWORK_PROXY].contains(&c.id) {
             for k in ["password", "key", "token", "secret_access_key", "session_token"] {
                 if let Some(pw) = c.params.get_mut(k) {
                     *pw = Value::Null;
@@ -1219,7 +1310,7 @@ impl App {
             self.new_project_folder = Some((name.to_string(), template));
             return self.new_project_picked(true);
         }
-        self.run(actions::project_new(".", name), Then::Nothing)
+        self.run(actions::project_new(".", name, &self.ui_tag), Then::Nothing)
     }
 
     /// New project's folder dialog, every frame: once the folder is picked (on a later frame
@@ -1278,8 +1369,10 @@ impl App {
 
     /// Takes in one update of the active document's source.
     fn handle(&mut self, u: Update) {
+        use crate::discard::own;
+        use crate::engine_words::said;
         match u {
-            Update::Status(s) => self.status = s,
+            Update::Status(s) => self.status = own(s),
             Update::Loading(table) => {
                 self.status = crate::tr!(
                     self.lang,
@@ -1296,13 +1389,20 @@ impl App {
                 let first = self.loaded.is_none() && l.snap.get("model").is_some_and(Value::is_object);
                 crate::visual_scroll::searched(self, &l.snap);
                 crate::flash::note(self, &l.snap);
+                // (a viewer that turns the pages in the window edits its snapshot: `follow`)
+                if !self.shell.view_only {
+                    self.kept.keep(&l.snap);
+                    self.kept.keep(&l.assets);
+                }
                 self.loaded = Some(l);
                 // the server answers again: its failure is over (a refused command's `✕` stays, and
                 // a file that does not open, whose empty session follows)
-                if std::mem::take(&mut self.offline).counts()
-                    && self.error.as_ref().is_some_and(|e| !e.starts_with('✕'))
-                {
+                let was = std::mem::take(&mut self.offline);
+                if was.counts() && self.error.as_ref().is_some_and(|e| !e.starts_with('✕')) {
                     self.error = None;
+                } else {
+                    // (until the file reads, `Update::Read`)
+                    self.offline.said = was.said;
                 }
                 // a cross-report drillthrough waiting for this report
                 crate::drill::cross_ready(self);
@@ -1320,14 +1420,24 @@ impl App {
                 crate::import_notes::arrived(self);
             }
             Update::Error(e) => {
+                let e = said(self.lang, &own(e)).into_owned();
+                self.offline.said = Some(e.clone());
                 self.error = Some(e);
                 self.offline.on = true;
             }
+            Update::Read => {
+                let said = std::mem::take(&mut self.offline).said;
+                if said.is_some() && self.error == said {
+                    self.error = None;
+                }
+            }
+            Update::Outside(what) => crate::other_program::arrived(self, own(what)),
             Update::Offline { wait_ms } => {
                 self.offline = Offline {
                     on: true,
                     wait_ms: Some(wait_ms),
                     until: None,
+                    said: self.offline.said.take(),
                 };
             }
             Update::Ended => self.end_access(),
@@ -1341,6 +1451,7 @@ impl App {
                 crate::reading::on_access(self);
             }
             Update::Interacted(r) => {
+                let r = own(r);
                 self.answers = self.answers.saturating_add(1);
                 if let Ok(v) = &r {
                     crate::rich::interacted(self, v);
@@ -1348,7 +1459,7 @@ impl App {
                 }
                 if let Err(e) = r {
                     // the viewer's refused-action message: `✕ reason`
-                    self.error = Some(format!("✕ {e}"));
+                    self.error = Some(format!("✕ {}", said(self.lang, &e)));
                 }
             }
             Update::Files(r) => self.files = Some(r),
@@ -1359,14 +1470,34 @@ impl App {
             }
             Update::Refused(why) => {
                 self.refused = true;
-                self.strip_note = Some(clip(&why, 300));
+                self.strip_note = Some(clip(&said(self.lang, &why), 300));
             }
             Update::Ran { tag, result } => {
                 let Some(pos) = self.calls.iter().position(|c| c.0 == tag) else {
                     return;
                 };
                 let (_, id, then) = self.calls.remove(pos);
+                // (a window of a visual's rows is large, and kept as it came)
+                let result = match then {
+                    Then::Rows(_) => result,
+                    _ => own(result),
+                };
                 self.answers = self.answers.saturating_add(1);
+                if result.is_err() {
+                    self.cmd.flash.refused();
+                }
+                // the message of a command that failed goes once the command succeeds
+                if result.is_ok()
+                    && self
+                        .failed
+                        .take_if(|f| f.0 == id)
+                        .is_some_and(|f| self.error == Some(f.1))
+                {
+                    self.error = None;
+                }
+                let dragged = (id == "relationship.add")
+                    .then(|| self.model_view.dragged.take())
+                    .flatten();
                 if id == "objects.import"
                     && let Ok(v) = &result
                 {
@@ -1381,12 +1512,18 @@ impl App {
                     self.save_prefs();
                 }
                 // (an embed token is shown by its dialog only, never kept for the control channel)
-                if self.control.attached() && !matches!(then, Then::Embed(_)) {
+                if self.control.awaits(tag) && !matches!(then, Then::Embed(_)) {
                     if self.answered.len() >= 8 {
                         drop(self.answered.remove(0));
                     }
                     self.answered.push((tag, result.clone()));
                 }
+                // (the control channel keeps the engine's words; the script's window reads the line
+                // number in them first)
+                let result = match then {
+                    Then::Tmdl(_) => result,
+                    _ => result.map_err(|e| crate::engine_words::refusal(self.lang, id, e)),
+                };
                 match (then, result) {
                     (Then::Output(task), r) => self.output = Some((task, Some(r))),
                     (Then::Download(task, file), r) => {
@@ -1406,12 +1543,18 @@ impl App {
                         self.output = Some((task, Some(r)));
                     }
                     (Then::Inspect, r) => self.info = Some(r),
+                    (Then::Show(id), r) if crate::data_age::refused(self, id, &r) => {}
+                    (Then::Show(id), r) if crate::file_access::refused(self, id, &r) => {}
+                    (Then::Show(id), r) if crate::source_settings::refused(self, id, &r) => {}
+                    (Then::Loaded(said), r) => crate::data_load::answer(self, said, r),
+                    (Then::FileAccess, r) => crate::file_access::answer(self, r),
                     (Then::Show(id), r) => {
                         self.cmd.view = None;
                         self.cmd.result = Some((id, Some(r)));
                     }
                     (Then::Form, r) => crate::form::answer(self, tag, r),
                     (Then::Lookup(_), r) => crate::form::looked_up(self, tag, r),
+                    (Then::MapKeys, r) => crate::map_keys::answer(self, tag, r),
                     (Then::Recovery(what), r) => crate::recovery::answer(self, what, r),
                     (Then::FilterValues(field, rev), r) => {
                         crate::filters_pane::values_answer(self, &field, rev, r)
@@ -1466,11 +1609,29 @@ impl App {
                     (Then::FormatEdit { page, visual }, r) => {
                         crate::format_pane::edit_answer(self, &page, &visual, r)
                     }
+                    (Then::Outside { over }, r) => crate::other_program::answer(self, over, r),
                     (Then::SizeMove, r) => crate::size_card::answer(&mut self.panes.format.size, &r),
                     (Then::FormatValues { field, revision }, r) => {
                         crate::format_pane::values_answer(self, field, revision, r)
                     }
-                    (_, Err(e)) => self.error = Some(format!("✕ {id}: {}", clip(&e, 600))),
+                    // columns dropped on each other that no many-to-one relates: the dialog, where
+                    // the cardinality its message speaks of is chosen
+                    (Then::Nothing, Err(_)) if let Some(ends) = dragged => {
+                        crate::relationships_dialog::open_new(self, ends);
+                    }
+                    (_, Err(e)) => {
+                        // the command by its name; its id for a developer
+                        let what = match crate::registry::find(id) {
+                            Some(c) if !self.prefs.developer => c.text(self.lang),
+                            _ => id,
+                        };
+                        let text = format!("✕ {what}: {}", clip(&said(self.lang, &e), 600));
+                        if id == "file.save" {
+                            self.outside = crate::other_program::refused(&e);
+                        }
+                        self.failed = Some((id, text.clone()));
+                        self.error = Some(text);
+                    }
                     // the file holds what BIcraft alone draws (G256, docs/right-to-left.md)
                     (Then::Nothing, Ok(v)) if id == "file.save" && self.turned_for_desktop() => {
                         self.status = crate::filter_pane_ui::saved_turned(self.lang, &v);
@@ -1487,6 +1648,7 @@ impl App {
                     (Then::Nothing, Ok(_)) => {}
                     (Then::Clipboard, Ok(v)) => crate::canvas::copied(self, &v),
                     (Then::SelectPasted, Ok(v)) => crate::canvas::pasted(self, &v),
+                    (Then::QuickMade, Ok(v)) => crate::quick_dialog::made(self, &v),
                     (Then::SelectVisual, Ok(v)) => {
                         if let (Some(page), Some(visual)) = (
                             v.get("page").and_then(Value::as_str),
@@ -1539,7 +1701,7 @@ impl App {
 
     /// Whether the active document's session runs in this process (a file, a new project, a
     /// recovered model), not on a server.
-    fn local_session(&self) -> bool {
+    pub(crate) fn local_session(&self) -> bool {
         matches!(
             self.origin,
             Some(
@@ -1624,6 +1786,7 @@ impl App {
             self.cmd.problems.open = std::mem::take(&mut self.problems_wanted);
             self.filters = crate::filters_pane::FiltersUi::default();
             self.selection = crate::selection_pane::SelectionUi::default();
+            self.formula = crate::formula::FormulaBar::default();
             self.refused = false;
             self.autosave = crate::recovery::Clock::default();
             if self.docs.is_empty() {
@@ -1635,7 +1798,7 @@ impl App {
 
     /// Starts a pending source and takes in what the sources and the renderer sent.
     pub fn logic(&mut self, ctx: &egui::Context) {
-        if self.frames < TIMED_FRAMES && timings::on() {
+        if timings::on() && self.frames < timed_frames() {
             self.frames = self.frames.saturating_add(1);
             timings::mark(&format!("frame {} starts", self.frames));
         }
@@ -1650,7 +1813,7 @@ impl App {
             }
             self.fonts = true;
         }
-        crate::egui_names::follow(ctx, self.lang);
+        crate::egui_names::follow(ctx, self.lang, &self.window_name());
         crate::parts::follow(self, ctx);
         crate::faces::follow(self, ctx);
         let c = ctx.clone();
@@ -1671,10 +1834,26 @@ impl App {
                 }
             }
         }
+        if let Some(w) = &self.worker {
+            w.set_shown(true);
+        }
+        for d in &self.docs {
+            if let Some(w) = &d.worker {
+                w.set_shown(false);
+            }
+        }
         let updates = self.worker.as_ref().map(Worker::poll).unwrap_or_default();
         for u in updates {
             self.handle(u);
         }
+        if self.loaded.is_none() {
+            crate::formula::forget(ctx);
+        }
+        if let Some(p) = &mut self.pages {
+            p.receive();
+        }
+        // here too: a window that another covers runs this and draws nothing
+        self.kept.sweep();
         // a text an answer asked to copy (About's diagnostics)
         if let Some(text) = self.copy_out.take() {
             ctx.copy_text(text);
@@ -1718,6 +1897,7 @@ impl App {
         }
         // the control channel's requests run here, between frames, as the UI's own clicks
         crate::control::pump(self, ctx);
+        self.age_status(ctx);
         // autosave: every open document, not only the one shown
         crate::recovery::tick(self, ctx);
         for i in 0..self.docs.len() {
@@ -1758,9 +1938,51 @@ impl App {
         }
     }
 
+    /// A status message tells of the document as it was when it came ("Saved automatically"): it
+    /// goes once the document has changed since, but not before it could be read.
+    fn age_status(&mut self, ctx: &egui::Context) {
+        if self.status.is_empty() {
+            self.status_seen = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let revision = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.snap.get("revision").and_then(Value::as_u64));
+        let (since, then) = match &self.status_seen {
+            Some((text, since, then)) if *text == self.status => (*since, *then),
+            _ => {
+                self.status_seen = Some((self.status.clone(), now, revision));
+                return;
+            }
+        };
+        if then == revision {
+            return;
+        }
+        let left = since + crate::action_words::SHOWN_SECS - now;
+        if left <= 0.0 {
+            self.status.clear();
+            self.status_seen = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+
     /// The window's title (tests).
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// The window's name for a screen reader: the title without its dot (Save says that there are
+    /// unsaved changes), so that an edit does not have it read again.
+    fn window_name(&self) -> String {
+        let title = self.window_title();
+        let name = title.trim_start_matches("● ");
+        if self.origin.is_none() {
+            return name.to_string();
+        }
+        format!("{name} - BIcraft")
     }
 
     /// The window's title: `● file` (`●` when the model or the report has unsaved edits; with
@@ -1804,7 +2026,11 @@ impl App {
         self.window_ui(ui);
         crate::keyboard::finish(self, ui.ctx());
         crate::faces::after(self, ui.ctx());
-        if self.frames < TIMED_FRAMES && timings::on() {
+        self.kept.sweep();
+        if let Some(p) = &mut self.pages {
+            p.kept.sweep();
+        }
+        if timings::on() && self.frames < timed_frames() {
             timings::mark(&format!("frame {} laid out", self.frames));
         }
     }
@@ -1901,6 +2127,7 @@ impl App {
             self.connect_ui(ui.ctx());
             self.confirm_ui(ui.ctx());
             crate::recovery::prompt(self, ui.ctx());
+            crate::other_program::show(self, ui.ctx());
             crate::form::show(self, ui.ctx());
             crate::palette::show(self, ui.ctx());
             return;
@@ -1965,7 +2192,7 @@ impl App {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
-                            if widgets::error_bar(ui, &e, l.t("Close", "Fermer")) {
+                            if widgets::error_bar(ui, "window", &e, l.t("Close", "Fermer")) {
                                 self.error = None;
                             }
                         });
@@ -1994,6 +2221,8 @@ impl App {
         crate::param_dialog::show(self, ui.ctx());
         crate::date_table_dialog::show(self, ui.ctx());
         crate::mark_date_dialog::show(self, ui.ctx());
+        crate::file_access::show(self, ui.ctx());
+        crate::data_age::show(self, ui.ctx());
         crate::folder_menu::show(self, ui.ctx());
         crate::icon_gallery::show(self, ui.ctx());
         crate::viscalc_dialog::show(self, ui.ctx());
@@ -2025,6 +2254,7 @@ impl App {
         self.connect_ui(ui.ctx());
         self.confirm_ui(ui.ctx());
         crate::recovery::prompt(self, ui.ctx());
+        crate::other_program::show(self, ui.ctx());
         crate::palette::show(self, ui.ctx());
     }
 
@@ -2422,7 +2652,7 @@ impl App {
                         l,
                         "Search commands ({shortcut})",
                         "Rechercher une commande ({shortcut})",
-                        shortcut = crate::chord_label::label("Ctrl+Shift+P", right.ctx().os())
+                        shortcut = crate::chord_label::keys("Ctrl+Shift+P", l, right.ctx().os())
                     );
                     if widgets::icon_toggle(&mut right, Icon::Search, &search, true, self.palette.is_some())
                         .clicked()
@@ -2603,24 +2833,35 @@ impl App {
                     self.backstage = Some(Backstage::new(backstage::Page::Home));
                 }
                 let mut toggle = false;
-                for rt in tabs {
-                    let active = self.ribbon_tab == rt;
-                    let r = widgets::tab(&mut row, rt.caption(l), active, rt.contextual());
-                    crate::key_tips::place_tab(self, &row, rt, r.rect);
-                    if r.clicked() {
-                        if active {
-                            toggle = true;
-                        } else {
-                            self.select_ribbon_tab(rt);
-                            if self.prefs.ribbon_collapsed {
+                // the tab shown is in sight in a window narrower than the row
+                let last = egui::Id::unique("bicraft-ribbon-tab-shown");
+                let shown = self.ribbon_tab;
+                let moved = row.data(|d| d.get_temp(last)) != Some(shown);
+                row.data_mut(|d| d.insert_temp(last, shown));
+                widgets::strip(&mut row, "bicraft-ribbon-tabs", |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for rt in tabs {
+                        let active = self.ribbon_tab == rt;
+                        let r = widgets::tab(ui, rt.caption(l), active, rt.contextual());
+                        crate::key_tips::place_tab(self, ui, rt, r.rect);
+                        if active && moved {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
+                            if active {
                                 toggle = true;
+                            } else {
+                                self.select_ribbon_tab(rt);
+                                if self.prefs.ribbon_collapsed {
+                                    toggle = true;
+                                }
                             }
                         }
+                        if r.double_clicked() {
+                            toggle = true;
+                        }
                     }
-                    if r.double_clicked() {
-                        toggle = true;
-                    }
-                }
+                });
                 if toggle {
                     self.prefs.ribbon_collapsed = !self.prefs.ribbon_collapsed;
                     self.save_prefs();
@@ -2709,7 +2950,9 @@ impl App {
                 l.t("Fit page", "Ajuster à la page"),
             ),
         ] {
-            if widgets::status_icon(ui, icon, tip, mode == z).clicked() {
+            let r = widgets::status_icon(ui, icon, tip, mode == z);
+            widgets::switches(&r, mode == z);
+            if r.clicked() {
                 self.view_zoom = Some(z);
             }
         }
@@ -2782,16 +3025,34 @@ impl App {
                     // the status message is a polite live region, drawn even when empty so a
                     // screen reader knows it before it speaks (crate::keyboard announces where
                     // the focus went through it)
-                    let status = ui.label(
-                        RichText::new(clip(&self.status, 160))
-                            .font(theme::font(12.0))
-                            .color(t.text_dim),
-                    );
-                    crate::keyboard::live_region(ui.ctx(), status.id, &clip(&self.status, 160));
+                    // it ends where the buttons of the last frame start
+                    let right = egui::Id::unique("bicraft-status-right");
+                    let taken = ui.data(|d| d.get_temp::<f32>(right)).unwrap_or(0.0);
+                    let room = (ui.available_width() - taken - 8.0).max(0.0);
+                    let text = clip(&self.status, 160);
+                    crate::keyboard::live_place(ui, "bicraft-status-message", |ui| {
+                        ui.set_max_width(room);
+                        let shown = RichText::new(&text).font(theme::font(12.0)).color(t.text_dim);
+                        let r = ui.add(egui::Label::new(shown).truncate());
+                        // a cross is read as a sign, or not at all
+                        let said = match text.strip_prefix("✕ ") {
+                            Some(why) => crate::tr!(l, "Error: {why}", "Erreur : {why}", why),
+                            None => text.clone(),
+                        };
+                        crate::keyboard::live_region(ui.ctx(), r.id, &said);
+                        if self.said_by_focus.as_ref() == Some(&self.status) {
+                            crate::keyboard::unsaid(ui.ctx(), r.id);
+                        }
+                    });
                     if self.pages.as_ref().is_some_and(Pages::busy) || self.faces.pending() {
                         ui.spinner();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // its own id: the spinner before it comes and goes, and must not take the focus off
+                    // the button that made the page be drawn
+                    let controls = egui::UiBuilder::new()
+                        .scope_id(egui::Id::unique("bicraft-status-controls"))
+                        .layout(egui::Layout::right_to_left(egui::Align::Center));
+                    let r = ui.scope_builder(controls, |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if self.tab == Tab::Report && self.placed.is_some() {
                             self.zoom_controls(ui);
@@ -2844,8 +3105,11 @@ impl App {
                                 crate::problems_pane::toggle(self);
                             }
                             crate::import_notes::button(self, ui);
+                            crate::data_age::button(self, ui);
                         }
+                        ui.min_rect().width()
                     });
+                    ui.data_mut(|d| d.insert_temp(right, r.inner));
                 });
             });
         crate::keyboard::section(self, ui, Section::Status, r.response.rect);
@@ -2972,13 +3236,23 @@ impl App {
             tip.push(clip(&error, 300));
         }
         let text = format!("{} {label}", if ok { "✓" } else { "✕" });
-        let r = widgets::pill(ui, &text, Some(if ok { t.ok } else { t.err }), false);
-        let spoken = if ok || error.is_empty() {
-            text
+        // the mark is for the eye: the words say it (a failure begins with "Failed")
+        let label = if self.prefs.developer && !ok {
+            crate::tr!(self.lang, "Failed: {what}", "Échec : {what}", what = label)
         } else {
-            format!("{text}: {}", clip(&error, 300))
+            label
         };
-        crate::keyboard::live_region(ui.ctx(), r.id, &spoken);
+        let spoken = if ok || error.is_empty() {
+            label
+        } else {
+            format!("{label}: {}", clip(&error, 300))
+        };
+        let place = ("bicraft-last-action", self.said.told());
+        let r = crate::keyboard::live_place(ui, place, |ui| {
+            let r = widgets::pill(ui, &text, Some(if ok { t.ok } else { t.err }), false);
+            crate::keyboard::live_region(ui.ctx(), r.id, &spoken);
+            r
+        });
         if !tip.is_empty() {
             r.on_hover_text(tip.join("\n"));
         }
@@ -3076,19 +3350,20 @@ impl App {
         if crate::palette::keys(self, ui) {
             return;
         }
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        use crate::keyboard::chord;
         let (save, file, next_doc, prev_doc) = ui.input(|i| {
             (
-                i.modifiers.command && !i.modifiers.shift && i.key_pressed(K::S),
-                i.modifiers.alt && !i.modifiers.command && i.key_pressed(K::F),
-                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(K::Tab),
-                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(K::Tab),
+                chord(i, K::S, |m| m.command && !m.shift),
+                chord(i, K::F, |m| m.alt && !m.command),
+                chord(i, K::Tab, |m| m.ctrl && !m.shift),
+                chord(i, K::Tab, |m| m.ctrl && m.shift),
             )
         });
         if save && self.has_doc() {
             self.save();
         }
         if file && self.backstage.is_none() {
+            self.keyboard.keyboard = true;
             self.backstage = Some(Backstage::new(backstage::Page::Home));
             return;
         }
@@ -3108,10 +3383,14 @@ impl App {
             if dialog {
                 return;
             }
-            for k in [K::Escape, K::ArrowDown, K::ArrowUp, K::Enter, K::Space] {
-                let arrows = !matches!(k, K::Escape);
-                if (!arrows || !typing) && ui.input(|i| i.key_pressed(k)) && backstage::key(self, ui.ctx(), k)
-                {
+            // the Open dialog's key, here above all: the start screen is the File view
+            if ui.input(|i| chord(i, K::O, |m| m.command)) && self.shell.caps.open_files {
+                self.keyboard.keyboard = true;
+                self.pick_and_open();
+                return;
+            }
+            for k in [K::Escape, K::ArrowDown, K::ArrowUp] {
+                if ui.input(|i| i.key_pressed(k)) && backstage::key(self, ui.ctx(), k) {
                     break;
                 }
             }
@@ -3129,13 +3408,9 @@ impl App {
         crate::canvas::keys(self, ui);
         // the registry's chords (F5 is `model.refresh`, Delete a selected visual's)
         crate::ribbon::shortcuts(self, ui);
-        let (open, esc) = ui.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(egui::Key::O),
-                i.key_pressed(egui::Key::Escape),
-            )
-        });
+        let (open, esc) = ui.input(|i| (chord(i, K::O, |m| m.command), i.key_pressed(egui::Key::Escape)));
         if open && self.shell.caps.open_files {
+            self.keyboard.keyboard = true;
             self.pick_and_open();
         }
         // Escape in a rename box drops the rename only; the formula bar's editor takes its own
@@ -3361,9 +3636,13 @@ impl App {
             .pointer("/report/active_page")
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.page_names()
-            .iter()
-            .position(|(n, _, _)| n == active)
+        l.snap
+            .pointer("/report/pages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(1000)
+            .position(|p| p.get("name").and_then(Value::as_str).unwrap_or("") == active)
             .unwrap_or(0)
     }
 
@@ -3380,6 +3659,14 @@ impl App {
         let absent = |part: &str| loaded.snap.get(part).is_none_or(Value::is_null);
         if absent("report") && absent("model") {
             // a server workspace whose session has no file yet
+            // (a browser's login cookie may not open a file of its own: G510)
+            if self.chrome == crate::reading::Chrome::Viewer
+                && !self.shell.ws_tabs
+                && self.workspace().is_some()
+            {
+                crate::backstage::reader_files(self, ui);
+                return;
+            }
             empty(ui, l.t("Nothing open", "Rien d'ouvert"), "");
             if !self.chrome.reading() && self.workspace().is_some() {
                 ui.add_space(12.0);
@@ -3438,11 +3725,14 @@ impl App {
         // the canvas keeps working on the page itself)
         let now = ui.input(|i| i.time);
         let live = crate::canvas::live(self, now);
+        if let Some(wait) = crate::canvas::live_behind(self, now) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
         let pv = loaded
             .snap
             .pointer(&format!("/report/pages/{page}"))
-            .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or(&Value::Null);
         let num = |k: &str, d: f64| {
             pv.get(k)
                 .and_then(Value::as_f64)
@@ -3458,6 +3748,29 @@ impl App {
             .view_zoom
             .unwrap_or_else(|| ViewZoom::of_page(pv.get("display_option").and_then(Value::as_str)));
         let ppp = ui.ctx().pixels_per_point();
+        // a click beside the page clears the selection, as one on the page's own background: the
+        // next visual picked is a new one, not another type for the last one
+        // (read from the pointer: a place that only clears is no control for a screen reader)
+        let area = ui.available_rect_before_wrap();
+        // (nor the scroll bars at its right and foot, which take a click close to them)
+        let bar = ui.spacing().scroll.bar_width + ui.style().interaction.interact_radius;
+        let area = area.with_max_x(area.max.x - bar).with_max_y(area.max.y - bar);
+        let beside = ui
+            .input(|i| {
+                i.pointer
+                    .primary_clicked()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            })
+            .is_some_and(|p| {
+                // the selection's handles stand a little out of the page
+                area.contains(p)
+                    && self.placed.is_some_and(|q| !q.rect.expand(12.0).contains(p))
+                    && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+            });
+        if beside && focused.is_none() && self.cmd.visual.is_some() {
+            crate::canvas::select(self, "", &[]);
+        }
         let render_at = |this: &mut App, ui: &mut egui::Ui, zoom: f32| {
             let real = focused.as_ref().map(|f| this.loaded.replace(f.clone()));
             let size = Vec2::new(pw * zoom, ph * zoom);
@@ -3954,6 +4267,7 @@ impl App {
             })
         });
         let further = dropdown.as_deref().is_some_and(|v| self.rows.reads_further(v));
+        let rtl = dropdown.as_deref().is_some_and(|v| self.reads_rtl(v));
         let held_search = dropdown
             .as_deref()
             .and_then(|v| self.rows.held_search(v))
@@ -3999,6 +4313,7 @@ impl App {
                                 further,
                                 held_search: held_search.as_deref(),
                                 refused: refused.as_deref(),
+                                rtl,
                             };
                             let done = crate::slicer_dropdown::list(ui, p, group, &reads, ctrl, l);
                             send = done.send;
@@ -4020,13 +4335,13 @@ impl App {
                                         .desired_width(110.0)
                                         .hint_text(hint),
                                 )
-                                .accessible_name(l.t("From", "De"));
+                                .accessible_name(l.t("From", "De##start of a range"));
                                 ui.add(
                                     crate::text_box::TextEdit::singleline(&mut p.to)
                                         .desired_width(110.0)
                                         .hint_text(hint),
                                 )
-                                .accessible_name(l.t("To", "À"));
+                                .accessible_name(l.t("To", "À##end of a range"));
                             });
                             ui.horizontal(|ui| {
                                 if ui.button(l.t("Apply", "Appliquer")).clicked() {

@@ -16,12 +16,19 @@ use super::collate::{Coll, explicit};
 use super::funcs::Calendar;
 use super::val::{self, Fold, IntTy, Key, Op, VRes, Val, int64};
 use super::{Dialect, funcs, parse_view, refused};
+use crate::m::cols::{Joined, Rows};
 use crate::m::decimal::Dec;
 use crate::m::eval::{Interp, TICKS_PER_DAY};
 use crate::m::lib::duckdb::TICKS_PER_US;
 use crate::m::lib::parquet::{UNIX_DAY, ranged};
-use crate::m::lib::table::{col, make};
+use crate::m::lib::table::{col, make, make_rows};
 use crate::m::value::{Facet, Kind, MType, Num, Res, Table, Value, err, unsupported};
+
+#[path = "stream.rs"]
+mod stream;
+#[cfg(test)]
+pub(crate) use stream::streamed;
+pub(crate) use stream::{query_table, view_table};
 
 /// The deepest nesting of views in views.
 pub const MAX_VIEW_DEPTH: usize = 16;
@@ -80,6 +87,9 @@ pub(crate) enum Found {
     View(ViewDef),
 }
 
+/// The rows of a table read one after the other.
+pub(crate) type RowsOf<'c> = Box<dyn Iterator<Item = Res<Vec<Val>>> + 'c>;
+
 /// The tables and views of one database file.
 pub(crate) trait Catalog {
     fn dialect(&self) -> Dialect;
@@ -88,6 +98,14 @@ pub(crate) trait Catalog {
     fn find(&self, t: &TableRef, scope: Option<&str>) -> Res<Found>;
     /// A table's rows (within the row cap) and columns.
     fn read(&self, interp: &mut Interp, key: &TableKey) -> Res<Rel>;
+    /// The columns of a table whose rows [`Catalog::rows`] reads one after the other.
+    fn columns(&self, _: &TableKey) -> Option<Vec<ColMeta>> {
+        None
+    }
+    /// The rows of such a table, as [`Catalog::read`] gives them.
+    fn rows(&self, _: &TableKey) -> Option<RowsOf<'_>> {
+        None
+    }
 }
 
 /// A DuckDB type family, for the checks DuckDB's binder makes (SQLite values have none).
@@ -196,12 +214,25 @@ pub(crate) fn to_table(interp: &mut Interp, rel: Rel) -> Res<Rc<Table>> {
         .iter()
         .map(|c| col(Rc::clone(&c.name), c.ty.clone()))
         .collect();
-    let mut rows = Vec::with_capacity(rel.rows.len());
-    for r in rel.rows {
-        interp.tick(r.len().max(1) as u64)?;
-        rows.push(r.into_iter().map(m_value).collect::<Res<Vec<_>>>()?);
-    }
-    match make(interp, columns, rows)? {
+    let table = if interp.by_rows {
+        let mut rows = Vec::with_capacity(rel.rows.len());
+        for r in rel.rows {
+            interp.tick(r.len().max(1) as u64)?;
+            rows.push(r.into_iter().map(m_value).collect::<Res<Vec<_>>>()?);
+        }
+        make(interp, columns, rows)?
+    } else {
+        let count = rel.rows.len();
+        let mut cols: Vec<Joined> = rel.cols.iter().map(|_| Joined::with_capacity(count)).collect();
+        for r in rel.rows {
+            interp.tick(r.len().max(1) as u64)?;
+            for (col, v) in cols.iter_mut().zip(&r) {
+                stream::push(col, v)?;
+            }
+        }
+        make_rows(interp, columns, Rows::of_joined(count, cols))?
+    };
+    match table {
         Value::Table(t) => Ok(t),
         other => crate::m::lib::conv_err(&other, "Table"),
     }
@@ -250,42 +281,71 @@ pub(crate) fn m_value(v: Val) -> Res<Value> {
 /// The M type of a computed column, from its values: one kind of value gives that kind's type,
 /// several (or none) `any`.
 fn infer_type(rows: &[Vec<Val>], i: usize, d: Dialect) -> MType {
-    let mut ty: Option<MType> = None;
-    let mut widest: Option<IntTy> = None;
-    for r in rows {
-        let t = match r.get(i) {
-            None | Some(Val::Null) => continue,
-            Some(Val::Int(_, it, _)) => {
-                widest = Some(match widest {
-                    Some(w) => IntTy::combine(w, *it),
-                    None => *it,
-                });
-                MType::facet(Kind::Number, Facet::Int64)
-            }
-            Some(Val::Real(_)) if d == Dialect::Duckdb => MType::facet(Kind::Number, Facet::Double),
-            Some(Val::Real(_)) => MType::prim(Kind::Number),
-            Some(Val::Float(_)) => MType::facet(Kind::Number, Facet::Single),
-            Some(Val::Dec(..)) => MType::facet(Kind::Number, Facet::Decimal),
-            Some(Val::Text(_)) => MType::prim(Kind::Text),
-            Some(Val::Blob(_)) => MType::prim(Kind::Binary),
-            Some(Val::Bool(_)) => MType::prim(Kind::Logical),
-            Some(Val::Date(_)) => MType::prim(Kind::Date),
-            Some(Val::Time(_)) => MType::prim(Kind::Time),
-            Some(Val::Ts(_)) => MType::prim(Kind::DateTime),
-            Some(Val::TsTz(_)) => MType::prim(Kind::DateTimeZone),
-            Some(Val::Interval(_)) => MType::prim(Kind::Duration),
-            Some(Val::Other(..)) => return MType::any(),
-        };
-        match &ty {
-            None => ty = Some(t),
-            Some(prev) if format!("{prev:?}") == format!("{t:?}") => {}
-            Some(_) => return MType::any(),
+    let mut seen = Inferred::default();
+    for v in rows.iter().filter_map(|r| r.get(i)) {
+        seen.add(v);
+        if seen.mixed {
+            break;
         }
     }
-    match (ty, widest) {
-        (Some(_), Some(w)) if d == Dialect::Duckdb => int_type(w),
-        (Some(t), _) => t,
-        (None, _) => MType::any(),
+    seen.finish(d)
+}
+
+/// What [`infer_type`] knows of the values met so far.
+#[derive(Default)]
+struct Inferred {
+    /// The first value that is not NULL, for its kind; a text or a blob is not kept.
+    first: Option<Val>,
+    widest: Option<IntTy>,
+    /// Values of several kinds, or of one BIcraft does not compute with.
+    mixed: bool,
+}
+
+impl Inferred {
+    fn add(&mut self, v: &Val) {
+        match v {
+            Val::Null => return,
+            Val::Other(..) => self.mixed = true,
+            Val::Int(_, t, _) => {
+                self.widest = Some(self.widest.map_or(*t, |w| IntTy::combine(w, *t)));
+            }
+            _ => {}
+        }
+        match &self.first {
+            Some(first) => self.mixed |= std::mem::discriminant(first) != std::mem::discriminant(v),
+            None => {
+                self.first = Some(match v {
+                    Val::Text(_) => Val::Text(Rc::from("")),
+                    Val::Blob(_) => Val::Blob(Rc::from([])),
+                    v => v.clone(),
+                });
+            }
+        }
+    }
+
+    fn finish(self, d: Dialect) -> MType {
+        let Some(first) = self.first.filter(|_| !self.mixed) else {
+            return MType::any();
+        };
+        match first {
+            Val::Null | Val::Other(..) => MType::any(),
+            Val::Int(..) => match self.widest {
+                Some(w) if d == Dialect::Duckdb => int_type(w),
+                _ => MType::facet(Kind::Number, Facet::Int64),
+            },
+            Val::Real(_) if d == Dialect::Duckdb => MType::facet(Kind::Number, Facet::Double),
+            Val::Real(_) => MType::prim(Kind::Number),
+            Val::Float(_) => MType::facet(Kind::Number, Facet::Single),
+            Val::Dec(..) => MType::facet(Kind::Number, Facet::Decimal),
+            Val::Text(_) => MType::prim(Kind::Text),
+            Val::Blob(_) => MType::prim(Kind::Binary),
+            Val::Bool(_) => MType::prim(Kind::Logical),
+            Val::Date(_) => MType::prim(Kind::Date),
+            Val::Time(_) => MType::prim(Kind::Time),
+            Val::Ts(_) => MType::prim(Kind::DateTime),
+            Val::TsTz(_) => MType::prim(Kind::DateTimeZone),
+            Val::Interval(_) => MType::prim(Kind::Duration),
+        }
     }
 }
 

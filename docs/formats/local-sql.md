@@ -353,7 +353,15 @@ all NULL. This is BIcraft's choice: the ODBC drivers' column types were not obse
 
 Tables are read through the existing readers (`bicraft-sqlite`, `bicraft-duckdb`) when the view or
 statement runs, each table and each view once per statement, under the evaluation's row cap and
-step budget.
+step budget. The result is written into the evaluator's columns, not kept as rows.
+
+A query over one table that keeps or drops each row by itself (columns, `*`, expressions of the row,
+`WHERE`) is run row by row as the table is read (`local_sql/stream.rs`, since 2026-12-23, G261): neither
+the table nor the result is held as rows. A join, a group, an aggregate, a window function, a
+subquery, `WITH`, `DISTINCT`, `QUALIFY`, `ORDER BY`, `LIMIT`, a set operator or a view in `FROM` reads the tables
+first, and so does a query that fails on the way, which gives its error. The test
+`statements_and_views_by_column_are_their_rows` compares the two on every test query.
+
 Joins are nested loops over rows already read: every pair costs a step and the join's result is
 held to the row cap (a join that would pass it is an error, never a partial result); groups,
 sorts and filters spend steps too. The parser keeps a statement to 1 MiB, 50,000 tokens, 64

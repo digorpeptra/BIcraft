@@ -678,7 +678,7 @@ impl<'q> Checker<'q> {
                     "circular-dependency",
                     st.expr_span,
                     format!(
-                        "circular dependency: this EVALUATE uses {obj}, which depends on itself                          through the query's definitions"
+                        "circular dependency: this EVALUATE uses {obj}, which depends on itself through the query's definitions"
                     ),
                 ));
             }
@@ -1522,6 +1522,7 @@ impl<'q> Checker<'q> {
         match expr {
             Expr::Number { .. }
             | Expr::Str { .. }
+            | Expr::Date { .. }
             | Expr::Bool { .. }
             | Expr::Column { .. }
             | Expr::Unary { .. }
@@ -1529,8 +1530,8 @@ impl<'q> Checker<'q> {
             | Expr::Chain { .. } => Shape::Scalar,
             Expr::Tuple { .. } => Shape::Unknown,
             Expr::TableCtor { .. } => Shape::Table,
-            Expr::Name { name, .. } => {
-                if name.starts_with('@') {
+            Expr::Name { name, quoted, .. } => {
+                if !quoted && name.starts_with('@') {
                     return Shape::Scalar;
                 }
                 // A variable wins over a table of the same name, even quoted.
@@ -1984,11 +1985,11 @@ fn is_constant(e: &Expr, depth: usize) -> bool {
         return false;
     }
     match e {
-        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => true,
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
         Expr::Unary { op, operand, .. } => {
             (op == "-" || op == "+") && matches!(**operand, Expr::Number { .. })
         }
-        Expr::Name { name, .. } => name.starts_with('@'),
+        Expr::Name { name, quoted, .. } => !quoted && name.starts_with('@'),
         Expr::Call { name, args, .. } => {
             one_of(&["DATE", "TIME", "BLANK", "TRUE", "FALSE"], name)
                 && args
@@ -2044,6 +2045,7 @@ pub(crate) fn push_children<'e>(e: &'e Expr, stack: &mut Vec<&'e Expr>) {
         Expr::Tuple { items, .. } => stack.extend(items.iter()),
         Expr::Number { .. }
         | Expr::Str { .. }
+        | Expr::Date { .. }
         | Expr::Bool { .. }
         | Expr::Name { .. }
         | Expr::Column { .. } => {}
@@ -2057,7 +2059,7 @@ fn referenced_names(expr: &Expr) -> BTreeSet<String> {
     let mut stack = vec![expr];
     while let Some(e) = stack.pop() {
         match e {
-            Expr::Name { name, .. } if !name.starts_with('@') => {
+            Expr::Name { name, quoted, .. } if *quoted || !name.starts_with('@') => {
                 out.insert(up(name));
             }
             Expr::Column { table: Some(t), .. } => {

@@ -309,7 +309,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(460.0);
+            widgets::dialog_width(ui, 460.0);
             widgets::dialog_body(ui, "bicraft-icon-gallery-body", |ui| body(app, ui, &mut g, l));
             footer(app, ui, &mut g, l, &mut close);
         });
@@ -480,6 +480,7 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang) {
         .id_salt("bicraft-icon-gallery-grid")
         .max_height(TILE * 5.0 + 8.0)
         .show(ui, |ui| {
+            widgets::page_keys(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
                 for icon in hits.iter().take(shown) {
@@ -566,7 +567,8 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang) {
             egui::DragValue::new(&mut g.stroke)
                 .range(0.25..=6.0)
                 .speed(0.05)
-                .max_decimals(2),
+                .max_decimals(2)
+                .custom_parser(crate::egui_names::typed(l)),
         )
         .labelled_by(lr.id);
     });

@@ -11,13 +11,20 @@
 //!   that target them);
 //! - calculated table columns: `sourceColumn` (`Sales[Amount]` for a column of `= Sales`);
 //! - column properties that point at a column or table (`variations`' default column or
-//!   hierarchy, `alternateOf`, `relatedColumnDetails`' grouping columns) and calendars.
+//!   hierarchy, `alternateOf`, `relatedColumnDetails`' grouping columns) and calendars;
+//! - the default measure, and the column a parameter takes its values from;
+//! - the definition of a group or bin column: its `GroupingMetadata` extended property and its
+//!   `GroupingDesignState` annotation, query expressions over the grouped column (G452);
+//! - the columns a role hides (`tablePermissions[].columnPermissions`): left with the old name, the
+//!   permission would hide nothing.
 //!
 //! [`follow`] updates them all for one [`NameChange`]. Names compare case-insensitively, as the
 //! engine does.
 
 use bicraft_model::SemanticModel;
 use serde_json::{Map, Value, json};
+
+use crate::groups::{GROUPING_DESIGN_STATE, GROUPING_METADATA};
 
 /// A renamed or moved model object, with its names before and after.
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +85,7 @@ fn rename_entry(owner: &mut Value, key: &str, old: &str, new: &str) -> bool {
     changed
 }
 
-/// The object entries of `tables` (an array of `{name, …}` table entries).
+/// The object entries of `holder` (an array of `{name, …}` entries, mostly of tables).
 fn tables_of(holder: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
     holder.and_then(Value::as_array_mut).into_iter().flatten()
 }
@@ -423,6 +430,22 @@ fn follow_in_pairs(v: &mut Value, change: NameChange<'_>, depth: usize) -> bool 
                     o.insert("column".into(), json!(new));
                     changed = true;
                 }
+                (NameChange::Measure { old, new, .. }, _)
+                    if o.get("measure")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| eq(m, old)) =>
+                {
+                    o.insert("measure".into(), json!(new));
+                    changed = true;
+                }
+                (NameChange::MeasureMoved { name, to, .. }, Some(_))
+                    if o.get("measure")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| eq(m, name)) =>
+                {
+                    o.insert("table".into(), json!(to));
+                    changed = true;
+                }
                 _ => {}
             }
             if let NameChange::Table { old, new } = change
@@ -466,6 +489,101 @@ fn rename_string(v: &mut Value, old: &str, new: &str) -> bool {
     }
 }
 
+/// The table (`Entity`) each alias of a query expression's `Sources` stands for.
+fn query_sources(v: &Value) -> Vec<(String, String)> {
+    let text = |s: &Value, k: &str| s.get(k).and_then(Value::as_str).map(str::to_string);
+    v.get("Sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((text(s, "Name")?, text(s, "Entity")?)))
+        .collect()
+}
+
+/// `{Column: {Expression: {SourceRef: {Entity | Source}}, Property}}` references of a query expression
+/// (`sources`: its aliases before the change), and its `Entity` names; whether anything changed.
+fn follow_in_query(
+    v: &mut Value,
+    sources: &[(String, String)],
+    change: NameChange<'_>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let mut changed = false;
+    match v {
+        Value::Object(o) => {
+            match change {
+                NameChange::Table { old, new }
+                    if o.get("Entity")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| eq(e, old)) =>
+                {
+                    o.insert("Entity".into(), json!(new));
+                    changed = true;
+                }
+                NameChange::Column { table, old, new } => {
+                    if let Some(c) = o.get_mut("Column").and_then(Value::as_object_mut) {
+                        let from = c.get("Expression").and_then(|e| e.get("SourceRef"));
+                        let named = |k: &str| from.and_then(|r| r.get(k)).and_then(Value::as_str);
+                        let of = named("Entity").or_else(|| {
+                            let alias = named("Source")?;
+                            let (_, entity) = sources.iter().find(|(name, _)| name == alias)?;
+                            Some(entity.as_str())
+                        });
+                        let is = c
+                            .get("Property")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| eq(p, old));
+                        if is && of.is_some_and(|t| eq(t, table)) {
+                            c.insert("Property".into(), json!(new));
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for child in o.values_mut() {
+                changed |= follow_in_query(child, sources, change, depth.saturating_add(1));
+            }
+        }
+        Value::Array(a) => {
+            for child in a {
+                changed |= follow_in_query(child, sources, change, depth.saturating_add(1));
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// The definition a group or bin column keeps of itself (`crates/engine/src/groups.rs`); whether
+/// anything changed.
+fn follow_in_grouping(c: &mut bicraft_model::Column, change: NameChange<'_>) -> bool {
+    let mut changed = false;
+    for e in tables_of(c.extra.get_mut("extendedProperties")) {
+        if name_is(e, GROUPING_METADATA)
+            && let Some(v) = e.get_mut("value")
+        {
+            let sources = query_sources(v);
+            changed |= follow_in_query(v, &sources, change, 0);
+        }
+    }
+    for a in &mut c.annotations {
+        if a.name == GROUPING_DESIGN_STATE
+            && let Ok(mut v) = serde_json::from_str::<Value>(&a.value)
+        {
+            let sources = query_sources(&v);
+            if follow_in_query(&mut v, &sources, change, 0) {
+                a.value = v.to_string();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Follows `change` in every name-keyed place of `m` listed in the module documentation.
 /// Returns one entry per updated object: `{kind, name | culture | table, …}`.
 pub(crate) fn follow(m: &mut SemanticModel, change: NameChange<'_>) -> Vec<Value> {
@@ -499,6 +617,34 @@ pub(crate) fn follow(m: &mut SemanticModel, change: NameChange<'_>) -> Vec<Value
             out.push(json!({"kind": "linguistic metadata", "culture": culture}));
         }
     }
+    if let Some(v) = m.extra.get_mut("defaultMeasure")
+        && follow_in_pairs(v, change, 0)
+    {
+        out.push(json!({"kind": "default measure"}));
+    }
+    for e in &mut m.expressions {
+        if let Some(v) = e.extra.get_mut("parameterValuesColumn")
+            && follow_in_pairs(v, change, 0)
+        {
+            out.push(json!({"kind": "parameter values", "name": e.name}));
+        }
+    }
+    if let NameChange::Column { table, old, new } = change {
+        for r in &mut m.roles {
+            for tp in r.table_permissions.iter_mut().filter(|tp| eq(&tp.table, table)) {
+                let mut hidden = false;
+                for c in tables_of(tp.extra.get_mut("columnPermissions")) {
+                    if name_is(c, old) {
+                        set_name(c, new);
+                        hidden = true;
+                    }
+                }
+                if hidden {
+                    out.push(json!({"kind": "role", "name": r.name, "table": tp.table}));
+                }
+            }
+        }
+    }
     for t in &mut m.tables {
         let table_name = t.name.clone();
         let own_column = match change {
@@ -514,7 +660,7 @@ pub(crate) fn follow(m: &mut SemanticModel, change: NameChange<'_>) -> Vec<Value
                 c.source_column = Some(new);
                 out.push(json!({"kind": "calculated table column", "table": table_name, "name": c.name}));
             }
-            let mut changed = false;
+            let mut changed = follow_in_grouping(c, change);
             for (key, v) in c.extra.iter_mut() {
                 if matches!(
                     key.as_str(),

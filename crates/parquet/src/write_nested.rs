@@ -282,7 +282,15 @@ fn schema(fields: &[Field], out: &mut Vec<Vec<u8>>) {
         );
         w.bin(4, f.name.as_bytes());
         match &f.kind {
-            Kind::Group(fields) => w.i32(5, fields.len() as i32),
+            Kind::Group(fields) => {
+                w.i32(5, fields.len() as i32);
+                match fields.as_slice() {
+                    // LIST, MAP
+                    [only] if only.occurs == Occurs::Repeated && only.name == "list" => w.i32(6, 3),
+                    [only] if only.occurs == Occurs::Repeated && only.name == "key_value" => w.i32(6, 1),
+                    _ => {}
+                }
+            }
             // UTF8
             Kind::Text => w.i32(6, 0),
             _ => {}

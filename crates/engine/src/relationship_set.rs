@@ -51,7 +51,7 @@ pub(crate) fn find(m: &SemanticModel, p: &Value) -> Result<usize, String> {
             .relationships
             .iter()
             .position(|r| r.name.eq_ignore_ascii_case(n))
-            .ok_or_else(|| format!("no relationship named `{n}`")),
+            .ok_or_else(|| crate::not_found::relationship(n)),
         (None, Some(f), Some(t)) => {
             let (ft, fc) = parse_column_ref(f)?;
             let (tt, tc) = parse_column_ref(t)?;
@@ -69,7 +69,25 @@ pub(crate) fn find(m: &SemanticModel, p: &Value) -> Result<usize, String> {
                 .collect();
             match matches.as_slice() {
                 [i] => Ok(*i),
-                [] => Err(format!("no relationship from {f} to {t}")),
+                [] => {
+                    let others: Vec<String> = m
+                        .relationships
+                        .iter()
+                        .filter(|r| {
+                            r.from_table.eq_ignore_ascii_case(&ft) && r.from_column.eq_ignore_ascii_case(&fc)
+                        })
+                        .map(|r| dax_column(&r.to_table, &r.to_column))
+                        .collect();
+                    Err(if others.is_empty() {
+                        format!("no relationship from {f} to {t}")
+                    } else {
+                        format!(
+                            "no relationship from {f} to {t}: {f} is related to {} (name that one, and \
+                             change its end with `new_to`)",
+                            others.join(", ")
+                        )
+                    })
+                }
                 _ => Err(format!(
                     "several relationships go from {f} to {t}; name one with `name`"
                 )),
@@ -270,6 +288,8 @@ pub(crate) fn relationship_set(s: &mut Session, p: &Value) -> Result<Value, Stri
         && new_from.is_none()
         && new_to.is_none()
     {
+        // a relationship that is not there is said first: `from` and `to` name the one to change
+        find(model(s)?, p)?;
         return Err(
             "relationship.set needs at least one of `new_name`, `new_from`, `new_to`, `active`, \
              `cross_filter`, `from_cardinality`, `to_cardinality`, `security_filtering`, \

@@ -18,6 +18,7 @@
 mod attribute;
 pub mod collation;
 mod relationship;
+pub(crate) mod sorting;
 mod user_hierarchy;
 
 pub use attribute::{
@@ -50,6 +51,11 @@ pub enum SystemTableError {
     BlankIdNotBlank,
     #[error("too many rows for a system table ({0})")]
     TooManyRows(usize),
+    #[error(
+        "{keys} keys have data ids up to {last}: an index with an entry for each number up to it is not \
+         made"
+    )]
+    IndexTooLong { keys: usize, last: u32 },
     #[error("the levels of a user hierarchy have different row counts")]
     LevelLengthMismatch,
     #[error("a user hierarchy needs at least one level")]

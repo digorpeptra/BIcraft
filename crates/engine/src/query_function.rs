@@ -13,6 +13,9 @@
 use bicraft_model::{NamedExpression, SemanticModel};
 use serde_json::{Value, json};
 
+use crate::Session;
+use crate::params::allow;
+
 /// The `mAttributes` field that names a function's sample query.
 pub(crate) const BINDING: &str = "FunctionQueryBinding";
 
@@ -140,4 +143,36 @@ pub(crate) fn follow_samples(
         }
     }
     Ok(out)
+}
+
+/// `query.functions {queries?}` (Add column › Invoke custom function): the queries that are
+/// functions, with the parameters each takes: the editor's drafts (`queries`) first, then the
+/// model's queries they do not name. Nothing is evaluated.
+pub(crate) fn query_functions(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["queries"])?;
+    let mut known = crate::query_preview::drafts(p)?;
+    if let Some(m) = &s.model {
+        for e in &m.expressions {
+            if (e.kind.is_empty() || e.kind.eq_ignore_ascii_case("m"))
+                && !known.iter().any(|(n, _)| n.eq_ignore_ascii_case(&e.name))
+            {
+                known.push((e.name.clone(), e.expression.clone()));
+            }
+        }
+    }
+    let limits = bicraft_data::Limits::default();
+    let functions: Vec<Value> = known
+        .iter()
+        .filter_map(|(name, m)| {
+            let parameters = bicraft_data::m::signature::function_parameters(m, &limits)?;
+            let parameters: Vec<Value> = parameters
+                .iter()
+                .map(
+                    |x| json!({"name": x.name, "type": x.ty, "nullable": x.nullable, "optional": x.optional}),
+                )
+                .collect();
+            Some(json!({"name": name, "parameters": parameters}))
+        })
+        .collect();
+    Ok(json!({"functions": functions}))
 }

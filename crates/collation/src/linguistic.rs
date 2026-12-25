@@ -60,10 +60,21 @@ impl Collation {
     pub fn compare(&self, a: &str, b: &str) -> Ordering {
         match self {
             Collation::Ordinal => a.encode_utf16().cmp(b.encode_utf16()),
-            Collation::Linguistic { .. } => self
-                .sort_key(a)
-                .cmp(&self.sort_key(b))
-                .then_with(|| a.encode_utf16().cmp(b.encode_utf16())),
+            Collation::Linguistic { .. } => self.by_letters(a, b).then_with(|| {
+                self.sort_key(a)
+                    .cmp(&self.sort_key(b))
+                    .then_with(|| a.encode_utf16().cmp(b.encode_utf16()))
+            }),
+        }
+    }
+
+    /// The order the letters of two texts decide without a key made of either; `Equal`: the keys do.
+    pub(crate) fn by_letters(&self, a: &str, b: &str) -> Ordering {
+        match self {
+            Collation::Linguistic { tailoring, .. } if tailoring.keeps(a) && tailoring.keeps(b) => {
+                letters_order(a, b)
+            }
+            _ => Ordering::Equal,
         }
     }
 
@@ -119,6 +130,23 @@ impl Collation {
         }
     }
 
+    /// The first `most` bytes of [`Collation::sort_bytes`], or all of them when they are fewer: of a
+    /// plain text, without making the rest.
+    pub fn sort_bytes_start(&self, s: &str, most: usize, out: &mut Vec<u8>) {
+        let start = out.len();
+        let made = match self {
+            // (the letters' own weights come first, each after those before it)
+            Collation::Linguistic { tailoring, .. } if s.len() > most / 2 && !tailoring.moves_ascii() => {
+                s.is_ascii() && latin_start(s, most, out)
+            }
+            _ => false,
+        };
+        if !made {
+            self.sort_bytes(s, out);
+        }
+        out.truncate(start.saturating_add(most));
+    }
+
     /// [`Collation::sort_bytes`] in the order of [`SortKey::cmp_without_expansions`].
     pub(crate) fn sort_bytes_without_expansions(&self, s: &str, out: &mut Vec<u8>) {
         match self {
@@ -133,9 +161,7 @@ impl Collation {
             Collation::Linguistic {
                 french_accents,
                 tailoring,
-            } if *tailoring == Tailoring::None || (s.is_ascii() && !tailoring.moves_ascii()) => {
-                latin_bytes(s, *french_accents, expansions, out)
-            }
+            } if tailoring.keeps(s) => plain_bytes(s, *french_accents, expansions, out),
             _ => false,
         };
         if !plain {
@@ -193,7 +219,7 @@ fn push_special(no_primary: bool, special: &[(u32, u8)], out: &mut Vec<u8>) {
     out.push(LEVEL_END);
 }
 
-/// What a character of Latin texts weighs without tailoring, its primary weights as bytes.
+/// What a character weighs without tailoring, its primary weights as bytes.
 #[derive(Clone, Copy)]
 enum Common {
     Ignorable,
@@ -229,12 +255,100 @@ fn common(c: char) -> Common {
     }
 }
 
-/// [`Collation::sort_bytes`] of a text of Latin letters, ASCII or with their accents, in a culture
-/// that moves none of them: the bytes its [`SortKey`] has, without making it (`expansions`:
-/// [`SortKey::bytes`]). `false`, and `out` as it was: another text.
-fn latin_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8>) -> bool {
+/// The characters whose weights are kept: Latin with its accents, Greek and Cyrillic, then the
+/// punctuation and signs texts of any language are written with (dashes, quotation marks, `…`, `€`).
+const LETTERS_END: u32 = 0x530;
+const SIGNS: std::ops::Range<u32> = 0x2000..0x2150;
+
+/// What each kept character weighs, those before [`LETTERS_END`] then [`SIGNS`].
+fn kept_weights() -> &'static [Common] {
     static KEPT: std::sync::OnceLock<Vec<Common>> = std::sync::OnceLock::new();
-    let kept = KEPT.get_or_init(|| ('\0'..'\u{250}').map(common).collect());
+    KEPT.get_or_init(|| {
+        let codes = (0..LETTERS_END).chain(SIGNS);
+        codes.filter_map(char::from_u32).map(common).collect()
+    })
+}
+
+/// Where `c` is in [`kept_weights`]; past its end for the others.
+fn kept_at(c: char) -> usize {
+    match u32::from(c) {
+        c if c < LETTERS_END => c as usize,
+        c if SIGNS.contains(&c) => (c - SIGNS.start + LETTERS_END) as usize,
+        _ => usize::MAX,
+    }
+}
+
+/// The first of `a` and `b` by their letters alone, the first level of their keys, when a culture moves none
+/// of their characters ([`Tailoring::keeps`]): each character then weighs the same whatever stands
+/// beside it, so what the two texts start with alike is passed over. `Equal`: the next levels decide.
+fn letters_order(a: &str, b: &str) -> Ordering {
+    let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let from = (0..=same)
+        .rev()
+        .find(|i| a.is_char_boundary(*i) && b.is_char_boundary(*i));
+    let from = from.unwrap_or(0);
+    let letters = |s| Letters {
+        rest: str::get(s, from..).unwrap_or_default().chars(),
+        more: [0; 3],
+        left: 0,
+    };
+    letters(a).cmp(letters(b))
+}
+
+/// The primary weights of a text no culture's rule applies to.
+struct Letters<'a> {
+    rest: std::str::Chars<'a>,
+    /// The other elements of the character read last, the next one last, and how many they are.
+    more: [u64; 3],
+    left: usize,
+}
+
+impl Iterator for Letters<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        loop {
+            if let Some(at) = self.left.checked_sub(1) {
+                self.left = at;
+                return self.more.get(at).copied();
+            }
+            if let Weights::Elements(elements) = common_weights(self.rest.next()?) {
+                for (slot, e) in self.more.iter_mut().zip(elements.iter().flatten().rev()) {
+                    *slot = e.primary;
+                    self.left += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Appends `most` bytes or a few more, those [`plain_bytes`] starts with for the ASCII text `s`.
+/// `false`, and `out` as it was: it gives fewer.
+fn latin_start(s: &str, most: usize, out: &mut Vec<u8>) -> bool {
+    let kept = kept_weights();
+    let start = out.len();
+    let end = start.saturating_add(most);
+    for b in s.bytes() {
+        match kept.get(usize::from(b)) {
+            Some(Common::Letter(bytes, len, ..)) => {
+                out.extend_from_slice(bytes.get(..usize::from(*len)).unwrap_or_default());
+                if out.len() >= end {
+                    return true;
+                }
+            }
+            Some(Common::WordSort(_) | Common::Ignorable) => {}
+            Some(Common::Mark) | None => break,
+        }
+    }
+    out.truncate(start);
+    false
+}
+
+/// [`Collation::sort_bytes`] of a text without combining marks, in a culture that moves none of its
+/// characters ([`Tailoring::keeps`]): the bytes its [`SortKey`] has, without making it (`expansions`:
+/// [`SortKey::bytes`]). `false`, and `out` as it was: another text.
+fn plain_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8>) -> bool {
+    let kept = kept_weights();
     let start = out.len();
     // two or three bytes a letter, the text that may follow, the levels' ends
     out.reserve(s.len().saturating_mul(4).saturating_add(8));
@@ -243,8 +357,16 @@ fn latin_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8
     let mut marked: Vec<(u32, u16, u8)> = Vec::new();
     let mut special: Vec<(u32, u8)> = Vec::new();
     for c in s.chars() {
-        match kept.get(c as usize) {
-            Some(Common::Letter(bytes, len, n, marks)) => {
+        let other;
+        let weights = match kept.get(kept_at(c)) {
+            Some(w) => w,
+            None => {
+                other = common(c);
+                &other
+            }
+        };
+        match weights {
+            Common::Letter(bytes, len, n, marks) => {
                 out.extend_from_slice(bytes.get(..usize::from(*len)).unwrap_or_default());
                 for (secondary, tertiary) in marks.iter().take(usize::from(*n)) {
                     if (*secondary, *tertiary) != (0, 0) {
@@ -253,9 +375,9 @@ fn latin_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8
                     letters = letters.saturating_add(1);
                 }
             }
-            Some(Common::WordSort(w)) => special.push((letters, *w)),
-            Some(Common::Ignorable) => {}
-            Some(Common::Mark) | None => {
+            Common::WordSort(w) => special.push((letters, *w)),
+            Common::Ignorable => {}
+            Common::Mark => {
                 out.truncate(start);
                 return false;
             }
@@ -900,11 +1022,14 @@ fn fold(c: char) -> char {
     }
 }
 
-/// [`weights_of`], kept for the characters of Latin texts.
+/// [`weights_of`], kept for the characters of [`kept_at`].
 fn common_weights(c: char) -> Weights {
     static KEPT: std::sync::OnceLock<Vec<Weights>> = std::sync::OnceLock::new();
-    let kept = KEPT.get_or_init(|| ('\0'..'\u{250}').map(weights_of).collect());
-    kept.get(c as usize).copied().unwrap_or_else(|| weights_of(c))
+    let kept = KEPT.get_or_init(|| {
+        let codes = (0..LETTERS_END).chain(SIGNS);
+        codes.filter_map(char::from_u32).map(weights_of).collect()
+    });
+    kept.get(kept_at(c)).copied().unwrap_or_else(|| weights_of(c))
 }
 
 fn weights_of(c: char) -> Weights {
@@ -1204,6 +1329,15 @@ mod tests {
                     c.sort_bytes(s, &mut out);
                     out
                 };
+                for t in &texts {
+                    for most in [0, 1, 2, 5, 16, 299, 2_000] {
+                        let mut start = vec![7];
+                        c.sort_bytes_start(t, most, &mut start);
+                        let whole = bytes(t);
+                        let want = whole.get(..most).unwrap_or(&whole);
+                        assert_eq!(start.get(1..), Some(want), "{culture}: {most} bytes of {t:?}");
+                    }
+                }
                 let keys: Vec<_> = texts.iter().map(|t| (c.sort_key(t), bytes(t))).collect();
                 for (ka, a) in &keys {
                     for (kb, b) in &keys {
@@ -1226,6 +1360,70 @@ mod tests {
                         let want = ka.cmp_without_expansions(kb);
                         assert_eq!(a.cmp(b), want, "{culture}: {ka:?} {kb:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Two texts compared without their keys, and the bytes of each, against the keys in every
+    /// language: letters a language moves, characters whose weights are kept or not, marks after a letter,
+    /// after what the two texts start with alike, or after nothing.
+    #[test]
+    fn texts_compare_as_their_keys_in_every_language() {
+        let words = [
+            "", "a", "A", "aa", "c", "ch", "d", "dz", "dzs", "n", "w", "y", "z", "ß", "ss", "é", "e", "ä",
+            "å", "ñ", "ł", "l", "İ", "I", "ı", "š", "þ", "ʼ", "Ω", "ω", "α", "д", "ж", "ё", "ђ", "і", "เ",
+            "ก", "中", "가", "–", "—", "-", "’", "…", "€", "№", "™", " ", "9", "\u{301}", "\u{327}",
+            "\u{200D}", "Ａ", "𠀀",
+        ];
+        let mut texts: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        for w in words {
+            texts.push(format!("Site n° 7 – {w}"));
+            texts.push(format!("d{w}h"));
+            texts.push(format!("{w}s\u{301}"));
+        }
+        let cultures = [
+            "en-US",
+            "fr-FR",
+            "es-ES",
+            "sv-SE",
+            "da-DK",
+            "nb-NO",
+            "pl-PL",
+            "cs-CZ",
+            "sk-SK",
+            "tr-TR",
+            "ro-RO",
+            "hu-HU",
+            "lt-LT",
+            "lv-LV",
+            "et-EE",
+            "hr-HR",
+            "sl-SI",
+            "is-IS",
+            "kk-KZ",
+            "sr-Cyrl-RS",
+            "th-TH",
+        ];
+        for culture in cultures {
+            let c = Collation::for_culture(culture);
+            let order = crate::desktop::TextOrder::for_culture(Some(culture));
+            let keyed = |t: &String| {
+                let mut bytes = Vec::new();
+                c.sort_bytes(t, &mut bytes);
+                let key = c.sort_key(t);
+                let mut made = Vec::new();
+                key.bytes(true, &mut made);
+                assert_eq!(bytes, made, "{culture}: {t:?}");
+                key
+            };
+            let keys: Vec<SortKey> = texts.iter().map(keyed).collect();
+            for (a, ka) in texts.iter().zip(&keys) {
+                for (b, kb) in texts.iter().zip(&keys) {
+                    let want = ka.cmp(kb).then_with(|| a.encode_utf16().cmp(b.encode_utf16()));
+                    assert_eq!(c.compare(a, b), want, "{culture}: {a:?} {b:?}");
+                    let want = ka.cmp_without_expansions(kb);
+                    assert_eq!(order.compare_without_case(a, b), want, "{culture}: {a:?} {b:?}");
                 }
             }
         }

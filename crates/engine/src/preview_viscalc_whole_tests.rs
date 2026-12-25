@@ -13,15 +13,15 @@ use serde_json::{Value, json};
 use super::super::store::ColData;
 use crate::Session;
 
-fn run(s: &mut Session, id: &str, params: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params)
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         // (splitmix64)
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -30,7 +30,7 @@ impl Rng {
         (z ^ (z >> 31)) % n
     }
 
-    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+    pub(super) fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
         &of[self.below(of.len() as u64) as usize]
     }
 }
@@ -88,7 +88,7 @@ fn model(rows: &[Row]) -> Session {
     s
 }
 
-fn measure(s: &mut Session, name: &str, e: &str) {
+pub(super) fn measure(s: &mut Session, name: &str, e: &str) {
     run(
         s,
         "measure.add",
@@ -121,7 +121,7 @@ fn visual(s: &mut Session, matrix: bool, more: &[String]) -> String {
     v["visual"].as_str().unwrap().to_string()
 }
 
-fn calc(s: &mut Session, v: &str, name: &str, e: &str) {
+pub(super) fn calc(s: &mut Session, v: &str, name: &str, e: &str) {
     run(
         s,
         "visual.calculation.add",
@@ -129,7 +129,7 @@ fn calc(s: &mut Session, v: &str, name: &str, e: &str) {
     );
 }
 
-fn data(s: &Session, name: &str) -> Value {
+pub(super) fn data(s: &Session, name: &str) -> Value {
     let snap = s.snapshot();
     let pages = snap["report"]["pages"].as_array().unwrap();
     let mut visuals = pages.iter().flat_map(|p| p["visuals"].as_array().unwrap());
@@ -139,7 +139,7 @@ fn data(s: &Session, name: &str) -> Value {
 }
 
 /// The column `name` of the rows of `d`, by identifier.
-fn column(d: &Value, name: &str) -> Vec<(i64, Value)> {
+pub(super) fn column(d: &Value, name: &str) -> Vec<(i64, Value)> {
     let at = |n: &str| {
         let columns = d["columns"].as_array().unwrap();
         columns.iter().position(|c| c["name"] == n).unwrap()
@@ -213,7 +213,7 @@ fn members_that_share_their_double_are_kept_apart() {
 }
 
 /// Equal: a whole number a double may not hold by all its digits, another to 12 of them.
-fn same(got: &Value, want: &Value) -> bool {
+pub(super) fn same(got: &Value, want: &Value) -> bool {
     match (got.as_f64(), want.as_f64()) {
         (Some(x), Some(y)) => {
             let large = |v: &Value| v.as_i64().filter(|n| n.unsigned_abs() >= 9_000_000_000_000_000);
@@ -246,9 +246,12 @@ fn scalar(r: &mut Rng, ids: &[i64], depth: u32) -> String {
         5 => format!("({a} * {b})"),
         6 => format!("ABS({a})"),
         7 => format!("(-{a})"),
-        // (a blank is 0 for the evaluator, and stays blank in a visual calculation)
-        8 => format!("MOD({a} + 0, {})", r.pick(&["7", "1000", "1234567890123456"])),
-        9 => format!("ROUND({a} + 0, {})", r.pick(&["0", "-1", "-3"])),
+        8 => format!("MOD({a}, {})", r.pick(&["7", "1000", "-9", "1234567890123456"])),
+        9 => match r.below(3) {
+            0 => format!("ROUND({a}, {})", r.pick(&["0", "-1", "-3"])),
+            1 => format!("SIGN({a})"),
+            _ => format!("{}({a}, {b})", r.pick(&["MIN", "MAX"])),
+        },
         _ => {
             let (c, d) = (scalar(r, ids, 0), scalar(r, ids, 0));
             format!("IF({c} {} {d}, {a}, {b})", r.pick(&["=", "<", ">", "<=", "<>"]))
@@ -291,8 +294,7 @@ fn pair(r: &mut Rng, ids: &[i64], matrix: bool) -> (String, String) {
             dax(format!("{e} - MAXX(TOPN(1, {all}, T[Id], ASC), CALCULATE({e}))")),
         ),
         6 | 7 => {
-            // (not MAXX: G378)
-            let f = r.pick(&["SUMX", "MINX", "AVERAGEX", "COUNTX"]);
+            let f = r.pick(&["SUMX", "MINX", "MAXX", "AVERAGEX", "COUNTX", "COUNTAX"]);
             (
                 format!("{f}(WINDOW(-2, REL, 0, REL, ORDERBY([Id]){part}), {e})"),
                 dax(format!("{f}({}, CALCULATE({e}))", near(3))),
@@ -385,6 +387,296 @@ fn calculations_on_whole_numbers_are_the_measures_in_dax() {
     );
 }
 
+/// Rows with a blank, a zero, a negative number and texts to read, one of them blank.
+const MIXED: [Row; 6] = [
+    ("x", 1, Some(10), Some(4), 0.5),
+    ("b", 2, Some(0), Some(3), -2.5),
+    ("x", 3, None, Some(0), 1.0),
+    ("", 4, Some(-7), None, 0.0),
+    ("Abc", 5, None, None, 0.1),
+    ("12", 6, Some(3), Some(-2), 12.25),
+];
+
+/// Every scalar function and operator of visual calculations gives what the evaluator gives for the
+/// same expression in a measure, blanks, zeros, infinities and texts included (G378).
+#[test]
+fn a_scalar_calculation_is_the_measure_of_the_same_text() {
+    let mut s = model(&MIXED);
+    measure(&mut s, "Name", "MAX(T[G])");
+    measure(&mut s, "None", "IF([Last] > 3, MAX(T[G]))");
+    let one = ["ABS", "INT", "SIGN", "EXP", "SQRT", "ISBLANK", "NOT", "-", "+"];
+    let two = [
+        "ROUND", "MOD", "POWER", "MIN", "MAX", "DIVIDE", "AND", "OR", "COALESCE",
+    ];
+    let infix = [
+        "+", "-", "*", "/", "^", "&", "=", "==", "<>", "<", "<=", ">", ">=", "&&", "||",
+    ];
+    let mut cases: Vec<String> = Vec::new();
+    for a in ["[SA]", "[SB]", "[SP]", "BLANK()", "[SA] / [SB]"] {
+        for f in one {
+            // (a square root of what is not negative)
+            let a = if f == "SQRT" {
+                format!("ABS({a})")
+            } else {
+                a.to_string()
+            };
+            cases.push(format!("{f}({a})"));
+        }
+    }
+    for f in two {
+        for (a, b) in [
+            ("[SA]", "[SB]"),
+            ("[SP]", "[SA]"),
+            ("BLANK()", "[SP]"),
+            ("[SA]", "2"),
+        ] {
+            // (0 divides no number, a negative one has no fractional power)
+            cases.push(match f {
+                "MOD" => format!("MOD({a}, IF({b} = 0, 3, {b}))"),
+                "POWER" => format!("POWER({a}, ABS(INT({b})))"),
+                _ => format!("{f}({a}, {b})"),
+            });
+        }
+    }
+    for op in infix {
+        for (a, b) in [
+            ("[SA]", "[SB]"),
+            ("[SP]", "[SA]"),
+            ("[SA]", "BLANK()"),
+            ("0", "[SA]"),
+        ] {
+            cases.push(format!("({a}) {op} ({b})"));
+        }
+    }
+    for op in ["=", "==", "<>", "<", ">=", "&"] {
+        cases.push(format!("[Name] {op} \"X\""));
+        cases.push(format!("[None] {op} BLANK()"));
+        cases.push(format!("[None] {op} \"\""));
+    }
+    for e in [
+        "SWITCH([SA], 0, \"zero\", BLANK(), \"none\", 10, \"ten\", \"other\")",
+        "SWITCH([SA], BLANK(), \"none\", 0, \"zero\")",
+        "SWITCH([Name], \"X\", 1, \"\", 2, 3)",
+        "SWITCH(TRUE(), [SA] > 3, \"a\", [SB] > 3, \"b\", \"c\")",
+        "IF([SA] / [SB] > 1, \"more\", \"less\")",
+        "IF([SA], 1, 2)",
+        "IF(\"\", 1, 2)",
+        "IF(\"True\", 1, 2)",
+        "LN(ABS([SP]) + 1)",
+        "LN(BLANK()) < 0",
+        "(0.1 + 0.2) & \"\"",
+        "([SP] / 3) & \"\"",
+        "([SA] > 0) & \"\"",
+        "DIVIDE([SA], [SB], -1)",
+        "DIVIDE([SA], 0, [SP])",
+        "\"12\" + [SA]",
+        "ROUND([SP], BLANK())",
+        "TRUE() + [SA]",
+    ] {
+        cases.push(e.to_string());
+    }
+    let names: Vec<String> = (0..cases.len()).map(|k| format!("m{k}")).collect();
+    for (n, e) in names.iter().zip(&cases) {
+        measure(&mut s, n, e);
+    }
+    let more = ["Name".to_string(), "None".to_string()];
+    let with_calcs = visual(&mut s, false, &more);
+    let with_measures = visual(&mut s, false, &names);
+    for (n, e) in names.iter().zip(&cases) {
+        calc(&mut s, &with_calcs, n, e);
+    }
+    let (got, want) = (data(&s, &with_calcs), data(&s, &with_measures));
+    let mut wrong = Vec::new();
+    for (n, e) in names.iter().zip(&cases) {
+        let (g, w) = (column(&got, n), column(&want, n));
+        if !g.iter().zip(&w).all(|(g, w)| same(&g.1, &w.1)) {
+            wrong.push(format!("{e}\n  {g:?}\n  {w:?} as a measure"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {}:\n{}",
+        wrong.len(),
+        cases.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Every aggregation of visual calculations over the cells, beside the same iterator over the members in
+/// a measure; numbers, texts, and what both refuse.
+#[test]
+fn an_aggregation_over_the_cells_is_the_iterator_over_the_members() {
+    let mut s = model(&MIXED);
+    measure(&mut s, "Name", "IF([Last] <> 2, MAX(T[G]))");
+    let mut cases: Vec<(String, String)> = Vec::new();
+    let members = "ALL(T[Id])";
+    let cells = "WINDOW(1, ABS, -1, ABS)";
+    for f in ["SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX", "COUNTAX"] {
+        let numbers = ["[SA]", "[SP]", "[SA] * [SP]", "BLANK()", "[SA] / 4"];
+        let texts: &[&str] = if matches!(f, "SUMX" | "AVERAGEX") {
+            &[]
+        } else {
+            &["[Name]"]
+        };
+        for e in numbers.iter().chain(texts) {
+            cases.push((
+                format!("{f}({cells}, {e})"),
+                format!("{f}({members}, CALCULATE({e}))"),
+            ));
+        }
+    }
+    cases.push((
+        format!("COUNTAX({cells}, [SA] > 1)"),
+        format!("COUNTAX({members}, CALCULATE([SA] > 1))"),
+    ));
+    // (over a column of the visual, the values of its cells)
+    for field in ["SA", "SP", "Name"] {
+        let list = format!("SELECTCOLUMNS({members}, \"v\", CALCULATE([{field}]))");
+        let over = |x: &str| format!("{x}({list}, [v])");
+        let mut of = vec![
+            ("MIN", over("MINX")),
+            ("MAX", over("MAXX")),
+            ("COUNT", over("COUNTX")),
+            ("COUNTA", over("COUNTAX")),
+            ("COUNTBLANK", format!("COUNTROWS(FILTER({list}, ISBLANK([v])))")),
+            ("DISTINCTCOUNT", format!("COUNTROWS(DISTINCT({list}))")),
+        ];
+        if field != "Name" {
+            of.push(("SUM", over("SUMX")));
+            of.push(("AVERAGE", over("AVERAGEX")));
+        }
+        for (f, dax) in of {
+            cases.push((format!("CALCULATE({f}([{field}]), {cells})"), dax));
+        }
+    }
+    let names: Vec<String> = (0..cases.len()).map(|k| format!("m{k}")).collect();
+    for (n, (_, dax)) in names.iter().zip(&cases) {
+        measure(&mut s, n, dax);
+    }
+    let with_calcs = visual(&mut s, false, &["Name".to_string()]);
+    let with_measures = visual(&mut s, false, &names);
+    for (n, (e, _)) in names.iter().zip(&cases) {
+        calc(&mut s, &with_calcs, n, e);
+    }
+    let (got, want) = (data(&s, &with_calcs), data(&s, &with_measures));
+    let mut wrong = Vec::new();
+    for (n, (e, dax)) in names.iter().zip(&cases) {
+        let (g, w) = (column(&got, n), column(&want, n));
+        if !g.iter().zip(&w).all(|(g, w)| same(&g.1, &w.1)) {
+            wrong.push(format!("{e}\n  {g:?}\n  {w:?} by {dax}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What the evaluator refuses in a measure has no value in a visual calculation either, and says why.
+#[test]
+fn a_calculation_refuses_what_a_measure_refuses() {
+    let mut wrong = Vec::new();
+    for (e, dax) in [
+        ("SQRT([SA])", "SQRT([SA])"),
+        ("LN([SA])", "LN([SA])"),
+        ("MOD([SP], [SB])", "MOD([SP], [SB])"),
+        ("POWER([SA], -1)", "POWER([SA], -1)"),
+        ("TRUE() = [SA]", "TRUE() = [SA]"),
+        ("[Name] > 3", "[Name] > 3"),
+        (
+            "SUMX(WINDOW(1, ABS, -1, ABS), [SA] > 1)",
+            "SUMX(ALL(T[Id]), CALCULATE([SA] > 1))",
+        ),
+        (
+            "MAXX(WINDOW(1, ABS, -1, ABS), [SA] > 1)",
+            "MAXX(ALL(T[Id]), CALCULATE([SA] > 1))",
+        ),
+        (
+            "SUMX(WINDOW(1, ABS, -1, ABS), [Name])",
+            "SUMX(ALL(T[Id]), CALCULATE([Name]))",
+        ),
+    ] {
+        let mut s = model(&MIXED);
+        measure(&mut s, "Name", "MAX(T[G])");
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": "m", "expression": dax, "force": true}),
+        );
+        let with_measure = visual(&mut s, false, &["m".to_string()]);
+        let with_calc = visual(&mut s, false, &["Name".to_string()]);
+        run(
+            &mut s,
+            "visual.calculation.add",
+            json!({"page": "Main", "visual": with_calc, "name": "c", "expression": e, "force": true}),
+        );
+        let snap = s.snapshot();
+        let pages = snap["report"]["pages"].as_array().unwrap();
+        let of = |name: &str| {
+            let mut visuals = pages.iter().flat_map(|p| p["visuals"].as_array().unwrap());
+            &visuals.find(|v| v["name"] == name).unwrap()["data"]
+        };
+        let columns = of(&with_calc)["columns"].as_array().unwrap();
+        let c = columns.iter().find(|c| c["name"] == "c").unwrap();
+        if of(&with_measure)["status"] == "ok" || !c["reason"].is_string() {
+            wrong.push(format!("{e}: {c}, {} as a measure", of(&with_measure)["status"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Windows wide enough to be read from running sums: an infinite value, texts and truth values count in the
+/// windows that hold them, and in no other.
+#[test]
+fn a_wide_window_holds_its_own_values_alone() {
+    // (the second row divides by zero, and is the only one with a text that is no number)
+    let rows: Vec<Row> = (0..2_600)
+        .map(|k| {
+            let b = if k == 1 { 0 } else { 2 };
+            (if k == 1 { "text" } else { "7" }, k, Some(k), Some(b), 0.5)
+        })
+        .collect();
+    let mut s = model(&rows);
+    measure(&mut s, "Name", "MAX(T[G])");
+    let v = visual(&mut s, false, &["Name".to_string()]);
+    let w = "WINDOW(-1099, REL, 0, REL)";
+    calc(&mut s, &v, "sum", &format!("SUMX({w}, [SA] / [SB])"));
+    calc(&mut s, &v, "names", &format!("COUNTX({w}, [Name])"));
+    calc(
+        &mut s,
+        &v,
+        "count",
+        &format!("COUNTX({w}, IF([SA] <> 5, [Name]))"),
+    );
+    let mut d = Value::Null;
+    for offset in [0, 1_000, 2_000] {
+        let p = json!({"page": "Main", "visual": v, "offset": offset, "limit": 1_000});
+        let window = run(&mut s, "visual.rows", p)["data"].clone();
+        match d["rows"].as_array_mut() {
+            Some(rows) => rows.extend(window["rows"].as_array().unwrap().iter().cloned()),
+            None => d = window,
+        }
+    }
+    let at = |name: &str, k: i64| {
+        let c = column(&d, name);
+        c.iter().find(|r| r.0 == k).unwrap().1.clone()
+    };
+    // half the sum of 1100 numbers up to the row's
+    let half = |k: i64| json!((k * 1_100 - 1_099 * 1_100 / 2) as f64 / 2.0);
+    assert_eq!(at("sum", 1_050), Value::Null, "holds the infinite value");
+    for k in [1_101, 2_000, 2_599] {
+        assert!(same(&at("sum", k), &half(k)), "{k}: {}", at("sum", k));
+    }
+    for (name, row, want) in [
+        ("names", 2_000, 1_100),
+        ("count", 1_050, 1_050),
+        ("count", 1_200, 1_100),
+    ] {
+        assert!(
+            same(&at(name, row), &json!(want)),
+            "{name} {row}: {}",
+            at(name, row)
+        );
+    }
+}
+
 /// A sum of more operands than a tree has levels is one flat node: a decimal operand makes it decimal,
 /// and a variable in it has its type, as in a short one.
 #[test]
@@ -468,6 +760,7 @@ fn viscalc_micro() {
     ] {
         let sp = Split {
             base: bicraft_report::Visual::default(),
+            full: bicraft_report::Visual::default(),
             map: vec![Some(0), Some(1), Some(2), None],
             calcs: vec![Calc {
                 at: 3,
@@ -487,7 +780,7 @@ fn viscalc_micro() {
             };
             m.add((1, 0, 0), leaves.clone());
             let t = std::time::Instant::now();
-            let (results, _) = super::evaluate(&mut m, &sp.calcs);
+            let (results, _) = super::tests::evaluated(&mut m, &sp.calcs);
             let took = t.elapsed();
             assert!(results[0].is_ok(), "{results:?}");
             took

@@ -529,7 +529,16 @@ fn plain_tcp_fingerprints_and_host_lists() {
     let r = native_on(&connector(), &plain.server(), "No", NATIVE).unwrap();
     assert_eq!(r.rows.len(), 1);
     // TLS against a plain server fails: nothing is sent in clear by mistake
-    assert!(native_on(&connector(), &plain.server(), "Yes", NATIVE).is_err());
+    // (each side waits for the other: the connection's time is what ends it)
+    let hasty = connector_with(
+        USER,
+        PASSWORD,
+        Settings {
+            connect_timeout: Duration::from_secs(2),
+            ..trusted()
+        },
+    );
+    assert!(native_on(&hasty, &plain.server(), "Yes", NATIVE).is_err());
 
     let srv = fake::start(script()).unwrap();
     // the test CA is not trusted: refused, with the settings that accept it

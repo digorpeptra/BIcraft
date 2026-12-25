@@ -114,7 +114,8 @@ fn shop() -> Session {
             name: "bm1".into(),
             document: json!({"name": "bm1", "displayName": "Start",
                 "explorationState": {"version": "1.3", "activeSection": overview,
-                    "sections": {overview.clone(): {"visualContainers": {}}}}}),
+                    "sections": {overview.clone(): {"visualContainers": {}}}}})
+            .into(),
         });
     s.report_dirty = true;
     s
@@ -562,9 +563,14 @@ fn cross_format_imports() {
     let mut back = Session::new();
     run(&mut back, "file.open", json!({"path": tpbix}));
     assert_eq!(measure_expr(&back, "Margin").as_deref(), Some("[Total] * 0.3"));
-    // shared expressions are not written into a PBIX's DataModel
-    let e = fails(&mut back, json!({"source": src, "expressions": ["Rate"]}));
-    assert!(e.contains("shared expression"), "{e}");
+    // shared expressions too
+    let out = import(&mut back, json!({"source": src, "expressions": ["Rate"]}));
+    assert_eq!(out["applied"], true, "{out}");
+    run(&mut back, "file.save", json!({"backup": false}));
+    let mut again = Session::new();
+    run(&mut again, "file.open", json!({"path": tpbix}));
+    let m = again.model.as_ref().unwrap();
+    assert!(m.expressions.iter().any(|e| e.name == "Rate"));
 
     // model.bim source → PBIP target
     let bim = dir.join("Shop.bim");
@@ -795,4 +801,22 @@ fn a_template_report_is_applied_with_pages_and_theme() {
     assert_eq!(theme["custom"]["theme_name"], "Shop Colors");
     let v = run(&mut s, "report.validate", json!({}));
     assert_eq!(v["valid"], true, "{v}");
+}
+
+/// The lists are read before the source is opened: the error names the list, not the missing file.
+#[test]
+fn a_wrong_list_is_refused_before_the_source_is_opened() {
+    let mut s = target();
+    let missing = "no-such-folder/Shop.pbip";
+    for (key, value) in [
+        ("measures", json!(5)),
+        ("roles", json!([1])),
+        ("bookmarks", json!("")),
+        ("visuals", json!([{"page": "Overview"}])),
+    ] {
+        let e = fails(&mut s, json!({"source": missing, (key): value}));
+        assert!(e.starts_with(&format!("`{key}`")), "{key}: {e}");
+    }
+    let e = fails(&mut s, json!({"source": missing, "measures": ["*"]}));
+    assert!(e.contains("cannot open the source"), "{e}");
 }

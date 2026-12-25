@@ -16,6 +16,9 @@ use bicraft_mysql::fake::{self, Bound, Col, FakeServer, Method, Reply, Script};
 use bicraft_mysql::types::{field, flag};
 use bicraft_mysql::{Credential, MySqlConnector, Password, Pool, Settings, sql, tls};
 
+#[path = "../../../testsupport/folding.rs"]
+mod folding;
+
 const USER: &str = "reader";
 const PASSWORD: &str = "s3cret!";
 
@@ -1566,6 +1569,39 @@ fn rows_decoded_into_columns_load_as_the_general_path() {
     }
 }
 
+/// A `UNION ALL` of `TINYINT(1)` columns has the width 4 in the servers' answers: its columns are
+/// read as `logical` all the same, those of `Table.Combine`; a `TINYINT` stays a number.
+#[test]
+fn a_unions_logical_columns_stay_logical() {
+    let columns = || {
+        vec![
+            Col::new("flag", field::TINY).length(1),
+            Col::new("tiny", field::TINY).length(4),
+        ]
+    };
+    let answer = move |q: &str| {
+        if q.contains(" UNION ALL ") {
+            let columns = columns().into_iter().map(|c| c.length(4)).collect::<Vec<_>>();
+            Reply::rows(&columns, &[&[Some("1"), Some("1")], &[None, Some("5")]])
+        } else if q == sql::columns(ORDERS) {
+            Reply::rows(&columns(), &[])
+        } else {
+            answer(q)
+        }
+    };
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+    let t = load(&srv, ",\n    T = Table.Combine({shop_orders, shop_orders}) in T").unwrap();
+    assert_eq!(col(&t, "flag"), [CellValue::Bool(true), CellValue::Null]);
+    assert_eq!(col(&t, "tiny"), [CellValue::Int(1), CellValue::Int(5)]);
+    // by column, as a model load reads it, and row by row, as a later step does
+    let t = load(
+        &srv,
+        ",\n    T = Table.Combine({shop_orders, shop_orders}), N = Table.AddColumn(T, \"n\", each [flag]) in N",
+    )
+    .unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Bool(true), CellValue::Null]);
+}
+
 /// Against a real MySQL, only when `BICRAFT_MYSQL_TEST_SERVER` (host or host:port) and
 /// `BICRAFT_MYSQL_USER` / `BICRAFT_MYSQL_PASSWORD` are set; optionally
 /// `BICRAFT_MYSQL_TEST_DATABASE` (default `bicraft_test`, which must exist) and the settings of
@@ -1791,4 +1827,114 @@ fn odbc_connection_strings_of_mariadb_connector_odbc_run_through_the_connector()
         e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
         "{e}"
     );
+}
+
+/// G482: random queries over difficult tables give, folded, what they give over the rows imported,
+/// on the server and database of [`real_server_opt_in`] (MySQL or MariaDB), where it makes and
+/// drops the tables `bicraft_fold_a`, `_b` and `_c`.
+#[test]
+fn folded_queries_of_a_real_server_are_those_of_its_rows_imported() {
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(server), Some(user), Some(password)) = (
+        var("BICRAFT_MYSQL_TEST_SERVER"),
+        var(bicraft_mysql::USER_ENV),
+        var(bicraft_mysql::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_MYSQL_TEST_SERVER, _USER or _PASSWORD is unset; skipped");
+        return;
+    };
+    let db = var("BICRAFT_MYSQL_TEST_DATABASE").unwrap_or_else(|| "bicraft_test".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let ask = |statement: &str| {
+        let query = Arg::Text(statement.to_string());
+        let args = [
+            Arg::Text(server.clone()),
+            Arg::Text(db.clone()),
+            Arg::Record(vec![("Query".into(), query)]),
+        ];
+        let mut source = c.open("MySQL.Database", &args).unwrap();
+        match source.fetch(&RemoteQuery::default(), 1) {
+            Ok(rows) => rows.rows,
+            Err(e) => panic!("{statement}: {}", e.message),
+        }
+    };
+    let version = format!("{:?}", ask("SELECT VERSION() AS v"));
+    folding::check(&folding::Server {
+        dialect: if version.contains("MariaDB") {
+            folding::Dialect::MariaDb
+        } else {
+            folding::Dialect::MySql
+        },
+        options: options(&c),
+        source: format!("MySQL.Database(\"{server}\", \"{db}\")"),
+        table: &|t| format!("Source{{[Schema=\"{db}\",Item=\"{t}\"]}}[Data]"),
+        name: &|t| format!("`{db}`.`{t}`"),
+        run: &|statement| drop(ask(&format!("{statement}; SELECT 1 AS ok"))),
+    });
+}
+
+/// G612: a zero date, null for M, counts, groups and compares as a null where a real server holds one.
+#[test]
+fn zero_dates_of_a_real_server_are_nulls() {
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(server), Some(user), Some(password)) = (
+        var("BICRAFT_MYSQL_TEST_SERVER"),
+        var(bicraft_mysql::USER_ENV),
+        var(bicraft_mysql::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_MYSQL_TEST_SERVER, _USER or _PASSWORD is unset; skipped");
+        return;
+    };
+    let db = var("BICRAFT_MYSQL_TEST_DATABASE").unwrap_or_else(|| "bicraft_test".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let setup = "SET SESSION sql_mode = ''; DROP TABLE IF EXISTS bicraft_zero_dates; \
+        CREATE TABLE bicraft_zero_dates (id INT, g INT, d DATE, t DATETIME, s TIMESTAMP NULL); \
+        INSERT INTO bicraft_zero_dates VALUES (1, 1, 0, 0, 0), (2, 1, '2026-01-05', '2026-01-05 10:00:00', \
+        '2026-01-05 10:00:00'), (3, 2, 0, 0, 0), (4, 2, NULL, NULL, NULL), (5, 3, '1999-12-31', \
+        '1999-12-31 00:00:00', '1999-12-31 00:00:00'); SELECT 1 AS ok";
+    let args = |query: &str| {
+        let query = Arg::Record(vec![("Query".into(), Arg::Text(query.into()))]);
+        [Arg::Text(server.clone()), Arg::Text(db.clone()), query]
+    };
+    let ask = |query: &str| {
+        let mut source = c.open("MySQL.Database", &args(query)).unwrap();
+        source.fetch(&RemoteQuery::default(), 10).unwrap()
+    };
+    ask(setup);
+    let mut wrong = Vec::new();
+    for column in ["d", "t", "s"] {
+        for step in [
+            "Table.Group(T, {\"g\"}, {{\"lo\", each List.Min([$])}, {\"hi\", each List.Max([$])}, {\"n\", each List.NonNullCount([$])}})",
+            "Table.Group(T, {\"$\"}, {{\"n\", each Table.RowCount(_)}})",
+            "Table.SelectRows(T, each [$] = null)",
+            "Table.SelectRows(T, each [$] <> null)",
+            "Table.SelectRows(T, each [d] < #date(2020, 1, 1))",
+            "Table.SelectRows(T, each [d] <> #date(1999, 12, 31))",
+        ] {
+            let of = |rows: &str| {
+                let m = format!(
+                    "let S = MySQL.Database(\"{server}\", \"{db}\"), \
+                     T = {rows}(S{{[Schema=\"{db}\",Item=\"bicraft_zero_dates\"]}}[Data]), R = {} in R",
+                    step.replace('$', column)
+                );
+                let t = load_m_with(&m, &options(&c)).map_err(|e| e.to_string())?;
+                let mut rows: Vec<String> = (0..t.row_count())
+                    .map(|r| {
+                        let cells = t.columns().iter().map(|c| format!("{:?}", c.values[r]));
+                        cells.collect::<Vec<_>>().join(" ")
+                    })
+                    .collect();
+                rows.sort();
+                Ok::<_, String>(rows)
+            };
+            let (folded, imported) = (of(""), of("Table.Buffer"));
+            if folded != imported {
+                wrong.push(format!(
+                    "{column} {step}\n  folded   {folded:?}\n  imported {imported:?}"
+                ));
+            }
+        }
+    }
+    ask("DROP TABLE bicraft_zero_dates; SELECT 1 AS ok");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

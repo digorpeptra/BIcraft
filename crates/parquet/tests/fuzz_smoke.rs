@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bicraft_parquet::nested::Nested;
 use bicraft_parquet::write::{Codec, Column, Encoding, File, Logical, Unit};
 use bicraft_parquet::write_nested::{self, Field, Kind, Pages};
-use bicraft_parquet::{Budget, Caps, ColumnValues, Reader, Value};
+use bicraft_parquet::{Budget, Caps, ColumnValues, Reader, TextValues, Value};
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -47,6 +47,7 @@ fn seeds() -> Vec<Vec<u8>> {
         (Encoding::DeltaByteArray, Codec::Gzip, true),
         (Encoding::ByteStreamSplit, Codec::Zstd, false),
         (Encoding::Rle, Codec::Lz4Hadoop, false),
+        (Encoding::Plain, Codec::Brotli, false),
     ] {
         let mut f = File::new().codec(codec).page_rows(16).group_rows(25);
         if v2 {
@@ -110,7 +111,7 @@ fn nested() -> Vec<Vec<u8>> {
 fn groups<T>(
     data: &[u8],
     caps: &Caps,
-    read: impl Fn(&mut Reader<&[u8]>, usize, usize, &mut Budget) -> bicraft_parquet::Result<T>,
+    mut read: impl FnMut(&mut Reader<&[u8]>, usize, usize, &mut Budget) -> bicraft_parquet::Result<T>,
 ) -> Option<Vec<T>> {
     let mut r = Reader::open(data, caps).ok()?;
     let mut budget = Budget::new(caps.max_value_bytes, caps.max_value_total);
@@ -118,6 +119,27 @@ fn groups<T>(
     rows.iter()
         .enumerate()
         .map(|(i, n)| read(&mut r, i, *n, &mut budget).ok())
+        .collect()
+}
+
+/// The columns of row group `i` of `r`, a reader of `data`, each as its values between two of the `cuts`
+/// that follow one another.
+fn pieces(
+    r: &Reader<&[u8]>,
+    data: &[u8],
+    (i, cuts): (usize, &[usize]),
+    coded: bool,
+    budget: &mut Budget,
+) -> bicraft_parquet::Result<Vec<Vec<ColumnValues>>> {
+    r.check_group(i)?;
+    (0..r.columns().len())
+        .map(|c| {
+            let column = r.open_column(&mut &data[..], i, c, budget)?;
+            let ranges = cuts.windows(2).map(|w| w[0]..w[1]);
+            ranges
+                .map(|rows| r.read_piece(&mut &data[..], &column, rows, coded, budget))
+                .collect()
+        })
         .collect()
 }
 
@@ -146,7 +168,7 @@ fn mutated_files_never_panic() {
         ..Default::default()
     };
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let (mut read, mut coded) = (0, 0);
+    let (mut read, mut coded, mut paged) = (0, 0, 0);
     for good in seeds() {
         assert!(bicraft_parquet::read(&good, &caps).is_ok());
         for _ in 0..1500 {
@@ -164,7 +186,40 @@ fn mutated_files_never_panic() {
                 bicraft_parquet::fuzz(input);
                 let values = groups(input, &caps, |r, i, n, b| r.read_group(i, n, b));
                 let typed = groups(input, &caps, |r, i, n, b| r.read_group_typed(i, n, b));
-                let codes = groups(input, &caps, |r, i, n, b| r.read_group_coded(i, n, b));
+                let whole = |r: &mut Reader<&[u8]>, i, n, b: &mut Budget| {
+                    r.tag_texts(|text| text.len() as u32);
+                    pieces(r, input, (i, &[0, n]), true, b)
+                };
+                let codes = groups(input, &caps, whole).map(|groups| {
+                    let first = |mut pieces: Vec<ColumnValues>| pieces.remove(0);
+                    let columns = |g: Vec<_>| g.into_iter().map(first).collect();
+                    groups.into_iter().map(columns).collect::<Vec<Vec<_>>>()
+                });
+                // rows cut anywhere: the same values one range after the other
+                let apart = groups(input, &caps, |r, i, n, b| {
+                    let mut cuts = [
+                        0,
+                        xorshift(&mut state) as usize % (n + 1),
+                        xorshift(&mut state) as usize % (n + 1),
+                        n,
+                    ];
+                    cuts.sort_unstable();
+                    let coded = xorshift(&mut state).is_multiple_of(2);
+                    if xorshift(&mut state).is_multiple_of(2) {
+                        r.tag_texts(|text| text.len() as u32);
+                    }
+                    pieces(r, input, (i, &cuts), coded, b)
+                });
+                assert_eq!(values.is_some(), apart.is_some());
+                for (v, pieces) in values
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .zip(apart.iter().flatten().flatten())
+                {
+                    let all: Vec<Value> = pieces.iter().flat_map(ColumnValues::to_values).collect();
+                    assert_eq!(format!("{v:?}"), format!("{all:?}"));
+                }
                 assert_eq!(
                     (values.is_some(), typed.is_some()),
                     (typed.is_some(), codes.is_some())
@@ -177,11 +232,15 @@ fn mutated_files_never_panic() {
                     assert_eq!(format!("{v:?}"), format!("{:?}", c.to_values()));
                     read += 1;
                     coded += usize::from(matches!(c, ColumnValues::Coded { .. }));
+                    paged += usize::from(matches!(c, ColumnValues::Text(TextValues::Pages { .. })));
                 }
             }
         }
     }
-    assert!(read > 1000 && coded > 100, "{read} columns read, {coded} coded");
+    assert!(
+        read > 1000 && coded > 100 && paged > 100,
+        "{read} columns read, {coded} coded, {paged} texts as in their pages"
+    );
 }
 
 /// Changed or cut files of nested columns: never a panic, and what reads keeps the row count.

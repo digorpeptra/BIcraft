@@ -17,17 +17,21 @@
 //!   comparisons of the table's columns with such values, joined by `&&` and `||`, is read off
 //!   the columns' sorted values: the values a comparison keeps are a range of them, found by
 //!   bisection with the evaluator's own comparison. The right side of `&&` and `||` is only
-//!   looked at for the rows that reach it.
+//!   looked at for the rows that reach it. `ISAFTER` and `ISONORAFTER` of the table's columns
+//!   beside such values are read the same way, each value of a column placed once.
+//! - **`EARLIER`** in a condition is a variable by the time it comes here
+//!   (`preview_eval_outer.rs`).
 //!
 //! The reference evaluator (no column store) keeps neither, and is what the tests compare with.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use bicraft_dax::ast::Expr;
 use bicraft_vertipaq::CellValue;
 
 use super::pred::{Cmp, cmp};
-use super::storage::pure_function;
+use super::storage::{pure_function, word_argument};
 use super::{
     Bind, ColId, Engine, Env, FCtx, Fail, RowB, Scope, Tab, TabId, V, agg_function, compare_vals, reads_data,
     same_value,
@@ -89,6 +93,7 @@ pub(super) fn inside(e: &Expr) -> Vec<&Expr> {
         | Expr::Chain { operands: es, .. } => es.iter().collect(),
         Expr::Number { .. }
         | Expr::Str { .. }
+        | Expr::Date { .. }
         | Expr::Bool { .. }
         | Expr::Name { .. }
         | Expr::Column { .. } => Vec::new(),
@@ -104,7 +109,7 @@ fn names_allselected(e: &Expr, depth: usize) -> bool {
 }
 
 /// Whether `e` names the variable `name` (lower-cased).
-fn names_variable(e: &Expr, name: &str, depth: usize) -> bool {
+pub(super) fn names_variable(e: &Expr, name: &str, depth: usize) -> bool {
     let d = depth.saturating_add(1);
     depth > MAX_DEPTH
         || matches!(e, Expr::Name { name: n, .. } if n.to_lowercase() == name)
@@ -233,6 +238,12 @@ enum Cond<'e> {
         /// `value` is a constant: `=`, `==` and `<>` match texts as the column stores them.
         stored: bool,
     },
+    /// `ISONORAFTER` (`on`) or `ISAFTER`: columns, the values they are placed beside, and whether
+    /// each sorts from its last value down.
+    After {
+        keys: Vec<(ColId, &'e Expr, bool)>,
+        on: bool,
+    },
     And(Box<Cond<'e>>, Box<Cond<'e>>),
     Or(Box<Cond<'e>>, Box<Cond<'e>>),
 }
@@ -243,6 +254,13 @@ impl Cond<'_> {
             Cond::Cmp { col, .. } => {
                 if !out.contains(col) {
                     out.push(*col);
+                }
+            }
+            Cond::After { keys, .. } => {
+                for (c, _, _) in keys {
+                    if !out.contains(c) {
+                        out.push(*c);
+                    }
                 }
             }
             Cond::And(a, b) | Cond::Or(a, b) => {
@@ -388,8 +406,7 @@ impl Engine<'_, '_> {
         let Some(tab) = tab.filter(|_| self.shadow && names_allselected(e, 0)) else {
             return f(self);
         };
-        let mut shown = s.fc.child();
-        shown.filters.extend(self.tab_filters(s.fc, tab)?);
+        let shown = self.shadow_of(s.fc, tab)?;
         let outer = std::mem::replace(&mut self.outer, shown);
         let r = f(self);
         self.outer = outer;
@@ -461,7 +478,7 @@ impl Engine<'_, '_> {
                 }
                 // (a text beside a constant is compared as its column stores it)
                 let d = self.col(c)?;
-                if d.values.iter().any(|v| matches!(v, CellValue::Text(_))) {
+                if d.values.texts() {
                     return Ok(None);
                 }
                 columns.push((name.clone(), b.value.clone()));
@@ -522,9 +539,17 @@ impl Engine<'_, '_> {
                     self.parts_of(rhs, env, outer, out, d);
                 }
             }
-            Expr::Chain { operands, .. } => {
-                for x in operands {
-                    self.parts_of(x, env, outer, out, d);
+            Expr::Chain { ops, operands, .. } => {
+                // (an `IN`'s right side is a table)
+                let table = |i: usize| {
+                    i.checked_sub(1)
+                        .and_then(|i| ops.get(i))
+                        .is_some_and(|op| *op == "IN")
+                };
+                for (i, o) in operands.iter().enumerate() {
+                    if !table(i) {
+                        self.parts_of(o, env, outer, out, d);
+                    }
                 }
             }
             Expr::Call { name, args, .. } if pure_function(&name.to_ascii_uppercase(), args.len()) => {
@@ -546,12 +571,12 @@ impl Engine<'_, '_> {
         }
         let d = depth.saturating_add(1);
         match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => true,
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
             Expr::Name { name, .. } => {
                 let lower = name.to_lowercase();
                 matches!(
                     env.iter().rev().find(|(n, _)| *n == lower),
-                    Some((_, Bind::S(_) | Bind::C(_)))
+                    Some((_, Bind::S(_) | Bind::C(_) | Bind::D(_)))
                 )
             }
             Expr::Column { .. } => self.col_ref(e).is_some_and(|c| {
@@ -565,7 +590,9 @@ impl Engine<'_, '_> {
                     && self.reads_no_row(lhs, env, bound, d)
                     && self.reads_no_row(rhs, env, bound, d)
             }
-            Expr::Chain { operands, .. } => operands.iter().all(|x| self.reads_no_row(x, env, bound, d)),
+            Expr::Chain { ops, operands, .. } => {
+                !ops.contains(&"IN") && operands.iter().all(|o| self.reads_no_row(o, env, bound, d))
+            }
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 let given: Vec<&Expr> = args.iter().flatten().collect();
@@ -584,10 +611,13 @@ impl Engine<'_, '_> {
                         .rows_bound(t, env, bound, d)
                         .is_some_and(|rows| self.reads_no_row(body, env, &bound.and(&rows), d)),
                     ("CALCULATE", _) => self.frees_rows(&given, bound),
-                    ("EDATE" | "EOMONTH", _) => given.iter().all(|a| self.reads_no_row(a, env, bound, d)),
                     _ => {
                         pure_function(&up, args.len())
-                            && given.iter().all(|a| self.reads_no_row(a, env, bound, d))
+                            && args.iter().enumerate().all(|(i, a)| {
+                                a.as_ref().is_none_or(|a| {
+                                    word_argument(&up, i) || self.reads_no_row(a, env, bound, d)
+                                })
+                            })
                     }
                 }
             }
@@ -684,6 +714,9 @@ impl Engine<'_, '_> {
 
     /// `e` as a condition made of comparisons.
     fn cond<'e>(&mut self, e: &'e Expr, t: TabId, s: &Scope, depth: usize) -> Result<Option<Cond<'e>>, Fail> {
+        if let Expr::Call { name, args, .. } = e {
+            return self.after(name, args, t, s);
+        }
         let Expr::Binary { op, lhs, rhs, .. } = e else {
             return Ok(None);
         };
@@ -722,6 +755,39 @@ impl Engine<'_, '_> {
             op,
             value,
             stored: self.imported_col(col) && !reads_data(value, s.env, 0),
+        }))
+    }
+
+    /// `ISAFTER` or `ISONORAFTER` of columns of `t` beside values that read no row.
+    fn after<'e>(
+        &mut self,
+        name: &str,
+        args: &'e [Option<Expr>],
+        t: TabId,
+        s: &Scope,
+    ) -> Result<Option<Cond<'e>>, Fail> {
+        let up = name.to_ascii_uppercase();
+        if !super::outer::handles_order(&up) {
+            return Ok(None);
+        }
+        // (a call the evaluator refuses is left to it)
+        let Ok(pairs) = super::outer::pairs(&up, args) else {
+            return Ok(None);
+        };
+        let mut keys = Vec::with_capacity(pairs.len());
+        for (a, value, descending) in pairs {
+            let Some(col) = self.own_column(a, t) else {
+                return Ok(None);
+            };
+            let mut deps = Vec::new();
+            if !self.row_deps(s.fc, value, t, s.env, &mut deps, 0)? || !deps.is_empty() {
+                return Ok(None);
+            }
+            keys.push((col, value, descending));
+        }
+        Ok(Some(Cond::After {
+            keys,
+            on: up == "ISONORAFTER",
         }))
     }
 
@@ -764,6 +830,42 @@ impl Engine<'_, '_> {
                         })
                 }))
             }
+            Cond::After { keys, on } => {
+                if of.is_some_and(|m| !m.contains(&true)) {
+                    return Ok(Some(vec![false; n]));
+                }
+                // where each value of a column sorts beside the one it is compared with
+                let mut placed = Vec::with_capacity(keys.len());
+                for (col, value, descending) in keys {
+                    let Ok(v) = self.scalar(value, s) else {
+                        return Ok(None);
+                    };
+                    let d = self.col(*col)?;
+                    let lang = self.lang;
+                    let of = |x: Cow<'_, CellValue>| {
+                        let o = super::outer::sorted(lang, &V::of_cell(&x), &v).ok()?;
+                        Some(if *descending { o.reverse() } else { o })
+                    };
+                    let Some(orders) = d.values.cells().map(of).collect::<Option<Vec<Ordering>>>() else {
+                        return Ok(None);
+                    };
+                    placed.push((d, orders));
+                }
+                self.tick(n.saturating_mul(keys.len()))?;
+                Ok(select(n, |i| {
+                    among(i)
+                        && rows.get(i).is_some_and(|r| {
+                            let decided = placed
+                                .iter()
+                                .map(|(d, orders)| {
+                                    let code = d.codes.get(*r as usize).unwrap_or(0);
+                                    orders.get(code as usize).copied().unwrap_or(Ordering::Equal)
+                                })
+                                .find(|o| o.is_ne());
+                            decided.map_or(*on, |o| o == Ordering::Greater)
+                        })
+                }))
+            }
             Cond::And(a, b) => {
                 let Some(a) = self.rows_where(a, rows, of, s)? else {
                     return Ok(None);
@@ -791,13 +893,13 @@ impl Engine<'_, '_> {
     fn codes_where(&mut self, c: ColId, op: Cmp, v: &V, stored: bool) -> Result<Option<Vec<bool>>, Fail> {
         let d = self.col(c)?;
         let not_a_number = |v: &V| matches!(v, V::Num(x) | V::Date(x) if x.is_nan());
-        let of = |code: &u32| d.values.get(*code as usize).map_or(V::Blank, V::of_cell);
+        let of = |code: &u32| V::of_code(&d.values, *code);
         if stored && matches!(v, V::Text(_)) && matches!(op, Cmp::Eq | Cmp::StrictEq | Cmp::Ne) {
             let keys = self.text_keys();
             return Ok(d
                 .values
-                .iter()
-                .map(|x| match V::of_cell(x) {
+                .cells()
+                .map(|x| match V::of_cell(&x) {
                     x @ V::Text(_) => Some(same_value(&x, v, &keys, true).ok()? != matches!(op, Cmp::Ne)),
                     x => cmp(self.lang, op, &x, v).ok(),
                 })
@@ -810,22 +912,20 @@ impl Engine<'_, '_> {
         {
             return Ok(d
                 .values
-                .iter()
-                .map(|x| cmp(self.lang, op, &V::of_cell(x), v).ok())
+                .cells()
+                .map(|x| cmp(self.lang, op, &V::of_cell(&x), v).ok())
                 .collect());
         }
         // NaN equals every number: it has no place in the order
         if not_a_number(v)
             || d.values
-                .iter()
-                .any(|x| matches!(x, CellValue::Real(x) | CellValue::DateTime(x) if x.is_nan()))
+                .cells()
+                .any(|x| matches!(x.as_ref(), CellValue::Real(x) | CellValue::DateTime(x) if x.is_nan()))
         {
             return Ok(None);
         }
         let ranks = self.rank_table(&d);
-        let blanks = ranks
-            .1
-            .partition_point(|code| matches!(d.values.get(*code as usize), None | Some(CellValue::Null)));
+        let blanks = ranks.1.partition_point(|code| d.values.is_blank(*code as usize));
         let (blank, rest) = ranks.1.split_at_checked(blanks).unwrap_or((&ranks.1, &[]));
         let Ok(blank_kept) = cmp(self.lang, op, &V::Blank, v) else {
             return Ok(None);

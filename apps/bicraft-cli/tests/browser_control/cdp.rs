@@ -10,21 +10,24 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::{ALT, CTRL, Kill, Page, SHIFT};
+
 /// A page of the browser, its frames included.
-pub struct Page {
+pub struct Tab {
     r: BufReader<TcpStream>,
     next: u64,
     /// The page's session, then those of the frames of another site, the oldest first.
     main: String,
     frames: Vec<String>,
     /// What the pages asked for and wrote on the console, and the responses that refused something.
-    pub log: Vec<String>,
+    log: Vec<String>,
+    _browser: Kill,
 }
 
-impl Page {
+impl Tab {
     /// The page `url` in a new tab of the browser started on `profile` with
-    /// `--remote-debugging-port=0`.
-    pub fn open(profile: &Path, url: &str) -> Page {
+    /// `--remote-debugging-port=0`; what the page saves goes in the profile's folder `downloads`.
+    pub fn open(browser: Kill, profile: &Path, url: &str) -> Tab {
         let file = profile.join("DevToolsActivePort");
         let start = Instant::now();
         let (port, path) = loop {
@@ -53,16 +56,20 @@ impl Page {
                 break;
             }
         }
-        // [`Page::message`] asks whether there is one
+        // [`Tab::message`] asks whether there is one
         let short = Some(Duration::from_millis(100));
         r.get_ref().set_read_timeout(short).unwrap();
-        let mut p = Page {
+        let mut p = Tab {
             r,
             next: 0,
             main: String::new(),
             frames: Vec::new(),
             log: Vec::new(),
+            _browser: browser,
         };
+        let to = profile.join("downloads");
+        let save = json!({"behavior": "allow", "downloadPath": to.to_string_lossy()});
+        p.send("", "Browser.setDownloadBehavior", save);
         let t = p.send("", "Target.createTarget", json!({"url": "about:blank"}));
         let attach = json!({"targetId": t["targetId"], "flatten": true});
         let s = p.send("", "Target.attachToTarget", attach);
@@ -170,6 +177,12 @@ impl Page {
 
     /// A command and its answer; what happened meanwhile is kept.
     fn try_send(&mut self, session: &str, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.post(session, method, params);
+        self.answer(id, method)
+    }
+
+    /// A command sent, its answer not waited for: its id.
+    fn post(&mut self, session: &str, method: &str, params: Value) -> u64 {
         self.next += 1;
         let id = self.next;
         let mut m = json!({"id": id, "method": method, "params": params});
@@ -183,6 +196,11 @@ impl Page {
         frame.extend([0; 4]);
         frame.extend(body);
         self.r.get_mut().write_all(&frame).unwrap();
+        id
+    }
+
+    /// The answer to the command `id`; those before it are read and left.
+    fn answer(&mut self, id: u64, method: &str) -> Result<Value, String> {
         let start = Instant::now();
         loop {
             assert!(start.elapsed() < Duration::from_secs(60), "{method}: no answer");
@@ -197,33 +215,9 @@ impl Page {
         }
     }
 
-    /// Reads what the browser says for `time`.
-    pub fn listen(&mut self, time: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < time {
-            if let Some(m) = self.message() {
-                self.take(&m);
-            }
-        }
-    }
-
     /// The session of the frame of another site, once there is one.
     fn frame(&self) -> Option<String> {
         self.frames.first().cloned()
-    }
-
-    /// The value of a script in the page.
-    pub fn eval(&mut self, script: &str) -> Value {
-        let s = self.main.clone();
-        self.eval_in(&s, script).unwrap()
-    }
-
-    /// The value of a script in the frame of the other site; null while there is none or it loads.
-    pub fn in_frame(&mut self, script: &str) -> Value {
-        match self.frame() {
-            Some(s) => self.eval_in(&s, script).unwrap_or(Value::Null),
-            None => Value::Null,
-        }
     }
 
     fn eval_in(&mut self, session: &str, script: &str) -> Result<Value, String> {
@@ -236,49 +230,72 @@ impl Page {
         }
     }
 
-    /// Waits until `script`, in the frame, gives something true; its value.
-    pub fn wait_in_frame(&mut self, what: &str, script: &str, time: Duration) -> Value {
-        let start = Instant::now();
-        loop {
-            let v = self.in_frame(script);
-            if !matches!(v, Value::Null | Value::Bool(false)) {
-                return v;
+    fn key(&mut self, session: &str, kind: &str, key: &str, code: u32, modifiers: u8) {
+        let mut p = json!({"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code,
+                           "modifiers": modifiers});
+        if key == " " {
+            p["code"] = json!("Space");
+        } else if let [c] = key.as_bytes()
+            && c.is_ascii_alphabetic()
+        {
+            p["code"] = json!(format!("Key{}", key.to_uppercase()));
+        }
+        // the edit a key stands for is the browser window's part, which DevTools passes by
+        let edit = [("a", "selectAll"), ("c", "copy"), ("v", "paste")];
+        if let Some((_, edit)) = edit.iter().find(|(k, _)| *k == key)
+            && modifiers == CTRL
+        {
+            p["commands"] = json!([edit]);
+        }
+        if kind == "keyDown" {
+            match key {
+                "Enter" => p["text"] = json!("\r"),
+                " " => p["text"] = json!(" "),
+                _ => {}
             }
-            if start.elapsed() > time {
-                let words = self.in_frame("document.body.textContent");
-                panic!("{what}: not within {time:?}; the frame says {words}");
-            }
-            self.listen(Duration::from_millis(200));
+        }
+        self.post(session, "Input.dispatchKeyEvent", p);
+    }
+}
+
+impl Page for Tab {
+    fn eval(&mut self, script: &str) -> Value {
+        let s = self.main.clone();
+        self.eval_in(&s, script).unwrap()
+    }
+
+    fn in_frame(&mut self, script: &str) -> Value {
+        match self.frame() {
+            Some(s) => self.eval_in(&s, script).unwrap_or(Value::Null),
+            None => Value::Null,
         }
     }
 
-    /// Presses a key where the keyboard's focus is, as the browser takes it from a keyboard.
-    /// `modifiers`: 1 Alt, 2 Ctrl, 8 Shift.
-    pub fn press(&mut self, key: &str, code: u32, modifiers: u32) {
+    /// The keys are pressed and released at once, the modifiers held around them: the page gets them
+    /// all before it draws again, as it does when a frame takes longer than the press.
+    fn press(&mut self, key: &str, code: u32, modifiers: u8) {
         // the browser gives keys to the focused frame's own target
         let focused = self
             .frame()
             .filter(|_| self.in_frame("document.hasFocus()") == true);
         let s = focused.unwrap_or_else(|| self.main.clone());
-        for kind in ["keyDown", "keyUp"] {
-            let mut p = json!({"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code,
-                               "modifiers": modifiers});
-            if kind == "keyDown" && key == "Enter" {
-                p["text"] = json!("\r");
-            }
-            if key == " " {
-                p["code"] = json!("Space");
-                if kind == "keyDown" {
-                    p["text"] = json!(" ");
-                }
-            }
-            self.send(&s, "Input.dispatchKeyEvent", p);
+        let held = [("Shift", 16, SHIFT), ("Control", 17, CTRL), ("Alt", 18, ALT)];
+        let held = held.into_iter().filter(|(_, _, bit)| modifiers & bit != 0);
+        let mut now = 0;
+        for (name, code, bit) in held.clone() {
+            now |= bit;
+            self.key(&s, "rawKeyDown", name, code, now);
         }
-        self.listen(Duration::from_millis(250));
+        self.key(&s, "keyDown", key, code, now);
+        self.key(&s, "keyUp", key, code, now);
+        for (name, code, bit) in held.rev() {
+            now &= !bit;
+            self.key(&s, "keyUp", name, code, now);
+        }
+        self.answer(self.next, "Input.dispatchKeyEvent").unwrap();
     }
 
-    /// The accessibility tree of the frame, as `role "name"` lines, what is ignored left out.
-    pub fn accessibility(&mut self) -> Vec<String> {
+    fn accessibility(&mut self) -> Vec<String> {
         let s = self.frame().expect("a frame");
         let t = self.send(&s, "Accessibility.getFullAXTree", json!({}));
         t["nodes"]
@@ -296,21 +313,27 @@ impl Page {
             .collect()
     }
 
-    /// A PNG of the page, for a person to look at.
-    pub fn picture(&mut self, to: &Path) {
+    fn picture(&mut self, to: &Path) {
         let s = self.main.clone();
         let r = self.send(&s, "Page.captureScreenshot", json!({"format": "png"}));
         std::fs::write(to, base64(r["data"].as_str().unwrap())).unwrap();
     }
 
-    /// Lets the pages save files in `dir`, under the names they give them.
-    pub fn downloads(&mut self, dir: &Path) {
-        let p = json!({"behavior": "allow", "downloadPath": dir.to_string_lossy()});
-        self.send("", "Browser.setDownloadBehavior", p);
+    fn listen(&mut self, time: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < time {
+            if let Some(m) = self.message() {
+                self.take(&m);
+            }
+        }
+    }
+
+    fn log(&self) -> Option<&[String]> {
+        Some(&self.log)
     }
 }
 
-fn base64(text: &str) -> Vec<u8> {
+pub fn base64(text: &str) -> Vec<u8> {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (mut out, mut bits, mut held) = (Vec::new(), 0u32, 0);
     for d in text.bytes().map_while(|b| DIGITS.iter().position(|d| *d == b)) {

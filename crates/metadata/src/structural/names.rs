@@ -81,9 +81,45 @@ pub(crate) fn logical_path(folder: &str, file: &str) -> String {
     }
 }
 
+/// Whether the ABF logical path `path` is of a file of the table `table`: in its own folder, or in that
+/// of an `H$`, `R$` or `U$` table made for it. Another table's file may name a column called as `table`.
+pub fn is_file_of_table(path: &str, table: &str) -> bool {
+    let folder = path.split(['/', '\\']).next().unwrap_or_default();
+    let owner = ["H$", "R$", "U$"]
+        .iter()
+        .find_map(|system| folder.strip_prefix(system))
+        .unwrap_or(folder);
+    let id = owner.strip_prefix(sanitize(table).as_str());
+    id.and_then(|rest| rest.strip_prefix(" ("))
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_owns_the_files_of_its_folders_alone() {
+        let own = table_folder(&object_storage_name("Order_Date", 12));
+        let system = system_table_folder(
+            &hierarchy_table(&object_storage_name("Order_Date", 12), "x (3)"),
+            40,
+        );
+        for folder in [&own, &system] {
+            let path = logical_path(&partition_folder(folder, 7), "1.f.0.idf");
+            assert!(is_file_of_table(&path, "Order_Date"), "{path}");
+            // a table whose name ends another's, or begins it
+            assert!(!is_file_of_table(&path, "Date"), "{path}");
+            assert!(!is_file_of_table(&path, "Order"), "{path}");
+        }
+        // a column called as a table
+        let sales = object_storage_name("Sales", 5);
+        let file = idf(1, &sales, &object_storage_name("Date", 9), 0);
+        assert!(!is_file_of_table(
+            &logical_path(&table_folder(&sales), &file),
+            "Date"
+        ));
+    }
 
     #[test]
     fn names_follow_the_observed_patterns() {

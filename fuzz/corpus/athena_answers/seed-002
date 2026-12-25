@@ -1,0 +1,1 @@
+{"QueryExecution":{"QueryExecutionId":"q1","Status":{"State":"FAILED","StateChangeReason":"x","AthenaError":{"ErrorCategory":2,"ErrorType":1301,"ErrorMessage":"y"}}}}

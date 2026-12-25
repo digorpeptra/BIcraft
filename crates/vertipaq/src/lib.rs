@@ -32,35 +32,43 @@
 
 pub mod bitpack;
 mod coded;
+mod codes;
 mod column;
 pub mod compression;
 mod cursor;
 pub mod dictionary;
 pub mod encode;
+mod growing;
 pub mod hidx;
 pub mod huffman;
 pub mod idf;
 pub mod idfmeta;
+mod stored;
 pub mod system;
+mod texts;
 
 pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers};
+pub use codes::Codes;
 pub use column::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, StorageType, convert, decode_column,
-    decode_column_with_limits, ids_to_values,
+    decode_column_with_limits, distinct_ids_to_values, ids_to_values,
 };
 pub use compression::{Compression, InnerCompression};
 pub use dictionary::{Dictionary, DictionaryValues, parse_dictionary};
 pub use encode::{
-    ColumnStats, EncodeOptions, EncodedColumn, EncodingRequest, SegmentStatsOut, StringCompression,
+    ColumnStats, EncodeOptions, EncodedColumn, EncodingRequest, Runner, SegmentStatsOut, StringCompression,
     ValueParams, encode_coded, encode_coded_on, encode_column, encode_row_number, encode_row_number_from,
 };
+pub use growing::{GrowingColumn, Rows};
 pub use hidx::{HashIndex, parse_hash_index};
 pub use idf::{FIRST_DATA_ID, NULL_DATA_ID, decode_data_ids, split_idf};
 pub use idfmeta::{ColumnMeta, SegmentMeta, parse_idfmeta};
+pub use stored::{DICTIONARY_HEAD_BYTES, DictionaryHead, IdDecoder, StoredDictionary, dictionary_head};
 pub use system::{
     AttributeHierarchy, Collation, RelationshipIndex, SystemTableData, SystemTableError, UserHierarchy,
     build_attribute_hierarchy, build_relationship_index, build_user_hierarchy,
 };
+pub use texts::{TextRows, text_tag};
 
 /// Default cap on the rows of one decoded column: 2^24, sixteen Power BI Desktop segments
 /// (2^20 rows each) or two Analysis Services ones (2^23). Callers that know the table's row

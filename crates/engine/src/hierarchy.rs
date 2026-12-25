@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::edit::{Edit, apply, check_name, new_guid, table_index};
 use crate::model_props::available_in_mdx;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_text, str_param};
 
 /// Most levels of one hierarchy.
 const MAX_LEVELS: usize = 64;
@@ -101,8 +101,8 @@ pub(crate) fn hierarchy_add(s: &mut Session, p: &Value) -> Result<Value, String>
         return Err(format!("at most {MAX_LEVELS} levels"));
     }
     let hidden = opt_bool(p, "hidden")?.unwrap_or(false);
-    let description = opt_str(p, "description")?.map(str::to_string);
-    let folder = opt_str(p, "display_folder")?.map(str::to_string);
+    let description = opt_text(p, "description")?.map(str::to_string);
+    let folder = opt_text(p, "display_folder")?.map(str::to_string);
     let mut spec: Vec<(String, String)> = Vec::with_capacity(levels.len());
     for l in levels {
         let (level, column) = match l {
@@ -138,7 +138,7 @@ pub(crate) fn hierarchy_add(s: &mut Session, p: &Value) -> Result<Value, String>
                 .columns
                 .iter()
                 .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| format!("no column `{column}` in table `{}`", t.name))?;
+                .ok_or_else(|| crate::not_found::column(t, column))?;
             if !available_in_mdx(c) {
                 return Err(format!(
                     "column `{}` has no attribute hierarchy (isAvailableInMdx false) and cannot be a level",
@@ -196,13 +196,14 @@ pub(crate) fn hierarchy_remove(s: &mut Session, p: &Value) -> Result<Value, Stri
         let ti = table_index(m, table)?;
         let t = m.tables.get_mut(ti).ok_or("internal: table index out of range")?;
         let table_name = t.name.clone();
+        let missing = crate::not_found::hierarchy(t, &name);
         let Some(Value::Array(list)) = t.extra.get_mut("hierarchies") else {
-            return Err(format!("table `{table_name}` has no hierarchy named `{name}`"));
+            return Err(missing);
         };
         let before = list.len();
         list.retain(|h| !hierarchy_name(h).eq_ignore_ascii_case(&name));
         if list.len() == before {
-            return Err(format!("table `{table_name}` has no hierarchy named `{name}`"));
+            return Err(missing);
         }
         if list.is_empty() {
             t.extra.remove("hierarchies");

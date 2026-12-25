@@ -241,7 +241,7 @@ fn the_title_form_is_a_free_text_field_with_the_title() {
     let p = crate::ribbon::prefill(h.state(), c, None);
     crate::ribbon::invoke(h.state_mut(), c.id, p);
     steps(&mut h, 3);
-    let field = h.get_by_label("title");
+    let field = h.get_by_role_and_label(Role::TextInput, "Title");
     assert_eq!(
         field.accesskit_node().role(),
         Role::TextInput,
@@ -1955,19 +1955,33 @@ fn a_pack_visual_has_its_format_cards() {
 
 /// G151: a pack visual's colour read row by row has a "Bind to a measure" list under it (the
 /// format pane's fx): picking a measure writes PBIR's measure expression on a data view wildcard,
-/// the snapshot shows the rule, the list shows the measure, and Default unbinds it.
+/// the snapshot shows the rule, the list shows the measure, and Default unbinds it. The colour of a
+/// total, no row of the data, is bound without a selector: once for the whole visual.
 #[test]
 fn a_pack_colour_binds_to_a_measure() {
-    let make = || {
+    let wildcard = json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]});
+    bind_a_colour("mekko", "value", ("default", "Default color"), Some(wildcard));
+    bind_a_colour("waterfall", "values", ("total", "Total"), None);
+}
+
+/// Binds colour `property` (its row's name `row`) of the pack visual `kind`, its measure in role
+/// `role`, to a measure and unbinds it; the edit has selector `selector`.
+fn bind_a_colour(
+    kind: &'static str,
+    role: &'static str,
+    (property, row): (&str, &str),
+    selector: Option<Value>,
+) {
+    let make = move || {
         let mut s = session_with(false);
         let page = s.report.as_ref().unwrap().pages[0].name.clone();
-        assert!(bicraft_engine::chart_pack::install(&mut s, "mekko").unwrap());
-        let guid = bicraft_engine::chart_pack::find("mekko").unwrap().guid;
+        assert!(bicraft_engine::chart_pack::install(&mut s, kind).unwrap());
+        let guid = bicraft_engine::chart_pack::find(kind).unwrap().guid;
         s.execute(
             "visual.add",
             &json!({"page": page, "visual_type": guid, "x": 20, "y": 500, "width": 500,
                     "height": 260, "fields": [{"role": "category", "field": "Sales[Category]"},
-                    {"role": "value", "field": "[Total]"}]}),
+                    {"role": role, "field": "[Total]"}]}),
         )
         .unwrap();
         s.dirty = false;
@@ -1984,30 +1998,28 @@ fn a_pack_colour_binds_to_a_measure() {
         }
     }
     steps(&mut h, 2);
-    let guid = bicraft_engine::chart_pack::find("mekko").unwrap().guid;
+    let guid = bicraft_engine::chart_pack::find(kind).unwrap().guid;
     let mekko = visual_of(&h, guid);
     format_tab(&mut h, &mekko, "Visual cards");
     open_card(&mut h, "Colors");
-    let list = "Colors Default color Bind to a measure";
+    let list = format!("Colors {row} Bind to a measure");
+    let list = list.as_str();
     h.get_by_role_and_label(Role::ComboBox, list).focus();
     steps(&mut h, 1);
     h.get_by_role_and_label(Role::ComboBox, list).click();
     steps(&mut h, 2);
     h.get_by_label("[Total]").click();
     settle(&mut h);
-    let wildcard = json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]});
-    assert_eq!(
-        last_edit(&h),
-        (
-            "visual.format",
-            json!({"objects": [{"object": "colors", "property": "default", "selector": wildcard,
-                "value": {"solid": {"color": {"expr": {"Measure": {
-                    "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}}}}]})
-        )
-    );
+    let mut edit = json!({"object": "colors", "property": property,
+        "value": {"solid": {"color": {"expr": {"Measure": {
+            "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}}}});
+    if let Some(s) = selector {
+        edit["selector"] = s;
+    }
+    assert_eq!(last_edit(&h), ("visual.format", json!({"objects": [edit]})));
     assert_eq!(
         snap_visual(&h, &mekko)["chart_pack"]["rules"],
-        json!({"colors.default": "[Total]"})
+        json!({ (format!("colors.{property}")): "[Total]" })
     );
     // Default unbinds it
     h.get_by_role_and_label(Role::ComboBox, list).click();

@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bicraft_athena::{AccessKey, AthenaConnector, Settings};
-use bicraft_data::{Limits, SourceOptions};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -168,20 +167,11 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
 pub(crate) fn navigate(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["kind", "dsn"])?;
     let dsn = dsn_param(p)?;
-    let (connectors, _) = crate::refresh::connectors(s, &["amazonathena".to_string()], false)?;
-    let opts = SourceOptions {
-        limits: Limits::default(),
-        culture: Some(crate::get_data::culture_name(s)),
-        connectors,
-        ..SourceOptions::default()
-    };
+    let opts = crate::get_data::connector_opts(s, "amazonathena")?;
     let (items, stopped) = bicraft_data::m::navigate::amazon_athena(dsn, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
-        .collect();
+    let items = crate::get_data::item_rows(items);
     Ok(json!({
         "kind": "amazonathena",
         "dsn": dsn,

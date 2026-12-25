@@ -10,18 +10,19 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::hash::{BuildHasher as _, Hasher as _};
+use std::hash::BuildHasher as _;
 use std::rc::Rc;
 
 use bicraft_scan::pool;
 
+use super::sorting::Packed;
 use super::table::Key;
-use crate::m::cols::{Builder, Cell, Cells, Col, Cols, Joined, NONE, Nested, Rows, View, gather, tag};
+use crate::m::cols::{Builder, Cell, Cells, Col, Cols, Joined, NONE, Nested, Rows, View, gather, ready, tag};
 use crate::m::convert::{self, CultureInfo};
 use crate::m::eval::Interp;
 use crate::m::eval::blocks::{BLOCK, Input, Stop, Worker, fields_read, row_of};
 use crate::m::eval::{TICKS_PER_DAY, cmp_text};
-use crate::m::value::{Facet, Func, Kind, MType, Res, Table, Value, expr_err};
+use crate::m::value::{Facet, Func, Kind, MType, Res, Table, Value};
 use crate::value as cv;
 
 /// The columns `src` names of `t`, in its order; `None` in it is a column of nulls.
@@ -117,6 +118,14 @@ pub(super) fn transform(
     let mut out = cols.to_vec();
     for &(i, f) in &todo {
         let Some(col) = cols.get(i) else { return Ok(None) };
+        if todo.len() == 1
+            && let Some(split) = super::reshape::split(interp, t, i, f, true)?
+        {
+            if let Some(o) = out.get_mut(i) {
+                *o = Rc::new(Col::Lists(split.lists()));
+            }
+            continue;
+        }
         let mut slow = |interp: &mut Interp, row: usize| {
             interp.tick(1)?;
             match col.value(row) {
@@ -157,6 +166,7 @@ impl To<'_> {
         let fast = match (&c, self.kind, self.facet) {
             (Cell::Null, ..) => Some(Cell::Null),
             (Cell::Text(_), Kind::Text, _) => return Ok(c),
+            (Cell::Text(s), kind, _) if s.is_empty() && convert::empty_is_null(kind) => Some(Cell::Null),
             (Cell::Text(s), Kind::Number, Facet::Int64) => cv::fast_int(s).map(|i| Cell::Decimal(i, 0)),
             (Cell::Text(s), Kind::Number, Facet::Currency) if s.len() <= SHORT => {
                 self.sep.and_then(|sep| cv::fast_fixed(s, sep)).map(|v| {
@@ -227,6 +237,7 @@ pub(super) fn convert(
     {
         return Ok(None);
     }
+    ready(ops.iter().filter_map(|(i, _)| cols.get(*i)));
     for (i, ty) in ops {
         let (Some(cells), Some(made)) = (cols.get(*i).and_then(|c| c.cells()), out.get_mut(*i)) else {
             continue;
@@ -360,7 +371,10 @@ pub(super) fn fill(interp: &mut Interp, t: &Table, at: &[usize], up: bool) -> Re
 /// The rows of `t` that hold an error in one of the columns `at` (`with`), or in none.
 pub(super) fn error_rows(interp: &Interp, t: &Table, at: &[usize], with: bool) -> Option<Vec<usize>> {
     let cols = interp.cols(t)?;
-    let cells: Vec<Cow<'_, Cells>> = at.iter().filter_map(|&c| cols.get(c)?.cells()).collect();
+    // the columns that may hold one
+    let some = || at.iter().filter_map(|&c| cols.get(c)).filter(|c| c.has_odd());
+    ready(some());
+    let cells: Vec<Cow<'_, Cells>> = some().filter_map(|c| c.cells()).collect();
     let error = |row: usize| {
         cells
             .iter()
@@ -385,71 +399,62 @@ pub(super) fn compare(v: View<'_>, x: usize, y: usize) -> Ordering {
     }
 }
 
-/// The rows of `t` by the sort criteria `crit`, ties in row order ([`super::table::sorted_rows`]):
-/// blocks sorted on the workers, then merged two by two.
-pub(super) fn order(interp: &mut Interp, t: &Table, crit: &[(Key, bool)]) -> Res<Option<Vec<usize>>> {
-    let Some(cols) = interp.cols(t) else {
-        return Ok(None);
-    };
-    let on: Option<Vec<usize>> = crit
-        .iter()
-        .map(|(k, _)| match k {
-            Key::Col(i) => Some(*i),
-            Key::Fn(_) => None,
-        })
-        .collect();
-    let Some(keys) = on.and_then(|on| Keys::of(cols, &on)) else {
-        return Ok(None);
-    };
-    let n = t.rows.len() as u64;
-    interp.tick(n.saturating_mul(crit.len() as u64))?;
-    interp.tick(n.saturating_mul(64 - u64::from(n.leading_zeros())))?;
-    let by: Vec<(View<'_>, bool)> = keys.views().into_iter().zip(crit.iter().map(|c| c.1)).collect();
-    let cmp = |x: &u32, y: &u32| {
-        let mut by_key = by.iter().map(|(v, desc)| {
-            let o = compare(*v, *x as usize, *y as usize);
-            if *desc { o.reverse() } else { o }
-        });
-        by_key.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
-    };
-    let rows = t.rows.len();
-    let sort = |b: usize| {
-        let from = b.saturating_mul(BLOCK);
-        let mut part: Vec<u32> = (from..from.saturating_add(BLOCK).min(rows))
-            .map(|i| i as u32)
-            .collect();
-        part.sort_by(cmp);
-        part
-    };
-    let mut parts = on_pool(rows.div_ceil(BLOCK), sort);
-    while parts.len() > 1 {
-        interp.check_stop()?;
-        parts = on_pool(parts.len().div_ceil(2), |i| {
-            let run = |i: usize| parts.get(i).map(Vec::as_slice).unwrap_or_default();
-            merge(
-                run(i.saturating_mul(2)),
-                run(i.saturating_mul(2).saturating_add(1)),
-                cmp,
-            )
-        });
-    }
-    let sorted = parts.pop().unwrap_or_default();
-    Ok(Some(sorted.into_iter().map(|i| i as usize).collect()))
+/// The key columns of the sort criteria `crit`, each descending or not; `None` when one is a function or
+/// holds a value only the evaluator compares.
+fn sort_keys<'t>(interp: &Interp, t: &'t Table, crit: &[(Key, bool)]) -> Option<Keys<'t>> {
+    let on = crit.iter().map(|(k, _)| match k {
+        Key::Col(i) => Some(*i),
+        Key::Fn(_) => None,
+    });
+    Keys::of(interp.cols(t)?, &on.collect::<Option<Vec<_>>>()?)
 }
 
-/// Two sorted runs as one, the first one's rows before their equals of the second.
-fn merge(a: &[u32], b: &[u32], cmp: impl Fn(&u32, &u32) -> Ordering) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
-    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-    loop {
-        let first = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) => cmp(x, y).is_le(),
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => return out,
-        };
-        out.extend(if first { a.next() } else { b.next() });
-    }
+/// The first `n` rows in the order of `keys`.
+fn first_in_order(
+    interp: &mut Interp,
+    keys: &Keys<'_>,
+    crit: &[(Key, bool)],
+    rows: usize,
+    n: usize,
+) -> Res<Vec<usize>> {
+    // a number and a row each, in the runs and in those they are merged into
+    interp.check_room(rows.min(n).saturating_mul(2 * size_of::<(u128, u32)>()))?;
+    let by = keys.views().into_iter().zip(crit.iter().map(|c| c.1)).collect();
+    let order = Packed::of(by, rows).first(rows, n, &interp.stopped());
+    interp.check_stop()?;
+    Ok(order
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i as usize)
+        .collect())
+}
+
+/// The rows of `t` by the sort criteria `crit`, ties in row order ([`super::table::sorted_rows`]).
+pub(super) fn order(interp: &mut Interp, t: &Table, crit: &[(Key, bool)]) -> Res<Option<Vec<usize>>> {
+    let Some(keys) = sort_keys(interp, t, crit) else {
+        return Ok(None);
+    };
+    let rows = t.rows.len();
+    let n = rows as u64;
+    interp.tick(n.saturating_mul(crit.len() as u64))?;
+    interp.tick(n.saturating_mul(64 - u64::from(n.leading_zeros())))?;
+    first_in_order(interp, &keys, crit, rows, rows).map(Some)
+}
+
+/// The first `n` rows of `t` by the sort criteria `crit`, as [`super::table::TopRows`] finds them.
+pub(super) fn first_rows(
+    interp: &mut Interp,
+    t: &Table,
+    crit: &[(Key, bool)],
+    n: usize,
+) -> Res<Option<Vec<usize>>> {
+    let Some(keys) = sort_keys(interp, t, crit) else {
+        return Ok(None);
+    };
+    let log = 64 - u64::from((n as u64).leading_zeros());
+    let each = (crit.len() as u64).saturating_add(log);
+    interp.tick((t.rows.len() as u64).saturating_mul(each))?;
+    first_in_order(interp, &keys, crit, t.rows.len(), n).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +466,7 @@ struct Keys<'a>(Vec<Cow<'a, Cells>>);
 impl<'a> Keys<'a> {
     /// `None` when a key may be a value only the evaluator compares.
     fn of(cols: &'a [Rc<Col>], keys: &[usize]) -> Option<Self> {
+        ready(keys.iter().filter_map(|&c| cols.get(c)));
         let cells = keys
             .iter()
             .map(|&c| cols.get(c)?.cells().filter(|c| c.odd().is_empty()));
@@ -511,25 +517,49 @@ fn number_bits(c: &Cell<'_>) -> Option<u64> {
     c.double().map(|x| if x == 0.0 { 0 } else { x.to_bits() })
 }
 
-pub(super) fn hash(keys: &[View<'_>], row: usize, by: &std::hash::RandomState) -> u64 {
-    let mut h = by.build_hasher();
-    for k in keys {
-        match k.cell(row) {
-            Some(Cell::Text(s)) => {
-                h.write(s.as_bytes());
-                h.write_u8(0xff);
-            }
-            Some(c) => match number_bits(&c) {
-                Some(bits) => h.write_u64(bits),
-                None => {
-                    h.write_u8(k.tag(row));
-                    h.write_u64(k.bits(row));
-                }
-            },
-            None => {}
-        }
+/// The secret the hashes of keys start from: another each time, so that no file can choose keys that all
+/// meet in one place.
+#[derive(Clone, Copy)]
+pub(super) struct Seed(u64, u64);
+
+impl Seed {
+    pub fn new() -> Self {
+        let by = std::hash::RandomState::new();
+        Self(by.hash_one(1u8), by.hash_one(2u8) | 1)
     }
-    h.finish()
+
+    /// `h` with `bits` mixed in: both halves of a product by the secret.
+    fn mix(&self, h: u64, bits: u64) -> u64 {
+        let wide = u128::from(h ^ bits) * u128::from(self.1);
+        (wide as u64 ^ (wide >> 64) as u64)
+            .wrapping_add(self.0)
+            .rotate_left(23)
+    }
+
+    fn text(&self, mut h: u64, t: &[u8]) -> u64 {
+        let (words, rest) = t.as_chunks::<8>();
+        for w in words {
+            h = self.mix(h, u64::from_le_bytes(*w));
+        }
+        let last = rest.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+        // its length too: what follows is another key
+        self.mix(self.mix(h, last), t.len() as u64)
+    }
+}
+
+pub(super) fn hash(keys: &[View<'_>], row: usize, by: &Seed) -> u64 {
+    let mut h = by.0;
+    for k in keys {
+        h = match k.cell(row) {
+            Some(Cell::Text(s)) => by.text(h, s.as_bytes()),
+            Some(c) => match number_bits(&c) {
+                Some(bits) => by.mix(h, bits),
+                None => by.mix(by.mix(h, u64::from(k.tag(row))), k.bits(row)),
+            },
+            None => h,
+        };
+    }
+    by.mix(h, 0)
 }
 
 /// Whether row `i` of `a` and row `j` of `b` have equal keys.
@@ -545,6 +575,9 @@ pub(super) fn same_key(a: &[View<'_>], i: usize, b: &[View<'_>], j: usize) -> bo
     })
 }
 
+/// The slots a [`Dict`] starts with at most.
+const SLOTS: usize = if cfg!(test) { 4 } else { 1 << 12 };
+
 /// The distinct keys of a table, each a group numbered by first appearance.
 pub(super) struct Dict {
     /// Group numbers by hash, open addressing; [`NONE`] is free.
@@ -554,12 +587,30 @@ pub(super) struct Dict {
 }
 
 impl Dict {
-    /// Room for the keys of `rows` rows.
+    /// For the keys of `rows` rows: small at first, for keys that repeat to stay close to each other in
+    /// memory.
     pub fn new(rows: usize) -> Self {
         Self {
-            slots: vec![NONE; rows.saturating_mul(2).max(2).next_power_of_two()],
+            slots: vec![NONE; rows.saturating_mul(2).clamp(2, SLOTS).next_power_of_two()],
             groups: Vec::new(),
         }
+    }
+
+    /// Twice the slots or more, once half of them are taken.
+    fn grow(&mut self) {
+        let len = self.slots.len().saturating_mul(4);
+        let mask = len.saturating_sub(1);
+        let mut slots = vec![NONE; len];
+        for (g, (hash, _)) in (0u32..).zip(&self.groups) {
+            let mut at = *hash as usize & mask;
+            while slots.get(at).is_some_and(|&s| s != NONE) {
+                at = at.wrapping_add(1) & mask;
+            }
+            if let Some(s) = slots.get_mut(at) {
+                *s = g;
+            }
+        }
+        self.slots = slots;
     }
 
     /// The group of a key of hash `hash`, `same(first row)` telling an equal key; or the free slot
@@ -594,6 +645,9 @@ impl Dict {
                     *s = g;
                 }
                 self.groups.push((hash, row));
+                if self.groups.len() > self.slots.len() / 2 {
+                    self.grow();
+                }
                 g
             }
         }
@@ -618,7 +672,7 @@ pub(super) fn on_pool<T: Send>(n: usize, make: impl Fn(usize) -> T + Sync) -> Ve
 }
 
 /// `make(row)` for every row of `0..rows`, by blocks on the workers.
-fn by_blocks<T: Send + Copy>(rows: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(super) fn by_blocks<T: Send + Copy>(rows: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let parts = on_pool(rows.div_ceil(BLOCK), |b| {
         let from = b.saturating_mul(BLOCK);
         let to = from.saturating_add(BLOCK).min(rows);
@@ -627,7 +681,7 @@ fn by_blocks<T: Send + Copy>(rows: usize, make: impl Fn(usize) -> T + Sync) -> V
     parts.concat()
 }
 
-fn dictionary(keys: &[View<'_>], rows: usize, by: &std::hash::RandomState) -> (Dict, Groups) {
+fn dictionary(keys: &[View<'_>], rows: usize, by: &Seed) -> (Dict, Groups) {
     let hashes = by_blocks(rows, |row| hash(keys, row, by));
     let mut dict = Dict::new(rows);
     let mut of_row = Vec::with_capacity(rows);
@@ -679,8 +733,9 @@ pub(super) fn groups(
     if ignore_case && !keys.fold() {
         return Ok(None);
     }
-    interp.check_stop()?;
-    let (_, groups) = dictionary(&keys.views(), t.rows.len(), &std::hash::RandomState::new());
+    // a hash, a group and two places a row, before the groups themselves
+    interp.check_room(t.rows.len().saturating_mul(24))?;
+    let (_, groups) = dictionary(&keys.views(), t.rows.len(), &Seed::new());
     Ok(Some(groups))
 }
 
@@ -779,7 +834,7 @@ pub(super) fn matched(
     let (cols, right_cols) = (interp.cols(left)?, interp.all_cols(right)?);
     let (l, r) = (Keys::of(cols, lk)?, Keys::of(right_cols, rk)?);
     let (l, r) = (l.views(), r.views());
-    let by = std::hash::RandomState::new();
+    let by = Seed::new();
     let (dict, groups) = dictionary(&r, right.rows.len(), &by);
     let group = by_blocks(left.rows.len(), |row| {
         dict.find(hash(&l, row, &by), |first| same_key(&r, first, &l, row))
@@ -892,11 +947,8 @@ pub(super) fn expand(interp: &mut Interp, t: &Table, c: usize, fields: &[Rc<str>
     for f in fields {
         match n.right.index(f).and_then(|i| right.get(i)) {
             Some(c) => wanted.push(Rc::clone(c)),
-            None if t.rows.is_empty() => return Ok(None),
-            None => {
-                interp.tick(1)?;
-                return expr_err(format!("The column '{f}' of the table wasn't found."));
-            }
+            // a column the tables lack is null: row by row
+            None => return Ok(None),
         }
     }
     // a row without a match has nulls, which a column of nested tables cannot hold

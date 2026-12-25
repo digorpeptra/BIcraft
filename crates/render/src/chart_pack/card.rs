@@ -12,17 +12,22 @@ use super::table::{
     BAR, Scroll, anchored, carded, clear, heading, names_in, opts_of, role_cols, scroll_bar, value_text,
     value_text_as, whole, widest,
 };
-use super::{Out, PAD, fit, look_of, opt_bool, opt_enum, options_of, own_format, rows_of, text, text_in};
+use super::{
+    Out, PAD, fit, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined, own_format,
+    rows_of, text, text_in,
+};
 use crate::data::{Ctx, Dataset};
 use crate::look::{mix, text_w};
 use crate::own_hits::{Target, role_col, tip_line};
-use crate::spec::dressed;
+use crate::spec::{Prim, dressed};
 
 /// Most cards and most fields read.
-pub const MAX_ROWS: usize = 1000;
+pub use crate::cuts::MAX_ROWS;
 pub const MAX_FIELDS: usize = 12;
-/// The space between two cards, and between two fields of one.
+/// The space between two fields of a card, and between two cards by default.
 const GAP: f64 = 8.0;
+/// An accent bar's width.
+const BAR_W: f64 = 4.0;
 /// The narrowest card and field drawn, and a card's width once they scroll.
 const CARD_W: f64 = 96.0;
 const FIELD_W: f64 = 72.0;
@@ -34,6 +39,15 @@ struct One {
     title: String,
     fields: Vec<usize>,
     texts: Vec<String>,
+}
+
+/// Rectangle `p` in colour `c`.
+fn filled(mut p: Prim, c: &str, o: f64) -> Prim {
+    if let Prim::Rect { fill, opacity, .. } = &mut p {
+        *fill = c.to_string();
+        *opacity = o;
+    }
+    p
 }
 
 /// `v` as a count from 1 to `max`.
@@ -49,7 +63,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let names = names_in(input, MAX_FIELDS);
     let mut rows = rows_of(input, MAX_ROWS);
-    if !(w >= 24.0 && h >= 24.0 && w.is_finite() && h.is_finite()) || names.is_empty() {
+    if !(w >= 24.0 && h >= 24.0 && w.is_finite() && h.is_finite()) {
         return out;
     }
     let cats = input
@@ -58,6 +72,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .is_some_and(|s| !s.is_empty());
     if !cats {
         rows.truncate(1);
+    }
+    if rows.is_empty() || names.is_empty() {
+        out.cuts.nothing(false);
+        return out;
     }
     let n = if cats {
         rows.len()
@@ -78,8 +96,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut labels = opt_bool(o, "labelShow", true);
     let above = opt_enum(o, "labelPosition", &["below", "above"], "below") == "above";
     let ct = opts_of(o, "cardTitle", k.name + 1.0, k.label);
-    if n <= 1 {
-        k.push_card(&mut out.prims, w, h);
+    // the cards: their colour when set, the space between them and inside them, their accent bar
+    let tint = opt_color(o, "cardFill", "");
+    let fill = if tint.is_empty() { &k.surface } else { &tint };
+    let gap = opt_num(o, "cardGap", 0.0, 40.0, GAP);
+    let margin = opt_num(o, "cardPadding", 0.0, 60.0, PAD);
+    let strip = opt_bool(o, "accentShow", false).then(|| opt_color(o, "accentColor", &k.color(0)));
+    let back = if n <= 1 { k.card_of(w, h) } else { None };
+    let backed = back.is_some();
+    if let Some(p) = back {
+        out.prims.push(outlined(filled(p, fill, 1.0), o, &k));
     }
     let top = heading(&mut out, &k, o, align, w);
     // the cards' shadow stays inside the visual
@@ -90,7 +116,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let ls = lt.set.size;
     let own = tl.set.size.max(0.0);
     let title_h = if cats { ct.set.size + 6.0 } else { 0.0 };
-    let per_line = |cw: f64| count(((cw - 2.0 * PAD + GAP) / (FIELD_W + GAP)).floor(), nf);
+    let per_line = |cw: f64| count(((cw - 2.0 * margin + GAP) / (FIELD_W + GAP)).floor(), nf);
     // the least height of a card `cw` wide
     let need = |cw: f64| {
         let lines = nf.div_ceil(per_line(cw)) as f64;
@@ -99,17 +125,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             (true, true) => own,
             (true, false) => 16.0,
         };
-        2.0 * PAD + title_h + lines * (value + if labels { ls + 4.0 } else { 0.0 }) + (lines - 1.0) * GAP
+        2.0 * margin + title_h + lines * (value + if labels { ls + 4.0 } else { 0.0 }) + (lines - 1.0) * GAP
     };
-    let wide = |c: usize, width: f64| (width - GAP * (c as f64 - 1.0)) / c as f64;
-    let most = count(((w + GAP) / (CARD_W + GAP)).floor(), n);
+    let wide = |c: usize, width: f64| (width - gap * (c as f64 - 1.0)) / c as f64;
+    let most = count(((w + gap) / (CARD_W + gap)).floor(), n);
     let mut c = whole(o.get("cardColumns"), 50, 0).min(n);
     if c == 0 {
         let mut score = f64::NEG_INFINITY;
         for i in 1..=most {
             let r = n.div_ceil(i) as f64;
             let cw = wide(i, w);
-            let ch = (room - GAP * (r - 1.0)) / r;
+            let ch = (room - gap * (r - 1.0)) / r;
             let v = cw.min(ch * 2.0);
             if ch >= need(cw) && v > score {
                 c = i;
@@ -120,18 +146,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             c = if n == 1 {
                 1
             } else {
-                count(((w - BAR + GAP) / (SCROLLED_W + GAP)).floor(), most)
+                count(((w - BAR + gap) / (SCROLLED_W + gap)).floor(), most)
             };
         }
     }
     let total = n.div_ceil(c);
     let mut cw = wide(c, w);
     let mut vis = total;
-    if total > 1 && (room - GAP * (total as f64 - 1.0)) / (total as f64) < need(cw) {
+    if total > 1 && (room - gap * (total as f64 - 1.0)) / (total as f64) < need(cw) {
         cw = wide(c, w - BAR);
-        vis = count(((room + GAP) / (need(cw) + GAP)).floor(), total - 1);
+        vis = count(((room + gap) / (need(cw) + gap)).floor(), total - 1);
     }
-    let ch = (room - GAP * (vis as f64 - 1.0)) / vis as f64;
+    let ch = (room - gap * (vis as f64 - 1.0)) / vis as f64;
     if !(cw >= 8.0 && ch >= 8.0) {
         return out;
     }
@@ -162,8 +188,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // one size for every value: what the cards' height and the longest text leave
     let per = per_line(cw);
     let lines = nf.div_ceil(per) as f64;
-    let pad = if ch < 48.0 { 3.0 } else { PAD };
-    let fw = (cw - 2.0 * pad - GAP * (per as f64 - 1.0)) / per as f64;
+    let pad = if ch < 48.0 { margin.min(3.0) } else { margin };
+    // the texts keep clear of the accent bar
+    let side = if strip.is_some() {
+        pad.max(BAR_W + 4.0)
+    } else {
+        pad
+    };
+    let fw = (cw - side - pad - GAP * (per as f64 - 1.0)) / per as f64;
     let line_h = (ch - 2.0 * pad - title_h - GAP * (lines - 1.0)) / lines;
     labels = labels && (!values || line_h >= (if own > 0.0 { own } else { 10.0 }) + ls + 4.0);
     let mut vs = own;
@@ -187,21 +219,29 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         "#E9E8E3".to_string()
     };
     for (i, d) in drawn.iter().enumerate() {
-        let ox = (i % c) as f64 * (cw + GAP);
-        let oy = top + (i / c) as f64 * (ch + GAP);
+        let ox = (i % c) as f64 * (cw + gap);
+        let oy = top + (i / c) as f64 * (ch + gap);
         let mark = out.prims.len();
         let mut more: Vec<usize> = Vec::new();
         // a line that would leave a card too small for it is not drawn
         let inside = |y: f64, size: f64| y + size <= oy + ch + 0.5;
         out.prims.push(if n > 1 && k.card {
-            carded(k.card(ox + 1.0, oy + 1.0, cw - 2.0, ch - 2.0, &k.surface, &edge))
-        } else {
+            let p = k.card(ox + 1.0, oy + 1.0, cw - 2.0, ch - 2.0, fill, &edge);
+            outlined(carded(p), o, &k)
+        } else if backed {
             clear(&k, ox, oy, cw, ch)
+        } else {
+            let p = clear(&k, ox, oy, cw, ch);
+            outlined(if tint.is_empty() { p } else { filled(p, fill, 1.0) }, o, &k)
         });
+        if let Some(c) = &strip {
+            more.push(out.prims.len());
+            out.prims.push(k.accent(ox + 1.0, oy + 1.0, BAR_W, ch - 2.0, c));
+        }
         let mut y = oy + ((ch - block) / 2.0).max(pad);
-        let name = fit(&d.title, ct.set.size, cw - 2.0 * pad);
+        let name = fit(&d.title, ct.set.size, cw - side - pad);
         if !name.is_empty() && inside(y, ct.set.size) {
-            let (x, a) = anchored(align, ox + pad, ox + cw - pad);
+            let (x, a) = anchored(align, ox + side, ox + cw - pad);
             let size = ct.set.size;
             more.push(out.prims.len());
             out.prims.push(dressed(
@@ -211,7 +251,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         y += title_h;
         for (f, (j, s)) in d.fields.iter().zip(&d.texts).enumerate() {
-            let x0 = ox + pad + (f % per) as f64 * (fw + GAP);
+            let x0 = ox + side + (f % per) as f64 * (fw + GAP);
             let y0 = y + (f / per) as f64 * (one + GAP);
             let (x, a) = anchored(align, x0, x0 + fw);
             let v = if values { fit(s, vs, fw) } else { String::new() };
@@ -252,7 +292,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             shown: vis * c,
             count: total * c,
             per: c,
-            step: (ch + GAP) / c as f64,
+            step: (ch + gap) / c as f64,
             area: [0.0, top, w, room],
             bar: [w - BAR, top, BAR, room],
             thumb: [0.0; 2],

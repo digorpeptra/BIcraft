@@ -473,7 +473,7 @@ fn a_grouping_past_its_limit_is_refused_before_its_rows_are_read() {
     let mut s = star_with(20_000, true, true);
     let whole = |g: &&&str| !g.contains("ADDCOLUMNS") && !g.contains("CALCULATETABLE");
     for g in GROUPINGS.iter().filter(whole) {
-        query_budget(&mut s, json!("1M"));
+        query_budget(&mut s, json!("512K"));
         let q = format!("EVALUATE {g}");
         // the evaluator without the storage engine reads every row
         let e = evaluate(&mut s, &q, false).unwrap_err();
@@ -538,4 +538,17 @@ fn a_grouping_within_its_limit_needs_no_room_for_its_rows() {
         let r = evaluate(&mut s, &q, true).unwrap_or_else(|e| panic!("{g}: {e}"));
         assert!(same(&all["results"], &r["results"]), "{g}");
     }
+}
+
+/// A table grouped by one of its columns is counted for that column, not for the others.
+#[test]
+fn groups_of_one_column_need_no_room_for_the_others() {
+    let mut s = star_with(20_000, true, true);
+    let q = "EVALUATE GROUPBY(Ventes, Ventes[Quantite], \"n\", COUNTX(CURRENTGROUP(), 1))";
+    let all = evaluate(&mut s, q, true).unwrap();
+    s.execute("dax.clear_cache", &json!({})).unwrap();
+    // room for one value of each row, not for the six columns
+    query_budget(&mut s, json!("3M"));
+    let r = evaluate(&mut s, q, true).unwrap_or_else(|e| panic!("{e}"));
+    assert!(same(&all["results"], &r["results"]));
 }

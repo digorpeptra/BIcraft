@@ -18,17 +18,22 @@ mod csv_bench;
 mod deny;
 mod deploy;
 mod dist;
+mod doc_commands;
 mod docs_check;
 mod engine_bench;
+mod engine_unseen;
 mod engine_variants;
 mod fake_serve;
 mod font_subset;
 mod geo_bundle;
+mod geo_places;
 mod geo_regions;
 mod heavy;
+mod idp_check;
 mod lang;
 mod layers;
 mod load;
+mod messages;
 mod open_bench;
 mod oracles;
 mod parity;
@@ -36,8 +41,11 @@ mod pkg_oracle;
 mod plan_check;
 mod profiles;
 mod rcmp;
+mod readers;
 mod sbom;
 mod schema_watch;
+#[cfg(target_os = "linux")]
+mod small_machine;
 mod temp_dirs;
 #[cfg(test)]
 #[path = "../../testsupport/tempdir.rs"]
@@ -47,6 +55,7 @@ mod ui_speed;
 mod uilang;
 mod webcheck;
 mod webui;
+mod work_counts;
 mod wsl;
 
 use std::path::{Path, PathBuf};
@@ -58,7 +67,8 @@ usage: cargo xtask <command>
 commands:
   ci [lint] [test] [webui] [--no-nextest]
                   the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs,
-                  module-docs, temp-dirs, assets, lang, profiles, clippy -D warnings, fuzz-target check;
+                  module-docs, temp-dirs, messages, assets, lang, profiles, clippy -D warnings,
+                  fuzz-target check;
                   test = the tests
                   without the heavy ones
                   (cargo-nextest when installed, else cargo test) and the doctests; webui =
@@ -66,6 +76,11 @@ commands:
                   No group runs all three; stops at the first failure
   heavy [--list|--filter-out]
                   the heavy tests only, with their long loops (nightly; docs/ci.md)
+  work-counts [--instructions] [--accept]
+                  what some sixty questions cost the DAX evaluator (rows, blocks, passes, steps,
+                  bytes) against the reviewed counts, a test of the ordinary suite; --accept
+                  writes the new ones; --instructions counts the processor's, under valgrind
+                  (Linux; nightly; docs/ci.md)
   assets          every file under assets/, the bundled fonts and the UI's icons have a row in
                   ATTRIBUTION.md, and no script is outside its places (part of ci lint)
   deny [ARGS]     cargo deny check (licences, sources, advisories, bans; deny.toml) when
@@ -85,6 +100,8 @@ commands:
                   the interface's phrases in the catalogue files of crates/ui/lang/: the template,
                   the French, the missing phrases of each language and what it lacks; --check
                   writes nothing (part of ci lint; docs/translating.md)
+  messages        errors' texts can be read: no run of spaces, no value as the program writes it;
+                  --list prints them all
   temp-dirs       temporary folders come from the guards that remove them, not from a direct
                   `temp_dir()` (testsupport/tempdir.rs, bicraft_env::scratch; part of ci lint)
   module-docs [--list]
@@ -93,6 +110,9 @@ commands:
                   --list prints today's list of the modules without them
   docs            committed Markdown checks: no Power BI Desktop timing or speed-up
                   (docs/interoperability.md); parity summaries up to date
+  doc-commands [--bin PATH] [--only TEXT] [--list]
+                  run the bicraft-cli lines and MCP calls of the README, docs/ and skills/ on
+                  synthetic files, and check the options and parameters they name (docs/ci.md)
   commands-ui [--check]
                   write docs/commands-ui.md, the placement table of every engine command (ribbon
                   tab and group, menu or palette, label, icon, shortcut, needs) from commands.rs
@@ -130,13 +150,23 @@ commands:
   engine-bench gen|bicraft|rounds|merge|compare|check|queries ARGS
                   bicraft's DAX evaluator on generated data and queries; results checked
                   against reference answers (xtask/engine-bench; docs/benchmarks.md)
+  engine-bench unseen models|gen|run|report|answers ARGS
+                  the same on fourteen unlike models drawn from a seed, each query beside its
+                  like on that data (docs/benchmarks.md, Data nobody tuned for)
   fake-serve KIND --port 18000..18199 [--user NAME] [--cred FILE] [--plain] [--cert PEM --key PEM]
                   one of BIcraft's scripted database servers on a loopback port with a synthetic
                   catalogue, logging what a client sends (re-runs xtask with --features fakes;
                   docs/formats/desktop-connectors.md)
+  idp-check [--keycloak DIR] [--dex FILE] [--oauth2-proxy FILE] [--bin BICRAFT]
+                  `bicraft-cli serve` and BIcraft's own sign-in against real identity providers
+                  run on loopback; skipped with a note without one (re-runs xtask with --features
+                  idp; docs/auth.md, Checked against real providers)
   csv-bench --csv FILE [--reader m|csv] [--runs N]
                   time and peak memory of the CSV ingestion over the engine bench's Ventes.csv
                   (re-runs xtask in release with --features bench; docs/benchmarks.md)
+  small-machine gen|run ARGS
+                  BIcraft's commands on large files with little memory and few cores, each in a
+                  memory cgroup (Linux; docs/benchmarks.md, Large files on a small machine)
   open-bench all|report --work DIR [--rows 1000000,10000000] [--runs 5]
                   BIcraft against DuckDB, Polars, DataFusion, pandas and PBIXRay on the engine
                   bench's data: loads, queries, a table read from a .pbix, peak memory (Linux;
@@ -148,6 +178,11 @@ commands:
                   N clients with API tokens on one workspace of `bicraft-cli serve`: viewer reads
                   and MCP calls; throughput, latency percentiles, errors, peak memory
                   (docs/web-deployment.md, Load tests)
+  readers gen --rows N --out DIR --bin B | run --bin B --data FILE.pbix [--readers 1,10,50]
+                  [--duration SECS] [--slow DAX] [--json OUT]
+                  readers of one report on `bicraft-cli serve`, some held to model roles, some gone in
+                  the middle: response times, memory, threads, refusals, answers compared with a lone
+                  reader's (docs/web-deployment.md, Many readers)
   render-compare DESKTOP_DIR OURS_DIR LAYOUT.json [--json] [--diff DIR]
                   [--min-sim X] [--floors FILE]
                   per-visual scores of `bicraft-cli render` against Power BI Desktop
@@ -156,7 +191,7 @@ commands:
                   synthetic reports of the render oracle (tools/render-oracle/README.md)
   font-subset IN.ttf OUT.ttf CHARS
                   a glyph subset of a TrueType font (the UI's symbol face; docs/design.md)
-  geo-bundle SRC.geojson | --basemap DIR | --regions DIR
+  geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR
                   the country outlines of the offline maps, or the 1:50m layers of the open
                   basemap, from Natural Earth (docs/formats/maps.md)
   dax-corpus [--check]
@@ -210,6 +245,7 @@ fn main() -> ExitCode {
         Some("assets") => assets::cmd(),
         Some("bench") => bench::cmd_bench(args.get(1..).unwrap_or(&[])),
         Some("ci") => ci::cmd(args.get(1..).unwrap_or(&[])),
+        Some("work-counts") => work_counts::cmd(args.get(1..).unwrap_or(&[])),
         Some("heavy") => ci::cmd_heavy(args.get(1..).unwrap_or(&[])),
         Some("engine-bench") => engine_bench::cmd(args.get(1..).unwrap_or(&[])),
         Some("concurrency-bench") => conc_bench::cmd(args.get(1..).unwrap_or(&[])),
@@ -222,15 +258,20 @@ fn main() -> ExitCode {
         Some("layers") => cmd_layers(),
         Some("load") => load::cmd(args.get(1..).unwrap_or(&[])),
         Some("map") => codemap::cmd(args.get(1..).unwrap_or(&[])),
+        Some("messages") => messages::cmd(args.get(1..).unwrap_or(&[])),
         Some("temp-dirs") => temp_dirs::cmd(),
         Some("module-docs") => codemap::modules::cmd(args.get(1..).unwrap_or(&[])),
+        Some("idp-check") => idp_check::cmd(args.get(1..).unwrap_or(&[])),
         Some("layout-oracle") => oracles::cmd_layout_oracle(args.get(1..).unwrap_or(&[])),
         Some("deny") => deny::cmd(args.get(1..).unwrap_or(&[])),
         Some("deploy") => deploy::cmd(args.get(1..).unwrap_or(&[])),
         Some("dist") => dist::cmd(args.get(1..).unwrap_or(&[])),
+        Some("doc-commands") => doc_commands::cmd(args.get(1..).unwrap_or(&[])),
         Some("docs") => docs_check::cmd(),
         Some("dax-corpus") => oracles::cmd_dax_corpus(args.get(1..).unwrap_or(&[])),
         Some("metadata-edit") => oracles::cmd_metadata_edit(args.get(1..).unwrap_or(&[])),
+        #[cfg(target_os = "linux")]
+        Some("small-machine") => small_machine::cmd(args.get(1..).unwrap_or(&[])),
         Some("open-bench") => open_bench::cmd(args.get(1..).unwrap_or(&[])),
         Some("oracle-gen") if args.get(1).is_some_and(|a| a == "uilang") => {
             uilang::cmd(args.get(2..).unwrap_or(&[]))
@@ -240,6 +281,7 @@ fn main() -> ExitCode {
         Some("parity") => parity::cmd(args.get(1..).unwrap_or(&[])),
         Some("commands-ui") => commands_ui::cmd(args.get(1..).unwrap_or(&[])),
         Some("pkg-oracle") => pkg_oracle::cmd(args.get(1..).unwrap_or(&[])),
+        Some("readers") => readers::cmd(args.get(1..).unwrap_or(&[])),
         Some("render-compare") => rcmp::cmd(args.get(1..).unwrap_or(&[])),
         Some("sbom") => sbom::cmd(args.get(1..).unwrap_or(&[])),
         Some("storage-compare") => oracles::cmd_storage_compare(args.get(1..).unwrap_or(&[])),

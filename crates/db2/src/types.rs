@@ -211,10 +211,17 @@ impl<'a> Fd<'a> {
         }
     }
 
+    /// The 2-byte count before varying-length data, big-endian whatever the representation of the numbers
+    /// (observed on Db2 11.5.8 for Linux, `QTDSQLX86`, 2026-12-24).
+    fn length(&mut self) -> Result<usize, Short> {
+        let b = self.take(2)?;
+        Ok(b.iter().fold(0, |n, x| n << 8 | usize::from(*x)))
+    }
+
     /// A varying-length string (`VCM`/`VCS`): a 2-byte byte count, then the text.
     fn vcs(&mut self, ccsid: u16) -> Result<String, Short> {
-        let n = self.u16()?;
-        let b = self.take(usize::from(n))?;
+        let n = self.length()?;
+        let b = self.take(n)?;
         Ok(ccsid::decode(ccsid, b).unwrap_or_else(|_| String::from_utf8_lossy(b).into_owned()))
     }
 
@@ -792,7 +799,7 @@ pub fn value(r: &mut Fd<'_>, k: Kind, max_value: usize, out: &mut dyn ValueWrite
             return Ok(());
         }
         Kind::VarText { unit, ccsid } => {
-            let n = usize::from(r.u16()?).saturating_mul(unit);
+            let n = r.length()?.saturating_mul(unit);
             if n > max_value {
                 return Err(Short::Bad("a value larger than the cap".into()));
             }
@@ -802,7 +809,7 @@ pub fn value(r: &mut Fd<'_>, k: Kind, max_value: usize, out: &mut dyn ValueWrite
         }
         Kind::FixBytes(n) => RemoteValue::Binary(r.take(n)?.to_vec()),
         Kind::VarBytes => {
-            let n = usize::from(r.u16()?);
+            let n = r.length()?;
             if n > max_value {
                 return Err(Short::Bad("a value larger than the cap".into()));
             }

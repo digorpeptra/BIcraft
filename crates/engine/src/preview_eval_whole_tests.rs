@@ -11,6 +11,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::same_tests::{Few, all_answers, inject, run, session, steps, text};
+use super::storage::cells::over::over_hits;
 use crate::Session;
 
 /// The identifiers of the products "one", "two" and "three": one double for the three.
@@ -340,6 +341,65 @@ fn arithmetic_on_identifiers_is_whole() {
     check(&mut session(&three().0), &cases);
 }
 
+/// A variable is of its definition's type: a product or a sum of whole numbers through variables is
+/// whole however large, and a decimal one is decimal, whatever its value.
+#[test]
+fn arithmetic_on_a_variable_has_the_type_of_its_definition() {
+    let r = 3_037_000_499i64;
+    let square = json!(r * r);
+    let decimal = json!((r * r) as f64);
+    let one = |e: &str| format!("EVALUATE ROW(\"x\", {e})");
+    let measured = |e: &str| format!("DEFINE MEASURE Sales[m] = {e} EVALUATE ROW(\"x\", [m])");
+    let e = |def: &str, body: &str| format!("VAR a = {def} RETURN {body}");
+    let units = "CALCULATE([Units], Prod[Name] = \"one\")";
+    let mut cases = Vec::new();
+    for q in [&one as &dyn Fn(&str) -> String, &measured] {
+        cases.extend([
+            (q(&e(&r.to_string(), "a * a")), square.clone()),
+            (q(&e(&format!("{r}.0"), "a * a")), decimal.clone()),
+            (q(&e(&format!("{r} * 1.0"), &format!("a * {r}"))), decimal.clone()),
+            (
+                q(&e(units, "a * 100000000 * 1000000001")),
+                json!(1_000_000_001_000_000_000i64),
+            ),
+            (
+                q(&e(units, "a * 100000000 * 1000000001 + 1")),
+                json!(1_000_000_001_000_000_001i64),
+            ),
+            (q(&e(&r.to_string(), "VAR b = a RETURN b * a")), square.clone()),
+            // an inner variable of the same name is another one
+            (
+                q(&e(
+                    &r.to_string(),
+                    &format!("(VAR a = {r}.0 RETURN a * a) - a * a"),
+                )),
+                json!((r * r) as f64 - (r * r) as f64),
+            ),
+            (
+                q(&e(&r.to_string(), &format!("(VAR a = {r}.0 RETURN a * a)"))),
+                decimal.clone(),
+            ),
+            (
+                q(&e("9007199254740991", "a + 2")),
+                json!(9_007_199_254_740_993i64),
+            ),
+            (
+                q(&format!(
+                    "SUMX(FILTER(ALL(Prod), VAR x = Prod[Id] - {A} + {r} RETURN MOD(x * {r}, 10) = {}), 1)",
+                    r * r % 10
+                )),
+                json!(1),
+            ),
+        ]);
+    }
+    cases.push((
+        format!("DEFINE VAR a = {r} EVALUATE ROW(\"x\", a * a)"),
+        square.clone(),
+    ));
+    let cases: Vec<(&str, Value)> = cases.iter().map(|(q, v)| (q.as_str(), json!([[v]]))).collect();
+    check(&mut session(&three().0), &cases);
+}
+
 #[test]
 fn a_series_of_identifiers_counts_each_one() {
     let max = i64::MAX;
@@ -417,6 +477,42 @@ fn sums_of_whole_numbers_keep_their_last_digits() {
             ("EVALUATE ROW(\"x\", SUM(Prod[Id]))", json!([[A + B + C]])),
         ],
     );
+}
+
+/// The rows of a table iterated in every cell at once (G238) add and rank whole numbers past 2^53 as
+/// such: two totals of one double have their own ranks, and their sum its last digit.
+#[test]
+fn rows_iterated_in_the_cells_keep_the_last_digits() {
+    let big = 9_007_199_254_740_992i64;
+    let mut d = Few::new();
+    for (id, cat, n) in [(1, "k", big), (2, "k", big + 1), (3, "k", 2), (4, "l", 5)] {
+        d.row("Prod", &[("Id", CellValue::Int(id)), ("Cat", text(cat))]);
+        d.row("Info", &[("Id", CellValue::Int(id))]);
+        d.row(
+            "Sales",
+            &[("Prod", CellValue::Int(id)), ("Qty", CellValue::Int(n))],
+        );
+    }
+    let mut s = session(&d.0);
+    let before = over_hits();
+    check(
+        &mut s,
+        &[
+            (
+                "EVALUATE SUMMARIZECOLUMNS(Prod[Cat], \"x\", SUMX(VALUES(Prod[Id]), [Units])) ORDER BY Prod[Cat]",
+                json!([["k", 2 * big + 3], ["l", 5]]),
+            ),
+            (
+                "EVALUATE SUMMARIZECOLUMNS(Prod[Id], \"x\", RANKX(ALL(Prod[Id]), [Units])) ORDER BY Prod[Id]",
+                json!([[1, 2], [2, 1], [3, 4], [4, 3]]),
+            ),
+            (
+                "EVALUATE SUMMARIZECOLUMNS(Prod[Id], \"x\", RANKX(ALLSELECTED(Prod[Id]), [Units] + 0)) ORDER BY Prod[Id]",
+                json!([[1, 2], [2, 1], [3, 4], [4, 3]]),
+            ),
+        ],
+    );
+    assert!(over_hits()[1] > before[1]);
 }
 
 /// A report on [`three`]: each visual's field list and filter, and the rows it shows.

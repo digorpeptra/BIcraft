@@ -1,0 +1,5 @@
+Our own synthetic workbooks, saved by LibreOffice 24.2.7 (Linux) on 2026-12-24 in three formats each: a workbook of
+made-up values (dates of the 1900 or the 1904 system, times, numbers, texts, logical values, formulas and their errors,
+merged cells, a hidden sheet, an empty sheet, a table, a defined name) was written with openpyxl 3.1 and converted with
+`soffice --headless --convert-to xlsx|xls|ods`. Read by crates/data/src/m/tests_workbook_files.rs: each file must give
+the cells of the .xlsx LibreOffice wrote.

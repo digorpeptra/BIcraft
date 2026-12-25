@@ -741,6 +741,7 @@ mod cf_shots;
 mod dataview_shots;
 #[cfg(feature = "gpu-tests")]
 mod daxq_shots;
+mod day_tests;
 #[cfg(feature = "gpu-tests")]
 mod drill_shots;
 mod edit_tests;
@@ -774,6 +775,7 @@ mod modelsec_shots;
 mod open_speed_tests;
 #[cfg(feature = "gpu-tests")]
 mod optimize_shots;
+mod other_program_tests;
 #[cfg(feature = "gpu-tests")]
 mod painter_shots;
 #[cfg(feature = "gpu-tests")]

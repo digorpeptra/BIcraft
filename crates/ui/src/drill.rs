@@ -30,9 +30,9 @@ pub struct DrillUi {
     /// The hit under the pointer at the last right click (the menu acts on it).
     pub menu_hit: Option<bicraft_render::hits::Hit>,
     /// The point the pointer rests on: (visual, point, since).
-    hover: Option<(String, Value, f64)>,
-    /// The tooltip asked for: (visual, point).
-    pub asked: Option<(String, Value)>,
+    hover: Option<(String, Mark, f64)>,
+    /// The tooltip asked for: (visual, point and points).
+    pub asked: Option<(String, Mark)>,
     /// The tooltip page drawn: (snapshot seq, page index) and its texture.
     pub(crate) tip_tex: Option<((u64, usize), TextureHandle, Vec2)>,
     fonts: Option<bicraft_render::FontBook>,
@@ -149,7 +149,7 @@ fn no_level(l: Lang) -> &'static str {
 }
 
 /// A visual of the page shown: name, box in report pixels, its `drill` and `interaction`.
-fn visuals(app: &App) -> Vec<(String, Rect, Value, Value)> {
+fn visuals(app: &App) -> Vec<(&str, Rect, &Value, &Value)> {
     let Some(l) = &app.loaded else { return Vec::new() };
     let Some(page) = l.snap.pointer(&format!("/report/pages/{}", app.active_page())) else {
         return Vec::new();
@@ -167,13 +167,21 @@ fn visuals(app: &App) -> Vec<(String, Rect, Value, Value)> {
                 egui::vec2(n(v, "width")? as f32, n(v, "height")? as f32),
             );
             Some((
-                v.get("name")?.as_str()?.to_string(),
+                v.get("name")?.as_str()?,
                 r,
-                v.get("drill").cloned().unwrap_or(Value::Null),
-                v.get("interaction").cloned().unwrap_or(Value::Null),
+                v.get("drill").unwrap_or(&Value::Null),
+                v.get("interaction").unwrap_or(&Value::Null),
             ))
         })
         .collect()
+}
+
+/// The `drill` and `interaction` of visual `visual` of the page shown, for what changes the app.
+fn visual_of(app: &App, visual: &str) -> Option<(Value, Value)> {
+    visuals(app)
+        .into_iter()
+        .find(|(n, ..)| *n == visual)
+        .map(|(_, _, d, i)| (d.clone(), i.clone()))
 }
 
 fn page_name(app: &App) -> Option<String> {
@@ -188,7 +196,7 @@ pub fn ribbon(app: &mut App, ui: &mut Ui) {
     let drill = visuals(app)
         .into_iter()
         .find(|(n, ..)| *n == sel.visual)
-        .map_or(Value::Null, |v| v.2);
+        .map_or(Value::Null, |v| v.2.clone());
     let (role, drill) = drill_on(app, &sel.visual, &drill);
     let mut send = None;
     crate::widgets::rows(ui, |ui| {
@@ -304,6 +312,7 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         .filter(|(_, _, d, _)| d.is_object())
         .map(|(n, r, d, i)| (n, to_screen(r), d, i))
         .rfind(|(_, s, _, _)| s.expand(2.0).contains(pointer))
+        .map(|(n, s, d, i)| (n.to_string(), s, d.clone(), i.clone()))
     else {
         return false;
     };
@@ -446,8 +455,8 @@ pub fn route(app: &mut App, action: &Value) -> bool {
     };
     let drill = visuals(app)
         .into_iter()
-        .find(|(n, ..)| n == visual)
-        .map(|(_, _, d, _)| d)
+        .find(|(n, ..)| *n == visual)
+        .map(|(_, _, d, _)| d.clone())
         .unwrap_or(Value::Null);
     let matrix = drill.get("matrix").and_then(Value::as_bool) == Some(true);
     let mut p = json!({"page": page, "visual": visual});
@@ -584,7 +593,7 @@ pub fn worded(app: &App, visual: &str) -> Vec<(String, String, Value)> {
     let l = app.lang;
     let mut out = Vec::new();
     let Some(page) = page_name(app) else { return out };
-    let Some((_, _, all, interaction)) = visuals(app).into_iter().find(|(n, ..)| n == visual) else {
+    let Some((all, interaction)) = visual_of(app, visual) else {
         return out;
     };
     let point = one_selected(&interaction);
@@ -669,12 +678,26 @@ fn point_of(hit: &bicraft_render::hits::Hit) -> Option<Value> {
     }
 }
 
+/// A mark's point, and all its points when it stands for several (null: the one).
+pub(crate) type Mark = (Value, Value);
+
+/// The point and points a click on `hit` selects.
+fn mark_of(hit: &bicraft_render::hits::Hit) -> Option<Mark> {
+    let bicraft_render::hits::HitAction::Send { action, .. } = &hit.action else {
+        return None;
+    };
+    Some((
+        point_of(hit)?,
+        action.get("points").cloned().unwrap_or(Value::Null),
+    ))
+}
+
 /// The drill, matrix and drillthrough entries of the visual's right-click menu (above its
 /// commands): what they do depends on the region right-clicked ([`DrillUi::menu_hit`]).
 pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let l = app.lang;
     let Some(page) = page_name(app) else { return };
-    let Some((_, _, all, interaction)) = visuals(app).into_iter().find(|(n, ..)| n == visual) else {
+    let Some((all, interaction)) = visual_of(app, visual) else {
         return;
     };
     // a matrix drills the role its header shows ("Drill on": Rows or Columns)
@@ -900,7 +923,7 @@ pub fn cross_ready(app: &mut App) {
 pub fn tooltip(app: &mut App, ui: &Ui, resp: &Response, hit: Option<&bicraft_render::hits::Hit>) -> bool {
     let now = ui.input(|i| i.time);
     let target = hit.and_then(|h| {
-        let point = point_of(h)?;
+        let point = mark_of(h)?;
         let (_, _, _, ix) = visuals(app).into_iter().find(|(n, ..)| *n == h.visual)?;
         let page = ix.get("tooltip_page")?.as_str()?.to_string();
         Some((h.visual.clone(), point, page))
@@ -930,7 +953,12 @@ pub fn tooltip(app: &mut App, ui: &Ui, resp: &Response, hit: Option<&bicraft_ren
     if !asked {
         if now - since >= DWELL || app.sync_rendering() {
             if let Some(page) = page_name(app) {
-                app.interact(json!({"action": "tooltip", "page": page, "visual": visual, "point": point}));
+                let (one, all) = &point;
+                let mut a = json!({"action": "tooltip", "page": page, "visual": visual, "point": one});
+                if !all.is_null() {
+                    a["points"] = all.clone();
+                }
+                app.interact(a);
                 app.drill.asked = Some((visual.clone(), point.clone()));
             }
         } else {
@@ -945,7 +973,9 @@ pub fn tooltip(app: &mut App, ui: &Ui, resp: &Response, hit: Option<&bicraft_ren
     };
     let shown = loaded.snap.pointer("/interaction/tooltip");
     let ready = shown.is_some_and(|t| {
-        t.get("visual").and_then(Value::as_str) == Some(visual.as_str()) && t.get("point") == Some(&point)
+        t.get("visual").and_then(Value::as_str) == Some(visual.as_str())
+            && t.get("point") == Some(&point.0)
+            && t.get("points").unwrap_or(&Value::Null) == &point.1
     });
     if !ready {
         return true;

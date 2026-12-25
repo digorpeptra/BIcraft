@@ -24,9 +24,10 @@ name = "macos_dialog"
 harness = false
 
 [dependencies]
-bicraft-env.workspace = true
+bicraft-env = { workspace = true, features = ["authority"] }
 # The UI control channel: the token, its comparison and the token file (`--control`, src/control.rs).
 bicraft-http.workspace = true
+bicraft-mem.workspace = true
 bicraft-render.workspace = true
 bicraft-ui.workspace = true
 bicraft-visuals.workspace = true
@@ -56,6 +57,8 @@ arboard = { version = "3.6", default-features = false }
 windows-registry = "0.101"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The allocator (src/main.rs; MIT, `licenses/mimalloc`), as bicraft-cli's.
+mimalloc = "3.7"
 # The desktop portal's contrast preference over the session bus (src/contrast.rs; MIT): already in
 # the Linux build through AccessKit (accesskit_unix), with its blocking API added.
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
@@ -67,6 +70,9 @@ xkbcommon-dl = { version = "0.4", features = ["x11"] }
 
 [dev-dependencies]
 egui_kittest = "0.38"
+# a server whose certificate the test's own authority signed (src/remote.rs)
+aws-lc-rs.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 bicraft-mcp.workspace = true
 bicraft-auth.workspace = true
 # Builds the screenshot tests' own tiny `.pbiviz` package (pbiviz_shots.rs); the open speed

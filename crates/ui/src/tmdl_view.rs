@@ -33,7 +33,7 @@ use crate::app::{Tab as View, Then};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Script TMDL (the model, or the objects picked).
 pub const SCRIPT: &str = "tmdl.script";
@@ -348,6 +348,15 @@ impl TmdlView {
         }
     }
 
+    /// Closes every tab at the right of tab `id`.
+    pub fn close_right(&mut self, id: u64) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.tabs.truncate(i.saturating_add(1));
+        self.active = self.active.min(i);
+    }
+
     /// A copy of tab `id` after the others (its text, not its answer).
     pub fn duplicate(&mut self, id: u64, l: Lang) {
         let Some(text) = self.tabs.iter().find(|t| t.id == id).map(|t| t.text.clone()) else {
@@ -528,7 +537,7 @@ pub fn preview(app: &mut App) {
 }
 
 /// `tmdl.check`'s answer as a [`Checked`].
-fn checked_of(v: &Value) -> Checked {
+fn checked_of(v: &Value, l: Lang) -> Checked {
     let s = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
     let n = |o: &Value, k: &str| {
         o.get(k)
@@ -546,8 +555,8 @@ fn checked_of(v: &Value) -> Checked {
                 line: n(p, "line"),
                 column: n(p, "column"),
                 message: match (s(p, "object"), s(p, "message")) {
-                    (Some(o), Some(m)) => format!("{o}: {m}"),
-                    (_, m) => m.unwrap_or_default(),
+                    (Some(o), Some(m)) => format!("{o}: {}", crate::engine_words::said(l, &m)),
+                    (_, m) => crate::engine_words::said(l, &m.unwrap_or_default()).into_owned(),
                 },
             })
             .collect(),
@@ -713,7 +722,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             if let Err(e) = r {
                 // sent again after the next change
                 app.cmd.tmdl.synced = None;
-                app.status = crate::app::clip(&e, 400);
+                app.status = crate::app::clip(&crate::engine_words::said(l, &e), 400);
             }
         }
         Step::Check(id, h) | Step::Refused(id, h) => {
@@ -723,7 +732,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             if matches!(step, Step::Refused(..))
                 && crate::dax_query::hash_of(&t.text) == h
                 && let Ok(v) = &r
-                && let Some(u) = checked_of(v).upgrade
+                && let Some(u) = checked_of(v, l).upgrade
             {
                 let (from, to) = (u.from, u.to);
                 t.note = Some(Note {
@@ -749,7 +758,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 return;
             };
             match r {
-                Ok(v) => t.check = Some((h, checked_of(&v))),
+                Ok(v) => t.check = Some((h, checked_of(&v, l))),
                 Err(e) => {
                     t.check = Some((
                         h,
@@ -758,7 +767,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                                 error: true,
                                 line: 1,
                                 column: 1,
-                                message: crate::app::clip(&e, 400),
+                                message: crate::app::clip(&crate::engine_words::said(l, &e), 400),
                             }],
                             ..Checked::default()
                         },
@@ -771,7 +780,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 app.copy_out = v.get("script").and_then(Value::as_str).map(str::to_string);
                 app.status = l.t("Script copied.", "Script copié.").to_string();
             }
-            Err(e) => app.status = crate::app::clip(&e, 300),
+            Err(e) => app.status = crate::app::clip(&crate::engine_words::said(l, &e), 300),
         },
         Step::Script => match r {
             Ok(v) => {
@@ -783,7 +792,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .to_string();
                 }
             }
-            Err(e) => app.status = crate::app::clip(&e, 300),
+            Err(e) => app.status = crate::app::clip(&crate::engine_words::said(l, &e), 300),
         },
         Step::Format(id, h) => {
             let Some(t) = app.cmd.tmdl.by_id(id) else {
@@ -806,7 +815,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     t.note = Some(Note {
                         ok: false,
                         at: position(&e),
-                        text: crate::app::clip(&e, 2000),
+                        text: crate::app::clip(&crate::engine_words::said(l, &e), 2000),
                     });
                 }
             }
@@ -821,7 +830,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Err(e) => Note {
                     ok: false,
                     at: position(&e),
-                    text: crate::app::clip(&e, 2000),
+                    text: crate::app::clip(&crate::engine_words::said(l, &e), 2000),
                 },
             };
             let ok = note.ok;
@@ -1101,7 +1110,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         .map_or(0, |c| c.problems.len());
     let empty = app.cmd.tmdl.active_tab().is_none_or(|q| q.text.trim().is_empty());
     let applying = app.cmd.tmdl.active_tab().is_some_and(|q| q.applying);
-    ui.horizontal_centered(|ui| {
+    widgets::strip(ui, "bicraft-tmdl-tools", |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let why = match &apply_ok {
             Err(e) => e.clone(),
@@ -1145,7 +1154,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         }
         let empty_why = l.t(
             "Script objects or write a TMDL script first.",
-            "Scriptez des objets ou écrivez d'abord un script TMDL.",
+            "Scriptez d'abord des objets ou écrivez un script TMDL.",
         );
         let r = widgets::small_button(ui, Icon::Copy, l.t("Copy", "Copier"), !empty, false);
         if r.on_hover_text(if empty {
@@ -1181,6 +1190,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
             can,
             pane == Some(Pane::Preview),
         );
+        widgets::switches(&r, pane == Some(Pane::Preview));
         let tip = match &check_ok {
             Err(e) => e.clone(),
             Ok(()) if empty => empty_why.to_string(),
@@ -1197,6 +1207,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         let label = crate::tr!(l, "Problems ({problems})", "Problèmes ({problems})", problems);
         let icon = if problems > 0 { Icon::Warning } else { Icon::Check };
         let r = widgets::small_button(ui, icon, &label, true, pane == Some(Pane::Problems));
+        widgets::switches(&r, pane == Some(Pane::Problems));
         if r.on_hover_text(l.t(
             "Show or hide the script's problems",
             "Afficher ou masquer les problèmes du script",
@@ -1208,6 +1219,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         crate::dax_query_tools::edit_buttons(app, ui, crate::dax_query_tools::Pad::Tmdl);
         let shown = !app.cmd.tmdl.tree_hidden;
         let r = widgets::small_button(ui, Icon::Model, l.t("Model tree", "Arbre du modèle"), true, shown);
+        widgets::switches(&r, shown);
         if r.on_hover_text(l.t(
             "Show or hide the model's objects",
             "Afficher ou masquer les objets du modèle",
@@ -1712,6 +1724,8 @@ fn pane_ui(app: &mut App, ui: &mut Ui) {
 struct StripAct {
     select: Option<usize>,
     close: Option<u64>,
+    /// Close to the right: every tab after this one.
+    close_right: Option<u64>,
     duplicate: Option<u64>,
     /// Start renaming, or the name being typed.
     renaming: Option<(u64, String)>,
@@ -1780,6 +1794,16 @@ fn tab_strip(app: &mut App, ui: &mut Ui) {
                             a.close = Some(q.id);
                             ui.close();
                         }
+                        let after = i.saturating_add(1) < v.tabs.len();
+                        let r = ui.add_enabled(
+                            after,
+                            egui::Button::new(l.t("Close to the right", "Fermer les onglets à droite")),
+                        );
+                        let r = r.why_disabled(l.t("This is the last script.", "C'est le dernier script."));
+                        if r.clicked() {
+                            a.close_right = Some(q.id);
+                            ui.close();
+                        }
                     });
                     let (cr, cresp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
                     if cresp.hovered() {
@@ -1830,6 +1854,9 @@ fn tab_strip(app: &mut App, ui: &mut Ui) {
     }
     if let Some(id) = a.duplicate {
         v.duplicate(id, l);
+    }
+    if let Some(id) = a.close_right {
+        v.close_right(id);
     }
     if let Some(id) = a.close {
         v.close(id, l);

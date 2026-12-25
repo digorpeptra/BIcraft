@@ -7,16 +7,8 @@ use std::time::{Duration, Instant};
 
 use bicraft_vertipaq::CellValue;
 
-use super::super::{Ctx, Fail, Miss};
+use super::super::{Ctx, Fail};
 use super::{Engine, Env, FCtx, RowB, Scope};
-
-fn fail_text(f: Fail) -> String {
-    match f {
-        Fail::Unsupported(r) => format!("not supported by bicraft's DAX evaluator: {r}"),
-        Fail::Miss(Miss::Unavailable(r)) => format!("{}: {r}", super::query::DATA_UNAVAILABLE),
-        Fail::Miss(Miss::Error(r)) => r,
-    }
-}
 
 /// `values` as a column of type `ty` holds them: a number in a date/time column is the date it
 /// stands for (Desktop's day, hour, minute and second bins compute serial numbers into a
@@ -43,16 +35,19 @@ pub(crate) fn calc_rows(
     rows: &[u32],
     budget: Duration,
 ) -> Result<Vec<CellValue>, String> {
-    let (expr, diags) = bicraft_dax::parse_expression(expression);
+    let expression = crate::udf::expand_calls(ctx.model, expression);
+    let (expr, diags) = bicraft_dax::parse_expression(&expression);
     if let Some(d) = diags.iter().find(|d| d.severity == bicraft_dax::Severity::Error) {
         return Err(format!("the expression does not parse: {}", d.message));
     }
-    let expr = expr.ok_or_else(|| "the expression does not parse".to_string())?;
+    let mut expr = expr.ok_or_else(|| "the expression does not parse".to_string())?;
+    bicraft_dax::name_home_table(&mut expr, table);
     let mut eng = Engine::new(ctx);
+    let expr = eng.with_variables(expr);
     let t = eng
         .table_id(table)
         .ok_or_else(|| format!("table '{table}' is not in the model"))?;
-    let n = eng.rows(t).map_err(fail_text)?;
+    let n = eng.rows(t).map_err(Fail::told)?;
     let fc = FCtx::default();
     let env = Env::new();
     let start = Instant::now();
@@ -84,7 +79,7 @@ pub(crate) fn calc_rows(
         };
         let v = eng
             .scalar(&expr, &scope)
-            .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), fail_text(f)))?;
+            .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), f.told()))?;
         out.push(v.to_cell());
     }
     super::super::whole::one_kind(&mut out);

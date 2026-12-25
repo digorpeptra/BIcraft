@@ -71,7 +71,7 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
                 .iter()
                 .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(l))
                 .map(|c| c.name.clone())
-                .ok_or_else(|| format!("table `{}` has no column `{l}` for the row label", t.name))?,
+                .ok_or_else(|| format!("the row label: {}", crate::not_found::column(t, l)))?,
         )),
         Some(None) => Some(None),
         None => None,
@@ -96,7 +96,7 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
                 .columns
                 .iter()
                 .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(k))
-                .ok_or_else(|| format!("table `{}` has no column `{k}`", t.name))?;
+                .ok_or_else(|| crate::not_found::column(t, k))?;
             Some(Some(c.name.clone()))
         }
         Some(None) => Some(None),

@@ -328,9 +328,15 @@ impl Out {
         self.num(&n.to_be_bytes());
     }
 
+    /// The 2-byte count before varying-length data: big-endian whatever the numbers, as Db2 11.5.8 for
+    /// Linux writes it.
+    fn length(&mut self, n: u16) {
+        self.v.extend_from_slice(&n.to_be_bytes());
+    }
+
     /// A varying-length string: a 2-byte byte count, then UTF-8.
     fn vcs(&mut self, t: &str) {
-        self.u16(u16::try_from(t.len()).unwrap_or(0));
+        self.length(u16::try_from(t.len()).unwrap_or(0));
         self.v.extend_from_slice(t.as_bytes());
     }
 }
@@ -369,7 +375,7 @@ pub fn sqldard(little: bool, columns: &[Col]) -> Vec<u8> {
         o.num(&i16::from(c.scale).to_be_bytes());
         o.num(&i64::from(c.length).to_be_bytes());
         o.u16(c.sqltype | u16::from(c.nullable));
-        o.u16(c.ccsid);
+        o.length(c.ccsid);
         // SQLDOPTGRP: unnamed, the name, an empty label and comments, no UDT, no extended group
         o.v.push(0);
         o.num(&0i16.to_be_bytes());
@@ -474,17 +480,17 @@ fn value(o: &mut Out, c: &Col, t: &str) -> Result<(), String> {
         }
         drda::VARBYTE => {
             let b = hex(t)?;
-            o.u16(u16::try_from(b.len()).map_err(|e| e.to_string())?);
+            o.length(u16::try_from(b.len()).map_err(|e| e.to_string())?);
             o.v.extend(b);
         }
         drda::VARGRAPH => {
             let b = text(c, t)?;
-            o.u16(u16::try_from(b.len() / 2).map_err(|e| e.to_string())?);
+            o.length(u16::try_from(b.len() / 2).map_err(|e| e.to_string())?);
             o.v.extend(b);
         }
         _ => {
             let b = text(c, t)?;
-            o.u16(u16::try_from(b.len()).map_err(|e| e.to_string())?);
+            o.length(u16::try_from(b.len()).map_err(|e| e.to_string())?);
             o.v.extend(b);
         }
     }

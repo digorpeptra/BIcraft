@@ -1,3 +1,5 @@
+use bicraft_data::csv::read_csv;
+
 use super::*;
 use crate::tempdir::TempDir;
 use serde_json::{Value, json};
@@ -103,14 +105,235 @@ fn coerce_and_infer() {
     assert_eq!(v, vec![CellValue::Decimal(25_000)]);
 }
 
+/// A computed column's distinct values are converted as its rows are, the first row that does not fit
+/// named.
+#[test]
+fn coded_values_are_coerced_as_their_rows() {
+    let rows = vec![
+        CellValue::Null,
+        CellValue::Int(2),
+        CellValue::Real(1.0),
+        CellValue::Int(2),
+        CellValue::Real(2.0),
+        CellValue::Real(0.5),
+    ];
+    let coded = CodedColumn::from_slice(&rows).unwrap();
+    for t in [DataType::Double, DataType::Decimal, DataType::Unknown] {
+        let want = coerce(rows.clone(), t).unwrap().0;
+        assert_eq!(coerce_coded(&coded, t).unwrap().to_vec(), want, "{t:?}");
+    }
+    for t in [DataType::Int64, DataType::String] {
+        let want = coerce(rows.clone(), t).unwrap_err();
+        assert_eq!(coerce_coded(&coded, t).unwrap_err(), want, "{t:?}");
+    }
+}
+
+/// A save holds the new part and what it reads of the stored one, never the stored backup: over the
+/// memory limit it is refused, and with room it writes what it writes without a limit, rows changed or
+/// not.
+#[test]
+fn a_save_over_the_memory_limit_is_refused() {
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let size = part.data.len();
+    let backup = bicraft_pbix::structural::backup_size(&part.data).unwrap() as usize;
+    let mut model = bicraft_pbix::read_model(&pkg).unwrap();
+    model.description = Some("edited".into());
+    let write = |model: &SemanticModel, limit: Option<usize>| {
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(limit);
+        let ld = Load {
+            pool: Some(pool),
+            ..Load::default()
+        };
+        let out = written_part(part, model, &ld);
+        assert_eq!(pool.stats().used, 0, "every reservation is given back");
+        out.map(|bytes| (bytes, pool.stats().peak))
+    };
+    let read = |b: &[u8]| bicraft_pbix::read_data_model(b).unwrap();
+    let edited = model.clone();
+    // a table with rows of its own
+    let mut added = Table {
+        name: "Added".into(),
+        lineage_tag: Some("0b8f3a3e-1111-4222-8333-444455556666".into()),
+        columns: vec![Column {
+            name: "a".into(),
+            lineage_tag: Some("0b8f3a3e-1111-4222-8333-444455556667".into()),
+            data_type: DataType::Int64,
+            source_column: Some("a".into()),
+            ..Column::default()
+        }],
+        ..Table::default()
+    };
+    added.partitions.push(bicraft_model::Partition {
+        name: "Added".into(),
+        mode: Some("import".into()),
+        source_type: "m".into(),
+        expression: Some("#table(type table [a = Int64.Type], {{1}, {2}})".into()),
+        ..bicraft_model::Partition::default()
+    });
+    model.tables.push(added);
+    for model in [&edited, &model] {
+        // without room for reading, then for the new part
+        for limit in [size + 1, size * 3] {
+            let e = write(model, Some(limit)).unwrap_err();
+            assert!(
+                e.contains("nothing was written") && e.contains("over the memory limit"),
+                "{limit}: {e}"
+            );
+        }
+        let (bytes, peak) = write(model, Some(size * 4)).unwrap();
+        assert!(
+            peak > size * 2 && peak < size + backup,
+            "{peak}: the backup is not held"
+        );
+        assert_eq!(read(&bytes), read(&write(model, None).unwrap().0));
+        assert_eq!(read(&bytes).description.as_deref(), Some("edited"));
+        assert_eq!(read(&bytes).tables.len(), model.tables.len());
+    }
+}
+
+/// A relationship added to stored tables has the column whose keys lie far apart written again, for its
+/// dictionary (G652): its rows are held then, and count.
+#[test]
+fn rows_written_again_for_a_relationship_are_counted() {
+    let rows = 200_000usize;
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let mut model = bicraft_pbix::read_model(&pkg).unwrap();
+    let table = |name: &str, columns: &[&str], m: String| Table {
+        name: name.into(),
+        columns: columns
+            .iter()
+            .map(|c| Column {
+                name: (*c).into(),
+                data_type: DataType::Int64,
+                source_column: Some((*c).into()),
+                ..Column::default()
+            })
+            .collect(),
+        partitions: vec![bicraft_model::Partition {
+            name: name.into(),
+            mode: Some("import".into()),
+            source_type: "m".into(),
+            expression: Some(m),
+            ..bicraft_model::Partition::default()
+        }],
+        ..Table::default()
+    };
+    let key = "each Number.Mod(_, 50000) * 2003";
+    model.tables.push(table(
+        "Far",
+        &["Key", "Other"],
+        format!(
+            "let n = List.Numbers(0, {rows}) in Table.FromColumns({{List.Transform(n, {key}), \
+             List.Transform(n, each Number.Mod(_ * 7919, 50000))}}, type table [Key = Int64.Type, Other = Int64.Type])"
+        ),
+    ));
+    model.tables.push(table(
+        "Near",
+        &["Key"],
+        format!(
+            "let n = List.Numbers(0, 50000) in Table.FromColumns({{List.Transform(n, {key})}}, \
+             type table [Key = Int64.Type])"
+        ),
+    ));
+    let write = |part: &bicraft_opc::Part, model: &SemanticModel, limit: Option<usize>| {
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(limit);
+        let ld = Load {
+            pool: Some(pool),
+            ..Load::default()
+        };
+        let out = written_part(part, model, &ld);
+        assert_eq!(pool.stats().used, 0, "every reservation is given back");
+        out.map(|bytes| (bytes, pool.stats().peak))
+    };
+    let mut stored = part.clone();
+    stored.data = write(part, &model, None).unwrap().0;
+    let mut model = bicraft_pbix::read_data_model(&stored.data).unwrap();
+    model.description = Some("edited".into());
+    let room = Some(1 << 30);
+    let (_, edited) = write(&stored, &model, room).unwrap();
+    model.relationships.push(bicraft_model::Relationship {
+        name: "0b8f3a3e-1111-4222-8333-444455556668".into(),
+        from_table: "Far".into(),
+        from_column: "Key".into(),
+        to_table: "Near".into(),
+        to_column: "Key".into(),
+        is_active: true,
+        ..bicraft_model::Relationship::default()
+    });
+    let (bytes, related) = write(&stored, &model, room).unwrap();
+    assert_eq!(
+        bicraft_pbix::read_data_model(&bytes).unwrap().relationships.len(),
+        model.relationships.len()
+    );
+    // (more than the codes of both columns would take: the files, and the work of encoding them)
+    assert!(related > edited + rows * 8, "{related} beside {edited}");
+    let e = write(&stored, &model, Some(edited + rows * 4)).unwrap_err();
+    assert!(
+        e.contains("over the memory limit") && e.contains("nothing was written"),
+        "{e}"
+    );
+}
+
+/// G438: a new measure over a large file is saved without its backup: under a limit that does not hold
+/// it, and the file reads back with its rows. So is a calculated column.
+#[test]
+fn a_measure_is_saved_without_holding_the_backup() {
+    let mut s = session_with_model();
+    let m = "let N = List.Random(150000, 7) in Table.FromColumns({N}, type table [A = number])";
+    s.execute("table.import", &json!({"name": "T", "m": m})).unwrap();
+    // long texts that compress well: most of the backup, little of the part
+    let texts = "let N = List.Numbers(1, 120000), T = List.Transform(N, each Text.Repeat(\"BIcraft \", 60) & Text.From(_)) in Table.FromColumns({T}, type table [B = text])";
+    s.execute("table.import", &json!({"name": "U", "m": texts}))
+        .unwrap();
+    let dir = temp("metadata-alone");
+    let path = dir.join("Large.pbix");
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut s = open(&path);
+    let sum = json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(T), \"a\", SUM(T[A]), \"b\", MAX(U[B]))"});
+    let rows = run(&mut s, "dax.evaluate", sum.clone())["results"][0]["rows"].clone();
+    let pkg = Package::open(&path).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let bytes = part.bytes().unwrap();
+    let backup = bicraft_pbix::structural::backup_size(&bytes).unwrap() as usize;
+    assert!(part.len() >= crate::preview::ranged_from() as u64);
+    assert!(bytes.len() * 4 < backup, "{} of {backup}", bytes.len());
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    pool.set_limit(Some(backup));
+    s.preview.set_memory_pool(pool);
+    let edits = [
+        (
+            "measure.add",
+            json!({"table": "T", "name": "Total", "expression": "SUM(T[A])"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "C", "data_type": "int64", "expression": "1"}),
+        ),
+    ];
+    for (id, edit) in edits {
+        run(&mut s, id, edit);
+        run(&mut s, "file.save", json!({"backup": false}));
+        let mut back = open(&path);
+        assert_eq!(back.model, s.model, "{id}");
+        assert!(back.model.as_ref().unwrap().measure("Total").is_some());
+        assert_eq!(
+            run(&mut back, "dax.evaluate", sum.clone())["results"][0]["rows"],
+            rows
+        );
+    }
+}
+
 #[test]
 fn civil_dates() {
     assert_eq!(civil(45_658), (2025, 1, 1));
     assert_eq!(civil(2), (1900, 1, 1));
-    assert_eq!(
-        m_value(&CellValue::DateTime(45_658.5), false).unwrap(),
-        "#datetime(2025, 1, 1, 12, 0, 0)"
-    );
+    let mut m = String::new();
+    push_m_value(&mut m, &CellValue::DateTime(45_658.5), false).unwrap();
+    assert_eq!(m, "#datetime(2025, 1, 1, 12, 0, 0)");
 }
 
 // --- saves into a PBIX ----------------------------------------------------------------------
@@ -242,7 +465,7 @@ fn calculated_objects_are_evaluated_and_saved() {
     let names: Vec<&str> = big
         .columns
         .iter()
-        .filter(|c| !is_row_number(c))
+        .filter(|c| !c.is_row_number())
         .map(|c| c.name.as_str())
         .collect();
     assert_eq!(names, ["K", "Name", "K2"]);
@@ -302,7 +525,7 @@ fn calculated_objects_are_evaluated_and_saved() {
         &mut s3,
         "table.add",
         json!({"name": "Odd", "partition": {"source_type": "calculated",
-               "expression": "ADDCOLUMNS(Dim, \"R\", RAND())"}}),
+               "expression": "ADDCOLUMNS(Dim, \"R\", USERCULTURE())"}}),
     );
     let err = s3.execute("file.save", &json!({})).unwrap_err();
     assert!(err.contains("Odd"), "{err}");
@@ -456,7 +679,7 @@ fn inferred_columns_follow_a_rename_into_a_pbix() {
             .unwrap()
             .columns
             .iter()
-            .filter(|c| !is_row_number(c))
+            .filter(|c| !c.is_row_number())
             .map(|c| c.name.clone())
             .collect()
     };
@@ -715,7 +938,7 @@ fn import_dax_over_model_data() {
     let err = s
         .execute(
             "table.import",
-            &json!({"name": "Odd", "dax": "ADDCOLUMNS(VALUES(Sales[Region]), \"R\", RAND())"}),
+            &json!({"name": "Odd", "dax": "ADDCOLUMNS(VALUES(Sales[Region]), \"R\", USERCULTURE())"}),
         )
         .unwrap_err();
     assert!(err.starts_with("dax: "), "{err}");
@@ -861,7 +1084,7 @@ fn calculated_tables_match_the_engine() {
             }
         };
         let cols = stored_cols(&m, false, coded(cols).unwrap()).unwrap();
-        let t = find_table(&m, "P").unwrap();
+        let t = model_table(&m, "P").unwrap();
         let ours: Vec<String> = t
             .columns
             .iter()
@@ -1107,14 +1330,14 @@ fn packed_chunks_map_onto_the_columns_as_their_cells() {
         Ok(all)
     };
     let by_chunks = |m: &mut SemanticModel, chunks: &[Chunk]| -> Result<Cols, String> {
-        let mut all: Cols = Vec::new();
+        let mut all: GrowingCols = Vec::new();
         let mut rows = 0;
         for c in chunks {
             let (n, cols) = chunk_at(m, "T", c.clone(), rows)?;
             append_values(&mut all, cols)?;
             rows += n;
         }
-        Ok(all)
+        finished(all)
     };
     let chunks = [
         chunk(1, &["1", "2", "2", "", "3"]),
@@ -1167,5 +1390,49 @@ fn stored_text_columns_are_marked_canonical() {
             assert_eq!(got[0].1, want);
             assert_eq!(got[1].1, numbers);
         }
+    }
+}
+
+/// Rows that wait to be numbered together, their values being many, make the columns pushing each row does.
+#[test]
+fn rows_numbered_together_are_those_read() {
+    use bicraft_vertipaq::TextRows;
+    let mut seed = 5u64;
+    let mut next = |n: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 24) % n
+    };
+    let names = ["real", "text"];
+    let mut pushed = [CodedColumn::default(), CodedColumn::default()];
+    let mut all: GrowingCols = Vec::new();
+    let mut waited = false;
+    for _ in 0..4 {
+        let mut texts = TextRows::default();
+        let mut values = Vec::new();
+        for _ in 0..70_000 {
+            let (real, text) = (next(1 << 34) as f64 / 8.0, format!("t{}", next(2_000_000)));
+            assert!(texts.push(&text));
+            values.push(real);
+            pushed[0].push(CellValue::Real(real)).unwrap();
+            pushed[1].push(CellValue::Text(text)).unwrap();
+        }
+        let rows = [
+            Values::Real {
+                values,
+                blank: Vec::new(),
+            },
+            Values::Texts(texts),
+        ];
+        let rows = names.iter().map(|n| n.to_string()).zip(rows).collect();
+        append_values(&mut all, rows).unwrap();
+        waited |= all.iter().all(|(_, c)| c.waiting_bytes() > 0);
+    }
+    assert!(waited, "no row waited");
+    let made = finished(all).unwrap();
+    for ((name, made), (expected, pushed)) in made.iter().zip(names.iter().zip(&pushed)) {
+        assert_eq!(name, expected);
+        assert!(made == pushed && made.codes() == pushed.codes(), "{name}");
     }
 }

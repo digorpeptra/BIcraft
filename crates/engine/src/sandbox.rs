@@ -20,9 +20,13 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use bicraft_env::quota::Quota;
 use serde_json::Value;
 
+use crate::server_limits::TimeLimits;
 use crate::{Command, Session};
 
 /// Environment variable that turns server mode on: the workspace root folder.
@@ -205,6 +209,8 @@ pub enum Refusal {
     Empty,
     TooLong,
     Nul,
+    /// Another control character: a line break in a name reaches logs, lists and terminals.
+    Control,
     /// `\\server\share`, `\\?\…`, `\\.\…`, `//…`.
     UncOrDevice,
     /// `C:…`.
@@ -232,6 +238,7 @@ impl fmt::Display for Refusal {
                 "longer than {MAX_PATH_BYTES} bytes or {MAX_COMPONENTS} components"
             ),
             Self::Nul => write!(f, "contains a NUL byte"),
+            Self::Control => write!(f, "contains a control character"),
             Self::UncOrDevice => write!(f, "a UNC or device path"),
             Self::DriveLetter => write!(f, "a drive letter"),
             Self::Absolute => write!(f, "an absolute path"),
@@ -267,6 +274,10 @@ pub struct ServerConfig {
     max_dax_timeout_ms: Option<u64>,
     /// The most commands a `batch` may hold (`None`: no cap).
     max_batch_steps: Option<usize>,
+    /// How long a call may run (`None`: as long as it takes).
+    time: Option<TimeLimits>,
+    /// The disk the workspace may take (`None`: what there is).
+    quota: Option<Arc<Quota>>,
 }
 
 impl ServerConfig {
@@ -287,6 +298,8 @@ impl ServerConfig {
             allow_network: false,
             max_dax_timeout_ms: None,
             max_batch_steps: None,
+            time: None,
+            quota: None,
         })
     }
 
@@ -303,6 +316,32 @@ impl ServerConfig {
     pub fn max_batch_steps(mut self, n: usize) -> Self {
         self.max_batch_steps = Some(n.max(1));
         self
+    }
+
+    /// Caps the time of a call, a whole `batch` included: `refresh` for one that refreshes the
+    /// model, `command` for any other. Past it the call is stopped and fails; the files stay as
+    /// they were.
+    #[must_use]
+    pub fn max_time(mut self, command: Duration, refresh: Duration) -> Self {
+        self.time = Some(TimeLimits { command, refresh });
+        self
+    }
+
+    /// Caps the disk the workspace takes: a command that would put more there fails before it
+    /// does, but a save of the open file (`bicraft_env::quota`).
+    #[must_use]
+    pub fn with_quota(mut self, quota: Option<Arc<Quota>>) -> Self {
+        self.quota = quota;
+        self
+    }
+
+    pub(crate) fn time_limits(&self) -> Option<TimeLimits> {
+        self.time
+    }
+
+    /// The disk the workspace may take ([`ServerConfig::with_quota`]).
+    pub fn quota(&self) -> Option<&Arc<Quota>> {
+        self.quota.as_ref()
     }
 
     /// The cap on DAX `timeout_ms` ([`ServerConfig::max_dax_timeout_ms`]).
@@ -505,6 +544,31 @@ impl ServerConfig {
         for dir in [&project.semantic_model, &project.report].into_iter().flatten() {
             self.check_tree(dir)?;
         }
+        let Some(limit) = bicraft_mem::watched_limit() else {
+            return Ok(());
+        };
+        let mut weight = Weight::default();
+        let mut stack: Vec<PathBuf> = [&project.semantic_model, &project.report]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d)
+                .map_err(|e| format!("{}: {e}", self.shown(&d)))?
+                .flatten()
+            {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(path);
+                } else if is_project_text(&path) {
+                    weight
+                        .file(&path)
+                        .map_err(|e| format!("{}: {e}", self.shown(&path)))?;
+                    weight.fits(limit)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -526,6 +590,9 @@ fn lexical(raw: &str) -> Result<Vec<&str>, Refusal> {
     }
     if raw.contains('\0') {
         return Err(Refusal::Nul);
+    }
+    if raw.contains(char::is_control) {
+        return Err(Refusal::Control);
     }
     let sep = |c: char| c == '/' || c == '\\';
     let mut chars = raw.chars();
@@ -589,7 +656,7 @@ fn windows_checks(_: &str) -> Result<(), Refusal> {
 }
 
 /// `\\?\C:\x` → `C:\x`, `\\?\UNC\s\x` → `\\s\x` (Windows); unchanged elsewhere.
-fn plain(path: &Path) -> PathBuf {
+pub(crate) fn plain(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(text) = path.to_str() {
         if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -684,6 +751,103 @@ pub(crate) fn csv_file(s: &Session, text: &str) -> Result<Option<PathBuf>, Strin
         // e.g. `time,12:30` on Windows: CSV text, never read as a file
         Err(_) => Ok(None),
     }
+}
+
+/// The caps a package is read under: on a server its parts in memory take a quarter of the memory
+/// limit at most, whatever a small file declares they decompress to (the `DataModel` stays in the
+/// file, and is counted as it is read).
+pub(crate) fn package_limits() -> bicraft_opc::ReadLimits {
+    let all = bicraft_opc::ReadLimits::default();
+    bicraft_opc::ReadLimits {
+        max_total_bytes: bicraft_mem::watched_limit()
+            .and_then(|l| u64::try_from(l / 4).ok())
+            .map_or(all.max_total_bytes, |l| l.min(all.max_total_bytes)),
+        ..all
+    }
+}
+
+/// Whether a file of a project is a text read into the model or the report whole.
+fn is_project_text(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["json", "bim", "pbir", "tmdl"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
+/// What the texts of a model or a report take in memory once read, roughly: an object of three
+/// letters takes hundreds of times its text, a long expression little more than its own.
+#[derive(Debug, Default)]
+struct Weight(u64);
+
+impl Weight {
+    /// Bytes for each character that separates two values.
+    const VALUE: u64 = 128;
+    /// Bytes for each byte of text: the text, decoded, and copied into its place.
+    const TEXT: u64 = 4;
+
+    fn add(&mut self, bytes: &[u8]) {
+        let values = bytes
+            .iter()
+            .filter(|b| matches!(b, b',' | b':' | b'[' | b'{' | b'\n'))
+            .count();
+        let of = |n: usize, each: u64| u64::try_from(n).unwrap_or(u64::MAX).saturating_mul(each);
+        self.0 = self
+            .0
+            .saturating_add(of(values, Self::VALUE))
+            .saturating_add(of(bytes.len(), Self::TEXT));
+    }
+
+    fn file(&mut self, path: &Path) -> std::io::Result<()> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path)?;
+        let mut chunk = vec![0u8; 1 << 16];
+        loop {
+            match file.read(&mut chunk)? {
+                0 => return Ok(()),
+                n => self.add(chunk.get(..n).unwrap_or_default()),
+            }
+        }
+    }
+
+    fn fits(&self, limit: usize) -> Result<(), String> {
+        if self.0 > u64::try_from(limit / 2).unwrap_or(u64::MAX) {
+            return Err(format!(
+                "server mode: the model and the report would take more than half of this server's memory \
+                 limit of {} once read (bicraft-cli serve --memory-limit)",
+                bicraft_mem::size_text(limit)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// On a server, refuses a `model.bim` whose text would not fit once read.
+pub(crate) fn check_bim(path: &Path) -> Result<(), String> {
+    let Some(limit) = bicraft_mem::watched_limit() else {
+        return Ok(());
+    };
+    let mut weight = Weight::default();
+    weight
+        .file(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    weight.fits(limit)
+}
+
+/// On a server, refuses a package whose texts in memory would not fit once read.
+pub(crate) fn check_package(package: &bicraft_opc::Package) -> Result<(), String> {
+    let Some(limit) = bicraft_mem::watched_limit() else {
+        return Ok(());
+    };
+    let mut weight = Weight::default();
+    for part in &package.parts {
+        let known = part.name.eq_ignore_ascii_case("Report/Layout")
+            || part.name.eq_ignore_ascii_case(bicraft_pbix::DATA_MODEL_SCHEMA);
+        if known || is_project_text(Path::new(&part.name)) {
+            weight.add(&part.data);
+        }
+    }
+    weight.fits(limit)
 }
 
 /// Refuses a network connection in server mode unless the server allows it.

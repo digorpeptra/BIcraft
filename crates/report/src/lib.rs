@@ -14,6 +14,8 @@
     clippy::unreachable
 )]
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 pub mod groups;
@@ -228,7 +230,26 @@ impl Default for FieldRef {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedDocument {
     pub name: String,
-    pub document: serde_json::Value,
+    /// Shared: a copy of the report (each snapshot of a reader's state, each undo step) copies no
+    /// bookmark. `Arc::make_mut` edits it.
+    #[serde(with = "shared_document")]
+    pub document: Arc<serde_json::Value>,
+}
+
+/// A shared document as the document itself.
+mod shared_document {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(document: &Arc<Value>, s: S) -> Result<S::Ok, S::Error> {
+        Value::serialize(document, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Value>, D::Error> {
+        Value::deserialize(d).map(Arc::new)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

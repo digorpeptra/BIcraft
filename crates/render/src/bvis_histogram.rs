@@ -9,7 +9,7 @@ use super::{
 use crate::look::mix;
 use crate::spec::{Prim, domain, dressed, fmt_auto, local_num, unit_text};
 
-/// Most bins drawn.
+/// Most bins drawn: a smaller size asked for is widened to it.
 pub const MAX_BINS: usize = 200;
 /// Points of the density curve.
 const CURVE_POINTS: usize = 64;
@@ -130,8 +130,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let vals = rows_values(d);
     let weighted: Vec<(f64, f64)> = vals.iter().map(|(v, f, _)| (*v, *f)).collect();
     let Some(mut b) = bins(&weighted, count, size) else {
+        u.cuts.nothing(false);
         return;
     };
+    if size > 0.0 && b.size > size {
+        u.cuts.add("Bins widened: at most {0}", MAX_BINS);
+    }
     let mut rows = members(&vals, &b);
     let total: f64 = b.counts.iter().sum();
     if cumulative {

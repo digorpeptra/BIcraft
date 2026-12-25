@@ -8,9 +8,9 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import { Unit, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf } from "./runtime/style";
-import { colorsOf, layout, legendBelow } from "./dumbbell";
+import { colorsOf, layout, legendAt, legendTitleText } from "./dumbbell";
 import { BVisual, Def, axisCard, plotCard, rowTooltip, titlePane } from "./host";
-import { card, color, colorRule, dropdown, group, toggle } from "./runtime/formatting";
+import { card, color, colorRule, dropdown, group, textInput, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
 
 const DEF: Def = {
@@ -55,7 +55,16 @@ const DEF: Def = {
             axisCard(o, locale),
             plotCard(o, locale),
             card("legend", word(locale, "Legend"), [
-                group("legend_group", word(locale, "Legend"), [dropdown("legend", "position", word(locale, "Position"), legendBelow(o) ? "Bottom" : "Top", [{ value: "Top", displayName: word(locale, "Top") }, { value: "Bottom", displayName: word(locale, "Bottom") }])]),
+                group("legend_group", word(locale, "Legend"), [
+                    dropdown("legend", "position", word(locale, "Position"), legendAt(o), [
+                        { value: "Top", displayName: word(locale, "Top") },
+                        { value: "Bottom", displayName: word(locale, "Bottom") },
+                        { value: "Left", displayName: word(locale, "Left") },
+                        { value: "Right", displayName: word(locale, "Right") },
+                    ]),
+                    toggle("legend", "showTitle", word(locale, "Title"), optFlag(o, "legend", "showTitle", false)),
+                    textInput("legend", "titleText", word(locale, "Title text"), legendTitleText(o)),
+                ]),
             ]),
         ];
     },

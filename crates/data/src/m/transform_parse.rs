@@ -4,7 +4,8 @@
 //! Choose columns, Replace values, Group by, Merge queries, Append queries, Pivot column, Split
 //! column, Custom column, Keep and Remove rows, Replace errors, Index column, Merge columns,
 //! Conditional column, the column operations that take a value, and those that take none added
-//! as a new column: Year, Is even…).
+//! as a new column: Year, Is even…, Invoke custom function). Standard over several columns reads back
+//! as the Custom column it is, its formula open to change.
 //!
 //! The step's text is parsed, never evaluated. A step whose M does not have one of these shapes
 //! (typed in, or edited in the formula bar) has no settings: it is edited as M.
@@ -12,6 +13,7 @@
 use serde_json::{Value as Json, json};
 
 use super::ast::{BinOp, Expr, ListItem, UnOp};
+use super::catalog::{LibraryName, library_name};
 use super::lexer::{Tok, tokenize};
 use super::parser::parse;
 use super::transform::ColumnType;
@@ -126,14 +128,14 @@ fn call(e: &Expr) -> Option<(&str, &[Expr])> {
     }
 }
 
-fn ident(e: &Expr) -> Option<&str> {
+pub(super) fn ident(e: &Expr) -> Option<&str> {
     match e {
         Expr::Ident(n) => Some(n),
         _ => None,
     }
 }
 
-fn text(e: &Expr) -> Option<String> {
+pub(super) fn text(e: &Expr) -> Option<String> {
     match e {
         Expr::Const(Value::Text(t)) => Some(t.to_string()),
         _ => None,
@@ -458,6 +460,14 @@ fn split(rest: &[Expr]) -> Option<Json> {
         return None;
     };
     let (f, args) = call(splitter)?;
+    if f == "Splitter.SplitTextByRepeatedLengths" {
+        // from the end of the text (a second argument): no form asks it
+        let [length] = args else { return None };
+        return Some(
+            json!({"kind": "split_length", "column": text(column)?, "length": count(length)?,
+            "parts": list(names)?.len()}),
+        );
+    }
     if f != "Splitter.SplitTextByDelimiter" {
         return None;
     }
@@ -488,6 +498,9 @@ fn add_column(rest: &[Expr], step: &str, limits: &Limits) -> Option<Json> {
     if let Some(v) = merged_texts(&name, body) {
         return Some(v);
     }
+    if let Some(v) = invoked(&name, body).filter(|_| rest.len() == 2) {
+        return Some(v);
+    }
     if rest.len() == 3
         && let Some((op, column, mut v)) = column_op(body)
     {
@@ -505,6 +518,23 @@ fn add_column(rest: &[Expr], step: &str, limits: &Limits) -> Option<Json> {
         return Some(json!({"kind": "column_op", "op": op, "columns": [column], "add": true, "name": name}));
     }
     custom_column(&name, &args)
+}
+
+/// Invoke custom function: `F([Column], 5)`, `F` a query (not a function of the library), each
+/// argument a column or a literal.
+fn invoked(name: &str, body: &Expr) -> Option<Json> {
+    let (f, args) = call(body)?;
+    if library_name(f) != LibraryName::Unknown {
+        return None;
+    }
+    let arguments: Vec<Json> = args
+        .iter()
+        .map(|a| match field(a) {
+            Some(c) => Some(json!({"column": c})),
+            None => literal(a).map(|v| json!({"value": v})),
+        })
+        .collect::<Option<_>>()?;
+    Some(json!({"kind": "invoke_function", "function": f, "arguments": arguments, "name": name}))
 }
 
 /// A column operation that takes no value, added as a new column as BIcraft writes it:

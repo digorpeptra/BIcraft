@@ -75,6 +75,8 @@ pub struct Form {
     pub prefill: Value,
     /// Names fetched for its pickers ([`Lookup`]).
     pub lookups: Vec<Lookup>,
+    /// What the map of the Add a map type form can be matched by.
+    pub map_keys: crate::map_keys::MapKeys,
     serial: u64,
 }
 
@@ -112,9 +114,9 @@ pub const FREE_KEYS: [&str; 2] = ["view.interact", "visual.format"];
 /// Forms opened so far (their egui ids).
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
-/// A parameter's label (`form_labels.rs`).
-pub fn field_label(name: &str, l: Lang) -> String {
-    crate::form_labels::label(name, l)
+/// The label of parameter `name` of command `id` (`form_labels.rs`).
+pub fn field_label(id: &str, name: &str, l: Lang) -> String {
+    crate::form_labels::label(id, name, l)
 }
 
 /// Opens the form of command `cmd_id`, its fields filled from `prefill` (an object of parameter
@@ -130,8 +132,21 @@ pub fn open(app: &mut App, cmd_id: &str, prefill: Value) {
         ));
         return;
     };
+    let mut filled = prefill.clone();
+    // the report follows a rename made in the app, as one typed in the formula bar; the box can be
+    // cleared
+    let report = app
+        .loaded
+        .as_ref()
+        .is_some_and(|l| l.snap.get("report").is_some_and(Value::is_object));
+    if report
+        && spec.form.iter().any(|f| f.name == "update_report")
+        && let Some(o) = filled.as_object_mut()
+    {
+        o.entry("update_report").or_insert(Value::Bool(true));
+    }
     let empty = Map::new();
-    let pre = prefill.as_object().unwrap_or(&empty);
+    let pre = filled.as_object().unwrap_or(&empty);
     let inputs = spec
         .form
         .iter()
@@ -173,8 +188,9 @@ pub fn open(app: &mut App, cmd_id: &str, prefill: Value) {
         result: None,
         view: None,
         help: false,
-        prefill: prefill.clone(),
+        prefill,
         lookups: Vec::new(),
+        map_keys: crate::map_keys::MapKeys::default(),
         serial: SERIAL.fetch_add(1, Ordering::Relaxed),
     });
     if spec.form.iter().any(|f| f.kind == Kind::Name(Obj::Profile)) {
@@ -394,10 +410,24 @@ pub fn params(form: &Form, lang: Lang) -> Result<Value, Vec<(usize, String)>> {
 /// Runs the open form's command when its values are valid (else every problem is shown).
 pub fn run(app: &mut App) {
     let l = app.lang;
+    let Some(f) = &app.form else { return };
+    // a typed name loses the spaces around it, but not one a file gave an object
+    let spaced: Vec<(&str, String)> = f
+        .inputs
+        .iter()
+        .filter(|i| matches!(i.field.kind, Kind::Name(_)) && i.text.trim() != i.text)
+        .filter(|i| options(app, f, i.field).iter().any(|(name, _)| *name == i.text))
+        .map(|i| (i.field.name, i.text.clone()))
+        .collect();
     let Some(f) = &mut app.form else { return };
     let id = f.id;
     let p = match params(f, l) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            for (name, text) in spaced {
+                p[name] = json!(text);
+            }
+            p
+        }
         Err(_) => {
             f.tried = true;
             return;
@@ -698,7 +728,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let (esc, ctrl_enter) = ctx.input(|i| {
         (
             i.key_pressed(Key::Escape),
-            i.modifiers.command && i.key_pressed(Key::Enter),
+            crate::keyboard::chord(i, Key::Enter, |m| m.command),
         )
     });
     if esc {
@@ -731,14 +761,25 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if let Some(what) = tip.or((spec.label != spec.button).then_some(spec.label)) {
                     ui.label(RichText::new(what).color(t.text));
                 }
+                if let Some(note) = spec.undo_note(l) {
+                    ui.label(RichText::new(note).small().color(t.text_dim));
+                }
                 ui.add_space(6.0);
                 if let Err(why) = &state {
                     unavailable(ui, why, &t, l);
                 } else {
                     egui::ScrollArea::vertical()
-                        .max_height(380.0)
+                        // in a low window the body scrolls, not a list in it
+                        .max_height(if ctx.content_rect().height() < 600.0 {
+                            f32::INFINITY
+                        } else {
+                            380.0
+                        })
                         .auto_shrink([false, true])
-                        .show(ui, |ui| fields(app, ui, &mut form, &errs, &t, &mut acts));
+                        .show(ui, |ui| {
+                            fields(app, ui, &mut form, &errs, &t, &mut acts);
+                            widgets::page_keys(ui);
+                        });
                     if !spec.params.is_empty() {
                         form.help =
                             widgets::section(ui, l.t("Parameters help", "Aide des paramètres"), form.help);
@@ -783,6 +824,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         });
     app.form = Some(form);
+    crate::map_keys::follow(app, ctx);
     for a in acts {
         match a {
             Act::Run => run(app),
@@ -900,7 +942,11 @@ fn fields(
                 String::new()
             }
         } else {
-            format!("{}{}", field_label(f.name, l), if f.required { " *" } else { "" })
+            format!(
+                "{}{}",
+                field_label(id, f.name, l),
+                if f.required { " *" } else { "" }
+            )
         };
         let salt = (serial, k);
         ui.horizontal_top(|ui| {
@@ -932,6 +978,9 @@ fn fields(
             };
             ui.vertical(|ui| {
                 widget(app, ui, input, &opts, id, salt, lab_id, acts);
+                if f.name == "key" {
+                    crate::map_keys::show(ui, &form.map_keys, &mut input.text, t, l);
+                }
                 if let Some(p) = &pending {
                     ui.label(RichText::new(p).small().color(t.text_dim));
                 }
@@ -996,7 +1045,7 @@ fn widget(
             let mut b = input.flag.or(default).unwrap_or(false);
             ui.horizontal(|ui| {
                 let r = ui.add(
-                    egui::Checkbox::new(&mut b, field_label(f.name, l))
+                    egui::Checkbox::new(&mut b, field_label(id, f.name, l))
                         .indeterminate(unset && default.is_none()),
                 );
                 if r.changed() {
@@ -1024,6 +1073,7 @@ fn widget(
         Kind::Enum(values) => {
             let default = match default_of(f) {
                 Some(Value::String(d)) => crate::tr!(l, "(default) {d}", "(par défaut) {d}", d),
+                _ if f.required => l.t("(choose)", "(choisir)").to_string(),
                 _ => l.t("(default)", "(par défaut)").to_string(),
             };
             let shown = if input.text.is_empty() {
@@ -1108,7 +1158,7 @@ fn widget(
             }
         }
         Kind::Color => {
-            let name = field_label(f.name, l);
+            let name = field_label(id, f.name, l);
             let key = format!("{}#{}", salt.0, salt.1);
             ui.horizontal(|ui| {
                 let drafts = &mut input.drafts;
@@ -1130,6 +1180,7 @@ fn widget(
             };
             ui.add(
                 crate::text_box::TextEdit::singleline(&mut input.text)
+                    .password(f.name == "password")
                     .desired_width(w)
                     .hint_text(hint),
             )
@@ -1150,7 +1201,7 @@ fn widget(
                         l,
                         "Pick… {field}",
                         "Choisir… {field}",
-                        field = field_label(f.name, l)
+                        field = field_label(id, f.name, l)
                     ));
             }
             if matches!(f.kind, Kind::Path) {

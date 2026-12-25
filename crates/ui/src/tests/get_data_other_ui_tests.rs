@@ -295,6 +295,31 @@ fn the_pdf_entry_lists_pages_and_tables_and_loads_one() {
     until(&mut h, "the table is in the model", |a| has_table(a, "Table001"));
 }
 
+/// A ZIP archive (G714): the file entry lists the files in it through `source.navigate {kind: zip}`, and
+/// one of them loads.
+#[test]
+fn the_archive_entry_lists_its_files_and_loads_one() {
+    let dir = crate::tempdir::TempDir::new("ui-get-data-zip");
+    let mut zip = bicraft_opc::Package::default();
+    zip.put("sales.csv", b"Day,Amount\n2024-01-05,3\n".to_vec(), false);
+    zip.put("photo.jpg", vec![0; 9], false);
+    let path = dir.join("shop.zip");
+    std::fs::write(&path, zip.to_bytes().unwrap()).unwrap();
+    let file = path.display().to_string();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "ZIP archive");
+    type_into(&mut h, "File path", &file);
+    click(&mut h, "Connect");
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p, json!({"path": file, "kind": "zip"}));
+    until(&mut h, "the files", |a| listed(a, 2));
+    h.get_by_label("Load sales").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "sales"));
+}
+
 /// The new entries' names and fields in French.
 #[test]
 fn the_odbc_nav_script_and_pdf_entries_speak_french() {

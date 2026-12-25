@@ -9,7 +9,7 @@
 //!   ([`QuerySnapshot`]), like Desktop: new queries at the end, removed ones dropped, a rename in
 //!   place.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use bicraft_data::Limits;
 use bicraft_data::m::{Analysis, FormatOptions, LibraryName, MAX_INDENT_WIDTH, analyze_all, library_name};
@@ -22,18 +22,22 @@ use crate::params::{allow, opt_bool, opt_str, str_param};
 /// The model annotation listing the queries.
 pub(crate) const QUERY_ORDER: &str = "PBI_QueryOrder";
 
+/// Most queries named for referring to one another in a circle.
+const MAX_CYCLES: usize = 100;
+
 /// Whether a partition (TMSL `source.type`) or expression (`kind`) holds M.
 pub(crate) fn is_m(source_type: &str) -> bool {
     source_type.eq_ignore_ascii_case("m")
 }
 
-/// The model's query names in Desktop's sense, in model order: tables with an M partition,
+/// The model's query names in Desktop's sense, in model order: tables with an M partition (or the
+/// ranges of a refresh policy, which hold the query),
 /// then the M shared expressions (parameters included); with their lineage tags.
 fn queries(m: &SemanticModel) -> Vec<(String, Option<String>)> {
     let tables = m
         .tables
         .iter()
-        .filter(|t| t.partitions.iter().any(|p| is_m(&p.source_type)))
+        .filter(|t| t.partitions.iter().any(|p| is_m(&p.source_type)) || crate::refresh_ranges::ranged(t))
         .map(|t| (t.name.clone(), t.lineage_tag.clone()));
     let expressions = m
         .expressions
@@ -53,8 +57,8 @@ pub(crate) fn query_names(m: &SemanticModel) -> HashSet<String> {
 // Diagnostics
 // ---------------------------------------------------------------------------------------------
 
-/// Diagnostics of one analyzed M expression: the syntax error, undefined names (errors) and
-/// unknown library functions (warnings). `known` are the other queries and parameters.
+/// Diagnostics of one analyzed M expression: the syntax error, undefined names (errors), unknown
+/// library functions and library functions given a wrong number of arguments (warnings). `known` are the other queries and parameters.
 pub(crate) fn diagnostics(a: &Analysis, known: &HashSet<String>) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(e) = &a.syntax {
@@ -110,6 +114,95 @@ pub(crate) fn diagnostics(a: &Analysis, known: &HashSet<String>) -> Vec<Value> {
             d["span"] = json!({"start": start, "end": end});
         }
         out.push(d);
+    }
+    out.extend(argument_counts(a, known));
+    out
+}
+
+/// Library functions given fewer or more arguments than they take: a warning, as the call fails only
+/// when a step that is used evaluates it.
+fn argument_counts(a: &Analysis, known: &HashSet<String>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for c in &a.calls {
+        let r = &c.function;
+        let Some(f) = bicraft_mlang::function(&r.name).filter(|_| !known.contains(&r.name)) else {
+            continue;
+        };
+        let (least, most) = (f.required(), f.params.len());
+        if (least..=most).contains(&c.arguments) {
+            continue;
+        }
+        let takes = if least == most {
+            most.to_string()
+        } else {
+            format!("{least} to {most}")
+        };
+        let mut d = json!({"severity": "warning", "code": "m-argument-count", "name": r.name, "message": format!(
+            "`{}` takes {takes} argument{}, not {}: the step fails",
+            r.name, if most == 1 { "" } else { "s" }, c.arguments
+        )});
+        if let (Some(line), Some(column)) = (r.line, r.column) {
+            d["line"] = json!(line);
+            d["column"] = json!(column);
+        }
+        if let Some((start, end)) = r.span {
+            d["span"] = json!({"start": start, "end": end});
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// The queries that refer to one another in a circle, each with the circle from itself on.
+fn query_cycles(edges: &BTreeMap<&str, BTreeSet<&str>>) -> HashMap<String, Vec<String>> {
+    // what refers to nothing that is left is in no circle, and neither is what refers only to it
+    let mut left: BTreeSet<&str> = edges.keys().copied().collect();
+    loop {
+        let ends: Vec<&str> = left
+            .iter()
+            .copied()
+            .filter(|n| edges.get(n).is_none_or(|to| to.is_disjoint(&left)))
+            .collect();
+        if ends.is_empty() {
+            break;
+        }
+        for n in ends {
+            left.remove(n);
+        }
+    }
+    let mut out = HashMap::new();
+    for start in left.iter().copied() {
+        // the shortest way back to `start`
+        let mut before: HashMap<&str, &str> = HashMap::new();
+        let mut todo = VecDeque::from([start]);
+        while let Some(n) = todo.pop_front() {
+            if before.contains_key(start) {
+                break;
+            }
+            for to in edges.get(n).into_iter().flatten().filter(|t| left.contains(*t)) {
+                if !before.contains_key(to) {
+                    before.insert(to, n);
+                    todo.push_back(to);
+                }
+            }
+        }
+        if !before.contains_key(start) {
+            continue;
+        }
+        let mut path = vec![start.to_string()];
+        let mut at = start;
+        while let Some(from) = before.get(at) {
+            path.push((*from).to_string());
+            at = from;
+            if at == start {
+                break;
+            }
+        }
+        path.reverse();
+        out.insert(start.to_string(), path);
+        if out.len() >= MAX_CYCLES {
+            break;
+        }
     }
     out
 }
@@ -296,7 +389,7 @@ struct MObject<'m> {
     kind: &'static str,
     table: Option<&'m str>,
     name: &'m str,
-    expression: &'m str,
+    expression: std::borrow::Cow<'m, str>,
 }
 
 /// The M part of `model.validate`: `(checked, invalid, objects with diagnostics)`.
@@ -309,9 +402,17 @@ pub(crate) fn model_m_validation(m: &SemanticModel) -> (usize, usize, Vec<Value>
                     kind: "partition",
                     table: Some(&t.name),
                     name: &p.name,
-                    expression: e,
+                    expression: e.into(),
                 });
             }
+        }
+        for (what, text) in crate::refresh_policy::own_texts(t) {
+            objects.push(MObject {
+                kind: "refresh_policy",
+                table: Some(&t.name),
+                name: what,
+                expression: text.into(),
+            });
         }
     }
     for e in &m.expressions {
@@ -320,7 +421,7 @@ pub(crate) fn model_m_validation(m: &SemanticModel) -> (usize, usize, Vec<Value>
                 kind: "expression",
                 table: None,
                 name: &e.name,
-                expression: &e.expression,
+                expression: e.expression.as_str().into(),
             });
         }
     }
@@ -332,10 +433,34 @@ pub(crate) fn model_m_validation(m: &SemanticModel) -> (usize, usize, Vec<Value>
         objects.iter().map(|o| o.expression.to_string()).collect(),
         &Limits::default(),
     );
+    // a query is its table's, or a shared expression
+    let query = |o: &MObject<'_>| match o.kind {
+        "refresh_policy" => None,
+        _ => Some(o.table.unwrap_or(o.name).to_string()),
+    };
+    let names: Vec<Option<String>> = objects.iter().map(query).collect();
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (n, a) in names.iter().zip(&analyses) {
+        if let Some(n) = n {
+            let to = a.references.iter().map(|r| r.name.as_str());
+            edges
+                .entry(n)
+                .or_default()
+                .extend(to.filter(|t| known.contains(*t)));
+        }
+    }
+    let cycles = query_cycles(&edges);
     let mut invalid = 0;
     let mut out = Vec::new();
-    for (o, a) in objects.iter().zip(&analyses) {
-        let diags = diagnostics(a, &known);
+    for ((o, a), n) in objects.iter().zip(&analyses).zip(&names) {
+        let mut diags = diagnostics(a, &known);
+        if let Some(path) = n.as_ref().and_then(|n| cycles.get(n)) {
+            diags.push(
+                json!({"severity": "error", "code": "m-cyclic-reference", "message": format!(
+                    "the query reads itself: {}", path.join(" → ")
+                )}),
+            );
+        }
         if diags.is_empty() {
             continue;
         }

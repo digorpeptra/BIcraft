@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult><Buckets><Bucket><CreationDate>2026-12-13T08:00:00+00:00</CreationDate><Name>sales</Name><BucketRegion>eu-west-1</BucketRegion></Bucket><Bucket><Name>logs</Name></Bucket></Buckets><Owner><ID>owner</ID></Owner><ContinuationToken>2</ContinuationToken></ListAllMyBucketsResult>

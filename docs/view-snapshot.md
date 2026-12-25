@@ -31,9 +31,10 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   "dirty": { "model": true, "report": false, "queries": false },
   "dax_queries": { "generation": 3, "tabs": [ { "name": "Query 1", "text": "EVALUATE …" } ], "default_tab": "Query 1" | null,
                    "saved_in": "project|session" },
-  "last_command": { "id": "visual.add", "ok": true, "error": null, "at_ms": 1760363000000 },
+  "last_command": { "id": "visual.add", "ok": true, "error": null, "at_ms": 1760363000000 },  // "dry": true after a preview or a check
   "model": null | {
     "name": "Sales", "culture": "fr-FR", "ignore_privacy_levels": false,
+    "currency_format": "#,##0.00\" €\";-#,##0.00\" €\"",  // what the format string `Currency` stands for in the culture
     "tables": [ {
       "name": "Ventes", "hidden": false, "calculated": false, "description": null,
       "columns":  [ { "name": "Montant", "data_type": "double", "format_string": "#,0.00" | null, "calculated": false, "hidden": false,
@@ -136,6 +137,10 @@ as the visual's rows spell them (2026-12-23), whatever the filter or the selecto
 written `Nord` where the model's language takes them for one value. The web page finds them by equality.
 A value no row holds is as the file has it.
 
+`data.wholes` (2026-12-24) is on a table or a matrix with whole numbers of 16 digits or more, which a browser
+reads as doubles: `[row, column, "digits"]` each, `null` for the row of `data.totals`; an entry of
+`data.subtotals` has its own `wholes`. The page writes the digits from there.
+
 - `theme` is the report's resolved theme (custom theme over the base theme); `null` means "use the
   default Power BI theme". The sentiment and divergent colours appear only when a theme sets
   them; `text_classes` (`label`, `title`, `callout`, `header`, merged base then custom) and
@@ -186,7 +191,8 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   allows); since 2026-12-01 it reads tables of any size the storage engine reads, a block of rows
   at a time, and makes at most 2 M groups a visual. A visual of columns
   only (a slicer, a list of categories) keeps the fast path first: it lists the combinations the
-  rows hold (no blank row of a dimension, no cross of tables). Real-number sums may differ from
+  rows hold (no blank row of a dimension, no cross of tables); a slicer over one table then gets the
+  blank item of the related rows that match none of its own, as `VALUES` lists it (2026-12-24, G572). Real-number sums may differ from
   the fast path's in their last digits (the storage engine adds rows in parallel, with
   compensated sums); every other value is the same (`preview_grid_tests.rs` compares both orders
   on a varied report, on literal and on stored data).
@@ -231,7 +237,7 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   `tests/table_functions/` holds a synthetic model and the results
   the Analysis Services engine of Desktop 2.158 gave for 119 expressions (rows, column names and
   types; 64 of them `NAMEOF`, which the evaluator spells as the engine does); `table_functions_match_the_engine` compares BIcraft with them. Work is capped per visual (20 000 candidate rows, 4·10⁸ row visits,
-  5 s, nesting depth); beyond that, and for any other function, hierarchy fields and AI/script
+  5 s (`BICRAFT_VISUAL_SECONDS` sets another number, 1 to 3600, for a process), nesting depth); beyond that, and for any other function, hierarchy fields and AI/script
   visuals → `unsupported` + `reason` naming what is missing. The work caps choose the path (the
   row-by-row evaluator, the unfiltered data below); the 5 s cap depends on the machine's load,
   so a visual stopped by it is `unsupported` with that reason ("the measures take longer than the
@@ -248,7 +254,10 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
 - Order: `query.sortDefinition` when its field is bound; else by the grouping columns
   ascending (Desktop 2.158 queries a bar, column, pie, funnel, waterfall chart or treemap without
   a sort definition in category order). A grouping column with a model `sortByColumn` sorts by that column's
-  value (as Desktop does: months by month number). `rows` holds at most `SnapshotLimits::data_rows_per_visual` (1000) rows;
+  value (as Desktop does: months by month number). Sorted by a value, a chart's categories and a
+  matrix's members follow their value whole, evaluated without the legend, the small multiples, the matrix
+  columns or the deeper levels that cut them in pieces (2026-12-24, G572). `rows` holds at most `SnapshotLimits::data_rows_per_visual` (1000) rows,
+  or for BIcraft's own visuals as many as Power BI gives them (30,000, `BuiltinVisual::rows`);
   `total_rows` is the full count. A table, a multi-row card or a one-field slicer with more groups
   than the evaluators hold gives its first rows (2026-12-22, G238,
   [storage-engine.md](storage-engine.md#first-rows-of-a-large-table-2026-12-22-g238)); when its rows
@@ -448,7 +457,8 @@ per row. `r` indexes `rows`, `c` `columns`.
   `column_subtotals` (booleans), `row_subtotals_position` (`top` / `bottom`) and
   `row_subtotals_label` / `column_subtotals_label`; `format.kpi` a KPI's `display_units`,
   `precision` and `font_size` (`indicator` object). `data.formatting_ignored_reason`: conditional formatting reading a measure that
-  could not be evaluated was left out (the renderer reports `preview`).
+  could not be evaluated was left out (the renderer reports `preview`). `data.blank_item_reason`: why a slicer over DirectQuery tables could not
+  tell whether it has a blank item.
 - `data.formats` (2026-12-23, G345; absent without one): the formats of the values whose measure has a
   dynamic format string, or to which a calculation item with a format string expression applies, each
   evaluated in the filter context of its own cell: `{texts: ["#,0, \"k€\"", …], columns: [{c, rows:
@@ -557,14 +567,17 @@ rows, subtotals and totals take none); card value color; per-series, per-value a
 data colors in bar/column/line/area/combo/pie charts; reference lines on the value axis
 (statistics of a series from every row, `data.lines`); trend lines (`kind: "trend"`: the least-squares line
 of each series over every category, clipped to the value axis; on scatter charts, of y on x; not
-on stacked or 100 % charts); error bars (whiskers with caps on clustered column and bar charts
-and on line series, and a line's band; not on stacked, 100 % or legend-split charts); on scatter
+on stacked or 100 % charts); constant lines on a continuous number axis; error bars with their marks, bands and
+labels (`data.error_bars`), a line chart's anomalies and forecasts (`data.anomalies`, `data.forecast`) and the
+series' names at the lines' ends, where the renderer draws them; on scatter
 charts, x and y constant and statistical lines, the ratio line and symmetry shading;
 value-axis `min`/`max`/log scale;
 axis titles when the report turns them on; axis labels hidden with `show: false`; the subtitle
 under the title, title and subtitle in their font (family, bold, italic, underline); the divider
 as a line under them (`solid`/`dashed`/`dotted`, width clamped to 1–12 px); small multiples as a grid of panels (one per value, up to 36), each drawn by the
-chart's renderer; slicers in their mode with the selection shown (checked items, highlighted
+chart's renderer; a chart's points and its analysis read by the keys (Ctrl+Right on the focused chart, the arrows,
+Home and End; Enter or Space selects, Escape goes back), its lines, the end of its forecast and its anomalies in its
+description, the error bars' bounds in its table, and whose estimate a forecast or an anomaly is; slicers in their mode with the selection shown (checked items, highlighted
 tiles, the dropdown's value, the range, a text slicer's typed text); text boxes with their runs; buttons with text, icon and
 fill. A visual whose `filters_ignored` is set shows a "filters ignored" badge (the reason in its
 tooltip). Snapshot text only reaches the page as text nodes; colors go through `hexColor`, fonts
@@ -688,7 +701,9 @@ Calendar Heatmap, Sankey, Scatter+, Line / Area+, by their guid) carries `chart_
 `today` (the preview date at midnight UTC in epoch milliseconds, for a forecast from today); the renderer lays out the visual's `data` rows by their roles with them.
 `cards` (G151) lists the Format pane's cards, one per capabilities object: `{object, en, fr,
 props: [{name, control: "color" | "bool" | "number" | "size" | "font" | "units" | "choice" |
-"text", en, fr, items?: [[value, en, fr]]}]}`, which the app's Format tab draws.
+"text", en, fr, items?: [[value, en, fr]], fx?: true | "whole"}]}`, which the app's Format tab draws; `fx`: a
+colour a measure may set, row by row (a rule on a data view wildcard) or once for the whole visual
+(`"whole"`: a rule without a selector).
 **Producer**: `crates/engine/src/chart_pack.rs` (`snapshot_fields`).
 
 One of BIcraft's chart visuals (histogram, bullet, box plot, dumbbell; docs/formats/bicraft-visuals.md)
@@ -697,22 +712,27 @@ carries `bicraft_visual: {kind, options, text?, cards, rules?}`: `cards` in the 
 "[Measure]"}`), which the app's Format tab draws as the chart pack's. **Producer**:
 `crates/engine/src/bvis.rs` (`snapshot_fields`).
 
-**BIcraft visuals** (2026-11-24, docs/gaps.md G29). The page does not draw BIcraft's own visuals
+**BIcraft visuals and maps** (2026-11-24, docs/gaps.md G29; maps since 2026-12-23, G92). The page does
+not draw BIcraft's own visuals nor the maps (`map`, `filledMap`, `shapeMap`, `azureMap`)
 itself: the publisher of `bicraft-cli view` adds to each one whose `data.status` is `ok` (at most 64
 per snapshot) `drawing: {asset: "<id>", width, height, hits: [{shape: {rect: [x, y, w, h]} |
-{circle: [cx, cy, r]} | {poly: [[x, y], …]}, action: {…} | null, ctrl: bool, tip: [[label,
+{circle: [cx, cy, r]} | {poly: [[x, y], …], rings?: [[[x, y], …], …]}, action: {…} | null, ctrl: bool, tip: [[label,
 value]]}]}`: the renderer's PNG of the visual at twice its size (served at `/api/asset/<id>`,
 drawn as `report.render` and the app draw it, the points the selection leaves out at 40 %) and
 its hit map in the visual's own pixels, back to front. The page shows the image in the visual's
 box and lays the hits over it: a click sends `action` (with `ctrl` from the click when `ctrl` is
-true), a hover shows `tip`. A line chart's `drawing` (Line / Area+, and a whole page drawn by the
+true), a hover shows `tip`. `rings` are the other rings of an area of several (a country's islands and
+enclaves), even-odd. A map's places are reached by the keyboard as a slicer's items are: Ctrl+Right on the
+map, then the arrows, Home and End; Enter or Space selects, Ctrl+Space adds, Escape goes back; each is named by
+its `tip`, shown while it has the focus. A line chart's `drawing` (Line / Area+, and a whole page drawn by the
 server) also has `plots: [{area: [x, y, w, h], guide: "#rrggbb", stops: [{x, head, rows: [[label,
 value]], marks: ["#rrggbb" | null], dots: [[y, "#rrggbb"]]}]}]`: any height of `area` reads the stop
 nearest in x (G332, docs/formats/tooltips.md "Near a point"), and the hits of its points have `stop:
 true`. A data point's action is `select {point, points?}`: `points` lists
 every point of a mark that stands for several (a histogram bin, a Sankey node, a Venn set), the
 background's `select {point: null}`. Without `drawing` the page keeps the custom-visual
-placeholder. **Producer**: `crates/engine/src/view_drawings.rs` (`add_drawings`, called by
+placeholder. Since 2026-12-23 (G315) a `ganttChart` has a `drawing` too, and the picture is transparent
+around the visual (`RenderOptions::clear`): the page's own colour and image show through. **Producer**: `crates/engine/src/view_drawings.rs` (`add_drawings`, called by
 `apps/bicraft-cli/src/view_cmd.rs`).
 
 ### Renderer formatting (M9.6; still version 1; every field optional)
@@ -813,7 +833,7 @@ sort arrow, natural column widths, engine `totals`/`subtotals`/`row_levels`/`tot
 matrix `row_expansion`/`column_expansion` member by member with a header row per column level,
 `row_level_totals`/`column_level_totals` and subtotal labels, bottom subtotals, bold upper
 levels and the 10 px stepped indent, clipped last row and scrollbar thumbs, column scrolling,
-conditional formats), `slicers.rs`'s slicers (classic list with "Select all", search
+conditional formats; since 2026-12-23 `format.table`'s part styles), `slicers.rs`'s slicers (classic list with "Select all", search
 row and hierarchy chevrons, tiles, dropdown, between/before/after inputs and slider with the
 short date and `#,0.00` input formats, relative date with its covered days, the what-if
 single-value slider (`single`: the value box and one handle; with interactions on, a keyboard
@@ -825,7 +845,9 @@ whole-pixel baseline offset is measured per font and size). Text drawn by charts
 placement. The page canvas is `content-box`, so its 1 px border no longer shifts and squeezes
 every visual. Numbers and dates follow `fmt.rs`/`data.rs`: a column's `format_string` applies to
 the column and its implicit measures (not the counts), a decimal column without one shows two
-decimals, named formats (`Long Date`, `Short Date`, `General Date` with a midnight time, `Long
+decimals; since 2026-12-23 a number takes its whole format string (sections, literal text, scaling commas,
+scientific: `vbNumber`, a port of `bicraft-locale`'s `format_number`) and a data column's own
+`format_string` wins, also for a field renamed in the visual; named formats (`Long Date`, `Short Date`, `General Date` with a midnight time, `Long
 Time`…) use the culture's patterns (a copy of `bicraft-locale`'s table), a KPI goal its own
 format. `bicraft-cli view` and `bicraft-cli mcp --view` republish until every bound visual has its
 data (a snapshot computes for at most `data_budget_ms`; `mcp --view` does it between tool calls).
@@ -845,7 +867,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
           "strings": { "title_by": "{v} par {c}", "and": " et ", "list_separator": ", ", "blank": "(Vide)", "total": "Total", "all": "Tout",
                        "multiple_selections": "Plusieurs sélections", "select_all": "Sélectionner tout", "open_in_desktop": "Ouvrir dans Power BI Desktop",
                        "search": "Rechercher", "other": "Autre", "increase": "Augmenter", "decrease": "Diminuer", "goal": "Objectif",
-                       "empty_visual": "Ajoutez des champs pour afficher des données dans ce visuel", "no_filters_applied": "Aucun filtre actif", "negatives_not_drawn": "Valeurs négatives non dessinées",
+                       "empty_visual": "Ajoutez des champs pour afficher des données dans ce visuel", "no_filters_applied": "Aucun filtre actif", "negatives_not_drawn": "Valeurs négatives non dessinées", "first_rows_only": "Premières lignes seulement",
                        "year": "Année", "quarter": "Trimestre", "month": "Mois", "day": "Jour", "today": "Aujourd'hui",
                        "aggregations": { "sum": "Somme de {0}", "avg": "Moyenne de {0}", "min": "Min de {0}",
                                          "max": "Max de {0}", "countnonnull": "Nombre de {0}", "count": "Nombre de {0}",
@@ -859,7 +881,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
 ```
 
 - `ui.language` is the session's UI language (`view.set_language {ui_language}`, `report.render
-  {ui_language}` for one call, `bicraft-cli view|render|mcp --view --lang TAG`; default `en-US`). Tags
+  {ui_language}` for one call, `--lang TAG` of `bicraft-cli view`, `render` and `mcp --view`; default `en-US`). Tags
   are BCP 47 (`fr`, `fr-CA`, `pt_BR` → `pt-BR`); a language without a table uses the English one
   and sets `fallback`. Phrase tables: en, fr, de, es, it, nl, pt, ja, zh in simplified characters (de to zh are BIcraft's own
   translations of the English, [locales.md](formats/locales.md) "UI phrases").
@@ -908,6 +930,17 @@ session's UI language, so the viewer and the PNG renderer only draw it.
 field `label`, and/blank/total/all/multiple selections/search) comes from the snapshot; its own
 chrome (buttons, badges) still follows the browser language. Exception: the header's "Open in Power BI Desktop" button
 is labelled with `ui.strings.open_in_desktop` (all eight languages).
+
+### Visuals read from right to left (2026-12-24)
+
+A visual with `rtl: true` ([right-to-left.md](right-to-left.md)) is not drawn by the page's own code but cut out of
+`GET api/drawn/<page index>`, the page drawn by the renderer in its own colours: the image is moved under the visual's
+box, which clips it, and only the hits and plots whose `visual` is that one are laid over it (`rtlPage`,
+`rtlDrawing`). One drawing serves the page's visuals; until the next one comes the last stays. A hit whose click opens
+something first carries `popup` (`dropdown`, `range`, `relative`, `text`, `slider`, as the renderer's
+`HitAction::Popup`), which `drawnPopup` opens; so do the high-contrast page's. Tests:
+`a_turned_visual_is_cut_out_of_the_page_the_server_drew`, `a_slicer_drawn_by_the_server_opens_its_list`
+(crates/view/tests/page.rs), `drawn_pages_scroll_from_the_readers_positions` (crates/view/tests/server.rs).
 
 ### High contrast (2026-12-01; no snapshot field)
 
@@ -1676,7 +1709,12 @@ tabular model's `TablePermission.FilterExpression` / `securityFilteringBehavior`
   row never bring the others back. Evaluations run on a state of their own (its own caches, no
   report-derived aggregations) that never merges into the session's;
 - a filter BIcraft cannot evaluate fails every evaluation under View as with its reason (never
-  the unfiltered data).
+  the unfiltered data). For a reader held to a server's model roles that is said once: the snapshot's
+  `view.roles_refused` (a string) gives the reason, `report.pages` is empty, and the front ends say it in
+  their model roles banner ([auth.md](auth.md#model-roles)).
+
+A table of any size can be filtered (2026-12-24, G484; it was refused past 2,000,000 rows): how the rows are
+found and read is in [storage-engine.md](storage-engine.md#rows-the-roles-keep-preview_eval_rlsrs-2026-12-24-g484).
 
 On a server each viewer has its own View as (`snapshot_view` evaluates under that viewer's
 state, never the session's). A reader may use it: the server applies no model role to a reader
@@ -1833,7 +1871,7 @@ tooltips", read 2026-11-06), checked against Power BI Desktop 2.160.1151.0 (2026
 | `drillthrough_apply` | `target, values, point?, context?, source?` | in the other report's session, applies the handoff of a cross-report `drillthrough` (below) |
 | `tree_toggle` | `page, visual, id` | a BIcraft Org Chart node's collapse button: the reader's list of toggled ids (the stored `tree.toggled`, the id removed or added last) replaces the stored one in this view, the report unchanged; back to the stored list, the override is dropped; `reset` drops it. The app's editing view saves it instead (`visual.toggle_node`, [formats/chart-pack.md](formats/chart-pack.md)) |
 | `gantt_toggle` | `page, visual, path, collapsed` | a Gantt's expand/collapse icon: the category named by `path` (its members, top level first, one per `Category` field down to it) collapsed or expanded in this view, over the saved `row` state; the snapshot's `format.gantt_rows` carries it last; the report unchanged; `reset` drops it ([formats/gantt.md](formats/gantt.md)) |
-| `tooltip` | `page, visual, point \| null` | shows the visual's tooltip page under the point (a line chart's legend value excluded) and the source visual's filters; `null` hides it |
+| `tooltip` | `page, visual, point \| null, points?` | shows the visual's tooltip page under the point, or under every one of `points` when the mark stands for several, as `select` takes them (a line chart's legend value excluded) and the source visual's filters; `null` hides it |
 | `records` | `page, visual, point, points?, measure?, limit?, sort?` | See records of the point under this view's state, as `visual.records` answers it, in the answer's `records`; the state does not change (page.html's data point menu) |
 
 A `visualLink` button of type `Drillthrough` (`drillthroughSection`) drills through the page's

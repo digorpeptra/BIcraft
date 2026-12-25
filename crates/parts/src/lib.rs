@@ -24,8 +24,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub const ICONS: &str = "icons.bin";
 /// The names and pictures of the report templates (`bicraft-templates`).
 pub const TEMPLATES: &str = "templates.bin";
-/// The maps' detailed layers: 1:50m countries, lakes and cities (`bicraft-render`).
+/// The maps' detailed layers: 1:50m countries and lakes (`bicraft-render`).
 pub const BASEMAP: &str = "basemap.bin";
+/// The maps' towns and the countries' continents (`bicraft-render`).
+pub const PLACES: &str = "places.bin";
 /// The maps' regions and states, and the countries' names (`bicraft-render`).
 pub const REGIONS: &str = "regions.bin";
 /// The faces with Calibri's widths, each asked for by the first text that needs it

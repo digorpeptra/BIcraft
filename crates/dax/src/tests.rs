@@ -112,6 +112,33 @@ fn reports_unknown_references() {
 }
 
 #[test]
+fn an_unknown_name_is_told_with_the_closest_one() {
+    let m = model();
+    let said = |text: &str| -> String {
+        let context = Context {
+            model: Some(&m),
+            table: Some("Sales"),
+        };
+        let v = validate(text, &context);
+        v.diagnostics
+            .first()
+            .map(|d| d.message.clone())
+            .unwrap_or_default()
+    };
+    for (text, name) in [
+        ("SUM(Sales[Amnt])", "Amount"),
+        ("SUM(Sale[Amount])", "Sales"),
+        ("COUNTROWS(Slaes)", "Sales"),
+        ("[Totl Sales] + 1", "Total Sales"),
+        ("SUMM(Sales[Amount])", "SUM"),
+    ] {
+        let e = said(text);
+        assert!(e.ends_with(&format!("did you mean `{name}`?")), "{text}: {e}");
+    }
+    assert!(!said("[Something else altogether] + 1").contains("did you mean"));
+}
+
+#[test]
 fn calendar_names_are_references() {
     let mut m = model();
     if let Some(t) = m.tables.first_mut() {
@@ -307,13 +334,76 @@ fn long_sums_are_checked_like_short_ones() {
     }
 }
 
+/// G317: a chain of any length of the other operators is accepted too, and nothing that reads its
+/// tree goes as deep as it is long (100,000 operands on a test's stack).
+#[test]
+fn long_chains_of_ordered_operators_are_accepted() {
+    for (op, piece) in [
+        ("+", "1"),
+        ("-", "1"),
+        ("*", "1"),
+        ("/", "1"),
+        ("^", "1"),
+        ("=", "TRUE"),
+    ] {
+        for n in [100, 129, 1000, 100_000] {
+            let text = vec![piece; n].join(op);
+            assert!(codes(&text).is_empty(), "{n} pieces joined by {op}");
+        }
+    }
+    let long = format!("SUMX(Sales, {})", vec!["Sales[Amount] - 1"; 2000].join(" * 2 + "));
+    assert!(codes(&long).is_empty());
+}
+
+/// G317: a long chain gets the diagnostics and the type of a short one with the same operands,
+/// wherever they stand.
+#[test]
+fn a_long_chain_is_checked_as_a_short_one() {
+    let read = |text: &str| {
+        let v = validate(
+            text,
+            &Context {
+                model: Some(&model()),
+                table: None,
+            },
+        );
+        let found: Vec<_> = v
+            .diagnostics
+            .iter()
+            .map(|d| (d.code, d.severity, d.message.clone()))
+            .collect();
+        (found, v.result_type)
+    };
+    // `bad` first, or last after `n` good pieces
+    for (op, good, bad) in [
+        ("+", "1", "\"x\""),
+        ("+", "1", "[Nope]"),
+        ("*", "1.5", "UPPER(\"a\")"),
+        ("-", "1", "{1, 2}"),
+        ("/", "2", "{(1, 2)}"),
+        ("+", "1", "DATE(2024, 1, 1)"),
+        ("=", "TRUE", "\"x\""),
+        (" IN ", "{TRUE}", "{(1, 2)}"),
+        (" IN ", "{TRUE}", "{\"x\"}"),
+    ] {
+        let first = |n: usize| read(&format!("{bad}{op}{}", vec![good; n].join(op)));
+        let last = |n: usize| read(&format!("{}{op}{bad}", vec![good; n].join(op)));
+        for (short, long) in [(first(3), first(300)), (last(3), last(300))] {
+            assert_eq!(short, long, "{bad} {op} {good}");
+        }
+    }
+}
+
 #[test]
 fn hostile_input_does_not_overflow_the_stack() {
     let deep = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
     assert_eq!(codes(&deep), ["too-deep"]);
-    // comparisons have no flat form
-    let long_chain = vec!["1"; 100_000].join("=");
-    assert_eq!(codes(&long_chain), ["too-deep"]);
+    // chains nested in the operands of chains too long to nest
+    let mut text = "1".to_string();
+    for _ in 0..300 {
+        text = format!("({text}{})", "+1".repeat(130));
+    }
+    assert_eq!(codes(&text), ["too-deep"]);
     // `- ` with a space: `--` would start a comment.
     let negations = format!("{}1", "- ".repeat(100_000));
     assert_eq!(codes(&negations), ["too-deep"]);
@@ -349,4 +439,72 @@ fn signatures_read_as_a_reader_writes_them() {
     let all = crate::all_functions();
     assert!(all.len() > 300, "{} functions", all.len());
     assert!(all.windows(2).all(|w| w[0].name < w[1].name), "sorted by name");
+}
+
+/// `dt"…"` in the forms of the reference's syntax page; another text, a day the calendar does not have
+/// and one past the last DAX has are errors of the literal alone.
+#[test]
+fn date_literals_are_dates() {
+    use crate::types::{ScalarType, ValueType};
+    let serial = |text: &str| match crate::parse_expression(text) {
+        (Some(Expr::Date { serial, .. }), d) if d.is_empty() => Some(serial),
+        _ => None,
+    };
+    for (text, want) in [
+        ("dt\"1899-12-30\"", 0.0),
+        ("dt\"1899-12-31T12:00:00\"", 1.5),
+        ("dt\"1899-12-31 12:00:00\"", 1.5),
+        ("DT\"1900-1-9T06:00:00\"", 10.25),
+        ("dt\"1899-12-29T06:00:00\"", -0.75),
+    ] {
+        assert_eq!(serial(text), Some(want), "{text}");
+    }
+    let day = |t: &str| serial(&format!("dt\"{t}\"")).unwrap();
+    assert_eq!(day("2024-03-01") - day("2024-02-28"), 2.0);
+    for bad in [
+        "2023-02-29",
+        "2024-13-01",
+        "2024-00-01",
+        "24-02-01",
+        "0099-12-31",
+        "9999-12-31T00:00:01",
+        "2024-02-29T24:00:00",
+        "2024-02-29T10:60:00",
+        "2024-02-29T10:30",
+        "2024-02-29T10:30:00Z",
+        "2024-02-29T",
+        "2024-+2-01",
+        "2024/02/29",
+        "20240229",
+        "",
+        "é",
+    ] {
+        assert_eq!(codes(&format!("dt\"{bad}\"")), ["invalid-date-literal"], "{bad}");
+    }
+    assert_eq!(codes("dt\"2024-02-29"), ["unterminated-string"]);
+    ok("CALCULATE([Total Sales], Sales[Date] >= dt\"2024-02-29T10:30:00\")");
+    ok("VAR dt = 1 RETURN dt + 1");
+    assert_eq!(
+        codes("CALCULATE([Total Sales], dt\"2024-02-29\")"),
+        ["filter-without-column"]
+    );
+    let v = validate("dt\"2024-02-29\"", &Context::default());
+    assert_eq!(v.result_type, Some(ValueType::Scalar(ScalarType::DateTime)));
+    let q = "EVALUATE ROW(\"d\", 1) ORDER BY [d] START AT dt\"2024-02-29\"";
+    assert!(crate::parse_query(q).1.is_empty());
+    // the formatter keeps it as written
+    let f = |t: &str| crate::format_dax(t, &crate::FormatOptions::default()).unwrap();
+    assert_eq!(
+        f("Sales[Date]>=dt\"2024-02-29 10:30:00\""),
+        "Sales[Date] >= dt\"2024-02-29 10:30:00\""
+    );
+}
+
+/// A semicolon between arguments, as written where decimals take a comma: the message says what
+/// DAX takes instead.
+#[test]
+fn a_semicolon_is_answered_with_the_comma() {
+    let v = validate("SUMX(T; T[a])", &Context::default());
+    let said = &v.diagnostics[0].message;
+    assert!(said.contains("separates arguments with a comma"), "{said}");
 }

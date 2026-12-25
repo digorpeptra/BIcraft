@@ -15,27 +15,21 @@
 //!   `DIVIDE`. The data column is named `%GT …` (`%CT`, `%RT`) and formatted `0.00%`.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use bicraft_report::{ShowAs, Visual};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
+use super::columns::ColumnRows;
+use super::every::Every;
 use super::{Ctx, Fail, Grid, Item, Miss, Out, Query, general, grid, matrix, out_json};
 
 /// Most category combinations "Show items with no data" lists (beyond, the note says so).
 const MAX_ITEMS: usize = 100_000;
 
-/// The format of a percentage ("Show value as").
-pub(super) const PERCENT_FORMAT: &str = "0.00%";
-
-fn reason(f: Fail) -> String {
-    match f {
-        Fail::Unsupported(r) | Fail::Miss(Miss::Unavailable(r) | Miss::Error(r)) => r,
-    }
-}
-
 /// The text key of some cells (equal cells, equal keys).
-fn key_of<'a>(cells: impl Iterator<Item = &'a Out>) -> String {
+pub(super) fn key_of<'a>(cells: impl Iterator<Item = &'a Out>) -> String {
     Value::Array(cells.map(out_json).collect()).to_string()
 }
 
@@ -103,7 +97,7 @@ pub(super) fn add_items_with_no_data(
         }
     }
     let names: Vec<String> = tables.iter().map(|(t, _)| t.clone()).collect();
-    let (masks, _) = general::masks(ctx, filters, &names).map_err(reason)?;
+    let (masks, _) = general::masks(ctx, filters, &names).map_err(Fail::reason)?;
     // each table's combinations, then every combination across the tables
     let mut combos: Vec<Vec<(usize, Out)>> = vec![Vec::new()];
     for (t, cols) in &tables {
@@ -111,7 +105,7 @@ pub(super) fn add_items_with_no_data(
             .iter()
             .map(|(_, c)| ctx.column(t, c))
             .collect::<Result<Vec<_>, Miss>>()
-            .map_err(|m| reason(Fail::Miss(m)))?;
+            .map_err(|m| Fail::Miss(m).reason())?;
         let rows = data.first().map_or(0, |d| d.codes.len());
         let mask = masks.get(&t.to_lowercase()).cloned().flatten();
         let mut seen: HashSet<String> = HashSet::new();
@@ -128,8 +122,7 @@ pub(super) fn add_items_with_no_data(
                         .codes
                         .get(r)
                         .and_then(|k| usize::try_from(k).ok())
-                        .and_then(|k| d.values.get(k))
-                        .map_or(Out::Blank, cell_of);
+                        .map_or(Out::Blank, |k| cell_of(&d.values.cell(k)));
                     (*i, value)
                 })
                 .collect();
@@ -236,18 +229,22 @@ pub(super) fn totals_at(
     is_group: &[bool],
     filters: &[Item],
     kept: &[usize],
-) -> Result<Vec<Vec<Out>>, String> {
+) -> Result<Vec<Vec<Out>>, Fail> {
     let width = v.fields.len();
     if kept.is_empty() {
-        return Ok(vec![general::totals(ctx, v, filters).map_err(reason)?]);
+        return Ok(vec![general::totals(ctx, v, filters)?]);
     }
     let mut out = Vec::new();
     let keep: Vec<bool> = (0..width)
         .map(|i| !is_group.get(i).copied().unwrap_or(false) || kept.contains(&i))
         .collect();
     let pv = matrix::with_fields(v, &keep);
-    let q = Query { filters, extra: &[] };
-    let grid = grid(ctx, &pv, &q).map_err(reason)?;
+    let q = Query {
+        filters,
+        extra: &[],
+        conditions: false,
+    };
+    let grid = grid(ctx, &pv, &q)?;
     let at: Vec<usize> = (0..width)
         .filter(|i| keep.get(*i).copied().unwrap_or(false))
         .collect();
@@ -263,15 +260,15 @@ pub(super) fn totals_at(
     Ok(out)
 }
 
-fn ratio(value: &Value, total: Option<&Out>) -> Value {
+fn ratio(value: Option<f64>, total: Option<&Out>) -> Option<f64> {
     let den = match total {
         Some(Out::Num(x)) => Some(*x),
         Some(Out::Cell(c)) => super::as_num(c),
         _ => None,
     };
-    match (value.as_f64(), den) {
-        (Some(x), Some(d)) if d != 0.0 && (x / d).is_finite() => json!(x / d),
-        _ => Value::Null,
+    match (value, den) {
+        (Some(x), Some(d)) if d != 0.0 && (x / d).is_finite() => Some(x / d),
+        _ => None,
     }
 }
 
@@ -291,26 +288,83 @@ fn cells(row: &Value) -> Vec<Out> {
         .collect()
 }
 
+/// The totals of one scope by the key of its members, and the grouping fields it keeps.
+struct Scoped {
+    at: usize,
+    scope: Vec<usize>,
+    totals: Rc<HashMap<String, Vec<Out>>>,
+}
+
+impl Scoped {
+    /// The key of a row's members, from its `cells` as they are written.
+    fn key(&self, cells: &Value) -> String {
+        let c = self::cells(cells);
+        key_of(self.scope.iter().map(|i| c.get(*i).unwrap_or(&Out::Blank)))
+    }
+
+    fn total(&self, key: &str) -> Option<&Out> {
+        self.totals.get(key).and_then(|r| r.get(self.at))
+    }
+
+    /// Divides the value of a row as it is written.
+    fn divide(&self, row: &mut Value) {
+        let key = self.key(row);
+        if let Some(cell) = row.get_mut(self.at) {
+            *cell = ratio(cell.as_f64(), self.total(&key)).map_or(Value::Null, |x| json!(x));
+        }
+    }
+
+    /// Divides the values of rows kept as columns, each scope's total found once.
+    fn divide_every(&self, rows: &mut ColumnRows) {
+        let numbered = rows.numbered(&self.scope);
+        let totals: Vec<Option<&Out>> = numbered
+            .first
+            .iter()
+            .map(|r| {
+                let mut row = vec![Value::Null; rows.columns()];
+                for c in &self.scope {
+                    if let Some(x) = row.get_mut(*c) {
+                        *x = rows.value(*r as usize, *c);
+                    }
+                }
+                self.total(&self.key(&Value::Array(row)))
+            })
+            .collect();
+        let shares: Vec<Option<f64>> = numbered
+            .of
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let total = totals.get(*n as usize).copied().flatten();
+                ratio(rows.value(i, self.at).as_f64(), total)
+            })
+            .collect();
+        rows.replace(self.at, true, |i| {
+            shares.get(i).copied().flatten().map_or(Out::Blank, Out::Num)
+        });
+    }
+}
+
 /// Rewrites the percentage fields of `d` (visual `v`'s data, whose grouping fields are
-/// `is_group`): the rows, the table total and the matrix subtotals; names and formats their
-/// columns. `Err` says why the totals could not be evaluated (`d` then keeps the values).
+/// `is_group`): the rows, those kept in `every`, the table total and the matrix subtotals; names
+/// and formats their columns. `Err` says why the totals could not be evaluated (`d` then keeps the
+/// values).
 pub(super) fn apply_show_value_as(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     is_group: &[bool],
     filters: &[Item],
     d: &mut Value,
-) -> Result<(), String> {
+    every: Option<&mut Every>,
+) -> Result<(), Fail> {
     let targets = targets(v, is_group);
     if targets.is_empty() {
         return Ok(());
     }
-    let mut cache: HashMap<Vec<usize>, HashMap<String, Vec<Out>>> = HashMap::new();
     // which grouping fields each part of the data keeps
     let all_groups: Vec<usize> = (0..v.fields.len())
         .filter(|i| is_group.get(*i).copied().unwrap_or(false))
         .collect();
-    let mut parts: Vec<(Vec<usize>, String)> = vec![(all_groups.clone(), "rows".into())];
     let subtotal_levels: Vec<(usize, usize)> = d
         .get("subtotals")
         .and_then(Value::as_array)
@@ -333,62 +387,74 @@ pub(super) fn apply_show_value_as(
             .collect()
     };
     let (rows_g, cols_g) = (role_groups("Rows"), role_groups("Columns"));
-    for (k, (r, c)) in subtotal_levels.iter().enumerate() {
-        let kept: Vec<usize> = rows_g
-            .iter()
-            .take(*r)
-            .chain(cols_g.iter().take(*c))
-            .copied()
-            .collect();
-        parts.push((kept, format!("subtotals/{k}")));
-    }
-    if d.get("totals").is_some() {
-        parts.push((Vec::new(), "totals".into()));
-    }
-    for (kept, part) in &parts {
+    // the totals of each part, every one evaluated before a value is divided
+    let mut cache: HashMap<Vec<usize>, Rc<HashMap<String, Vec<Out>>>> = HashMap::new();
+    let mut scoped = |kept: &[usize]| -> Result<Vec<Scoped>, Fail> {
+        let mut out = Vec::with_capacity(targets.len());
         for t in &targets {
             let scope: Vec<usize> = t.scope.iter().copied().filter(|i| kept.contains(i)).collect();
-            if !cache.contains_key(&scope) {
-                // keyed by the cells' JSON, as the data rows are
-                let keyed = totals_at(ctx, v, is_group, filters, &scope)?
-                    .into_iter()
-                    .map(|row| {
-                        let c = cells(&Value::Array(row.iter().map(out_json).collect()));
-                        (
-                            key_of(scope.iter().map(|i| c.get(*i).unwrap_or(&Out::Blank))),
-                            row,
-                        )
-                    })
-                    .collect();
-                cache.insert(scope.clone(), keyed);
-            }
-            let Some(table) = cache.get(&scope) else {
-                continue;
-            };
-            let rows: Vec<&mut Value> = match part.as_str() {
-                "rows" => d
-                    .get_mut("rows")
-                    .and_then(Value::as_array_mut)
-                    .map(|a| a.iter_mut().collect())
-                    .unwrap_or_default(),
-                "totals" => d.get_mut("totals").into_iter().collect(),
-                p => {
-                    let k: usize = p.trim_start_matches("subtotals/").parse().unwrap_or(usize::MAX);
-                    d.get_mut("subtotals")
-                        .and_then(|s| s.get_mut(k))
-                        .and_then(|l| l.get_mut("data"))
-                        .and_then(Value::as_array_mut)
-                        .map(|a| a.iter_mut().collect())
-                        .unwrap_or_default()
+            let totals = match cache.get(&scope) {
+                Some(made) => Rc::clone(made),
+                None => {
+                    // keyed by the cells' JSON, as the data rows are
+                    let keyed = totals_at(ctx, v, is_group, filters, &scope)?
+                        .into_iter()
+                        .map(|row| {
+                            let c = cells(&Value::Array(row.iter().map(out_json).collect()));
+                            (
+                                key_of(scope.iter().map(|i| c.get(*i).unwrap_or(&Out::Blank))),
+                                row,
+                            )
+                        })
+                        .collect();
+                    let made = Rc::new(keyed);
+                    cache.insert(scope.clone(), Rc::clone(&made));
+                    made
                 }
             };
-            for row in rows {
-                let c = cells(row);
-                let key = key_of(scope.iter().map(|i| c.get(*i).unwrap_or(&Out::Blank)));
-                let total = table.get(&key).and_then(|r| r.get(t.at));
-                if let Some(cell) = row.get_mut(t.at) {
-                    *cell = ratio(cell, total);
-                }
+            out.push(Scoped {
+                at: t.at,
+                scope,
+                totals,
+            });
+        }
+        Ok(out)
+    };
+    let on_rows = scoped(&all_groups)?;
+    let on_total = match d.get("totals") {
+        Some(_) => scoped(&[])?,
+        None => Vec::new(),
+    };
+    let on_levels = subtotal_levels
+        .iter()
+        .map(|(r, c)| {
+            let kept: Vec<usize> = rows_g
+                .iter()
+                .take(*r)
+                .chain(cols_g.iter().take(*c))
+                .copied()
+                .collect();
+            scoped(&kept)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let divide = |rows: Option<&mut Value>, by: &[Scoped]| {
+        for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
+            by.iter().for_each(|t| t.divide(row));
+        }
+    };
+    divide(d.get_mut("rows"), &on_rows);
+    if let Some(row) = d.get_mut("totals") {
+        on_total.iter().for_each(|t| t.divide(row));
+    }
+    for (k, by) in on_levels.iter().enumerate() {
+        let level = d.get_mut("subtotals").and_then(|s| s.get_mut(k));
+        divide(level.and_then(|l| l.get_mut("data")), by);
+    }
+    if let Some(e) = every {
+        on_rows.iter().for_each(|t| t.divide_every(&mut e.main.rows));
+        for (part, by) in e.levels.iter_mut().zip(&on_levels) {
+            if let Some(p) = part {
+                by.iter().for_each(|t| t.divide_every(&mut p.rows));
             }
         }
     }
@@ -407,7 +473,10 @@ pub(super) fn apply_show_value_as(
                 let name = format!("{} {name}", kind.prefix());
                 col.insert("name".into(), json!(name));
             }
-            col.insert("format_string".into(), json!(PERCENT_FORMAT));
+            col.insert(
+                "format_string".into(),
+                json!(crate::desktop_defaults::PERCENT_FORMAT),
+            );
             if let Some(k) = b.show_as {
                 col.insert("show_as".into(), json!(k.as_str()));
             }

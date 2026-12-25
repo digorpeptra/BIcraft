@@ -9,9 +9,10 @@ import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
-import { MAX_ROWS, SERIES_COLORS, layoutMekko } from "./mekko";
+import { SERIES_COLORS, layoutMekko } from "./mekko";
+import { MAX_ROWS } from "./runtime/cuts";
 import { objectValue } from "./runtime/data";
-import { formatNumber } from "./runtime/format";
+import { formatNumber, formatValue } from "./runtime/format";
 import { card, color, colorRule, group, number, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
 import { Look, color as colorOf } from "./runtime/style";
@@ -51,6 +52,8 @@ export class Visual extends PackVisual implements IVisual {
             fontSize: objectValue(dv, "labels", "fontSize", NaN),
             showLegend: objectValue(dv, "legend", "show", true),
             legendPosition: objectValue(dv, "legend", "position", "Top"),
+            legendTitleShow: objectValue(dv, "legend", "showTitle", false),
+            legendTitle: objectValue(dv, "legend", "titleText", ""),
             sortColumns: objectValue(dv, "columns", "sort", false),
             widthAxis: objectValue(dv, "columns", "widthAxis", false),
         });
@@ -76,6 +79,16 @@ export class Visual extends PackVisual implements IVisual {
     protected point(hit: Hit): Point | null {
         const [category, series, value] = this.cols;
         const share = { displayName: word(this.locale, SHARE), value: formatNumber(hit.share, "0.0%", this.locale) };
+        if (hit.other) {
+            // several rows' values, under a category or a series named Other
+            const name = (c: RoleColumn | null, en: string) => (c && c.name !== "" ? c.name : word(this.locale, en));
+            const tip = [{ displayName: name(category, "Category"), value: hit.categoryLabel }];
+            if (series) {
+                tip.push({ displayName: name(series, "Series"), value: hit.seriesLabel });
+            }
+            tip.push({ displayName: name(value, "Value"), value: formatValue(hit.value, value ? value.format : "", this.locale) });
+            return { id: undefined, tip: tip.concat([share]) };
+        }
         return {
             id: idOf(this.host, [category, series], hit.row),
             tip: tipLine(category, hit.row, this.locale).concat(tipLine(series, hit.row, this.locale), tipLine(value, hit.row, this.locale), [share], tooltipLines(this.tips, hit.row, this.locale)),
@@ -105,7 +118,7 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows()]),
         ]);
         const columns = card("columns", L("Columns"), [
             group("columns_group", L("Columns"), [

@@ -5,9 +5,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-use tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 const MODEL: &str = r#"{
  "name": "Gates",

@@ -241,7 +241,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(720.0);
+            widgets::dialog_width(ui, 720.0);
             let t = Tokens::get(ui.ctx());
             widgets::dialog_body(ui, "bicraft-aggs-body", |ui| {
                 ui.horizontal(|ui| {

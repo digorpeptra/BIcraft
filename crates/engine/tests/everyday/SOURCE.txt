@@ -1,0 +1,10 @@
+Our own synthetic data and questions, no one else's content.
+
+sales.bim, hospital.bim, sensors.bim   three small models, their rows drawn from fixed seeds
+sales.json, hospital.json, sensors.json   for each question: its words, the measure in DAX, the
+    question written a second time in SQL, and the values DuckDB (MIT licence, a development tool
+    here: neither linked nor shipped) gives for every cell, blanks and totals included
+
+Made by `python oracles/everyday-measures/make.py` with the Python package duckdb 2.0.1.
+A row is [number of grouping columns the cell has, its members…, value]. Do not edit by hand.
+Read by crates/engine/tests/model/everyday_tests.rs; see docs/dax-oracle.md, "Everyday measures".

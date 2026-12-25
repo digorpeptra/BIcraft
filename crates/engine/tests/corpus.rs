@@ -10,17 +10,16 @@
 //! Without the variable, or for an entry whose files are missing, the test prints a note and
 //! passes.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
 use serde_json::{Map, Value, json};
 
+use crate::tempdir::TempDir;
+
 fn manifest() -> Value {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/manifest.json");
+    let p = Path::new(crate::ENGINE).join("../../corpus/manifest.json");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
@@ -166,7 +165,7 @@ fn corpus_files_open_and_round_trip() {
             assert_eq!(&got[k], v, "{name}: `{k}` differs from the manifest");
         }
 
-        let out = tempdir::TempDir::new(&format!("corpus-{name}"));
+        let out = TempDir::new(&format!("corpus-{name}"));
         let pbix = out.join("rt.pbix");
         s.execute("file.save_as", &json!({"path": pbix}))
             .unwrap_or_else(|e| panic!("{name}: save as PBIX: {e}"));

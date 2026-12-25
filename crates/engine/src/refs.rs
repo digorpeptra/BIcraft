@@ -9,6 +9,9 @@
 //! - What a model rename or removal does to the report ([`ModelChange`]): the bindings and raw
 //!   references it affects, rewritten on request.
 
+use std::sync::Arc;
+
+use bicraft_dax::ModelIndex;
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Report};
 use serde_json::{Map, Value, json};
@@ -115,7 +118,21 @@ pub(crate) struct Resolved {
 /// Parses `text` and resolves it against `model`. Without a model, `Table[Name]` is taken as a
 /// column (with a warning) and `[Measure]` is an error: its table cannot be known.
 pub(crate) fn resolve_field(model: Option<&SemanticModel>, text: &str) -> Result<Resolved, String> {
-    let parsed = parse_field(text)?;
+    let parsed = match (parse_field(text), model) {
+        (Ok(p), _) => p,
+        // a measure's name without its brackets: no other field is written so
+        (Err(_), Some(m)) if m.measure(text.trim()).is_some() => {
+            ParsedField::Measure(text.trim().to_string())
+        }
+        (Err(e), Some(m)) => {
+            let column = m.tables.iter().find_map(|t| {
+                let c = t.column(text.trim())?;
+                Some(dax_column(&t.name, &c.name))
+            });
+            return Err(column.map_or(e.clone(), |c| format!("{e}; did you mean {c}?")));
+        }
+        (Err(e), None) => return Err(e),
+    };
     let Some(m) = model else {
         let unchecked = format!("no model is open: `{text}` was not checked against it");
         return match parsed {
@@ -158,13 +175,13 @@ pub(crate) fn resolve_field(model: Option<&SemanticModel>, text: &str) -> Result
                     dax_measure(&name),
                     dax_column(&t.name, &c.name)
                 )),
-                None => Err(format!("no measure named {}", dax_measure(&name))),
+                None => Err(crate::not_found::measure(m, &name)),
             }
         }
         ParsedField::Qualified { table, name } => {
             let t = m
                 .table(&table)
-                .ok_or_else(|| format!("no table named `{table}`"))?;
+                .ok_or_else(|| crate::not_found::table(m, &table))?;
             if let Some(c) = t.column(&name) {
                 return Ok(Resolved {
                     field: FieldRef::Column {
@@ -191,7 +208,7 @@ pub(crate) fn resolve_field(model: Option<&SemanticModel>, text: &str) -> Result
                     t.name,
                     dax_measure(&x.name)
                 )),
-                None => Err(format!("table `{}` has no column or measure `{name}`", t.name)),
+                None => Err(crate::not_found::column_or_measure(t, &name)),
             }
         }
         ParsedField::Aggregation {
@@ -201,7 +218,7 @@ pub(crate) fn resolve_field(model: Option<&SemanticModel>, text: &str) -> Result
         } => {
             let t = m
                 .table(&table)
-                .ok_or_else(|| format!("no table named `{table}`"))?;
+                .ok_or_else(|| crate::not_found::table(m, &table))?;
             let Some(c) = t.column(&column) else {
                 return Err(if t.measure(&column).is_some() {
                     format!(
@@ -210,7 +227,7 @@ pub(crate) fn resolve_field(model: Option<&SemanticModel>, text: &str) -> Result
                         dax_measure(&column)
                     )
                 } else {
-                    format!("table `{}` has no column `{column}`", t.name)
+                    crate::not_found::column(t, &column)
                 });
             };
             let mut warnings = Vec::new();
@@ -280,6 +297,11 @@ pub(crate) fn field_json(f: &FieldRef) -> Value {
     json!({"field": field_text(f), "kind": kind, "table": table})
 }
 
+/// A measure or an aggregated column: a value of the visual, not a grouping field.
+pub(crate) fn is_value_field(f: &FieldRef) -> bool {
+    matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
+}
+
 /// Same binding, names compared case-insensitively.
 pub(crate) fn same_field(a: &FieldRef, b: &FieldRef) -> bool {
     let eq = |x: &str, y: &str| x.eq_ignore_ascii_case(y);
@@ -324,6 +346,19 @@ pub(crate) fn check_field(m: &SemanticModel, f: &FieldRef) -> Option<String> {
         FieldRef::Measure { table, measure } => check_site(m, SiteKind::Measure, table, measure),
         FieldRef::Other { .. } => None,
     }
+}
+
+/// [`check_field`] of one of many fields: a field that resolves is found by `ix`, not by reading
+/// the model's names again.
+pub(crate) fn check_field_in(ix: &ModelIndex<'_>, f: &FieldRef) -> Option<String> {
+    let found = match f {
+        FieldRef::Column { table, column } | FieldRef::Aggregation { table, column, .. } => {
+            ix.column(table, column).is_some()
+        }
+        FieldRef::Measure { table, measure } => ix.table_measure(table, measure).is_some(),
+        FieldRef::Other { .. } => true,
+    };
+    if found { None } else { check_field(ix.model(), f) }
 }
 
 pub(crate) fn check_site(m: &SemanticModel, kind: SiteKind, table: &str, name: &str) -> Option<String> {
@@ -647,7 +682,7 @@ pub(crate) fn raw_documents(report: &mut Report) -> Vec<(Loc, &mut Value)> {
     for b in &mut report.bookmarks {
         out.push((
             Loc::new(None, None, &format!("bookmark {}", b.name)),
-            &mut b.document,
+            Arc::make_mut(&mut b.document),
         ));
     }
     for page in &mut report.pages {
@@ -751,6 +786,13 @@ pub(crate) enum ModelChange {
         from: String,
         to: String,
     },
+    /// A hierarchy renamed (or not: `old` = `new`), and its levels renamed, `(old, new)`.
+    HierarchyRenamed {
+        table: String,
+        old: String,
+        new: String,
+        levels: Vec<(String, String)>,
+    },
     /// Not a model edit: the report's references to the column (or measure) `table[name]` are
     /// pointed at `to_table[to_name]` (`report.rebind`).
     Rebound {
@@ -771,6 +813,7 @@ impl ModelChange {
                 | Self::ColumnRenamed { .. }
                 | Self::MeasureRenamed { .. }
                 | Self::MeasureMoved { .. }
+                | Self::HierarchyRenamed { .. }
                 | Self::Rebound { .. }
         )
     }
@@ -879,6 +922,8 @@ impl ModelChange {
                 };
                 s.kind == kind && !s.extension && eq(table, s.entity) && eq(name, s.property)
             }
+            // no field of a table: `follow_levels`
+            Self::HierarchyRenamed { .. } => false,
         }
     }
 
@@ -901,6 +946,97 @@ impl ModelChange {
             _ => None,
         }
     }
+}
+
+/// The hierarchy and hierarchy level expressions of `v` a [`ModelChange::HierarchyRenamed`] touches,
+/// rewritten when `update` is set. Returns how many levels or hierarchies are named.
+fn follow_levels(
+    v: &mut Value,
+    change: &ModelChange,
+    update: bool,
+    scope: &mut Vec<(String, String)>,
+    depth: usize,
+) -> usize {
+    let ModelChange::HierarchyRenamed {
+        table,
+        old,
+        new,
+        levels,
+    } = change
+    else {
+        return 0;
+    };
+    if depth > MAX_DEPTH {
+        return 0;
+    }
+    let mut n = 0usize;
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                n = n.saturating_add(follow_levels(
+                    item,
+                    change,
+                    update,
+                    scope,
+                    depth.saturating_add(1),
+                ));
+            }
+        }
+        Value::Object(o) => {
+            let before = scope.len();
+            for item in o.get("From").and_then(Value::as_array).into_iter().flatten() {
+                if let (Some(name), Some(entity)) = (
+                    item.get("Name").and_then(Value::as_str),
+                    item.get("Entity").and_then(Value::as_str),
+                ) {
+                    scope.push((name.to_string(), entity.to_string()));
+                }
+            }
+            let ours = |h: &Value| {
+                let source = h.pointer("/Expression/SourceRef")?;
+                let entity = source.get("Entity").and_then(Value::as_str).or_else(|| {
+                    let alias = source.get("Source")?.as_str()?;
+                    let (_, entity) = scope.iter().rev().find(|(name, _)| name == alias)?;
+                    Some(entity.as_str())
+                })?;
+                let name = h.get("Hierarchy")?.as_str()?;
+                Some(entity.eq_ignore_ascii_case(table) && name.eq_ignore_ascii_case(old))
+            };
+            // the level first: its hierarchy still has its old name
+            if let Some(level) = o.get_mut("HierarchyLevel")
+                && level.pointer("/Expression/Hierarchy").and_then(ours) == Some(true)
+                && let Some(Value::String(l)) = level.get_mut("Level")
+                && let Some((_, to)) = levels.iter().find(|(from, _)| from.eq_ignore_ascii_case(l))
+            {
+                n = n.saturating_add(1);
+                if update {
+                    l.clone_from(to);
+                }
+            }
+            if new != old
+                && let Some(h) = o.get_mut("Hierarchy")
+                && ours(h) == Some(true)
+                && let Some(h) = h.as_object_mut()
+            {
+                n = n.saturating_add(1);
+                if update {
+                    h.insert("Hierarchy".into(), json!(new));
+                }
+            }
+            for child in o.values_mut() {
+                n = n.saturating_add(follow_levels(
+                    child,
+                    change,
+                    update,
+                    scope,
+                    depth.saturating_add(1),
+                ));
+            }
+            scope.truncate(before);
+        }
+        _ => {}
+    }
+    n
 }
 
 /// Finds what `change` affects in `report`, and rewrites it when `update` is set (only for
@@ -967,6 +1103,9 @@ pub(crate) fn apply_change(report: &mut Report, change: &ModelChange, update: bo
                 }
             }
         });
+        let levels = follow_levels(doc, change, update, &mut Vec::new(), 0);
+        count = count.saturating_add(levels);
+        modified |= update && levels > 0;
         if count > 0 {
             other_count = other_count.saturating_add(count);
             let mut entry = loc.to_json();
@@ -1006,11 +1145,11 @@ pub(crate) fn apply_change(report: &mut Report, change: &ModelChange, update: bo
             o.insert(
                 "hint".into(),
                 json!(if change.rewritable() {
-                    "the report still uses the old name: pass \"update_report\": true to rewrite it, \
-                     or run report.validate to list what is broken"
+                    "the report still uses the old name: run edit.undo, then the same rename with \
+                     \"update_report\": true, or rebind the fields report.validate lists"
                 } else {
-                    "these report bindings no longer resolve: rebind or remove them (visual.unbind, \
-                     visual.remove); report.validate lists them"
+                    "these report bindings no longer resolve: report.rebind {from, to} points them all at \
+                     another field, visual.unbind removes one; report.validate lists them"
                 }),
             );
         }
@@ -1023,11 +1162,32 @@ pub(crate) fn apply_change(report: &mut Report, change: &ModelChange, update: bo
 // ---------------------------------------------------------------------------------------------
 
 /// The `queryRef` a projection of `field` (as it is before `change`) gets after `change`, when
-/// it carries Desktop's name for the field (`Sales.Total`, `Sum(Sales.Amount)`; for other
-/// expressions of a renamed table, any `Table.…` name). `None` when it keeps its name.
+/// it carries Desktop's name for the field (`Sales.Total`, `Sum(Sales.Amount)`, a `GroupRef`'s
+/// `Sales.Region (groups)`; for other expressions of a renamed table, any `Table.…` name). `None` when it keeps its name.
 fn renamed_query_ref(change: &ModelChange, field: &FieldRef, query_ref: &str) -> Option<String> {
     use bicraft_report::query::default_query_ref;
     match field {
+        // named as its group column
+        FieldRef::Other { raw } if bicraft_report::query::group_ref(raw).is_some() => {
+            let mut renamed = raw.clone();
+            visit(
+                &mut renamed,
+                &mut |s| match change.matches_site(s).then(|| change.site_action(s)).flatten() {
+                    Some(a) => a,
+                    None => Action::Keep,
+                },
+            );
+            let old = default_query_ref(field)?;
+            let new = default_query_ref(&FieldRef::Other { raw: renamed })?;
+            (old.eq_ignore_ascii_case(query_ref) && new != query_ref).then_some(new)
+        }
+        FieldRef::Other { raw } if matches!(change, ModelChange::HierarchyRenamed { .. }) => {
+            let mut renamed = raw.clone();
+            follow_levels(&mut renamed, change, true, &mut Vec::new(), 0);
+            let old = default_query_ref(field)?;
+            let new = default_query_ref(&FieldRef::Other { raw: renamed })?;
+            (old.eq_ignore_ascii_case(query_ref) && new != query_ref).then_some(new)
+        }
         FieldRef::Other { raw } => {
             let ModelChange::TableRenamed { old, new } = change else {
                 return None;
@@ -1290,8 +1450,7 @@ pub(crate) fn follow_query_refs(report: &mut Report, before: &[Vec<QueryRefs>]) 
             }
         }
         for b in &mut report.bookmarks {
-            if let Some(state) = b
-                .document
+            if let Some(state) = Arc::make_mut(&mut b.document)
                 .get_mut("explorationState")
                 .and_then(|e| e.get_mut("sections"))
                 .and_then(|s| s.get_mut(page.as_str()))

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::bodies::unread;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, poly, svg_path};
 use crate::charts::Bx;
-use crate::data::{Ctx, Dataset, Fmt, PT, SelKey, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
+use crate::data::{Col, Ctx, Dataset, Fmt, PT, SelKey, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
 use crate::fmt::{fmt_cell, is_iso_date, iso_days};
 use crate::fonts::Font;
 use crate::hits::{Check, HitAction, HitShape};
@@ -375,19 +375,7 @@ pub fn slicer_v2(
         base_text(cv, ctx, &t, hf, p.header, 9.0, 13.7, Anchor::Start);
         top = 17.0;
     }
-    let numeric = col.is_some_and(|c| c.is_date() || c.is_num_type())
-        && vals
-            .iter()
-            .all(|x| x.as_f64().is_some_and(f64::is_finite) || x.as_str().is_some_and(is_iso_date));
-    let mode = if st.explicit {
-        st.mode.clone()
-    } else if st.range.is_object() || (numeric && vals.len() > 1 && b.h >= 60.0) {
-        "between".to_string()
-    } else if b.h < 50.0 {
-        "dropdown".to_string()
-    } else {
-        "list".to_string()
-    };
+    let mode = classic_mode(&st, col, &vals, b);
     match mode.as_str() {
         "dropdown" => dropdown(cv, ctx, b, top, &st, &items),
         "tiles" => tiles(cv, ctx, b, top, &st, &items),
@@ -429,6 +417,37 @@ pub fn slicer_v2(
             let level2 = ds.cols.len() > 1;
             list(cv, ctx, b, top, &st, &items, level2)
         }
+    }
+}
+
+/// The mode a classic slicer of values `vals` is drawn in: its own, else by its values and height.
+fn classic_mode(st: &State, col: Option<&Col>, vals: &[Value], b: Bx) -> String {
+    let numeric = col.is_some_and(|c| c.is_date() || c.is_num_type())
+        && vals
+            .iter()
+            .all(|x| x.as_f64().is_some_and(f64::is_finite) || x.as_str().is_some_and(is_iso_date));
+    if st.explicit {
+        st.mode.clone()
+    } else if st.range.is_object() || (numeric && vals.len() > 1 && b.h >= 60.0) {
+        "between".to_string()
+    } else if b.h < 50.0 {
+        "dropdown".to_string()
+    } else {
+        "list".to_string()
+    }
+}
+
+/// Whether slicer `v` of kind `kind` lists its items in its box `b`; a dropdown lists them once
+/// open, a range, a date or a text slicer never does.
+pub(crate) fn lists(v: &Value, kind: &str, ds: &Dataset, ctx: &Ctx<'_>, b: Bx) -> bool {
+    match kind {
+        "slicerList" | "slicerTiles" => true,
+        "slicer" => {
+            let st = state(v, kind, ctx);
+            let mode = classic_mode(&st, ds.cols.first(), &distinct(&ds.rows, 0), b);
+            matches!(mode.as_str(), "list" | "tiles")
+        }
+        _ => false,
     }
 }
 

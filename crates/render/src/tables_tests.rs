@@ -2044,8 +2044,38 @@ fn regions_matrix(bottom: bool) -> Value {
 /// members in the window or above one there, `body` saying where it is (the engine's
 /// `visual_rows::cut_matrix`, here over the renderer's [`crate::matrix_outline`]).
 fn body_window(m: &Value, from: usize, count: usize) -> Value {
-    let r_i = [0usize, 1];
-    let items = crate::matrix_outline(&m["data"], &r_i, &m["format"]["table"]);
+    // the member paths, numbered: the regions, then the items under them
+    let mut paths: Vec<Vec<Value>> = Vec::new();
+    for d in 1..=2 {
+        for r in m["data"]["rows"].as_array().unwrap() {
+            let p: Vec<Value> = (0..d).map(|i| r[i].clone()).collect();
+            // (each region's items come one after the other)
+            if paths.last() != Some(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    let number = |p: &[Value]| paths.iter().position(|x| x == p).unwrap_or(usize::MAX) as u32;
+    let members: Vec<Vec<u32>> = (1..=2usize)
+        .map(|d| {
+            (0u32..)
+                .zip(&paths)
+                .filter(|(_, p)| p.len() == d)
+                .map(|(n, _)| n)
+                .collect()
+        })
+        .collect();
+    let above: Vec<u32> = paths.iter().map(|p| number(&p[..p.len() - 1])).collect();
+    let items: Vec<(Vec<Value>, crate::RowKind)> = crate::matrix_outline(
+        &m["data"],
+        &members,
+        &|p| above[p as usize],
+        &|p| paths[p as usize].clone(),
+        &m["format"]["table"],
+    )
+    .into_iter()
+    .map(|(p, _, kind)| (paths[p as usize].clone(), kind))
+    .collect();
     let win = &items[from..(from + count).min(items.len())];
     let lead = match win.first() {
         Some((p, crate::RowKind::Closing)) => p.len(),
@@ -2215,4 +2245,130 @@ fn a_matrix_windows_subtotal_rows_at_the_bottom_start_on_their_total() {
         y("3,964,851").is_some() && y("3,964,851") < y("R41"),
         "R40's subtotal"
     );
+}
+
+/// A column was as wide as its first 201 rows ask, so the thousandth of a column of whole numbers
+/// read `1…` (G556): a reader who scrolls finds the longest values whole, and the columns do not move
+/// as they scroll; a picture for a file is as before.
+#[test]
+fn a_column_holds_the_values_past_its_first_rows() {
+    let rows: Vec<Value> = (0..1000)
+        .map(|i| json!([if i == 700 { 1_234_567 } else { i % 10 }, "x"]))
+        .collect();
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": theme(), "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+            "visuals": [{"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 600, "height": 300, "title": "",
+                "format": {"title": {"show": false}, "table": {"row_padding": 3, "font_size": 10.5}},
+                "data": {"status": "ok", "rows": rows, "columns": [
+                    {"name": "N", "role": "Values", "kind": "column", "data_type": "int64"},
+                    {"name": "K", "role": "Values", "kind": "column", "data_type": "string"}]}}]}]}
+    });
+    let draw = |hits: bool, first: usize| {
+        let o = RenderOptions {
+            system_fonts: false,
+            text_dump: true,
+            hits,
+            scroll: HashMap::from([("t".to_string(), first)]),
+            ..RenderOptions::default()
+        };
+        let none = HashMap::<String, Vec<u8>>::new();
+        let texts = render_page(&s, 0, &none, &FontBook::bundled_only(), &o)
+            .unwrap()
+            .texts;
+        let x = texts.iter().find(|t| t.text == "x").unwrap().x;
+        (texts.into_iter().map(|t| t.text).collect::<Vec<_>>(), x)
+    };
+    let (top, at_top) = draw(true, 0);
+    assert!(top.contains(&"0".into()), "{top:?}");
+    for hits in [true, false] {
+        let (there, at) = draw(hits, 700);
+        assert!(there.contains(&"1234567".into()), "{there:?}");
+        assert_eq!(at, at_top, "the columns stay where they are");
+    }
+    let (_, in_a_file) = draw(false, 0);
+    assert!(in_a_file < at_top, "{in_a_file} {at_top}");
+}
+
+/// What a visual draws, its note too.
+fn drawn(visual: Value) -> (Vec<String>, String) {
+    let s = json!({"version": 1, "model": {"culture": "en-US", "tables": []}, "report": {"theme": theme(),
+        "pages": [{"name": "p1", "display_name": "Page 1", "width": 12000, "height": 600, "visuals": [visual]}]}});
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        ..RenderOptions::default()
+    };
+    let p = render_page(
+        &s,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let texts = p.texts.into_iter().map(|t| t.text).collect();
+    (texts, p.visuals[0].note.clone().unwrap_or_default())
+}
+
+#[test]
+fn a_table_draws_every_column_or_says_how_many_it_leaves_out() {
+    let table = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("M{i}")).collect();
+        let columns: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"name": n, "role": "Values", "kind": "measure", "data_type": "double"}))
+            .collect();
+        let row: Vec<usize> = (0..n).collect();
+        let fields: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"role": "Values", "kind": "measure", "table": "T", "name": n}))
+            .collect();
+        json!({"name": "v", "type": "tableEx", "x": 0, "y": 0, "width": 12000, "height": 300, "fields": fields,
+               "data": {"status": "ok", "columns": columns, "rows": [row], "truncated": false}})
+    };
+    let (texts, note) = drawn(table(60));
+    assert!(texts.iter().any(|t| t == "M59"), "{texts:?}");
+    assert!(!note.contains("columns not drawn"), "{note}");
+    let n = crate::data::MAX_FIELDS + 7;
+    let (texts, note) = drawn(table(n));
+    assert!(note.contains("columns not drawn: 7"), "{note}");
+    assert!(texts.iter().any(|t| t == "Columns not drawn: 7"), "{texts:?}");
+}
+
+#[test]
+fn a_matrix_draws_the_values_that_are_texts() {
+    let field =
+        |role: &str, kind: &str, name: &str| json!({"role": role, "kind": kind, "table": "T", "name": name});
+    let column = |role: &str, kind: &str, name: &str, ty: &str| json!({"name": name, "role": role, "kind": kind, "data_type": ty});
+    let (texts, _) = drawn(
+        json!({"name": "v", "type": "pivotTable", "x": 0, "y": 0, "width": 900, "height": 300,
+        "fields": [field("Rows", "column", "G"), field("Values", "measure", "Best"), field("Values", "measure", "N")],
+        "data": {"status": "ok", "truncated": false, "rows": [["a", "first", 1], ["b", "second", 2]],
+            "columns": [column("Rows", "column", "G", "string"), column("Values", "measure", "Best", "double"),
+                        column("Values", "measure", "N", "double")],
+            "subtotals": [{"rows": 0, "columns": 0, "data": [[null, null, "over all", 3]]}]}}),
+    );
+    for t in ["Best", "first", "second", "N"] {
+        assert!(texts.iter().any(|x| x == t), "{t}: {texts:?}");
+    }
+}
+
+#[test]
+fn a_named_format_and_a_zeros_section_are_written_as_format_does() {
+    let text = |x: f64, f: &str| crate::value_text(&json!(x), f, "measure", "double", "en-US");
+    for (x, f, as_custom) in [
+        (0.25, "Percent", "0.00%"),
+        (1234.5, "Fixed", "0.00"),
+        (1234.5, "Standard", "#,0.00"),
+        (-1234.5, "Currency", "$#,0.00;($#,0.00)"),
+    ] {
+        assert_eq!(text(x, f), text(x, as_custom), "{f}");
+        assert_ne!(text(x, f), text(x, ""), "{f}");
+    }
+    assert_eq!(text(0.001, "+0.0;-0.0;none"), "none");
+    assert_eq!(text(18.0, "#,0.###"), "18");
+    // a field's own format in the visual: its `m` are minutes in a date's, letters in a number's
+    assert_eq!(crate::visual_date_format("General Number"), "General Number");
 }

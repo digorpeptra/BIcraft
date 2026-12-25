@@ -183,6 +183,19 @@ fn an_object_answer_is_a_key_value_tree() {
     h.get_by_label("row 000001");
 }
 
+/// A choice the command cannot do without is to be made: no default is promised.
+#[test]
+fn a_required_choice_does_not_promise_a_default() {
+    let mut h = app(Caps::DESKTOP);
+    form::open(h.state_mut(), "visual.export_bicraft_visual", json!({}));
+    steps(&mut h, 2);
+    let shown = |h: &Harness<'_, App>, text: &str| {
+        h.query_all(egui_kittest::kittest::By::new().predicate(|n| n.value().as_deref() == Some(text)))
+            .count()
+    };
+    assert_eq!((shown(&h, "(choose)"), shown(&h, "(default)")), (1, 0));
+}
+
 /// The form's inline answer uses the same grid: `dax.evaluate`'s rows in its columns' order.
 #[test]
 fn the_forms_answer_is_a_grid_too() {
@@ -488,7 +501,10 @@ fn the_model_menus_pick_their_objects() {
     assert_eq!(sent.last(), Some(&"role.remove"));
     let roles = h.state().loaded.as_ref().unwrap().snap["model"]["roles"].clone();
     assert_eq!(roles, json!([]));
-    // a rename opens its form with the query picked
+    // a rename opens its form with the query picked, the report to follow it
+    form::open(h.state_mut(), "table.rename", json!({"name": "Product"}));
+    let f = h.state().form.as_ref().unwrap();
+    assert_eq!(f.input("update_report").unwrap().flag, Some(true));
     h.state_mut().model_view.picked = Some(("expression.rename", json!({"name": "Root"})));
     steps(&mut h, 3);
     let f = h.state().form.as_ref().unwrap();
@@ -496,6 +512,75 @@ fn the_model_menus_pick_their_objects() {
         (f.id, f.input("name").unwrap().text.as_str()),
         ("expression.rename", "Root")
     );
+}
+
+/// [`rich`] with a measure whose name has spaces around it, as a file may hold.
+fn spaced() -> Session {
+    let mut s = rich();
+    let tables = &mut s.model.as_mut().unwrap().tables;
+    let mut odd = tables[0].measures[0].clone();
+    odd.name = " Odd ".into();
+    odd.expression = "1".into();
+    tables[1].measures.push(odd);
+    s
+}
+
+fn run_form(h: &mut Harness<'_, App>, id: &str, p: Value, new_name: (&str, &str)) -> Result<Value, String> {
+    form::open(h.state_mut(), id, p);
+    let f = h.state_mut().form.as_mut().unwrap();
+    f.input_mut(new_name.0).unwrap().text = new_name.1.into();
+    steps(h, 2);
+    form::run(h.state_mut());
+    steps(h, 6);
+    h.state().form.as_ref().unwrap().result.clone().unwrap()
+}
+
+/// A name typed in a form is the object's, or the form says which name is refused and why; the
+/// report follows a rename.
+#[test]
+fn names_typed_in_forms_are_kept_or_refused_by_name() {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, spaced));
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1280.0, 800.0));
+    steps(&mut h, 6);
+    let mut name = "Total".to_string();
+    for typed in ["It's [a]", "</b>&amp;", "\u{130}i", "SUM", "100%", "a#(lf)b"] {
+        let done = run_form(
+            &mut h,
+            "measure.rename",
+            json!({"name": name}),
+            ("new_name", typed),
+        );
+        assert!(done.is_ok(), "{typed}: {done:?}");
+        name = typed.to_string();
+        let snap = &h.state().loaded.as_ref().unwrap().snap;
+        assert!(
+            snap["model"].to_string().contains(&json!(typed).to_string()),
+            "{typed}"
+        );
+        let report = snap["report"].to_string();
+        assert!(!report.contains("[Total]"), "{typed}: {report}");
+    }
+    for typed in [" lead", "a\tb", &"x".repeat(2000)] {
+        let done = run_form(
+            &mut h,
+            "measure.rename",
+            json!({"name": name}),
+            ("new_name", typed),
+        );
+        let e = done.unwrap_err();
+        assert!(
+            e.contains(typed.trim().get(..1).unwrap()) && e.contains("measure name `"),
+            "{e}"
+        );
+    }
+    let done = run_form(
+        &mut h,
+        "measure.rename",
+        json!({"name": " Odd "}),
+        ("new_name", "Even"),
+    );
+    assert!(done.is_ok(), "{done:?}");
 }
 
 /// The browser shows and takes its own chord for what it keeps (Ctrl+N is New on the desktop,
@@ -556,4 +641,31 @@ fn the_browser_shows_its_own_chord_for_new() {
         opened == Some("model.new") || sent.contains(&"model.new"),
         "{opened:?} {sent:?}"
     );
+}
+
+/// Alt+Q opens the palette in a browser too, since Firefox keeps Ctrl+Shift+P for itself; the list
+/// of shortcuts says so there, and there only.
+#[test]
+fn the_palette_has_a_second_chord_in_a_browser() {
+    for (caps, takes) in [(Caps::BROWSER, true), (Caps::DESKTOP, false)] {
+        let mut h = app(caps);
+        h.key_press_modifiers(Modifiers::ALT, Key::Q);
+        steps(&mut h, 3);
+        assert_eq!(h.state().palette.is_some(), takes);
+        let os = egui::os::OperatingSystem::Windows;
+        let (_, keys) = crate::shortcuts_list::rows(crate::i18n::Lang::En, takes, "palette", os);
+        assert_eq!(keys.iter().any(|(k, _)| k == "Alt+Q"), takes, "{keys:?}");
+        assert!(keys.iter().any(|(k, _)| k == "Ctrl+Shift+P"), "{keys:?}");
+    }
+}
+
+/// Ctrl+F and Ctrl+H are the browser's but where the app has a text to search.
+#[test]
+fn the_browsers_find_is_left_to_it_on_the_report() {
+    let mut h = app(Caps::BROWSER);
+    let finds = |h: &Harness<App>| crate::keyboard::finds(h.state(), &h.ctx);
+    assert!(!finds(&h));
+    h.state_mut().tab = Tab::Query;
+    steps(&mut h, 3);
+    assert!(finds(&h));
 }

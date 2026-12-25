@@ -71,7 +71,8 @@ fraction on day 0 (1899-12-30), which is how Power BI stores `time` columns.
   unterminated quote are syntax errors.
 - **Delimiter.** Given explicitly, or auto-detected among tab, `;` and `,`: the first 20 records
   are split with each candidate, and the candidate that yields more than one field, consistently,
-  with the most fields wins (ties: tab, then `;`, then `,`); fallback `,`.
+  with the most fields wins (ties: tab, then `;`, then `,`); fallback `,`. A comma that is only ever
+  between two digits, in records another candidate cuts evenly, is a decimal comma and not a candidate.
 - **Header.** `has_header` (default on) takes names from the first record (trimmed; an empty name
   becomes `ColumnN`). Without a header, columns are `Column1…N`. Duplicate names (case-insensitive)
   are an error.
@@ -82,8 +83,9 @@ fraction on day 0 (1899-12-30), which is how Power BI stores `time` columns.
 - **Types.** `column_types` sets types by column name (case-insensitive); a cell that does not
   parse is `Error::Value { row, column }`. Other columns are inferred (unless `infer_types` is
   off, which reads them as text): the first of **int64 → double → dateTime → boolean** that
-  every non-empty cell parses as, else **string**; an all-empty column is string. Fixed decimal
-  is never inferred (ask for it explicitly).
+  every non-empty cell parses as, else **string**; an all-empty column is string. Numbers with the
+  culture's currency symbol make a fixed decimal column. Numbers may be written as
+  [below](#text-files-of-other-countries-g530-2026-12-24).
 
 ### Culture
 
@@ -95,13 +97,81 @@ culture is `.` and month/day/year.
 | Kind | Accepted text |
 |---|---|
 | int64 | optional sign, ASCII digits, fits in i64 (`007` is 7) |
-| double | optional sign, digits with at most one culture decimal separator, optional exponent (`1,5e3` in fr-FR). No thousands separators. `NaN`/`inf` only with an explicit type. |
+| double | optional sign, digits with at most one culture decimal separator, optional exponent (`1,5e3` in fr-FR); separators between thousands, a per cent sign and brackets as [below](#text-files-of-other-countries-g530-2026-12-24). `NaN`/`inf` only with an explicit type. |
 | decimal | as double, rounded half away from zero to 4 places, range-checked |
 | dateTime | ISO 8601 first: `2026-01-05`, `2026-01-05T13:45[:00[.123]]` (`T` or space), optional `Z` or `±hh:mm` (converted to UTC). Then the culture short date: `d/m/yyyy` (DMY), `m/d/yyyy` (MDY) or `yyyy/m/d` (YMD), separators `/`, `-` or `.`, 4-digit years, optional ` H:MM[:SS[.fff]]` and ` AM`/` PM`. Millisecond precision. |
 | boolean | `true` / `false`, any case |
 
 With fr-FR, `1,5` is a number and `1.5` is text; a `,`-delimited fr-FR file must quote such
 numbers, which is why fr-FR exports use `;`.
+
+### Text files of other countries (G530, 2026-12-24)
+
+What a file read by `table.import {csv}`, `source.navigate` and Enter data may hold, in the culture given or
+the model's (`crates/data/src/textforms.rs`). These rules are BIcraft's own choices, not compared with Desktop's
+detection.
+
+| Form | Read as |
+|---|---|
+| `1.234,50` (de-DE), `1’234.50` or `1'234.50` (de-CH), `1,23,456.50` (en-IN) | a number whose separators stand between thousands (in India also between groups of two before the last three), one separator all along, no zero in front: `1,5` in en-US, `001 234` and `1 23` are texts |
+| `1 234,50` (fr-FR, sv-SE, pl-PL) | the same with a plain, no-break, narrow no-break or thin space |
+| `(12,50)`, `−5` (U+2212) | a negative number |
+| `12,5 %` | a hundredth; a column where only some numbers have the sign is text |
+| `1.234,50 €`, `-£5.10`, `CHF 5.10` | a fixed decimal, with the culture's own symbol only |
+| `05914` beside `71239` | a text: whole numbers all of one width, three digits or more, of which one starts with a zero, are codes (G618). `07` beside `12`, and `007` beside `8`, are numbers |
+| `05/01/26` | a date of 1950 to 2049, day and month written with two digits (`1.2.10` stays text); not in a culture that writes the year first |
+
+The type step of a query is read by Power Query's rules, which accept less (a plain or U+00A0 space between thousands is an
+error in fr-FR, as are `1'234` in de-CH and `−5`). Since 2026-12-24 (G632) Get data writes a step before it that
+replaces these characters in the columns that need it (`Table.ReplaceValue(…, " ", "", Replacer.ReplaceText, {…})`). A column gets
+a type only when these steps give every text looked at the value it writes; else it stays text: one later text whose spaces are not
+between thousands (`01 23 45`) is enough. The invariant culture, `table.import`'s default, takes no separator between
+thousands.
+
+A column of percentages is typed `Percentage.Type` (G632) and its model column gets the format string `0.00%`; the one
+Desktop writes for that type was not compared.
+
+**Remarks.** The same texts often read in two cultures, with other values. `source.navigate`'s items and
+`query.detect_types` answer `warnings: [{column, kind, text, read?, other?, row, count, message}]`, `table.import` the
+messages among its `warnings`, and the app's Navigator shows them above the preview:
+
+| `kind` | Said when |
+|---|---|
+| `day_month` | every date of the column reads with the day and the month swapped, one of them to another day |
+| `separator` | every number with a point or a comma has three digits after it: `1.234` is 1.234 or 1234 |
+| `groups` | a separator taken for one between thousands is not where thousands are: `1,5` is 15 in en-US, as .NET's parsers read it |
+| `unread` | a text the type step cannot read: its cell is blank |
+| `zeros` | digits after a zero are read as a number (`01001` beside `2002` is 1001) (G578); codes of one width are texts, with nothing to say |
+| `nested` | a column of lists or records is left out of the item (G578) |
+| `skipped` | lines above the table are left out (G578) |
+| `marks` | `NA`, `-`, `..` and the like stand among numbers or dates: the column is kept as text (G632) |
+| `cut` | the lines are cut into columns where all of them have spaces (G632) |
+| `characters` | a character that could not be read, or a sign or capital out of place in a word (`z³oty`, `£ódŸ`): another code page |
+
+The first two are not said when the file's culture is given, nor when another column proves the order or the
+separators (`06/20/2026`, `12.5`). A local file is looked at up to its 100,000th row, a folder's files appended up to
+the 5,000th, a file behind a connector in the rows types are detected from. Not looked at when the types are not
+detected.
+
+**Marks for a missing value (G632, 2026-12-24).** `NA`, `n/a`, `#N/A`, `NaN`, `null`, `none`, `nd`, `k.A.`, `s/d` and a few more words, or a
+sign alone or up to four times (`-`, `–`, `.`, `…`, `*`, `?`, `:`, `/`, `#`), in the rows types are detected from, make a column of
+numbers or dates text, as nothing says what the file means by them (a `*` may be a number kept secret, a `-` a
+zero). The column is remarked (`marks`), and the item's `blank_marks: {m, warnings}` holds the query that makes them null
+(`Table.ReplaceValue(…, "NA", null, Replacer.ReplaceValue, {…})`, a step per mark) and then types the column, with what is
+left to remark; the Navigator's **Make the marks blank** takes it, and gives the first query back. It is not offered for a
+column with any other text in the rows looked at, nor for codes with zeros in front. Marks met only after the first 200 rows leave the
+column its type, are remarked as `unread`, and are in `blank_marks` too. The same for the cells of a workbook and
+the values of a JSON document.
+
+**At a refresh (G632).** `model.refresh` answers in its `warnings`, for each table read again, the columns with values that did not read
+as their type and how many: the load leaves them blank, in every kind of source. A table whose source did not
+change keeps its rows and says nothing.
+
+**Encoding.** A byte order mark, else UTF-16 when every other byte is mostly zero, else UTF-8 when the first 64 KB
+read so, else the Windows code page of the culture's language (1250 in pl-PL, 932 in ja-JP, 1252 in fr-FR;
+[code page identifiers](https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers)). In a culture
+of 1252, bytes this page has no character for are Japanese when they read so throughout. `encoding` gives it. Code
+pages 932, 936, 949, 950, 51932 and 54936 are read by the `encoding_rs` crate, in `Csv.Document` too.
 
 ### Writer
 
@@ -137,6 +207,7 @@ the ones Desktop generates for local data.
 | `connectors` | empty | The connectors the evaluation may run (*Connectors*); empty: none. |
 | `clock_utc_ms` | `None` | What `DateTimeZone.UtcNow()` / `FixedUtcNow()` return (ms since 1899-12-30 UTC); `None`: unsupported. |
 | `clock_local_offset_minutes` | `None` | Local time minus UTC (minutes) for `DateTime.LocalNow()`, `DateTimeZone.LocalNow()` and their `Fixed` forms, with `clock_utc_ms`; `None`: unsupported. The engine passes the process's local clock at the evaluation's instant (below, "Clock"). |
+| `local_zone` | `None` | The time zone that offset is the present one of: converts instants other than now ("Clock" below); `None`: the one offset at every date. |
 | `strict_errors` | `false` | When set, a cell holding an M error is `Error::Value { row, column }`. By default it loads as a blank, as Desktop does whether or not the model sets `returnErrorValuesAsNull`. |
 | `privacy` | off | The data privacy firewall (the engine always turns it on unless the user confirmed a file's option to ignore the levels): `enforce`, the levels set (`SourceLevel {kind, source, level}`) and the query name its errors show (*Privacy levels and the firewall*). |
 | `by_rows` | `false` | Every table step evaluated row by row, none by blocks (*Steps by blocks*): the same tables, slower. For the tests and benchmarks that compare the two; no command sets it. |
@@ -320,7 +391,8 @@ value): `{1, 2, 4}` → `2.333333333333333`, `{-1, 2, 10}` → `3.66666666666666
 A Power BI model holds no binary column: Microsoft Learn (*Data types in Power BI*, "Binary type",
 read 2026-12-23) says that such columns are not supported in the model and advises removing them
 as a query's last step. Since 2026-12-23 (G68) a load leaves them out, whatever the source, and
-names them in its `warnings`; before, one binary value refused the whole table. This holds for
+names them in its `warnings`; before, one binary value refused the whole table. The fast path of a
+Parquet file does not read them, so damage in such a column alone does not stop the load. This holds for
 the columns whose M type is `binary`; a binary value in a column of no type (`any`) is still
 refused, with its row.
 
@@ -340,7 +412,8 @@ refused, with its row.
 - The editor's preview shows the values as `[Binary]`.
 
 What Power BI Desktop does with such a column when it loads was not observed here. A Parquet file
-or a database file with a binary column is read by the general path, not by the fast one.
+or a database file with a binary column is read by the general path, not by the fast one. The rows of an answer
+kept until its columns of no type have one are kept without the binary columns.
 
 ### Conversions and text (as Desktop does them)
 
@@ -479,7 +552,7 @@ compared with Desktop.
 | Functions, host (fifth lot) | `Function.ScalarVector(scalarFunctionType, vectorFunction)`: a function of the scalar type (`Value.Type` gives it, its argument count is checked) that passes the vector function a one-row table of its arguments (a column per parameter, named and typed as the type says) and gives the one item of the list it returns (another count or a non-list is an error). BIcraft never batches the calls of a column, which gives the same results when the vector function gives each row its own result, as the reference requires. `Function.IsDataSource(function)`: true for `File.Contents`, `Folder.Contents`, `Folder.Files`, an allowed connector's function and the connector namespaces BIcraft never opens, false otherwise. The reference marks the next ones for internal use and describes no result: `Function.InvokeWithErrorContext(function, context)` calls the function without arguments, `Action.WithErrorContext(action, context)` gives the action, `Table.WithErrorContext(table, context)` and `Table.ReplaceRelationshipIdentity(table, identity)` give the table (BIcraft keeps no error context or relationship identity), `Value.Versions(value)` an empty table and `Module.Versions()` an empty record (no versions, no extension module). `Diagnostics.ActivityId()` and `Diagnostics.CorrelationId()`: two different GUID-shaped texts of BIcraft's own, the same for every call of an evaluation, drawn from the caller's clock; null without it. `Comparer.Ordinal` and `Comparer.OrdinalIgnoreCase` are catalogue functions now (two parameters, a number back), as `#shared` lists them, and behave as before. The context and identity parameters are typed `any`, our reading |
 | Native queries, Arrow, workbook (sixth lot, 2026-12-11) | `Value.NativeQuery(target, query, parameters, options)` runs a query in the source's own language on a database's node of an allowed SQL connector (*Native queries* under *Connectors* below); on any other value it is an `Expression.Error`. `Arrow.Document`, `Arrow.FromBinary` and `Arrow.ToBinary` read Arrow IPC files and streams and write streams ([arrow.md](arrow.md)). `Excel.CurrentWorkbook()` reads the workbook a query runs in, which only Excel hosts: refused with that reason. Left, with the reason: `Pdf.Tables` (no PDF reader in the tree: decoding content streams, fonts and text positions, then finding tables in the layout, is a reader of its own; its pages added by the ninth lot, below), `Access.Database` (not attempted: it needs a description of the Access file format under a permissive licence; mdbtools is GPL and is not read; added by the tenth lot, below, from Jackcess), `RData.FromBinary` (not attempted: R's serialization format still needs a source BIcraft may learn from; added by the eleventh lot, below, from the MIT `rdata` and `librdata` readers), `Tables.GetRelationships` and `Table.FilterWithDataTable` (the reference describes no result; BIcraft's tables carry no foreign keys to relate; both added by the seventh lot, below) |
 | Parquet metadata, SQL expressions (eighth lot, 2026-12-12) | `Parquet.Metadata(binary)`: Microsoft Learn has no page for it and Desktop's library gives only its arity, so the record follows the Apache Parquet specification's `FileMetaData`: `version`, `schema`, `num_rows`, `row_groups` (each with its column chunks), `key_value_metadata`, `created_by`, enumerations by the specification's names, read from the footer only (a nested file gives its metadata too); fields and shapes in [parquet.md](parquet.md) *Metadata*. `SqlExpression.SchemaFrom(schema)` and `SqlExpression.ToExpression(sql, environment)`: the reference marks both for internal use; the first describes no behaviour, the second converts SQL to M code without naming the SQL dialect read or the M written, so both are refused with that reason (their arguments checked against the catalogue first). None was compared with Desktop |
-| PDF pages (ninth lot, 2026-12-12) | `Pdf.Tables(pdf, options)`: a row per page of an unencrypted PDF file, `Id` and `Name` `Page001`…, `Kind` "Page", `Data` the page's text in rows by baseline and columns by horizontal gaps (text columns `Column1`…, BIcraft's own rules), from fonts with a `ToUnicode` map or a standard encoding; `StartPage` and `EndPage` select pages; a page whose text cannot be known (a CID font without `ToUnicode`, a built-in encoding, an unknown glyph name) or that holds only images gives an error in its `Data`; encrypted files are refused. Since the second lot (2026-12-12), rows `Table001`…, `Kind` "Table", follow the pages: ruled grids and blocks of aligned text (BIcraft's own rules), joined across pages unless `MultiPageTables` is false; `EnforceBorderLines = true` is accepted, `Implementation` and other options are refused with their reason. The reader, its sources and caps: [pdf.md](pdf.md). Not compared with Desktop |
+| PDF pages (ninth lot, 2026-12-12) | `Pdf.Tables(pdf, options)`: a row per page of an unencrypted PDF file, `Id` and `Name` `Page001`…, `Kind` "Page", `Data` the page's text in rows by baseline and columns by horizontal gaps (text columns `Column1`…, BIcraft's own rules), from fonts with a `ToUnicode` map or a standard encoding; `StartPage` and `EndPage` select pages; a page whose text cannot be known (a CID font without `ToUnicode`, a built-in encoding, an unknown glyph name) or that holds only images gives an error in its `Data`; encrypted files are refused. Since the second lot (2026-12-12), rows `Table001`…, `Kind` "Table", follow the pages: ruled grids and blocks of aligned text (BIcraft's own rules), joined across pages unless `MultiPageTables` is false. Since 2026-12-23 (G440) merged cells keep their text whole, rows without lines between them and pages drawn sideways are read, and `EnforceBorderLines` is honoured both ways; `Implementation` takes `"1.3"`, the older versions are refused by name. The reader, its sources and caps: [pdf.md](pdf.md). Not compared with Desktop |
 | Relationships, internal filter (seventh lot, 2026-12-11) | `Tables.GetRelationships(tables, dataColumn)` follows its reference page: the relationships among the tables in the column `dataColumn` (`Data` when null) of a table shaped like a navigation table. The page gives no result shape; BIcraft answers a table of columns `FromTable` (text), `FromColumns` (list), `ToTable` (text), `ToColumns` (list), our own. A table built in M carries no relationship. A connector's tables as navigated carry their source's foreign keys (2026-12-12): a row per key whose two tables are both in the column, `FromColumns` and `ToColumns` in key order, a table named by its row's `Name`, read in one catalog query per source (per database for `Sql.Databases`): SQL Server's `sys.foreign_keys` and `sys.foreign_key_columns`, PostgreSQL's `pg_constraint` (a partition's copy of its parent's key left out), MySQL's `information_schema.KEY_COLUMN_USAGE` (the databases the navigation lists). Another connector's table, a table a step changed and a native query's table are refused with that reason rather than answered as unrelated. The catalog queries were tried on each connector's fake server only; a missing column or a cell that is neither a table nor null is an `Expression.Error`. `Table.FilterWithDataTable(table, dataTableIdentifier)`: the reference marks it for internal use and describes no behaviour, so it is refused with that reason. Neither was compared with Desktop |
 | Access databases (tenth lot, 2026-12-13) | `Access.Database(database, options)` reads Jet 4 (`.mdb`) and ACE (`.accdb`) files with `bicraft-access` ([access.md](access.md)): a navigation table `Name`, `Data`, `Schema` (empty), `Item` (the name), `Kind`, the user tables first (`Kind` "Table"), then the saved queries (`Kind` "View"), each sorted by name; a table's `Data` its rows typed from the column types (text, memo, yes/no, byte, integer, long, large number, single, double, currency, date/time, GUID as `Guid.From` writes it, decimal, binary), deleted rows left out; OLE, attachment, multi-value and extended-date cells, a linked table's `Data` and a saved query's `Data` are errors saying why (BIcraft runs no Access query). `CreateNavigationProperties` is accepted and adds nothing; other options, encrypted and password-protected files, and Jet 3 files are refused. The shape is BIcraft's reading (the Learn page describes no result) and nothing was compared with Desktop; the tests read databases BIcraft's script created with the Access database engine (`oracles/access-fixtures`) |
 | Access databases, second lot (2026-12-13) | Each table of `Access.Database`'s navigation table is read the first time its `Data` is used (field and item access, library calls, `try`, comparisons read it), once; a table that does not read is an error there, never when the database is listed. Get data's *Access database* entry and `source.navigate {kind: access}` list the tables and saved queries (*Navigator* below); load and refresh run their queries. Saved queries' SQL is still not rebuilt ([access.md](access.md), *Left*) |
@@ -838,14 +911,15 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 
 | Source | Items | Query |
 |---|---|---|
-| Excel (`.xlsx`, `.xlsm`) | each sheet, table and defined name | `Excel.Workbook(File.Contents(p), null, true)`, `Source{[Item=…,Kind=…]}[Data]` |
+| Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`), OpenDocument (`.ods`) | each sheet, table and defined name | `Excel.Workbook(File.Contents(p), null, true)`, `Source{[Item=…,Kind=…]}[Data]` |
 | Text/CSV (`.csv`, `.tsv`, `.txt`, `.prn`) | the file | `Csv.Document(File.Contents(p),[Delimiter=…, Encoding=65001 or 1252, QuoteStyle=QuoteStyle.Csv])` |
 | JSON | a list: the file; a record: the record and each list or record field | `Json.Document(File.Contents(p))`, then `Table.FromRecords` (records) or `Table.FromList` (other values), `Record.ToTable` |
 | XML | the root element (named after it) and each element path whose cells hold tables (`root/child/…`), depth first; a path whose tables hold only nested tables is not listed | `Xml.Tables(File.Contents(p))`, then per path segment a step named after the element, `Table.Combine(List.Select(<previous>[<element>], each _ is table))` (each parent's tables appended), then `#"Removed Nested Tables" = Table.RemoveColumns(…)` when columns hold tables, so the item loads. BIcraft's own steps over its own `Xml.Tables` shape (*Added in G108* above), not Desktop's: Desktop's XML Navigator was not observed. A child element that is a single text element in one parent and a table in another keeps only its tables |
 | Access (`.accdb`, `.mdb`) | each table and saved query (`Table`, `View`), in the navigation table's order | `Access.Database(File.Contents(p), [CreateNavigationProperties=true])`, `_<item> = Source{[Schema="",Item=…]}[Data]`, no type step (the file types the columns); a simple saved query's item previews its rows, another has the error saying why with its SQL ([access.md](access.md), *Get data*, *Saved queries*) |
 | SQLite (`.db`, `.sqlite`, `.sqlite3`, `.db3`) | each table and view (`Table`, `View`), in schema order | `Odbc.DataSource("driver={SQLite3 ODBC Driver};database=p", [HierarchicalNavigation=true])`, `<name>_Table = Source{[Name=…,Kind="Table"]}[Data]` (`_View` for a view), no type step (the declared columns type it); a view outside BIcraft's SQL subset ([local-sql.md](local-sql.md)) has an error naming the construct. The shape of Desktop's ODBC Navigator with hierarchical navigation for a driver without catalogs or schemas, from Microsoft Learn's ODBC connector page; not compared with Desktop (no SQLite ODBC driver installed) ([sqlite.md](sqlite.md), *As a data source*) |
 | DuckDB (`.duckdb`, `.ddb`; kind `duckdb` for another extension) | each schema's tables then views (`Table`, `View`), schemas in catalog order; an item whose name another schema also has is named `schema.name` | `Odbc.DataSource("driver={DuckDB Driver};database=p", [HierarchicalNavigation=true])`, `<db>_Database = Source{[Name=…,Kind="Database"]}[Data]`, `<schema>_Schema = <db>_Database{[Name=…,Kind="Schema"]}[Data]`, `<name>_Table = <schema>_Schema{[Name=…,Kind="Table"]}[Data]` (`_View` for a view), no type step (the file types its columns); a view outside BIcraft's SQL subset ([local-sql.md](local-sql.md)) has an error naming the construct. The shape of Desktop's ODBC Navigator with hierarchical navigation for a driver with catalogs and schemas, from Microsoft Learn's ODBC connector page; not compared with Desktop (no DuckDB ODBC driver installed) ([duckdb.md](duckdb.md), *As a data source*) |
-| Folder | the file list, and `<folder> (combined)` when it holds CSV files | `Folder.Files(p)` then `Table.SelectColumns` (without `Content`); the combined item `Table.Combine` of the `.csv` files read as the first one |
+| ZIP archive (`.zip`) | the items of each file in it, and its CSV files appended when they have the same headers | the archive's list of files read with `Binary.Range`, one of them unpacked with `Binary.Decompress`, then the query of a file of its kind ([archives.md](archives.md)) |
+| Folder | the file list, `<folder> (combined)` when it holds CSV files, then the items of its ZIP archives ([archives.md](archives.md#behind-a-url-and-in-a-folder)) | `Folder.Files(p)` then `Table.SelectColumns` (without `Content`); the combined item `Table.Combine` of the `.csv` files read as the first one |
 | SQL Server database (`server`, `database`, `query?`) | each user table and view, or the SQL statement's result | `Sql.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `Sql.Database(server, database, [Query=…])` ([tds.md](tds.md)) |
 | PostgreSQL database (`server`, `database`, `query?`) | each table, view, materialized view and foreign table the user may read, or the SQL statement's result | `PostgreSQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `PostgreSQL.Database(server, database, [Query=…])` (*PostgreSQL* below) |
 | OLE DB (`connection_string`, `query?`), a SQL Server provider (2026-12-15) | each table and view of the database by schema, or the SQL statement's result | `OleDb.DataSource(connection_string)`, `<schema>_Schema = Source{[Name=…,Kind="Schema"]}[Data]`, `<table>_Table = …{[Name=…,Kind="Table"]}[Data]`; through `MSDASQL` as ODBC's below; with a statement `OleDb.Query(connection_string, query)` ([oledb.md](oledb.md)); not compared with Desktop |
@@ -865,16 +939,64 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 | Smartsheet (`region?`, `within?`) | without `within`, the workspaces (`Kind` `Workspace`, each naming its `within`), then every sheet and every report; with it, that workspace's or folder's folders, sheets and reports | `SmartsheetGlobal.Contents(region)`, then each level by `Id` ([smartsheet.md](smartsheet.md)) |
 | SharePoint list (`url`, a site) | each list of the site that is not hidden, named by its `Title` (`Kind` `Table`) | `SharePoint.Tables(url, [Implementation = "2.0", ViewMode = "All"])`, `Source{[Id="<id>"]}[Items]` in a step named after the list's id ([sharepoint.md](sharepoint.md)) |
 
-The delimiter is the one given, else tab for `.tsv`, else the most frequent of `,` `;` tab `|` in
-the first line. The encoding is 65001 when the first bytes are valid UTF-8, else 1252. The first
+The delimiter is the one given, else the one a first line `sep=;` names, else tab for `.tsv`, else the one of
+`,` `;` tab `|` that cuts the first 20 records into the most fields, as many each (a decimal comma aside), else
+the one most of the first 60 lines are cut into as many fields by, else white space when it cuts every line into as
+many, else the most frequent in the first record. The encoding is the file's as found or given
+([Text files of other countries](#text-files-of-other-countries-g530-2026-12-24)). The first
 row is promoted (`Table.PromoteHeaders(…, [PromoteAllScalars=true])`) when it reads as headers:
-no cell is a number, at least one is not empty, and a second row follows (CSV). A last
-`#"Changed Type"` step types the columns detected from the first 200 rows; `detect_types: false`
-leaves it out. A workbook is listed from the first two rows of each sheet (enough to tell a
+no cell is a number but years in order, at least one is not empty, and a second row follows (CSV). A last
+`#"Changed Type"` step types the columns detected from the first 200 rows, corrected by the first 100,000 of a
+local text file ([Shapes of real files](#shapes-of-real-files-g578-2026-12-24)); `detect_types: false`
+leaves it out. With `culture`, the types are detected in it and the step names it
+(`Table.TransformColumnTypes(…, {…}, "de-DE")`). A workbook is listed from the first two rows of each sheet (enough to tell a
 header row); its type detection reads the first rows of the item only (*First rows only* below),
-so listing a large sheet does not load it. `Csv.Document` is written without `Columns=`, unlike
-Desktop's usual query. An item
+so listing a large sheet does not load it. A first row that stands above the headers is not promoted (since
+2026-12-24, G582): one cell, then blank rows, then a row of several cells; or at most half as many cells as
+the second row, which has three or more (a title, the names of groups of columns). Its first 5,000 rows are read
+as a text file's 100,000 are: whole numbers followed by decimals are numbers, codes that start as whole
+numbers (`2`, then `2A`) are texts, a column blank at first gets the type of its later values, and the
+texts the types do not read (a `Total` under dates) are remarked in `warnings`. `Csv.Document` is written without `Columns=`, unlike
+Desktop's usual query, but when the first line has fewer fields than the others. An item
 whose first rows do not load keeps its query and gives the reason (`error`).
+
+### Shapes of real files (G578, 2026-12-24)
+
+What public data files have and our synthetic ones had not, seen by importing them with `source.navigate` and
+`source.load` ([the sources](../gaps-open.md#g578-real-public-files-what-is-left-2026-12-24)). The rules are
+BIcraft's own, not compared with Desktop's Navigator; each has a synthetic file in
+`crates/data/src/m/tests_real_shapes.rs`.
+
+| Shape | What was wrong | Now |
+|---|---|---|
+| JSON records that lack a field, or have one the first lacks | the item did not load, or the field was missing | `Table.FromRecords(…, {every field}, MissingField.UseNull)` |
+| JSON records inside records (GeoJSON's `properties`), lists inside records | the item did not load | records become columns `properties.name`; columns of lists are removed and remarked (`nested`) |
+| A JSON record of records (`{"75": {…}, "13": {…}}`) | one item per record; a file of 34,006 did not finish in 100 s | one table with the key as `Name`; the records are listed one by one up to 20 |
+| JSON rows as lists beside a list of names (`columns`, `data`) | the item did not load | `Table.FromRows(rows, names)` |
+| One JSON record per line, `.jsonl` or `.json` | refused | `Lines.FromBinary`, `Json.Document` on each line |
+| Digits after a zero in a JSON text (`"01"`) | a whole number | text |
+| The same in a text file (`01001`) | a whole number, without a word | text when the codes have one width (G618); else still a whole number, remarked (`zeros`) |
+| Codes that are numbers in the first 200 rows (`20A` at row 8,225) | blank cells, remarked | text. A mark for a missing number (`n/a`) leaves the numbers and is remarked |
+| A column blank in the first 200 rows | text, so no sum | the type of its first values in 100,000 rows |
+| Whole numbers, then decimals | rounded | a decimal number |
+| Years as headers (`Country,1960,1961`) | `Column1`, `Column2`… and the names a row | headers |
+| Lines of a title or notes above the table, `sep=;` | one column, the others lost | `Table.Skip`, remarked (`skipped`) unless blank or `sep=` |
+| A header with fewer fields than the rows | the last fields lost | `Columns=` the rows' |
+| Names that differ by their case (`ID`, `id`) | the item did not load | the second is `id_1` |
+| A name that ends or starts with a space | the model could not be saved nor refreshed | found by its exact name |
+| Columns lined up with spaces | one column whose name was the first row | cut by white space when every line has as many words and none starts with a space; else at the positions where every line has a space (below, G632); else one column, its first row kept |
+| `.gz` files, of one or several members | refused; only the first member was read by `Binary.Decompress` | `Binary.Decompress(…, Compression.GZip)`, every member; unpacked as it is read, so a text file of any size loads as an unpacked one does (G632) |
+| Lists two records deep or more in a JSON document (`{"cases": {"values": […]}}`) | not listed; the document's own item did not load | an item each, named by its path (`cases.values`), up to six records deep; the item of a record holds its own values, without its lists and records (G632) |
+| A sheet of whole numbers, then decimals after row 200 | rounded | a decimal number: the scan that finds the sheet's used range notes the columns with a fraction (G632) |
+| A Parquet file of nested columns | its first 200 rows decoded the whole row group | only the pages those rows need |
+| `.dat`, `.tab`, `.asc`, `.geojson`, `.ndjson` | `kind` to be given | known |
+
+**Files of fixed width (G632, 2026-12-24)** (`crates/data/src/linedup.rs`). A text file that no delimiter cuts is looked at line by line, up
+to its first 8 MB: the places where every line has a space separate the columns, two places at least when there are fewer
+than 20 lines, and never under five lines or with a tab. Words that begin and end at other places from line to line go on from the column
+before them (`NORTH PIER`). A column begins where its texts do; one lined up on the right begins just after the column before it, so
+that a longer number is not cut. The query is `Csv.Document(…, [Delimiter={0, 12, 21}, Columns=3, …])`, then `Text.Trim` on each column. The first line is
+headers when it has a name for each column and some column has a number in every other line. The cut is remarked (`cut`).
 
 ### Files
 
@@ -937,6 +1059,24 @@ CSV files load without building an M value per cell when the query has the commo
 records). `read_csv` (`table.import {csv}`) uses the same tokenizer
 (`crates/data/src/csv_fast.rs`).
 
+- **Also taken (G632, 2026-12-24).** The file may be packed: `Binary.Decompress(File.Contents(path), Compression.GZip)` is unpacked as the
+  blocks are read (`crates/data/src/gunzip.rs`), what it unpacks to counted against `max_file_bytes`. `Table.ReplaceValue` steps
+  may stand before the type step, on columns it types: a text without a digit replaced by null (`Replacer.ReplaceValue`), or a
+  space, an apostrophe or a character beyond ASCII replaced in a column of numbers (`Replacer.ReplaceText`). None of these is
+  in a field read in place, so only the other fields go through them, and a query without such steps is read as before.
+  On columns of texts (2026-12-24, G490) such steps may stand before or after the type step: any text replaced by null, an
+  empty one included, or any part of the texts by another. A step after the types that names a column of numbers or
+  dates too leaves it as it is, as the evaluator does: no number is a text.
+- **Only the columns kept (G725, 2026-12-24).** `Table.SelectColumns` and `Table.RemoveColumns`, with a plain list of
+  names, may stand before or after the type step: a column not kept is not converted, and several in a row are
+  passed over together, eight bytes at a time, unless a quote is met.
+- **Files put together (G725, 2026-12-24).** `Table.Combine({A, B, …})`, each a query of this shape or a
+  Parquet file's, is read file by file into the same sink (`crates/data/src/m/fastcombine.rs`), the type step
+  and the choices of columns after it made in each. The names and types in M of every file's columns are
+  read first: when they are not the same, in the same order, the evaluator combines them, as it does
+  under the privacy firewall, for an untyped column, and for tables that are other queries.
+- **Also taken (G714, 2026-12-24).** A file the query takes out of a ZIP archive, and the text files of one appended
+  ([archives.md](archives.md#large-archives)): its bytes are read where they are in the archive and unpacked as the blocks are read.
 - **Same result.** Names, types, values, blanks, date kinds and errors are the evaluator's (or
   `read_csv`'s sequential reader's): differential tests compare both paths on generated files
   (quotes, embedded line breaks, empty fields, short and long records, en-US/fr-FR/de-DE,
@@ -959,12 +1099,20 @@ records). `read_csv` (`table.import {csv}`) uses the same tokenizer
 - **Fields read in place** (2026-12-23). A whole number, a fixed decimal, a number of at most 15
   digits or an ISO date is computed from the block's bytes, eight at a time, as its digits are
   recognised; a number's digits and its power of ten are then both exact doubles, so their quotient
-  is the double parsing the text gives. Other unquoted fields, and quoted ones without a doubled
-  quote, go to the evaluator's conversion; any other record is read again by the tokenizer.
+  is the double parsing the text gives. Since 2026-12-24 (G248) whole numbers of 19 digits, numbers of up to
+  28 digits or with an exponent, ISO dates followed by a time, `true` and `false`, and all of these
+  between quotes are read there too. A number of 16 to 19 digits is the double around the quotient of its
+  digits and its power of ten that is nearest, found in whole numbers, not by parsing it again (G725). Other fields go to the plain forms other programs write
+  (`crates/data/src/m/written.rs`: groups, currency symbols, dates in the culture's order), then to the
+  evaluator's conversion, and a column keeps the answers while its texts repeat; a quoted field with a
+  doubled quote and any other record are read again by the tokenizer.
 - **Packed chunks** (2026-12-23). A refresh (`bicraft_data::m::load_m_chunks`) gets whole numbers,
   currency, doubles and dates as one machine number per row, and a text column as its distinct
-  values and codes (one text per row in a block where more than half the values are distinct),
-  as from Parquet. `load_m_chunked`, the profile and a table kept whole have one cell per row.
+  values and codes, as from Parquet. Since 2026-12-24 a block's texts are kept once each in one buffer, with
+  the hash they are looked up by, a code per row (`bicraft_vertipaq::TextRows`,
+  `crates/vertipaq/src/texts.rs`), and put after the column's with one lookup each
+  (`CodedColumn::append_texts`): no text of a row is allocated. Once more than three quarters of the rows had a text of
+  their own, the texts that follow are kept as they come. `load_m_chunked`, the profile and a table kept whole have one cell per row.
 - **Limits.** `max_rows`, `max_cell_bytes`, `max_steps` (the evaluator's count for these
   steps) and `max_millis` apply as in the evaluator, with the same messages. `max_bytes` does
   not cap these files: `max_file_bytes` (default 64 GiB) does, and the memory budget
@@ -1026,6 +1174,23 @@ records load without building an M value per cell, as CSV and Parquet files do
   end). Not checked: a row cap or step limit the workbook's other
   items would hit when read whole.
 
+### Fast reading of table literals
+
+A `let` of one step, a typed `#table` literal, as `table.import {csv}` writes it, is read once from its
+text into columns (`crates/data/src/m/fastliteral.rs`, since 2026-12-23, G261): no token, expression or M
+value is made of a cell. The import, which reads its literal back to check it, a save and a
+visual over a table not saved yet all read it so.
+
+- **Taken.** `type table [#"Name" = type, …]` with the types text, `Int64.Type`, number,
+  `Currency.Type`, date, datetime and logical, and rows of literals of the column's own type or null
+  (`#date`, `#datetime`, `#nan`, `#infinity`, texts with the lexer's escapes). Numbers, dates and the load's
+  conversions are the evaluator's functions.
+- **Left to the evaluator**, for its table or its error: anything else (another type, form or step, a
+  comment, a value of another type, two columns of one name, another query named as a type is), a text
+  or table past a cap, and a literal within a factor of the step budget (16 steps are counted for each cell).
+- **Checked by** `tests_fastliteral.rs`: generated literals, whole and with characters lost, doubled or
+  moved, give the evaluator's table wherever this reading answers.
+
 ### Fast loading of database files
 
 A table of a DuckDB or SQLite file ([duckdb.md](duckdb.md#as-a-data-source),
@@ -1041,6 +1206,9 @@ whichever thread of the scan pool takes it, two blocks per thread in flight.
 - Whole numbers, doubles and dates load as one number per row, texts as their distinct values and
   codes (a DuckDB dictionary is never written out row by row), and a type step converts each distinct
   text once. Any other value goes through the evaluator's own conversion, one by one.
+- In a SQLite table (G736, 2026-12-24), a type step to the type a column has changes nothing, one to a currency takes whole
+  numbers and the doubles that are an amount of at most four decimals as they are, and a date or time stored as a text
+  is converted once per block for each text. A block's texts are kept in one buffer (`TextRows`), as a CSV file's.
 - A SQLite column without a type (dates, booleans, undeclared columns) takes the type its values
   give, as the evaluator infers it from the whole column: a first pass over the blocks finds it.
 - SQLite's `VIRTUAL` columns are computed for each block's rows by the thread that reads it (their
@@ -1113,8 +1281,16 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
   queries): each sheet is read into values for its first rows only (one more with `useHeaders`);
   its other cells are scanned for the used range alone, so the item has the columns and blank rows
   of the whole read. An Excel table reads its header row and its first rows (2026-12-02, G138).
+- **Since 2026-12-24 (G248)**, without a connector (which is sent the requests of the whole step):
+  `CombineColumns`, `DemoteHeaders`, `ExpandListColumn`, `ExpandTableColumn` and `SplitColumn` into a
+  number or a list of columns run on their input's first rows; `RemoveLastN`, `Range` and `AlternateRows`
+  with literal counts on as many more as those say. `Table.Combine` of a written list reads its tables one after
+  the other until there are n rows, and one row of each of the others, for its columns.
 - **A filter** (`Table.SelectRows`) runs on the first 8 × n rows (at least 8,192), then 16 times
-  more, then on every row when those did not give n rows.
+  more, then on as many as the rows found so far say (when that is at most 16 times more again), then
+  on every row when those did not give n rows. So do, since 2026-12-24, `Distinct`, `Unpivot`,
+  `UnpivotOtherColumns`, `RemoveRowsWithErrors`, `SelectRowsWithErrors`, and `NestedJoin` and `Join` of the kinds whose
+  rows follow the left table's (inner, left outer, full outer, left anti, left semi), the right table read whole.
 - **A sort** (`Table.Sort`) reads every row's keys but orders only its first n rows: the best n
   are kept while the rows go by, ties in their input order as the stable sort keeps them (a
   comparer of two rows sorts every row). A `Table.AddColumn` under the sort whose column the
@@ -1178,6 +1354,20 @@ values, the error that stops a step and its row, the row order, and the steps co
   delimiter or a function the workers may call (below), and `ExpandRecordColumn`. A
   step whose result would pass the row limit takes the row form, which says so. A table of fewer than 256 rows held as values
   keeps the row form.
+- **The other steps of the menus** (`m/lib/unfold.rs`, since 2026-12-24): `ReplaceErrorValues`,
+  `DemoteHeaders`, `ExpandTableColumn` of any column of tables (the groups of All Rows, the tables of files),
+  `ExpandListColumn`, `AggregateTableColumn` of the column a join made. The lists a splitter gives a column of texts
+  (Split Column into rows) are held as one column of their items.
+- **Rows kept or put in order.** A filter, a sort, a join or a removal of rows holds, for each column of
+  cells, the numbers of its rows (`Col::Later`), once for all of them; the cells are made the first time a step
+  reads the column, together for the columns a step reads. When fewer than one row in eight is left, they are made at once, so
+  that the source is not held for them.
+- **Sorting** (`m/lib/sorting.rs`). The keys of a row are packed into one number of at most 128 bits that
+  compares as they do: whole numbers by their distance from the smallest, other numbers and dates by their ordered bits, texts
+  by the bytes after those they all begin with, a bit for null; a descending key is turned round. Rows of the same number are compared
+  cell by cell when it does not hold their keys whole. Texts compare by UTF-16 units, on their UTF-8 bytes.
+- **Literals.** A call of literals alone in a row function (`#date(2024, 1, 1)`, `Date.From("2024-01-01")`) and
+  the local clock, which an evaluation reads once, are evaluated once for every row, their steps counted for each.
 - **Row functions.** `each` (or a function of one untyped parameter) is compiled once when it is
   made of field reads (`[A]?` too), literals, names whose value is a scalar already evaluated,
   operators, `if`, `let`, `try` (`otherwise`, `catch`, or the `[HasError]` and `[Value]` of its
@@ -1212,9 +1402,13 @@ values, the error that stops a step and its row, the row order, and the steps co
   wrong type, an error value, a function that raises) is evaluated again by the row evaluator, in
   row order, which gives the error or the value. When half the rows of a run do, the rest takes
   the row evaluator alone.
-- **Sources.** A SQLite or DuckDB table, the rows of `Table.FromRecords`, of a Parquet file and of a
-  connector (256 or more) are written into columns as they are read (since 2026-12-23, G261 and
-  G248); a workbook gives rows of values, turned into columns by the first step (columns from the
+- **A Parquet file** (since 2026-12-24) has its row groups decoded into columns on every core, a text of
+  a dictionary held once; its size is limited by `max_load_bytes` at 9 bytes a cell and by the memory limit, no longer by
+  100,000,000 cells.
+- **Sources.** A SQLite or DuckDB table, a view or statement over one
+  ([local-sql.md](local-sql.md#evaluation-and-limits)), the rows of `Table.FromRecords`, of a Parquet
+  file and of a connector (256 or more) are written into columns as they are read (since 2026-12-23, G261
+  and G248); a workbook gives rows of values, turned into columns by the first step (columns from the
   start took 1.2 times less, most of the time being the reading of its XML); the records of a JSON list whose
   names are the same share them.
 - **Laziness.** A name not evaluated yet is not evaluated for the function: the first row goes to
@@ -1227,7 +1421,8 @@ values, the error that stops a step and its row, the row order, and the steps co
   of which one does not compile take the rows.
 - **Privacy firewall.** A value the firewall follows (one that carries a protected source's
   data) is not taken into a compiled function: the row evaluator reads it and passes it on.
-- **Limits.** The time budget and the cancel flag are checked between blocks, `max_steps` and
+- **Limits.** On a server, a sort, a group, an append, an unpivot, an expand and the read of a Parquet file ask the memory
+  limit for what they are about to hold, and are refused before they take it. The time budget and the cancel flag are checked between blocks, `max_steps` and
   `max_rows` as by the row evaluator, with the same messages.
 - **Checked by** `crates/data/src/m/tests_columns.rs`: generated tables (every kind of cell, NaN,
   infinities, both zeros, error values, long and short decimals) and generated queries of these
@@ -1250,7 +1445,9 @@ Since 2026-12-22 (G248), a refresh hands the encoder the columns of M's result a
   (`CodedColumn::extend_numbers`, `crates/vertipaq/src/coded.rs`, since 2026-12-23) come as one machine number per row. They are looked up 64
   rows at a time in a table that holds each number beside its code; the index of the values of every kind
   is completed when a value is next looked up there. The values, their order and the codes are those
-  of a row by row pass ([benchmarks.md](../benchmarks.md#a-csv-file-into-a-pbix-2026-12-23)).
+  of a row by row pass ([benchmarks.md](../benchmarks.md#a-csv-file-into-a-pbix-2026-12-23)). Since 2026-12-24 a number
+  greater than every one before it, as keys and moments are, is a new one without a lookup, and one table
+  finds the values of every kind instead of a map and chains (`Index`).
 - **Encoding** (`crates/pbix/src/structural.rs`). A table of 4,096 rows or more has its columns
   encoded several at once, as many as take about 512 MiB, those of the most distinct values first and
   the next one as soon as one ends (`encode_ahead`); the files are written in the same order as
@@ -1260,13 +1457,19 @@ Since 2026-12-22 (G248), a refresh hands the encoder the columns of M's result a
 - **Sorting** (`crates/vertipaq/src/system/attribute.rs`, `Collation::sort_bytes`). The members of a
   hierarchy are sorted on keys made once per text instead of at each comparison, and numbers of one
   kind on their bits (`number_order`, since 2026-12-23), unless their ids already give the order, as a
-  value-encoded column's do.
+  value-encoded column's do. Since 2026-12-24 many distinct values are sorted as pairs of a word and a place, on
+  several threads (`crates/vertipaq/src/system/sorting.rs`): the word of a text holds the next bits of its key
+  that differ between the texts sorted, and keys are read again only where their words are equal.
+- **Ids of distinct values** follow the codes when no two values are stored as one (since 2026-12-24); the
+  dictionary borrows the column's texts, and the ids of a value-encoded column whose values are far apart are
+  held sorted instead of hashed twice.
 - **Reading the file back.** Only the blocks that hold the backup's directory and `metadata.sqlitedb` are
   decompressed (`read_data_model_ranged`, `crates/pbix/src/large.rs`): the whole part was decompressed and
   compared with the backup before it went into the file, whose CRC-32 is checked.
 
 The files are the same byte for byte (checked on four refreshes of 40,000 to 1,000,000 rows, and on an
-import of 10,000,000 rows for the changes of 2026-12-23).
+import of 10,000,000 rows for the changes of 2026-12-23, and on twelve files of 0.6 to 10 million rows for
+those of 2026-12-24).
 
 ### Step tables kept between previews
 
@@ -1342,7 +1545,7 @@ with it (give the table data with `table.set_data`, or refresh it in Desktop).
 positional form `(source, columns, delimiter, extraValues, encoding)` is also accepted.
 
 - **Source.** Binary or text. The encoding is a code page: 65001 (the default), 1200, 1201, 1252,
-  28591 or 20127. A byte-order mark wins.
+  28591, 20127 or one of `crates/data/src/codepage.rs`. A byte-order mark wins.
 - **Quoting.** Fields may be quoted (`""` is a quote).
   - `QuoteStyle.Csv`: a quoted field may span lines.
   - `QuoteStyle.None`: a line break always ends the record, so the rest of a multi-line field
@@ -1357,20 +1560,42 @@ positional form `(source, columns, delimiter, extraValues, encoding)` is also ac
 **`Json.Document(source)`.** Objects become records (key order kept), arrays lists and numbers
 numbers. Nesting and the number of values are capped.
 
-**`Excel.Workbook(source, useHeaders)`** reads `.xlsx`. `.xlsb` and `.xls` are unsupported.
+**`Excel.Workbook(source, useHeaders)`** reads `.xlsx` and `.xlsm`, and since 2026-12-24 `.xlsb`, `.xls` and
+`.ods` (G583, [workbooks.md](workbooks.md)). A workbook protected
+by a password and a text, XML or web page named as a workbook are refused, each by its name and with what to do
+(save it as `.xlsx`, without the password; open it as text/CSV). A protected *sheet* reads as any other.
+`useHeaders` may be an options record
+([Excel.Workbook](https://learn.microsoft.com/en-us/powerquery-m/excel-workbook)): `UseHeaders`, `DelayTypes` and
+`InferSheetDimensions`; the last changes nothing, see *Sheet data*.
 
 - **Result.** A navigation table `[Name, Data, Item, Kind, Hidden]` with one row per sheet
-  (`Kind = "Sheet"`) and one per Excel table (`Kind = "Table"`, headers promoted).
+  (`Kind = "Sheet"`) and one per Excel table (`Kind = "Table"`, headers promoted), then one per defined name that is
+  one range of a sheet (`Kind = "DefinedName"`, since 2026-12-24, G582).
+- **Tables.** A table without a header row (`headerRowCount="0"`, ECMA-376 Part 1, 18.5.1.2) keeps its first row
+  and has its columns' own names. A total row is part of the table, as in the file's range.
+- **Defined names** (ECMA-376 Part 1, 18.2.5). `Name` and `Item` are the name, after its sheet for a name of one sheet
+  or of Excel's own (`Data!Print_Area`, `'My sheet'!_FilterDatabase`, the latter hidden; the Navigator leaves hidden
+  names out). No row is promoted. Blank cells of the range are kept; a range of whole columns or rows, or of more
+  than 1,048,576 cells, has the rows (or columns) the sheet uses. A constant, a formula, a range in several pieces or of
+  another workbook is not listed.
 - **Sheet data.**
   - The data runs from the first used row and column to the last, and includes empty rows inside
-    that range.
+    that range. The sheet's `dimension` is not followed, so blank formatted rows under the data are not read, and
+    a wrong `dimension` loses nothing; Power Query follows it unless `InferSheetDimensions` is true
+    ([Excel connector](https://learn.microsoft.com/en-us/power-query/connectors/excel)).
+  - Hidden rows, columns and filtered rows are read. A merged cell's value is in its first cell, the others are blank.
+    A formula the file holds no result for (openpyxl writes none) is blank. Phonetic texts are left out.
+    `_x000D_` in a text stays as it is written.
   - Values: shared and inline strings, numbers, booleans, cached formula results, error cells
     (stored errors).
 - **Dates.**
   - Numbers whose cell format is a date or time format become `datetime`. Built-in ids 14–22,
-    27–36, 45–47 and 50–58 count, as do custom formats with date or time tokens.
-  - In the 1900 date system, serials 1–60 are shifted one day, as Desktop does, so serial 60 reads
-    as 1900-03-01.
+    27–36, 45–47 and 50–58 count, as do custom formats with date or time tokens, elapsed hours, minutes or
+    seconds (`[h]`) included; a character in quotes or after `\`, `_` or `*` is no token (`0\ \d` is a number).
+  - In the 1900 date system, serials 1–60 are shifted one day, as Desktop does, so serial 60 reads as
+    1900-03-01. Since 2026-12-24, a time of day or a duration under a day is shifted with them, on 1899-12-31 (before,
+    on 1899-12-30, a day off from a duration of a day or more): users of Power BI report that date for the times of
+    their workbooks in its public forum; not observed by us.
   - The 1904 date system is honoured.
 
 ### Privacy levels and the firewall
@@ -1530,6 +1755,49 @@ bicraft's own grammar (`crates/data/src/m/format.rs`):
 - Section documents are not formatted (bicraft's parser reads expressions only). The work runs
   on the evaluator's large-stack thread under the same `Limits` (`max_bytes`, `max_depth`); long
   operator chains and lists are flat in the tree, so their length does not nest.
+
+### Everyday queries (G528, 2026-12-24)
+
+155 queries people write to clean files and pages run in one test, `crates/webdata/tests/everyday_queries.rs`:
+exports in the encodings and cultures of several countries, a crosstab with two header rows, merged cells,
+columns split and merged, groups, joins on two columns, a folder of files whose columns differ, dates, the
+previous row, duplicates, parameters and functions, errors in cells, lists, records, JSON, XML, and pages from a
+server on the same machine. Their tables were worked out in plain Python from the rows the files are written from
+(`oracles/everyday-queries/`), not by an engine; each is compared, with its column types and its count of
+errors, with the evaluator row by row, the usual load and the packed load. Three answers were corrected:
+
+| Query | Behaviour |
+|---|---|
+| An empty text converted to a number, logical, date, time or duration | Null, by a column's type change and by the `From` and `FromText` functions; it was an error, so one empty cell of a CSV file failed the sum of its column. Any other text that does not convert, a blank space too, stays an error. The page of `Value.FromText` reads an empty text as null; answers on Microsoft's forum say an empty cell shows null in a number column and nothing in a text column (<https://community.fabric.microsoft.com/t5/Desktop/Dealing-with-blanks-when-transforming-a-CSV-file/td-p/2270234>); Desktop writes the empty cells of *Enter data* as `""` before their type change |
+| `Table.ExpandTableColumn` of a column some nested tables lack | Null in their rows; it was an error. Users expand files with different columns so (<https://community.fabric.microsoft.com/t5/Power-Query/Files-With-Different-Columns-Changing-to-Null-Transform-Function/td-p/2018592>) |
+| `Table.ExpandListColumn` of a column of type `{date}` | The expanded column has the items' type; it had none |
+
+`List.Count` in `Table.AggregateTableColumn` gives 1 for a row without a match and `List.NonNullCount` 0, as Desktop
+does (<https://community.fabric.microsoft.com/t5/Power-Query/AggregateTableColumn-with-List-Count-returns-1-instead-of-0/td-p/724962>).
+What only Desktop can settle is in [G528](../gaps-open.md#g528-everyday-power-query-queries-what-is-left-2026-12-24).
+
+### Functions at their edges (G586, 2026-12-24)
+
+1,914 calls of 540 library functions in one file, `crates/data/tests/m_edges/cases.txt`, each with its answer: null, empty lists,
+tables without rows or columns, a missing field, a value of another type, a negative count, cultures, each
+optional argument left out or null, comparers and functions of the query, an error inside a list, a record or a
+cell, and the types of the columns made. The answers were written by hand from each function's reference page
+(same URL scheme as above) and the M specification, and one test (`crates/data/src/m/tests_edges.rs`) compares
+them as text, types included. None was compared with Desktop. Corrected:
+
+| Area | Behaviour |
+|---|---|
+| Error messages | The value is in the error's `Detail`, no longer inside its message, for a text that does not convert (`We couldn't convert to Number.`, `We couldn't parse the input provided as a Date value.`); outside M, a load's error still names it. A value of a type that never converts is an `Expression.Error`: `We cannot convert a value of type List to type Number.`, `We cannot convert the value true to type Date.`; dates are shown as M writes them. `The 'count' argument is out of range.` (or `index`, `offset`, `start`), the argument its `Detail`. `The field 'a' already exists in the record.` for a column too. Users quote these messages: <https://community.fabric.microsoft.com/t5/Issues/Power-Query-error-message-is-wrong-on-List-Dates-for-negative/idi-p/3053514>, <https://community.fabric.microsoft.com/t5/Power-Query/Expression-error-the-field-xx-already-exist-in-the-record/td-p/3273283>, <https://community.fabric.microsoft.com/t5/Desktop/DataFormat-Error-We-couldn-t-parse-the-input-provided-as-a/m-p/5155976>, <https://community.fabric.microsoft.com/t5/Power-Query/We-cannot-convert-a-value-of-type-Record-to-type-Number/td-p/3042057> |
+| Null | Gives null in `Text.At`, `Text.Insert`, `Text.RemoveRange`, `Text.ReplaceRange`, `Character.FromNumber`, `Character.ToNumber`, `Binary.Length` and `Binary.ToText`, whose pages take and return a nullable value; it was an error |
+| Numbers of dates before 1899-12-30 | The days count down and the hours up, as `Date.From`'s page says: -1.25 is 06:00 on 29 December 1899, both ways (left by G330) |
+| Limits | `#datetime` and `#datetimezone` refuse the hour 24, and an offset past 14 hours in all; `Currency.From` and `Single.From` a number past their type's range |
+| Names given twice | An error in `Record.FromList`, `Record.FromTable` and `Record.RenameFields`; two fields, or two columns, may exchange their names in one `Record.RenameFields` or `Table.RenameColumns`, which gave the old names back. An empty list of renames or transforms of a record changes nothing; it was an error |
+| Errors inside | An item that is an error stays one in `List.Transform`, without the others, and a field in `Record.TransformFields`; so does an item `List.TransformMany` fails to make |
+| Lists | `List.Sum` of a number and a text is the error of adding them; of a number and a duration too, which were added. `List.Single({})` says there were not enough elements |
+| Tables | `Table.InsertRows` refuses a row without one of the columns, `Table.ReplaceErrorValues` two replacements for a column, `Table.FromRecords` `MissingField.Ignore`; a time column changes to `datetime`; `Table.Schema` names `DateTime.Type` and `DateTimeZone.Type` (it wrote `Datetime.Type`) |
+| Others | `Record.AddField` with `delayed` true calls the function for the field's value (the page names the parameter only: our reading); `Text.Trim` and its two sisters refuse a text of several characters (<https://community.fabric.microsoft.com/t5/Power-Query/Error-with-Text-Trim/m-p/3084881>); `Text.Format` an index past the list |
+
+What the pages leave open is in [G586](../gaps-open.md#g586-power-query-functions-at-their-edges-what-is-left-2026-12-24).
 
 ### Result mapping
 
@@ -1735,7 +2003,7 @@ data (`Arg`).
 | `columns(path)` | A table's columns (`RemoteColumn {name, ty, comparable}`) |
 | `fetch(RemoteQuery, max_rows)` | Rows of `{table, columns?, filter: [Pred], sort: [SortKey], limit?}` |
 | `fetch_chunked(RemoteQuery, max_rows, chunk)` | The same rows handed over in chunks as they arrive (at least one chunk, the first with the columns; an error from `chunk` stops the read). The default sends `fetch`'s rows as one chunk; PostgreSQL and MySQL send chunks of 65,536 rows (`connect::CHUNK_ROWS`) |
-| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text and binary rows) decode each value from the message buffer into its column |
+| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text and binary rows) decode each value from the message buffer into its column. Past the first chunk of an answer, PostgreSQL's rows are decoded by several threads while the connection's own reads them (`ColumnChunks::maker`, `hand_made`; batches of 4 MiB or 65,536 rows): same order, same errors (G736) |
 | `folds_sort()` | The source orders rows as M does for the columns it marks comparable (default false) |
 | `root_is_table()` | The call itself is a table that nothing folds into (a native query; default false) |
 
@@ -1770,7 +2038,8 @@ credentials problem never turns into fallback data.
 
 Folding only moves work to the source; the result is the one the local evaluator would give
 (tested: every case is also evaluated after `Table.Buffer`, which fetches first, and both results
-are compared). While a remote table has not been fetched:
+are compared; on real databases, *Compared on real databases* below). While a remote table has not been
+fetched:
 
 | M | Folds into | When |
 |---|---|---|
@@ -1779,9 +2048,47 @@ are compared). While a remote table has not been fetched:
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
 | `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, or whole with double) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`), of `List.Contains({whole numbers}, x)` and (2026-12-12) of `List.Contains({texts}, [c])` of a text column the source groups and compares as M does (as a key: a binary collation, or `BIN` / `BIN2`, MySQL `utf8mb4_bin` or an explicit binary collation under DirectQuery's stored texts), written `c IN (…)` with the texts as a filter's (`RowCond::Texts`); numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside another kind are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. After it, `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns fold on PostgreSQL, MySQL and MariaDB (`Source::folds_having`, 2026-12-23): `SELECT … FROM (SELECT … GROUP BY …) AS bicraft_groups WHERE … ORDER BY … LIMIT n`; nothing else does, nor anything on the other sources. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate `{name, each F}` or, since 2026-12-24 (G613), `{name, each F, type}` with a type of its values' kind (a number type, `type date`, `type any`; a whole-number or currency one not on a sum of decimals or doubles) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, or whole with double) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`), of `List.Contains({whole numbers}, x)` and (2026-12-12) of `List.Contains({texts}, [c])` of a text column the source groups and compares as M does (as a key: a binary collation, or `BIN` / `BIN2`, MySQL `utf8mb4_bin` or an explicit binary collation under DirectQuery's stored texts), written `c IN (…)` with the texts as a filter's (`RowCond::Texts`); numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside another kind are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. After it, `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns fold on PostgreSQL, MySQL and MariaDB (`Source::folds_having`, 2026-12-23): `SELECT … FROM (SELECT … GROUP BY …) AS bicraft_groups WHERE … ORDER BY … LIMIT n`; nothing else does, nor anything on the other sources. A type changes no value in M: it is put on the answer's column and not sent, so the SQL is the same with and without. An aggregate without one has none: a load takes the one their values have, and a sum is a double, as `List.Sum`'s (2026-12-23, G482; the source's types before, and still for DirectQuery's stored texts). A sum of whole numbers past 64 bits is a number too on PostgreSQL, MySQL, SQL Server, ClickHouse and Trino (`RemoteQuery::wide_sums`), whose row expressions of whole numbers are then computed as doubles. A sum of fractions has the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
 | `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`), whose rows list the table's kept columns, then each join's columns once (with no column list, every column of the table: SQL Server, PostgreSQL and MySQL name them, Snowflake and Databricks write `bicraft_table.*` over `FROM table AS bicraft_table`, since a bare `*` would also list the joins' keys and columns; 2026-12-10) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers; since 2026-12-18, for DirectQuery evaluation (`stored_text`), also two text keys each compared exactly up to trailing spaces, as their own (padded) collation does or under the explicit binary collation one of them has, written on both sides (`ON k COLLATE c = alias COLLATE c`, `JoinKey::collation`; two different ones do not fold), whose matches the caller checks ([model-objects.md](model-objects.md), *Text keys*). Also since 2026-12-18, for DirectQuery evaluation and on PostgreSQL, MySQL, SQL Server, Snowflake and Databricks (`folds_upper_key`), a key pair each computed by `Table.AddColumn(t, name, each Text.Upper([k]))` or `each Text.Upper(Text.TrimEnd([k], " "))` (no type) over such a text column, both alike: the `ON` compares `UPPER(RTRIM(k))` of both sides (`JoinKey::upper`; under the key's explicit binary collation where it has one; PostgreSQL `UPPER(… COLLATE "C")`, whose case mapping changes ASCII letters only). The sources agree with M's `Text.Upper` on ASCII letters only, so the caller checks the keys' values (ASCII). The added column reaches no query but the `ON`: a grouping drops it, and a table read with it (no grouping) gets it computed here, in its place; while a table has one, only `Table.AddColumn`, joins, filters and a grouping fold. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
-| `Table.Combine({t1, t2, …})` | one `UNION ALL` (`RemoteQuery::union`: `FROM (SELECT columns FROM t1 WHERE … UNION ALL SELECT … FROM t2 …) AS bicraft_union`; the rows of every branch, duplicates kept; 2026-12-17, G10) | only for a source whose `folds_union` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL, each over tables and not over its own SQL query; not Redshift, Vertica or Data Virtuality); at least two tables, each remote on the same connection, only selected and filtered, with the same visible columns in the same order. After it, a selection narrows every branch and a filter before any join goes into every branch; the other steps above (sort, limit, join, grouping) fold over the union as over one table, the union being their `FROM`. Any other combine runs locally |
+| `Table.Combine({t1, t2, …})` | one `UNION ALL` (`RemoteQuery::union`: `FROM (SELECT columns FROM t1 WHERE … UNION ALL SELECT … FROM t2 …) AS bicraft_union`; the rows of every branch, duplicates kept; 2026-12-17, G10) | only for a source whose `folds_union` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL, each over tables and not over its own SQL query; not Redshift, Vertica or Data Virtuality); at least two tables, each remote on the same connection, only selected and filtered, with the same visible columns in the same order. After it, a selection narrows every branch (a column the union is sorted by stays in them, 2026-12-23) and a filter before any join goes into every branch; the other steps above (sort, limit, join, grouping) fold over the union as over one table, the union being their `FROM`. Any other combine runs locally |
+
+**Over the rows of a query (G660, 2026-12-24).** PostgreSQL, MySQL and MariaDB also read the rows of a
+folded query as a table (`Source::folds_rows`, `RemoteQuery::rows`: `FROM (SELECT …) AS bicraft_rows`).
+A step above that cannot join the query so far (a filter after a limit, a column selection or a sort after
+a join, a grouping of the first rows) is then written around it, up to 12 queries one inside the other;
+the rows keep the order of a sort by carrying it to the outer query, whose columns must hold its keys. Not
+when a visible column is structured, binary or of no type, nor over groups with aggregates. These steps fold there too:
+
+| M | Folds into | When |
+|---|---|---|
+| `Table.NestedJoin` of keys that may hold nulls | a plain `=` when the catalog (`Source::table_keys`: `NOT NULL` columns of a table) or a filter says one side holds none; else an equality two nulls satisfy: MySQL `a <=> b`, PostgreSQL `COALESCE(a, x) = COALESCE(b, x) AND (a IS NULL) = (b IS NULL)`, by which it hashes or merges the rows where `IS NOT DISTINCT FROM` compares every pair | keys the source groups and compares as M does; a zero date of MySQL is a null key |
+| `JoinKind.Inner`, `JoinKind.RightOuter`, `JoinKind.FullOuter`, then the expansion | `INNER`, `RIGHT`, `FULL JOIN` | MySQL has no `FULL JOIN`: read there. What was filtered or joined before a right or full join is a query inside it, since its conditions must not drop the rows of the other table |
+| `JoinKind.LeftAnti`, `JoinKind.LeftSemi`, `JoinKind.Inner` or `LeftOuter`, then `Table.RemoveColumns` of the nested column | `WHERE NOT EXISTS (…)`, `WHERE EXISTS (…)`, or no join at all (left outer) | as above |
+| `Table.Distinct(t)`, or by every column | `GROUP BY` every column | every column is one the source groups as M does (as a key of `Table.Group`) |
+| `Table.Group` whose aggregates are each `Table.RowCount(Table.Distinct(_))` | `COUNT(*)` over the distinct rows | as `Table.Distinct` |
+| `Table.Group` with `List.Median([c])` | `percentile_cont(0.5)` | PostgreSQL, `c` of whole numbers of at most 32 bits: the mean of two of them is exact in a double |
+| `Table.Skip`, `Table.Range`, `Table.LastN`, `Table.RemoveLastN` with counts | `LIMIT … OFFSET …`; the last rows are the first ones of the reverse sort, sorted again | after a sort whose keys hold a unique key without nulls (`table_keys`: a primary key or a unique index over whole columns and every row); with ties a source has no order to cut by |
+| `Table.Unpivot`, `Table.UnpivotOtherColumns` | `CROSS JOIN` with the columns' names, `CASE` for the value, nulls left out | the columns are all whole numbers, all doubles, all decimals or all dates, or one text; no sort before it |
+| `Table.ReplaceValue` with `Replacer.ReplaceValue` | `CASE WHEN c IS NULL THEN v ELSE c END`, or `c = old` | numbers, dates and texts (a text to look for only where the source compares it exactly), the new value a constant of the column's kind or null; not a key of the sort before it |
+| `Table.ReplaceValue` with `Replacer.ReplaceText` | `REPLACE(c, old, new)` | texts the source compares exactly (PostgreSQL's deterministic collations, MySQL's `utf8mb4_0900_bin`), the text to look for not empty |
+
+`table_keys` believes only what the server enforces: no view, no foreign table, no PostgreSQL table others
+inherit from, no partial index or index over an expression, no prefix index of MySQL; a `NOT NULL` date
+column of MySQL may hold a zero date, a null for M. Its listing is read once for each table, and only for a
+merge or a cut that needs it.
+
+What stays here, and why:
+
+| Step | Why |
+|---|---|
+| Group By's average | the evaluator adds how far each value is from the first one, whatever row that is: of 1, 0, 0 it gives 0.33333333333333337, and `SUM / COUNT` gives 0.3333333333333333. No SQL gives its last digit |
+| Its median on MySQL, MariaDB; of decimals or doubles anywhere | no aggregate for it (MariaDB's is a window function); the mean of the middle two may round otherwise |
+| Remove duplicates of some columns | M keeps the first row of each, a source has no first row |
+| Pivot | the window writes its columns as `List.Distinct` of the column pivoted, which reads the rows before the step is known |
+| Split by a delimiter or by positions | the window's splitter follows the quotes of a CSV; positions count UTF-16 units in M, characters in SQL |
+| Fill down and up | only a sort without ties says which value is before; it takes window functions, which MySQL has since 8.0, and brings back every row all the same |
+| `JoinKind.RightAnti`, Merge with an aggregation, a merge whose other table is grouped, joined, sorted or changed | not tried |
+| Any of these on SQL Server | the SQL was not compared on a real one: nothing changes there |
 
 The first rows of a query (`Table.FirstN` with a literal count: the editor's preview, a Keep top
 rows step) also reach the source through the steps that keep their input's rows in order:
@@ -1838,11 +2145,77 @@ in single precision), timestamps (M `date` vs `datetime` types and time zones), 
 numbers, `or`, `not`, functions of the row (`Text.StartsWith([c], …)`), comparisons between two
 columns, a filter after a limit, `Table.RenameColumns`, `Table.TransformColumnTypes` and the
 rest. Caveat: a `BIGINT` or `DECIMAL` value beyond 2^53 compares exactly in SQL but as a double
-in M; a folded comparison on such values can keep a row M would drop (or the reverse).
+in M; a folded comparison on such values can keep a row M would drop (or the reverse), and two
+such values of one double are two keys of a folded grouping, join or sort, one for M.
 
 Column names are case-sensitive in M and not in Databricks SQL: the names the source returns
 must equal the selected ones exactly, else the M error *The column 'X' of the table wasn't
 found*.
+
+**Compared on real databases (G482, 2026-12-23).** `testsupport/folding.rs` writes random queries over three
+tables made to be difficult (blanks, empty texts, trailing spaces, cases and accents, dates from the
+year 1, moments with fractions, decimals of 38 digits, 64-bit whole numbers, `NaN` and infinities) and
+compares what each gives folded and over `Table.Buffer`: values, types, and the order a sort gives.
+The live test of each connector runs it when its server's variables are set (`BICRAFT_…_TEST_SERVER`;
+`BICRAFT_FOLD_TEST_CASES`, `_SEED`, `_CASE`). On PostgreSQL 16.16, MySQL 8.4.13, MariaDB 10.11.14, SQL Server
+2022, ClickHouse 26.12 and Trino 484, what the servers answered otherwise and how it is written since:
+
+| Source | What it does | Written |
+|---|---|---|
+| PostgreSQL | `NaN` is greater than every number; M finds it greater than nothing | `(c > n AND c <> 'NaN')` for `>` and `>=` on `double precision` and `numeric` |
+| PostgreSQL | a text holds no NUL character, nor does a literal | a comparison with such a text is not folded |
+| PostgreSQL | a nondeterministic collation finds unlike texts equal (`a` and `A`), and groups, joins and compares by it | the listing of the tables names such columns: not folded for M, under `COLLATE "C"` for DirectQuery |
+| ClickHouse | `CAST(NULL AS Int64)` is an error, so were the sums of a nullable column and its row expressions | `Nullable(Int64)`, `Nullable(Float64)` |
+| ClickHouse | `NULLS FIRST` and `NULLS LAST` place `NaN` with the nulls; `max` passes it over; M sorts it after the numbers and gives it as the maximum | `isNaN(c)` sorted first; `CASE WHEN max(isNaN(c)) = 1 THEN nan …` (not for DirectQuery) |
+| ClickHouse | a count is a `UInt64`, which reads as a decimal | `CAST(count(c) AS Int64)` |
+| ClickHouse | a `Decimal` compared with a whole number past 32 bits may fail, and an `IN` with a constant its type does not hold does | `toDecimal256(n, 0)`; equalities joined by `OR` |
+| ClickHouse | a `Float64` key has no common type with an `Int64` or a `Decimal` one | such a join is not folded (`Source::joins_types`) |
+| ClickHouse | its dates are of the years 1900 to 2299 | a comparison with another date is not folded (an error before) |
+| Trino | dates and times are rounded to the millisecond unless the client says it reads all their digits | the header `X-Trino-Client-Capabilities: PARAMETRIC_DATETIME` |
+| Trino | `NaN` comes first in a sort both ways, `max` passes it over, a join matches no two of them | `is_nan(c)` sorted first; `CASE WHEN bool_or(is_nan(c)) THEN nan() …` (not for DirectQuery); two `double` keys are not joined there |
+| MySQL, MariaDB | a `UNION ALL` gives a `TINYINT(1)` column the width 4, so it read as a number | the tables' logical columns are read so in its answer |
+| ClickHouse | a sum of `Decimal(38, s)` or `UInt64` values wraps past the digits of its type | added as `c * toDecimal256(1, 0)`, of 76 digits (2026-12-24, G612) |
+| MySQL, MariaDB | a zero date (`0000-00-00`), null for M, is counted, is the minimum, is not `NULL` and is before every date | `CASE WHEN c >= DATE '0001-01-01' THEN c END` in `MIN`, `COUNT` and M's group keys, and that condition beside `<`, `<=` and null tests (2026-12-24, G612); a sort still puts it after the nulls |
+| MySQL, MariaDB; ClickHouse | a sum past 64 bits is cut to the largest, or wraps, without an error | see `Table.Group` above |
+
+Db2 11.5.8 gives the same answers since 2026-12-24 without a change of its SQL ([db2.md](db2.md), *Tested*).
+
+Left to the source, and said here: a sum of decimals past 38 digits is an error on SQL Server and Trino;
+ClickHouse refuses a join of two `Decimal` keys of unlike scales when a value
+does not fit their common type; a sort by a moment with digits below the millisecond follows them,
+which the values BIcraft reads do not have.
+
+### What each window of the editor folds
+
+The steps Power Query's windows and buttons write, as BIcraft's editor writes them too, compared over the same rows
+imported (`Table.Buffer`) on PostgreSQL 16.16, MariaDB 11.8.10, MySQL 8.4.13, SQL Server 2022, a SQLite file and a DuckDB file
+(`DIALOGS` in `testsupport/folding.rs`; G613, 2026-12-24): the same rows, types and order whether they fold or not.
+Compared again with the steps of G660 on PostgreSQL 16.16, MariaDB 10.11.14 and MySQL 8.0.46 (2026-12-24), SQL Server not.
+"Folds" is the whole step answered by the servers, by PostgreSQL, MySQL and MariaDB where "but SQL Server" is said; "read" is the source's answer up to the step before, the step
+run here. A step after one that is read is read too. BIcraft reads the rows of SQLite and DuckDB files itself: nothing
+folds there. Not compared with what Desktop folds.
+
+| Window or button | Folds |
+|---|---|
+| Group By: count rows, sum, min, max | yes, with the types the window writes (`Int64.Type`, `type nullable number`, …), by whole numbers, dates and the texts the source compares as M does; a min or max of whole numbers, decimals, doubles and dates |
+| Group By with a whole-number or currency type on a sum of decimals or doubles | read: a load rounds to these types or refuses a fraction, and the last digits of such a sum are the source's |
+| Group By: count distinct rows | but SQL Server, alone or beside another of its kind |
+| Group By: median | PostgreSQL, of whole numbers |
+| Group By: average, all rows | read |
+| A filter, sort or top rows after Group By | PostgreSQL, MySQL and MariaDB; read on SQL Server |
+| Merge (left outer), then expand | but SQL Server; there only when the other table's query has a filter without null on each key (`[key] <> null`): two nulls match in M and not in SQL, and the window writes none |
+| Merge, inner or right outer, then expand; left anti, its column removed | but SQL Server |
+| Merge, full outer | PostgreSQL |
+| Merge, right anti; aggregate instead of expand | read |
+| Append | yes, for tables of the same columns, types and order |
+| Keep top rows | yes, after a sort too |
+| Keep bottom rows, keep a range, remove top or bottom rows | but SQL Server, after a sort by a unique key; else read |
+| Remove duplicates of every column | but SQL Server, of whole numbers, decimals, doubles, dates and the texts compared as M does |
+| Unpivot columns, unpivot other columns | but SQL Server, of columns of one kind |
+| Replace a value | but SQL Server |
+| Replace a text | PostgreSQL; MySQL on `utf8mb4_0900_bin` columns |
+| Remove duplicates of some columns, keep duplicates, remove blank or alternate rows | read |
+| Pivot, split by a delimiter or by positions, fill down and up, index column | read |
 
 ### Folding indicators
 
@@ -2257,9 +2630,12 @@ Identifiers are in double quotes (doubled inside); constants are literals: text 
 `E'…'` when it holds a backslash, so the text is the same whatever
 `standard_conforming_strings` says; a NUL character is refused), `TRUE`/`FALSE`, whole numbers,
 `make_date`. View native query shows that `SELECT`, or the `[Query=…]` text as written.
-`Value.NativeQuery` runs on the database (*Native queries* above). A text column with a non-deterministic collation would
-group and join by that collation (only filters force `COLLATE "C"`); such collations must be
-created on purpose and were not tried.
+`Value.NativeQuery` runs on the database (*Native queries* above). A text column of a nondeterministic
+collation (`pg_collation.collisdeterministic`, created on purpose) is grouped, joined and compared
+by it at the source: the listing query names such columns by their numbers (`attnum`), M's steps on
+them are not folded and DirectQuery writes `COLLATE "C"` on them (2026-12-24; run with an ICU
+collation of level 2 on PostgreSQL 16.16). A server that refuses that part of the listing is asked it without; the
+columns of a native query are not known to have one.
 
 **Credentials.** `source.credentials {kind: "postgresql", server, user, password}` (or `clear`)
 keeps a user name and password per server in the session's memory only; without one,
@@ -2802,8 +3178,7 @@ With `tables`, only those are refreshed; the other tables of the previous snapsh
 match the model are kept (`kept`) and seen by the calculated objects. The result lists per table
 its origin (`m`, `dax`), rows, columns, time, and the SQL statements run (with parameter values,
 never a credential). A warning says when no `.gitignore` between the project and its repository
-ignores the snapshot (BIcraft's `project.new` writes `**/.pbi/bicraft-data.bin` next to
-Desktop's two lines; a heuristic: the file name, `.pbi/` or `*.bin` patterns).
+ignores the snapshot, and the line is added (*The rows a project keeps*, below).
 
 **On an open PBIX** (M11.18, `crates/engine/src/refresh_pbix.rs`) the sources run the same way
 (the stored model's partitions, its culture and shared queries, the allowed connectors, files
@@ -2900,7 +3275,9 @@ modifies or copies `.pbi/cache.abf` (nor reads `localSettings.json`).
 | 8 | body length |
 | n | body, raw DEFLATE |
 
-Body: refresh time (ISO UTC), producer, notes (connector names), then per table its name, a
+Body: refresh time (ISO UTC), producer, notes (connector names; `older_tables`, a JSON object with the
+refresh time of each table whose rows are older than the file's: kept by a refresh of other tables, or
+read back because nothing they came from changed), then per table its name, a
 **fingerprint**, its origin and its columns (name, data type, one tagged value per row: blank,
 int64, double, fixed decimal ×10 000, date, boolean, text). Integers are little-endian, strings
 `u32` length + UTF-8. Reading is bounded (4 GiB file and body, 50 million rows, the column and
@@ -2926,6 +3303,52 @@ on the tables it reads, which the fingerprint does not follow: refresh again aft
 `dax.evaluate` reports `data_source: "bicraft-data"`. An unreadable snapshot is ignored (the
 data falls back as if it were absent).
 
+### The rows a project keeps (G270)
+
+A table over a database or the web cannot be known unchanged without asking its source: a project shows the rows
+of its last refresh, with their age, and asks again only when told to (`crates/engine/src/kept_data.rs`,
+2026-12-24; BIcraft's own behaviour, no source).
+
+- **`model.data_state`** reads the head of the file, not its rows: the notes `tables` (each table's fingerprint)
+  and `sign_ins`. Each table is `kept`; `query_changed` (its fingerprint is another: its rows are not shown, and
+  an evaluation's error says when they were read); `other_sign_in`; `not_kept`; or `unknown` in a file
+  written before these notes. A role, a warehouse or a time limit is an option of the query, so another
+  one is a changed query. Under model roles on a server it gives the time only.
+- **Another sign-in.** The user names of `source.credentials`, of an organizational account (`source.sign_in`) and of
+  `BICRAFT_<KIND>_USER` are compared with those the rows were read under, source by source. The file holds
+  SHA-256 digests of the source and the name under a random salt of its own, no name. A token has no name
+  and is not compared; a source this session has no name for says nothing. The rows stay on show.
+- **Out of git.** Before the rows are written, the nearest `.gitignore` with a line for the file, up to the
+  repository's folder (a server: up to the workspace), must cover it: the file name, `.pbi/` or `*.bin`
+  patterns, the last such line of a file deciding, `!` included; git's whole matching is not reproduced. Else
+  `**/.pbi/bicraft-data.bin` is added to the project's `.gitignore`, which a warning says. When that fails, or
+  a nearer `.gitignore` takes the file in, the refresh writes nothing. A file git follows already
+  (its index names it) is written, with a warning: `git rm --cached` is the user's to run.
+- **For the user only**: mode 0600 on Linux and macOS; on Windows the folder's permissions. No query text,
+  parameter, user name or credential is in it.
+- **Saved as another project** (`file.save_as`, `project.new`, `file.convert`), the project takes along the rows the
+  session shows, with their time, their sign-ins and the `.gitignore` line (G644, 2026-12-24): those of a table removed
+  or changed since stay behind, `cache: false` takes none, and the project a viewer's Convert downloads has none.
+- **`model.forget_data`** removes the file; `{cache: true}` empties the user's cache of loaded tables
+  ([storage-engine.md](../storage-engine.md#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)),
+  refused on a server, which keeps none.
+- **In the window** the status bar says **Data not loaded**, **Data read …** or **Data out of date, read …**; a click,
+  or a refresh refused for want of a connector, opens the dialog that names the sources and runs the
+  refresh with their connectors allowed, then without asking while the report is open.
+- **In a PBIX** (G618, G638, G644; `crates/engine/src/kept_rows.rs`). `file.save_as` and `file.convert` to `.pbix` write, for
+  each import table, the newest rows its present query gave, and ask no source for rows that are kept:
+  - those of the last refresh when they are newer than `.pbi/cache.abf`, or when the cache does not hold the table as it
+    is defined now; else the cache's. An explicit `cache_abf` is always the data asked for;
+  - a table neither holds is read from its files, or refused with what to do: refresh first;
+  - the note `rows_of` of the file says which query gave each table's rows, which source column each of its columns came from
+    and how many rows each partition has. Rows survive a table or a column renamed, a column removed, and a calculated
+    column changed; not a query, a parameter it reads or a column's type changed;
+  - the ranges of an applied refresh policy become the table's partitions, as `model.refresh` writes them in a PBIX;
+  - calculated tables and columns are computed again over the rows written. One BIcraft cannot compute keeps the values
+    of the cache, and a warning names it;
+  - each partition's `RefreshedTime` is when its rows were read, not the time of the save. The answer's `read_at` gives it for
+    each table, and a warning says which tables have the rows of the last refresh, and of when.
+
 ### Limits
 
 - Databricks only; one SQL warehouse per query; no `Databricks.Query` (`Value.NativeQuery` runs,
@@ -2937,9 +3360,16 @@ data falls back as if it were absent).
 - The Databricks type mapping and folding were tested against a local fake of the API
   (`testsupport/fake_databricks.rs`, shapes from the public documentation), not yet against a
   workspace; Desktop's own connector was not compared.
-- Corporate proxies and TLS interception are not supported (no proxy; the bundled Mozilla root
-  certificates, `webpki-roots`).
-- Incremental refresh policies, DirectQuery and Dual partitions are not refreshed.
+- The requests go through the proxy the network needs ([proxy.md](../proxy.md)).
+  A company's own certificate authority, its proxy's that opens TLS included, is named once for every
+  connector and sign-in by `BICRAFT_CA_FILE` (a PEM file; 2026-12-24, G434,
+  [auth.md](../auth.md#an-organizations-own-authority)); it is trusted besides the bundled Mozilla roots
+  (`webpki-roots`), and the certificate is always checked. For one source only, there is the
+  `BICRAFT_<SOURCE>_CA_FILE` variable of its connector, `BICRAFT_WEB_CA_FILE` for `Web.Contents`,
+  `OData.Feed`, `SharePoint.*`, `Hdfs.*` and `SDMX.Contents`; Databricks, Snowflake, Salesforce, BigQuery
+  and the Fabric API have none of their own.
+- DirectQuery and Dual partitions are not refreshed; a refresh policy is applied when asked for, real
+  time excepted ([model-objects.md](model-objects.md#the-policy-applied)).
 - On a server the local-time clock functions (`DateTime.LocalNow`) read UTC (offset 0), as in
   the Power BI service, unless `--local-offset` or `TZ` says otherwise; the desktop app and the
   CLI read the machine's time zone, as Desktop does ("Clock", below).
@@ -2981,7 +3411,48 @@ refresh, in its M queries and in the `NOW()`/`TODAY()` of its calculated tables 
 which otherwise read the same local clock as DAX measures (`docs/formats/dax-functions.md`,
 "Calendar-based time intelligence").
 
+**Other dates than now (2026-12-24, G676).** A time zone's offset changes with the date, so an instant is
+converted with the offset the zone has at that instant, not the refresh's: `2026-01-14T22:30Z` is 14 January
+23:30 in Paris whether it is read in January or in July (with July's offset it was 00:30 on the 15th).
+
+- `Date.From`, `Time.From`, `DateTime.From`, `Number.From` of a `datetimezone`, a column's type change,
+  `DateTimeZone.ToLocal`, the `Date.IsIn…` and `DateTime.IsIn…` tests, `DateTime.FromFileTime`,
+  `DateTimeZone.FromFileTime` and the dates of `Folder.Files`: the offset at the instant.
+- `DateTimeZone.From` and `DateTimeZone.FromText` of a value without an offset, a column changed to
+  `datetimezone`: the offset of that local time. An hour the clocks show twice (Paris, 25 October 2026, 02:30)
+  or skip (29 March, 02:30) has the standard offset, as .NET documents
+  ([TimeZoneInfo.GetUtcOffset](https://learn.microsoft.com/en-us/dotnet/api/system.timezoneinfo.getutcoffset));
+  not observed in Desktop.
+- `utc_offset_minutes` and a fixed `--local-offset` are one offset for every date.
+
+The zone is `SourceOptions::local_zone` (`crates/data/src/zone.rs`). Rows and steps kept from an earlier
+evaluation depend on it: two zones are the same when they answer the same offsets from 1970 to 2050.
+
+**Which day it is, everywhere.** `TODAY()`, relative date filters and slicers (the days written under a
+slicer's inputs too), a new report's dates (`template.new`), a forecast from `today` and the periods of a refresh
+policy all take the process's local day. Kept answers change at local midnight and, for `UTCTODAY()`, at
+UTC's; a filter by minutes or hours is evaluated again each minute, and so is a server's kept snapshot that has one.
+
+| | Power BI | BIcraft |
+|---|---|---|
+| `DateTime.LocalNow` | Desktop: the machine's time; online: UTC ([reference](https://learn.microsoft.com/en-us/powerquery-m/datetime-localnow)) | the same: the machine's in the app and the CLI, UTC on a server |
+| Relative date slicers and filters of a published report | UTC, for every reader ([Learn](https://learn.microsoft.com/en-us/power-bi/visuals/desktop-slicer-filter-date-range)) | the server's clock for every reader: UTC, or the zone the operator gives. Two readers in two zones see the same rows; the browser's zone is not used |
+| The current date of a refresh policy | UTC, or the time zone set for the model's refresh ([Learn](https://learn.microsoft.com/en-us/power-bi/connect-data/incremental-refresh-overview#current-date-and-time)) | the server's clock, or `model.refresh`'s `utc_offset_minutes` |
+
+The reader's own zone serves only what is said about the reader's moment: the time of the last action and the today line
+of a Gantt.
+
+**Refreshes at set times.** `bicraft-cli serve` has no schedule: a scheduler outside calls `model.refresh`
+(G518), and what happens at 02:30 the nights the clocks change is that scheduler's: one that counts in local time may
+skip the run in spring and make two in autumn. Schedule in UTC, or outside 01:00 to 03:00. For BIcraft a
+second run is a refresh like another, and a missed one is made up by the next as long as the policy's refresh
+period covers the days between.
+
+**A zone the machine does not know.** With `TZ=Europe/Paris` and no zone files, local time is UTC; the server's
+start line says so.
+
 An offset outside M's ±14:00, or a zone that cannot answer for that instant, is UTC. Tests:
+`crates/data/src/m/tests_zones.rs` (Paris, New York, Kolkata, Adelaide, Kiritimati),
 `crates/engine/tests/local_clock.rs` (UTC by default, a fixed offset, an injected zone read at the
 instant, out-of-range offsets), `crates/engine/src/clock.rs` (the `--local-offset` forms),
 `apps/bicraft-cli/src/serve_cmd.rs` (`server_clock`: flag, `TZ`, default).
@@ -3049,6 +3520,12 @@ tables and returns `UnsupportedSource` for the rest, and the engine takes over:
 - **PBIX save** (`file.save`, `file.save_as`): a new or replaced calculated table is evaluated in
   an empty filter context; its columns (name, data type, source column) are created as the
   engine creates them when the table declares none (`crates/engine/src/pbix_struct.rs`).
+- **Before the first refresh** (2026-12-23, G46): a calculated table the stored data does not hold
+  (a new project whose tables were loaded and never refreshed) is computed when a visual or a
+  query reads it (`Ctx::computed_table`, `crates/engine/src/preview.rs`), in an empty filter
+  context and without roles, as a refresh computes it: at most 2,000,000 rows, 60 s, 16 tables or
+  columns one inside another; one that needs itself is an error. Any change of the model computes
+  it again; `model.refresh` stores it.
 - **`table.import {dax}` / `table.set_data {dax}`**: a literal table loads through
   `bicraft-data`; any other expression is evaluated over the open file's stored data (a PBIX's
   `DataModel`, a PBIP's `cache.abf`) and the tables BIcraft can load (M queries, literal tables).

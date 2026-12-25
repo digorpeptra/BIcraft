@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::canvas::{Base, Canvas, CellTag, Part, Rgb, Text};
+use crate::canvas::{Base, Canvas, CellTag, LinkTo, Part, Rgb, Text};
 use crate::charts::{Bx, font};
 use crate::data::{
     CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, clampf, cmp_col, fin, is_num_col, key_of,
@@ -30,7 +30,7 @@ pub struct Cell {
     /// An icon set's icon, or an image URL (Icons › Field value): (name or `data:` URL,
     /// position, alignment).
     pub icon: Option<(String, String, String)>,
-    pub url: bool,
+    pub url: Option<std::sync::Arc<str>>,
     /// An Image URL field's image, drawn in place of its text.
     pub img: Option<CellImage>,
     /// A matrix row header's +/- button: `Some(true)` expanded (−), `Some(false)` collapsed (+).
@@ -378,7 +378,7 @@ impl Cell {
             bar_axis: st.and_then(|s| s.bar_axis),
             bar_only: st.is_some_and(|s| s.bar_only),
             icon: st.and_then(|s| s.icon.clone()),
-            url: st.is_some_and(|s| s.url),
+            url: st.and_then(|s| s.url.clone()),
             ..Cell::default()
         }
     }
@@ -405,9 +405,6 @@ const WIDTH_SAMPLE_ROWS: usize = 8;
 const WIDTH_SAMPLE_CELLS: usize = 25_000;
 /// Most levels of a matrix's row or column hierarchy drawn (the engine evaluates as many).
 const MAX_MATRIX_LEVELS: usize = 8;
-/// Most value fields a matrix lays out (a table's most columns).
-const MAX_MATRIX_VALUES: usize = 24;
-
 const ICON_GREEN: Rgb = Rgb(0x1a, 0xab, 0x40);
 const ICON_AMBER: Rgb = Rgb(0xf2, 0xc8, 0x11);
 const ICON_RED: Rgb = Rgb(0xd6, 0x45, 0x54);
@@ -555,6 +552,8 @@ pub struct Layout {
     /// Rows of the whole grid when more than those drawn (the engine's `total_rows`): the
     /// scrollbar's content.
     pub rows: Option<usize>,
+    /// The whole grid has more rows than `rows` can say ([`Dataset::over`]).
+    pub over: bool,
     /// The first body row shown, when the rows overflow (the reader's scroll position,
     /// `RenderOptions::scroll`, counted in the whole grid); clamped so that the last row given
     /// ends the body, or the last row of the whole grid when [`Layout::further`].
@@ -741,6 +740,7 @@ impl Layout {
             first: 0,
             offset: 0,
             further: false,
+            over: false,
             first_col: 0,
             row_hits: Vec::new(),
             value_cols: Vec::new(),
@@ -812,12 +812,14 @@ impl Metrics {
 }
 
 /// Each grid column's natural width: the widest text of its header, its one-column label of the
-/// column-group rows, the rows of `sample` and the total row, plus padding.
+/// column-group rows, the rows of `sample`, its cells `later` ([`longest_cells`]) and the total
+/// row, plus padding.
 fn natural_widths(
     ctx: &Ctx<'_>,
     lay: &Layout,
     heads: &[Head],
     sample: &[&Vec<Cell>],
+    later: &[Vec<&Cell>],
     total: Option<&[Cell]>,
     top: &[Vec<(String, usize, bool)>],
 ) -> Vec<f32> {
@@ -858,6 +860,7 @@ fn natural_widths(
             let cells = sample
                 .iter()
                 .filter_map(|r| r.get(i))
+                .chain(later.get(i).into_iter().flatten().copied())
                 .map(|c| (c, c.bold))
                 .chain(total.and_then(|t| t.get(i)).map(|c| (c, true)));
             for (c, bold) in cells {
@@ -881,6 +884,29 @@ fn natural_widths(
             m.min(px * 30.0) + pad * 2.0 + 1.0
         })
         .collect()
+}
+
+/// The first rows of a grid, whose cells give its columns their natural width.
+const WIDTH_ROWS: usize = 201;
+/// Cells of a column past [`WIDTH_ROWS`] measured too, the ones with the most characters.
+const WIDTH_LONGEST: usize = 8;
+
+/// The cells of each of `n` columns that have the most characters among the rows of `body` past the
+/// first [`WIDTH_ROWS`]: a reader who scrolls to them must not find them cut (G556).
+fn longest_cells(body: &[Vec<Cell>], n: usize) -> Vec<Vec<&Cell>> {
+    let of = |i: usize| {
+        let mut found: Vec<(usize, &Cell)> = Vec::new();
+        for c in body.iter().skip(WIDTH_ROWS).filter_map(|r| r.get(i)) {
+            let len = c.t.chars().count();
+            if found.len() < WIDTH_LONGEST || found.last().is_some_and(|l| len > l.0) {
+                let at = found.partition_point(|x| x.0 >= len);
+                found.insert(at, (len, c));
+                found.truncate(WIDTH_LONGEST);
+            }
+        }
+        found.into_iter().map(|x| x.1).collect()
+    };
+    (0..n).map(of).collect()
 }
 
 /// The grid columns a wide matrix builds the cells of (#35), from its columns' widths `w`: the
@@ -1012,8 +1038,14 @@ pub fn grid_table(
             .map(|i| win.widths.get(i).copied().unwrap_or(pad * 2.0 + 1.0))
             .collect(),
         None => {
-            let sample: Vec<&Vec<Cell>> = body.iter().take(201).collect();
-            natural_widths(ctx, lay, heads, &sample, total, top)
+            let sample: Vec<&Vec<Cell>> = body.iter().take(WIDTH_ROWS).collect();
+            // files and exports show the first rows, and are as wide as those ask
+            let later = if ctx.ix.on() || lay.first > 0 || lay.offset > 0 {
+                longest_cells(body, heads.len())
+            } else {
+                Vec::new()
+            };
+            natural_widths(ctx, lay, heads, &sample, &later, total, top)
         }
     };
     // the grid column of each of a row's cells: every column, or a wide matrix's window
@@ -1314,14 +1346,14 @@ pub fn grid_table(
             cx += icon_sz + if only { 0.0 } else { px * 0.3 };
         }
         if !t.is_empty() {
-            cv.text(
-                ctx.fonts,
-                &Text::new(&t, fnt, c.fg.unwrap_or(color))
-                    .base(Base::Central)
-                    .underline(c.url),
-                cx,
-                cy,
-            );
+            let text = Text::new(&t, fnt, c.fg.unwrap_or(color))
+                .base(Base::Central)
+                .cut_from(&c.t)
+                .underline(c.url.is_some());
+            let to = c.url.as_deref().and_then(LinkTo::web);
+            cv.link(to, (cx, cy - line_h / 2.0, tw, line_h), |cv| {
+                cv.text(ctx.fonts, &text, cx, cy);
+            });
             cx += tw + px * 0.3;
         }
         if let Some((name, _, _)) = &c.icon
@@ -1406,7 +1438,16 @@ pub fn grid_table(
         };
         let tag_cell = |c: &Canvas, part: Part| c.begin_part(part);
         let untag = |c: &Canvas| c.end_part();
-        tag_cell(g, Part::Table);
+        // which rows these are, when the grid has more
+        let given = lay.offset.saturating_add(first);
+        tag_cell(
+            g,
+            Part::Table(
+                g.recording()
+                    .then(|| crate::told::cut(ctx, given, rows.len(), n_rows, lay.over))
+                    .flatten(),
+            ),
+        );
         match st.header.bg {
             Some(c) => g.rect(0.0, 0.0, table_w, tops + head_h, c, 1.0),
             None if !classic && !fluent => g.rect(0.0, 0.0, table_w, tops + head_h, ctx.band, 1.0),
@@ -1424,7 +1465,7 @@ pub fn grid_table(
                         row_scope: i == 0,
                         col_span: span,
                         key: Some(r.saturating_mul(ncols).saturating_add(i)),
-                        headers: Vec::new(),
+                        ..CellTag::default()
                     }),
                 );
                 // a group scrolled partly out keeps its name in the part shown, right of the
@@ -1442,7 +1483,7 @@ pub fn grid_table(
                     let s = ctx.fonts.fit(&fnt, t, w - pad * 2.0);
                     g.text(
                         ctx.fonts,
-                        &Text::new(&s, fnt, head_fg).base(Base::Central),
+                        &Text::new(&s, fnt, head_fg).base(Base::Central).cut_from(t),
                         x + pad,
                         y + row_h / 2.0,
                     );
@@ -1599,7 +1640,14 @@ pub fn grid_table(
                 let Some(h) = heads.get(i) else {
                     continue;
                 };
-                tag_cell(target, row_tag(i, own, &parents));
+                let mut tag = row_tag(i, own, &parents);
+                if let (Part::HeadCell(t) | Part::Cell(t), Some(c)) = (&mut tag, r.get(n))
+                    && target.recording()
+                    && (c.bar_only || c.icon.as_ref().is_some_and(|i| i.1 == "only"))
+                {
+                    t.said = Some(c.t.clone()).filter(|t| !t.is_empty());
+                }
+                tag_cell(target, tag);
                 if let Some(c) = r.get(n) {
                     let color = if row_header && i == 0 {
                         st.row_headers.color.unwrap_or(fg)
@@ -1880,7 +1928,7 @@ fn sum_col(rows: &[Vec<Value>], i: usize) -> f64 {
 }
 
 pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cols: Vec<&Col> = ds.cols.iter().take(24).collect();
+    let cols: Vec<&Col> = ds.cols.iter().collect();
     let rows = &ds.rows;
     let is_n: Vec<bool> = cols
         .iter()
@@ -1976,6 +2024,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
     let n = cols.len();
     let mut lay = Layout::of(f, &|c| (c < n).then_some(c));
     lay.rows = ds.total_rows;
+    lay.over = ds.over;
     lay.offset = ds.offset;
     lay.further = ctx.reads_further() && !ds.fake;
     lay.first = ctx.scrolled_to();
@@ -2229,6 +2278,44 @@ pub(crate) fn member_levels(
         .collect()
 }
 
+/// How [`outline_of`] reads a member's path, whatever stands for it: its values, or their number.
+struct Reading<'a, P, K> {
+    /// How many members it has.
+    depth: &'a dyn Fn(&P) -> usize,
+    /// What tells it apart among the paths of its depth.
+    key: &'a dyn Fn(&P) -> K,
+    /// The key of the path above it.
+    above: &'a dyn Fn(&P) -> K,
+    /// Whether it shows its children.
+    open: &'a dyn Fn(&P) -> bool,
+}
+
+/// How many column members past [`MAX_MATRIX_COLUMNS`] a matrix of `ds` leaves out, at its first
+/// level or, expanded, at its last.
+pub(crate) fn columns_left(ds: &Dataset) -> usize {
+    let cols: Vec<usize> = (0..ds.cols.len())
+        .filter(|i| ds.cols.get(*i).is_some_and(|c| c.rc == Rc::Col))
+        .take(MAX_MATRIX_LEVELS)
+        .collect();
+    let totals = ds.subtotals.iter().filter(|l| l.rows == 0 && l.cols > 0);
+    let totals: Vec<&Vec<Value>> = totals.flat_map(|l| l.data.iter()).collect();
+    let members = |d: usize| {
+        let all: std::collections::HashSet<String> = ds
+            .rows
+            .iter()
+            .chain(totals.iter().copied())
+            .map(|r| path_key(prefix(r, &cols, d).iter()))
+            .collect();
+        all.len().saturating_sub(MAX_MATRIX_COLUMNS)
+    };
+    match (cols.len(), members(1.min(cols.len()))) {
+        (0, _) => 0,
+        (1, n) => n,
+        (_, n) if n > 0 || ds.col_exp.is_none() => n,
+        (d, _) => members(d),
+    }
+}
+
 /// A matrix's body rows, depth-first over its row members `levels`: a member's row (with its
 /// subtotal on top, Desktop's default), its children when `open`, then its subtotal row when
 /// `closing` (subtotals at the bottom); at most `cap` rows.
@@ -2238,10 +2325,26 @@ pub(crate) fn outline(
     closing: &dyn Fn(usize) -> bool,
     cap: usize,
 ) -> Vec<(Vec<Value>, RowKind)> {
-    let mut items: Vec<(Vec<Value>, RowKind)> = Vec::new();
+    let read = Reading {
+        depth: &Vec::len,
+        key: &|p: &Vec<Value>| path_key(p.iter()),
+        above: &|p| path_key(p.iter().take(p.len().saturating_sub(1))),
+        open: &|p| open(p),
+    };
+    outline_of(levels, &read, closing, cap)
+}
+
+/// [`outline`] of paths read by `read`.
+fn outline_of<P: Clone, K: std::hash::Hash + Eq>(
+    levels: &[Vec<P>],
+    read: &Reading<'_, P, K>,
+    closing: &dyn Fn(usize) -> bool,
+    cap: usize,
+) -> Vec<(P, RowKind)> {
+    let mut items: Vec<(P, RowKind)> = Vec::new();
     // each level's members by the member above them, numbered once the level is first opened
-    let mut under: HashMap<usize, HashMap<String, Vec<&Vec<Value>>>> = HashMap::new();
-    let mut stack: Vec<(Vec<Value>, bool)> = levels
+    let mut under: HashMap<usize, HashMap<K, Vec<&P>>> = HashMap::new();
+    let mut stack: Vec<(P, bool)> = levels
         .first()
         .into_iter()
         .flatten()
@@ -2256,21 +2359,22 @@ pub(crate) fn outline(
             items.push((p, RowKind::Closing));
             continue;
         }
-        if !open(&p) {
+        if !(read.open)(&p) {
             items.push((p, RowKind::Shut));
             continue;
         }
-        if closing(p.len()) {
+        let depth = (read.depth)(&p);
+        if closing(depth) {
             stack.push((p.clone(), true));
         }
-        let kids = under.entry(p.len()).or_insert_with(|| {
-            let mut by: HashMap<String, Vec<&Vec<Value>>> = HashMap::new();
-            for c in levels.get(p.len()).into_iter().flatten() {
-                by.entry(path_key(c.iter().take(p.len()))).or_default().push(c);
+        let kids = under.entry(depth).or_insert_with(|| {
+            let mut by: HashMap<K, Vec<&P>> = HashMap::new();
+            for c in levels.get(depth).into_iter().flatten() {
+                by.entry((read.above)(c)).or_default().push(c);
             }
             by
         });
-        for k in kids.get(&path_key(p.iter())).into_iter().flatten().rev() {
+        for k in kids.get(&(read.key)(&p)).into_iter().flatten().rev() {
             stack.push(((*k).clone(), false));
         }
         items.push((p, RowKind::Open));
@@ -2278,45 +2382,20 @@ pub(crate) fn outline(
     items
 }
 
-/// The body rows of a matrix's whole data `d` (the engine's `data`: `rows`, `subtotals`,
-/// `row_levels`, `row_expansion`, `row_level_totals`), whose row fields are its columns `r_i`,
-/// under the visual's `format.table` (subtotals on or off, at the bottom or on top): each row's
-/// member path and kind, in the order the matrix draws them. The engine cuts a window of a
-/// matrix's body rows from them (`visual.rows`, #35); the renderer draws the same rows from the
-/// window's data. Without row fields, none.
-pub fn matrix_outline(d: &Value, r_i: &[usize], table: &Value) -> Vec<(Vec<Value>, RowKind)> {
-    let nr = r_i.len();
-    if nr == 0 {
-        return Vec::new();
-    }
-    fn arrays(v: Option<&Value>) -> Vec<&[Value]> {
-        v.and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r.as_array().map(Vec::as_slice))
-            .collect()
-    }
-    let rows = arrays(d.get("rows"));
-    let mut order: HashMap<usize, Vec<Vec<Value>>> = HashMap::new();
-    for l in d.get("subtotals").and_then(Value::as_array).into_iter().flatten() {
-        let n = |k: &str| {
-            l.get(k)
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-        };
-        if let (Some(r), Some(0)) = (n("rows"), n("columns"))
-            && (1..nr).contains(&r)
-        {
-            order.insert(
-                r,
-                arrays(l.get("data"))
-                    .iter()
-                    .map(|row| prefix(row, r_i, r))
-                    .collect(),
-            );
-        }
-    }
-    let levels = member_levels(&rows, &order, r_i, usize::MAX);
+/// The body rows of a matrix's whole result, whose data is `d` (the engine's `data`: `row_levels`,
+/// `row_expansion`, `row_level_totals`), under the visual's `format.table` (subtotals on or off, at
+/// the bottom or on top): each row's member path, its depth and its kind, in the order the matrix
+/// draws them. The paths are numbered: `members`, by depth, each member's in order; `above`, the
+/// path above one; `values`, its members' values. The engine cuts a window of a matrix's body
+/// rows from them (`visual.rows`, #35); the renderer draws the same rows from the window's data.
+pub fn matrix_outline(
+    d: &Value,
+    members: &[Vec<u32>],
+    above: &dyn Fn(u32) -> u32,
+    values: &dyn Fn(u32) -> Vec<Value>,
+    table: &Value,
+) -> Vec<(u32, usize, RowKind)> {
+    let nr = members.len();
     let exp = crate::data::expansion(d.get("row_expansion").unwrap_or(&Value::Null));
     let row_levels = d
         .get("row_levels")
@@ -2325,12 +2404,22 @@ pub fn matrix_outline(d: &Value, r_i: &[usize], table: &Value) -> Vec<(Vec<Value
     let opt = TotalsOpt::of_table(table);
     let per_level = crate::data::level_totals(d.get("row_level_totals").unwrap_or(&Value::Null));
     let closing = |l: usize| opt.bottom && opt.rows && per_level.get(l).is_none_or(|x| x.show);
-    outline(
-        &levels,
-        &|p| row_open(exp.as_ref(), row_levels, nr, p),
-        &closing,
-        usize::MAX,
-    )
+    let levels: Vec<Vec<(u32, usize)>> = members
+        .iter()
+        .zip(1..)
+        .map(|(m, depth)| m.iter().map(|p| (*p, depth)).collect())
+        .collect();
+    let read = Reading {
+        depth: &|p: &(u32, usize)| p.1,
+        key: &|p| p.0,
+        above: &|p| above(p.0),
+        // (the deepest members have no children)
+        open: &|p| p.1 < nr && row_open(exp.as_ref(), row_levels, nr, &values(p.0)),
+    };
+    outline_of(&levels, &read, &closing, usize::MAX)
+        .into_iter()
+        .map(|((p, depth), kind)| (p, depth, kind))
+        .collect()
 }
 
 /// The key of a member path: its values' keys, joined.
@@ -2492,16 +2581,13 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         .filter(|i| cols.get(*i).is_some_and(|c| c.rc == Rc::Col))
         .take(MAX_MATRIX_LEVELS)
         .collect();
-    // the value columns: numbers, sparklines (drawn in every cell, the totals' too) and images
+    // the value columns, whatever their values are: numbers, dates, texts, sparklines (drawn in
+    // every cell, the totals' too) and images
     let v_i: Vec<usize> = (0..cols.len())
         .filter(|i| {
-            (is_n.get(*i).copied().unwrap_or(false)
-                || cols.get(*i).is_some_and(|c| c.spark.is_some() || c.image))
-                && cols
-                    .get(*i)
-                    .is_some_and(|c| !matches!(c.rc, Rc::Cat | Rc::Col | Rc::Tip))
+            cols.get(*i)
+                .is_some_and(|c| !matches!(c.rc, Rc::Cat | Rc::Col | Rc::Tip))
         })
-        .take(MAX_MATRIX_VALUES)
         .collect();
     if r_i.is_empty() && c_i.is_empty() {
         return table_body(cv, ds, b, f, ctx);
@@ -2686,7 +2772,9 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             let (_, t, bold) = head_at(*s, depth_l.saturating_sub(1));
             (t, bold)
         };
-        heads.push(Head { t, num: true, bold });
+        // a text reads from its start, as in a table
+        let num = v_i.get(*j).is_none_or(|i| is_n.get(*i) != Some(&false));
+        heads.push(Head { t, num, bold });
     }
     // each column slot's member path key, once (a cell's key joins its row's and its column's)
     let slot_keys: Vec<String> = slots_c
@@ -2943,7 +3031,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             .map(|item| row_of(*item, &all).0)
             .collect();
         let sample: Vec<&Vec<Cell>> = sample.iter().collect();
-        let natural = natural_widths(ctx, &lay, &heads, &sample, total_of(&all).as_deref(), &tops);
+        let natural = natural_widths(ctx, &lay, &heads, &sample, &[], total_of(&all).as_deref(), &tops);
         let w: Vec<f32> = natural
             .iter()
             .enumerate()

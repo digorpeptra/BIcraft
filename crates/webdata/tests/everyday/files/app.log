@@ -1,0 +1,5 @@
+2024-03-01 08:00:05 [INFO] api - started
+2024-03-01 08:00:09 [WARN] db - slow query: 1.250 s
+2024-03-01 08:01:00 [ERROR] db - lost connection [code=17]
+2024-03-01 09:30:00 [INFO] db - connected
+2024-03-02 00:00:00 [ERROR] api - timeout [code=4]

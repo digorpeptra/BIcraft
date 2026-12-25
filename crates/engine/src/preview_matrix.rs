@@ -11,7 +11,9 @@ use bicraft_report::Visual;
 use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 use serde_json::{Map, Value, json};
 
-use super::{Ctx, Fail, Item, Miss, Plan, Query, finish_data, format, general, grid, viscalc};
+use super::columns::ColumnRows;
+use super::every::{Dress, Part};
+use super::{Ctx, Fail, Item, Keep, Plan, Query, columns, finish_data, format, general, grid};
 
 /// Most levels of one hierarchy evaluated (Desktop has no such limit; deeper levels are rare;
 /// the renderers draw as many, `MAX_MATRIX_LEVELS` in `crates/render/src/tables.rs`).
@@ -73,7 +75,7 @@ pub(super) struct Expansion {
 
 /// The value of an identity literal (`'South'`, `5L`, `1.5D`, `true`,
 /// `datetime'2025-01-01T00:00:00'`) as the data rows hold it.
-pub(super) fn literal(x: &Value) -> Value {
+pub(crate) fn literal(x: &Value) -> Value {
     let Some(s) = x
         .get("Literal")
         .and_then(|l| l.get("Value"))
@@ -185,10 +187,14 @@ impl Expansion {
     }
 }
 
-/// Writes the toggled members of `row_expansion` and `column_expansion` as the rows of `data` spell
-/// them: the renderer and the page find a member by its text, where the report may name it by
-/// another spelling the model stores as the same value.
-pub(super) fn respell_expansion(data: &mut Map<String, Value>, keys: &TextStorage) {
+/// Writes the toggled members of `row_expansion` and `column_expansion` as the rows of `data`
+/// (`every`, when they are kept apart) spell them: the renderer and the page find a member by its
+/// text, where the report may name it by another spelling the model stores as the same value.
+pub(super) fn respell_expansion(
+    data: &mut Map<String, Value>,
+    every: Option<&ColumnRows>,
+    keys: &TextStorage,
+) {
     for (key, role) in [("row_expansion", "Rows"), ("column_expansion", "Columns")] {
         let mut toggled = match data.get(key).and_then(|e| e.get("toggled")) {
             Some(Value::Array(l)) if !l.is_empty() => l.clone(),
@@ -201,9 +207,17 @@ pub(super) fn respell_expansion(data: &mut Map<String, Value>, keys: &TextStorag
                 .is_some_and(|r| r.eq_ignore_ascii_case(role))
         });
         for (level, (c, _)) in columns.take(MAX_DEPTH).enumerate() {
+            // its members, each once
+            let members: Vec<Value> = match every {
+                Some(rows) => {
+                    let first = rows.numbered(&[c]).first;
+                    first.iter().map(|r| rows.value(*r as usize, c)).collect()
+                }
+                None => list("rows").filter_map(|r| r.get(c)).cloned().collect(),
+            };
             let mut texts: HashSet<&str> = HashSet::new();
             let mut first: HashMap<EquivalenceKey, &str> = HashMap::new();
-            for t in list("rows").filter_map(|r| r.get(c)?.as_str()) {
+            for t in members.iter().filter_map(Value::as_str) {
                 if texts.insert(t) {
                     first.entry(keys.equivalence_key(t)).or_insert(t);
                 }
@@ -401,105 +415,125 @@ pub(super) fn with_fields(v: &Visual, keep: &[bool]) -> Visual {
     d
 }
 
-fn reason(f: Fail) -> String {
-    match f {
-        Fail::Unsupported(r) | Fail::Miss(Miss::Unavailable(r) | Miss::Error(r)) => r,
-    }
-}
-
 /// The subtotal levels of matrix `v` (whose grouping fields are `is_group`), evaluated under
 /// the visual's outer `filters`: `[{rows, columns, data}]` where `rows` / `columns` count the
 /// leading row / column fields kept and `data` has one row per member combination, with a cell
 /// per visual field (null under the dropped grouping fields). The leaf level (every field) is
-/// the visual's own `data.rows` and is not repeated. With `rest`, a level's rows past the row
-/// limit go under [`viscalc::REST_ROWS`] beside its `data`, for the visual calculations. `Err`
-/// carries why a level failed.
+/// the visual's own `data.rows` and is not repeated. Beside them, unless `keep` is
+/// [`Keep::First`], every row of each level but the grand total's, kept as columns
+/// ([`Keep::Only`]: `data` holds none then). `Err` carries why a level failed.
 pub(super) fn levels(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     is_group: &[bool],
     filters: &[Item],
-    rest: bool,
-) -> Result<Value, String> {
+    keep: Keep,
+) -> Result<(Value, Vec<Option<Part>>), Fail> {
     let rows = group_fields(v, is_group, "Rows");
     let cols = group_fields(v, is_group, "Columns");
     let (dr, dc) = (reach(v, "Rows", rows.len()), reach(v, "Columns", cols.len()));
     let mut out = Vec::new();
+    let mut parts = Vec::new();
     for r in 0..=dr {
         for c in 0..=dc {
             if r == rows.len() && c == cols.len() {
                 continue;
             }
             let kept: Vec<usize> = rows.iter().take(r).chain(cols.iter().take(c)).copied().collect();
-            let (data, more) = if kept.is_empty() {
+            let made = if kept.is_empty() {
                 // the grand total: Desktop's total row context (as a table's)
-                let t = general::totals(ctx, v, filters).map_err(reason)?;
-                (
-                    vec![Value::Array(t.iter().map(super::out_json).collect())],
-                    Vec::new(),
-                )
+                general::totals(ctx, v, filters)
+                    .map(|t| (vec![Value::Array(t.iter().map(super::out_json).collect())], None))
             } else {
-                level_rows(ctx, v, is_group, &kept, filters, rest)?
+                level_rows(ctx, v, is_group, &kept, filters, keep)
             };
-            let mut level = json!({"rows": r, "columns": c, "data": data});
-            if !more.is_empty() {
-                level[viscalc::REST_ROWS] = Value::Array(more);
-            }
-            out.push(level);
+            let (data, part) = match made {
+                // an error of a level the matrix does not show: that level has no value
+                Err(Fail::Dax(_)) if !level_shown(ctx, v, r < dr, c < dc) => (Vec::new(), None),
+                made => made?,
+            };
+            out.push(json!({"rows": r, "columns": c, "data": data}));
+            parts.push(part);
         }
     }
-    Ok(Value::Array(out))
+    Ok((Value::Array(out), parts))
 }
+
+/// Whether the matrix shows a level that totals over some of its rows (`rows`) or columns.
+fn level_shown(ctx: &Ctx<'_>, v: &Visual, rows: bool, columns: bool) -> bool {
+    let shown = super::totals_shown(ctx, v);
+    (!rows || shown.0) && (!columns || shown.1)
+}
+
+/// What [`level_rows`] gives: the first rows, and every row kept.
+type LevelRows = (Vec<Value>, Option<Part>);
 
 /// The rows of `v` evaluated with only the grouping fields `kept` (the others dropped, its
 /// values in each kept member's filter context), one cell per visual field (null under the
-/// dropped grouping fields); beside them, with `rest`, the rows past the row limit.
+/// dropped grouping fields); beside them every row, when `keep` asks for them.
 fn level_rows(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     is_group: &[bool],
     kept: &[usize],
     filters: &[Item],
-    rest: bool,
-) -> Result<(Vec<Value>, Vec<Value>), String> {
+    keep_rows: Keep,
+) -> Result<LevelRows, Fail> {
     let width = v.fields.len();
     let keep: Vec<bool> = (0..width)
         .map(|i| !is_group.get(i).copied().unwrap_or(false) || kept.contains(&i))
         .collect();
     let pv = with_fields(v, &keep);
-    let q = Query { filters, extra: &[] };
-    let mut grid = grid(ctx, &pv, &q).map_err(reason)?;
+    // (the items without data are added to rows evaluated one by one, and members in pieces are
+    // sorted there)
+    let query = pv.visual_extra.get("query");
+    let show_all = pv
+        .fields
+        .iter()
+        .any(|b| bicraft_report::query::show_all(query, &b.role));
+    ctx.st.as_columns =
+        columns::AsColumns::wanted(keep_rows != Keep::First && !show_all && !super::axis_order::applies(&pv));
+    let q = Query {
+        filters,
+        extra: &[],
+        conditions: false,
+    };
+    let mut grid = grid(ctx, &pv, &q)?;
     // "Show items with no data": a level lists its members without values too (why they could
     // not be listed is the visual's own note, from its leaf rows)
     let _ = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters);
     let plan = Plan {
-        items: Vec::new(),
+        items: filters.to_vec(),
         values: Vec::new(),
         ignored: Vec::new(),
     };
     let rules = format::Rules::of(&pv, None);
-    let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], rest, 0);
+    let (d, mut part) = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], keep_rows, 0);
     // back to the visual's columns
     let at: Vec<usize> = (0..width)
         .filter(|i| keep.get(*i).copied().unwrap_or(false))
         .collect();
-    let widen = |key: &str| -> Vec<Value> {
-        d.get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                let mut full = vec![Value::Null; width];
-                for (j, x) in row.as_array().into_iter().flatten().enumerate() {
-                    if let Some(slot) = at.get(j).and_then(|i| full.get_mut(*i)) {
-                        *slot = x.clone();
-                    }
+    if let Some(p) = &mut part {
+        p.rows.widen(&at, width);
+        // (nothing is drawn on a subtotal but its values)
+        p.dress = Dress::default();
+    }
+    let rows = d
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let mut full = vec![Value::Null; width];
+            for (j, x) in row.as_array().into_iter().flatten().enumerate() {
+                if let Some(slot) = at.get(j).and_then(|i| full.get_mut(*i)) {
+                    *slot = x.clone();
                 }
-                Value::Array(full)
-            })
-            .collect()
-    };
-    Ok((widen("rows"), widen(viscalc::REST_ROWS)))
+            }
+            Value::Array(full)
+        })
+        .collect();
+    Ok((rows, part))
 }
 
 /// The category rows of Gantt `v` (`data.subtotals`, as a matrix's): for each level of its
@@ -511,12 +545,12 @@ pub(super) fn gantt_levels(
     v: &Visual,
     is_group: &[bool],
     filters: &[Item],
-) -> Result<Value, String> {
+) -> Result<Value, Fail> {
     let cats = group_fields(v, is_group, "Category");
     let mut out = Vec::new();
     for k in 1..=cats.len().min(3) {
         let kept: Vec<usize> = cats.iter().take(k).copied().collect();
-        let (data, _) = level_rows(ctx, v, is_group, &kept, filters, false)?;
+        let (data, _) = level_rows(ctx, v, is_group, &kept, filters, Keep::First)?;
         out.push(json!({"rows": k, "columns": 0, "data": data}));
     }
     Ok(Value::Array(out))

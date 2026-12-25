@@ -12,22 +12,24 @@
 use std::sync::OnceLock;
 
 use bicraft_render::spec;
-use bicraft_report::{FieldBinding, FieldRef, Visual};
+use bicraft_report::{FieldBinding, Visual};
 use bicraft_visuals::RoleKind;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::builtin_visuals::{Built, BuiltinVisual};
+use crate::bvis::field_label;
 use crate::params::{allow, opt_str, str_param};
+use crate::refs::is_value_field;
 use crate::report::{page_at_mut, page_index, parts, visual_index};
-use crate::visual_project::{API_VERSION, Project};
+use crate::visual_project::{BuiltinProject, Project};
 
 /// The visual's guid: its visual type in reports (letters and digits, starting with a letter).
 pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "1.12.0.0";
+pub const SPEC_PACKAGE_VERSION: &str = "1.13.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -104,43 +106,21 @@ pub(crate) fn roles_json() -> Vec<Value> {
 
 /// The visual as a project in memory (what `visual.scaffold {template: "spec"}` writes).
 fn project() -> Result<Project, String> {
-    let pbiviz = json!({
-        "visual": {
-            "name": "bicraftSpec",
-            "displayName": SPEC_DISPLAY_NAME,
-            "guid": SPEC_GUID,
-            "visualClassName": "Visual",
-            "version": SPEC_PACKAGE_VERSION,
-            "description": "Draws a declarative chart spec written by BIcraft (docs/formats/spec-visual.md)",
-            "supportUrl": "",
-            "gitHubUrl": "",
-        },
-        "apiVersion": API_VERSION,
-        "author": {"name": "BIcraft", "email": ""},
-    });
     let mut sources = std::collections::BTreeMap::new();
     sources.insert("src/visual.ts".to_string(), VISUAL_TS.to_string());
     sources.insert("src/spec.ts".to_string(), SPEC_TS.to_string());
     crate::visual_runtime::add_sources(&mut sources);
-    let mut caps = capabilities();
-    let string_resources = crate::visual_runtime::localize(&mut caps)?;
-    Ok(Project {
-        folder: std::path::PathBuf::new(),
-        pbiviz,
-        guid: SPEC_GUID.into(),
-        display_name: SPEC_DISPLAY_NAME.into(),
-        version: SPEC_PACKAGE_VERSION.into(),
-        class_name: "Visual".into(),
-        api_version: API_VERSION.into(),
-        capabilities: caps,
+    BuiltinProject {
+        name: "bicraftSpec",
+        guid: SPEC_GUID,
+        display_name: SPEC_DISPLAY_NAME,
+        version: SPEC_PACKAGE_VERSION,
+        description: "Draws a declarative chart spec written by BIcraft (docs/formats/spec-visual.md)",
+        capabilities: capabilities(),
         css: css(),
-        icon: Some(crate::builtin_visuals::icon_png(SPEC_GUID)?),
         sources,
-        entry: "src/visual.ts".into(),
-        string_resources,
-        externals: Vec::new(),
-        warnings: Vec::new(),
-    })
+    }
+    .project()
 }
 
 /// The `.pbiviz` package and its `.pbiviz.json` entry, built once per process.
@@ -155,6 +135,7 @@ pub(crate) const SPEC: BuiltinVisual = BuiltinVisual {
     guid: SPEC_GUID,
     display_name: SPEC_DISPLAY_NAME,
     version: SPEC_PACKAGE_VERSION,
+    rows: spec::MAX_ROWS,
     roles_of: |_| {
         vec![
             (CATEGORY_ROLE, RoleKind::Grouping, 1),
@@ -325,23 +306,6 @@ pub(crate) fn default_spec(v: &mut Visual) -> Result<Option<&'static str>, Strin
     let props = crate::rich::plain_props(list)?;
     props.insert("json".into(), crate::rich::text_lit(&compact));
     Ok(Some(kind))
-}
-
-fn is_value_field(f: &FieldRef) -> bool {
-    matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
-}
-
-fn field_label(f: &FieldRef) -> String {
-    match f {
-        FieldRef::Column { table, column } => format!("{table}[{column}]"),
-        FieldRef::Measure { measure, .. } => format!("[{measure}]"),
-        FieldRef::Aggregation {
-            table,
-            column,
-            function,
-        } => format!("{function}({table}[{column}])"),
-        FieldRef::Other { .. } => "(field)".into(),
-    }
 }
 
 /// `visual.set_spec {page, visual, spec}`.

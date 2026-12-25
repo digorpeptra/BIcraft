@@ -14,7 +14,7 @@ exclude.workspace = true
 fake-server = ["bicraft-data/fake-server"]
 
 [dependencies]
-bicraft-data = { workspace = true, features = ["tls"] }
+bicraft-data = { workspace = true, features = ["http", "tls"] }
 bicraft-env.workspace = true
 # TLS without an async runtime and without OpenSSL: rustls with aws-lc-rs and the bundled Mozilla
 # roots, the configuration bicraft-databricks already uses through ureq. Licences:

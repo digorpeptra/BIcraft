@@ -5,25 +5,37 @@
 //! Every column becomes a [`ColData`]: one code per row into a table of distinct values, code 0
 //! being blank. Grouping then works on codes, and values are looked up once per distinct code.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::{SemanticModel, Table};
 use bicraft_sqlite::Value as Sql;
 use bicraft_vertipaq::{
-    CellValue, ColumnEncoding, EncodingKind, LogicalType, decode_data_ids, ids_to_values, parse_dictionary,
-    parse_idfmeta,
+    CellValue, ColumnEncoding, EncodingKind, LogicalType, decode_data_ids, distinct_ids_to_values,
+    parse_dictionary, parse_idfmeta,
 };
 
+#[path = "preview_store_index.rs"]
+mod index;
+pub(crate) use index::CodeIndex;
 #[path = "preview_store_lazy.rs"]
 mod lazy;
 pub(crate) use lazy::LazyLimits;
+#[path = "preview_store_names.rs"]
+mod names;
 #[path = "preview_store_part.rs"]
 mod part;
+#[path = "preview_store_values.rs"]
+mod values;
+pub(crate) use part::StoredPart;
+#[cfg(test)]
+pub(crate) use values::SIZED;
+pub(crate) use values::{Kinds, Values};
 
 /// Why a column has no data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +50,7 @@ pub(crate) enum Miss {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ColData {
     pub codes: Codes,
-    pub values: Vec<CellValue>,
+    pub values: Values,
     /// What evaluations derive from the values, computed once per decoded column and shared by
     /// every query over the same data.
     pub derived: Derived,
@@ -50,7 +62,7 @@ pub(crate) struct ColData {
 pub(crate) enum Codes {
     Plain(Vec<u32>),
     Packed {
-        packed: bicraft_scan::Packed,
+        packed: Box<bicraft_scan::Packed>,
         plain: OnceLock<Vec<u32>>,
         /// Some row has the blank code 0 (known when the column is read).
         blank: bool,
@@ -58,14 +70,28 @@ pub(crate) enum Codes {
         /// units: Currency 1/10 000, whole numbers 1) and the ids below are blanks (a
         /// value-encoded column).
         affine: Option<(i64, i64)>,
+        /// See [`Codes::origin`].
+        origin: Option<u64>,
     },
 }
 
+/// Columns of backups met since the process started ([`ColumnLoc::id`]).
+static COLUMNS: AtomicU64 = AtomicU64::new(0);
+
 impl Codes {
+    /// The column of the backup these are the codes of: read again, whole or segment by segment, it
+    /// has the same codes (numbered in the order its rows meet its values). `None`: other data.
+    pub fn origin(&self) -> Option<u64> {
+        match self {
+            Codes::Packed { origin, .. } => *origin,
+            Codes::Plain(_) => None,
+        }
+    }
+
     /// The compressed segments, when the column is read from them (not unpacked).
     pub fn col_packed(&self) -> Option<&bicraft_scan::Packed> {
         match self {
-            Codes::Packed { packed, plain, .. } if plain.get().is_none() => Some(packed),
+            Codes::Packed { packed, plain, .. } if plain.get().is_none() => Some(packed.as_ref()),
             _ => None,
         }
     }
@@ -89,6 +115,14 @@ impl Codes {
         match self {
             Codes::Packed { blank, .. } => Some(*blank),
             Codes::Plain(_) => None,
+        }
+    }
+
+    /// Whether some row has the blank code 0.
+    pub fn holds_blank(&self) -> bool {
+        match self {
+            Codes::Packed { blank, .. } => *blank,
+            Codes::Plain(codes) => codes.contains(&0),
         }
     }
 
@@ -121,12 +155,25 @@ impl Codes {
         }
     }
 
+    /// The codes for a reader that comes back at each request: unpacked once and kept for a table of
+    /// [`KEPT_ROWS`] at most, else as [`Codes::col`] gives them.
+    pub fn col_kept(&self) -> bicraft_scan::Col<'_> {
+        match self.len() <= KEPT_ROWS {
+            true => bicraft_scan::Col::Plain(self.plain()),
+            false => self.col(),
+        }
+    }
+
     /// One code per row (unpacked on first use for a compressed column).
     pub fn plain(&self) -> &[u32] {
         match self {
             Codes::Plain(v) => v,
             Codes::Packed { packed, plain, .. }
-                if plain.get().is_none() && !unpack_admitted(packed.rows()) =>
+                if plain.get().is_none()
+                    && !admitted(
+                        packed.rows().saturating_mul(4),
+                        "unpacking a column's codes (one per row)",
+                    ) =>
             {
                 // refused under the memory limit: no codes, and the evaluation fails (lot 5)
                 &[]
@@ -149,6 +196,9 @@ impl Codes {
     }
 }
 
+/// Rows of a table whose codes are unpacked to be read again: 4 MB a column.
+const KEPT_ROWS: usize = super::limit(1 << 20, 64);
+
 /// Rows of compressed columns unpacked to one code per row since the start (what the
 /// micro-bench reports: evaluator paths that still need a plain column).
 pub(crate) static UNPACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -168,8 +218,9 @@ thread_local! {
     pub(crate) static UNPACK: std::cell::RefCell<Option<UnpackGate>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether `rows` codes may be unpacked now (always, outside an evaluation under a limit).
-fn unpack_admitted(rows: usize) -> bool {
+/// Whether `what`, which makes `bytes` of a column, may be done now (always, outside an evaluation
+/// under a limit).
+fn admitted(bytes: usize, what: &str) -> bool {
     UNPACK.with(|u| {
         let Ok(mut g) = u.try_borrow_mut() else {
             return true;
@@ -177,7 +228,10 @@ fn unpack_admitted(rows: usize) -> bool {
         let Some(gate) = g.as_mut() else {
             return true;
         };
-        let bytes = rows.saturating_mul(4);
+        // (this evaluation already gives no answer)
+        if gate.refused.is_some() {
+            return false;
+        }
         let mut r = gate.pool.empty(gate.class);
         match r.grow(bytes, None, &mut |_| 0) {
             Ok(()) => {
@@ -185,12 +239,7 @@ fn unpack_admitted(rows: usize) -> bool {
                 true
             }
             Err(e) => {
-                gate.refused.get_or_insert_with(|| {
-                    format!(
-                        "unpacking a column's codes (one per row) needs {}: {e}",
-                        bicraft_mem::size_text(bytes)
-                    )
-                });
+                gate.refused = Some(format!("{what} needs {}: {e}", bicraft_mem::size_text(bytes)));
                 false
             }
         }
@@ -233,7 +282,7 @@ impl Codes {
             let step = u.iter().fold(0i64, |g, x| gcd(g, x - lo)).max(1);
             // (the value of id 0 is one too)
             lo.checked_sub(step.checked_mul(3)?)?;
-            (width / step < (1 << 22)).then_some((lo, step))
+            (width / step < (1 << 30) - 3).then_some((lo, step))
         });
         let id_of_code: Vec<u32> = (0..col.values.len())
             .map(|c| match (c, &units, range) {
@@ -324,18 +373,16 @@ impl Codes {
                 max_id,
             });
         }
-        let max_id = id_of_code.iter().copied().max().unwrap_or(3);
-        let mut lut = vec![0u32; max_id as usize + 1];
-        for (c, i) in id_of_code.iter().enumerate().skip(1) {
-            if let Some(s) = lut.get_mut(*i as usize) {
-                *s = c as u32;
-            }
-        }
+        // (the ids the rows hold, as a reader of the column finds them: the blank's among them)
+        let blank = usize::from(!codes.contains(&0));
+        let held = id_of_code.get(blank..).unwrap_or(&[]);
+        let lut = bicraft_scan::IdTable::new(held, |k, _| (k + blank) as u32);
         Codes::Packed {
-            packed: bicraft_scan::Packed::new(segs, lut),
+            packed: Box::new(bicraft_scan::Packed::with_ids(segs, lut)),
             plain: OnceLock::new(),
             blank: codes.contains(&0),
             affine: range.map(|(lo, step)| (lo - 3 * step, step)),
+            origin: None,
         }
     }
 }
@@ -364,12 +411,14 @@ impl Clone for Codes {
                 packed,
                 blank,
                 affine,
+                origin,
                 ..
             } => Codes::Packed {
                 packed: packed.clone(),
                 plain: OnceLock::new(),
                 blank: *blank,
                 affine: *affine,
+                origin: *origin,
             },
         }
     }
@@ -413,11 +462,33 @@ impl Derived {
         });
     }
 
+    /// Drops the numbers per code and per row, which one pass over the values makes again.
+    pub fn clear_numbers(&self) {
+        self.replace(|old| DerivedSet {
+            nums: OnceLock::new(),
+            currency: OnceLock::new(),
+            ints: OnceLock::new(),
+            wholes: OnceLock::new(),
+            sums: OnceLock::new(),
+            reals: OnceLock::new(),
+            ..old
+        });
+    }
+
     /// Replaces the first value's code (`last`: the last one's) (the model's language changed).
     pub fn set_end(&self, last: bool, end: End) {
         self.replace(|mut old| {
             let at = if last { &mut old.ends.1 } else { &mut old.ends.0 };
             *at = OnceLock::from(end);
+            old
+        });
+    }
+
+    /// Keeps the first codes of the column's order (`last`: of the order backwards).
+    pub fn set_head(&self, last: bool, head: Arc<Head>) {
+        self.replace(|mut old| {
+            let at = if last { &mut old.heads.1 } else { &mut old.heads.0 };
+            *at = OnceLock::from(head);
             old
         });
     }
@@ -437,6 +508,17 @@ impl Derived {
     }
 }
 
+/// The first codes of a column of texts in the order of `<` (`preview_eval_ranks.rs`).
+#[derive(Debug)]
+pub(crate) struct Head {
+    /// The language whose order it is.
+    pub lang: TextOrder,
+    /// How many were asked for; it holds the values equal to the last one too.
+    pub asked: usize,
+    /// Each code, and whether its value is another than the one before it.
+    pub codes: Vec<(u32, bool)>,
+}
+
 /// The place of each code of a column in the order of its values, and the code at each place.
 pub(crate) type Places = Arc<(Vec<u32>, Vec<u32>)>;
 
@@ -450,7 +532,7 @@ pub(crate) type End = (TextOrder, Option<u32>);
 #[derive(Default, Clone)]
 pub(crate) struct DerivedSet {
     /// Value key → code.
-    pub index: OnceLock<Arc<HashMap<Key, u32>>>,
+    pub index: OnceLock<Arc<CodeIndex>>,
     /// Numeric value per code.
     pub nums: OnceLock<Arc<Vec<Option<f64>>>>,
     /// Sort rank per code, and the code of each rank; and, when some values sort as equal, the
@@ -460,6 +542,11 @@ pub(crate) struct DerivedSet {
     /// Codes of the first and of the last value in the ranks' order (`preview_eval_ranks.rs`),
     /// under the order given first.
     pub ends: (OnceLock<End>, OnceLock<End>),
+    /// The first codes in the order of `<`, and in that order backwards, when the first rows of a
+    /// grouping were asked for.
+    pub heads: (OnceLock<Arc<Head>>, OnceLock<Arc<Head>>),
+    /// Groups ordered by this column without them.
+    pub headless: Arc<std::sync::atomic::AtomicUsize>,
     /// Values compared to find the first or last of some rows without the ranks
     /// (`Engine::ends_by_comparing`).
     pub compared: Arc<std::sync::atomic::AtomicUsize>,
@@ -470,13 +557,26 @@ pub(crate) struct DerivedSet {
     pub ints: OnceLock<Option<Arc<Vec<Option<i64>>>>>,
     /// Whole number per code of a column of whole numbers, however large.
     pub wholes: OnceLock<Arc<Vec<Option<i64>>>>,
+    /// The largest magnitude of those of `currency` or, for a column of whole numbers, of `ints`: what
+    /// bounds its sums.
+    pub largest: OnceLock<u64>,
+    /// The same numbers by data id, as the sums of a compressed column whose values are not told by its
+    /// ids add them.
+    pub sums: OnceLock<bicraft_scan::ValueTable>,
+    /// The numbers of a column of doubles as its sums add them, by code or by row; `None`: they are too far
+    /// apart for it.
+    pub reals: OnceLock<Option<Arc<bicraft_scan::RealValues>>>,
     /// Rows per code over the whole column (what an aggregation without filter reads).
     pub counts: OnceLock<Option<Arc<Vec<u64>>>>,
     /// Values of the dictionary that are not blank.
     pub nonblank: OnceLock<usize>,
-    /// (some value is Currency, every value is Currency or blank, every value is a whole
-    /// number or blank).
-    pub kinds: OnceLock<(bool, bool, bool)>,
+    /// The farthest of its numbers from zero, in units of Currency for Currency and decimal ones
+    /// (`preview_eval_leading.rs`).
+    pub farthest: OnceLock<u64>,
+    /// How many different keys they have, at most ([`super::general`]'s `different_keys`).
+    pub keys: OnceLock<usize>,
+    /// The kinds of its values, blanks aside.
+    pub kinds: OnceLock<Kinds>,
     /// First row of each code (`u32::MAX`: none), for columns of at most
     /// [`ColData::MAX_FIRST_ROWS`] codes.
     pub firsts: OnceLock<Option<Arc<Vec<u32>>>>,
@@ -506,18 +606,33 @@ impl ColData {
     /// (some value is Currency, every value is Currency or blank, every value is a whole number
     /// or blank), computed once per column.
     pub fn kinds(&self) -> (bool, bool, bool) {
-        *self.derived.get().kinds.get_or_init(|| {
-            let any_cur = self.values.iter().any(|v| matches!(v, CellValue::Decimal(_)));
-            let all_cur = self
-                .values
-                .iter()
-                .all(|v| matches!(v, CellValue::Null | CellValue::Decimal(_)));
-            let all_int = self
-                .values
-                .iter()
-                .all(|v| matches!(v, CellValue::Null | CellValue::Int(_)));
-            (any_cur, all_cur, all_int)
-        })
+        let k = self.held_kinds();
+        (k.any(Kinds::CURRENCY), k.all(Kinds::CURRENCY), k.all(Kinds::INT))
+    }
+
+    /// Whether every value is a number (whole, Currency or real) or blank.
+    pub fn only_numbers(&self) -> bool {
+        self.held_kinds().numbers()
+    }
+
+    /// Whether every value is a decimal or a whole number, or blank.
+    pub fn only_doubles(&self) -> bool {
+        let k = self.held_kinds();
+        k.numbers() && !k.any(Kinds::CURRENCY)
+    }
+
+    /// Whether every value is a decimal number or blank.
+    pub fn only_reals(&self) -> bool {
+        self.held_kinds().all(Kinds::REAL)
+    }
+
+    fn held_kinds(&self) -> Kinds {
+        *self.derived.get().kinds.get_or_init(|| self.values.kinds())
+    }
+
+    /// The values that are not blank, counted once per column.
+    pub fn nonblank(&self) -> usize {
+        *self.derived.get().nonblank.get_or_init(|| self.values.present())
     }
 
     /// Codes up to which [`ColData::first_rows`] answers.
@@ -540,14 +655,7 @@ impl ColData {
                 // the codes some row holds: every code of a non-blank value, and code 0 when a
                 // row is blank (unknown for an unpacked column: every code, read to the end)
                 let mut left = match self.codes.known_blank() {
-                    Some(blank) => {
-                        self.values
-                            .iter()
-                            .skip(1)
-                            .filter(|v| !matches!(v, CellValue::Null))
-                            .count()
-                            + usize::from(blank)
-                    }
+                    Some(blank) => self.values.present() + usize::from(blank),
                     None => card,
                 };
                 let col = self.codes.col();
@@ -586,14 +694,7 @@ impl ColData {
                 let card = self.values.len();
                 let mut first = vec![u32::MAX; card];
                 let mut left = match self.codes.known_blank() {
-                    Some(blank) => {
-                        self.values
-                            .iter()
-                            .skip(1)
-                            .filter(|v| !matches!(v, CellValue::Null))
-                            .count()
-                            + usize::from(blank)
-                    }
+                    Some(blank) => self.values.present() + usize::from(blank),
                     None => card,
                 };
                 let col = self.codes.col();
@@ -624,8 +725,16 @@ impl ColData {
     /// without a blank row and of as many values as rows (each on one row, and the codes numbered
     /// as the rows meet them). `None`: some row is blank or repeats a value, or it is not known.
     pub fn all_distinct(&self) -> Option<&[CellValue]> {
-        let values = self.values.get(1..)?;
-        (self.codes.known_blank() == Some(false) && values.len() == self.rows()).then_some(values)
+        if self.one_each() {
+            self.values.get(1..)
+        } else {
+            None
+        }
+    }
+
+    /// Whether [`ColData::all_distinct`] gives the values (none is read).
+    pub fn one_each(&self) -> bool {
+        self.codes.known_blank() == Some(false) && self.values.len().checked_sub(1) == Some(self.rows())
     }
 
     /// Builds a column from per-row values, deduplicating them (texts case-insensitively).
@@ -655,12 +764,8 @@ impl ColData {
                 "a mapping of distinct values changed their count".into(),
             ));
         }
-        let mut out = ColData {
-            codes: Codes::Plain(Vec::new()),
-            values: vec![CellValue::Null],
-            derived: Derived::default(),
-        };
-        // each distinct value's code in `out`, keyed as `from_stored` keys the rows
+        let mut values = vec![CellValue::Null];
+        // each distinct value's code in `values`, keyed as `from_stored` keys the rows
         let mut index: HashMap<Key, u32> = HashMap::new();
         let mut remap: Vec<u32> = Vec::with_capacity(mapped.len());
         for v in mapped {
@@ -668,11 +773,11 @@ impl ColData {
                 remap.push(0);
                 continue;
             };
-            let next = u32::try_from(out.values.len())
-                .map_err(|_| Miss::Error("too many distinct values".into()))?;
+            let next =
+                u32::try_from(values.len()).map_err(|_| Miss::Error("too many distinct values".into()))?;
             let code = *index.entry(key).or_insert(next);
             if code == next {
-                out.values.push(v);
+                values.push(v);
             }
             remap.push(code);
         }
@@ -684,38 +789,74 @@ impl ColData {
             c.codes().to_vec()
         } else {
             c.codes()
-                .iter()
-                .map(|code| remap.get(*code as usize).copied().unwrap_or(0))
-                .collect()
+                .map_range(0, c.len(), |code| remap.get(code as usize).copied().unwrap_or(0))
         };
-        out.codes = Codes::Plain(codes);
-        Ok(out)
+        Ok(ColData {
+            codes: Codes::Plain(codes),
+            values: values.into(),
+            derived: Derived::default(),
+        })
     }
 
-    fn build(values: Vec<CellValue>, key_of: impl Fn(&CellValue) -> Option<Key>) -> Result<Self, Miss> {
-        let mut codes: Vec<u32> = Vec::with_capacity(values.len());
-        let mut out = ColData {
-            codes: Codes::Plain(Vec::new()),
-            values: vec![CellValue::Null],
+    /// [`ColData::from_stored`] of the rows of `c`. Its distinct values are kept as they are when no
+    /// two of them can be one value here ([`apart`]): no text is hashed.
+    pub fn of_coded(c: &bicraft_vertipaq::CodedColumn) -> Result<Self, Miss> {
+        if !apart(c.distinct()) {
+            return Self::from_coded(c, |d| d);
+        }
+        Ok(ColData {
+            codes: Codes::Plain(c.codes().to_vec()),
+            values: c.distinct().to_vec().into(),
             derived: Derived::default(),
-        };
+        })
+    }
+
+    fn build(rows: Vec<CellValue>, key_of: impl Fn(&CellValue) -> Option<Key>) -> Result<Self, Miss> {
+        let mut codes: Vec<u32> = Vec::with_capacity(rows.len());
+        let mut values = vec![CellValue::Null];
         let mut index: HashMap<Key, u32> = HashMap::new();
-        for v in values {
+        for v in rows {
             let Some(key) = key_of(&v) else {
                 codes.push(0);
                 continue;
             };
-            let next = u32::try_from(out.values.len())
-                .map_err(|_| Miss::Error("too many distinct values".into()))?;
+            let next =
+                u32::try_from(values.len()).map_err(|_| Miss::Error("too many distinct values".into()))?;
             let code = *index.entry(key).or_insert(next);
             if code == next {
-                out.values.push(v);
+                values.push(v);
             }
             codes.push(code);
         }
-        out.codes = Codes::Plain(codes);
-        Ok(out)
+        Ok(ColData {
+            codes: Codes::Plain(codes),
+            values: values.into(),
+            derived: Derived::default(),
+        })
     }
+}
+
+/// Whether the distinct values of a coded column (each once by kind and bits, the blank first) surely
+/// have distinct [`stored_key`]s: they are of one kind, whose keys differ when its values do.
+fn apart(distinct: &[CellValue]) -> bool {
+    let Some((CellValue::Null, values)) = distinct.split_first() else {
+        return false;
+    };
+    let mut zeros = 0usize;
+    values.iter().all(|v| match (values.first(), v) {
+        (Some(CellValue::Text(_)), CellValue::Text(_))
+        | (Some(CellValue::Int(_)), CellValue::Int(_))
+        | (Some(CellValue::Bool(_)), CellValue::Bool(_)) => true,
+        // −0 and +0 are one value
+        (Some(CellValue::Real(_)), CellValue::Real(x))
+        | (Some(CellValue::DateTime(_)), CellValue::DateTime(x)) => {
+            zeros += usize::from(*x == 0.0);
+            zeros < 2
+        }
+        // past about 3.5 billion, amounts come closer than their doubles may tell
+        (Some(CellValue::Decimal(_)), CellValue::Decimal(n)) => n.unsigned_abs() < 1 << 45,
+        _ => false,
+    })
 }
 
 /// The key of a value as the engine stores it ([`ColData::from_stored`]): distinct texts stay
@@ -778,6 +919,8 @@ impl Key {
 /// Where a column's files are in the decompressed backup.
 #[derive(Debug, Clone)]
 struct ColumnLoc {
+    /// Tells it from every other column read by this process ([`Codes::origin`]).
+    id: u64,
     /// `(.idf, .idfmeta)` per partition, in partition order.
     parts: Vec<(Range<usize>, Range<usize>)>,
     dictionary: Option<Range<usize>>,
@@ -792,6 +935,12 @@ pub(crate) struct VertipaqStore {
     columns: HashMap<(String, String), ColumnLoc>,
     /// Lower-cased table name → row count (sum of the partitions' segment maps).
     tables: HashMap<String, u64>,
+    /// Values of its columns that were needed and could not be read ([`Values::failure`]).
+    unread: Arc<AtomicU64>,
+    /// The database's compatibility level, when the backup was read by ranges.
+    pub compatibility_level: Option<u32>,
+    /// The stored names, and which are in use ([`VertipaqStore::following`]).
+    names: names::Names,
 }
 
 /// Where a store's backup lives: decompressed in memory, compressed in memory and decompressed
@@ -806,6 +955,15 @@ enum Backing {
         Option<part::FilePart>,
     ),
     File(Arc<SpillFile>),
+}
+
+/// The blocks of a column decompressed together, held until this is dropped.
+struct Ahead(Arc<bicraft_xpress9::RangedDataModel<'static>>);
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.0.read_ahead();
+    }
 }
 
 /// A backup written to a temporary file. The file is deleted when the last store holding it is
@@ -1042,15 +1200,24 @@ impl VertipaqStore {
             }
         }
         .map_err(|e| e.to_string())?;
+        bicraft_env::timings::mark("store: blocks listed");
+        // (an answer that reads nothing of the part waits for this alone)
+        if let Some(file) = &file {
+            file.check_beside();
+        }
         let len = ranged.len();
         if len > max_bytes {
             return Err(format!(
                 "the {len}-byte backup is over the {max_bytes}-byte limit"
             ));
         }
-        // the header is first, the directory of the files last
-        ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
-        Self::from_ranges(Backing::Compressed(Arc::new(ranged), file), len)
+        // the header is first; last the metadata, then the directory of the files
+        ranged.decode_ahead(&[0..1, len.saturating_sub(BACKUP_END)..len]);
+        bicraft_env::timings::mark("store: ends decoded");
+        let ranged = Arc::new(ranged);
+        let store = Self::from_ranges(Backing::Compressed(Arc::clone(&ranged), file.clone()), len);
+        ranged.read_ahead();
+        store
     }
 
     /// The package was saved: a `DataModel` left in its file is where `part`, of the same bytes,
@@ -1071,10 +1238,11 @@ impl VertipaqStore {
             let start = usize::try_from(at).map_err(|_| outside())?;
             let n = usize::try_from(n).map_err(|_| outside())?;
             let end = start.checked_add(n).ok_or_else(outside)?;
-            read_unsettled(&abf, &(start..end), |b| Ok(b.to_vec())).map_err(|_| outside())
+            read_unsettled(&abf, &(start..end), |b| Ok(b.into_owned())).map_err(|_| outside())
         })
         .map_err(|e| e.to_string())?;
-        let (columns, tables) = {
+        bicraft_env::timings::mark("store: metadata read");
+        let (columns, tables, names) = {
             let db = bicraft_sqlite::Database::from_bytes(&sqlitedb).map_err(|e| e.to_string())?;
             index(
                 &|path| {
@@ -1085,11 +1253,15 @@ impl VertipaqStore {
                 &db,
             )?
         };
+        bicraft_env::timings::mark("store: columns indexed");
         Ok((
             Self {
                 abf: Arc::new(abf),
                 columns,
                 tables,
+                unread: Arc::default(),
+                compatibility_level: index_of.compatibility_level,
+                names,
             },
             sqlitedb,
         ))
@@ -1105,34 +1277,156 @@ impl VertipaqStore {
         }
     }
 
-    /// Runs `f` on the backup's bytes at `r`: in memory, or read from the temporary file.
-    fn read<R>(&self, r: &Range<usize>, f: impl FnOnce(&[u8]) -> Result<R, Miss>) -> Result<R, Miss> {
-        read_backing(&self.abf, r, f)
+    /// Bytes of the decompressed backup, wherever it is.
+    pub fn backup_len(&self) -> usize {
+        match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Backing::Memory(b) => b.len(),
+            Backing::Compressed(r, _) => r.len(),
+            Backing::File(f) => f.len,
+        }
     }
 
-    /// Decompresses together what the files of a column take in a compressed backup.
-    fn decode_ahead(&self, loc: &ColumnLoc) {
+    /// Changes the bytes of a column's dictionary in the backup (tests: a damaged one).
+    #[cfg(test)]
+    pub fn change_dictionary(&self, table: &str, column: &str, change: impl FnOnce(&mut [u8])) {
+        let len = self.backup_len();
+        let loc = &self.columns[&(table.to_lowercase(), column.to_lowercase())];
+        let mut whole = self.read(&(0..len), |b| Ok(b.to_vec())).unwrap();
+        change(&mut whole[loc.dictionary.clone().unwrap()]);
+        *self.abf.write().unwrap() = Backing::Memory(whole);
+    }
+
+    /// Runs `f` on the backup's bytes at `r`: in memory, or read from the temporary file. A part left in the
+    /// package file may still be read to check it: what is made of them goes through
+    /// [`VertipaqStore::settled`] before it leaves the store.
+    fn read<R>(&self, r: &Range<usize>, f: impl FnOnce(&[u8]) -> Result<R, Miss>) -> Result<R, Miss> {
+        read_unsettled(&self.abf, r, |b| f(&b))
+    }
+
+    /// `made` once the part it was read from was checked; an error when the part is not right, whatever
+    /// `made` is.
+    fn settled<R>(&self, made: Result<R, Miss>) -> Result<R, Miss> {
+        self.part_settled().map_err(Miss::Error)?;
+        made
+    }
+
+    /// Waits until the part left in the package file was checked; what is wrong with it.
+    pub fn part_settled(&self) -> Result<(), String> {
+        let file = match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Backing::Compressed(_, file) => file.clone(),
+            Backing::Memory(_) | Backing::File(_) => None,
+        };
+        file.map_or(Ok(()), |f| f.settled())
+    }
+
+    /// [`VertipaqStore::read`]'s bytes where they were decompressed; `None`: not a compressed backup, or not
+    /// read this way ([`VertipaqStore::read`] gives them, or says why it cannot).
+    fn pieces(&self, r: &Range<usize>) -> Option<bicraft_xpress9::Pieces> {
         let ranged = match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
             Backing::Compressed(r, _) => Arc::clone(r),
-            Backing::Memory(_) | Backing::File(_) => return,
+            Backing::Memory(_) | Backing::File(_) => return None,
         };
-        let files = loc.parts.iter().flat_map(|(idf, meta)| [idf, meta]);
-        let files: Vec<Range<usize>> = files.chain(&loc.dictionary).cloned().collect();
-        ranged.decode_ahead(&files);
+        ranged.pieces(r.clone()).ok()
     }
 
-    /// Bytes of a column's files in the backup (segments and dictionary): a lower bound of what
-    /// it takes once read, known before reading it. `None`: no such stored column.
+    /// Decompresses together what the files of a column take in a compressed backup (its
+    /// dictionary aside when it is read apart, [`Values::stored`]).
+    fn decode_ahead(&self, loc: &ColumnLoc) -> Option<Ahead> {
+        let ranged = match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Backing::Compressed(r, _) => Arc::clone(r),
+            Backing::Memory(_) | Backing::File(_) => return None,
+        };
+        let files = loc.parts.iter().flat_map(|(idf, meta)| [idf, meta]);
+        let files: Vec<Range<usize>> = files.chain(self.read_with(loc)).cloned().collect();
+        ranged.decode_ahead(&files);
+        Some(Ahead(ranged))
+    }
+
+    /// Lets go of the blocks of a compressed backup kept from one read to the next, tens of MiB: a query
+    /// has read its columns.
+    pub fn forget_blocks(&self) {
+        if let Ok(b) = self.abf.try_read()
+            && let Backing::Compressed(r, _) = &*b
+        {
+            r.forget();
+        }
+    }
+
+    /// What reading a column takes, about: its files, and the texts of a large dictionary, decoded
+    /// beside its file, which is compressed.
+    pub fn column_reading_bytes(&self, table: &str, column: &str) -> Option<usize> {
+        let files = self.column_file_bytes(table, column)?;
+        Some(files.saturating_add(self.dictionary_texts(table, column)))
+    }
+
+    /// What reading a column's values alone takes, about ([`VertipaqStore::column_reading_bytes`]).
+    pub fn dictionary_reading_bytes(&self, table: &str, column: &str) -> Option<usize> {
+        let file = self.dictionary_file_bytes(table, column)?;
+        Some(file.saturating_add(self.dictionary_texts(table, column)))
+    }
+
+    /// Bytes of the texts of a large dictionary, about; 0 for a small one, or one of numbers.
+    fn dictionary_texts(&self, table: &str, column: &str) -> usize {
+        let file = self.dictionary_file_bytes(table, column).unwrap_or(0);
+        let key = (table.to_lowercase(), column.to_lowercase());
+        let texts = self
+            .columns
+            .get(&key)
+            .is_some_and(|c| c.encoding.logical_type == Some(LogicalType::String));
+        if texts && file >= LARGE_DICTIONARY {
+            file.saturating_mul(2)
+        } else {
+            0
+        }
+    }
+
+    /// The dictionary read with the column at `loc`; `None`: it has none, or its values are read when
+    /// a query needs them ([`Values::stored`]).
+    fn read_with<'l>(&self, loc: &'l ColumnLoc) -> Option<&'l Range<usize>> {
+        let r = loc.dictionary.as_ref()?;
+        // (each value takes a byte at least)
+        let apart = values::keeps(r.len())
+            && self
+                .dictionary_head(loc)
+                .is_some_and(|(_, h)| usize::try_from(h.len).is_ok_and(values::keeps));
+        (!apart).then_some(r)
+    }
+
+    /// What tells a column of the backup once it is read ([`Codes::origin`]), known before.
+    pub fn column_origin(&self, table: &str, column: &str) -> Option<u64> {
+        let loc = self.columns.get(&(table.to_lowercase(), column.to_lowercase()))?;
+        Some(loc.id)
+    }
+
+    /// Bytes of a column's files in the backup, nothing read to know them. `None`: no such stored
+    /// column.
+    pub fn column_stored_bytes(&self, table: &str, column: &str) -> Option<usize> {
+        let loc = self.columns.get(&(table.to_lowercase(), column.to_lowercase()))?;
+        let files = loc.parts.iter().map(|(idf, _)| idf).chain(&loc.dictionary);
+        Some(files.map(Range::len).sum())
+    }
+
+    /// Bytes of a column's files in the backup that are read with it (segments, and the dictionary
+    /// unless its values are read when a query needs them): a lower bound of what it takes once
+    /// read, known before reading it. `None`: no such stored column.
     pub fn column_file_bytes(&self, table: &str, column: &str) -> Option<usize> {
         let loc = self.columns.get(&(table.to_lowercase(), column.to_lowercase()))?;
         let parts: usize = loc.parts.iter().map(|(idf, _)| idf.len()).sum();
-        Some(parts.saturating_add(loc.dictionary.as_ref().map_or(0, Range::len)))
+        Some(parts.saturating_add(self.read_with(loc).map_or(0, Range::len)))
     }
 }
 
-type SqlRow = std::collections::BTreeMap<String, Sql>;
+pub(crate) type SqlRow = std::collections::BTreeMap<String, Sql>;
 
-fn int(row: &SqlRow, col: &str) -> Option<i64> {
+/// The rows of a table of the metadata database (none when it has no such table).
+pub(crate) fn sql_rows(db: &bicraft_sqlite::Database, name: &str) -> Result<Vec<SqlRow>, String> {
+    if db.table(name).is_none() {
+        return Ok(Vec::new());
+    }
+    db.query_all(name).map_err(|e| format!("{name}: {e}"))
+}
+
+pub(crate) fn int(row: &SqlRow, col: &str) -> Option<i64> {
     match row.get(col)? {
         Sql::Integer(n) => Some(*n),
         Sql::Real(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => Some(*x as i64),
@@ -1155,7 +1449,7 @@ fn text<'r>(row: &'r SqlRow, col: &str) -> Option<&'r str> {
     }
 }
 
-fn by_id(rows: &[SqlRow]) -> HashMap<i64, &SqlRow> {
+pub(crate) fn by_id(rows: &[SqlRow]) -> HashMap<i64, &SqlRow> {
     rows.iter().filter_map(|r| Some((int(r, "ID")?, r))).collect()
 }
 
@@ -1175,7 +1469,7 @@ impl VertipaqStore {
                 abf_bytes.len()
             ));
         }
-        let (columns, tables) = {
+        let (columns, tables, names) = {
             let abf = bicraft_abf::Abf::parse(&abf_bytes).map_err(|e| e.to_string())?;
             let sqlitedb = abf
                 .metadata_sqlitedb()
@@ -1193,7 +1487,16 @@ impl VertipaqStore {
             abf: Arc::new(std::sync::RwLock::new(Backing::Memory(abf_bytes))),
             columns,
             tables,
+            unread: Arc::default(),
+            compatibility_level: None,
+            names,
         })
+    }
+
+    /// How many times a value was needed and could not be read: an evaluation during which it
+    /// changes gives no answer.
+    pub fn unread_values(&self) -> u64 {
+        self.unread.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reads the stored tables and columns under new names: `tables` as (old, new), then
@@ -1201,18 +1504,24 @@ impl VertipaqStore {
     /// evaluates expressions over them.
     pub fn rename(&mut self, tables: &[(String, String)], columns: &[(String, String, String)]) {
         let lower = |s: &str| s.to_lowercase();
+        // each is taken out before any is put back: two may exchange their names
+        let mut out = Vec::new();
         for (old, new) in tables {
             let (old, new) = (lower(old), lower(new));
-            if let Some(rows) = self.tables.remove(&old) {
-                self.tables.insert(new.clone(), rows);
-            }
             let keys: Vec<(String, String)> =
                 self.columns.keys().filter(|(t, _)| *t == old).cloned().collect();
-            let moved: Vec<((String, String), ColumnLoc)> = keys
+            let columns: Vec<(String, ColumnLoc)> = keys
                 .into_iter()
-                .filter_map(|k| self.columns.remove(&k).map(|loc| ((new.clone(), k.1), loc)))
+                .filter_map(|k| self.columns.remove(&k).map(|loc| (k.1, loc)))
                 .collect();
-            self.columns.extend(moved);
+            out.push((new, self.tables.remove(&old), columns));
+        }
+        for (new, rows, columns) in out {
+            if let Some(rows) = rows {
+                self.tables.insert(new.clone(), rows);
+            }
+            self.columns
+                .extend(columns.into_iter().map(|(c, loc)| ((new.clone(), c), loc)));
         }
         let moved: Vec<((String, String), ColumnLoc)> = columns
             .iter()
@@ -1225,6 +1534,57 @@ impl VertipaqStore {
         self.columns.extend(moved);
     }
 
+    /// The backup read under the names of an edited model ([`super::stored::View`]).
+    pub fn viewed(&self, v: &super::stored::View) -> Self {
+        let mut out = self.clone();
+        // what goes by another name is taken out first: names may be exchanged
+        let tables: Vec<(String, u64)> = v
+            .tables
+            .iter()
+            .filter_map(|(old, new)| out.tables.remove(old).map(|rows| (new.clone(), rows)))
+            .collect();
+        for t in &v.other_tables {
+            out.tables.remove(t);
+        }
+        out.tables.extend(tables);
+        let renamed: HashMap<&str, &str> = v
+            .tables
+            .iter()
+            .map(|(old, new)| (old.as_str(), new.as_str()))
+            .collect();
+        let of: HashMap<(&str, &str), &str> = v
+            .columns
+            .iter()
+            .map(|(t, old, new)| ((t.as_str(), old.as_str()), new.as_str()))
+            .collect();
+        let gone = |t: &str| v.other_tables.iter().any(|x| x == t);
+        let taken: HashSet<(&str, &str)> = of
+            .iter()
+            .map(|((t, _), new)| (*t, *new))
+            .chain(v.other_columns.iter().map(|(t, c)| (t.as_str(), c.as_str())))
+            .collect();
+        let new_names: HashSet<&str> = renamed.values().copied().collect();
+        out.columns = self
+            .columns
+            .iter()
+            .filter_map(|((t, c), loc)| {
+                let table = match renamed.get(t.as_str()) {
+                    Some(new) => *new,
+                    // another table has this name now
+                    None if gone(t) || new_names.contains(t.as_str()) => return None,
+                    None => t.as_str(),
+                };
+                let column = match of.get(&(table, c.as_str())) {
+                    Some(new) => *new,
+                    None if taken.contains(&(table, c.as_str())) => return None,
+                    None => c.as_str(),
+                };
+                Some(((table.to_string(), column.to_string()), loc.clone()))
+            })
+            .collect();
+        out
+    }
+
     pub fn has_table(&self, table: &str) -> bool {
         self.tables.contains_key(&table.to_lowercase())
     }
@@ -1235,7 +1595,14 @@ impl VertipaqStore {
 
     /// One column, kept compressed when the packed reader takes it, else decoded; tables over
     /// `max_rows` rows are refused.
+    #[cfg(test)]
     pub fn column(&self, table: &str, column: &str, max_rows: usize) -> Result<ColData, Miss> {
+        self.settled(self.column_unsettled(table, column, max_rows))
+    }
+
+    /// [`VertipaqStore::column`] while the part may still be read to check it: for a caller that asks
+    /// [`VertipaqStore::part_settled`] before it gives anything made of the column.
+    pub fn column_unsettled(&self, table: &str, column: &str, max_rows: usize) -> Result<ColData, Miss> {
         match self.column_packed(table, column, max_rows)? {
             Some(c) => Ok(c),
             None => self.column_plain(table, column, max_rows),
@@ -1246,15 +1613,18 @@ impl VertipaqStore {
     /// take (data ids out of the range its statistics give), read in full instead.
     fn column_packed(&self, table: &str, column: &str, max_rows: usize) -> Result<Option<ColData>, Miss> {
         let key = (table.to_lowercase(), column.to_lowercase());
-        let loc = self
-            .columns
-            .get(&key)
-            .ok_or_else(|| Miss::Unavailable(format!("no stored data for column '{table}'[{column}]")))?;
+        let loc = self.columns.get(&key).ok_or_else(|| {
+            Miss::Unavailable(format!(
+                "no stored data for column '{table}'[{column}]: refresh the table to load it"
+            ))
+        })?;
         let limits = bicraft_vertipaq::Limits {
             max_rows: u64::try_from(max_rows).unwrap_or(u64::MAX),
             ..bicraft_vertipaq::Limits::default()
         };
-        self.decode_ahead(loc);
+        bicraft_env::timings::mark("column: starts");
+        let ahead = self.decode_ahead(loc);
+        bicraft_env::timings::mark("column: blocks decoded");
         // the segments of every partition, kept compressed
         let mut segs: Vec<bicraft_scan::Segment> = Vec::new();
         let mut rows_total = 0u64;
@@ -1267,40 +1637,94 @@ impl VertipaqStore {
                     "table '{table}' has more than {max_rows} rows (preview limit)"
                 )));
             }
-            segs.extend(self.read(idf, |b| packed_segments(b, &meta))?);
+            let pieces = self.pieces(idf);
+            segs.extend(match &pieces {
+                Some(pieces) => packed_segments_of(pieces, &meta)?,
+                None => self.read(idf, |b| packed_segments(b, &meta))?,
+            });
         }
-        let dictionary = match (loc.encoding.kind, &loc.dictionary) {
-            (EncodingKind::Hash, Some(r)) => {
-                Some(self.read(r, |b| parse_dictionary(b).map_err(|e| Miss::Error(e.to_string())))?)
-            }
-            // A column holding only blanks has no `.dictionary`; `ids_to_values` refuses any
-            // other id without one.
-            _ => None,
-        };
+        drop(ahead);
+        bicraft_env::timings::mark("column: segments read");
         // distinct ids in first-seen order → codes 1.. (as the rows meet them)
         let Some(distinct) = first_seen_ids(&mut segs)? else {
             return Ok(None);
         };
-        let (values, lut, blank, affine) = codes_of(&distinct, dictionary.as_ref(), loc.encoding)?;
+        bicraft_env::timings::mark("column: ids found");
+        let (values, lut, blank, affine) = self.codes(loc, distinct)?;
+        bicraft_env::timings::mark("column: values read");
         Ok(Some(ColData {
             codes: Codes::Packed {
-                packed: bicraft_scan::Packed::new(segs, lut),
+                packed: Box::new(bicraft_scan::Packed::with_ids(segs, lut)),
                 plain: OnceLock::new(),
                 blank,
                 affine,
+                origin: Some(loc.id),
             },
             values,
             derived: Derived::default(),
         }))
     }
 
+    /// [`codes_of`] of the distinct data ids of the column at `loc`: its values are read now, or
+    /// when a query needs them ([`Values::stored`]).
+    fn codes(&self, loc: &ColumnLoc, distinct: Vec<u32>) -> Result<CodesOf, Miss> {
+        let hash = loc.encoding.kind == EncodingKind::Hash;
+        if !values::keeps(distinct.len())
+            && let Some(codes) = linear_codes(&distinct, loc.encoding)?
+        {
+            return Ok(codes);
+        }
+        let head = self.dictionary_head(loc);
+        let distinct = if values::keeps(distinct.len()) {
+            let lut = lut_of(&distinct, |_, id| id == bicraft_vertipaq::NULL_DATA_ID)?;
+            match Values::stored(&self.abf, &self.unread, head, loc.encoding, distinct)? {
+                Ok(values) => {
+                    // a dictionary is not read to tell whether its values are a function of the ids
+                    let affine = match (hash, values.linear()) {
+                        (true, _) => None,
+                        (_, Some(ab)) => Some(ab),
+                        _ => affine_values(&values, &lut),
+                    };
+                    let blank = values.present().saturating_add(1) < values.len();
+                    return Ok((values, lut, blank, affine));
+                }
+                Err(distinct) => distinct,
+            }
+        } else {
+            distinct
+        };
+        let dictionary = match (hash, &loc.dictionary) {
+            (true, Some(r)) => {
+                Some(self.read(r, |b| parse_dictionary(b).map_err(|e| Miss::Error(e.to_string())))?)
+            }
+            // A column holding only blanks has no `.dictionary`; `ids_to_values` refuses any
+            // other id without one.
+            _ => None,
+        };
+        codes_of(&distinct, dictionary, loc.encoding)
+    }
+
+    /// Where the dictionary of the column at `loc` is and what its first bytes say; `None` without
+    /// one, or when they are not a dictionary's (its reader then says what is wrong).
+    fn dictionary_head(&self, loc: &ColumnLoc) -> Option<(Range<usize>, bicraft_vertipaq::DictionaryHead)> {
+        let r = loc.dictionary.as_ref()?;
+        let end = r.start.checked_add(bicraft_vertipaq::DICTIONARY_HEAD_BYTES)?;
+        let head = self
+            .read(&(r.start..end.min(r.end)), |b| {
+                bicraft_vertipaq::dictionary_head(b).map_err(|e| Miss::Error(e.to_string()))
+            })
+            .ok()?;
+        Some((r.clone(), head))
+    }
+
     /// Decodes one column into one code per row, refusing tables over `max_rows` rows.
     fn column_plain(&self, table: &str, column: &str, max_rows: usize) -> Result<ColData, Miss> {
         let key = (table.to_lowercase(), column.to_lowercase());
-        let loc = self
-            .columns
-            .get(&key)
-            .ok_or_else(|| Miss::Unavailable(format!("no stored data for column '{table}'[{column}]")))?;
+        let loc = self.columns.get(&key).ok_or_else(|| {
+            Miss::Unavailable(format!(
+                "no stored data for column '{table}'[{column}]: refresh the table to load it"
+            ))
+        })?;
         let limits = bicraft_vertipaq::Limits {
             max_rows: u64::try_from(max_rows).unwrap_or(u64::MAX),
             ..bicraft_vertipaq::Limits::default()
@@ -1358,7 +1782,7 @@ impl VertipaqStore {
                 codes.push(code);
             }
         }
-        let decoded = ids_to_values(&distinct, dictionary.as_ref(), loc.encoding)
+        let decoded = distinct_ids_to_values(&distinct, dictionary, loc.encoding)
             .map_err(|e| Miss::Error(e.to_string()))?;
         let mut values = Vec::with_capacity(decoded.len().saturating_add(1));
         values.push(CellValue::Null);
@@ -1374,60 +1798,54 @@ impl VertipaqStore {
         }
         Ok(ColData {
             codes: Codes::Plain(codes),
-            values,
+            values: values.into(),
             derived: Derived::default(),
         })
     }
 }
 
-/// `(a, b)` when every id from `FIRST_DATA_ID` on (`distinct[k]`, value `values[k + 1]`) holds the
-/// whole-number or Currency value `a + b × id` and every id below holds a blank.
-fn affine_values(distinct: &[u32], values: &[CellValue]) -> Option<(i64, i64)> {
+/// `(a, b)` when every id from `FIRST_DATA_ID` on holds the whole-number or Currency value
+/// `a + b × id` and every id below holds a blank (`lut`: the code of each id, 0 for a blank or an
+/// id the column does not use).
+fn affine_values(values: &Values, lut: &bicraft_scan::IdTable) -> Option<(i64, i64)> {
     let first = bicraft_vertipaq::FIRST_DATA_ID;
+    if lut
+        .iter()
+        .take_while(|(id, _)| *id < first)
+        .any(|(_, code)| code != 0)
+    {
+        return None;
+    }
     let units = |v: &CellValue| match v {
         CellValue::Decimal(x) | CellValue::Int(x) => Some(*x),
         _ => None,
     };
-    let kind = |v: &CellValue| std::mem::discriminant(v);
-    let mut pts: Vec<(i64, i64)> = Vec::new();
     let mut want = None;
-    for (k, id) in distinct.iter().enumerate() {
-        let v = values.get(k + 1)?;
-        if *id < first {
-            if !matches!(v, CellValue::Null) {
-                return None;
-            }
-            continue;
+    // the value of each id used, of one kind (Currency or whole numbers)
+    let mut points = lut.iter().filter(|(id, c)| *id >= first && *c != 0);
+    let mut point = || -> Option<Option<(i64, i64)>> {
+        let Some((id, code)) = points.next() else {
+            return Some(None);
+        };
+        let v = values.cell(code as usize);
+        let kind = std::mem::discriminant(v.as_ref());
+        if *want.get_or_insert(kind) != kind {
+            return None;
         }
-        let x = units(v)?;
-        // one kind of value only (Currency or whole numbers)
-        match want {
-            None => want = Some(kind(v)),
-            Some(w) if w != kind(v) => return None,
-            Some(_) => {}
-        }
-        if pts.len() < 2 && pts.first().is_none_or(|p| p.0 != i64::from(*id)) {
-            pts.push((i64::from(*id), x));
-        }
-    }
-    let (b, a) = match pts.as_slice() {
-        [(_, x)] => (0, *x),
-        [(i1, x1), (i2, x2)] => {
-            let (dx, di) = (x2.checked_sub(*x1)?, i2.checked_sub(*i1)?);
-            if di == 0 || dx % di != 0 {
-                return None;
-            }
-            let b = dx / di;
-            (b, x1.checked_sub(b.checked_mul(*i1)?)?)
-        }
-        _ => return None,
+        Some(Some((i64::from(id), units(&v)?)))
     };
-    for (k, id) in distinct.iter().enumerate() {
-        if *id < first {
-            continue;
-        }
-        let x = units(values.get(k + 1)?)?;
-        if b.checked_mul(i64::from(*id)).and_then(|y| y.checked_add(a)) != Some(x) {
+    let (i1, x1) = point()??;
+    let Some((i2, x2)) = point()? else {
+        return Some((x1, 0));
+    };
+    let (dx, di) = (x2.checked_sub(x1)?, i2.checked_sub(i1)?);
+    if di == 0 || dx % di != 0 {
+        return None;
+    }
+    let b = dx / di;
+    let a = x1.checked_sub(b.checked_mul(i1)?)?;
+    while let Some((id, x)) = point()? {
+        if b.checked_mul(id).and_then(|y| y.checked_add(a)) != Some(x) {
             return None;
         }
     }
@@ -1435,11 +1853,17 @@ fn affine_values(distinct: &[u32], values: &[CellValue]) -> Option<(i64, i64)> {
 }
 
 /// One chunk of consecutive segments: its first-seen data ids (in row order across the chunk),
-/// the set of those ids as a bitmap, and each segment's lowest and highest id.
-type ChunkIds = (Vec<u32>, Vec<u64>, Vec<(u32, u32)>);
+/// the set of those ids, and each segment's lowest and highest id.
+type ChunkIds = (Vec<u32>, bicraft_scan::IdSet, Vec<(u32, u32)>);
 
 /// Largest data id a packed column numbers with a table (beyond: a malformed column).
 const MAX_DATA_ID: u32 = 1 << 30;
+/// Bytes at the end of a backup decompressed together when it is opened: in most files the metadata and
+/// the directory.
+const BACKUP_END: usize = 512 << 10;
+
+/// The dictionary file from which its texts are counted when it is about to be read.
+const LARGE_DICTIONARY: usize = 16 << 20;
 
 /// The lowest and the highest of `ids`.
 fn id_range(ids: &[u32]) -> (u32, u32) {
@@ -1451,42 +1875,12 @@ fn id_range(ids: &[u32]) -> (u32, u32) {
     (lo, hi)
 }
 
-/// Appends to `out` the ids of `ids` not in the bitmap `seen` yet, and adds them to it; `fresh`: room
-/// for as many. No branch depends on the data: each id is written, and kept when it is new.
-fn note_new(ids: &[u32], seen: &mut [u64], fresh: &mut [u32], out: &mut Vec<u32>) {
-    let mut n = 0usize;
-    for id in ids {
-        if let (Some(x), Some(slot)) = (seen.get_mut(*id as usize / 64), fresh.get_mut(n)) {
-            *slot = *id;
-            n = n.saturating_add(usize::from((*x >> (id % 64)) & 1 == 0));
-            *x |= 1u64 << (id % 64);
-        }
-    }
-    out.extend_from_slice(fresh.get(..n).unwrap_or_default());
-}
-
-/// Whether the bitmap `seen` has every id of `lo..=hi`; `false` for a range too wide to look at
-/// after each block.
-fn all_seen(seen: &[u64], lo: u32, hi: u32) -> bool {
-    let (first, last) = (lo as usize / 64, hi as usize / 64);
-    let (from, to) = (!0u64 << (lo % 64), !0u64 >> (63 - hi % 64));
-    last.saturating_sub(first) < 64
-        && seen.get(first..=last).is_some_and(|words| {
-            words.iter().enumerate().all(|(i, w)| {
-                let a = if i == 0 { from } else { !0 };
-                let b = if first + i == last { to } else { !0 };
-                !w & a & b == 0
-            })
-        })
-}
-
 /// The distinct data ids of the segments, in the order the rows first meet them.
 ///
 /// The segments are cut into chunks of consecutive segments, one per thread; each chunk yields
-/// its ids in first-seen order and their bitmap. The chunks are then joined in order: an id of
-/// chunk `k` is kept unless an earlier chunk has it, tested against the union of the earlier
-/// chunks' bitmaps (a running union, built once in order, then the chunks filtered on several
-/// threads). The bitmaps are sized by the segments' statistics; each segment's exact id range
+/// its ids in first-seen order and their set ([`bicraft_scan::IdSet`], sized by the segments' statistics
+/// or by the rows). The chunks are then joined in order: an id of chunk `k` is kept unless an earlier
+/// chunk has it, the chunks filtered on several threads. Each segment's exact id range
 /// replaces its statistics on the way (what segment skipping trusts). An id outside the
 /// statistics, or ids too large: `None` (the column is decoded in full instead).
 fn first_seen_ids(segs: &mut [bicraft_scan::Segment]) -> Result<Option<Vec<u32>>, Miss> {
@@ -1497,7 +1891,8 @@ fn first_seen_ids(segs: &mut [bicraft_scan::Segment]) -> Result<Option<Vec<u32>>
     let overflow = std::sync::atomic::AtomicBool::new(false);
     let words = (max_id as usize).saturating_add(1).div_ceil(64);
     let chunk_ids = |chunk: &[bicraft_scan::Segment]| -> ChunkIds {
-        let mut seen = vec![0u64; words];
+        let rows = chunk.iter().fold(0usize, |n, s| n.saturating_add(s.rows));
+        let mut seen = bicraft_scan::IdSet::new(max_id, rows);
         let mut out = Vec::new();
         let mut ranges = Vec::with_capacity(chunk.len());
         let mut buf = vec![0u32; 4096];
@@ -1518,8 +1913,8 @@ fn first_seen_ids(segs: &mut [bicraft_scan::Segment]) -> Result<Option<Vec<u32>>
                         if h as usize / 64 >= words {
                             overflow.store(true, std::sync::atomic::Ordering::Relaxed);
                         } else if all.is_none_or(|(from, to)| l < from || h > to) {
-                            note_new(b, &mut seen, &mut fresh, &mut out);
-                            if all_seen(&seen, l, h) {
+                            seen.note_new(b, &mut fresh, &mut out);
+                            if seen.all_met(l, h) {
                                 all = Some((l, h));
                             }
                         }
@@ -1571,35 +1966,84 @@ fn first_seen_ids(segs: &mut [bicraft_scan::Segment]) -> Result<Option<Vec<u32>>
     if chunks.len() == 1 {
         return Ok(chunks.pop().map(|c| c.0));
     }
-    // each chunk's bitmap becomes the union of the chunks before it
-    let mut union = vec![0u64; words];
-    for chunk in &mut chunks {
-        for (u, b) in union.iter_mut().zip(chunk.1.iter_mut()) {
-            let mine = *b;
-            *b = *u;
-            *u |= mine;
-        }
-    }
-    drop(union);
-    let keep = |c: &ChunkIds| -> Vec<u32> {
-        c.0.iter()
-            .copied()
-            .filter(|id| {
-                c.1.get(*id as usize / 64)
-                    .is_none_or(|w| w & (1u64 << (id % 64)) == 0)
-            })
-            .collect()
+    let keep = |i: usize| -> Vec<u32> {
+        let before = chunks.get(..i).unwrap_or(&[]);
+        let new = |id: &u32| !before.iter().any(|c| c.1.has(*id));
+        let ids = chunks.get(i).map_or(&[][..], |c| c.0.as_slice());
+        ids.iter().copied().filter(new).collect()
     };
-    let kept: Vec<Vec<u32>> = bicraft_scan::pool::map(chunks.len(), |i| chunks.get(i).map(keep))
-        .ok_or_else(|| Miss::Error("a column reader failed".into()))?
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
+    let kept: Vec<Vec<u32>> = bicraft_scan::pool::map(chunks.len(), keep)
         .ok_or_else(|| Miss::Error("a column reader failed".into()))?;
     let mut distinct = Vec::with_capacity(kept.iter().map(Vec::len).sum());
     for k in kept {
         distinct.extend(k);
     }
     Ok(Some(distinct))
+}
+
+impl ColData {
+    /// The rows `keep` of this column, kept compressed: its segments with those rows only (their
+    /// data ids unchanged), and the values they hold, numbered as the rows first meet them.
+    /// `None`: ids the packed reader does not take, or a worker failed.
+    pub fn keep_packed(&self, keep: &bicraft_scan::RowSet) -> Result<Option<ColData>, Miss> {
+        // (what is kept holds its values: one that cannot be read is an error, not a blank)
+        self.values.read()?;
+        let failures = bicraft_scan::lazy::load_failures();
+        // (a plain column's data ids are its codes past those a blank may have)
+        let shift = bicraft_vertipaq::NULL_DATA_ID;
+        let packed = self.codes.col_packed();
+        let segs = match packed {
+            Some(p) => keep.segments_of(p),
+            None => keep.segments_of_codes(self.codes.plain(), shift),
+        };
+        if bicraft_scan::lazy::load_failures() != failures {
+            return Err(Miss::Error(
+                "a segment of the stored data could not be read".into(),
+            ));
+        }
+        let Some(mut segs) = segs else {
+            return Ok(None);
+        };
+        let Some(ids) = first_seen_ids(&mut segs)? else {
+            return Ok(None);
+        };
+        let code_of = |id: u32| match packed {
+            Some(p) => p.code_of(id),
+            None => id.wrapping_sub(shift),
+        };
+        let mut codes = Vec::with_capacity(ids.len());
+        let mut values = vec![CellValue::Null];
+        let mut blank = false;
+        for id in &ids {
+            match self.values.cell(code_of(*id) as usize) {
+                v if matches!(*v, CellValue::Null) => {
+                    blank = true;
+                    codes.push(0);
+                }
+                v => {
+                    let code = u32::try_from(values.len());
+                    codes.push(code.map_err(|_| Miss::Error("too many distinct values".into()))?);
+                    values.push(v.into_owned());
+                }
+            }
+        }
+        let lut = bicraft_scan::IdTable::new(&ids, |k, _| codes.get(k).copied().unwrap_or(0));
+        let affine = match &self.codes {
+            Codes::Packed { affine, .. } if packed.is_some() => *affine,
+            _ => None,
+        };
+        Ok(Some(ColData {
+            codes: Codes::Packed {
+                packed: Box::new(bicraft_scan::Packed::with_ids(segs, lut)),
+                plain: OnceLock::new(),
+                blank,
+                affine,
+                origin: None,
+            },
+            values: values.into(),
+            derived: Derived::default(),
+        }))
+    }
 }
 
 /// The segments of one partition's `.idf`, kept compressed (the words copied out of the backup).
@@ -1623,21 +2067,87 @@ fn packed_segments(
     pairs.into_iter().map(|(s, b)| one(s, b)).collect()
 }
 
+/// [`packed_segments`] of an `.idf` in the pieces it was decompressed in: each segment's words are
+/// copied from there, on several threads.
+fn packed_segments_of(
+    idf: &bicraft_xpress9::Pieces,
+    meta: &bicraft_vertipaq::ColumnMeta,
+) -> Result<Vec<bicraft_scan::Segment>, Miss> {
+    let word = |at: u64| -> Option<u64> {
+        let at = usize::try_from(at).ok()?;
+        let bytes = idf.slices(at..at.checked_add(8)?)?.concat();
+        bytes.first_chunk::<8>().map(|w| u64::from_le_bytes(*w))
+    };
+    let mut word = word;
+    let places = bicraft_vertipaq::idf::locate_idf(idf.len() as u64, meta, &mut word)
+        .map_err(|e| Miss::Error(e.to_string()))?;
+    let slices = |r: &Range<u64>| -> Option<Vec<&[u8]>> {
+        idf.slices(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
+    };
+    let one = |i: usize| -> Option<Result<bicraft_scan::Segment, Miss>> {
+        let (seg, (primary, sub)) = (meta.segments.get(i)?, places.get(i)?);
+        let sub = match sub {
+            Some(sub) => slices(sub)?,
+            None => Vec::new(),
+        };
+        Some(parse_segment_of(seg, &slices(primary)?, &sub))
+    };
+    let failed = || Miss::Error("a column reader failed".into());
+    bicraft_scan::pool::map(places.len(), one)
+        .ok_or_else(failed)?
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(failed())))
+        .collect()
+}
+
+/// The little-endian words of `bytes`, which follow one another.
+fn words_of(bytes: &[&[u8]]) -> Vec<u64> {
+    let len: usize = bytes.iter().map(|b| b.len()).sum();
+    let mut out = Vec::with_capacity(len / 8);
+    // a word cut in two by the end of a slice
+    let (mut cut, mut held) = ([0u8; 8], 0usize);
+    for slice in bytes {
+        let mut rest = *slice;
+        while held > 0
+            && let Some((b, after)) = rest.split_first()
+        {
+            if let Some(c) = cut.get_mut(held) {
+                *c = *b;
+            }
+            rest = after;
+            held += 1;
+            if held == 8 {
+                out.push(u64::from_le_bytes(cut));
+                held = 0;
+            }
+        }
+        let (words, tail) = rest.as_chunks::<8>();
+        out.extend(words.iter().map(|w| u64::from_le_bytes(*w)));
+        for (c, b) in cut.iter_mut().zip(tail) {
+            *c = *b;
+            held += 1;
+        }
+    }
+    out
+}
+
 /// One segment of an `.idf`, its words copied out of the backup (`seg`: its `.idfmeta` entry).
 fn parse_segment(
     seg: &bicraft_vertipaq::SegmentMeta,
     block: &bicraft_vertipaq::idf::IdfSegment<'_>,
 ) -> Result<bicraft_scan::Segment, Miss> {
+    parse_segment_of(seg, &[block.primary], &[block.sub.unwrap_or(&[])])
+}
+
+/// [`parse_segment`] of blocks whose bytes are in slices that follow one another.
+fn parse_segment_of(
+    seg: &bicraft_vertipaq::SegmentMeta,
+    primary: &[&[u8]],
+    sub: &[&[u8]],
+) -> Result<bicraft_scan::Segment, Miss> {
     use bicraft_scan::{Ids, Run, SegData, Segment};
     use bicraft_vertipaq::{Compression, InnerCompression};
     let bad = |m: &str| Miss::Error(format!("malformed column data: {m}"));
-    let words = |b: &[u8]| -> Vec<u64> {
-        b.as_chunks::<8>()
-            .0
-            .iter()
-            .map(|w| u64::from_le_bytes(*w))
-            .collect()
-    };
     let rows = usize::try_from(seg.records).map_err(|_| bad("segment rows"))?;
     // the statistics' id range (an id beyond it makes the column decoded in full)
     let min_id = seg.stats.min_data_id;
@@ -1646,21 +2156,22 @@ fn parse_segment(
         max_id = max_id.max(bicraft_vertipaq::NULL_DATA_ID);
     }
     let compression = seg.compression().ok_or_else(|| bad("unknown compression"))?;
-    let check_bits = |w: u8, n: usize, b: &[u8]| -> Result<(), Miss> {
+    let check_bits = |w: u8, n: usize, b: &[&[u8]]| -> Result<(), Miss> {
         let per = 64 / usize::from(w.max(1));
-        if w == 0 || w > 32 || n.div_ceil(per) > b.len() / 8 {
+        let len: usize = b.iter().map(|b| b.len()).sum();
+        if w == 0 || w > 32 || n.div_ceil(per) > len / 8 {
             return Err(bad("bit-packed segment is shorter than its rows"));
         }
         Ok(())
     };
     let data = match compression {
         Compression::NoSplit(w) => {
-            check_bits(w, rows, block.primary)?;
+            check_bits(w, rows, primary)?;
             let base = u32::try_from(seg.base_id).map_err(|_| bad("segment base id"))?;
             SegData::Plain(Ids::Bits {
                 width: w,
                 base,
-                words: words(block.primary),
+                words: words_of(primary),
             })
         }
         Compression::Xm123 => {
@@ -1674,8 +2185,7 @@ fn parse_segment(
                 .map_err(|_| bad("sub-segment record count"))?;
             let sub = match inner {
                 InnerCompression::NoSplit(w) => {
-                    let b = block.sub.unwrap_or(&[]);
-                    check_bits(w, packed_count, b)?;
+                    check_bits(w, packed_count, sub)?;
                     let base = if seg.stats.has_nulls != 0 {
                         bicraft_vertipaq::NULL_DATA_ID
                     } else {
@@ -1684,7 +2194,7 @@ fn parse_segment(
                     Ids::Bits {
                         width: w,
                         base,
-                        words: words(b),
+                        words: words_of(sub),
                     }
                 }
                 InnerCompression::Xm123 => {
@@ -1695,7 +2205,11 @@ fn parse_segment(
             };
             let mut runs = Vec::new();
             let mut produced = 0usize;
-            for e in bicraft_vertipaq::idf::rle_entries(block.primary) {
+            let entries = match primary {
+                [one] => std::borrow::Cow::Borrowed(*one),
+                more => std::borrow::Cow::Owned(more.concat()),
+            };
+            for e in bicraft_vertipaq::idf::rle_entries(&entries) {
                 if produced == rows {
                     break;
                 }
@@ -1765,18 +2279,20 @@ fn decode_parallel(
     Ok(out)
 }
 
+/// What [`index`] finds: the columns, the rows of the tables, and their names.
+type Indexed = (
+    HashMap<(String, String), ColumnLoc>,
+    HashMap<String, u64>,
+    names::Names,
+);
+
 /// Maps every user column to its files.
 #[allow(clippy::type_complexity)]
 fn index(
     entry: &dyn Fn(&str) -> Option<Range<usize>>,
     db: &bicraft_sqlite::Database,
-) -> Result<(HashMap<(String, String), ColumnLoc>, HashMap<String, u64>), String> {
-    let load = |name: &str| -> Result<Vec<SqlRow>, String> {
-        if db.table(name).is_none() {
-            return Ok(Vec::new());
-        }
-        db.query_all(name).map_err(|e| format!("{name}: {e}"))
-    };
+) -> Result<Indexed, String> {
+    let load = |name: &str| sql_rows(db, name);
     let tables = load("Table")?;
     let columns = load("Column")?;
     let column_storage = load("ColumnStorage")?;
@@ -1913,13 +2429,45 @@ fn index(
         out.insert(
             (tkey, name.to_lowercase()),
             ColumnLoc {
+                id: COLUMNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 parts,
                 dictionary,
                 encoding,
             },
         );
     }
-    Ok((out, table_rows))
+    let names = names::names(&tables, &columns, &out, &table_rows);
+    Ok((out, table_rows, names))
+}
+
+/// A column a write has encoded already, decoded when an expression first reads it.
+pub(crate) struct LateColumn {
+    from: Arc<bicraft_pbix::structural::EncodedTable>,
+    name: String,
+    data: OnceLock<Result<Arc<ColData>, Miss>>,
+}
+
+impl LateColumn {
+    pub fn new(from: Arc<bicraft_pbix::structural::EncodedTable>, name: String) -> Self {
+        LateColumn {
+            from,
+            name,
+            data: OnceLock::new(),
+        }
+    }
+
+    pub fn data(&self) -> Result<Arc<ColData>, Miss> {
+        let read = || {
+            let error = |e: String| Miss::Error(format!("cannot read an encoded column: {e}"));
+            let values = self
+                .from
+                .column(&self.name)
+                .ok_or_else(|| error(format!("no column `{}`", self.name)))?
+                .map_err(|e| error(e.to_string()))?;
+            ColData::of_coded(&values).map(Arc::new)
+        };
+        self.data.get_or_init(read).clone()
+    }
 }
 
 /// A table loaded from literal partitions.
@@ -1942,7 +2490,7 @@ pub(crate) fn literal_key(t: &Table) -> u64 {
         c.name.hash(&mut h);
         c.source_column.hash(&mut h);
         c.expression.hash(&mut h);
-        format!("{:?}", c.data_type).hash(&mut h);
+        std::mem::discriminant(&c.data_type).hash(&mut h);
     }
     h.finish()
 }
@@ -1959,6 +2507,20 @@ pub(crate) fn load_literal(
     max_rows: usize,
     trace: Option<&bicraft_data::stamp::Trace>,
 ) -> Result<LiteralTable, Miss> {
+    load_columns(t, model, privacy, root, max_rows, None, trace)
+}
+
+/// [`load_literal`] keeping the column `only` when one is named: the others are read, with their
+/// errors, and dropped chunk by chunk.
+pub(crate) fn load_columns(
+    t: &Table,
+    model: &SemanticModel,
+    privacy: &crate::source_settings::UserPrivacy,
+    root: Option<&Path>,
+    max_rows: usize,
+    only: Option<&str>,
+    trace: Option<&bicraft_data::stamp::Trace>,
+) -> Result<LiteralTable, Miss> {
     if t.partitions.is_empty() {
         return Err(Miss::Unavailable(format!(
             "table '{}' has no partition to load",
@@ -1969,7 +2531,7 @@ pub(crate) fn load_literal(
         max_rows,
         ..bicraft_data::Limits::default()
     };
-    let mut merged: Vec<(String, Vec<CellValue>)> = Vec::new();
+    let mut merged: crate::pbix_struct::Cols = Vec::new();
     let mut rows = 0usize;
     let mut imported = false;
     for p in &t.partitions {
@@ -1977,7 +2539,7 @@ pub(crate) fn load_literal(
         imported |= p.source_type.eq_ignore_ascii_case("m");
         let mut opts = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
         opts.trace = trace.cloned();
-        let data = bicraft_data::load_partition_opts(p, &t.columns, &opts).map_err(|e| {
+        let more = load_rows(p, &t.columns, only, &opts, &mut merged).map_err(|e| {
             let text = crate::datasrc::describe(&e, root);
             match e {
                 bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_) => {
@@ -1987,16 +2549,11 @@ pub(crate) fn load_literal(
             }
         })?;
         rows = rows
-            .checked_add(data.row_count())
+            .checked_add(more)
             .filter(|r| *r <= max_rows)
             .ok_or_else(|| Miss::Error(format!("table '{}' has more than {max_rows} rows", t.name)))?;
-        for c in data.into_columns() {
-            match merged.iter_mut().find(|(n, _)| *n == c.name) {
-                Some((_, values)) => values.extend(c.values),
-                None => merged.push((c.name, c.values)),
-            }
-        }
     }
+    let storage = crate::datasrc::text_storage(model, imported);
     let mut columns = HashMap::new();
     for (name, values) in merged {
         if values.len() != rows {
@@ -2005,10 +2562,92 @@ pub(crate) fn load_literal(
                 t.name
             )));
         }
-        let values = crate::datasrc::stored_values(model, imported, &values);
-        columns.insert(name.to_lowercase(), Arc::new(ColData::from_stored(values)?));
+        let values = values
+            .canonicalize(&storage)
+            .map_err(|e| Miss::Error(e.to_string()))?;
+        columns.insert(name.to_lowercase(), Arc::new(ColData::of_coded(&values)?));
     }
     Ok(LiteralTable { rows, columns })
+}
+
+/// Adds the rows of the partition `p`, mapped onto `columns` (then the one named `only`), to `all`,
+/// and gives their count: what
+/// [`bicraft_data::load_partition_opts`] loads, its errors included. A query a fast path streams is
+/// taken chunk by chunk, never as a value per cell.
+fn load_rows(
+    p: &bicraft_model::Partition,
+    columns: &[bicraft_model::Column],
+    only: Option<&str>,
+    opts: &bicraft_data::SourceOptions,
+    all: &mut crate::pbix_struct::Cols,
+) -> Result<usize, bicraft_data::Error> {
+    use bicraft_data::m::Chunked;
+    use bicraft_data::{Chunk, Error};
+    // rows already mapped onto the columns
+    let add = |chunk: Chunk, all: &mut crate::pbix_struct::GrowingCols| -> Result<usize, Error> {
+        let rows = chunk.row_count();
+        let values = chunk
+            .into_columns()
+            .into_iter()
+            .filter(|c| only.is_none_or(|n| c.name.eq_ignore_ascii_case(n)))
+            .map(|c| (c.name, c.values));
+        crate::pbix_struct::append_values(all, values.collect()).map_err(Error::LimitExceeded)?;
+        Ok(rows)
+    };
+    let mapped = |chunk: Chunk, all: &mut crate::pbix_struct::GrowingCols| {
+        add(bicraft_data::conform_chunk(chunk, columns)?, all)
+    };
+    let numbered = |own: crate::pbix_struct::GrowingCols| {
+        crate::pbix_struct::finished(own).map_err(Error::LimitExceeded)
+    };
+    let mut own: crate::pbix_struct::GrowingCols = Vec::new();
+    if let Some(expr) = p.expression.as_deref()
+        && p.source_type.eq_ignore_ascii_case("m")
+    {
+        // a chunk that does not fit the columns: the rows are then loaded whole, for the error
+        // that names the first of them
+        let mut rows = Ok(0usize);
+        let mut sink = |chunk: Chunk| {
+            if let Ok(n) = &mut rows {
+                match mapped(chunk, &mut own) {
+                    Ok(more) => *n = n.saturating_add(more),
+                    Err(e) => rows = Err(e),
+                }
+            }
+            Ok(())
+        };
+        match bicraft_data::m::load_m_chunks(expr, opts, &mut sink)? {
+            Chunked::Streamed { columns, rows: 0 } => rows = mapped(columns.into(), &mut own),
+            Chunked::Streamed { .. } => {}
+            Chunked::Whole(chunk) => {
+                own.clear();
+                rows = mapped(chunk, &mut own);
+            }
+        }
+        if let Ok(rows) = rows {
+            return join(all, numbered(own)?).map(|()| rows);
+        }
+        own.clear();
+    }
+    let read = bicraft_data::load_partition_opts(p, columns, opts)?;
+    let rows = add(read.into(), &mut own)?;
+    join(all, numbered(own)?).map(|()| rows)
+}
+
+/// Adds a partition's columns after those of the partitions before it.
+fn join(
+    all: &mut crate::pbix_struct::Cols,
+    more: crate::pbix_struct::Cols,
+) -> Result<(), bicraft_data::Error> {
+    for (name, values) in more {
+        match all.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, held)) => held
+                .append(&values)
+                .map_err(|e| bicraft_data::Error::LimitExceeded(e.to_string()))?,
+            None => all.push((name, values)),
+        }
+    }
+    Ok(())
 }
 
 /// A table of `model` by name (exact, then case-insensitive).
@@ -2025,7 +2664,7 @@ pub(crate) fn model_table<'m>(model: &'m SemanticModel, name: &str) -> Option<&'
 fn read_backing<R>(
     abf: &std::sync::RwLock<Backing>,
     r: &Range<usize>,
-    f: impl FnOnce(&[u8]) -> Result<R, Miss>,
+    f: impl FnOnce(std::borrow::Cow<'_, [u8]>) -> Result<R, Miss>,
 ) -> Result<R, Miss> {
     let file = match &*abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
         Backing::Compressed(_, file) => file.clone(),
@@ -2044,11 +2683,12 @@ fn read_backing<R>(
 fn read_unsettled<R>(
     abf: &std::sync::RwLock<Backing>,
     r: &Range<usize>,
-    f: impl FnOnce(&[u8]) -> Result<R, Miss>,
+    f: impl FnOnce(std::borrow::Cow<'_, [u8]>) -> Result<R, Miss>,
 ) -> Result<R, Miss> {
+    use std::borrow::Cow;
     let outside = || Miss::Error("column file outside the backup".into());
     let file = match &*abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        Backing::Memory(b) => return f(b.get(r.clone()).ok_or_else(outside)?),
+        Backing::Memory(b) => return f(Cow::Borrowed(b.get(r.clone()).ok_or_else(outside)?)),
         Backing::Compressed(ranged, file) => Err((Arc::clone(ranged), file.clone())),
         Backing::File(file) => Ok(Arc::clone(file)),
     };
@@ -2059,12 +2699,12 @@ fn read_unsettled<R>(
                 return Err(outside());
             }
             if let Ok(bytes) = ranged.read(r.clone()) {
-                return f(&bytes);
+                return f(Cow::Owned(bytes));
             }
             // blocks the fast decoder does not vouch for: the whole backup, by the reference one
             let whole = ranged.whole().map_err(|e| Miss::Error(e.to_string()))?;
             file.map_or(Ok(()), |f| f.settled()).map_err(Miss::Error)?;
-            let answer = f(whole.get(r.clone()).ok_or_else(outside)?);
+            let answer = f(Cow::Borrowed(whole.get(r.clone()).ok_or_else(outside)?));
             *abf.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Backing::Memory(whole);
             return answer;
         }
@@ -2078,37 +2718,83 @@ fn read_unsettled<R>(
     buf.resize(r.end - r.start, 0);
     file.read_at(r.start as u64, &mut buf)
         .map_err(|e| Miss::Error(format!("cannot read the backup's temporary file: {e}")))?;
-    f(&buf)
+    f(Cow::Owned(buf))
 }
 
-/// The column's values in code order (code 0 blank) and the code of each data id, from its
-/// distinct data ids in first-seen order: (values, data id → code, some row is blank, the values
-/// as an affine function of the ids).
-#[allow(clippy::type_complexity)]
+/// A column's values in code order (code 0 blank), the code of each data id, whether some row is
+/// blank, and the values as an affine function of the ids ([`Codes::Packed`]).
+type CodesOf = (Values, bicraft_scan::IdTable, bool, Option<(i64, i64)>);
+
+/// The code of each data id: those of `distinct` are numbered from 1 in that order, and `blank`
+/// (given an id's code and itself) says which hold a blank, whose code is 0.
+fn lut_of(distinct: &[u32], blank: impl Fn(usize, u32) -> bool) -> Result<bicraft_scan::IdTable, Miss> {
+    if u32::try_from(distinct.len()).is_err() {
+        return Err(Miss::Error("too many distinct values".into()));
+    }
+    // blank ids (and values that decode to blank) all use code 0
+    Ok(bicraft_scan::IdTable::new(distinct, |k, id| {
+        let code = k.saturating_add(1);
+        match u32::try_from(code) {
+            Ok(c) if !blank(code, id) => c,
+            _ => 0,
+        }
+    }))
+}
+
+/// [`codes_of`] of a column whose values are whole numbers or fixed decimals on a line over its ids
+/// ([`bicraft_vertipaq::IdDecoder::linear`]): computed, neither decoded one by one nor compared.
+/// `None`: another column.
+fn linear_codes(distinct: &[u32], encoding: ColumnEncoding) -> Result<Option<CodesOf>, Miss> {
+    let present = || {
+        distinct
+            .iter()
+            .filter(|id| **id != bicraft_vertipaq::NULL_DATA_ID)
+    };
+    let (Some(lo), Some(hi)) = (present().min(), present().max()) else {
+        return Ok(None);
+    };
+    let decoder = bicraft_vertipaq::IdDecoder::new(encoding).ok();
+    let Some((a, b)) = decoder.and_then(|d| d.linear(*lo..=*hi)) else {
+        return Ok(None);
+    };
+    let decimal = encoding.logical_type == Some(LogicalType::Decimal);
+    let value = |id: &u32| match (*id, a.saturating_add(b.saturating_mul(i64::from(*id)))) {
+        (bicraft_vertipaq::NULL_DATA_ID, _) => CellValue::Null,
+        (_, x) if decimal => CellValue::Decimal(x),
+        (_, x) => CellValue::Int(x),
+    };
+    let mut values = Vec::with_capacity(distinct.len().saturating_add(1));
+    values.push(CellValue::Null);
+    values.extend(distinct.iter().map(value));
+    let lut = lut_of(distinct, |_, id| id == bicraft_vertipaq::NULL_DATA_ID)?;
+    let blank = distinct.contains(&bicraft_vertipaq::NULL_DATA_ID);
+    Ok(Some((Values::from(values), lut, blank, Some((a, b)))))
+}
+
+/// The values and codes of a column from its distinct data ids in first-seen order, its values
+/// decoded now.
 fn codes_of(
     distinct: &[u32],
-    dictionary: Option<&bicraft_vertipaq::Dictionary>,
+    dictionary: Option<bicraft_vertipaq::Dictionary>,
     encoding: ColumnEncoding,
-) -> Result<(Vec<CellValue>, Vec<u32>, bool, Option<(i64, i64)>), Miss> {
-    let decoded = ids_to_values(distinct, dictionary, encoding).map_err(|e| Miss::Error(e.to_string()))?;
+) -> Result<CodesOf, Miss> {
+    let decoded =
+        distinct_ids_to_values(distinct, dictionary, encoding).map_err(|e| Miss::Error(e.to_string()))?;
     let mut values = Vec::with_capacity(decoded.len().saturating_add(1));
     values.push(CellValue::Null);
     values.extend(decoded);
-    let max_id = distinct.iter().copied().max().unwrap_or(0) as usize;
-    let mut lut = vec![0u32; max_id.saturating_add(1)];
-    for (k, id) in distinct.iter().enumerate() {
-        let code =
-            u32::try_from(k.saturating_add(1)).map_err(|_| Miss::Error("too many distinct values".into()))?;
-        // blank ids (and values that decode to blank) all use code 0
-        let blank = matches!(values.get(code as usize), Some(CellValue::Null) | None);
-        if let Some(slot) = lut.get_mut(*id as usize) {
-            *slot = if blank { 0 } else { code };
-        }
-    }
-    let blank = distinct
-        .iter()
-        .any(|id| lut.get(*id as usize).copied().unwrap_or(0) == 0);
-    let affine = affine_values(distinct, &values);
+    let values = Values::from(values);
+    let lut = lut_of(distinct, |code, _| values.is_blank(code))?;
+    let blank = distinct.iter().any(|id| lut.code(*id) == 0);
+    // (a value of the dictionary that is a blank is no number)
+    let numbers = (1usize..)
+        .zip(distinct)
+        .all(|(code, id)| *id < bicraft_vertipaq::FIRST_DATA_ID || !values.is_blank(code));
+    let affine = if numbers {
+        affine_values(&values, &lut)
+    } else {
+        None
+    };
     Ok((values, lut, blank, affine))
 }
 
@@ -2140,7 +2826,60 @@ fn stream_plan(pool: &bicraft_mem::Pool) -> (Option<(usize, usize)>, usize) {
 #[cfg(test)]
 mod coded_tests {
     use super::*;
+    use bicraft_model::DataType;
     use bicraft_vertipaq::system::TextStorage;
+
+    /// A column of numbers on a line gets the codes and values its ids decode to, blanks among them.
+    #[test]
+    fn linear_codes_are_the_decoded_ones() {
+        use bicraft_vertipaq::{NULL_DATA_ID, StorageType};
+        let ids: Vec<u32> = (0..900u32).map(|i| 3 + i * 619 % 5_000).collect();
+        let with_blank = [&ids[..40], &[NULL_DATA_ID], &ids[40..]].concat();
+        let encoding = |logical, magnitude| ColumnEncoding {
+            kind: EncodingKind::Value,
+            storage_type: StorageType::Long,
+            base_id: -70,
+            magnitude,
+            logical_type: Some(logical),
+        };
+        for (logical, magnitude) in [(LogicalType::Int64, 1.0), (LogicalType::Decimal, 0.01)] {
+            let e = encoding(logical, magnitude);
+            for ids in [&ids, &with_blank] {
+                let made = linear_codes(ids, e).unwrap().unwrap();
+                let decoded = codes_of(ids, None, e).unwrap();
+                assert_eq!((&made.0, &made.1, made.2), (&decoded.0, &decoded.1, decoded.2));
+                assert_eq!(made.3, decoded.3, "on the line");
+            }
+        }
+        let real = encoding(LogicalType::Double, 1.0);
+        assert!(linear_codes(&ids, real).unwrap().is_none());
+        assert!(
+            linear_codes(&[NULL_DATA_ID], encoding(LogicalType::Int64, 1.0))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn words_cut_by_the_pieces_are_the_words() {
+        let bytes: Vec<u8> = (0..200u32).map(|i| (i * 37 % 251) as u8).collect();
+        let want: Vec<u64> = bytes
+            .chunks(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        for (a, b, c) in [
+            (0, 0, 0),
+            (8, 16, 160),
+            (3, 4, 5),
+            (1, 9, 199),
+            (63, 64, 65),
+            (5, 13, 200),
+        ] {
+            let cut = [&bytes[..a], &bytes[a..b], &bytes[b..c], &bytes[c..]];
+            assert_eq!(words_of(&cut), want, "{a} {b} {c}");
+        }
+        assert_eq!(words_of(&[&bytes[..11], &bytes[11..15]]), want[..1]);
+    }
 
     /// The distinct ids of random segments (few values and many, sorted, scattered, in runs, at
     /// the ends of the bitmaps' words) are those met row by row, in that order, and each segment
@@ -2242,6 +2981,8 @@ mod coded_tests {
             CellValue::Int(9_007_199_254_740_992),
             CellValue::Int(9_007_199_254_740_993),
             CellValue::Decimal(50_000),
+            CellValue::Decimal(9_007_199_254_740_992_001),
+            CellValue::Decimal(9_007_199_254_740_992_002),
             CellValue::Text("a".into()),
             CellValue::Text("A".into()),
             CellValue::Text("a ".into()),
@@ -2277,7 +3018,208 @@ mod coded_tests {
             let by_codes = ColData::from_coded(&coded, stored).unwrap();
             assert_eq!(by_codes.values, by_rows.values, "{rows:?}");
             assert_eq!(by_codes.codes.plain(), by_rows.codes.plain(), "{rows:?}");
+            // values of one kind too, which are not compared
+            let kind = std::mem::discriminant(&pool[1 + round % (pool.len() - 1)]);
+            let one: Vec<CellValue> = rows
+                .iter()
+                .filter(|v| {
+                    round % 3 == 0 || matches!(v, CellValue::Null) || std::mem::discriminant(*v) == kind
+                })
+                .cloned()
+                .collect();
+            let coded = bicraft_vertipaq::CodedColumn::from_values(one.clone()).unwrap();
+            let (whole, by_rows) = (
+                ColData::of_coded(&coded).unwrap(),
+                ColData::from_stored(one).unwrap(),
+            );
+            assert_eq!(
+                format!("{:?}", whole.values),
+                format!("{:?}", by_rows.values),
+                "{coded:?}"
+            );
+            assert_eq!(whole.codes.plain(), by_rows.codes.plain(), "{coded:?}");
         }
+    }
+
+    /// G236: a table never saved is loaded chunk by chunk into coded columns, and is the one its
+    /// partitions loaded whole make: the same columns, or the same error.
+    #[test]
+    fn an_unsaved_table_loaded_by_chunks_is_the_one_loaded_whole() {
+        let dir = crate::tempdir::TempDir::new("store-unsaved");
+        // over 64 Ki rows, so that a worksheet's or a file's rows come in several chunks
+        let mut csv = String::from("Key,City,Amount,Odd\n");
+        for i in 0..70_000 {
+            let odd = if i == 69_000 {
+                "x".to_string()
+            } else {
+                i.to_string()
+            };
+            csv.push_str(&format!(
+                "{i},{} {},{}.5,{odd}\n",
+                ["Lyon", "LYON", "Nice "][i % 3],
+                i % 50,
+                i % 7
+            ));
+        }
+        std::fs::write(dir.join("rows.csv"), csv).unwrap();
+        let read = |types: &str| {
+            format!(
+                "let Source = Csv.Document(File.Contents(\"rows.csv\"), [Delimiter = \",\", Encoding = 65001]), \
+                 Headers = Table.PromoteHeaders(Source), Typed = Table.TransformColumnTypes(Headers, \
+                 {{{{\"Key\", Int64.Type}}, {{\"Amount\", type number}}{types}}}) in Typed"
+            )
+        };
+        let partition = |kind: &str, m: &str| bicraft_model::Partition {
+            name: "p".into(),
+            source_type: kind.into(),
+            expression: Some(m.into()),
+            ..Default::default()
+        };
+        let column = |name: &str, data_type: DataType| bicraft_model::Column {
+            name: name.into(),
+            data_type,
+            ..Default::default()
+        };
+        let text = [column("Key", DataType::Int64), column("City", DataType::String)];
+        // the text of row 69,001 is no number; the one of an amount in the first chunk no integer
+        let fails = [column("Odd", DataType::Int64), column("Amount", DataType::Int64)];
+        let renamed = [bicraft_model::Column {
+            source_column: Some("Value".into()),
+            ..column("Key", DataType::Int64)
+        }];
+        let computed = [bicraft_model::Column {
+            expression: Some("1".into()),
+            ..column("One", DataType::Int64)
+        }];
+        let missing = [column("Key", DataType::Int64), column("None", DataType::String)];
+        // a binary column of the query is left out of the load: the model's is blank, of the same rows
+        let bytes = [column("Raw", DataType::Binary), column("Key", DataType::Int64)];
+        let raw = read("").replace(
+            " in Typed",
+            ", Raw = Table.AddColumn(Typed, \"Raw\", each #binary({1, 2}), type binary) in Raw",
+        );
+        let literal = "#table(type table [Key = Int64.Type, City = text], {{-1, \"lyon 0\"}, {null, null}})";
+        let empty = "#table(type table [Key = Int64.Type, City = text], {})";
+        let cases: Vec<(Vec<bicraft_model::Partition>, &[bicraft_model::Column], usize)> = vec![
+            (vec![partition("m", &read(""))], &text, 1_000_000),
+            (
+                vec![partition("m", literal), partition("m", &read(""))],
+                &text,
+                1_000_000,
+            ),
+            (vec![partition("m", empty)], &text, 10),
+            (
+                vec![partition("calculated", "DATATABLE(\"Key\", INTEGER, {{1}})")],
+                &text[..1],
+                10,
+            ),
+            (vec![partition("calculated", "{1, 2}")], &renamed, 10),
+            (vec![partition("m", &read(""))], &computed, 1_000_000),
+            (vec![partition("m", &read(""))], &fails, 1_000_000),
+            (
+                vec![partition("m", &read(", {\"Odd\", Int64.Type}"))],
+                &fails[..1],
+                1_000_000,
+            ),
+            (vec![partition("m", &read(""))], &missing, 1_000_000),
+            (vec![partition("m", &read(""))], &text, 69_999),
+            (vec![partition("m", &raw)], &bytes, 1_000_000),
+            (vec![partition("m", literal), partition("m", literal)], &text, 3),
+            (vec![partition("m", "Sql.Database(\"a\", \"b\")")], &text, 10),
+            (vec![], &text, 10),
+        ];
+        let model = SemanticModel::default();
+        let privacy = crate::source_settings::UserPrivacy::default();
+        let mut loaded = 0;
+        for (partitions, columns, max_rows) in cases {
+            let t = Table {
+                name: "T".into(),
+                columns: columns.to_vec(),
+                partitions,
+                ..Default::default()
+            };
+            let show = |r: Result<LiteralTable, Miss>| {
+                r.map(|t| {
+                    let mut columns: Vec<_> = t.columns.into_iter().collect();
+                    columns.sort_by(|a, b| a.0.cmp(&b.0));
+                    let of = |(n, c): (String, Arc<ColData>)| (n, c.values.clone(), c.codes.plain().to_vec());
+                    (t.rows, columns.into_iter().map(of).collect::<Vec<_>>())
+                })
+            };
+            let got = show(load_literal(&t, &model, &privacy, Some(&dir), max_rows, None));
+            let want = show(loaded_whole(&t, &model, &privacy, Some(&dir), max_rows));
+            loaded += usize::from(got.is_ok());
+            // one column alone is the table's
+            let one = show(load_columns(
+                &t,
+                &model,
+                &privacy,
+                Some(&dir),
+                max_rows,
+                Some("KEY"),
+                None,
+            ));
+            let of_all = want.clone().map(|(n, mut all)| {
+                all.retain(|c| c.0 == "key");
+                (n, all)
+            });
+            assert!(format!("{one:?}") == format!("{of_all:?}"), "{one:.300?}");
+            let brief: String = format!("{:?} {want:.200?}", t.partitions)
+                .chars()
+                .take(900)
+                .collect();
+            assert!(format!("{got:?}") == format!("{want:?}"), "{got:.300?}\n{brief}");
+        }
+        assert_eq!(loaded, 8);
+    }
+
+    /// The table of its partitions' rows, one value per cell.
+    fn loaded_whole(
+        t: &Table,
+        model: &SemanticModel,
+        privacy: &crate::source_settings::UserPrivacy,
+        root: Option<&Path>,
+        max_rows: usize,
+    ) -> Result<LiteralTable, Miss> {
+        let limits = bicraft_data::Limits {
+            max_rows,
+            ..bicraft_data::Limits::default()
+        };
+        if t.partitions.is_empty() {
+            return load_literal(t, model, privacy, root, max_rows, None);
+        }
+        let mut merged: Vec<(String, Vec<CellValue>)> = Vec::new();
+        let mut rows = 0;
+        for p in &t.partitions {
+            let expr = p.expression.as_deref().unwrap();
+            let opts = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
+            let data = bicraft_data::load_partition_opts(p, &t.columns, &opts).map_err(|e| {
+                let text = format!("table 'T': {}", crate::datasrc::describe(&e, root));
+                match e {
+                    bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_) => {
+                        Miss::Unavailable(text)
+                    }
+                    _ => Miss::Error(text),
+                }
+            })?;
+            rows += data.row_count();
+            if rows > max_rows {
+                return Err(Miss::Error(format!("table 'T' has more than {max_rows} rows")));
+            }
+            for c in data.into_columns() {
+                match merged.iter_mut().find(|(n, _)| *n == c.name) {
+                    Some((_, values)) => values.extend(c.values),
+                    None => merged.push((c.name, c.values)),
+                }
+            }
+        }
+        let imported = t.partitions[0].source_type == "m";
+        let mut columns = HashMap::new();
+        for (name, values) in merged {
+            let values = crate::datasrc::stored_values(model, imported, &values);
+            columns.insert(name.to_lowercase(), Arc::new(ColData::from_stored(values)?));
+        }
+        Ok(LiteralTable { rows, columns })
     }
 
     /// G236: a compressed column whose dictionary is given for its rows holds exactly them, and

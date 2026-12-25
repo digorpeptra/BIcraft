@@ -47,3 +47,27 @@ spec:
     requests:
       storage: {{ $r.persistence.size }}
 {{- end }}
+{{- $l := .Values.viewer.logins }}
+{{- if and (include "bicraft.logins" .) (not $l.persistence.existingClaim) }}
+---
+# The viewer's logins, embed token lists and readers' states, apart from the workspace's files.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "bicraft.loginsClaimName" . }}
+  labels:
+    {{- include "bicraft.labels" . | nindent 4 }}
+  {{- if $l.persistence.keep }}
+  annotations:
+    helm.sh/resource-policy: keep
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml $l.persistence.accessModes | nindent 4 }}
+  {{- with $l.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $l.persistence.size }}
+{{- end }}

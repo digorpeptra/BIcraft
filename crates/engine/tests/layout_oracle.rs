@@ -9,14 +9,13 @@
 //! compared with Desktop's, as JSON values (object key order ignored). The negative tests check
 //! that perturbed output is reported. Method and Desktop's rules: `docs/formats/legacy-layout-bb.md`.
 
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
 use serde_json::{Value, json};
+
+use crate::tempdir::TempDir;
 
 /// Every `*.json` document under `dir`, keyed by its path relative to `dir` (forward slashes).
 fn documents(dir: &Path) -> BTreeMap<String, Value> {
@@ -204,8 +203,8 @@ fn run_oracle(oracle: &Path, scratch: &Path, older_desktop: bool) -> (usize, Vec
 /// `cargo xtask layout-oracle`, converted by Desktop 2.159.883.0), always compared.
 #[test]
 fn committed_pairs_match_desktop() {
-    let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout-oracle");
-    let scratch = tempdir::TempDir::new("layout-oracle-committed");
+    let oracle = Path::new(crate::ENGINE).join("tests/fixtures/layout-oracle");
+    let scratch = TempDir::new("layout-oracle-committed");
     let (n, failures) = run_oracle(&oracle, &scratch, false);
     assert!(n >= 2, "{n} committed cases");
     assert!(failures.is_empty(), "differences with Desktop in {failures:?}");
@@ -228,7 +227,7 @@ fn local_pairs_match_desktop() {
         );
         return;
     }
-    let scratch = tempdir::TempDir::new("layout-oracle");
+    let scratch = TempDir::new("layout-oracle");
     let (_, failures) = run_oracle(&oracle, &scratch, true);
     assert!(failures.is_empty(), "differences with Desktop in {failures:?}");
 }
@@ -239,7 +238,7 @@ fn local_pairs_match_desktop() {
 /// and PBIR saved back keeps Desktop's numbers (G188).
 #[test]
 fn desktops_group_members_open_at_their_page_positions() {
-    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout-oracle/groups");
+    let case = Path::new(crate::ENGINE).join("tests/fixtures/layout-oracle/groups");
     let pbir = bicraft_pbir::read_dir(&case.join("desktop")).unwrap();
     let text = std::fs::read_to_string(case.join("legacy/groups.Report/report.json")).unwrap();
     let legacy = bicraft_layout::read_layout(text.trim_start_matches('\u{feff}')).unwrap();
@@ -408,8 +407,8 @@ fn the_comparison_reports_every_kind_of_difference() {
 /// On real converted output (the committed `visuals` pair): perturbing our conversion is caught.
 #[test]
 fn perturbed_conversions_are_caught() {
-    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout-oracle/visuals");
-    let scratch = tempdir::TempDir::new("layout-oracle-neg");
+    let case = Path::new(crate::ENGINE).join("tests/fixtures/layout-oracle/visuals");
+    let scratch = TempDir::new("layout-oracle-neg");
     assert!(
         compare_case(&case, &scratch).is_empty(),
         "the unperturbed case matches"

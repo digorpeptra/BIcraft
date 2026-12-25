@@ -73,7 +73,7 @@ pub(crate) fn import(args: &[String]) -> Result<u8, Failure> {
         }
     }
     let [source, target] = positional.as_slice() else {
-        return Err(usage("import needs SOURCE and TARGET (see `bicraft-cli help`)"));
+        return Err(usage("import needs SOURCE and TARGET"));
     };
     params.insert("source".into(), json!(source));
     let dry_run = params.get("dry_run") == Some(&Value::Bool(true));
@@ -82,7 +82,7 @@ pub(crate) fn import(args: &[String]) -> Result<u8, Failure> {
     let mut v = match session.execute("objects.import", &Value::Object(params)) {
         Ok(v) => v,
         Err(e) if e.starts_with("nothing was imported") => return Err((INVALID, e)),
-        Err(e) => return Err((USAGE_ERROR, e)),
+        Err(e) => return Err((USAGE_ERROR, crate::files::explain(&[source, target], e))),
     };
     if !dry_run {
         let saved = session

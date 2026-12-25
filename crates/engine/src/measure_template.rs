@@ -139,7 +139,7 @@ fn bases(m: &SemanticModel, p: &Value) -> Result<Vec<(String, String)>, String> 
             .map_or_else(|| text.to_string(), |x| x.replace("]]", "]"));
         let (t, x) = m
             .measure(&name)
-            .ok_or_else(|| format!("no measure named `{name}`"))?;
+            .ok_or_else(|| crate::not_found::measure(m, &name))?;
         if out.iter().any(|(_, n)| n.eq_ignore_ascii_case(&x.name)) {
             return Err(format!("measure `{}` is listed twice in `measures`", x.name));
         }
@@ -234,7 +234,7 @@ pub(crate) fn from_template(s: &mut Session, p: &Value) -> Result<Value, String>
         Some(t) => Some(
             m.table(t)
                 .map(|x| x.name.clone())
-                .ok_or_else(|| format!("no table named `{t}`"))?,
+                .ok_or_else(|| crate::not_found::table(m, t))?,
         ),
         None => None,
     };

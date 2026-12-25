@@ -216,3 +216,20 @@ pub(crate) fn ruled_grid(x: f64, top: f64, w: f64, cells: &[&[&str]]) -> String 
     }
     out
 }
+
+/// A stroked line.
+pub(crate) fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!("{x0} {y0} m {x1} {y1} l S\n")
+}
+
+/// Rows of texts at the columns `xs`, each 20 below the one before from the baseline `y` down
+/// (empty: none).
+pub(crate) fn rows_at(xs: &[f64], y: f64, rows: &[&[&str]]) -> String {
+    let mut out = String::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (x, t) in xs.iter().zip(*row).filter(|(_, t)| !t.is_empty()) {
+            out.push_str(&text(*x, y - 20.0 * r as f64, t));
+        }
+    }
+    out
+}

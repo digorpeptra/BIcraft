@@ -9,12 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use bicraft_dax::ast::{ShapeColumn, VisualShape};
 use bicraft_locale::collation::TextOrder;
+use bicraft_model::DataType;
 use bicraft_vertipaq::system::TextStorage;
 
 use super::super::Fail;
-use super::super::general::V as Cell;
-use super::super::{currency, store::Miss};
-use super::{Ax, Calc, Key, Lv, MAX_DENSE, Matrix, V, evaluate};
+use super::super::general::V;
+use super::super::store::Miss;
+use super::{Ax, Calc, Evaluator, Key, Lv, MAX_DENSE, Matrix, evaluate};
 
 const AXES: [Ax; 3] = [Ax::Rows, Ax::Cols, Ax::Pages];
 
@@ -93,11 +94,11 @@ pub(in super::super) struct Column {
 /// What the clause makes of the table's rows.
 pub(in super::super) struct Shaped {
     /// The table's rows that are on the axes, then those `DENSIFY` adds; no added column.
-    pub(in super::super) rows: Vec<Vec<Cell>>,
+    pub(in super::super) rows: Vec<Vec<V>>,
     /// How many of them are the table's own.
     pub(in super::super) own: usize,
-    /// Per calculation: its value on each of `rows`. A date or a Currency is its number.
-    pub(in super::super) values: Vec<Vec<Cell>>,
+    /// Per calculation: its value on each of `rows`.
+    pub(in super::super) values: Vec<Vec<V>>,
 }
 
 fn refused<T>(why: impl Into<String>) -> Result<T, Fail> {
@@ -108,27 +109,6 @@ fn invalid<T>(why: impl Into<String>) -> Result<T, Fail> {
     Err(Fail::Miss(Miss::Error(why.into())))
 }
 
-fn value(c: &Cell) -> V {
-    match c {
-        Cell::Blank => V::Blank,
-        Cell::Num(x) | Cell::Date(x) => V::Num(*x),
-        Cell::Whole(n) => V::Whole(*n),
-        Cell::Cur(n) => V::Num(currency::to_f64(*n)),
-        Cell::Text(s) => V::Text(s.clone()),
-        Cell::Bool(b) => V::Bool(*b),
-    }
-}
-
-fn cell(v: V) -> Cell {
-    match v {
-        V::Blank => Cell::Blank,
-        V::Num(x) => Cell::Num(x),
-        V::Whole(n) => Cell::Whole(n),
-        V::Text(s) => Cell::Text(s),
-        V::Bool(b) => Cell::Bool(b),
-    }
-}
-
 /// One rollup group: the position of its `TOTAL` column.
 struct Group {
     total: Option<usize>,
@@ -136,13 +116,13 @@ struct Group {
 
 /// How many levels of an axis the row keeps: its leading groups that are not rolled up; `None` when
 /// it keeps a group inside a rolled-up one, which is no member of the axis.
-fn kept(groups: &[Group], row: &[Cell]) -> Result<Option<usize>, Fail> {
+fn kept(groups: &[Group], row: &[V]) -> Result<Option<usize>, Fail> {
     let mut n = 0usize;
     let mut rolled = false;
     for g in groups {
         let total = match g.total.map(|t| row.get(t)) {
             None => false,
-            Some(Some(Cell::Bool(b))) => *b,
+            Some(Some(V::Bool(b))) => *b,
             Some(_) => {
                 return refused("a TOTAL column of a visual shape that is not true or false on every row");
             }
@@ -159,20 +139,21 @@ fn kept(groups: &[Group], row: &[Cell]) -> Result<Option<usize>, Fail> {
 }
 
 /// A member of an axis: its level and the values of the fields that level keeps.
-type Member = (usize, Vec<(usize, Cell)>);
+type Member = (usize, Vec<(usize, V)>);
 
-/// The rows of a table with columns `names` (`whole`: whether each holds whole numbers, by its type),
+/// The rows of a table with columns `named` (each with the type of its values, when known),
 /// placed on the axes of `shape`, densified when it asks, and the calculations `columns` evaluated at
 /// each.
 pub(in super::super) fn evaluate_shape(
-    names: &[String],
-    whole: Vec<Option<bool>>,
-    rows: Vec<Vec<Cell>>,
+    named: &[(String, Option<DataType>)],
+    rows: Vec<Vec<V>>,
     shape: &VisualShape,
     columns: &[Column],
     lang: TextOrder,
     texts: TextStorage,
+    evaluator: &mut dyn Evaluator,
 ) -> Result<Shaped, Fail> {
+    let (names, types): (Vec<String>, Vec<Option<DataType>>) = named.iter().cloned().unzip();
     let width = names.len();
     let at = |c: &ShapeColumn| -> Result<usize, Fail> {
         let mut found = names
@@ -252,8 +233,8 @@ pub(in super::super) fn evaluate_shape(
     m.names.extend(shape.densify.iter().map(|c| vec![c.name.clone()]));
     let base = m.names.len();
     m.names.extend(columns.iter().map(|c| vec![c.name.clone()]));
-    m.whole = whole;
-    m.whole.resize(m.names.len(), None);
+    m.types = types;
+    m.types.resize(m.names.len(), None);
     m.given = Some(given);
 
     let mut levels: Vec<Lv> = Vec::with_capacity(rows.len());
@@ -289,20 +270,17 @@ pub(in super::super) fn evaluate_shape(
     let total_width = m.names.len();
     let mut places: Vec<usize> = Vec::with_capacity(rows.len());
     for (i, (r, lv)) in rows.iter().zip(&levels).enumerate() {
-        let mut full: Vec<V> = r.iter().map(value).collect();
+        let mut full: Vec<V> = r.clone();
         if shape.densify.is_some() {
             full.push(V::Bool(i >= own));
         }
         full.resize(total_width, V::Blank);
-        let key = m.key(*lv, &full);
-        let level = m.levels.entry(*lv).or_default();
-        let place = level.rows.len();
+        let (place, new) = m.put(*lv, &full);
         // (the left outer join densifying is keeps them both; a calculation would have to tell which
         // of the two it walks)
-        if level.index.insert(key, place).is_some() && !columns.is_empty() {
+        if !new && !columns.is_empty() {
             return refused("a visual shape with two rows for the same members of its axes");
         }
-        level.rows.push(full);
         places.push(place);
     }
     if !columns.is_empty() {
@@ -318,24 +296,21 @@ pub(in super::super) fn evaluate_shape(
             expression: c.expression.clone(),
         })
         .collect();
-    let (results, errors) = evaluate(&mut m, &calcs);
+    let (results, errors) = evaluate(&mut m, &calcs, evaluator);
     let mut values = Vec::with_capacity(calcs.len());
     for (k, (r, c)) in results.into_iter().zip(&calcs).enumerate() {
-        let by_level = match r {
-            Ok(v) => v,
+        match r {
+            Ok(()) => {}
             Err(why) if errors.get(k) == Some(&true) => {
                 return invalid(format!("COLUMN [{}]: {why}", c.name));
             }
             Err(why) => return refused(format!("COLUMN [{}]: {why}", c.name)),
-        };
+        }
         values.push(
             levels
                 .iter()
                 .zip(&places)
-                .map(|(lv, i)| {
-                    let v = by_level.get(lv).and_then(|col| col.get(*i)).cloned();
-                    cell(v.unwrap_or(V::Blank))
-                })
+                .map(|(lv, i)| m.cell(*lv, *i, c.at))
                 .collect(),
         );
     }
@@ -348,22 +323,21 @@ fn densify(
     m: &Matrix,
     groups: &[Vec<Group>; 3],
     width: usize,
-    rows: &mut Vec<Vec<Cell>>,
+    rows: &mut Vec<Vec<V>>,
     levels: &mut Vec<Lv>,
 ) -> Result<(), Fail> {
     let mut members: [Vec<Member>; 3] = Default::default();
     let mut seen: [HashSet<(usize, Vec<Option<Key>>)>; 3] = Default::default();
     let mut present: HashSet<(Lv, Vec<Option<Key>>)> = HashSet::with_capacity(rows.len());
     for (r, lv) in rows.iter().zip(levels.iter()) {
-        let plain: Vec<V> = r.iter().map(value).collect();
-        present.insert((*lv, m.key(*lv, &plain)));
+        present.insert((*lv, m.key(*lv, r)));
         for ((ax, list), seen) in AXES.into_iter().zip(&mut members).zip(&mut seen) {
             let d = super::level_of(*lv, ax);
             let fields = m.fields_at(ax, d);
-            if seen.insert((d, m.members(fields, &plain))) {
+            if seen.insert((d, m.members(fields, r))) {
                 let values = fields
                     .iter()
-                    .map(|f| (*f, r.get(*f).cloned().unwrap_or(Cell::Blank)))
+                    .map(|f| (*f, r.get(*f).cloned().unwrap_or(V::Blank)))
                     .collect();
                 list.push((d, values));
             }
@@ -380,21 +354,20 @@ fn densify(
         for b in on_cols {
             for c in on_pages {
                 let lv: Lv = (a.0, b.0, c.0);
-                let mut r = vec![Cell::Blank; width];
+                let mut r = vec![V::Blank; width];
                 for (f, v) in a.1.iter().chain(&b.1).chain(&c.1) {
                     if let Some(x) = r.get_mut(*f) {
                         *x = v.clone();
                     }
                 }
-                let plain: Vec<V> = r.iter().map(value).collect();
-                if present.contains(&(lv, m.key(lv, &plain))) {
+                if present.contains(&(lv, m.key(lv, &r))) {
                     continue;
                 }
                 for (ax, list) in AXES.into_iter().zip(groups) {
                     let d = super::level_of(lv, ax);
                     for (i, g) in list.iter().enumerate() {
                         if let Some(x) = g.total.and_then(|t| r.get_mut(t)) {
-                            *x = Cell::Bool(i >= d);
+                            *x = V::Bool(i >= d);
                         }
                     }
                 }
@@ -417,14 +390,20 @@ fn ordered(m: &Matrix) -> Result<(), Fail> {
             if fields.iter().all(|f| by.contains(f)) {
                 continue;
             }
-            let mut first: HashMap<Vec<Option<Key>>, Vec<Option<Key>>> = HashMap::new();
+            let members = |fields: &[usize], row: &[super::Cell]| -> Vec<u64> {
+                let cells = fields
+                    .iter()
+                    .map(|f| row.get(*f).copied().unwrap_or(super::Cell::BLANK));
+                cells.map(|c| m.words.member(c)).collect()
+            };
+            let mut first: HashMap<Vec<u64>, Vec<u64>> = HashMap::new();
             for (lv, level) in &m.levels {
                 if super::level_of(*lv, ax) != d {
                     continue;
                 }
-                for r in &level.rows {
-                    let member = m.members(fields, r);
-                    let known = first.entry(m.members(&by, r)).or_insert_with(|| member.clone());
+                for r in (0..level.len()).map(|r| level.row(r)) {
+                    let member = members(fields, r);
+                    let known = first.entry(members(&by, r)).or_insert_with(|| member.clone());
                     if *known != member {
                         return refused(
                             "an ORDER BY of a visual shape's axis that ties two of its members: order by every \

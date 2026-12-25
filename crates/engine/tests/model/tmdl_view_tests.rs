@@ -740,3 +740,27 @@ fn hostile_scripts_change_nothing_or_everything() {
         assert_eq!(s.model, before, "cut at {end}");
     }
 }
+
+/// The preview compares every object of a script, however many: an untouched one is unchanged.
+#[test]
+fn a_long_untouched_script_changes_nothing() {
+    let mut s = shop();
+    let steps: Vec<(String, Value)> = (0..510)
+        .map(|i| {
+            let p = json!({"table": "Sales", "name": format!("M{i}"), "expression": format!("{i}")});
+            ("measure.add".to_string(), p)
+        })
+        .collect();
+    s.batch(&steps).unwrap();
+    let objects: Vec<Value> = (0..510)
+        .map(|i| json!({"kind": "measure", "table": "Sales", "name": format!("M{i}")}))
+        .collect();
+    let script = run(&mut s, "tmdl.script", json!({"objects": objects}));
+    let r = run(&mut s, "tmdl.check", json!({"script": script["script"]}));
+    let changes = r["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 510);
+    let same = changes.iter().filter(|c| c["unchanged"] == true).count();
+    assert_eq!(same, 510);
+    // the texts are given for the first ones only
+    assert!(changes.last().unwrap().get("before").is_none());
+}

@@ -121,7 +121,11 @@ impl Engine<'_, '_> {
             return false;
         }
         match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Name { .. } => true,
+            Expr::Number { .. }
+            | Expr::Str { .. }
+            | Expr::Date { .. }
+            | Expr::Bool { .. }
+            | Expr::Name { .. } => true,
             Expr::Column {
                 table,
                 name,
@@ -355,7 +359,11 @@ impl Engine<'_, '_> {
             Expr::TableCtor { rows: items, .. }
             | Expr::Tuple { items, .. }
             | Expr::Chain { operands: items, .. } => items.iter().any(|x| self.transitions(x, cols)),
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Name { .. } => false,
+            Expr::Number { .. }
+            | Expr::Str { .. }
+            | Expr::Date { .. }
+            | Expr::Bool { .. }
+            | Expr::Name { .. } => false,
         }
     }
 }
@@ -419,7 +427,12 @@ fn without_levels(t: Tab) -> Tab {
 /// A `CALCULATE` filter that does not depend on the row: a comparison of a column with a
 /// constant, or `ALL`/`REMOVEFILTERS`/`ALLNOBLANKROW`.
 fn constant_filter(e: &Expr) -> bool {
-    let constant = |x: &Expr| matches!(x, Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. });
+    let constant = |x: &Expr| {
+        matches!(
+            x,
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
+        )
+    };
     match e {
         Expr::Binary { lhs, rhs, .. } => {
             (matches!(**lhs, Expr::Column { .. }) && constant(rhs))

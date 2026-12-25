@@ -13,6 +13,7 @@
 //! [`column_definition`] reads a group column back (the Edit groups dialog, the snapshot).
 
 use bicraft_dax::ast::Expr;
+use bicraft_daxlang::{column_ref, number_literal, text_literal};
 use bicraft_model::{Column, DataType, SemanticModel};
 use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 use serde_json::{Map, Value, json};
@@ -36,28 +37,6 @@ const MAX_BINS: f64 = 10_000.0;
 /// The kinds and the date units.
 pub(crate) const KINDS: &[&str] = &["list", "bin"];
 pub(crate) const UNITS: &[&str] = &["number", "year", "month", "day", "hour", "minute", "second"];
-
-/// A table name as DAX, always quoted (`'Sales'`), as Desktop writes group expressions.
-fn quoted(table: &str) -> String {
-    format!("'{}'", table.replace('\'', "''"))
-}
-
-fn qualified(table: &str, name: &str) -> String {
-    format!("{}[{}]", quoted(table), name.replace(']', "]]"))
-}
-
-fn dax_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-/// A number as DAX writes it (no exponent).
-fn dax_number(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 {
-        format!("{x:.0}")
-    } else {
-        format!("{x}")
-    }
-}
 
 /// The JSON number of `x` (whole numbers without a fraction).
 fn json_number(x: f64) -> Value {
@@ -86,7 +65,7 @@ fn date_parts(s: &str) -> Option<(i64, i64, i64)> {
 pub(crate) fn literal(v: &Value, t: DataType) -> Result<Option<String>, String> {
     Ok(Some(match (v, t) {
         (Value::Null, _) => return Ok(None),
-        (Value::String(s), DataType::String) => dax_string(s),
+        (Value::String(s), DataType::String) => text_literal(s),
         (Value::String(s), DataType::DateTime) => {
             let (y, m, d) = date_parts(s).ok_or_else(|| format!("`{s}` is not a date (YYYY-MM-DD)"))?;
             format!("DATE({y}, {m}, {d})")
@@ -96,7 +75,7 @@ pub(crate) fn literal(v: &Value, t: DataType) -> Result<Option<String>, String> 
                 .as_f64()
                 .filter(|x| x.is_finite())
                 .ok_or("a value is not a finite number")?;
-            dax_number(x)
+            number_literal(x)
         }
         (Value::Bool(b), DataType::Boolean) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
         (v, t) => {
@@ -133,9 +112,9 @@ fn query_literal(v: &Value, t: DataType) -> Option<String> {
             let (y, m, d) = date_parts(s)?;
             format!("datetime'{y:04}-{m:02}-{d:02}T00:00:00'")
         }
-        (Value::Number(n), DataType::Int64) => format!("{}L", dax_number(n.as_f64()?)),
-        (Value::Number(n), DataType::Double) => format!("{}D", dax_number(n.as_f64()?)),
-        (Value::Number(n), DataType::Decimal) => format!("{}M", dax_number(n.as_f64()?)),
+        (Value::Number(n), DataType::Int64) => format!("{}L", number_literal(n.as_f64()?)),
+        (Value::Number(n), DataType::Double) => format!("{}D", number_literal(n.as_f64()?)),
+        (Value::Number(n), DataType::Decimal) => format!("{}M", number_literal(n.as_f64()?)),
         (Value::Bool(b), DataType::Boolean) => b.to_string(),
         _ => return None,
     })
@@ -333,17 +312,17 @@ fn list_expression(
         if !lits.is_empty() {
             cond.push(format!("{c} IN {{{}}}", lits.join(", ")));
         }
-        branches.push((cond.join(" || "), dax_string(&g.name)));
+        branches.push((cond.join(" || "), text_literal(&g.name)));
     }
     let mut lines = vec!["TRUE".to_string()];
     if !blank_grouped {
-        lines.push(format!("ISBLANK({c}), {}", dax_string(BLANK_GROUP)));
+        lines.push(format!("ISBLANK({c}), {}", text_literal(BLANK_GROUP)));
     }
     for (cond, name) in branches {
         lines.push(format!("{cond}, {name}"));
     }
     lines.push(if other {
-        dax_string(OTHER_GROUP)
+        text_literal(OTHER_GROUP)
     } else if dt == DataType::String {
         c.to_string()
     } else {
@@ -438,14 +417,12 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
     let column = str_param(p, "column")?;
     let (table, column, dt) = {
         let m = crate::commands::model(s)?;
-        let t = m
-            .table(table)
-            .ok_or_else(|| format!("no table named `{table}`"))?;
+        let t = m.table(table).ok_or_else(|| crate::not_found::table(m, table))?;
         let c = t
             .columns
             .iter()
             .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
-            .ok_or_else(|| format!("table `{}` has no column `{column}`", t.name))?;
+            .ok_or_else(|| crate::not_found::column(t, column))?;
         (t.name.clone(), c.name.clone(), c.data_type)
     };
     let bins_fit = is_number(dt) || dt == DataType::DateTime;
@@ -470,7 +447,7 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     check_name("column", &name)?;
     let replace = opt_bool(p, "replace")?.unwrap_or(false);
-    let c = qualified(&table, &column);
+    let c = column_ref(&table, &column);
     let mut result = Map::new();
     let design: Option<String>;
     let mut format: Option<&str> = None;
@@ -547,7 +524,11 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
             result.insert("bin_count".into(), json_number(count));
             design = Some(bin_design_state(&table, &column, &BinBy::Count(count)));
             format = Some("General Date");
-            (date_count_bins(&c, &dax_number(count)), DataType::DateTime, None)
+            (
+                date_count_bins(&c, &number_literal(count)),
+                DataType::DateTime,
+                None,
+            )
         } else if unit != "number" {
             let n = size.unwrap_or(1.0);
             if n < 1.0 || n.fract() != 0.0 || n > 10_000.0 {
@@ -573,7 +554,7 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
             } else {
                 DataType::Double
             };
-            let n = dax_number(size);
+            let n = number_literal(size);
             result.insert("unit".into(), json!(unit));
             result.insert("bin_size".into(), json_number(size));
             design = Some(bin_design_state(&table, &column, &BinBy::Size { size, unit }));
@@ -591,7 +572,7 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
             result.insert("bin_count".into(), json_number(count));
             design = Some(bin_design_state(&table, &column, &BinBy::Count(count)));
             // Desktop writes no binningMetadata for a number of bins
-            (count_bins(&c, &dax_number(count)), DataType::Double, None)
+            (count_bins(&c, &number_literal(count)), DataType::Double, None)
         }
     };
     let ext = metadata(&table, &column, binning);
@@ -604,7 +585,7 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
             .position(|x| !x.is_row_number() && x.name.eq_ignore_ascii_case(&name));
         let mut edit = Edit::new(json!({}));
         edit.check(
-            format!("calculated column {}", qualified(&t.name, &name)),
+            format!("calculated column {}", column_ref(&t.name, &name)),
             &expression,
             Some(&t.name),
         );
@@ -827,7 +808,7 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
     let points = crate::interact::given_points(s, p)?;
     let fields = crate::interact::point_fields(s, p)?;
     let (page_name, visual_name) = {
-        let r = s.report.as_ref().ok_or("no report is open")?;
+        let r = crate::report::report_ref(s)?;
         let (page, v) = crate::interact::find_visual(r, p)?;
         if let Some(t) = v
             .visual_type
@@ -856,12 +837,12 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
         let m = crate::commands::model(s)?;
         let t = m
             .table(&table)
-            .ok_or_else(|| format!("no table named `{table}`"))?;
+            .ok_or_else(|| crate::not_found::table(m, &table))?;
         let c = t
             .columns
             .iter()
             .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(&column))
-            .ok_or_else(|| format!("table `{table}` has no column `{column}`"))?;
+            .ok_or_else(|| crate::not_found::column(t, &column))?;
         if c.data_type == DataType::Boolean {
             return Err(format!(
                 "'{table}'[{}] holds true and false: Group data makes no group of it (Power BI Desktop offers none)",
@@ -973,7 +954,7 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
 
 /// Shows group column `group` in the visual Group data ran on, as Power BI Desktop's `GroupRef`
 /// field (`{"GroupRef": {…, "Property": group, "GroupedColumns": [<the column>]}}`). A visual
-/// whose `Category` shows `'table'[column]` and whose legend (`Series`) is empty keeps the column
+/// whose `Category` shows `'table'[column]`, by itself or as a level of a hierarchy, and whose legend (`Series`) is empty keeps the column
 /// and takes the group as its legend, as Power BI Desktop 2.161.851.0 does (docs/formats/groups.md
 /// "Group data"). Otherwise (a chart without a legend role; BIcraft's own choice, Desktop not
 /// observed) the group takes the column's place in each role that shows it; a role that already
@@ -988,11 +969,17 @@ fn show_group(
     group: &str,
 ) -> Result<Vec<Value>, String> {
     use bicraft_report::FieldRef;
+    let model = s.model.clone();
     let is_col = |f: &FieldRef, c: &str| match f {
         FieldRef::Column { table: t, column: x } => {
             t.eq_ignore_ascii_case(table) && x.eq_ignore_ascii_case(c)
         }
         FieldRef::Other { raw } => bicraft_report::query::group_ref(raw)
+            .or_else(|| {
+                let (t, h, l) = bicraft_report::query::hierarchy_level(raw)?;
+                let c = crate::hierarchy::level_column(model.as_ref()?, &t, &h, &l)?;
+                Some((t, c))
+            })
             .is_some_and(|(t, x)| t.eq_ignore_ascii_case(table) && x.eq_ignore_ascii_case(c)),
         _ => false,
     };
@@ -1175,6 +1162,10 @@ pub(crate) fn column_definition(c: &Column) -> Option<Value> {
 fn literal_value(e: &Expr) -> Option<Value> {
     match e {
         Expr::Str { value, .. } => Some(json!(value)),
+        Expr::Date { serial, .. } if serial.fract() == 0.0 => {
+            let (y, m, d) = bicraft_locale::calendar::civil_from_serial(*serial as i64);
+            Some(json!(format!("{y:04}-{m:02}-{d:02}")))
+        }
         Expr::Number { text, .. } => text.parse::<f64>().ok().map(json_number),
         Expr::Bool { value, .. } => Some(json!(value)),
         Expr::Unary { op, operand, .. } if op == "-" => match literal_value(operand)? {
@@ -1256,4 +1247,22 @@ fn read_switch(expression: &str) -> Option<(Vec<Value>, bool)> {
         groups.push(json!({"name": label, "values": values}));
     }
     Some((groups, other))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dates of a list group read back written either way; one with a time is no value of the list.
+    #[test]
+    fn a_grouped_date_reads_back_from_its_literal() {
+        let of = |date: &str| read_switch(&format!("SWITCH(TRUE, T[d] IN {{{date}}}, \"First\", \"x\")"));
+        let want = json!([{"name": "First", "values": ["2024-02-03"]}]);
+        assert_eq!(
+            of("DATE(2024, 2, 3)"),
+            want.as_array().map(|g| (g.clone(), false))
+        );
+        assert_eq!(of("dt\"2024-2-03\""), of("DATE(2024, 2, 3)"));
+        assert_eq!(of("dt\"2024-02-03T10:00:00\""), None);
+    }
 }

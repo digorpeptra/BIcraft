@@ -6,21 +6,24 @@
 //! In a row of `Sales` the measure sees that row alone: the context transition filters every
 //! column of the expanded table to the row's values, and so replaces every filter there was on
 //! them. An aggregation of a column of `Sales` is then the row's own value, or as many times that
-//! value as the table holds rows equal to it ([`Engine::equal_rows`]). The reference compares the
-//! row with every other one, for each row: no fact of a million rows is answered so.
+//! value as the table holds rows equal to it ([`Engine::equal_rows`]), and an iterator over `Sales`
+//! its body in that row. The reference compares the row with every other one, for each row: no fact
+//! of a million rows is answered so.
 //!
-//! [`Engine::over_row`] writes the condition with each aggregation as that value. It gives up on
-//! anything whose value is not the row's (another table's column, a filter argument of
-//! `CALCULATE`, a variable in the measure), and the general path runs.
+//! [`Engine::over_row`] writes the condition with each aggregation as that value, through variables,
+//! operators and pure functions. A part whose `CALCULATE` leaves only some of the row's filters is
+//! its value by key ([`Engine::by_key`]). It gives up on anything else, and the general path runs.
 
 use std::sync::Arc;
 
 use bicraft_dax::Span;
-use bicraft_dax::ast::Expr;
+use bicraft_dax::ast::{Binding, Expr};
 use bicraft_vertipaq::CellValue;
 
-use super::storage::pure_function;
-use super::{Agg, ColId, Engine, Env, Fail, TabId};
+use super::once::inside;
+use super::storage::keyed::{Seen, own_function};
+use super::storage::{pure_function, word_argument};
+use super::{Agg, Bind, ColId, Engine, Env, Fail, MAX_EXPR_DEPTH, Scope, Tab, TabId};
 
 /// Rows hashed by a task.
 const CHUNK: usize = 1 << 16;
@@ -44,29 +47,72 @@ pub(super) struct EqualRows {
 }
 
 /// Where a part of the condition is.
-#[derive(Clone, Copy, PartialEq)]
-enum At {
-    /// In the row.
-    Row,
-    /// In `CALCULATE(…)`: an aggregation is the row's.
-    Calculate,
-    /// In a measure's expression, which sees no variable of the condition either.
-    Measure,
+#[derive(Clone, Copy)]
+struct At<'c> {
+    /// A column is the row's: in the row itself, or in an iterator over the rows equal to it.
+    row: bool,
+    /// The filter context the row made; `None`: that of `FILTER`, in the row itself.
+    seen: Option<&'c Seen>,
+    /// In a measure's expression, which sees no variable of the condition.
+    measure: bool,
 }
 
+/// Most measures written over a row in one condition: a program holds fewer operations.
+const MAX_WRITTEN: usize = 256;
+
 impl Engine<'_, '_> {
+    /// Whether the row turns into filters in the condition `e`: it holds a measure or `CALCULATE`.
+    pub(super) fn turns_row(&mut self, e: &Expr, depth: usize) -> bool {
+        let d = depth.saturating_add(1);
+        depth > MAX_EXPR_DEPTH
+            || match e {
+                Expr::Column { table, name, .. } => self.measure_def(table.as_deref(), name).is_some(),
+                Expr::Call { name, .. } if name.eq_ignore_ascii_case("CALCULATE") => true,
+                _ => inside(e).into_iter().any(|x| self.turns_row(x, d)),
+            }
+    }
+
     /// The condition `e` over the rows of `t` with its measures as expressions over the row, for
-    /// a row that `times` rows are equal to; `None`: it holds one that is not. `found`: it holds
-    /// a measure.
+    /// a row that `times` rows are equal to; `None`: it holds one that is not. `s`: the filter
+    /// context around the row, turned into filters with it. `equal`: `times` counts.
     pub(super) fn over_row(
         &mut self,
         e: &Expr,
         t: TabId,
-        env: &Env,
+        s: &Scope,
         times: u32,
-        found: &mut bool,
+        equal: &mut bool,
     ) -> Result<Option<Expr>, Fail> {
-        self.over_row_at(e, t, env, times, At::Row, found, 0)
+        let at = At {
+            row: true,
+            seen: None,
+            measure: false,
+        };
+        self.facts.written = 0;
+        self.over_row_at(e, t, s, at, times, equal, 0)
+    }
+
+    /// `e`, whose value no row context decides, in the context `seen` of a row of `t`.
+    #[allow(clippy::too_many_arguments)]
+    fn in_context(
+        &mut self,
+        e: &Expr,
+        t: TabId,
+        s: &Scope,
+        (seen, measure): (&Seen, bool),
+        times: u32,
+        equal: &mut bool,
+        depth: usize,
+    ) -> Result<Option<Expr>, Fail> {
+        if !seen.alone {
+            return self.by_key(e, t, s, seen);
+        }
+        let at = At {
+            row: false,
+            seen: Some(seen),
+            measure,
+        };
+        self.over_row_at(e, t, s, at, times, equal, depth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -74,10 +120,10 @@ impl Engine<'_, '_> {
         &mut self,
         e: &Expr,
         t: TabId,
-        env: &Env,
+        s: &Scope,
+        at: At<'_>,
         times: u32,
-        at: At,
-        found: &mut bool,
+        equal: &mut bool,
         depth: usize,
     ) -> Result<Option<Expr>, Fail> {
         if depth > 32 {
@@ -85,25 +131,43 @@ impl Engine<'_, '_> {
         }
         let d = depth.saturating_add(1);
         Ok(match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => Some(e.clone()),
-            Expr::Name { .. } => (at != At::Measure).then(|| e.clone()),
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => Some(e.clone()),
+            Expr::Name { name, .. } => {
+                let lower = name.to_lowercase();
+                (!at.measure || s.env.iter().any(|(n, _)| *n == lower)).then(|| e.clone())
+            }
             Expr::Column {
                 table,
                 name,
                 variation: None,
                 ..
             } => match self.measure_def(table.as_deref(), name) {
-                None => (at == At::Row).then(|| e.clone()),
+                None => at.row.then(|| e.clone()),
                 Some(def) => {
-                    *found = true;
                     let Some(body) = def.expr.as_ref() else {
                         return Ok(None);
                     };
-                    self.over_row_at(body, t, &Env::new(), times, At::Measure, found, d)?
+                    // (one is written each time it is read: measures that read others twice, a few
+                    // levels down, would be millions)
+                    self.facts.written = self.facts.written.saturating_add(1);
+                    if self.facts.written > MAX_WRITTEN {
+                        return Ok(None);
+                    }
+                    let env = Env::new();
+                    let own = Scope { env: &env, ..*s };
+                    let made;
+                    let seen = match at.seen {
+                        Some(seen) if !at.row => seen,
+                        around => {
+                            made = self.seen_by_row(t, around.map_or(s.fc, |a| &a.fc))?;
+                            &made
+                        }
+                    };
+                    self.in_context(body, t, &own, (seen, true), times, equal, d)?
                 }
             },
             Expr::Unary { op, operand, span } => {
-                self.over_row_at(operand, t, env, times, at, found, d)?
+                self.over_row_at(operand, t, s, at, times, equal, d)?
                     .map(|x| Expr::Unary {
                         op: op.clone(),
                         operand: Box::new(x),
@@ -111,8 +175,8 @@ impl Engine<'_, '_> {
                     })
             }
             Expr::Binary { op, lhs, rhs, span } if !op.eq_ignore_ascii_case("IN") => {
-                let a = self.over_row_at(lhs, t, env, times, at, found, d)?;
-                let b = self.over_row_at(rhs, t, env, times, at, found, d)?;
+                let a = self.over_row_at(lhs, t, s, at, times, equal, d)?;
+                let b = self.over_row_at(rhs, t, s, at, times, equal, d)?;
                 a.zip(b).map(|(a, b)| Expr::Binary {
                     op: op.clone(),
                     lhs: Box::new(a),
@@ -120,10 +184,10 @@ impl Engine<'_, '_> {
                     span: *span,
                 })
             }
-            Expr::Chain { operands, ops, span } => {
+            Expr::Chain { operands, ops, span } if !ops.contains(&"IN") => {
                 let mut over = Vec::with_capacity(operands.len());
                 for x in operands {
-                    match self.over_row_at(x, t, env, times, at, found, d)? {
+                    match self.over_row_at(x, t, s, at, times, equal, d)? {
                         Some(x) => over.push(x),
                         None => return Ok(None),
                     }
@@ -134,6 +198,31 @@ impl Engine<'_, '_> {
                     span: *span,
                 })
             }
+            Expr::Var { bindings, body, span } => {
+                let mut env = s.env.clone();
+                let mut over = Vec::with_capacity(bindings.len());
+                for b in bindings {
+                    let inner = Scope { env: &env, ..*s };
+                    // (a table is the general path's)
+                    if self.is_table_expr(&b.value, &env) {
+                        return Ok((at.row && at.seen.is_none()).then(|| e.clone()));
+                    }
+                    let Some(value) = self.over_row_at(&b.value, t, &inner, at, times, equal, d)? else {
+                        return Ok(None);
+                    };
+                    // (another value in each row: bound to a table, no expression takes it for one
+                    // of the filter context)
+                    env.push((b.name.to_lowercase(), Bind::T(Tab::rows_of(t, Vec::new()))));
+                    over.push(Binding { value, ..b.clone() });
+                }
+                let inner = Scope { env: &env, ..*s };
+                self.over_row_at(body, t, &inner, at, times, equal, d)?
+                    .map(|body| Expr::Var {
+                        bindings: over,
+                        body: Box::new(body),
+                        span: *span,
+                    })
+            }
             Expr::Call {
                 name,
                 name_span,
@@ -142,27 +231,55 @@ impl Engine<'_, '_> {
             } => {
                 let up = name.to_ascii_uppercase();
                 if up == "CALCULATE" {
-                    *found = true;
-                    let [Some(of)] = args.as_slice() else {
+                    let Some(Some(of)) = args.first() else {
                         return Ok(None);
                     };
-                    let at = if at == At::Row { At::Calculate } else { at };
-                    return self.over_row_at(of, t, env, times, at, found, d);
+                    let made;
+                    let mut seen = match at.seen {
+                        Some(seen) if !at.row => seen,
+                        around => {
+                            made = self.seen_by_row(t, around.map_or(s.fc, |a| &a.fc))?;
+                            &made
+                        }
+                    };
+                    let changed;
+                    if args.len() > 1 {
+                        changed = match self.seen_in(seen, t, args, s)? {
+                            Some(c) => c,
+                            None => return Ok(None),
+                        };
+                        seen = &changed;
+                    }
+                    return self.in_context(of, t, s, (seen, at.measure), times, equal, d);
                 }
-                if at != At::Row
-                    && let Some((agg, c)) = self.direct_agg(e, env, 0)
-                {
-                    return self.of_row(agg, c, t, times);
+                if let Some(seen) = at.seen {
+                    if seen.alone
+                        && let Some((agg, c)) = self.direct_agg(e, s.env, 0)
+                        && self.col_table(c)? == t
+                    {
+                        *equal = true;
+                        return self.of_row(agg, c, t, times);
+                    }
+                    if seen.alone
+                        && let Some(over) =
+                            self.over_equal_rows(&up, args, t, s, (seen, at.measure), times, equal, d)?
+                    {
+                        return Ok(Some(over));
+                    }
+                    if !pure_function(&up, args.len()) && !(at.row && up == "RELATED") {
+                        return self.by_key(e, t, s, seen);
+                    }
                 }
                 if !pure_function(&up, args.len()) {
                     // (an aggregation in the row itself reads the filter context of `FILTER`)
-                    return Ok((at == At::Row).then(|| e.clone()));
+                    return Ok(at.row.then(|| e.clone()));
                 }
                 let mut out = Vec::with_capacity(args.len());
-                for a in args {
+                for (i, a) in args.iter().enumerate() {
                     out.push(match a {
+                        a if word_argument(&up, i) => a.clone(),
                         None => None,
-                        Some(a) => match self.over_row_at(a, t, env, times, at, found, d)? {
+                        Some(a) => match self.over_row_at(a, t, s, at, times, equal, d)? {
                             Some(x) => Some(x),
                             None => return Ok(None),
                         },
@@ -175,7 +292,74 @@ impl Engine<'_, '_> {
                     span: *span,
                 })
             }
-            _ => (at == At::Row).then(|| e.clone()),
+            _ => (at.row && at.seen.is_none()).then(|| e.clone()),
+        })
+    }
+
+    /// `SUMX`, `AVERAGEX`… or `COUNTROWS(FILTER(…))` (`f`) over `t`, of which the context `seen`
+    /// shows the row and those equal to it: its body in the row, as many times; `None`: another table
+    /// or function.
+    #[allow(clippy::too_many_arguments)]
+    fn over_equal_rows(
+        &mut self,
+        f: &str,
+        args: &[Option<Expr>],
+        t: TabId,
+        s: &Scope,
+        (seen, measure): (&Seen, bool),
+        times: u32,
+        equal: &mut bool,
+        depth: usize,
+    ) -> Result<Option<Expr>, Fail> {
+        let (mut src, body) = match (f, args) {
+            ("SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX", [Some(src), Some(body)]) => {
+                (src, Some(body))
+            }
+            ("COUNTROWS", [Some(src)]) => (src, None),
+            _ => return Ok(None),
+        };
+        let mut keep = None;
+        if let Expr::Call { name, args, .. } = src
+            && name.eq_ignore_ascii_case("FILTER")
+            && let [Some(of), Some(test)] = args.as_slice()
+        {
+            (src, keep) = (of, Some(test));
+        }
+        let Expr::Name { name, .. } = src else {
+            return Ok(None);
+        };
+        if self.table_id(name) != Some(t) || s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Ok(None);
+        }
+        let at = At {
+            row: true,
+            seen: Some(seen),
+            measure,
+        };
+        *equal = true;
+        let span = Span::default();
+        let call = |name: String, args: Vec<Expr>| Expr::Call {
+            name,
+            name_span: span,
+            args: args.into_iter().map(Some).collect(),
+            span,
+        };
+        let number = Expr::Number {
+            text: times.to_string(),
+            span,
+        };
+        let value = match body {
+            None => number,
+            Some(body) => match self.over_row_at(body, t, s, at, times, equal, depth)? {
+                Some(x) => call(own_function(f), vec![x, number]),
+                None => return Ok(None),
+            },
+        };
+        Ok(match keep {
+            None => Some(value),
+            Some(test) => self
+                .over_row_at(test, t, s, at, times, equal, depth)?
+                .map(|test| call("IF".into(), vec![test, value])),
         })
     }
 
@@ -189,7 +373,7 @@ impl Engine<'_, '_> {
         let (any_cur, all_cur, all_int) = d.kinds();
         let most = u64::from(times);
         // sums of the values are exact: whole numbers, Currency, or one double
-        let summed = d.values.iter().all(|v| match v {
+        let summed = d.values.cells().all(|v| match v.as_ref() {
             CellValue::Null => true,
             CellValue::Int(n) | CellValue::Decimal(n) => n.unsigned_abs().saturating_mul(most) < EXACT,
             CellValue::Real(x) => times == 1 && x.is_finite() && !(*x == 0.0 && x.is_sign_negative()),
@@ -197,8 +381,8 @@ impl Engine<'_, '_> {
         }) && (all_int || all_cur || !any_cur);
         let compared = d
             .values
-            .iter()
-            .all(|v| !matches!(v, CellValue::Text(_) | CellValue::Bool(_)));
+            .cells()
+            .all(|v| !matches!(v.as_ref(), CellValue::Text(_) | CellValue::Bool(_)));
         let span = Span::default();
         let column = Expr::Column {
             table: self.tabs.get(t).map(|i| i.name.clone()),

@@ -86,6 +86,97 @@ fn dates_blanks_and_currency() {
     assert_eq!(r["columns"][2]["type"], "decimal");
 }
 
+/// A Currency and a decimal number make a decimal number, also when that number has no fraction or is
+/// blank (docs/formats/dax-functions.md, "Currency arithmetic"): the division after it keeps its
+/// digits, where a Currency's result has four decimals.
+#[test]
+fn a_decimal_number_without_a_fraction_is_not_whole_beside_a_currency() {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Shop"})).unwrap();
+    s.execute(
+        "table.add",
+        &json!({"name": "T", "partition": {"source_type": "calculated", "expression":
+            "DATATABLE(\"K\", INTEGER, \"Sold\", DOUBLE, \"Units\", INTEGER, \"Cost\", CURRENCY, \
+             {{1, 100, 3, 40}, {2, 50, 4, 21.5}, {3, BLANK(), 7, 10}})"}}),
+    )
+    .unwrap();
+    let mut value = |e: &str| {
+        let v = eval(&mut s, &format!("EVALUATE ROW(\"x\", {e})"));
+        v["results"][0]["rows"][0]["[x]"].as_f64().unwrap()
+    };
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} for {b}");
+    // 150 - 71.5 over 150
+    let rate = 78.5 / 150.0;
+    close(value("DIVIDE(SUM(T[Sold]) - SUM(T[Cost]), SUM(T[Sold]))"), rate);
+    close(
+        value("VAR a = SUM(T[Sold]) VAR b = SUM(T[Cost]) VAR c = a - b RETURN DIVIDE(c, a)"),
+        rate,
+    );
+    close(value("DIVIDE(SUMX(T, T[Sold] - T[Cost]), SUM(T[Sold]))"), rate);
+    close(
+        value("DIVIDE(SUMX(T, VAR a = T[Sold] RETURN a - T[Cost]), SUM(T[Sold]))"),
+        rate,
+    );
+    close(value("DIVIDE(SUM(T[Cost]) + 2.0, 7)"), 73.5 / 7.0);
+    // nothing sold: a blank decimal number
+    close(
+        value("CALCULATE(DIVIDE(SUM(T[Sold]) - SUM(T[Cost]), 7), T[K] = 3)"),
+        -10.0 / 7.0,
+    );
+    // one of the results is a decimal number, a whole or a blank one beside it
+    let kept = "- SUM(T[Cost]), SUM(T[Sold]))";
+    close(
+        value(&format!("DIVIDE(IF(SUM(T[Sold]) > 0, SUM(T[Sold]), 0) {kept}")),
+        rate,
+    );
+    close(
+        value(&format!("DIVIDE(IF(SUM(T[Sold]) > 0, SUM(T[Sold])) {kept}")),
+        rate,
+    );
+    close(
+        value(&format!("DIVIDE(SWITCH(1, 1, SUM(T[Sold]), 2, BLANK()) {kept}")),
+        rate,
+    );
+    close(value(&format!("DIVIDE(COALESCE(SUM(T[Sold]), 0) {kept}")), rate);
+    close(
+        value("CALCULATE(DIVIDE(COALESCE(SUM(T[Sold]), 0) - SUM(T[Cost]), 7), T[K] = 3)"),
+        -10.0 / 7.0,
+    );
+    // whole numbers leave a Currency, and so does a Currency's blank beside one
+    close(value("DIVIDE(SUM(T[Cost]) - SUM(T[Units]), 7)"), 8.2143);
+    close(
+        value("DIVIDE(SUM(T[Cost]) + CALCULATE(SUM(T[Cost]), T[K] = 9), 7)"),
+        10.2143,
+    );
+    close(
+        value("DIVIDE(SUM(T[Cost]) + DIVIDE(CALCULATE(SUM(T[Cost]), T[K] = 9), 2), 7)"),
+        10.2143,
+    );
+}
+
+/// `DATEDIFF` between times a whole number of minutes apart: a date with a time is a double, whose
+/// error at today's dates is larger than a billionth of a minute.
+#[test]
+fn minutes_between_exact_times_are_whole() {
+    let mut s = literal_session();
+    let v = eval(
+        &mut s,
+        "EVALUATE ROW(\"wrong\", COUNTROWS(FILTER(CROSSJOIN(SELECTCOLUMNS(GENERATESERIES(0, 1439), \"m\", [Value]), \
+             SELECTCOLUMNS({5, 20, 60, 1500}, \"d\", [Value])), \
+             VAR a = DATE(2024, 3, 9) + [m] / 1440 VAR b = DATE(2024, 3, 9) + ([m] + [d]) / 1440 \
+             RETURN DATEDIFF(a, b, MINUTE) <> [d] || DATEDIFF(DATE(2024, 3, 9), b, HOUR) <> INT(([m] + [d]) / 60))))",
+    );
+    assert_eq!(v["results"][0]["rows"][0]["[wrong]"], Value::Null);
+    // the boundaries crossed (https://learn.microsoft.com/dax/datediff-function-dax): from 0.6 s to
+    // 1.4 s one second begins, from 1.4 s to 1.6 s none does
+    let v = eval(
+        &mut s,
+        "EVALUATE VAR d = DATE(2024, 3, 9) RETURN ROW(\"one\", DATEDIFF(d + 0.6 / 86400, d + 1.4 / 86400, SECOND), \
+                      \"none\", DATEDIFF(d + 1.4 / 86400, d + 1.6 / 86400, SECOND))",
+    );
+    assert_eq!(v["results"][0]["rows"][0], json!({"[one]": 1, "[none]": 0}));
+}
+
 #[test]
 fn order_by_start_at_and_several_evaluates() {
     let mut s = literal_session();
@@ -217,8 +308,8 @@ fn max_rows_truncates() {
 fn errors_name_the_problem() {
     let mut s = literal_session();
     // an engine function bicraft does not evaluate: named, no number
-    let e = err(&mut s, "EVALUATE ROW(\"x\", RAND())");
-    assert!(e.contains("RAND"), "{e}");
+    let e = err(&mut s, "EVALUATE ROW(\"x\", USEROBJECTID())");
+    assert!(e.contains("USEROBJECTID"), "{e}");
     // invalid queries are refused with their diagnostics
     let e = err(&mut s, "EVALUATE ROW(\"x\", [Nope])");
     assert!(e.starts_with("the query is not valid"), "{e}");
@@ -259,7 +350,7 @@ fn stored_data_of_a_pbix_and_a_pbip_cache() {
     assert_eq!(v["results"][0]["rows"][0]["[n]"], 600);
     let total = v["results"][0]["rows"][0]["[t]"].clone();
 
-    // the same data from a PBIP's .pbi/cache.abf; refused with allow_cache_abf: false
+    // the same data from a PBIP's .pbi/cache.abf; not read with allow_cache_abf: false
     let pbip = dir.path().join("proj").join("Q.pbip");
     s.execute("file.save_as", &json!({"path": pbip})).unwrap();
     let mut p = Session::new();
@@ -267,8 +358,24 @@ fn stored_data_of_a_pbix_and_a_pbip_cache() {
     let v = eval(&mut p, q);
     assert_eq!(v["data_source"], "cache.abf");
     assert_eq!(v["results"][0]["rows"][0]["[t]"], total);
-    let e = p
+    let v = p
         .execute("dax.evaluate", &json!({"query": q, "allow_cache_abf": false}))
+        .unwrap();
+    assert_eq!(v["data_source"], "partitions");
+    // (its calculated tables are computed from their expressions)
+    assert_eq!(v["results"][0]["rows"][0]["[t]"].as_f64(), total.as_f64());
+    // a table nothing else gives is refused, and says why
+    p.execute(
+        "table.add",
+        &json!({"name": "Remote", "partition": {"source_type": "m",
+            "expression": "Sql.Database(\"server.example\", \"db\"){[Item=\"t\"]}[Data]"}}),
+    )
+    .unwrap();
+    let e = p
+        .execute(
+            "dax.evaluate",
+            &json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(Remote))", "allow_cache_abf": false}),
+        )
         .unwrap_err();
     assert!(e.contains("cache.abf"), "{e}");
 }
@@ -360,10 +467,6 @@ fn coverage_oracle_matches_the_engine() {
         (
             "fn-blank-plus",
             "bicraft has one number type for integers and doubles",
-        ),
-        (
-            "fn-iserror",
-            "ISERROR of an infinite division is TRUE in the engine",
         ),
         (
             "fn-averagex-blank",
@@ -669,7 +772,7 @@ fn visual_shape_queries_match_the_engine() {
     let mut wrong = Vec::new();
     for model in ["shop", "trend", "resets"] {
         let mut s = Session::new();
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/visual_calculations");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/tests/visual_calculations");
         s.execute("file.open", &json!({"path": format!("{path}/{model}.bim")}))
             .unwrap();
         for q in doc["queries"].as_array().unwrap() {
@@ -819,17 +922,24 @@ fn a_visual_shape_that_is_not_settled_is_refused() {
             &format!("AXIS ROWS GROUP [Year] TOTAL [Amount] ORDER BY [Year] {columns}"),
             "not true or false",
         ),
-        // a date's text form is the evaluator's, not a number's
-        (
-            &format!(
-                "AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] {columns} COLUMN T[x] = \"on \" & [Day]"
-            ),
-            "date joined to a text",
-        ),
     ] {
         let e = err(&mut s, &format!("{YEARS} WITH VISUAL SHAPE {clause} EVALUATE T"));
         assert!(e.contains(reason), "{clause}: {e}");
     }
+}
+
+/// A date is one in a calculation of a shaped table: its text is a date's (it was refused, G544).
+#[test]
+fn a_visual_shapes_calculation_reads_dates() {
+    let mut s = literal_session();
+    let q = format!(
+        "{YEARS} WITH VISUAL SHAPE AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] AXIS COLUMNS GROUP [Product] \
+         TOTAL [PT] ORDER BY [Product] COLUMN T[x] = \"on \" & [Day] COLUMN T[y] = [Day] + 1 \
+         EVALUATE FILTER(T, T[Year] = 2000 && T[Product] = \"Apple\")"
+    );
+    let r = &eval(&mut s, &q)["results"][0]["rows"][0].clone();
+    assert_eq!(r["T[x]"], "on 1/1/2000");
+    assert_eq!(r["T[y]"], "2000-01-02T00:00:00");
 }
 
 /// The clause alone adds nothing to the table but what `DENSIFY` asks for, a left outer join of the
@@ -1592,6 +1702,10 @@ fn a_file_without_loaded_data_advises_a_refresh() {
     run(&mut x, "file.open", json!({"path": path("Shop.pbix")}));
     let v = eval(&mut x, "EVALUATE Sales");
     assert!(v["warnings"].to_string().contains("bicraft-cli refresh"), "{v}");
+    let text = x
+        .execute_text("dax.evaluate", &json!({"query": "EVALUATE Sales"}))
+        .unwrap();
+    assert!(text.contains("bicraft-cli refresh"), "{text}");
     let v = eval(&mut x, "EVALUATE {1}");
     assert!(v.get("warnings").is_none(), "{v}");
 }

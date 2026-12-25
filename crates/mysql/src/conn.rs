@@ -255,6 +255,15 @@ impl Drop for Conn {
     }
 }
 
+/// How an answer's values are read.
+#[derive(Debug, Clone, Copy)]
+pub struct Reading<'a> {
+    pub options: ReadOptions,
+    /// The columns that are `TINYINT(1)` in their table: a `UNION ALL` gives them the width 4, in
+    /// MySQL 8.4 and MariaDB 10.11 alike (observed on 2026-12-23), so its answer does not say it.
+    pub logical: &'a [String],
+}
+
 impl Conn {
     fn send(&mut self, payload: &[u8]) -> Result<(), ConnectError> {
         self.idle = false;
@@ -331,7 +340,7 @@ impl Conn {
         sql: &str,
         params: &[Param],
         max_rows: usize,
-        o: ReadOptions,
+        o: Reading<'_>,
     ) -> Result<ResultSet, ConnectError> {
         let mut rows = Vec::new();
         let columns = self.query_each(sql, params, max_rows, o, &mut |_, row| {
@@ -383,7 +392,7 @@ impl Conn {
         sql: &str,
         params: &[Param],
         max_rows: usize,
-        o: ReadOptions,
+        o: Reading<'_>,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.query_rows(sql, params, max_rows, o, Rows::Each(sink))
@@ -396,7 +405,7 @@ impl Conn {
         sql: &str,
         params: &[Param],
         max_rows: usize,
-        o: ReadOptions,
+        o: Reading<'_>,
         out: &mut ColumnChunks<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.query_rows(sql, params, max_rows, o, Rows::Columns(out))
@@ -407,7 +416,7 @@ impl Conn {
         sql: &str,
         params: &[Param],
         max_rows: usize,
-        o: ReadOptions,
+        o: Reading<'_>,
         mut rows: Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.begin();
@@ -490,7 +499,7 @@ impl Conn {
     fn answer(
         &mut self,
         max_rows: usize,
-        o: ReadOptions,
+        o: Reading<'_>,
         binary: bool,
         rows: &mut Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
@@ -563,13 +572,17 @@ impl Conn {
         count: usize,
         max_rows: usize,
         keep: bool,
-        o: ReadOptions,
+        o: Reading<'_>,
         binary: bool,
         rows: &mut Rows<'_, '_>,
     ) -> Result<(Result<Vec<RemoteColumn>, ConnectError>, u16), ConnectError> {
         let mut columns = Vec::with_capacity(count);
         for _ in 0..count {
-            columns.push(proto::parse_column(&self.read()?)?);
+            let mut c = proto::parse_column(&self.read()?)?;
+            if c.ty == types::field::TINY && o.logical.contains(&c.name) {
+                c.length = 1;
+            }
+            columns.push(c);
         }
         let eof = self.read()?;
         if !proto::is_eof(&eof) {
@@ -585,8 +598,8 @@ impl Conn {
                 ),
             ));
         }
-        let kinds: Vec<Kind> = columns.iter().map(|c| types::kind(c, o)).collect();
-        let set: Vec<RemoteColumn> = columns.iter().map(|c| types::column(c, o)).collect();
+        let kinds: Vec<Kind> = columns.iter().map(|c| types::kind(c, o.options)).collect();
+        let set: Vec<RemoteColumn> = columns.iter().map(|c| types::column(c, o.options)).collect();
         if keep && let Rows::Columns(out) = rows {
             out.begin(&set)?;
         }

@@ -792,3 +792,51 @@ fn a_renamed_hierarchy_level_keeps_its_data_category() {
         doubts(&img)
     );
 }
+
+#[test]
+fn a_filled_map_fills_the_continents_its_locations_name() {
+    let img = placed(
+        "filledMap",
+        "",
+        &[("Place", "Category", "")],
+        json!([
+            ["Afrique"],
+            ["South America"],
+            ["Nairobi"],
+            ["Lima"],
+            ["Atlantis"]
+        ]),
+    );
+    let of = |name: &str| *areas(&img).iter().find(|h| h.tip[0].1 == name).unwrap();
+    let (africa, america) = (of("Afrique"), of("South America"));
+    // the pixel of a place, from the bubbles of two cities
+    let at = locator(
+        (merc_of("Lima"), circle_of(&img, "Lima").unwrap()),
+        (merc_of("Nairobi"), circle_of(&img, "Nairobi").unwrap()),
+    );
+    let on = |h: &hits::Hit, (lon, lat): (f64, f64)| {
+        let (x, y) = at(lon, lat);
+        h.shape.contains(x, y)
+    };
+    let (chad, brazil, guiana, france) = ((18.6, 15.3), (-52.0, -10.0), (-53.0, 4.0), (2.4, 47.1));
+    assert!(on(africa, chad) && !on(africa, brazil));
+    // French Guiana is of South America, though its country is not
+    assert!(on(america, brazil) && on(america, guiana));
+    // the web page gets every ring of it, and draws them as one area
+    let sent = america.to_json().unwrap()["shape"].clone();
+    let rings = sent["rings"].as_array().map_or(0, Vec::len);
+    assert!(sent["poly"].is_array() && rings > 5, "{rings} other rings");
+    let color = |(lon, lat): (f64, f64)| {
+        let (x, y) = at(lon, lat);
+        pixel(&img, x, y)
+    };
+    assert_eq!(color(guiana), color(brazil));
+    assert_eq!(color(chad), color(brazil), "one colour without a legend");
+    assert_ne!(color(france), color(brazil));
+    assert_eq!(doubts(&img), [("Atlantis".to_string(), "not found".to_string())]);
+}
+
+fn merc_of(city: &str) -> (f64, f64) {
+    let c = &crate::towns::towns().cities[crate::towns::cities_named(city)[0]];
+    (c.lon, c.lat)
+}

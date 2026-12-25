@@ -110,6 +110,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-bpa", Class::Layer(4)),
     ("bicraft-render", Class::Layer(4)),
     ("bicraft-engine", Class::Layer(5)),
+    // the integration tests of the engine, a package of their own (docs/ci.md)
+    ("bicraft-engine-tests", Class::Layer(6)),
     ("bicraft-mcp", Class::Layer(6)),
     // the language server over stdio for a project's DAX, M and TMDL files (`bicraft-cli lsp`)
     ("bicraft-lsp", Class::Layer(6)),

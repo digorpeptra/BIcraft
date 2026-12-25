@@ -29,6 +29,7 @@ pub enum Class {
     Keyword,
     /// A word followed by `(`.
     Function,
+    /// `"text"`, and a date `dt"2024-02-29"`.
     String,
     Number,
     /// `'Table'`, or a bare word followed by `[`.
@@ -157,6 +158,11 @@ pub fn lex(text: &str) -> Vec<Tok> {
             }
             b'"' => {
                 i = quoted_end(b, i, b'"');
+                Class::String
+            }
+            // `dt"2024-02-29"`, a date
+            b'd' | b'D' if matches!(next, b't' | b'T') && byte(b, i + 2) == b'"' => {
+                i = quoted_end(b, i + 2, b'"');
                 Class::String
             }
             b'\'' => {
@@ -528,6 +534,25 @@ pub fn bracket(n: &str) -> String {
     format!("[{}]", n.replace(']', "]]"))
 }
 
+/// `'Sales'[Amount]`.
+pub fn column_ref(t: &str, c: &str) -> String {
+    format!("{}{}", quote_table(t), bracket(c))
+}
+
+/// `"text"` (quotes doubled inside).
+pub fn text_literal(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// A number as DAX writes it (no exponent).
+pub fn number_literal(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        format!("{x:.0}")
+    } else {
+        format!("{x}")
+    }
+}
+
 /// Most suggestions listed.
 pub const MAX_SUGGESTIONS: usize = 200;
 
@@ -581,6 +606,14 @@ pub fn suggestions(
             }
             for k in keywords {
                 push(rank(prefix, k), k, format!("{k} "), Kind::Keyword);
+            }
+            if !prefix.is_empty() {
+                push(
+                    rank(prefix, "dt").filter(|r| *r == 0),
+                    "dt",
+                    "dt\"".to_string(),
+                    Kind::Keyword,
+                );
             }
             for (t, cols, measures) in &names.tables {
                 push(rank(prefix, t), t, quote_table(t), Kind::Table);
@@ -738,6 +771,14 @@ mod tests {
         assert!(c.contains(&("1.5e3", Class::Number)));
         assert!(c.contains(&("\"a\"\"b\"", Class::String)));
         assert!(c.contains(&("-- end", Class::Comment)));
+        assert_eq!(
+            classes("dt < DT\"2024-02-29T10:30:00\""),
+            [
+                ("dt", Class::Plain),
+                ("<", Class::Operator),
+                ("DT\"2024-02-29T10:30:00\"", Class::String)
+            ]
+        );
         assert!(c.contains(&("/* c */", Class::Comment)));
         assert!(c.contains(&("Sales", Class::Table)));
         assert!(c.contains(&("[Total]", Class::Column)));
@@ -868,6 +909,7 @@ mod tests {
         assert_eq!(labels(Want::Word("re".into())), ["RETURN "]);
         assert!(labels(Want::Word("sa".into())).contains(&"'Sales'".to_string()));
         assert_eq!(labels(Want::Word("tot".into())), ["[Total]"]);
+        assert_eq!(labels(Want::Word("dt".into())), ["dt\""]);
         assert_eq!(
             labels(Want::Bracket {
                 table: Some("sales".into()),

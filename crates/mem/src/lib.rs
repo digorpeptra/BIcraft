@@ -8,8 +8,12 @@
 //! (the caller's own session, then every registered [`Evictor`]), then is refused: the caller
 //! fails cleanly (a query error naming what needed the memory and the limit), never allocates.
 //!
-//! - **Without a limit** (the default) nothing is counted: a reservation is two words and no
-//!   atomic operation.
+//! - **Without a limit** (the library's default) nothing is counted: a reservation is two words and
+//!   no atomic operation.
+//! - **The machine's limit.** The programs give the process a limit of three quarters of the memory
+//!   it may use ([`follow_system`]), its container's or the machine's, when none was chosen: what
+//!   does not fit is refused instead of the process being killed. [`Pool::chosen`] tells it from a
+//!   limit someone set, under which a session also leaves its backup in a temporary file.
 //! - **Fair shares.** A query's reservations are admitted while its total stays within its share:
 //!   what the limit leaves after the kept data, the background builds and the decompression
 //!   buffers, divided by the queries running at that moment ([`QueryTicket`]). A query alone may
@@ -23,8 +27,9 @@
 //! A foundation crate: no workspace dependency (`cargo xtask layers`); it reads its one variable
 //! with `std::env` (a name introduced after the rename, without a pre-rename fallback).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 /// What a reservation is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,29 +118,45 @@ pub struct Refused {
     /// Bytes reserved in the process when it was refused.
     pub used: usize,
     pub limit: usize,
+    /// The limit is the machine's ([`Pool::set_fallback`]), not one someone set.
+    pub fallback: bool,
     /// For a query over its fair share: the share and the queries sharing the limit.
     pub share: Option<(usize, usize)>,
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let from = if self.fallback {
+            "three quarters of the memory this machine or container has; BICRAFT_MEMORY_LIMIT changes it"
+        } else {
+            "BICRAFT_MEMORY_LIMIT"
+        };
         match self.share {
             Some((share, queries)) => write!(
                 f,
-                "over this query's share of the memory limit ({} of {} with {queries} queries running; \
-                 BICRAFT_MEMORY_LIMIT)",
+                "{SHARE} ({} of {} with {queries} queries running; {from})",
                 size_text(share),
                 size_text(self.limit)
             ),
             None => write!(
                 f,
-                "over the memory limit of {} ({} already reserved; BICRAFT_MEMORY_LIMIT)",
+                "{LIMIT} {} ({} already reserved; {from})",
                 size_text(self.limit),
                 size_text(self.used)
             ),
         }
     }
 }
+
+impl Refused {
+    /// Whether `reason`, a message made of others, says that memory was refused.
+    pub fn is_said_in(reason: &str) -> bool {
+        reason.contains(SHARE) || reason.contains(LIMIT)
+    }
+}
+
+const SHARE: &str = "over this query's share of the memory limit";
+const LIMIT: &str = "over the memory limit of";
 
 /// Counters of a [`Pool`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -161,12 +182,38 @@ const FOLLOW: usize = 0;
 /// Setting of a pool's limit: no limit.
 const NONE: usize = usize::MAX;
 
+/// What `BICRAFT_MEMORY_LIMIT` says.
+#[derive(Clone, Copy)]
+enum EnvLimit {
+    /// Nothing, or nothing readable.
+    Unset,
+    Unlimited,
+    Bytes(usize),
+}
+
+impl EnvLimit {
+    fn read() -> EnvLimit {
+        std::env::var("BICRAFT_MEMORY_LIMIT").map_or(EnvLimit::Unset, |v| EnvLimit::parse(&v))
+    }
+
+    fn parse(text: &str) -> EnvLimit {
+        match parse_bytes(text) {
+            _ if text.trim().is_empty() => EnvLimit::Unset,
+            Ok(Some(b)) => EnvLimit::Bytes(usize::try_from(b).unwrap_or(usize::MAX - 1)),
+            Ok(None) => EnvLimit::Unlimited,
+            Err(_) => EnvLimit::Unset,
+        }
+    }
+}
+
 /// An accounting of reserved bytes against a limit. The process has one ([`global`]); tests
 /// make their own.
 pub struct Pool {
     setting: AtomicUsize,
     /// The environment's limit, read once (only the global pool reads it).
-    env: Option<OnceLock<Option<usize>>>,
+    env: Option<OnceLock<EnvLimit>>,
+    /// The limit when neither the setting nor the environment says one (0: none).
+    fallback: AtomicUsize,
     used: AtomicUsize,
     peak: AtomicUsize,
     by_class: [AtomicUsize; 4],
@@ -182,6 +229,7 @@ impl Pool {
         Pool {
             setting: AtomicUsize::new(FOLLOW),
             env: None,
+            fallback: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             by_class: [
@@ -201,6 +249,7 @@ impl Pool {
         Pool {
             setting: AtomicUsize::new(FOLLOW),
             env: Some(OnceLock::new()),
+            fallback: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             by_class: [
@@ -218,18 +267,38 @@ impl Pool {
 
     /// The limit in bytes; `None`: nothing is counted.
     pub fn limit(&self) -> Option<usize> {
-        match self.setting.load(Ordering::Relaxed) {
-            FOLLOW => self.env.as_ref().and_then(|e| {
-                *e.get_or_init(|| {
-                    std::env::var("BICRAFT_MEMORY_LIMIT")
-                        .ok()
-                        .and_then(|v| parse_bytes(&v).ok().flatten())
-                        .map(|b| usize::try_from(b).unwrap_or(usize::MAX - 1))
-                })
-            }),
-            NONE => None,
-            b => Some(b),
+        self.limit_from().0
+    }
+
+    /// The limit someone set (the setting, or the environment), not the machine's.
+    pub fn chosen(&self) -> Option<usize> {
+        match self.limit_from() {
+            (limit, false) => limit,
+            (_, true) => None,
         }
+    }
+
+    /// The limit, and whether it is the fallback.
+    fn limit_from(&self) -> (Option<usize>, bool) {
+        match self.setting.load(Ordering::Relaxed) {
+            FOLLOW => match self.env.as_ref().map(|e| *e.get_or_init(EnvLimit::read)) {
+                Some(EnvLimit::Bytes(b)) => (Some(b), false),
+                Some(EnvLimit::Unlimited) => (None, false),
+                Some(EnvLimit::Unset) | None => match self.fallback.load(Ordering::Relaxed) {
+                    0 => (None, false),
+                    b => (Some(b), true),
+                },
+            },
+            NONE => (None, false),
+            b => (Some(b), false),
+        }
+    }
+
+    /// The limit when none is set (`None`: none): the machine's memory. `BICRAFT_MEMORY_LIMIT`,
+    /// `unlimited` included, and [`Pool::set_limit`] win over it.
+    pub fn set_fallback(&self, limit: Option<usize>) {
+        self.fallback
+            .store(limit.map_or(0, |b| b.clamp(1, usize::MAX - 1)), Ordering::Relaxed);
     }
 
     /// Sets the limit (`None`: none), overriding the environment. Reservations made before keep
@@ -318,7 +387,7 @@ impl Pool {
 
     /// Adds `bytes` of `class` when they fit (`owner_total`: what the query holds with them).
     fn admit(&self, class: Class, bytes: usize, owner_total: Option<usize>) -> Result<(), Refused> {
-        let Some(limit) = self.limit() else {
+        let (Some(limit), fallback) = self.limit_from() else {
             return Ok(());
         };
         let refuse = |used: usize, share: Option<(usize, usize)>| Refused {
@@ -326,6 +395,7 @@ impl Pool {
             wanted: bytes,
             used,
             limit,
+            fallback,
             share,
         };
         if class == Class::Query
@@ -520,6 +590,11 @@ impl Reservation {
         }
     }
 
+    /// Whether it is counted in `pool`.
+    pub fn is_in(&self, pool: &'static Pool) -> bool {
+        self.pool.is_some_and(|p| std::ptr::eq(p, pool))
+    }
+
     /// Sets it to `bytes` whether they fit or not: memory already allocated, counted after the
     /// fact (or released).
     pub fn set(&mut self, bytes: usize) {
@@ -578,6 +653,24 @@ fn sub_floor(a: &AtomicUsize, n: usize) {
 
 static GLOBAL: Pool = Pool::from_environment();
 
+/// See [`give_back`].
+static GIVE_BACK: OnceLock<fn()> = OnceLock::new();
+
+/// Says how the program's allocator gives back to the system the memory it keeps once freed (the
+/// first one said is used).
+pub fn set_give_back(how: fn()) {
+    let _ = GIVE_BACK.set(how);
+}
+
+/// Gives back to the system what the allocator keeps, when the program said how
+/// ([`set_give_back`]): once a long piece of work has freed what it held, which the allocator would
+/// keep beside what the next one asks for.
+pub fn give_back() {
+    if let Some(how) = GIVE_BACK.get() {
+        how();
+    }
+}
+
 /// The process' pool (its limit: `BICRAFT_MEMORY_LIMIT`, or [`set_limit`]).
 pub fn global() -> &'static Pool {
     &GLOBAL
@@ -594,6 +687,92 @@ pub fn set_limit(limit: Option<usize>) {
     GLOBAL.set_limit(limit);
 }
 
+/// Whether the evaluations of this process are watched ([`Watch`]).
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// From now on what an evaluation allocates without a reservation (a list, a text, a table in the
+/// making) counts against the limit too: a server's start, whose callers are not its own user.
+pub fn watch_evaluations() {
+    WATCHED.store(true, Ordering::Relaxed);
+}
+
+/// The limit when the evaluations are watched: what a server sizes the files it reads by.
+pub fn watched_limit() -> Option<usize> {
+    WATCHED.load(Ordering::Relaxed).then(limit).flatten()
+}
+
+/// How often a [`Watch`] looks at the process' memory.
+const WATCH_EVERY: Duration = Duration::from_millis(5);
+
+/// What one evaluation makes the process grow by, beyond what is reserved, held as a reservation
+/// of its own. Several evaluations at once each count the growth of all: they are refused early,
+/// never late. Counts nothing without [`watch_evaluations`], without a limit, or where the system
+/// does not tell the process' memory.
+#[must_use]
+pub struct Watch {
+    /// The process' allocated ([`allocated_bytes`]) and reserved bytes when it started.
+    base: Option<(u64, usize)>,
+    held: Reservation,
+    next: Instant,
+}
+
+impl Watch {
+    pub fn start(class: Class) -> Watch {
+        let base = (WATCHED.load(Ordering::Relaxed) && limit().is_some())
+            .then(allocated_bytes)
+            .flatten()
+            .map(|now| (now, stats().used));
+        Watch {
+            base,
+            held: GLOBAL.empty(class),
+            next: Instant::now(),
+        }
+    }
+
+    /// Counts what the process has grown by; refused when it is over the limit.
+    pub fn check(&mut self) -> Result<(), Refused> {
+        let Some((before, used)) = self.base else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now < self.next {
+            return Ok(());
+        }
+        self.next = now.checked_add(WATCH_EVERY).unwrap_or(now);
+        let Some(allocated) = allocated_bytes() else {
+            return Ok(());
+        };
+        let held = self.held.bytes();
+        let reserved = stats().used.saturating_sub(held).saturating_sub(used);
+        let grown = usize::try_from(allocated.saturating_sub(before))
+            .unwrap_or(usize::MAX)
+            .saturating_sub(reserved);
+        if grown <= held {
+            self.held.shrink_to(grown);
+            return Ok(());
+        }
+        self.held.grow(grown.saturating_sub(held), None, &mut |_| 0)
+    }
+
+    /// Whether `bytes` about to be allocated at once fit, beside what was allocated so far.
+    pub fn room(&mut self, bytes: usize) -> Result<(), Refused> {
+        if !WATCHED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.next = Instant::now();
+        self.check()?;
+        GLOBAL.empty(self.held.class()).grow(bytes, None, &mut |_| 0)
+    }
+}
+
+/// Gives the process the machine's limit when none is chosen: three quarters of
+/// [`system_memory_bytes`], the rest for what is not counted. No limit where the system does not say
+/// what the process may use (Windows, macOS). Called once by the programs as they start.
+pub fn follow_system() {
+    let share = system_memory_bytes().map(|b| usize::try_from(b / 4 * 3).unwrap_or(usize::MAX));
+    GLOBAL.set_fallback(share);
+}
+
 /// The process' counters.
 pub fn stats() -> Stats {
     GLOBAL.stats()
@@ -605,31 +784,81 @@ pub fn process_peak_bytes() -> Option<u64> {
     status_kib("VmHWM:").map(|k| k.saturating_mul(1024))
 }
 
-/// The process' resident memory in bytes now (Linux: `VmRSS`); `None` elsewhere.
+/// The process' resident memory in bytes now (Linux: `VmRSS`; Windows and macOS: what the
+/// `memory-stats` crate reads); `None` elsewhere.
 pub fn process_resident_bytes() -> Option<u64> {
-    status_kib("VmRSS:").map(|k| k.saturating_mul(1024))
+    #[cfg(any(windows, target_os = "macos"))]
+    let bytes = memory_stats::memory_stats().map(|m| m.physical_mem as u64);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let bytes = status_kib("VmRSS:").map(|k| k.saturating_mul(1024));
+    bytes
 }
 
-/// The memory this process may use, where the system says it without `unsafe` code: the
-/// container's limit (cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`), else the
-/// machine's physical memory (`MemTotal` in `/proc/meminfo`); `None` elsewhere (Windows, macOS).
-/// `bicraft-cli serve` sizes its default memory limit from it.
+/// What a [`Watch`] compares: the resident memory, on Windows the memory committed, which an allocation
+/// takes before it is written and which runs out first.
+fn allocated_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    let bytes = memory_stats::memory_stats().map(|m| m.virtual_mem as u64);
+    #[cfg(not(windows))]
+    let bytes = process_resident_bytes();
+    bytes
+}
+
+/// The memory this process may use, where the system says it without `unsafe` code: the least of the
+/// machine's physical memory (`MemTotal` in `/proc/meminfo`) and of the limits of the process' own
+/// cgroup and of those above it (cgroup v2 `memory.max`, cgroup v1 `memory.limit_in_bytes`); `None`
+/// elsewhere (Windows, macOS).
 pub fn system_memory_bytes() -> Option<u64> {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
-    let cgroup = |text: Option<String>| {
-        text.and_then(|t| t.trim().parse::<u64>().ok())
-            // an "unlimited" v1 limit is a huge number near i64::MAX
-            .filter(|b| *b > 0 && *b < (1u64 << 60))
+    system_memory(&|p| std::fs::read_to_string(p).ok())
+}
+
+/// [`system_memory_bytes`] from the files `read` gives.
+fn system_memory(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    let physical = read("/proc/meminfo").and_then(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|k| k.saturating_mul(1024))
+    });
+    // `0::/a/b` (v2), `4:memory:/a/b` (v1). In a container the path may be the host's, absent from
+    // the files seen here: the root's, always looked at, are then the container's own.
+    let own = read("/proc/self/cgroup").unwrap_or_default();
+    let path_of = |v2: bool| {
+        own.lines()
+            .filter_map(|l| {
+                let (_, rest) = l.split_once(':')?;
+                rest.split_once(':')
+            })
+            .find(|(names, _)| {
+                if v2 {
+                    names.is_empty()
+                } else {
+                    names.split(',').any(|n| n == "memory")
+                }
+            })
+            .map_or("", |(_, path)| path)
     };
-    cgroup(read("/sys/fs/cgroup/memory.max"))
-        .or_else(|| cgroup(read("/sys/fs/cgroup/memory/memory.limit_in_bytes")))
-        .or_else(|| {
-            read("/proc/meminfo")?
-                .lines()
-                .find_map(|l| l.strip_prefix("MemTotal:"))
-                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-                .map(|k| k.saturating_mul(1024))
-        })
+    let limits = [
+        ("/sys/fs/cgroup", "memory.max", path_of(true)),
+        ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", path_of(false)),
+    ]
+    .into_iter()
+    .flat_map(|(mount, file, path)| {
+        let mut at = path.trim_end_matches('/');
+        let mut found = Vec::new();
+        loop {
+            found.extend(read(&format!("{mount}{at}/{file}")));
+            match at.rfind('/') {
+                Some(i) => at = at.get(..i).unwrap_or_default(),
+                None => break,
+            }
+        }
+        found
+    })
+    .filter_map(|t| t.trim().parse::<u64>().ok())
+    // an "unlimited" v1 limit is a huge number near i64::MAX
+    .filter(|b| *b > 0 && *b < (1u64 << 60));
+    limits.chain(physical).min()
 }
 
 fn status_kib(field: &str) -> Option<u64> {
@@ -834,12 +1063,71 @@ mod tests {
 
     #[test]
     fn the_process_memory_reads_where_the_system_has_it() {
-        let peak = process_peak_bytes();
-        if cfg!(target_os = "linux") {
-            assert!(peak.unwrap() > 0);
+        assert_eq!(process_peak_bytes().is_some(), cfg!(target_os = "linux"));
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(process_resident_bytes().unwrap() > 0);
-        } else {
-            assert!(peak.is_none());
+            let before = allocated_bytes().unwrap();
+            let kept = std::hint::black_box(vec![1u8; 200 << 20]);
+            assert!(allocated_bytes().unwrap() > before + (100 << 20));
+            drop(kept);
         }
+    }
+
+    #[test]
+    fn the_machines_limit_gives_way_to_a_chosen_one() {
+        let p = pool(None);
+        p.follow_environment();
+        p.set_fallback(Some(1000));
+        assert_eq!((p.limit(), p.chosen()), (Some(1000), None));
+        let e = p.reserve(Class::Io, 1001).unwrap_err();
+        assert!(e.to_string().contains("this machine or container"), "{e}");
+        p.set_limit(Some(10));
+        assert_eq!((p.limit(), p.chosen()), (Some(10), Some(10)));
+        let e = p.reserve(Class::Io, 11).unwrap_err();
+        assert!(!e.to_string().contains("this machine"), "{e}");
+        // no limit asked for: none, whatever the machine
+        p.set_limit(None);
+        assert_eq!((p.limit(), p.chosen()), (None, None));
+        assert!(matches!(EnvLimit::parse("unlimited"), EnvLimit::Unlimited));
+        assert!(matches!(EnvLimit::parse("0"), EnvLimit::Unlimited));
+        assert!(matches!(EnvLimit::parse(" "), EnvLimit::Unset));
+        assert!(matches!(EnvLimit::parse("lots"), EnvLimit::Unset));
+        assert!(matches!(EnvLimit::parse("1K"), EnvLimit::Bytes(1024)));
+    }
+
+    /// What the system gives, from the files of a machine, of a container and of nested groups.
+    #[test]
+    fn the_least_limit_above_the_process_counts() {
+        let gives = |files: &[(&str, &str)]| {
+            system_memory(&|p: &str| files.iter().find(|(n, _)| *n == p).map(|(_, t)| (*t).to_string()))
+        };
+        let machine = ("/proc/meminfo", "MemTotal:       8 kB\nMemFree: 1 kB\n");
+        assert_eq!(gives(&[]), None);
+        assert_eq!(gives(&[machine]), Some(8192));
+        // v2: its own group has no limit, the one above has
+        let v2 = ("/proc/self/cgroup", "0::/user/app\n");
+        assert_eq!(
+            gives(&[
+                machine,
+                v2,
+                ("/sys/fs/cgroup/user/app/memory.max", "max\n"),
+                ("/sys/fs/cgroup/user/memory.max", "4096\n"),
+            ]),
+            Some(4096)
+        );
+        // v1, the group's own limit under a looser one, and one above the machine's memory
+        let v1 = ("/proc/self/cgroup", "5:cpu:/x\n4:memory:/a/b\n0::/\n");
+        let of = |file: &'static str, n: &'static str| (file, n);
+        let own = of("/sys/fs/cgroup/memory/a/b/memory.limit_in_bytes", "2048");
+        let above = of("/sys/fs/cgroup/memory/a/memory.limit_in_bytes", "3000");
+        let root = of(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "9223372036854771712",
+        );
+        assert_eq!(gives(&[machine, v1, own, above, root]), Some(2048));
+        assert_eq!(gives(&[machine, v1, root]), Some(8192));
+        // a container that sees its group at the root, its path being the host's
+        let inside = of("/sys/fs/cgroup/memory/memory.limit_in_bytes", "1024");
+        assert_eq!(gives(&[machine, v1, inside]), Some(1024));
     }
 }

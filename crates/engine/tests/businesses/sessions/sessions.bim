@@ -1,0 +1,213 @@
+{
+ "name": "sessions",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2025, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "View",
+    "columns": [
+     {
+      "name": "View",
+      "dataType": "int64",
+      "sourceColumn": "View"
+     },
+     {
+      "name": "Visit",
+      "dataType": "string",
+      "sourceColumn": "Visit"
+     },
+     {
+      "name": "Visitor",
+      "dataType": "string",
+      "sourceColumn": "Visitor"
+     },
+     {
+      "name": "Seen At",
+      "dataType": "dateTime",
+      "sourceColumn": "Seen At"
+     },
+     {
+      "name": "Address",
+      "dataType": "string",
+      "sourceColumn": "Address"
+     },
+     {
+      "name": "Source",
+      "dataType": "string",
+      "sourceColumn": "Source"
+     },
+     {
+      "name": "Device",
+      "dataType": "string",
+      "sourceColumn": "Device"
+     },
+     {
+      "name": "Amount",
+      "dataType": "double",
+      "sourceColumn": "Amount"
+     },
+     {
+      "type": "calculated",
+      "name": "Day",
+      "dataType": "dateTime",
+      "expression": "DATE(YEAR(View[Seen At]), MONTH(View[Seen At]), DAY(View[Seen At]))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "View",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"views.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Visit\", Text.Trim, type text}, {\"Visitor\", Text.Trim, type text}, {\"Address\", Text.Trim, type text}, {\"Source\", Text.Trim, type text}, {\"Device\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Visit\", \"Visitor\", \"Address\", \"Source\", \"Device\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"View\", Int64.Type}, {\"Visit\", type text}, {\"Visitor\", type text}, {\"Seen At\", type datetime}, {\"Address\", type text}, {\"Source\", type text}, {\"Device\", type text}, {\"Amount\", type number}}, \"en-US\"),\n    #\"No View Twice\" = Table.Distinct(#\"Changed Type\", {\"View\"}),\n    #\"No Robots\" = Table.SelectRows(#\"No View Twice\", each [Device] <> \"Robot\"),\n    #\"Page\" = Table.TransformColumns(#\"No Robots\", {{\"Address\", each Text.Lower(Text.BeforeDelimiter(_, \"?\")), type text}})\nin\n    #\"Page\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Page Views",
+      "expression": "COUNTROWS(View)"
+     },
+     {
+      "name": "Visits",
+      "expression": "DISTINCTCOUNT(View[Visit])"
+     },
+     {
+      "name": "Visitors",
+      "expression": "DISTINCTCOUNTNOBLANK(View[Visitor])"
+     },
+     {
+      "name": "Pages per Visit",
+      "expression": "DIVIDE([Page Views], [Visits])"
+     },
+     {
+      "name": "Bounce Rate",
+      "expression": "DIVIDE(COUNTROWS(FILTER(VALUES(View[Visit]), CALCULATE(COUNTROWS(View)) = 1)), [Visits])"
+     },
+     {
+      "name": "Visit Length",
+      "expression": "AVERAGEX(VALUES(View[Visit]), CALCULATE(DATEDIFF(MIN(View[Seen At]), MAX(View[Seen At]), SECOND))) / 60"
+     },
+     {
+      "name": "Conversion",
+      "expression": "DIVIDE(CALCULATE([Visits], KEEPFILTERS(View[Address] = \"/thanks\")), [Visits])"
+     },
+     {
+      "name": "Revenue per Visit",
+      "expression": "DIVIDE(SUM(View[Amount]), [Visits])"
+     },
+     {
+      "name": "Carts Left",
+      "expression": "VAR Cart = CALCULATETABLE(VALUES(View[Visit]), View[Address] = \"/cart\") VAR Bought = CALCULATETABLE(VALUES(View[Visit]), View[Address] = \"/thanks\") RETURN DIVIDE(COUNTROWS(EXCEPT(Cart, Bought)), COUNTROWS(Cart))"
+     },
+     {
+      "name": "New Visitors",
+      "expression": "VAR First = MIN('Date'[Date]) RETURN COUNTROWS(EXCEPT(CALCULATETABLE(VALUES(View[Visitor]), NOT ISBLANK(View[Visitor])), CALCULATETABLE(VALUES(View[Visitor]), REMOVEFILTERS('Date'), View[Day] < First)))"
+     },
+     {
+      "name": "Stickiness",
+      "expression": "DIVIDE(AVERAGEX(VALUES('Date'[Date]), [Visitors]), [Visitors])"
+     },
+     {
+      "name": "Entries",
+      "expression": "SUMX(VALUES(View[Visit]), VAR First = CALCULATE(MIN(View[Seen At]), ALLEXCEPT(View, View[Visit])) RETURN IF(CALCULATE(MIN(View[Seen At])) = First, 1))"
+     },
+     {
+      "name": "Exit Rate",
+      "expression": "DIVIDE(COUNTROWS(FILTER(SUMMARIZE(View, View[Visit], \"@Last\", MAX(View[Seen At])), [@Last] = CALCULATE(MAX(View[Seen At]), ALLEXCEPT(View, View[Visit])))), [Page Views])"
+     },
+     {
+      "name": "Favourite Page",
+      "expression": "MINX(TOPN(1, FILTER(VALUES(View[Address]), View[Address] <> \"/\"), [Page Views]), View[Address])"
+     },
+     {
+      "name": "Visitors over Seven Days",
+      "expression": "CALCULATE([Visitors], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -7, DAY))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "View_Day",
+    "fromTable": "View",
+    "fromColumn": "Day",
+    "toTable": "Date",
+    "toColumn": "Date"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

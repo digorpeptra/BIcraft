@@ -11,7 +11,7 @@
 
 use super::criteria::Equation;
 use super::list::{count_or_while, numeric, sort_values};
-use super::{Builtin, arg, b, conv_err, count, items, list, opt_number, record};
+use super::{Builtin, arg, b, conv_err, count, items, list, opt_number, position, record};
 use crate::m::described::Meta;
 use crate::m::eval::Interp;
 use crate::m::lib::table::hash_key;
@@ -35,6 +35,42 @@ pub(crate) static FUNCS: &[Builtin] = &[
 
 const NOT_ENOUGH: &str = "There weren't enough elements in the enumeration to complete the operation.";
 
+/// Most values [`value_counts`] compares with each other.
+const FEW: usize = 8;
+
+/// A value [`same_scalar`] compares.
+fn is_scalar(v: &Value) -> bool {
+    use Value as V;
+    matches!(
+        v,
+        V::Null
+            | V::Logical(_)
+            | V::Number(_)
+            | V::Text(_)
+            | V::Date(_)
+            | V::DateTime(_)
+            | V::Time(_)
+            | V::Duration(_)
+    )
+}
+
+/// Whether two scalars have the same [`hash_key`].
+fn same_scalar(a: &Value, b: &Value) -> bool {
+    use Value as V;
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+    match (a, b) {
+        (V::Null, V::Null) => true,
+        (V::Logical(x), V::Logical(y)) => x == y,
+        (V::Number(x), V::Number(y)) => bits(x.f()) == bits(y.f()),
+        (V::Text(x), V::Text(y)) => x == y,
+        (V::Date(x), V::Date(y))
+        | (V::DateTime(x), V::DateTime(y))
+        | (V::Time(x), V::Time(y))
+        | (V::Duration(x), V::Duration(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// The distinct values of `values` (in order of first appearance, told apart by `by`) with their
 /// counts.
 pub(crate) fn value_counts(
@@ -45,9 +81,25 @@ pub(crate) fn value_counts(
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<(Value, usize)> = Vec::new();
     let mut keys: Vec<Value> = Vec::new();
+    // a few scalars are compared, without the texts that hash them
+    let few = values.len() <= FEW && by.by_equality() && !by.ignores_case() && values.iter().all(is_scalar);
     for v in values {
         interp.tick(1)?;
         let k = by.key(interp, &v)?;
+        if few && is_scalar(&k) {
+            match keys
+                .iter()
+                .position(|o| same_scalar(o, &k))
+                .and_then(|i| out.get_mut(i))
+            {
+                Some(e) => e.1 = e.1.saturating_add(1),
+                None => {
+                    out.push((v, 1));
+                    keys.push(k);
+                }
+            }
+            continue;
+        }
         let hash = by
             .by_equality()
             .then(|| hash_key(&[&k], by.ignores_case()))
@@ -332,7 +384,7 @@ fn splice(interp: &mut Interp, l: &[Value], index: usize, remove: usize, insert:
 
 fn remove_range(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?.clone();
-    let index = count(arg(a, 1))?;
+    let index = position(arg(a, 1), "index")?;
     let n = match arg(a, 2) {
         Value::Null => 1,
         v => count(v)?,
@@ -342,7 +394,7 @@ fn remove_range(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn replace_range(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?.clone();
-    let index = count(arg(a, 1))?;
+    let index = position(arg(a, 1), "index")?;
     let n = count(arg(a, 2))?;
     let with = list(arg(a, 3))?.clone();
     splice(interp, &l, index, n, &with)

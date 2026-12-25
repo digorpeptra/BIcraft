@@ -361,6 +361,10 @@ on a Saturday.
 
 ## Your own data
 
+A table with no row, or a selection that leaves none, gives no verdict: figures become "–", sentences
+"No data for this selection", and a rise or a fall is written only when there is a period before to compare with
+(G534). The same holds in French.
+
 Every table has a description, shown with its name in the Data pane: what a row is, and whether to
 replace it, to set it, or to keep it.
 

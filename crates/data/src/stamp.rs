@@ -56,6 +56,8 @@ const MAX_FOLDER_DEPTH: usize = 64;
 struct Inner {
     sources: Vec<(SourceKind, PathBuf, Option<u64>)>,
     volatile: bool,
+    /// The columns with values that did not read as their type, and how many.
+    unread: Vec<(String, usize)>,
 }
 
 /// What an evaluation read; clones share the same record.
@@ -113,6 +115,22 @@ impl Trace {
     /// Whether the evaluation read something without a stamp.
     pub fn is_volatile(&self) -> bool {
         self.with(|i| i.volatile)
+    }
+
+    /// Counts the error values of the columns `names`, which the load makes blank.
+    pub(crate) fn unread<'a>(&self, names: impl Iterator<Item = &'a str>, errors: &[usize]) {
+        for (name, n) in names.zip(errors).filter(|(_, n)| **n > 0) {
+            self.with(|i| match i.unread.iter_mut().find(|(c, _)| c == name) {
+                Some((_, all)) => *all = all.saturating_add(*n),
+                None => i.unread.push((name.to_string(), *n)),
+            });
+        }
+    }
+
+    /// The query's columns with values that did not read as their type, left blank by the load, and how
+    /// many of them.
+    pub fn unread_columns(&self) -> Vec<(String, usize)> {
+        self.with(|i| i.unread.clone())
     }
 
     /// The local sources read, in the order first read, with their stamps when first read

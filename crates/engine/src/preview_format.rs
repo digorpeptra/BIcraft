@@ -21,12 +21,16 @@
 //! `data_color` (one color per row for the series' bars). The rule field is read from the row: a
 //! bound field, or a hidden field the evaluator adds ([`Rules::fields`]).
 
+use std::collections::HashMap;
+
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
+use super::every::{Numbers, ends};
+use super::viscalc::is_stand_in;
 use super::{Out, out_num};
-use crate::refs::resolve_field;
+use crate::refs::{field_text, resolve_field};
 
 /// Most rules evaluated per visual.
 const MAX_RULES: usize = 50;
@@ -348,7 +352,13 @@ impl Rules {
         let props = crate::visual_props::extract_props(resolved.as_ref().unwrap_or(v));
         let mut rules = Vec::new();
         let field = |t: Option<&Value>| -> Option<FieldRef> {
-            resolve_field(model, t?.as_str()?).ok().map(|r| r.field)
+            let t = t?.as_str()?;
+            // (a visual calculation is a field of no model)
+            let bound = v.fields.iter().map(|b| &b.field);
+            let calculation = bound.filter(|f| is_stand_in(f)).find(|f| field_text(f) == t);
+            calculation
+                .cloned()
+                .or_else(|| resolve_field(model, t).ok().map(|r| r.field))
         };
         // a rule without a series formats the visual's only value field when it has one (a
         // one-series chart's data colours, written as Desktop writes them): the first numeric
@@ -490,6 +500,19 @@ impl Rules {
         Rules { rules }
     }
 
+    /// Those that read or format a visual calculation ([`super::viscalc::Split::full`]), cell by cell.
+    pub(super) fn of_calculations(mut self) -> Rules {
+        self.rules.retain(|r| {
+            let mut fields = r.field.iter().chain(&r.series);
+            !matches!(r.slot, Slot::Visual(_)) && fields.any(is_stand_in)
+        });
+        self
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     /// Whether a rule formats rows or cells, not only the whole visual: its colours read every
     /// row (a scale's ends).
     pub(super) fn reads_rows(&self) -> bool {
@@ -577,7 +600,7 @@ impl Rules {
     /// Desktop draws under such a chart. `None` without such a rule or values.
     pub(super) fn gradient_legend(
         &self,
-        rows: &[Vec<Out>],
+        rows: &dyn Numbers,
         pos: &dyn Fn(&FieldRef, usize) -> Option<usize>,
     ) -> Option<Value> {
         let (rule, stops) = self.rules.iter().find_map(|r| match (&r.slot, &r.kind) {
@@ -588,12 +611,7 @@ impl Rules {
             Some(f) => pos(f, 0)?,
             None => pos(rule.series.as_ref()?, rule.occurrence)?,
         };
-        let (lo, hi) = rows
-            .iter()
-            .filter_map(|r| r.get(src).and_then(out_num))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
-                (a.min(x), b.max(x))
-            });
+        let (lo, hi) = ends(rows, src);
         if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
@@ -605,190 +623,218 @@ impl Rules {
         Some(json!({"min": lo, "max": hi, "colors": colors}))
     }
 
-    /// `data.row_colors`: `{"object.property": ["#RRGGBB" | null, …]}` for the first `cap` rows,
-    /// each the measure's text when it is a colour. `pos(f, k)` finds a field's cell in a row.
-    pub(super) fn row_colors(
+    /// The colours a measure sets row by row (`object.property`), each with its field; `pos(f, k)`
+    /// finds a field among those evaluated.
+    pub(super) fn colour_fields(
         &self,
-        rows: &[Vec<Out>],
-        cap: usize,
         pos: &dyn Fn(&FieldRef, usize) -> Option<usize>,
-    ) -> Map<String, Value> {
-        let mut out = Map::new();
-        for rule in &self.rules {
-            let (Slot::Row(object, property), Some(f)) = (rule.slot, &rule.field) else {
-                continue;
-            };
-            let Some(src) = pos(f, 0) else {
-                continue;
-            };
-            let colors: Vec<Value> = rows
-                .iter()
-                .take(cap)
-                .map(|r| match r.get(src) {
-                    Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t))) if hex(t).is_some() => json!(t),
-                    _ => Value::Null,
-                })
-                .collect();
-            out.insert(format!("{object}.{property}"), Value::Array(colors));
-        }
-        out
+    ) -> Vec<(String, usize)> {
+        let of = |rule: &Rule| match (rule.slot, &rule.field) {
+            (Slot::Row(object, property), Some(f)) => Some((format!("{object}.{property}"), pos(f, 0)?)),
+            _ => None,
+        };
+        self.rules.iter().filter_map(of).collect()
     }
 
-    /// `data.cell_styles` for the first `cap` rows: `{r, c, bg?, fg?, fill?, bar?, icon?, url?}`
-    /// per styled cell (`c`: index among the visible columns). `pos(f, k)` finds the cell of the
-    /// `k`-th binding of a field in a row.
-    pub(super) fn styles(
+    /// The rules that format cells, over a result whose every row is `rows`: the fields each reads
+    /// and formats, and the ends of its scale. `pos(f, k)` finds the `k`-th binding of a field
+    /// among the fields evaluated, whose `shown` first are the visual's.
+    pub(super) fn scaled(
         &self,
-        rows: &[Vec<Out>],
-        cap: usize,
+        rows: &dyn Numbers,
         pos: &dyn Fn(&FieldRef, usize) -> Option<usize>,
         shown: usize,
-    ) -> Vec<Value> {
-        if self.rules.is_empty() {
-            return Vec::new();
-        }
-        // (row, column) → style object
-        let mut cells: Cells = Vec::new();
-        for rule in &self.rules {
+    ) -> Vec<Scaled> {
+        let of = |rule: &Rule| {
             if matches!(rule.slot, Slot::Visual(_) | Slot::Row(..)) {
-                continue;
+                return None;
             }
             let col = match &rule.series {
                 Some(f) => pos(f, rule.occurrence),
                 // the first value: a non-group cell is a number in some row
-                None => (0..shown).find(|i| rows.iter().any(|r| r.get(*i).and_then(out_num).is_some())),
+                None => (0..shown).find(|i| (0..rows.count()).any(|r| rows.number(r, *i).is_some())),
             };
-            let Some(col) = col.filter(|c| *c < shown) else {
-                continue;
-            };
+            let col = col.filter(|c| *c < shown)?;
             let src = match &rule.field {
-                Some(f) => pos(f, 0),
-                None => Some(col),
+                Some(f) => pos(f, 0)?,
+                None => col,
             };
-            let Some(src) = src else {
-                continue;
-            };
-            let values: Vec<Option<f64>> = rows.iter().map(|r| r.get(src).and_then(out_num)).collect();
-            let (lo, hi) = values
-                .iter()
-                .flatten()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
-                    (a.min(*x), b.max(*x))
-                });
-            for (r, row) in rows.iter().enumerate().take(cap) {
-                let x = values.get(r).copied().flatten();
-                let style: Option<Value> = match &rule.kind {
-                    Kind::Gradient { stops, empty } => {
-                        let x = match (x, empty) {
-                            (Some(x), _) => Some(x),
-                            (None, Some(None)) => Some(0.0),
-                            (None, Some(Some(c))) => {
-                                push(&mut cells, r, col, rule.slot, json!(c));
-                                None
-                            }
-                            (None, None) => None,
-                        };
-                        x.and_then(|x| gradient(stops, lo, hi, x))
-                            .map(|c| json!(color_text(c)))
-                    }
-                    Kind::Rules { cases, default } => cases
-                        .iter()
-                        .find(|c| c.holds(x, lo, hi))
-                        .map(|c| c.color.clone())
-                        .or_else(|| default.clone())
-                        .map(|c| json!(c)),
-                    Kind::FieldValue => match row.get(src) {
-                        Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t))) if hex(t).is_some() => {
-                            Some(json!(t))
-                        }
-                        _ => None,
-                    },
-                    Kind::Text => None,
-                    Kind::Icons {
-                        cases,
-                        default,
-                        position,
-                        align,
-                    } => cases
-                        .iter()
-                        .find(|c| c.holds(x, lo, hi))
-                        .map(|c| c.color.clone())
-                        .or_else(|| default.clone())
-                        .map(|name| json!({"name": name, "position": position, "align": align})),
-                    Kind::IconUrl { position, align } => match row.get(src) {
-                        Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t)))
-                            if t.len() <= MAX_IMAGE_URL && t.starts_with("data:image/") =>
-                        {
-                            Some(json!({"url": t, "position": position, "align": align}))
-                        }
-                        _ => None,
-                    },
-                    Kind::WebUrl => match row.get(src) {
-                        Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t)))
-                            if t.len() <= MAX_URL && is_web_url(t) =>
-                        {
-                            Some(json!(t))
-                        }
-                        _ => None,
-                    },
-                    Kind::Bars {
-                        positive,
-                        negative,
-                        axis: axis_color,
-                        reverse,
-                        hide_text,
-                        min,
-                        max,
-                    } => x.and_then(|x| {
-                        let lo = min.unwrap_or(lo.min(0.0));
-                        let hi = max.unwrap_or(hi.max(0.0));
-                        if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
-                            return None;
-                        }
-                        // right to left: the cell's fractions are mirrored
-                        let f = |v: f64| {
-                            let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-                            if *reverse { 1.0 - t } else { t }
-                        };
-                        let axis = f(0.0);
-                        let (a, b) = (axis.min(f(x)), axis.max(f(x)));
-                        let round = |v: f64| (v * 1000.0).round() / 1000.0;
-                        let mut bar = Map::new();
-                        bar.insert("from".into(), json!(round(a)));
-                        bar.insert("to".into(), json!(round(b)));
-                        bar.insert("color".into(), json!(if x >= 0.0 { positive } else { negative }));
-                        // the axis is drawn when it falls inside the cell (negative values shown)
-                        if let Some(c) = axis_color
-                            && axis > 0.0
-                            && axis < 1.0
-                        {
-                            bar.insert("axis".into(), json!(round(axis)));
-                            bar.insert("axis_color".into(), json!(c));
-                        }
-                        if *hide_text {
-                            bar.insert("only".into(), json!(true));
-                        }
-                        Some(Value::Object(bar))
-                    }),
-                };
-                if let Some(s) = style {
-                    push(&mut cells, r, col, rule.slot, s);
-                }
-            }
-        }
-        cells
-            .into_iter()
-            .map(|((r, c), mut m)| {
-                m.insert("r".into(), json!(r));
-                m.insert("c".into(), json!(c));
-                Value::Object(m)
+            let (lo, hi) = ends(rows, src);
+            Some(Scaled {
+                slot: rule.slot,
+                kind: rule.kind.clone(),
+                col,
+                src,
+                lo,
+                hi,
             })
-            .collect()
+        };
+        self.rules.iter().filter_map(of).collect()
     }
 }
 
-/// Styled cells: ((row, column), style).
-type Cells = Vec<((usize, usize), Map<String, Value>)>;
+/// A rule over a result: the field it formats, the one it reads, and the lowest and highest number
+/// of that one over every row.
+#[derive(Debug)]
+pub(super) struct Scaled {
+    slot: Slot,
+    kind: Kind,
+    col: usize,
+    src: usize,
+    lo: f64,
+    hi: f64,
+}
+
+/// `data.row_colors`: `{"object.property": ["#RRGGBB" | null, …]}` for `rows`, each the text of the
+/// measure's field when it is a colour.
+pub(super) fn row_colours(fields: &[(String, usize)], rows: &[Vec<Out>]) -> Map<String, Value> {
+    let colour = |r: &Vec<Out>, src: usize| match r.get(src) {
+        Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t))) if hex(t).is_some() => json!(t),
+        _ => Value::Null,
+    };
+    fields
+        .iter()
+        .map(|(key, src)| (key.clone(), rows.iter().map(|r| colour(r, *src)).collect()))
+        .collect()
+}
+
+/// `data.cell_styles` of `rows`: `{r, c, bg?, fg?, fill?, bar?, icon?, url?}` per styled cell (`c`:
+/// its field).
+pub(super) fn styles(rules: &[Scaled], rows: &[Vec<Out>]) -> Vec<Value> {
+    let mut cells = Cells::default();
+    for rule in rules {
+        let (col, src, lo, hi) = (rule.col, rule.src, rule.lo, rule.hi);
+        for (r, row) in rows.iter().enumerate() {
+            let x = row.get(src).and_then(out_num);
+            let style: Option<Value> = match &rule.kind {
+                Kind::Gradient { stops, empty } => {
+                    let x = match (x, empty) {
+                        (Some(x), _) => Some(x),
+                        (None, Some(None)) => Some(0.0),
+                        (None, Some(Some(c))) => {
+                            cells.push(r, col, rule.slot, json!(c));
+                            None
+                        }
+                        (None, None) => None,
+                    };
+                    x.and_then(|x| gradient(stops, lo, hi, x))
+                        .map(|c| json!(color_text(c)))
+                }
+                Kind::Rules { cases, default } => cases
+                    .iter()
+                    .find(|c| c.holds(x, lo, hi))
+                    .map(|c| c.color.clone())
+                    .or_else(|| default.clone())
+                    .map(|c| json!(c)),
+                Kind::FieldValue => match row.get(src) {
+                    Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t))) if hex(t).is_some() => {
+                        Some(json!(t))
+                    }
+                    _ => None,
+                },
+                Kind::Text => None,
+                Kind::Icons {
+                    cases,
+                    default,
+                    position,
+                    align,
+                } => cases
+                    .iter()
+                    .find(|c| c.holds(x, lo, hi))
+                    .map(|c| c.color.clone())
+                    .or_else(|| default.clone())
+                    .map(|name| json!({"name": name, "position": position, "align": align})),
+                Kind::IconUrl { position, align } => match row.get(src) {
+                    Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t)))
+                        if t.len() <= MAX_IMAGE_URL && t.starts_with("data:image/") =>
+                    {
+                        Some(json!({"url": t, "position": position, "align": align}))
+                    }
+                    _ => None,
+                },
+                Kind::WebUrl => match row.get(src) {
+                    Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t)))
+                        if t.len() <= MAX_URL && is_web_url(t) =>
+                    {
+                        Some(json!(t))
+                    }
+                    _ => None,
+                },
+                Kind::Bars {
+                    positive,
+                    negative,
+                    axis: axis_color,
+                    reverse,
+                    hide_text,
+                    min,
+                    max,
+                } => x.and_then(|x| {
+                    let lo = min.unwrap_or(lo.min(0.0));
+                    let hi = max.unwrap_or(hi.max(0.0));
+                    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+                        return None;
+                    }
+                    // right to left: the cell's fractions are mirrored
+                    let f = |v: f64| {
+                        let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                        if *reverse { 1.0 - t } else { t }
+                    };
+                    let axis = f(0.0);
+                    let (a, b) = (axis.min(f(x)), axis.max(f(x)));
+                    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+                    let mut bar = Map::new();
+                    bar.insert("from".into(), json!(round(a)));
+                    bar.insert("to".into(), json!(round(b)));
+                    bar.insert("color".into(), json!(if x >= 0.0 { positive } else { negative }));
+                    // the axis is drawn when it falls inside the cell (negative values shown)
+                    if let Some(c) = axis_color
+                        && axis > 0.0
+                        && axis < 1.0
+                    {
+                        bar.insert("axis".into(), json!(round(axis)));
+                        bar.insert("axis_color".into(), json!(c));
+                    }
+                    if *hide_text {
+                        bar.insert("only".into(), json!(true));
+                    }
+                    Some(Value::Object(bar))
+                }),
+            };
+            if let Some(s) = style {
+                cells.push(r, col, rule.slot, s);
+            }
+        }
+    }
+    cells
+        .list
+        .into_iter()
+        .map(|((r, c), mut m)| {
+            m.insert("r".into(), json!(r));
+            m.insert("c".into(), json!(c));
+            Value::Object(m)
+        })
+        .collect()
+}
+
+/// Styled cells, in the order they were first styled.
+#[derive(Default)]
+struct Cells {
+    list: Vec<((usize, usize), Map<String, Value>)>,
+    at: HashMap<(usize, usize), usize>,
+}
+
+impl Cells {
+    /// Styles cell (`r`, `c`): the first style of a slot stays.
+    fn push(&mut self, r: usize, c: usize, slot: Slot, v: Value) {
+        let k = *self.at.entry((r, c)).or_insert_with(|| {
+            self.list.push(((r, c), Map::new()));
+            self.list.len().saturating_sub(1)
+        });
+        if let Some((_, m)) = self.list.get_mut(k) {
+            m.entry(slot.key()).or_insert(v);
+        }
+    }
+}
 
 /// A literal of `{"expr": {"Literal": {"Value": s}}}` or a solid color.
 fn literal_of(v: &Value) -> Option<&str> {
@@ -913,19 +959,6 @@ fn data_bars(v: &Visual) -> Vec<Rule> {
         });
     }
     out
-}
-
-fn push(cells: &mut Cells, r: usize, c: usize, slot: Slot, v: Value) {
-    match cells.iter_mut().find(|(k, _)| *k == (r, c)) {
-        Some((_, m)) => {
-            m.entry(slot.key()).or_insert(v);
-        }
-        None => {
-            let mut m = Map::new();
-            m.insert(slot.key().into(), v);
-            cells.push(((r, c), m));
-        }
-    }
 }
 
 fn holds(op: &str, x: Option<f64>, b: Option<f64>) -> bool {

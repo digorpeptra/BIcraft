@@ -8,9 +8,11 @@
 //!   put them back, which needs `&mut Session`);
 //! - the **served roles**: the model roles a server gives the caller ([`ServedRoles`],
 //!   `docs/auth.md` "Model roles"), which every evaluation of the call applies and View as can
-//!   only narrow ([`Session::security_now`]).
+//!   only narrow ([`Session::security_now`]);
+//! - the **author**: which of a shared session's editors makes the call ([`author`]), whose own
+//!   steps `edit.undo` takes back (`history.rs`).
 //!
-//! Both are read only on the thread that runs the command (the DAX evaluator checks the cancel
+//! They are read only on the thread that runs the command (the DAX evaluator checks the cancel
 //! flag where it checks its time budget, on that thread; the clock and the UI language are read
 //! before any worker starts). Each setter returns a guard that restores the previous value, so
 //! scopes nest and a panic unwinding through a command leaves nothing behind.
@@ -38,6 +40,8 @@ struct Scope {
     dax_epoch: Option<u64>,
     /// The model roles a server gives this call's caller ([`served_roles`]).
     served: Option<ServedRoles>,
+    /// Who makes this call's edits ([`author`]).
+    author: Option<Arc<str>>,
 }
 
 /// The model roles a server gives a signed-in reader (`docs/auth.md`, "Model roles"), and the
@@ -83,6 +87,20 @@ fn change(f: impl FnOnce(&mut Scope)) -> Guard {
     })
 }
 
+/// Puts back the cancel flag it replaced when dropped ([`cancel_with`]).
+pub struct CancelScope {
+    _guard: Guard,
+}
+
+/// The snapshots, interactions and exports run on this thread for the guard's lifetime stop once
+/// `flag` is raised (their reader left): what they had computed is kept, what they answer is not to
+/// be shown.
+pub fn cancel_with(flag: Arc<AtomicBool>) -> CancelScope {
+    CancelScope {
+        _guard: cancel(Some(flag)),
+    }
+}
+
 /// The call's cancel flag for the guard's lifetime.
 pub(crate) fn cancel(flag: Option<Arc<AtomicBool>>) -> Guard {
     change(|s| s.cancel = flag)
@@ -122,14 +140,15 @@ pub(crate) fn cancel_flag() -> Option<Arc<AtomicBool>> {
     SCOPE.with(|s| s.borrow().cancel.clone())
 }
 
-/// The call's cancel flag is raised.
+/// The call's cancel flag is raised, or the time a server gives it is over.
 pub(crate) fn cancelled() -> bool {
-    SCOPE.with(|s| {
-        s.borrow()
-            .cancel
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed))
-    })
+    bicraft_env::deadline::passed()
+        || SCOPE.with(|s| {
+            s.borrow()
+                .cancel
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+        })
 }
 
 impl Session {
@@ -234,6 +253,30 @@ pub fn served_roles(roles: Option<ServedRoles>) -> ServedScope {
 /// The served roles of the current call ([`served_roles`]).
 pub fn served_now() -> Option<ServedRoles> {
     SCOPE.with(|s| s.borrow().served.clone())
+}
+
+/// Restores the author it replaced when dropped ([`author`]).
+pub struct AuthorScope {
+    _guard: Guard,
+}
+
+/// Who makes the edits run on this thread for the guard's lifetime, where several people edit one
+/// session: `identity` is a server's user key, kept as a hash only. `None`: nobody in particular,
+/// as in a session of one person.
+pub fn author(identity: Option<&str>) -> AuthorScope {
+    AuthorScope {
+        _guard: author_key(identity.map(|i| crate::recovery::identity_key(i).into())),
+    }
+}
+
+/// [`author`] by the hash a history step or a journal line holds.
+pub(crate) fn author_key(key: Option<Arc<str>>) -> Guard {
+    change(|s| s.author = key)
+}
+
+/// The author of the current call's edits.
+pub(crate) fn author_now() -> Option<Arc<str>> {
+    SCOPE.with(|s| s.borrow().author.clone())
 }
 
 /// The View as state of one view for the guard's lifetime (`None`: no View as, whatever the

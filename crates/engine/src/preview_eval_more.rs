@@ -14,17 +14,19 @@
 //!   `ISCROSSFILTERED` is true when a filter reaches the column's table, directly or through
 //!   relationships;
 //! - `FIRSTNONBLANK(column, expression)` evaluates the expression for each value of the column in
-//!   the context (ascending), with that value as row context (a measure sees it as a filter).
+//!   the context (ascending), with that value as row context (a measure sees it as a filter);
+//!   `FIRSTNONBLANKVALUE` adds the value to the filter context, so `SUM(…)` is that value's
+//!   (Learn, FIRSTNONBLANKVALUE).
 
 use std::collections::HashSet;
 
 use bicraft_dax::ast::Expr;
 
-use super::super::{Fail, number_order};
+use super::super::{Fail, Nth, number_order};
 use super::ranks::InOrder;
 use super::{
-    ColId, Dir, Engine, FCtx, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, place_of,
-    strictly_equal, unsupported, whole_median,
+    ColId, Dir, Engine, FCtx, FKind, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, place_of,
+    strictly_equal, unsupported, visible, whole_median,
 };
 
 /// Scalar functions this module evaluates.
@@ -73,28 +75,6 @@ fn big_wholes(vals: &[V]) -> Option<Vec<i64>> {
     Some(xs)
 }
 
-/// The `k`-th percentile of sorted `xs` (Excel's interpolation); `exclusive`: `.EXC`.
-fn percentile(xs: &[f64], k: f64, exclusive: bool) -> Option<f64> {
-    let n = xs.len() as f64;
-    if xs.is_empty() || !(0.0..=1.0).contains(&k) {
-        return None;
-    }
-    let rank = if exclusive {
-        if k < 1.0 / (n + 1.0) || k > n / (n + 1.0) {
-            return None;
-        }
-        k * (n + 1.0) - 1.0
-    } else {
-        k * (n - 1.0)
-    };
-    let lo = rank.floor();
-    let frac = rank - lo;
-    let i = lo as usize;
-    let a = *xs.get(i)?;
-    let b = xs.get(i.saturating_add(1)).copied().unwrap_or(a);
-    Some(a + frac * (b - a))
-}
-
 impl Engine<'_, '_> {
     /// Values of column `c` on the rows of its table visible in `fc` (one per row).
     fn column_values(&mut self, c: ColId, fc: &FCtx) -> Result<Vec<V>, Fail> {
@@ -105,9 +85,32 @@ impl Engine<'_, '_> {
             .iter()
             .map(|r| {
                 let code = d.codes.get(*r as usize).unwrap_or(0);
-                d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+                V::of_code(&d.values, code)
             })
             .collect())
+    }
+
+    /// `PERCENTILE…` of a column of numbers, through the grouped scans; `None`: its values are read.
+    fn percentile_by_scan(
+        &mut self,
+        up: &str,
+        args: &[Option<Expr>],
+        s: &Scope,
+        iterator: bool,
+    ) -> Result<Option<V>, Fail> {
+        let (c, k) = if iterator {
+            let (src, body) = (need(args, 0, up)?, need(args, 1, up)?);
+            (self.percentile_column(src, body, s), need(args, 2, up)?)
+        } else {
+            (
+                Some(self.col_arg(need(args, 0, up)?, s.rc, up)?),
+                need(args, 1, up)?,
+            )
+        };
+        match c {
+            Some(c) => self.percentile_stored(up, c, k, s),
+            None => Ok(None),
+        }
     }
 
     /// The values of a column (`col_fn`) or of an iterator's expression.
@@ -189,7 +192,8 @@ impl Engine<'_, '_> {
     }
 
     /// `FIRSTNONBLANK` / `LASTNONBLANK`: the first (last) value of a column for which the
-    /// expression is not blank, with that expression's value.
+    /// expression is not blank, with that expression's value; so do `FIRSTNONBLANKVALUE` and
+    /// `LASTNONBLANKVALUE`.
     fn non_blank(
         &mut self,
         up: &str,
@@ -199,6 +203,7 @@ impl Engine<'_, '_> {
         let col = need(args, 0, up)?;
         let c = self.col_arg(col, s.rc, up)?;
         let body = need(args, 1, up)?;
+        let by_value = up.ends_with("VALUE");
         let fc = if s.rc.is_empty() {
             s.fc.child()
         } else {
@@ -208,7 +213,7 @@ impl Engine<'_, '_> {
         let d = self.col(c)?;
         let value = |i: usize| {
             let code = codes.get(i).copied().unwrap_or(0);
-            d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+            V::of_code(&d.values, code)
         };
         // the first ones, then the others: most often one of the first answers
         let order = InOrder::new(self.lang, codes.len(), up.starts_with("LAST"), value);
@@ -235,7 +240,15 @@ impl Engine<'_, '_> {
                 rc: &rc,
                 ..*s
             };
-            let r = self.scalar(body, &inner)?;
+            // (the value functions add the column's value to the filter context, the others leave that to a
+            // measure's own transition)
+            let r = match by_value {
+                true => {
+                    let fc = self.transitioned(&fc, rc.get(s.rc.len()..).unwrap_or_default())?;
+                    self.scalar(body, &Scope { fc: &fc, ..inner })?
+                }
+                false => self.scalar(body, &inner)?,
+            };
             if !r.is_blank() {
                 return Ok(Some((c, v, r)));
             }
@@ -243,7 +256,135 @@ impl Engine<'_, '_> {
         Ok(None)
     }
 
-    /// Table functions of this module: `FILTERS`, `FIRSTNONBLANK`, `LASTNONBLANK`,
+    /// `FIRSTNONBLANK` and `LASTNONBLANK` of "a table with a single column" (Learn, FIRSTNONBLANK): its
+    /// values in the current context, tried in their order.
+    fn non_blank_of_table(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
+        let (src, body) = (need(args, 0, up)?, need(args, 1, up)?);
+        if !self.is_table_expr(src, s.env) {
+            return unsupported(format!("{up}() of something other than a column or a table"));
+        }
+        let t = self.table(src, s)?;
+        let t = self.level_view(t, &[])?;
+        let cols = self.tab_cols(&t);
+        let [col] = cols.as_slice() else {
+            return unsupported(format!(
+                "{up}() of a table of {} columns: the reference describes one of a single column",
+                cols.len()
+            ));
+        };
+        let col = std::sync::Arc::new(vec![col.clone()]);
+        let vals: Vec<V> = self
+            .tab_values(&t)?
+            .iter()
+            .filter_map(|r| r.first().cloned())
+            .collect();
+        let value = |i: usize| vals.get(i).cloned().unwrap_or(V::Blank);
+        let order = InOrder::new(self.lang, vals.len(), up.starts_with("LAST"), value);
+        let mut tried = 0usize;
+        loop {
+            let turn = order.next(tried);
+            if turn.is_empty() {
+                return Ok(Tab::tuples(col.to_vec(), Vec::new()));
+            }
+            for i in turn {
+                tried = tried.saturating_add(1);
+                self.tick(1)?;
+                let v = value(i);
+                let mut rc: Vec<RowB> = s.rc.to_vec();
+                rc.push(RowB::Tuple {
+                    cols: std::sync::Arc::clone(&col),
+                    vals: vec![v.clone()],
+                });
+                if !self.scalar(body, &Scope { rc: &rc, ..*s })?.is_blank() {
+                    return Ok(Tab::tuples(col.to_vec(), vec![vec![v]]));
+                }
+            }
+        }
+    }
+
+    /// The table of `ALLEXCEPT(table, column, …)` and the columns whose filters it keeps.
+    pub(super) fn except_cols(
+        &mut self,
+        args: &[Option<Expr>],
+        s: &Scope,
+    ) -> Result<(TabId, HashSet<ColId>), Fail> {
+        let Some(Expr::Name { name, .. }) = arg(args, 0) else {
+            return unsupported("ALLEXCEPT() of something other than a table");
+        };
+        let Some(t) = self.table_id(name) else {
+            return unsupported(format!("ALLEXCEPT() of unknown table `{name}`"));
+        };
+        let mut kept = HashSet::new();
+        for a in args.iter().skip(1).flatten() {
+            match a {
+                Expr::Name { name, .. } => {
+                    if let Some(x) = self.table_id(name) {
+                        kept.extend(self.table_cols(x));
+                    }
+                }
+                other => {
+                    kept.insert(self.col_arg(other, s.rc, "ALLEXCEPT")?);
+                }
+            }
+        }
+        Ok((t, kept))
+    }
+
+    /// `ALLEXCEPT` read as a table: "a table with all filters removed except for the filters on the
+    /// specified columns" (Learn, ALLEXCEPT). Whether it then holds the blank row of the unmatched
+    /// facts, as `ALL` does, the page does not say.
+    fn all_except(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
+        let (t, kept) = self.except_cols(args, s)?;
+        let mut fc = s.fc.child();
+        let gone: HashSet<ColId> = fc
+            .filters
+            .iter()
+            .flat_map(|f| f.cols.iter().copied())
+            .filter(|c| !kept.contains(c))
+            .collect();
+        self.remove_cols(&mut fc.filters, &gone)?;
+        // (a link has its rows from filters on columns of another table)
+        fc.filters
+            .retain(|f| f.cols.iter().all(|c| kept.contains(c)) && !matches!(f.kind, FKind::Link(_)));
+        if self.has_blank_row(t)? {
+            let n = self.rows(t)?;
+            if visible(self.mask(&fc, t)?.as_ref(), n) {
+                return unsupported(
+                    "ALLEXCEPT() as a table that has a blank row for values without a match: the reference \
+                     does not say whether it is one of its rows",
+                );
+            }
+        }
+        let rows = self.visible_rows(&fc, t)?;
+        Ok(Tab::rows_of(t, rows))
+    }
+
+    /// `USERCULTURE()`: "the locale (language code-country code) for the current user" (Learn,
+    /// USERCULTURE), here the language the reader has the translations shown in, else the one of the
+    /// visuals' texts.
+    pub(super) fn user_culture(&mut self) -> Result<V, Fail> {
+        if !self.ctx.st.computing.is_empty() || self.ctx.s.model.is_none() {
+            return unsupported(
+                "USERCULTURE() in a calculated table or column: a refresh gives it the language of no reader, \
+                 which the reference does not name",
+            );
+        }
+        if self.ctx.st.row_filters {
+            return unsupported("USERCULTURE() in the row filter of a role");
+        }
+        let tag = match self.ctx.s.display_culture_now() {
+            Some(c) => c,
+            None => self.ctx.s.ui_language_now().tag().to_string(),
+        };
+        if !tag.contains('-') {
+            return unsupported(format!(
+                "USERCULTURE() where the language chosen, `{tag}`, has no country: choose one as `fr-FR`"
+            ));
+        }
+        Ok(V::Text(tag))
+    }
+
+    /// Table functions of this module: `ALLEXCEPT`, `FILTERS`, `FIRSTNONBLANK`, `LASTNONBLANK`,
     /// `RELATEDTABLE`.
     pub(super) fn more_table(
         &mut self,
@@ -257,6 +398,10 @@ impl Engine<'_, '_> {
                 let sub = Self::direct_filters(s.fc, c);
                 let codes = self.values_codes(&sub, c, true)?;
                 Tab::of_codes(c, self.col(c)?, codes)
+            }
+            "ALLEXCEPT" => self.all_except(args, s)?,
+            "FIRSTNONBLANK" | "LASTNONBLANK" if !matches!(arg(args, 0), Some(Expr::Column { .. })) => {
+                self.non_blank_of_table(up, args, s)?
             }
             "FIRSTNONBLANK" | "LASTNONBLANK" => match self.non_blank(up, args, s)? {
                 Some((c, v, _)) => Tab::tuples(vec![TCol::of(c)], vec![vec![v]]),
@@ -415,12 +560,7 @@ impl Engine<'_, '_> {
                 Ok(V::Bool(self.crossfiltered(s.fc, t)))
             }
             "FIRSTNONBLANKVALUE" | "LASTNONBLANKVALUE" => {
-                let f = if up.starts_with("FIRST") {
-                    "FIRSTNONBLANK"
-                } else {
-                    "LASTNONBLANK"
-                };
-                Ok(self.non_blank(f, args, s)?.map_or(V::Blank, |(_, _, r)| r))
+                Ok(self.non_blank(up, args, s)?.map_or(V::Blank, |(_, _, r)| r))
             }
             "MAXA" | "MINA" => {
                 let vals = self.values_of(up, args, s, false)?;
@@ -460,7 +600,8 @@ impl Engine<'_, '_> {
                     }
                 }
                 if !xs.contains(&v) {
-                    return dax_error("RANK.EQ(): the value is not in the column");
+                    // (as its page says)
+                    return Ok(V::Blank);
                 }
                 let better = xs.iter().filter(|x| if asc { **x < v } else { **x > v }).count();
                 Ok(V::Num(better.saturating_add(1) as f64))
@@ -478,12 +619,23 @@ impl Engine<'_, '_> {
                         | "VARX.S"
                         | "VARX.P"
                 );
+                if up.starts_with("PERCENTILE")
+                    && let Some(v) = self.percentile_by_scan(up, args, s, iterator)?
+                {
+                    return Ok(v);
+                }
                 let vals = self.values_of(up, args, s, iterator)?;
                 if up == "MEDIANX"
                     && let Some(xs) = big_wholes(&vals)
                 {
                     let xs: Vec<(i64, u64)> = xs.into_iter().map(|x| (x, 1)).collect();
                     return Ok(whole_median(&xs, xs.len() as u64));
+                }
+                if up == "AVERAGEA"
+                    && let Some(xs) = big_wholes(&vals)
+                {
+                    let sum: i128 = xs.iter().map(|x| i128::from(*x)).sum();
+                    return Ok(V::Num(sum as f64 / xs.len() as f64));
                 }
                 let mut xs = Self::numbers_of(up, &vals, iterator)?;
                 let n = xs.len() as f64;
@@ -513,16 +665,13 @@ impl Engine<'_, '_> {
                         if xs.is_empty() {
                             return Ok(V::Blank);
                         }
-                        let (k, exclusive) = if up == "MEDIANX" {
-                            (0.5, false)
+                        let k = if up == "MEDIANX" {
+                            0.5
                         } else {
                             let ki = if iterator { 2 } else { 1 };
-                            (
-                                num(&self.scalar(need(args, ki, up)?, s)?)?.unwrap_or(0.0),
-                                up.ends_with("EXC"),
-                            )
+                            num(&self.scalar(need(args, ki, up)?, s)?)?.unwrap_or(0.0)
                         };
-                        match percentile(&xs, k, exclusive) {
+                        match Nth::new(up, k).of_sorted(&xs) {
                             Some(x) => Ok(V::Num(x)),
                             None => dax_error(format!("{up}(): the percentile is out of range")),
                         }
@@ -543,6 +692,40 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// The rows of `t` where each column of `search` holds its value, each row read.
+    fn rows_that_hold(&mut self, t: TabId, search: &[(ColId, V, bool)]) -> Result<Vec<u32>, Fail> {
+        #[cfg(test)]
+        super::lookup::count(true);
+        let keys = self.text_keys();
+        let n = self.rows(t)?;
+        self.tick(n.saturating_mul(search.len().max(1)))?;
+        let datas = search
+            .iter()
+            .map(|(c, _, _)| self.col(*c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = Vec::new();
+        for (row, at) in (0..n).zip(0u32..) {
+            let mut all = true;
+            for (d, (_, v, stored)) in datas.iter().zip(search) {
+                let code = d.codes.get(row).unwrap_or(0);
+                let cell = V::of_code(&d.values, code);
+                let same = if *stored {
+                    super::same_value(&cell, v, &keys, true)?
+                } else {
+                    strictly_equal(&cell, v)?
+                };
+                if !same {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                rows.push(at);
+            }
+        }
+        Ok(rows)
+    }
+
     fn lookupvalue(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let f = "LOOKUPVALUE";
         let rc = self.col_arg(need(args, 0, f)?, s.rc, f)?;
@@ -561,40 +744,20 @@ impl Engine<'_, '_> {
             let stored = self.imported_col(c) && self.is_constant(e, t, s)?;
             search.push((c, v, stored));
         }
-        let keys = self.text_keys();
         let alternate = args
             .len()
             .is_multiple_of(2)
             .then(|| arg(args, args.len().saturating_sub(1)))
             .flatten();
-        let n = self.rows(t)?;
-        self.tick(n.saturating_mul(search.len().max(1)))?;
-        let datas = search
-            .iter()
-            .map(|(c, _, _)| self.col(*c))
-            .collect::<Result<Vec<_>, _>>()?;
         let result = self.col(rc)?;
+        let rows = match self.looked_up(t, &search)? {
+            Some(rows) => rows,
+            None => self.rows_that_hold(t, &search)?,
+        };
         let mut found: Option<u32> = None;
         let mut several = false;
-        for row in 0..n {
-            let mut all = true;
-            for (d, (_, v, stored)) in datas.iter().zip(&search) {
-                let code = d.codes.get(row).unwrap_or(0);
-                let cell = d.values.get(code as usize).map_or(V::Blank, V::of_cell);
-                let same = if *stored {
-                    super::same_value(&cell, v, &keys, true)?
-                } else {
-                    strictly_equal(&cell, v)?
-                };
-                if !same {
-                    all = false;
-                    break;
-                }
-            }
-            if !all {
-                continue;
-            }
-            let code = result.codes.get(row).unwrap_or(0);
+        for row in rows {
+            let code = result.codes.get(row as usize).unwrap_or(0);
             match found {
                 None => found = Some(code),
                 Some(f0) if f0 != code => several = true,

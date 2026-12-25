@@ -1,8 +1,8 @@
 # Starburst connector (Trino's client protocol, `crates/trino`)
 
-Status: implemented 2026-12-14 (G21), `StarburstAad.Contents` 2026-12-15, **not yet tried against a real Starburst or Trino server**:
-none was available, so the protocol is implemented from the sources below and tested against the
-scripted coordinator of `crates/trino/src/fake.rs` only.
+Status: implemented 2026-12-14 (G21), `StarburstAad.Contents` 2026-12-15, from the sources below, and tested against the
+scripted coordinator of `crates/trino/src/fake.rs`; run against a real Trino 484 (the public container image,
+plain HTTP, a user without a password) since 2026-12-23 (G482, *Tested*). Starburst Enterprise was not reached.
 `StarburstPresto.Contents(Host, Port [, options])` and, since 2026-12-15,
 `StarburstAad.Contents(Host, Port [, options])` (Starburst secured by Microsoft Entra ID) in
 BIcraft's Power Query evaluator, over Trino's HTTP client protocol (Starburst Enterprise is a Trino
@@ -82,7 +82,9 @@ exist, an error).
 ## Requests
 
 Each statement is one `POST /v1/statement` (the SQL as UTF-8 text), then a `GET` on each page's
-`nextUri` until a page has none. Every request carries `X-Trino-User`, `X-Trino-Source: bicraft`
+`nextUri` until a page has none. The first carries `X-Trino-Client-Capabilities: PARAMETRIC_DATETIME`: without it
+Trino 484 rounds dates and times to the millisecond (`11:59:59.999999` comes as `12:00:00.000`, and the last
+microsecond of 9999 in the year 10000; observed on 2026-12-23). Every request carries `X-Trino-User`, `X-Trino-Source: bicraft`
 and, with a password, `Authorization: Basic …`; with an access token (`StarburstAad.Contents`),
 `Authorization: Bearer …` and no `X-Trino-User` (the token names the user). The first also
 carries `X-Trino-Catalog` when the options name one, and `X-Trino-Role` after a `Role`. A password
@@ -139,6 +141,8 @@ shared writer (`bicraft_data::sql_text`, `RowSql`). Trino's dialect, where it di
 | Dates | `DATE 'yyyy-mm-dd'` | years 0000–9999, others refused |
 | String comparison | code points, no collation, no `COLLATE` | nothing written |
 | NULL ordering | nulls last both ways by default | `ASC NULLS FIRST`, `DESC NULLS LAST` (M's order) |
+| `NaN` | first in a sort both ways, passed over by `max`, equal to nothing in a join (observed) | a `double` is sorted by `is_nan(c)` first; its maximum (DirectQuery's too since 2026-12-24, G612) is `CASE WHEN bool_or(is_nan(c)) THEN nan() ELSE MAX(c) END`; two `double` keys are not joined |
+| `SUM` past 64 bits | an error | M's sums add a `bigint` as `decimal(38, 0)`; DirectQuery's stay `bigint` |
 | Function names | case-insensitive | upper case, as elsewhere |
 | Empty `IN` | not allowed | `1 = 0` |
 | `SUM` of whole numbers | `bigint` already | the shared `CAST(… AS bigint)` kept |
@@ -147,7 +151,7 @@ shared writer (`bicraft_data::sql_text`, `RowSql`). Trino's dialect, where it di
 The connector folds sorts, groupings, row expressions (products, Currency rounding) and left joins
 of tables of the same call (`folds_text_order` stays off). DirectQuery's grouped query was compared
 with the rows' values on the fake's SQL evaluator (`crates/engine/src/direct_query_fold_tests.rs`,
-`mod trino`), never on Trino.
+`mod trino`), and on Trino since 2026-12-23 (*Tested*).
 
 ## Credentials
 
@@ -167,7 +171,15 @@ replaces what `source.credentials` kept for the host. Kerberos and OAuth are not
 
 ## Tested
 
-Against BIcraft's fake coordinator only (`crates/trino/tests/fake_trino.rs`): the basic
+Against a real Trino 484 (2026-12-23), when `BICRAFT_STARBURST_TEST_SERVER` and `_USER` are set: random folded
+queries over difficult tables of its `memory` catalog give what they give over the rows imported
+(`crates/trino/tests/fake_trino/real_server.rs`; [data-sources.md](data-sources.md), *Compared on real
+databases*), and random DirectQuery visuals the values of the tables imported
+(`crates/engine/src/direct_query_live_tests.rs`; since 2026-12-24 random models too,
+[model-objects.md](model-objects.md#the-same-rows-imported-g285-2026-12-24)). The paging, the listings and the shapes of the values
+were as read here, but for the rounding above.
+
+Against BIcraft's fake coordinator (`crates/trino/tests/fake_trino.rs`): the basic
 authentication header on every request, `nextUri` paging over several pages, the navigation
 statements, every type above, query errors, a `401`, a `503` retried, a `nextUri` on another host
 refused, a password over plain HTTP refused, and hostile answers: pages that never end (with rows:
@@ -181,7 +193,7 @@ token from `source.credentials`), the UI test the Get data entry; `tests/fuzz_sm
 
 ## Not done
 
-A real Starburst or Trino server; a Get data entry and a Data source settings sign-in button for
+A real Starburst Enterprise, a password or TLS on a real server; a Get data entry and a Data source settings sign-in button for
 *Starburst secured by Entra ID* (`source.navigate {kind: starburst_entra}` and `source.sign_in {kind:
 starburst}` run, the panels do not offer them yet); DirectQuery single sign-on; Kerberos, OAuth;
 `Role` compared with a real coordinator; named time zones in `timestamp with time zone`; the spooling protocol

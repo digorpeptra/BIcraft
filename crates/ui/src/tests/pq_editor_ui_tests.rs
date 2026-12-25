@@ -414,6 +414,42 @@ fn close_and_apply_writes_the_query_back_in_one_undo_step() {
     assert_eq!(count_sent(&h, "query.apply"), 1);
 }
 
+/// A query somebody else changed while the window was open is replaced only once the window said so.
+#[test]
+fn a_query_changed_meanwhile_is_not_replaced_unseen() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    click(&mut h, "City");
+    click(&mut h, "Remove columns");
+    preview_columns(&mut h);
+    let theirs = r##"#table({"Product"}, {{"Bike"}})"##;
+    let call = crate::actions::Call {
+        id: "partition.set",
+        params: json!({"table": "Sales", "expression": theirs}),
+    };
+    h.state_mut().run(call, crate::app::Then::Nothing);
+    steps(&mut h, 4);
+    click(&mut h, "Close & Apply");
+    until(&mut h, "the window says so", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| e.clash)
+    });
+    assert!(
+        h.query_by_label_contains("Someone else changed a query")
+            .is_some()
+    );
+    assert_eq!(table_columns(&h, "Sales").len(), 3, "nothing was applied");
+    click(&mut h, "Close & Apply");
+    until(&mut h, "the editor closes", |a| a.cmd.pq.is_none());
+    until(&mut h, "the table follows", |a| {
+        let snap = a
+            .loaded
+            .as_ref()
+            .map(|l| l.snap.pointer("/model/tables/0/columns").cloned());
+        snap.flatten()
+            .is_some_and(|c| c.as_array().map(Vec::len) == Some(2))
+    });
+}
+
 #[test]
 fn the_navigators_transform_data_opens_the_items_as_new_queries() {
     let dir = crate::tempdir::TempDir::new("ui-pq");
@@ -948,7 +984,7 @@ fn the_view_tab_speaks_french() {
     h.get_by_label("Profilage de colonne basé sur les 1000 premières lignes");
     h.get_by_label("Distribution de colonne");
     h.get_by_label("Profil de colonne");
-    h.get_by_label("Changements de l'étape");
+    h.get_by_label("Modifications de l'étape");
 }
 
 fn graph(h: &mut Harness<'_, App>) -> crate::pq_deps::Graph {

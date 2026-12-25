@@ -1,7 +1,7 @@
 //! The list of keyboard shortcuts (Shift+?, as Desktop's): the registry's declared shortcuts
 //! (each command's chord, the browser's where a browser keeps the registry's), then the window's
-//! own navigation keys, searchable by key or by text, in English and French, every key in the
-//! platform's names ([`crate::chord_label`]: `⇧⌘P` on macOS). A dialog: Escape or Close closes it
+//! own navigation keys, searchable by key or by text, every key in the names of the language's
+//! keyboards and of the platform ([`crate::chord_label`]: `Strg+Umschalt+P`, `⇧⌘P` on macOS). A dialog: Escape or Close closes it
 //! and the focus goes back where it was. Pure view state.
 
 use egui::os::OperatingSystem;
@@ -15,6 +15,7 @@ use crate::theme::Tokens;
 use crate::widgets;
 
 /// The window's own keys (crate::keyboard, crate::key_tips, the palette): keys, English, French.
+/// Keys that act in one place only say where after `@` ([`place`]).
 /// `Ctrl` is egui's `command` (Cmd on macOS), `Control` the Control key (crate::chord_label).
 const NAVIGATION: &[(&str, &str, &str)] = &[
     ("Ctrl+Shift+P", "Command palette", "Palette de commandes"),
@@ -72,17 +73,27 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
         "Développer toutes les tables du volet Données (sur son onglet Modèle, toutes les branches)",
     ),
     (
-        "Tab, Shift+Tab (report canvas)",
+        "Tab, Shift+Tab@canvas",
         "Next or previous visual, in the report's tab order",
         "Visuel suivant ou précédent, dans l'ordre de tabulation du rapport",
     ),
     (
-        "Arrows (focused visual)",
+        "Arrows@visual",
         "Move the visual (Shift: 10 pixels)",
         "Déplacer le visuel (Maj : 10 pixels)",
     ),
     (
-        "Escape (focused visual)",
+        "Ctrl+Shift+Arrows@visual",
+        "Size the visual by 10 pixels",
+        "Redimensionner le visuel de 10 pixels",
+    ),
+    (
+        "Left, Right@pane",
+        "Widen or narrow the pane",
+        "Élargir ou rétrécir le volet",
+    ),
+    (
+        "Escape@visual",
         "Back to the report page",
         "Retour à la page du rapport",
     ),
@@ -110,6 +121,29 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
     ("Control+Tab", "Next open file", "Fichier ouvert suivant"),
 ];
 
+/// Where the keys of [`NAVIGATION`] marked `@place` act.
+fn place(name: &str, l: Lang) -> &'static str {
+    match name {
+        "canvas" => l.t("report canvas", "canevas du rapport"),
+        "visual" => l.t("focused visual", "visuel actif"),
+        _ => l.t("handle of a pane", "poignée d'un volet"),
+    }
+}
+
+/// Declared keys as the list shows them: `Tab, Umschalt+Tab (Zeichenbereich des Berichts)`.
+fn shown_keys(declared: &str, l: Lang, os: OperatingSystem) -> String {
+    match declared.split_once('@') {
+        Some((k, at)) => crate::tr!(
+            l,
+            "{keys} ({place})",
+            "{keys} ({place})",
+            keys = chord_label::keys(k, l, os),
+            place = place(at, l)
+        ),
+        None => chord_label::keys(declared, l, os),
+    }
+}
+
 /// A row of the list: its keys, what they do.
 pub type Row = (String, String);
 
@@ -126,15 +160,20 @@ pub fn rows(l: Lang, browser: bool, query: &str, os: OperatingSystem) -> (Vec<Ro
     let q = query.trim().to_lowercase();
     let has = |s: &str| s.to_lowercase().contains(&q);
     let row = |k: &str, t: &str| -> Option<Row> {
-        let shown = (chord_label::label(k, os), chord_label::label(t, os));
+        let shown = (shown_keys(k, l, os), chord_label::label(t, os));
         (q.is_empty() || has(k) || has(&shown.0) || has(&shown.1)).then_some(shown)
     };
     let commands = registry::COMMANDS
         .iter()
         .filter_map(|c| row(c.shortcut_for(browser)?, c.text(l)))
         .collect();
+    // Firefox keeps the first row's keys for a private window (crate::palette)
+    let also = browser.then_some(("Alt+Q", "Command palette", "Palette de commandes"));
     let navigation = NAVIGATION
         .iter()
+        .take(1)
+        .chain(&also)
+        .chain(NAVIGATION.iter().skip(1))
         .filter_map(|(k, en, fr)| row(k, l.t(en, fr)))
         .collect();
     (commands, navigation)
@@ -142,7 +181,7 @@ pub fn rows(l: Lang, browser: bool, query: &str, os: OperatingSystem) -> (Vec<Ro
 
 /// Shift+? (a `?` typed outside a text field, no dialog open) opens the list.
 pub fn keys(app: &mut App, ctx: &Context) {
-    if app.keyboard.shortcuts.is_some() || app.keyboard.in_dialog() || ctx.egui_wants_keyboard_input() {
+    if app.keyboard.shortcuts.is_some() || app.keyboard.in_dialog() || ctx.text_edit_focused() {
         return;
     }
     let hit = ctx.input(|i| {
@@ -178,7 +217,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(520.0);
+            widgets::dialog_width(ui, 520.0);
             let before = list.query.clone();
             let name = l.t("Search shortcuts", "Rechercher un raccourci");
             let edit = ui.add(
@@ -264,6 +303,23 @@ mod tests {
         assert!(nav.is_empty());
         let (cmds, nav) = rows(Lang::En, false, "zzzz", WIN);
         assert!(cmds.is_empty() && nav.is_empty());
+    }
+
+    /// The keys are those of the language's keyboards, as in its sentences: no `Shift` in German,
+    /// and the place where they act is translated too.
+    #[test]
+    fn the_keys_are_named_in_the_language() {
+        let l = Lang::from_tag("de");
+        let (cmds, nav) = rows(l, false, "", WIN);
+        for (k, _) in cmds.iter().chain(&nav) {
+            for word in ["Ctrl", "Shift", "Delete", "Escape", "(focused", "Arrows"] {
+                assert!(!k.contains(word), "{k}");
+            }
+        }
+        assert!(cmds.iter().any(|(k, _)| k == "Strg+Z"), "{cmds:?}");
+        // found by the keys as they are shown
+        let (cmds, _) = rows(l, false, "strg+umschalt+s", WIN);
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
     }
 
     /// On macOS every key of the list, and every hint in its text, reads in the system's names:

@@ -4,6 +4,7 @@
 
 import { Prim, domain, dressed, fmtAuto, localNum, shownOr, unitText } from "./spec";
 import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, xAxis, yGrid, yLabels } from "./common";
+import { cut, nothing } from "./runtime/cuts";
 import { bar, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
 import { word } from "./runtime/strings";
 
@@ -132,7 +133,11 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const vals = values(d);
     const b = bins(vals, count, size);
     if (!b) {
+        nothing((out && out.cuts) || [], false);
         return prims;
+    }
+    if (size > 0 && b.size > size) {
+        cut((out && out.cuts) || [], "Bins widened: at most {0}", MAX_BINS);
     }
     let total = 0;
     for (const c of b.counts) {

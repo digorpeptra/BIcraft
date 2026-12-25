@@ -17,6 +17,7 @@
 //! Calendar references are not evaluated.
 
 use bicraft_dax::ast::Expr;
+use bicraft_daxlang::{bracket, quote_table};
 
 use super::super::Fail;
 use super::{Engine, Scope, V, arg, dax_error, keyword, need, unsupported};
@@ -26,14 +27,6 @@ enum Object {
     Table(String),
     Column { table: String, name: String },
     Measure { table: String, name: String },
-}
-
-fn quote_table(name: &str) -> String {
-    format!("'{}'", name.replace('\'', "''"))
-}
-
-fn bracket(name: &str) -> String {
-    format!("[{}]", name.replace(']', "]]"))
 }
 
 impl Engine<'_, '_> {

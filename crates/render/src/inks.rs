@@ -227,16 +227,28 @@ fn round(cx: f64, cy: f64, r: f64) -> Vec<Pt> {
         .collect()
 }
 
-/// A line cut into dashes of `pattern`.
+/// A line cut into dashes of `pattern`, longer ones where the line would have more than
+/// [`MAX_LINES`] of them: it always goes on to its last point.
 fn dashed(points: &[Pt], pattern: &[f32]) -> Vec<(Pt, Pt)> {
     let mut out = Vec::new();
-    let mut parts = pattern.iter().map(|x| f64::from(*x)).cycle();
+    let whole: f64 = points
+        .iter()
+        .zip(points.iter().skip(1))
+        .map(|(p, q)| (q.0 - p.0).hypot(q.1 - p.1))
+        .filter(|len| len.is_finite())
+        .sum();
+    let unit: f64 = pattern.iter().map(|x| f64::from(*x)).sum();
+    let count = whole / unit.max(0.1) * pattern.len() as f64 / 2.0;
+    let longer = (count / MAX_LINES as f64).max(1.0);
+    // a corner of the line cuts a dash in two
+    let most = points.len().saturating_add(MAX_LINES + 1);
+    let mut parts = pattern.iter().map(|x| f64::from(*x) * longer).cycle();
     let (mut left, mut on) = (parts.next().unwrap_or(0.0), true);
     for (p, q) in points.iter().zip(points.iter().skip(1)) {
         let (dx, dy) = (q.0 - p.0, q.1 - p.1);
         let len = (dx * dx + dy * dy).sqrt();
         let mut done = 0.0;
-        while len.is_finite() && done < len && left > 0.0 && out.len() < MAX_LINES {
+        while len.is_finite() && done < len && left > 0.0 && out.len() < most {
             let to = (done + left).min(len);
             let on_line = |d: f64| (p.0 + dx * d / len, p.1 + dy * d / len);
             if on {
@@ -336,7 +348,9 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
             fill,
             opacity,
             deco,
-        } if *opacity > 0.0 => (round(*cx, *cy, *r), (*cx, *cy), *r, deco.ink, fill),
+        } if *opacity > 0.0 || (deco.sw > 0.0 && !deco.stroke.is_empty()) => {
+            (round(*cx, *cy, *r), (*cx, *cy), *r, deco.ink, fill)
+        }
         Prim::Poly {
             points, fill, ink, ..
         } => {

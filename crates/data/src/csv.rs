@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use crate::textforms::{self, Doubt, Inference, Watch, decimal_commas};
 use crate::value::{self, Culture};
 use crate::{CellValue, ColumnData, DataType, Error, Limits, TableData};
 
@@ -240,7 +241,11 @@ fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
 fn detect_delimiter(text: &str, limits: &Limits) -> char {
     const SAMPLE: usize = 20;
     let mut best = (',', 0usize, false);
+    let decimal_commas = decimal_commas(text);
     for cand in ['\t', ';', ','] {
+        if cand == ',' && decimal_commas {
+            continue;
+        }
         let mut rec = Records::new(text, cand, limits);
         let mut counts = Vec::new();
         while counts.len() < SAMPLE {
@@ -299,6 +304,35 @@ pub fn read_csv(bytes: &[u8], opts: &CsvOptions) -> Result<TableData, Error> {
             read_text(&text, delim, opts)
         }
     }
+}
+
+/// [`read_csv`], with the remarks on what its values may be instead; `told`: the caller gave the
+/// file's culture.
+pub fn read_csv_remarked(
+    bytes: &[u8],
+    opts: &CsvOptions,
+    told: bool,
+) -> Result<(TableData, Vec<Doubt>), Error> {
+    let data = read_csv(bytes, opts)?;
+    let texts = CsvOptions {
+        infer_types: false,
+        column_types: Vec::new(),
+        ..opts.clone()
+    };
+    let texts = read_csv(bytes, &texts)?;
+    let watched = data.columns().iter().zip(texts.columns()).map(|(c, t)| {
+        let mut w = Watch::new(&c.name, c.data_type, opts.culture);
+        for v in &t.values {
+            let text = match v {
+                CellValue::Text(t) => Some(t.as_str()),
+                _ => None,
+            };
+            w.add(text, |t| textforms::read(t, c.data_type, opts.culture).ok());
+        }
+        w
+    });
+    let doubts = textforms::doubts(watched.collect(), told);
+    Ok((data, doubts))
 }
 
 /// The record-level checks of [`read_text`] in its order (syntax, field count, row count,
@@ -420,7 +454,7 @@ fn cell_value(f: Field, t: DataType, culture: Culture) -> Result<CellValue, Stri
     }
     match t {
         DataType::String | DataType::Unknown | DataType::Variant => Ok(CellValue::Text(f.text)),
-        _ => value::parse_text_as(&f.text, t, culture),
+        _ => textforms::read(&f.text, t, culture),
     }
 }
 
@@ -435,87 +469,6 @@ fn infer_type(cells: &[Field], culture: Culture) -> DataType {
         }
     }
     inf.result()
-}
-
-/// Type inference over a column's texts, in pieces that merge (the fast reader infers each
-/// chunk of a column on its own thread).
-#[derive(Debug, Clone, Copy)]
-struct Inference {
-    alive: [bool; 4],
-    any: bool,
-    currency: bool,
-}
-
-impl Inference {
-    const CANDIDATES: [DataType; 4] = [
-        DataType::Int64,
-        DataType::Double,
-        DataType::DateTime,
-        DataType::Boolean,
-    ];
-
-    fn new() -> Self {
-        Self {
-            alive: [true; 4],
-            any: false,
-            currency: false,
-        }
-    }
-
-    /// Adds one cell's text; `false` once no candidate is left (the column is text).
-    fn add(&mut self, text: &str, culture: Culture) -> bool {
-        let parses = |t: DataType, s: &str| match t {
-            DataType::Int64 => value::fast_int(s).is_some() || value::parse_int(s).is_some(),
-            DataType::Double => {
-                value::parse_double(s, culture.decimal_separator).is_some()
-                    || culture
-                        .without_currency(s)
-                        .is_some_and(|n| value::parse_double(&n, culture.decimal_separator).is_some())
-            }
-            DataType::DateTime => value::parse_datetime(s, culture).is_some(),
-            _ => value::parse_bool(s).is_some(),
-        };
-        let s = text.trim();
-        if s.is_empty() {
-            return true;
-        }
-        self.any = true;
-        if culture.without_currency(s).is_some() {
-            self.currency = true;
-        }
-        for (ok, t) in self.alive.iter_mut().zip(Self::CANDIDATES) {
-            if *ok && !parses(t, s) {
-                *ok = false;
-            }
-        }
-        self.alive.contains(&true)
-    }
-
-    fn merge(&mut self, other: &Inference) {
-        for (a, b) in self.alive.iter_mut().zip(other.alive) {
-            *a &= b;
-        }
-        self.any |= other.any;
-        self.currency |= other.currency;
-    }
-
-    /// First type in the order int64 → double → dateTime → boolean that every non-empty cell
-    /// parses as; else string (also when every cell is empty).
-    fn result(&self) -> DataType {
-        if !self.any || !self.alive.contains(&true) {
-            return DataType::String;
-        }
-        match self
-            .alive
-            .iter()
-            .zip(Self::CANDIDATES)
-            .find(|(ok, _)| **ok)
-            .map_or(DataType::String, |(_, t)| t)
-        {
-            DataType::Double if self.currency => DataType::Decimal,
-            t => t,
-        }
-    }
 }
 
 /// CSV writing options.
@@ -971,6 +924,33 @@ mod tests {
     /// embedded line breaks, empty and blank fields, malformed records, cultures, inferred and
     /// explicit types, with and without a header. Chunks are tiny in tests (`MIN_CHUNK`).
     #[test]
+    fn numbers_and_dates_written_with_arabic_digits_are_read() {
+        let csv = "التاريخ;الكمية;المبلغ;المنتج\n٠٣/٠١/٢٠٢٥;٢٦;١٬٦٣٤٫٣٢;شاي ٢٥٠\n\u{200f}28\u{200f}/11\u{200f}/2025;۷;-٠٫٥;٧\n";
+        for name in ["ar-EG", "ar-MA"] {
+            let culture = Culture::from_name(name);
+            let opts = CsvOptions {
+                culture,
+                ..CsvOptions::new()
+            };
+            let t = read_csv(csv.as_bytes(), &opts).unwrap();
+            assert_eq!(
+                types(&t),
+                [
+                    DataType::DateTime,
+                    DataType::Int64,
+                    DataType::Double,
+                    DataType::String
+                ]
+            );
+            assert_eq!(values(&t, 0), [DateTime(45660.0), DateTime(45989.0)]);
+            assert_eq!(values(&t, 1), [Int(26), Int(7)]);
+            assert_eq!(values(&t, 2), [Real(1634.32), Real(-0.5)]);
+            // a text keeps the digits it was written with
+            assert_eq!(values(&t, 3), [Text("شاي ٢٥٠".into()), Text("٧".into())]);
+        }
+    }
+
+    #[test]
     fn fast_reader_matches_the_sequential_reader() {
         const CELLS: &[&str] = &[
             "1",
@@ -999,6 +979,11 @@ mod tests {
             "true",
             "FALSE",
             "é",
+            "٢٦",
+            "-١٬٢٣٤٫٥",
+            "٠٥/٠١/٢٠٢٦",
+            "\u{200f}5\u{200f}/1\u{200f}/2026",
+            "\u{200f}",
             "NaN",
             "inf",
             "5.",

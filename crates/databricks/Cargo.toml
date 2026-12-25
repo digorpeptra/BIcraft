@@ -12,7 +12,7 @@ exclude.workspace = true
 [dependencies]
 bicraft-locale.workspace = true
 bicraft-env.workspace = true
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["http"] }
 serde_json.workspace = true
 # Blocking HTTPS client with rustls (aws-lc-rs) and the bundled Mozilla roots (webpki-roots), the same
 # configuration `cargo xtask schema-watch` already uses: no async runtime, no OpenSSL, static on

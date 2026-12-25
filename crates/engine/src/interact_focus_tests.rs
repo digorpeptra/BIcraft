@@ -197,3 +197,25 @@ fn the_table_goes_under_or_beside_the_visual() {
     assert_eq!(interaction(&s)["table_layout"], "under");
     assert_eq!(s.report, report);
 }
+
+/// A parameter no action takes is a misspelling, whatever the action (G476): it ran without a word.
+#[test]
+fn a_misspelt_parameter_of_an_action_is_refused() {
+    let (mut s, page, _, _) = session();
+    for p in [
+        json!({"action": "page", "page": page, "pagee": 1}),
+        json!({"action": "reset", "al": true}),
+    ] {
+        let e = s.execute("view.interact", &p).unwrap_err();
+        assert!(e.to_string().contains("unknown parameter"), "{p}: {e}");
+    }
+    // what the command's form offers is taken
+    let form = crate::COMMANDS
+        .iter()
+        .find(|c| c.id == "view.interact")
+        .unwrap()
+        .form;
+    for f in form {
+        assert!(super::ACTION_PARAMS.contains(&f.name), "{}", f.name);
+    }
+}

@@ -1,0 +1,564 @@
+//! The visuals' answers a session keeps for all its callers (`docs/web-deployment.md`, "Many
+//! readers"): the readers of one report ask the same questions, and each question is evaluated
+//! once.
+//!
+//! Role: cache visual row (server)
+//!
+//! - **Whose rows.** An answer is kept under whose rows it was computed from ([`Rows`]: the data as
+//!   stored, or one set of model roles) and its key (the data, the model, the visual, its filters,
+//!   the day). The two are compared whole: callers under other roles never meet.
+//! - **Without the evaluation state.** The evaluation state is held for a whole evaluation; an
+//!   answer already here is given while another one runs.
+//! - **Once.** An evaluation takes its question's turn ([`Answers::ask`]); another caller with the
+//!   same question waits for it ([`Answers::wait`]) and holds no state meanwhile, so nobody waits
+//!   for someone who waits for them.
+//! - **Bounded.** The answers hold [`MAX_BYTES`] at most (a quarter of the memory budget when there
+//!   is one), counted in the process' memory pool under a limit; the least recently used go first.
+//!   A server's session never changes, so nothing else would ever empty them.
+//! - **A refusal for memory is not for ever.** Others let go of what they held: it is given for
+//!   [`REFUSED_FOR`], then the question is evaluated again.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::fork::StateRef;
+use super::rls::{Ident, Share};
+use super::{PreviewCache, State};
+use crate::Session;
+use crate::visual_rows::{Held, Wholes};
+
+/// Most bytes the answers hold together (estimated, [`weight`]) without a memory budget.
+const MAX_BYTES: usize = 256 << 20;
+/// How long a refusal for want of memory is given: a page read again and again does not try each
+/// time.
+const REFUSED_FOR: Duration = Duration::from_secs(10);
+/// Longest wait between two looks at the caller's cancel flag.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Whose rows an answer was computed from: every row (`None`), or those some model roles keep.
+pub(super) type Rows = Option<Arc<Ident>>;
+
+type Key = (Rows, u64);
+
+#[derive(Default)]
+pub(super) struct Answers {
+    kept: Mutex<Kept>,
+    /// Notified when an evaluation ends its turn.
+    ended: Condvar,
+    /// The whole results of the visuals last read in windows (`visual.rows`), cut into windows
+    /// without evaluating them again.
+    wholes: Mutex<Wholes<Key>>,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// Each answer, its weight and when it was last given.
+    answers: HashMap<Key, (Arc<Value>, usize, u64)>,
+    /// The refusals for want of memory among them, with when each was made.
+    refused: HashMap<Key, Instant>,
+    bytes: usize,
+    tick: u64,
+    /// The questions being evaluated now.
+    running: HashSet<Key>,
+    /// Tests: the turns given.
+    #[cfg(test)]
+    turns: u64,
+    /// The memory budget's share, when there is one.
+    cap: Option<usize>,
+    res: bicraft_mem::Reservation,
+}
+
+/// What [`Answers::ask`] says of a question.
+pub(super) enum Ask<'a> {
+    Kept(Arc<Value>),
+    /// Another caller evaluates it.
+    Running,
+    /// The caller evaluates it, and gives the answer with [`Turn::keep`].
+    Mine(Turn<'a>),
+}
+
+/// A question the caller evaluates; its turn ends when dropped.
+pub(super) struct Turn<'a> {
+    answers: &'a Answers,
+    key: Key,
+}
+
+impl Turn<'_> {
+    /// Keeps `answer`, computed from the rows of `rows` (the caller's alone when the evaluation read
+    /// who they are).
+    pub(super) fn keep(self, rows: &Rows, answer: Arc<Value>) {
+        self.answers.insert(rows, self.key.1, answer);
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.answers.lock().running.remove(&self.key);
+        self.answers.ended.notify_all();
+    }
+}
+
+impl Answers {
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn get(&self, rows: &Rows, key: u64) -> Option<Arc<Value>> {
+        self.lock().get(&(rows.clone(), key))
+    }
+
+    pub(super) fn ask(&self, rows: &Rows, key: u64) -> Ask<'_> {
+        let key = (rows.clone(), key);
+        let mut g = self.lock();
+        if let Some(a) = g.get(&key) {
+            return Ask::Kept(a);
+        }
+        if !g.running.insert(key.clone()) {
+            return Ask::Running;
+        }
+        #[cfg(test)]
+        {
+            g.turns += 1;
+        }
+        Ask::Mine(Turn { answers: self, key })
+    }
+
+    /// Waits until nobody evaluates the question, or `until`, or `stop`. The caller holds no
+    /// evaluation state: the one it waits for may need it.
+    pub(super) fn wait(&self, rows: &Rows, key: u64, until: Instant, stop: &dyn Fn() -> bool) {
+        let key = (rows.clone(), key);
+        let mut g = self.lock();
+        while g.running.contains(&key) && !stop() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            g = self
+                .ended
+                .wait_timeout(g, left.min(LOOK))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    pub(super) fn insert(&self, rows: &Rows, key: u64, answer: Arc<Value>) {
+        let size = weight(&answer);
+        self.lock().insert((rows.clone(), key), answer, size);
+    }
+
+    pub(super) fn wholes(&self) -> MutexGuard<'_, Wholes<Key>> {
+        self.wholes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops the whole results kept, for a reservation that does not fit under the memory limit: the
+    /// bytes given back (none while a caller reads them).
+    pub(super) fn release_wholes(&self) -> usize {
+        self.wholes.try_lock().map_or(0, |mut w| w.release())
+    }
+
+    pub(super) fn clear(&self) {
+        self.wholes().clear();
+        let mut g = self.lock();
+        g.answers.clear();
+        g.refused.clear();
+        g.bytes = 0;
+        g.res.set(0);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.lock().answers.len()
+    }
+
+    /// The memory budget and the pool of the session's evaluations.
+    pub(super) fn follow(&self, budget: Option<usize>, pool: &'static bicraft_mem::Pool) {
+        let mut g = self.lock();
+        g.cap = budget.map(|b| b / 4);
+        if !g.res.is_bound() && pool.limit().is_some() {
+            g.res = pool.empty(bicraft_mem::Class::Kept);
+            let bytes = g.bytes;
+            g.res.set(bytes);
+        }
+        let cap = g.cap();
+        g.shrink(cap);
+    }
+
+    /// What `dax.memory` says of them: the answers, and the whole results kept for their windows.
+    pub(super) fn report(&self) -> Value {
+        let (kept, bytes) = {
+            let g = self.lock();
+            (g.answers.len(), g.bytes)
+        };
+        json!({"kept": kept, "bytes": bytes, "window_bytes": self.wholes().bytes()})
+    }
+
+    /// The bytes held (tests).
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.lock().bytes
+    }
+}
+
+impl bicraft_mem::Evictor for Answers {
+    fn evict(&self, want: usize) -> usize {
+        // the whole results first: their windows evaluate them again
+        let freed = self.release_wholes();
+        let Some(left) = want.checked_sub(freed).filter(|left| *left > 0) else {
+            return freed;
+        };
+        let Ok(mut g) = self.kept.try_lock() else {
+            return freed;
+        };
+        let before = g.bytes;
+        g.shrink(before.saturating_sub(left));
+        freed.saturating_add(before.saturating_sub(g.bytes))
+    }
+}
+
+impl Kept {
+    fn cap(&self) -> usize {
+        self.cap.unwrap_or(MAX_BYTES).min(MAX_BYTES)
+    }
+
+    fn get(&mut self, key: &Key) -> Option<Arc<Value>> {
+        if self
+            .refused
+            .get(key)
+            .is_some_and(|at| at.elapsed() >= REFUSED_FOR)
+        {
+            self.remove(key);
+        }
+        self.tick = self.tick.saturating_add(1);
+        let (answer, _, used) = self.answers.get_mut(key)?;
+        *used = self.tick;
+        Some(Arc::clone(answer))
+    }
+
+    fn insert(&mut self, key: Key, answer: Arc<Value>, size: usize) {
+        self.remove(&key);
+        let cap = self.cap();
+        if size > cap / 4 {
+            return;
+        }
+        if self.bytes.saturating_add(size) > cap {
+            // a quarter at once: the next answers then need no other look at them all
+            self.shrink((cap - cap / 4).saturating_sub(size));
+        }
+        if self.res.try_grow(size).is_err() {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(size);
+        let reason = answer.get("reason").and_then(Value::as_str);
+        if reason.is_some_and(bicraft_mem::Refused::is_said_in) {
+            self.refused.insert(key.clone(), Instant::now());
+        }
+        self.answers.insert(key, (answer, size, self.tick));
+    }
+
+    fn remove(&mut self, key: &Key) {
+        self.refused.remove(key);
+        if let Some((_, size, _)) = self.answers.remove(key) {
+            self.bytes = self.bytes.saturating_sub(size);
+            self.res.shrink_to(self.bytes);
+        }
+    }
+
+    /// Drops the least recently used answers until at most `bytes` are held.
+    fn shrink(&mut self, bytes: usize) {
+        if self.bytes <= bytes {
+            return;
+        }
+        let mut oldest: Vec<(u64, Key)> = self.answers.iter().map(|(k, a)| (a.2, k.clone())).collect();
+        oldest.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in oldest {
+            if self.bytes <= bytes {
+                break;
+            }
+            self.remove(&key);
+        }
+    }
+}
+
+/// About how many bytes `v` holds.
+fn weight(v: &Value) -> usize {
+    let own = std::mem::size_of::<Value>();
+    let inside = match v {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => a.iter().map(weight).fold(0, usize::saturating_add),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| k.capacity().saturating_add(48).saturating_add(weight(v)))
+            .fold(0, usize::saturating_add),
+        _ => 0,
+    };
+    own.saturating_add(inside)
+}
+
+/// An evaluation state's access to the answers: those of the rows it reads.
+#[derive(Clone, Default)]
+pub(super) struct Results {
+    pub(super) answers: Arc<Answers>,
+    pub(super) rows: Rows,
+}
+
+impl Results {
+    pub(super) fn get(&self, key: u64) -> Option<Arc<Value>> {
+        self.answers.get(&self.rows, key)
+    }
+
+    pub(super) fn insert(&self, key: u64, answer: &Value) {
+        self.answers.insert(&self.rows, key, Arc::new(answer.clone()));
+    }
+}
+
+/// A caller asking for answers: the evaluation state is taken at the first question that has none.
+pub(super) struct Asker<'a> {
+    s: &'a Session,
+    pub(super) results: Results,
+    st: Option<StateRef<'a>>,
+    data: Option<(u64, u64)>,
+}
+
+impl<'a> Asker<'a> {
+    pub(super) fn new(s: &'a Session) -> Self {
+        let mut asker = Asker {
+            s,
+            results: Results {
+                answers: Arc::clone(&s.preview.answers),
+                rows: s.preview.rows_now(s),
+            },
+            st: None,
+            data: None,
+        };
+        // the caller's own until its state says whose rows it shares
+        let own = |rows: &Rows| rows.as_ref().is_some_and(|r| r.share == Share::Own);
+        if own(&asker.results.rows) {
+            asker.state();
+        }
+        asker
+    }
+
+    pub(super) fn state(&mut self) -> &mut State {
+        let st = self.st.get_or_insert_with(|| self.s.preview.acquire(self.s));
+        self.results.rows.clone_from(&st.results.rows);
+        st
+    }
+
+    /// The evaluation state, when it is taken.
+    pub(super) fn held(&mut self) -> Option<&mut State> {
+        self.st.as_deref_mut()
+    }
+
+    /// Gives the evaluation state back: before waiting for another caller, who may need it.
+    pub(super) fn release(&mut self) {
+        self.st = None;
+    }
+
+    /// The generation of the data and the hash of the model, parts of every key.
+    pub(super) fn data(&mut self) -> (u64, u64) {
+        if let Some(d) = self.data.or_else(|| self.s.preview.data_now(self.s)) {
+            self.data = Some(d);
+            return d;
+        }
+        let s = self.s;
+        let st = self.state();
+        let d = (st.generation, st.model_hash(s));
+        self.data = Some(d);
+        d
+    }
+
+    /// Whose answers this caller's evaluation gives: the caller's alone once it read who they are.
+    pub(super) fn rows(&self) -> Rows {
+        match &self.st {
+            Some(st) if st.asked_who() => self.s.preview.own_rows(self.s),
+            _ => self.results.rows.clone(),
+        }
+    }
+
+    /// Keeps `answer`, unless its evaluation was stopped.
+    pub(super) fn keep(&self, key: u64, answer: &Value) {
+        if !self.s.is_cancelled() {
+            self.results
+                .answers
+                .insert(&self.rows(), key, Arc::new(answer.clone()));
+        }
+    }
+
+    /// The answer kept under `key`; else the caller's turn to evaluate it (`None`: another caller's
+    /// evaluation went on past `until`).
+    pub(super) fn turn(&mut self, key: u64, until: Instant) -> Result<Arc<Value>, Option<Turn<'a>>> {
+        loop {
+            match self.s.preview.answers.ask(&self.results.rows, key) {
+                Ask::Kept(d) => return Ok(d),
+                Ask::Mine(turn) => return Err(Some(turn)),
+                Ask::Running => {
+                    if Instant::now() >= until || self.s.is_cancelled() {
+                        return Err(None);
+                    }
+                    self.release();
+                    let stop = || self.s.is_cancelled();
+                    self.results.answers.wait(&self.results.rows, key, until, &stop);
+                }
+            }
+        }
+    }
+
+    /// The answer kept under `key`, else what `evaluate` gives.
+    pub(super) fn answer(&mut self, key: u64, evaluate: impl FnOnce(&mut State) -> Value) -> Arc<Value> {
+        let turn = match self.turn(key, Instant::now() + TURN) {
+            Ok(d) => return d,
+            Err(turn) => turn,
+        };
+        let d = Arc::new(evaluate(self.state()));
+        if let Some(turn) = turn.filter(|_| !self.s.is_cancelled()) {
+            turn.keep(&self.rows(), Arc::clone(&d));
+        }
+        d
+    }
+
+    /// The whole result kept under `key` for its windows.
+    pub(super) fn whole(&self, key: u64) -> Option<Arc<Held>> {
+        self.results
+            .answers
+            .wholes()
+            .get((self.results.rows.clone(), key))
+    }
+}
+
+/// Longest wait for another caller's evaluation of a small question.
+const TURN: Duration = Duration::from_secs(5);
+
+impl PreviewCache {
+    /// Tests: the answers kept now.
+    #[cfg(test)]
+    pub(crate) fn answers_kept(&self) -> usize {
+        self.answers.len()
+    }
+
+    /// Tests: the questions evaluated so far.
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> u64 {
+        self.answers.lock().turns
+    }
+
+    /// Whose rows the current call reads.
+    fn rows_now(&self, s: &Session) -> Rows {
+        let served = crate::call_scope::served_now().is_some();
+        s.security_now()
+            .map(|v| Arc::new(self.secured.ident(s, &v, served)))
+    }
+
+    /// The same, the caller told apart from the others who hold the same roles.
+    fn own_rows(&self, s: &Session) -> Rows {
+        let served = crate::call_scope::served_now().is_some();
+        s.security_now().map(|who| {
+            Arc::new(Ident {
+                who,
+                served,
+                share: Share::Own,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interact::ViewAs;
+
+    fn role(name: &str) -> Rows {
+        let v = ViewAs {
+            roles: vec![name.into()],
+            ..ViewAs::default()
+        };
+        Some(Arc::new(Ident {
+            who: Ok(v),
+            served: true,
+            share: Share::Roles,
+        }))
+    }
+
+    #[test]
+    fn an_answer_is_given_under_the_rows_it_was_computed_from_only() {
+        let a = Answers::default();
+        a.insert(&role("East"), 1, Arc::new(json!("east")));
+        assert_eq!(a.get(&role("East"), 1).as_deref(), Some(&json!("east")));
+        assert!(a.get(&role("West"), 1).is_none());
+        assert!(a.get(&None, 1).is_none());
+        assert!(matches!(a.ask(&role("West"), 1), Ask::Mine(_)));
+    }
+
+    #[test]
+    fn a_question_is_evaluated_once_at_a_time() {
+        let a = Answers::default();
+        let Ask::Mine(turn) = a.ask(&None, 7) else {
+            panic!("the first caller evaluates it");
+        };
+        assert!(matches!(a.ask(&None, 7), Ask::Running));
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                a.wait(&None, 7, Instant::now() + Duration::from_secs(60), &|| false);
+                a.get(&None, 7)
+            });
+            turn.keep(&None, Arc::new(json!([1])));
+            assert_eq!(waiting.join().unwrap().as_deref(), Some(&json!([1])));
+        });
+        // a turn that gave nothing leaves the question to the next caller
+        drop(a.ask(&None, 8));
+        assert!(matches!(a.ask(&None, 8), Ask::Mine(_)));
+    }
+
+    #[test]
+    fn a_caller_who_left_stops_waiting() {
+        let a = Answers::default();
+        let _turn = a.ask(&None, 1);
+        let start = Instant::now();
+        a.wait(&None, 1, start + Duration::from_secs(600), &|| true);
+        assert!(start.elapsed() < Duration::from_secs(300));
+    }
+
+    #[test]
+    fn a_refusal_for_memory_is_asked_again_after_a_while() {
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(1000));
+        let e = pool.reserve(bicraft_mem::Class::Query, 2000).unwrap_err();
+        let a = Answers::default();
+        let refused = json!({"status": "error", "reason": format!("a column needs 2 KB: {e}")});
+        a.insert(&None, 1, Arc::new(refused));
+        a.insert(
+            &None,
+            2,
+            Arc::new(json!({"status": "error", "reason": "unknown column"})),
+        );
+        assert!(a.get(&None, 1).is_some(), "not at each read");
+        // as if both were made a while ago
+        let ago = Instant::now().checked_sub(REFUSED_FOR);
+        for at in a.lock().refused.values_mut() {
+            *at = ago.unwrap();
+        }
+        assert!(matches!(a.ask(&None, 1), Ask::Mine(_)));
+        assert!(a.get(&None, 2).is_some(), "the memory changes nothing to it");
+    }
+
+    #[test]
+    fn the_least_recently_used_answers_make_room() {
+        let a = Answers::default();
+        let big = Arc::new(json!("x".repeat(1 << 20)));
+        a.follow(Some(40 << 20), bicraft_mem::global());
+        for k in 0..100 {
+            a.insert(&None, k, Arc::clone(&big));
+            assert!(a.get(&None, 0).is_some(), "used all the time, at {k}");
+            assert!(a.bytes() <= 10 << 20, "{}", a.bytes());
+        }
+        assert!(a.get(&None, 1).is_none() && a.get(&None, 99).is_some());
+        // an answer too large to keep takes nothing away
+        let kept = a.len();
+        a.insert(&None, 200, Arc::new(json!("x".repeat(9 << 20))));
+        assert_eq!(a.len(), kept);
+        a.clear();
+        assert_eq!((a.len(), a.bytes()), (0, 0));
+    }
+}

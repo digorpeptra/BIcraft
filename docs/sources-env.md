@@ -13,7 +13,8 @@ in the model's M text, without running it:
 
 All of them work on PBIP projects (TMDL and TMSL), model.bim files and PBIT templates. On a PBIX
 that stores data, the writing commands are refused (only `dry_run` works), because the stored rows
-would no longer match the queries. Save the PBIX as a PBIP first, then refresh it in Desktop.
+would no longer match the queries. Save the PBIX as a PBIP first, then refresh it (`bicraft-cli refresh`,
+or Desktop).
 
 ## What counts as a source
 

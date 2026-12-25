@@ -6,10 +6,22 @@
 //! It also decides where BIcraft keeps its per-user folders ([`app_dir`]): the user's profile,
 //! or, in portable mode, a `data` folder next to the executable ([`Placement`]).
 //!
-//! And it makes the temporary folders BIcraft works in ([`scratch`]).
+//! And it makes the temporary folders BIcraft works in ([`scratch`]), and writes files so that a
+//! crash or a full disk leaves the old ones ([`files`], [`changes`]), within the time ([`deadline`])
+//! and the room ([`quota`]) a server gives.
+//!
+//! With the feature `authority`, it reads the authorities of the user's organization for every TLS
+//! client ([`authority`]), which send their requests through the proxy the network needs ([`proxy`]).
 //!
 //! A foundation crate: no workspace dependency, usable by every layer (`cargo xtask layers`).
 
+#[cfg(feature = "authority")]
+pub mod authority;
+pub mod changes;
+pub mod deadline;
+pub mod files;
+pub mod proxy;
+pub mod quota;
 pub mod scratch;
 pub mod timings;
 
@@ -32,6 +44,13 @@ pub fn var(name: &str) -> Result<String, VarError> {
         None => Err(VarError::NotPresent),
         Some(v) => v.into_string().map_err(VarError::NotUnicode),
     }
+}
+
+/// The user name and password the variables `user` and `password` hold: none when either is
+/// missing or the user name is blank (a password may be empty).
+pub fn sign_in(user: &str, password: &str) -> Option<(String, String)> {
+    let user = var(user).ok().filter(|u| !u.trim().is_empty())?;
+    Some((user, var(password).ok()?))
 }
 
 /// The kind of per-user folder BIcraft keeps files in.
@@ -246,6 +265,10 @@ pub fn app_dir_for(os: Os, folder: Folder, env: impl Fn(&str) -> Option<OsString
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 
 #[cfg(test)]
 mod tests {

@@ -36,6 +36,7 @@ use bicraft_data::stamp::{SourceKind, Trace, stamp};
 use bicraft_model::{SemanticModel, Table};
 use bicraft_vertipaq::CellValue;
 
+use super::crc_file::{In, Out};
 use super::store::{Codes, ColData, Derived, LiteralTable};
 use crate::Session;
 
@@ -83,6 +84,8 @@ pub(crate) enum Place {
     /// [`folder`]; nothing in this crate's tests, which give their own.
     #[default]
     User,
+    /// A folder of the caller's ([`Session::set_table_cache`]).
+    Named(PathBuf),
     /// Tests: this folder, every load worth keeping.
     #[cfg(test)]
     Folder(PathBuf),
@@ -109,11 +112,43 @@ impl KeptTables {
         }
     }
 
+    /// Empties the folder of the tables kept and of what a stopped writer left: the folder, the
+    /// files removed and their bytes.
+    pub(crate) fn clear(&self) -> (Option<PathBuf>, usize, u64) {
+        self.finish();
+        let (mut files, mut bytes) = (0usize, 0u64);
+        let dir = self.dir().map(|(d, _)| d);
+        for e in dir
+            .iter()
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flatten()
+            .flatten()
+        {
+            let path = e.path();
+            // a folder the variable names may hold other files
+            let named = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            let ours = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x == EXT || x.starts_with("tmp"));
+            let len = e.metadata().map_or(0, |m| m.len());
+            if named && ours && std::fs::remove_file(&path).is_ok() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(len);
+            }
+        }
+        (dir, files, bytes)
+    }
+
     /// The folder, and whether every load is worth keeping.
     fn dir(&self) -> Option<(PathBuf, bool)> {
         match &self.place {
             Place::User if cfg!(test) => None,
             Place::User => folder().map(|d| (d, false)),
+            Place::Named(d) => Some((d.clone(), false)),
             #[cfg(test)]
             Place::Folder(d) => Some((d.clone(), true)),
         }
@@ -218,6 +253,11 @@ fn build() -> u64 {
 }
 
 impl Slot {
+    /// Whether an earlier load left a file here; [`Self::load`] says whether its rows still hold.
+    pub(super) fn is_kept(&self) -> bool {
+        self.path.is_file()
+    }
+
     /// The rows kept, when every source still has the content they were read from; `None` when
     /// there are none, or more than `max_rows` (the query then says so itself).
     pub(super) fn load(&self, max_rows: usize) -> Option<LiteralTable> {
@@ -227,19 +267,9 @@ impl Slot {
         }
         let f = std::fs::File::open(&self.path).ok()?;
         let len = f.metadata().ok()?.len();
-        let mut r = In {
-            r: std::io::BufReader::with_capacity(1 << 20, f),
-            crc: crc32fast::Hasher::new(),
-            left: len.saturating_sub(4),
-        };
+        let mut r = In::new(std::io::BufReader::with_capacity(1 << 20, f), len, MAX_STR);
         let got = match read_file(&mut r, max_rows) {
-            Kept::Table(t) => {
-                let mut tail = [0u8; 4];
-                (r.left == 0
-                    && r.r.read_exact(&mut tail).is_ok()
-                    && u32::from_le_bytes(tail) == r.crc.finalize())
-                .then_some(t)
-            }
+            Kept::Table(t) => r.ends_well().then_some(t),
             Kept::TooManyRows => return None,
             Kept::Stale => None,
         };
@@ -502,11 +532,7 @@ fn write_file(
     sources: &[(SourceKind, &str, Digest)],
     max: u64,
 ) -> std::io::Result<()> {
-    let mut w = Out {
-        w: std::io::BufWriter::with_capacity(1 << 20, f),
-        crc: crc32fast::Hasher::new(),
-        left: max,
-    };
+    let mut w = Out::new(std::io::BufWriter::with_capacity(1 << 20, f), max);
     w.bytes(MAGIC)?;
     w.u64(sources.len() as u64)?;
     for (kind, path, digest) in sources {
@@ -522,8 +548,8 @@ fn write_file(
         let Some(c) = data.columns.get(name) else { continue };
         w.str(name)?;
         w.u64(c.values.len() as u64)?;
-        for v in &c.values {
-            match v {
+        for v in c.values.cells() {
+            match v.as_ref() {
                 CellValue::Null => w.bytes(&[0])?,
                 CellValue::Int(n) => w.tagged(1, &n.to_le_bytes())?,
                 CellValue::Real(x) => w.tagged(2, &x.to_bits().to_le_bytes())?,
@@ -550,37 +576,10 @@ fn write_file(
             w.bytes(&buf)?;
         }
     }
-    let crc = w.crc.finalize();
-    w.w.write_all(&crc.to_le_bytes())?;
-    w.w.flush()
-}
-
-struct Out<W: Write> {
-    w: W,
-    crc: crc32fast::Hasher,
-    /// Bytes the file may still take.
-    left: u64,
+    w.finish()?.flush()
 }
 
 impl<W: Write> Out<W> {
-    fn bytes(&mut self, b: &[u8]) -> std::io::Result<()> {
-        self.left = self
-            .left
-            .checked_sub(b.len() as u64)
-            .ok_or_else(|| std::io::Error::other("larger than the cache folder"))?;
-        self.crc.update(b);
-        self.w.write_all(b)
-    }
-
-    fn u64(&mut self, v: u64) -> std::io::Result<()> {
-        self.bytes(&v.to_le_bytes())
-    }
-
-    fn str(&mut self, s: &str) -> std::io::Result<()> {
-        self.u64(s.len() as u64)?;
-        self.bytes(s.as_bytes())
-    }
-
     fn tagged(&mut self, tag: u8, b: &[u8]) -> std::io::Result<()> {
         self.bytes(&[tag])?;
         self.bytes(b)
@@ -653,7 +652,7 @@ fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<HashMap<String, Ar
         }
         let width = width(count);
         let mut left = rows.checked_mul(width)?;
-        if count == 0 || left as u64 > r.left {
+        if count == 0 || left as u64 > r.left() {
             return None;
         }
         let mut codes: Vec<u32> = Vec::new();
@@ -673,7 +672,7 @@ fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<HashMap<String, Ar
         }
         let column = ColData {
             codes: Codes::Plain(codes),
-            values,
+            values: values.into(),
             derived: Derived::default(),
         };
         if columns.insert(name, Arc::new(column)).is_some() {
@@ -681,48 +680,6 @@ fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<HashMap<String, Ar
         }
     }
     Some(columns)
-}
-
-struct In<R: Read> {
-    r: R,
-    crc: crc32fast::Hasher,
-    /// Bytes left before the CRC.
-    left: u64,
-}
-
-impl<R: Read> In<R> {
-    fn bytes(&mut self, b: &mut [u8]) -> Option<()> {
-        self.left = self.left.checked_sub(b.len() as u64)?;
-        self.r.read_exact(b).ok()?;
-        self.crc.update(b);
-        Some(())
-    }
-
-    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let mut b = [0u8; N];
-        self.bytes(&mut b)?;
-        Some(b)
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        self.array().map(u64::from_le_bytes)
-    }
-
-    /// A count of items of at least `size` bytes each, checked against the bytes left.
-    fn count(&mut self, size: u64) -> Option<usize> {
-        let n = self.u64()?;
-        if n.checked_mul(size)? > self.left {
-            return None;
-        }
-        usize::try_from(n).ok()
-    }
-
-    fn str(&mut self) -> Option<String> {
-        let n = self.count(1).filter(|n| *n <= MAX_STR)?;
-        let mut b = vec![0u8; n];
-        self.bytes(&mut b)?;
-        String::from_utf8(b).ok()
-    }
 }
 
 /// Keeps the folder within `max` bytes, the least recently used files going first (never `keep`),

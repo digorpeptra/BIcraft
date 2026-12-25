@@ -22,7 +22,7 @@ use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_ui::remote::{
     COMMAND_HEADERS, Failure, MAX_ANSWER_BYTES, MAX_ASSET_BYTES, MAX_EMBED_BYTES, MAX_SNAPSHOT_BYTES,
@@ -50,13 +50,114 @@ pub struct Client {
 }
 
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
+    bicraft_env::authority::http_agent(config(timeout))
+}
+
+fn config(timeout: Option<Duration>) -> ureq::config::Config {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .proxy(None)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(timeout)
         .user_agent(concat!("bicraft-desktop/", env!("CARGO_PKG_VERSION")))
         .build()
-        .new_agent()
+}
+
+/// A client whose calls another thread ends ([`Closable::close`]).
+#[derive(Clone)]
+struct Closable {
+    agent: ureq::Agent,
+    over: Arc<AtomicBool>,
+}
+
+impl Closable {
+    fn new(timeout: Option<Duration>) -> Closable {
+        let over = Arc::new(AtomicBool::new(false));
+        let last = closable::Until(Arc::clone(&over));
+        let agent = bicraft_env::authority::agent_with(
+            config(timeout),
+            bicraft_env::authority::Names::default(),
+            last,
+        );
+        Closable { agent, over }
+    }
+
+    /// Closes its connections and ends the reads that wait on them.
+    fn close(&self) {
+        self.over.store(true, Ordering::SeqCst);
+        self.agent.clone().shutdown();
+    }
+}
+
+/// Reads that end once their client is closed: on Windows, shutting a socket down leaves a read
+/// that waits on it waiting for two minutes.
+mod closable {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
+
+    /// How often a waiting read looks whether its client is closed.
+    const LOOK: Duration = Duration::from_millis(250);
+
+    #[derive(Debug)]
+    pub(super) struct Until(pub(super) Arc<AtomicBool>);
+
+    impl<In: Transport> Connector<In> for Until {
+        type Out = Watched<In>;
+
+        fn connect(
+            &self,
+            _: &ConnectionDetails,
+            chained: Option<In>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            Ok(chained.map(|t| Watched(t, Arc::clone(&self.0))))
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Watched<T>(T, Arc<AtomicBool>);
+
+    impl<T: Transport> Transport for Watched<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+
+        fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+            self.0.transmit_output(amount, timeout)
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            let started = Instant::now();
+            loop {
+                if self.1.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+                }
+                let left = timeout.after.saturating_sub(started.elapsed());
+                if left <= LOOK {
+                    let mut last = timeout;
+                    last.after = left.into();
+                    return self.0.await_input(last);
+                }
+                let mut look = timeout;
+                look.after = LOOK.into();
+                match self.0.await_input(look) {
+                    Err(ureq::Error::Timeout(_)) => {}
+                    r => return r,
+                }
+            }
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+
+        fn is_tls(&self) -> bool {
+            self.0.is_tls()
+        }
+    }
 }
 
 impl Client {
@@ -122,7 +223,7 @@ impl Client {
         if stop.load(Ordering::SeqCst) {
             return stopped();
         }
-        let own = agent(Some(ANSWER_TIMEOUT));
+        let own = Closable::new(Some(ANSWER_TIMEOUT));
         let result = std::thread::scope(|scope| {
             // dropped once the command answered: the watcher ends at once
             let (_answered, answered) = channel::<()>();
@@ -133,12 +234,12 @@ impl Client {
                 .spawn_scoped(scope, move || {
                     while let Err(RecvTimeoutError::Timeout) = answered.recv_timeout(CANCEL_POLL) {
                         if stop.load(Ordering::SeqCst) {
-                            watched.shutdown();
+                            watched.close();
                             return;
                         }
                     }
                 });
-            self.command_on(&own, id, params)
+            self.command_on(&own.agent, id, params)
         });
         match result {
             Err(_) if stop.load(Ordering::SeqCst) => stopped(),
@@ -147,20 +248,23 @@ impl Client {
     }
 
     fn command_on(&self, agent: &ureq::Agent, id: &str, params: &Value) -> Result<Value, String> {
+        let lost = |e: ureq::Error| {
+            let e = Failure::Network(e.to_string());
+            let said = e.to_string();
+            bicraft_ui::remote::command_failure(id, &e, said)
+        };
         let mut r = self.post_on(agent, &format!("{}/mcp", self.ws_base));
         for (k, v) in COMMAND_HEADERS {
             r = r.header(k, v);
         }
-        let mut resp = r
-            .send(command_body(id, params))
-            .map_err(|e| Failure::Network(e.to_string()).to_string())?;
+        let mut resp = r.send(command_body(id, params)).map_err(lost)?;
         let status = resp.status().as_u16();
         let body = resp
             .body_mut()
             .with_config()
             .limit(MAX_ANSWER_BYTES)
             .read_to_vec()
-            .map_err(|e| Failure::Network(e.to_string()).to_string())?;
+            .map_err(lost)?;
         command_answer(status, &body)
     }
 
@@ -342,6 +446,76 @@ fn load(client: &mut Client, old: &Assets, seq: &mut u64) -> Result<Loaded, Fail
     })
 }
 
+/// How long the change feed may say nothing before its connection is taken for lost: the server
+/// says something every 15 seconds, but a computer that slept or a network that went away leaves a
+/// connection nothing ever comes from.
+const SILENT: Duration = Duration::from_secs(60);
+
+/// The change feed as the source holds it: to end it, and to notice that it hears nothing.
+struct Feed {
+    stop: AtomicBool,
+    /// The client of the connection being read, and when something last came from it.
+    heard: Mutex<(Option<Closable>, Instant)>,
+}
+
+impl Feed {
+    fn new() -> Feed {
+        Feed {
+            stop: AtomicBool::new(false),
+            heard: Mutex::new((None, Instant::now())),
+        }
+    }
+
+    fn heard(&self) -> std::sync::MutexGuard<'_, (Option<Closable>, Instant)> {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// A client of its own for one connection: closing it ends that connection alone.
+    fn connecting(&self) -> ureq::Agent {
+        // no overall deadline: the stream lives as long as the view
+        let own = Closable::new(None);
+        let agent = own.agent.clone();
+        *self.heard() = (Some(own), Instant::now());
+        agent
+    }
+
+    /// Something came.
+    fn hears(&self) {
+        self.heard().1 = Instant::now();
+    }
+
+    /// Closes a connection that has said nothing for `limit`: the feed connects again.
+    fn hang_up_after(&self, limit: Duration) {
+        let mut heard = self.heard();
+        if heard.1.elapsed() >= limit
+            && let Some(own) = heard.0.take()
+        {
+            own.close();
+        }
+    }
+
+    /// The source is over: so is the feed, whatever it waits for.
+    fn end(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.hang_up_after(Duration::ZERO);
+    }
+}
+
+/// Ends the feed however the source ends.
+struct EndFeed(Arc<Feed>);
+
+impl Drop for EndFeed {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// The change feed: reads the view's SSE stream and asks the worker to refetch on every
 /// `snapshot` event; reconnects (with a short back-off) when the stream ends, and tells the
 /// window how long it waits while the server is out of reach.
@@ -350,18 +524,20 @@ fn feed(
     auth: Option<String>,
     tx: Sender<Request>,
     updates: impl Fn(Update),
-    stop: Arc<AtomicBool>,
+    feed: &Feed,
 ) {
-    // no overall deadline: the stream lives as long as the view; keepalives come every few seconds
-    let agent = agent(None);
     let mut backoff = Duration::from_millis(500);
     let mut lost = false;
-    while !stop.load(Ordering::SeqCst) {
+    while !feed.stopped() {
         let current = url.lock().map(|u| u.clone()).unwrap_or(None);
         let Some(u) = current else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };
+        let agent = feed.connecting();
+        if feed.stopped() {
+            return;
+        }
         let mut req = agent.get(&u).header("Accept", "text/event-stream");
         if let Some(a) = &auth {
             req = req.header("Authorization", a);
@@ -375,10 +551,11 @@ fn feed(
                 }
                 let reader = std::io::BufReader::new(resp.into_body().into_reader());
                 for line in reader.lines() {
-                    if stop.load(Ordering::SeqCst) {
+                    if feed.stopped() {
                         return;
                     }
                     let Ok(line) = line else { break };
+                    feed.hears();
                     if line.trim() == "event: snapshot" && tx.send(Request::Changed).is_err() {
                         return;
                     }
@@ -393,6 +570,7 @@ fn feed(
             }
             // the server answers and refuses: the worker's next fetch says why
             Ok(resp) if resp.status().as_u16() < 500 => {}
+            _ if feed.stopped() => return,
             _ => {
                 lost = true;
                 updates(Update::Offline {
@@ -417,7 +595,7 @@ pub fn run(server: &Server, link: &Link) {
     let host = bicraft_ui::source::host_of(&server.url);
     link.send(Update::Status(format!("{host}…")));
     let events = Arc::new(Mutex::new(None::<String>));
-    let stop = Arc::new(AtomicBool::new(false));
+    let feeding = EndFeed(Arc::new(Feed::new()));
     let mut seq = 0u64;
     let mut assets: Arc<Assets> = Arc::new(HashMap::new());
     let mut connected = false;
@@ -449,14 +627,19 @@ pub fn run(server: &Server, link: &Link) {
     };
     refresh(&mut client, &mut assets, &mut connected);
     {
-        let (events, stop, tx) = (Arc::clone(&events), Arc::clone(&stop), link.requests_tx.clone());
+        let (events, heard, tx) = (
+            Arc::clone(&events),
+            Arc::clone(&feeding.0),
+            link.requests_tx.clone(),
+        );
         let auth = client.auth.clone();
         let updates = link.updates();
         let _ = std::thread::Builder::new()
             .name("bicraft-feed".into())
-            .spawn(move || feed(events, auth, tx, updates, stop));
+            .spawn(move || feed(events, auth, tx, updates, &heard));
     }
     loop {
+        feeding.0.hang_up_after(SILENT);
         match link.requests.recv_timeout(Duration::from_secs(30)) {
             Ok(Request::Interact(action)) => {
                 let r = client.interact(&action).map_err(|e| e.to_string());
@@ -472,11 +655,8 @@ pub fn run(server: &Server, link: &Link) {
                 let mut ran = Vec::new();
                 while let Ok(r) = link.requests.try_recv() {
                     match r {
-                        Request::Changed => {}
-                        Request::Stop => {
-                            stop.store(true, Ordering::SeqCst);
-                            return;
-                        }
+                        Request::Changed | Request::Shown(_) => {}
+                        Request::Stop => return,
                         Request::Interact(a) => answers.push(client.interact(&a).map_err(|e| e.to_string())),
                         Request::Command { tag, id, params } => {
                             let stop = link.calls.flag(tag);
@@ -514,6 +694,7 @@ pub fn run(server: &Server, link: &Link) {
                 }
                 link.send(Update::Ran { tag, result });
             }
+            Ok(Request::Shown(_)) => {}
             Ok(Request::ListFiles) => link.send(Update::Files(client.files())),
             Ok(Request::EmbedTokens { tag, call }) => {
                 let result = client.embed(&call);
@@ -533,7 +714,6 @@ pub fn run(server: &Server, link: &Link) {
             }
         }
     }
-    stop.store(true, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -549,5 +729,90 @@ mod tests {
         };
         let mut c = Client::new(&server);
         assert!(matches!(c.open_view(), Err(Failure::Network(_))));
+    }
+
+    /// A server whose connection opens and never says anything more, as one a computer that slept
+    /// comes back to: the feed connects again once it is taken for lost, and ends with its source.
+    #[test]
+    fn a_feed_that_hears_nothing_connects_again_and_ends() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        let heard = Arc::new(Feed::new());
+        let (tx, _rx) = channel();
+        let (ended, end) = channel();
+        let f = Arc::clone(&heard);
+        std::thread::spawn(move || {
+            feed(Arc::new(Mutex::new(Some(url))), None, tx, |_| {}, &f);
+            let _ = ended.send(());
+        });
+        listener.set_nonblocking(true).unwrap();
+        let connected = || {
+            let until = Instant::now() + Duration::from_secs(30);
+            let mut c = loop {
+                match listener.accept() {
+                    Ok((c, _)) => break c,
+                    Err(_) => assert!(Instant::now() < until, "the feed never connected again"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            c.set_nonblocking(false).unwrap();
+            let _ = c.read(&mut [0u8; 4096]);
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: here\n\n")
+                .unwrap();
+            c
+        };
+        let _first = connected();
+        // still within its time: nothing is closed
+        heard.hang_up_after(Duration::from_secs(3600));
+        assert!(end.recv_timeout(Duration::from_millis(300)).is_err());
+        heard.hang_up_after(Duration::ZERO);
+        let _second = connected();
+        std::thread::sleep(Duration::from_millis(300));
+        heard.end();
+        assert!(
+            end.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "the feed outlives its source"
+        );
+    }
+
+    /// A server with a certificate of the company's own authority (`BICRAFT_CA_FILE`, G434). The
+    /// variable is the process's: a child of this test asks.
+    #[test]
+    fn a_companys_own_authority_is_trusted() {
+        const URL: &str = "BICRAFT_TEST_REMOTE_URL";
+        if let Ok(url) = std::env::var(URL) {
+            let mut c = Client::new(&Server {
+                url,
+                workspace: "a".into(),
+                token: "t".into(),
+            });
+            let why = match c.open_view() {
+                Err(Failure::Network(e)) => e,
+                other => format!("answered: {}", other.is_err()),
+            };
+            println!("CHILD {why}");
+            return;
+        }
+        let server = crate::tls_server::TlsServer::start(|_, _| (404, "{}".into()));
+        let dir = crate::tempdir::TempDir::new("remote-authority");
+        let file = dir.path().join("ca.pem");
+        std::fs::write(&file, &server.ca_pem).unwrap();
+        let ask = |ca: Option<&std::path::Path>| {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["a_companys_own_authority_is_trusted", "--nocapture"])
+                .env(URL, &server.url)
+                .env_remove(bicraft_env::authority::CA_FILE);
+            if let Some(f) = ca {
+                c.env(bicraft_env::authority::CA_FILE, f);
+            }
+            String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+        };
+        let asked = || server.requests.load(std::sync::atomic::Ordering::SeqCst);
+        let said = ask(None);
+        assert!(said.contains(bicraft_env::authority::CA_FILE), "{said}");
+        assert_eq!(asked(), 0, "refused before any request");
+        let said = ask(Some(&file));
+        assert!(asked() > 0, "{said}");
     }
 }

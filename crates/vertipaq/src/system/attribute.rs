@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use super::sorting::{Placed, by_whole_keys, kept_of, sort_on_threads, text_order};
 use super::{
     BLANK_DATA_ID, Collation, SystemColumn, SystemTableData, SystemTableError, SystemTableKind, check_rows,
 };
@@ -55,7 +56,8 @@ pub struct AttributeHierarchy {
 enum Positions {
     /// By id, [`Positions::NONE`] for one not in the list: ids close together, as a column's are.
     Table(Vec<u32>),
-    Map(HashMap<u32, u32>),
+    /// The ids in ascending order, each with its place: ids far apart.
+    Sorted(Vec<(u32, u32)>),
 }
 
 impl Positions {
@@ -74,19 +76,27 @@ impl Positions {
             }
             return Ok(Positions::Table(table));
         }
-        let mut map = HashMap::with_capacity(ids.len());
-        for (p, id) in ids.iter().enumerate() {
-            if map.insert(*id, u32::try_from(p).unwrap_or(u32::MAX)).is_some() {
+        let mut sorted: Vec<(u32, u32)> = ids.iter().copied().zip(0u32..).collect();
+        // (the members of a value-encoded column are in the order of their ids)
+        if !sorted.is_sorted() {
+            sort_on_threads(&mut sorted);
+        }
+        let mut before = None;
+        for (id, _) in &sorted {
+            if before.replace(*id) == Some(*id) {
                 return Err(*id);
             }
         }
-        Ok(Positions::Map(map))
+        Ok(Positions::Sorted(sorted))
     }
 
     fn get(&self, id: u32) -> Option<u32> {
         match self {
             Positions::Table(t) => t.get(id as usize).copied().filter(|&p| p != Self::NONE),
-            Positions::Map(m) => m.get(&id).copied(),
+            Positions::Sorted(s) => {
+                let at = s.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+                s.get(at).map(|(_, p)| *p)
+            }
         }
     }
 
@@ -94,11 +104,7 @@ impl Positions {
     fn by_id(&self) -> Vec<u32> {
         match self {
             Positions::Table(t) => t.iter().copied().filter(|&p| p != Self::NONE).collect(),
-            Positions::Map(m) => {
-                let mut all: Vec<(u32, u32)> = m.iter().map(|(id, p)| (*id, *p)).collect();
-                all.sort_unstable();
-                all.into_iter().map(|(_, p)| p).collect()
-            }
+            Positions::Sorted(s) => s.iter().map(|(_, p)| *p).collect(),
         }
     }
 }
@@ -108,13 +114,13 @@ impl PartialEq for Positions {
     fn eq(&self, other: &Self) -> bool {
         let len = |p: &Positions| match p {
             Positions::Table(t) => t.iter().filter(|&&p| p != Self::NONE).count(),
-            Positions::Map(m) => m.len(),
+            Positions::Sorted(s) => s.len(),
         };
         let held = |id: u32| self.get(id) == other.get(id);
         len(self) == len(other)
             && match self {
                 Positions::Table(t) => (0..t.len()).all(|id| u32::try_from(id).is_ok_and(held)),
-                Positions::Map(m) => m.keys().all(|&id| held(id)),
+                Positions::Sorted(s) => s.iter().all(|(id, _)| held(*id)),
             }
     }
 }
@@ -183,12 +189,11 @@ pub fn build_attribute_hierarchy_with(
     let ids: Vec<u32> = entries.iter().map(|(id, _)| *id).collect();
     let places = Positions::of(&ids).map_err(SystemTableError::DuplicateDataId)?;
     let order = match options.sort_by {
-        None => number_order(entries, &places),
+        None => number_order(entries, &places).or_else(|| text_order(entries, collation)),
         Some(_) => None,
     };
     let order = order.unwrap_or_else(|| sorted_order(entries, collation, options));
-    let order: Vec<&(u32, CellValue)> = order.iter().filter_map(|&i| entries.get(i)).collect();
-    let members: Vec<u32> = order.iter().map(|(id, _)| *id).collect();
+    let members: Vec<u32> = order.iter().filter_map(|&i| ids.get(i).copied()).collect();
 
     let non_blank = members.len() - usize::from(has_blank);
     let stored_len = non_blank + 3;
@@ -217,12 +222,14 @@ pub fn build_attribute_hierarchy_with(
         columns.push(SystemColumn::new("ID_TO_POS", id_to_pos, 0, 32, 5));
     }
 
-    let mut non_blank_members = order.iter().filter(|(id, _)| *id != BLANK_DATA_ID);
+    let sorted = order.iter().filter_map(|&i| entries.get(i));
+    let mut non_blank_members = sorted.filter(|(id, _)| *id != BLANK_DATA_ID);
     let min_value = non_blank_members.clone().next().map(|(_, v)| v.clone());
     let max_value = non_blank_members.next_back().map(|(_, v)| v.clone());
     let string_value_max_length = entries
         .iter()
         .filter_map(|(_, v)| match v {
+            CellValue::Text(t) if t.is_ascii() => Some(t.len() as u64),
             CellValue::Text(t) => Some(t.encode_utf16().count() as u64),
             _ => None,
         })
@@ -284,35 +291,44 @@ fn number_order(entries: &[(u32, CellValue)], places: &Positions) -> Option<Vec<
         .iter()
         .map(|(_, v)| v)
         .find(|v| !matches!(v, CellValue::Null))?;
-    let mut keys = Vec::with_capacity(entries.len());
+    // the order of signed numbers as that of unsigned ones
+    let signed = |n: i64| n as u64 ^ (1 << 63);
+    let mut blank = None;
+    let mut keys: Vec<Placed> = Vec::with_capacity(entries.len());
     for (i, (id, v)) in entries.iter().enumerate() {
         let key = match v {
-            CellValue::Null => None,
+            // the lowest id, and one alone
+            CellValue::Null => {
+                blank = Some(i);
+                0
+            }
             v if kind(v) != kind(first) => return None,
-            CellValue::Int(n) | CellValue::Decimal(n) => Some(*n),
+            CellValue::Int(n) | CellValue::Decimal(n) => signed(*n),
             CellValue::Real(_) | CellValue::DateTime(_) => {
                 // as `f64::total_cmp` orders them
                 let bits = number(v)?.to_bits() as i64;
-                Some(bits ^ (((bits >> 63) as u64) >> 1) as i64)
+                signed(bits ^ (((bits >> 63) as u64) >> 1) as i64)
             }
             CellValue::Text(_) | CellValue::Bool(_) => return None,
         };
-        keys.push((key, *id, u32::try_from(i).ok()?));
+        keys.push((key, *id));
     }
     let by_id = places.by_id();
-    let mut before = None;
-    let sorted = by_id.len() == keys.len()
-        && by_id.iter().all(|&i| {
-            let key = keys.get(i as usize).map(|(key, ..)| key);
-            let follows = key.is_some() && before <= key;
-            before = key;
-            follows
-        });
-    if sorted {
+    let key = |i: &u32| keys.get(*i as usize).map(|(key, _)| *key);
+    let after_blank = by_id.iter().skip(usize::from(blank.is_some()));
+    if by_id.len() == keys.len() && after_blank.is_sorted_by_key(key) {
         return Some(by_id.into_iter().map(|i| i as usize).collect());
     }
-    keys.sort_unstable();
-    Some(keys.into_iter().map(|(_, _, i)| i as usize).collect())
+    if let Some(i) = blank {
+        keys.swap_remove(i);
+    }
+    sort_on_threads(&mut keys);
+    let place = |(_, id): &Placed| places.get(*id).map(|i| i as usize);
+    blank
+        .map(Some)
+        .into_iter()
+        .chain(keys.iter().map(place))
+        .collect()
 }
 
 /// Values to sort, each text with the bytes that order it ([`Collation::sort_bytes`]).
@@ -321,22 +337,42 @@ struct Ranked<'a> {
     /// The bytes of value `i`: `bytes[ends[i - 1]..ends[i]]`; none for a value that is no text.
     bytes: Vec<u8>,
     ends: Vec<usize>,
+    /// Most bytes kept of one text's: a text with that many has more, made again when two texts
+    /// start alike.
+    most: usize,
+    collation: &'a Collation,
 }
 
 impl<'a> Ranked<'a> {
-    fn of(values: impl Iterator<Item = &'a CellValue>, collation: &Collation) -> Self {
+    fn of(values: impl Iterator<Item = &'a CellValue>, collation: &'a Collation) -> Self {
+        let values: Vec<&CellValue> = values.collect();
+        let most = kept_of(values.len());
         let mut out = Ranked {
-            values: values.collect(),
+            ends: Vec::with_capacity(values.len()),
+            values,
             bytes: Vec::new(),
-            ends: Vec::new(),
+            most,
+            collation,
         };
         for v in &out.values {
             if let CellValue::Text(t) = v {
+                let from = out.bytes.len();
                 collation.sort_bytes(t, &mut out.bytes);
+                out.bytes.truncate(from.saturating_add(most));
             }
             out.ends.push(out.bytes.len());
         }
         out
+    }
+
+    /// The order of the texts `a` (`x`) and `b` (`y`) by their bytes.
+    fn by_bytes(&self, (a, x): (usize, &str), (b, y): (usize, &str)) -> Ordering {
+        let (ka, kb) = (self.key(a), self.key(b));
+        // (a key cut short has `most` bytes: it is decided by them unless the other starts so too)
+        if ka != kb || ka.len() < self.most {
+            return ka.cmp(kb);
+        }
+        by_whole_keys(x, y, self.collation)
     }
 
     fn key(&self, i: usize) -> &[u8] {
@@ -349,8 +385,7 @@ impl<'a> Ranked<'a> {
     fn compare(&self, a: usize, b: usize) -> Ordering {
         match (self.values.get(a), self.values.get(b)) {
             (Some(CellValue::Text(x)), Some(CellValue::Text(y))) => self
-                .key(a)
-                .cmp(self.key(b))
+                .by_bytes((a, x), (b, y))
                 .then_with(|| x.encode_utf16().cmp(y.encode_utf16())),
             // a text beside another value: the kind decides
             (Some(x), Some(y)) => compare_values(x, y, &Collation::Ordinal),
@@ -412,6 +447,28 @@ mod tests {
         assert_eq!(h.table.records_per_segment, 3);
         assert_eq!(h.min_value, Some(CellValue::Int(10)));
         assert_eq!(h.max_value, Some(CellValue::Int(30)));
+    }
+
+    /// Long texts, of which only the start of the sort key is kept, are in the order
+    /// [`compare_values`] gives: alike up to a cut, one the start of another, differing by case.
+    #[test]
+    fn long_texts_are_in_the_order_of_compare_values() {
+        let mut entries: Vec<(u32, CellValue)> = Vec::new();
+        for i in 0..90u32 {
+            let end = ["", "b", "B", "é", "-c"][i as usize % 5];
+            // each start with every end, so that the order of the ends decides
+            let n = i / 5;
+            let start = "abcdefgh".repeat(1 + n as usize % 3);
+            entries.push((3 + i, text(&format!("{start}{}{end}", (n * 7) % 18))));
+        }
+        for culture in ["en-US", "da-DK"] {
+            let c = Collation::for_culture(culture);
+            let h = build_attribute_hierarchy(&entries, &c).unwrap();
+            let mut want: Vec<&(u32, CellValue)> = entries.iter().collect();
+            want.sort_by(|a, b| compare_values(&a.1, &b.1, &c).then(a.0.cmp(&b.0)));
+            let want: Vec<u32> = want.iter().map(|e| e.0).collect();
+            assert_eq!(h.members, want, "{culture}");
+        }
     }
 
     /// The members are in the order [`compare_values`] gives, for values of every kind, by their
@@ -510,6 +567,67 @@ mod tests {
         }
     }
 
+    /// Texts sorted by the words of their keys are in the order of [`compare_values`], then of their
+    /// ids: long common starts, texts of one key, one that starts another, several threads.
+    #[test]
+    fn texts_sorted_by_words_are_in_the_same_order() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 20) % n as u64) as usize
+        };
+        let starts = [
+            "",
+            "",
+            "https://example.org/a-long-common-start/of/links?id=",
+            "SN-",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        let letters = [
+            "a", "A", "b", "é", "e\u{301}", "-", "'", "1", "ß", "ss", "Ω", "中", "😀", " ", "\0",
+        ];
+        for round in 0..280 {
+            let start = starts[round % starts.len()];
+            let few = 2 + below(letters.len() - 1);
+            let mut entries: Vec<(u32, CellValue)> = Vec::new();
+            for i in 0..below(400) {
+                let len = if below(40) == 0 { 300 } else { below(9) };
+                let end: String = (0..len).map(|_| letters[below(few)]).collect();
+                // or two starts, then as many bytes alike as a window of the keys has, or about
+                let end = if round % 7 == 5 {
+                    let alike = "c".repeat(round / 7);
+                    format!("{}{alike}{}", ["a", "b"][below(2)], below(90))
+                } else {
+                    end
+                };
+                // or a start shared by the texts whose keys are made together, not by the others
+                let start = if round % 7 == 6 {
+                    starts[2 + i / 8 % 3]
+                } else {
+                    start
+                };
+                entries.push((3 + i as u32, text(&format!("{start}{end}"))));
+            }
+            if below(2) == 0 {
+                entries.insert(below(entries.len() + 1), (2, CellValue::Null));
+            }
+            let c = [
+                Collation::for_culture("en-US"),
+                Collation::for_culture("da-DK"),
+                Collation::Ordinal,
+            ][below(3)];
+            let general = sorted_order(&entries, &c, &AttributeHierarchyOptions::default());
+            match text_order(&entries, &c) {
+                Some(order) => assert_eq!(order, general, "round {round}"),
+                None => assert!(entries.iter().all(|(_, v)| *v == CellValue::Null)),
+            }
+            entries.push((900, CellValue::Int(1)));
+            assert_eq!(text_order(&entries, &c), None);
+        }
+    }
+
     fn by_number(entries: &[(u32, CellValue)]) -> Option<Vec<usize>> {
         let ids: Vec<u32> = entries.iter().map(|e| e.0).collect();
         number_order(entries, &Positions::of(&ids).unwrap())
@@ -536,6 +654,12 @@ mod tests {
         assert_eq!(
             build_attribute_hierarchy(&[(3, CellValue::Int(1)), (3, CellValue::Int(2))], &c),
             Err(SystemTableError::DuplicateDataId(3))
+        );
+        // ids far apart are held in another way
+        let far = [3u32, 4_000_000_000, 70, 4_000_000_000].map(|id| (id, CellValue::Int(1)));
+        assert_eq!(
+            build_attribute_hierarchy(&far, &c),
+            Err(SystemTableError::DuplicateDataId(4_000_000_000))
         );
         assert_eq!(
             build_attribute_hierarchy(&[(2, CellValue::Int(1))], &c),

@@ -50,6 +50,14 @@ The reader records, per document kind, the **highest** version seen in `report.s
 in `extra`, so mixed-version reports round-trip exactly (Desktop leaves untouched visuals at the
 version they were written with: the observed report mixes two `visualContainer` versions).
 
+A document an edit gave a property its declared version does not define is written with the newest
+vendored minor of the same major, when it follows that one (`raise_schemas`,
+`crates/pbir/src/validate.rs`): a sparkline's `ApplyCalculationGroupTo` in a `visualContainer`
+2.0.0, or `settings.locale` in a `report` 3.0.0. Every other document keeps its version and its
+bytes, one that follows neither version keeps its own, and one that already declares the newest
+minor is not read again. Source: the vendored schemas compared with each other; whether Desktop
+refuses such a property under the older version was not tried.
+
 Objects created without a schema get `report.schemas[kind]`, else these defaults:
 
 | File | Schema key | Default | Why |
@@ -128,7 +136,11 @@ position less its parent group's (`file_xy`). Where a floating-point sum is not 
 invertible, the page keeps the numbers read (`Page.read_positions`, never serialized) and a
 visual that did not move, in a group that did not move, is saved with them, so a round trip keeps
 Desktop's file. A `parentGroupName` naming no visual of the page, or a chain of groups that loops,
-leaves the visual at its own numbers on reading and writing alike. Group names match exactly,
+leaves the visual at its own numbers on reading and writing alike. BIcraft 0.9.0 and before saved a
+member's page position, so Desktop, and BIcraft since, draw those groups' visuals off by the group's
+position; the files are read as they are. A top-level group whose members, nested ones included, leave it that way
+and all fit in it as page positions was saved so (a group is the box of its members): `report.validate` says it
+and `report.repair` puts them back (`crates/engine/src/report_repair.rs`, G645). Group names match exactly,
 then ignoring ASCII case, as the engine matches them. Checked in Power BI Desktop 2.161.851.0
 (Store) on 2026-12-18 with a nested group `visual.group` made, saved as a PBIP and as a PBIX:
 Desktop drew every member at BIcraft's page positions and saved them back unchanged; a member's
@@ -277,7 +289,8 @@ the inner `DateAdd`); "inferred" rows are BIcraft's, built from the same parts s
 evaluator's reading of `Between` (a `DateSpan` bound covers its whole span: `>=` its first
 instant, `<` the instant after it) gives the days the slicer's relative date shows
 (`filters::relative_days`); they are not checked against files Desktop wrote. Weeks start on
-Sunday. A relative time filter compares to the instant: the preview reads the clock to the
+Sunday. `Now` is the process's local time (UTC on a server, for every reader:
+[data-sources.md](data-sources.md), "Clock"). A relative time filter compares to the instant: the preview reads the clock to the
 minute (`view.set_as_of` pins it). Sources: the public `filterConfiguration` 1.3.0 and
 `semanticQuery` 1.4.0 schemas; `microsoft/skills-for-fabric` (MIT),
 `skills/powerbi-report-cli/references/authoring/filters.md` and `slicers-part-02.md`, commit
@@ -299,8 +312,12 @@ minute (`view.set_as_of` pins it). Sources: the public `filterConfiguration` 1.3
   `visual.json`, `mobile.json`, `*.bookmark.json` and `bookmarks.json` under `definition/`, and
   `StaticResources/RegisteredResources` files the *previous* `report.json` registered but the
   report no longer has; then removes the folders this left empty (never `definition/pages` or
-  `StaticResources/<package>`). It never touches `definition.pbir`, `.platform`, `.pbi/` or
-  other files.
+  `StaticResources/<package>`). A page, visual or bookmark renamed only by letter case leaves its
+  old files stale where the file system tells the two names apart. It never touches
+  `definition.pbir`, `.platform`, `.pbi/` or other files.
+- Numbers are read as the double they were written from (`serde_json`'s `float_roundtrip`), so a
+  coordinate of 17 digits is written back as it was. Checked with what precedes by the generated
+  reports of `crates/pbir/tests/generated.rs` (G480).
 
 ## Font families
 
@@ -357,7 +374,7 @@ keeps or rewrites); detailed provenance is kept privately by the maintainers. Im
 | Legend alignment, line markers | `legend.position`; `lineStyles.showMarker`, `markers.show` (line chart) | Power BI Desktop 2.160.1151.0 (2026-12-04, line charts of two measures, 600 × 170 px): a `TopRight` legend ended about 9 px before the visual's right edge, a `TopCenter` one was centred, `Top` started at the left; BIcraft now places them so. The final check of the templates the same day drew every entry of the supply chain template's `TopRight` legend ("A", "B", "C"); BIcraft draws every entry that fits whole (until 2026-12-08 it left out a one-letter last entry of a right-aligned row). `lineStyles.showMarker` true drew markers on every line without a selector and on that line only with a `metadata` selector; `markers.show` true, with or without a selector, drew none (BIcraft draws the same). Desktop 2.160.1233.0 (2026-12-08) read the `metadata` entry only beside another line: on a line chart of one measure or a combo of one line it drew no markers for it, true or false, and BIcraft now draws the same ([chart-labels.md](chart-labels.md#line-markers-per-series-need-a-second-line-2026-12-08)) |
 | Navigator button shape | `shape` (`tileShape`, `rectangleRoundedCurve`) of `pageNavigator` | Power BI Desktop 2.160.1151.0 (2026-12-04, three navigators with `rectangleRoundedByPixel` and a curve of 18): the entry with `{"id": "default"}` rounded every button, the selected one too; the same entry without a selector, or with `{"id": "selected"}`, left them square. BIcraft reads the shape from the `default` entry only, and `visual.format` writes a navigator's `shape` there |
 | Secondary axis | combo charts: `valueAxis.sec*` (`secShow`, `secStart`…); line/area charts: `y2Axis` (`show`, `sec*`) | no gridline / invert properties |
-| Constant line | `objects.y1AxisReferenceLine` / `xAxisReferenceLine` | entry per line, `selector: {id: "1"}` (ids: max + 1 per object); `show`, `displayName`, `value` (a number literal, or `{expr: {Measure: {Expression: {SourceRef: {Entity}}, Property}}}`: the line follows the measure, evaluated in the visual's filter context without its categories; `visual.analytics {value_measure}`), `lineColor`, `style`, `width`, `position`, `dataLabelShow`…; without `transparency` Desktop 2.160.1233.0 draws constant, average and maximum lines at 50 % ([chart-labels.md](chart-labels.md#analytics-lines-are-half-transparent-by-default-2026-12-08)) |
+| Constant line | `objects.y1AxisReferenceLine` / `xAxisReferenceLine` | entry per line, `selector: {id: "1"}` (ids: max + 1 per object); `show`, `displayName`, `value` (a number literal, or `{expr: {Measure: {Expression: {SourceRef: {Entity}}, Property}}}`: the line follows the measure, evaluated in the visual's filter context without its categories; `visual.analytics {lines: [{value_measure}]}`), `lineColor`, `style`, `width`, `position`, `dataLabelShow`…; without `transparency` Desktop 2.160.1233.0 draws constant, average and maximum lines at 50 % ([chart-labels.md](chart-labels.md#analytics-lines-are-half-transparent-by-default-2026-12-08)) |
 | Min / max / average / median / percentile | `objects.referenceLine` | `selector: {metadata: <series queryRef>, id}` (Desktop's key order); `value` = `{expr: {Aggregation: {Expression: {SelectRef: {ExpressionName: <queryRef>}}, Function: 3/4/1/6}}}` or `{expr: {Percentile: {Expression: …, K: 0.75}}}` (Desktop drops `Exclusive: false`) |
 | Trend line | `objects.trend` | one entry, no selector |
 | Forecast (**unchecked**) | `objects.forecast` (line charts, continuous x axis: Microsoft Learn) | `selector: {metadata: <series queryRef>, id}`; `transform: {algorithm: "Forecast", parameters: [{Literal: {Value: "7D"}, Name: "Unit"}, ForecastLength, IgnoreLast, ConfidenceLevel, MaxSeasonality?]}`, every parameter a double. No public schema describes `transform`: this is BIcraft's own shape, not compared with a file Desktop saved. Drawn as BIcraft's own estimate ([render.md](../render.md#forecasts-2026-12-23)) |
@@ -791,6 +808,14 @@ locked | hidden}` (`card` is a card's name: these cards have no field).
    `bookmarks.json` items exist and bookmark files have a `bookmarks.json`; no unknown files under
    `definition/`.
 
+**What the writer produces is checked against the same schemas**, by
+`crates/engine/tests/report/schemas_tests.rs`: every command that edits a report with every
+parameter of its form, the bookmarks of every view, every formatting property of the catalogue,
+the templates, and conversions from a legacy layout (a sample in the gate, everything in the
+nightly run, [ci.md](../ci.md)). On 2026-12-24 the 17,741 distinct JSON files of the whole run
+(all but the templates') were read again with an independent validator, Python's `jsonschema`
+4 (draft-07, MIT): no violation, as ours.
+
 **Validator.** `crates/pbir/src/schema.rs` (draft-07) with its own pattern matcher
 (`crates/pbir/src/regex.rs`). The same validator backs `bicraft_pbir::JsonSchema`, which the
 engine uses for report themes against `crates/visuals/schemas/reportThemeSchema-2.157.json`.
@@ -1016,6 +1041,17 @@ bookmarks may still hold: it is kept as written and no longer applied.
 **A chart without `active` flags.** On a hierarchy axis with no projection marked, Desktop
 showed the top level only (three categories) before drilling, as it does for a matrix; BIcraft's
 evaluator draws every level of such a chart (`preview::drilled_out`; not changed here).
+
+### The pages a bookmark holds
+
+Source: Microsoft Learn, "Create report bookmarks in Power BI" (read 2026-12-24): a bookmark captures the
+state of a report page, and applying it changes that page's visuals. `bookmark.capture` and
+`bookmark.update` write one entry in `explorationState.sections`, the page the reader is on
+(`activeSection`). Until 2026-12-24 BIcraft wrote every page, so that the bookmarks of a report grew with
+bookmarks × pages; those are still read, each page they name restored. A slicer synced with one the
+bookmark holds, on a page without a section, takes the same selection, as a click gives it. Not compared
+with a bookmark Desktop saved in a report of several pages with synced slicers
+([G594](../gaps-open.md#g594-a-report-of-a-hundred-pages-what-is-left-2026-12-24)).
 
 ### Bookmark display mode and sort
 

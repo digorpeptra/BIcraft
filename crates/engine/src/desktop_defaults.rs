@@ -51,7 +51,15 @@ fn query_annotations(list: &mut Vec<Annotation>, a: &Analysis, result: Option<&s
 
 /// A table that gets its first M partition.
 pub(crate) fn m_table(t: &mut Table, expression: &str) {
-    query_annotations(&mut t.annotations, &analysis(expression), Some("Table"));
+    // only the step's name is asked of the analysis, long for a large `#table` literal: a text
+    // without the name, nor an escape that could write it, has no such step
+    let named = expression.contains("Navigation") || expression.contains("#(");
+    let a = if named {
+        analysis(expression)
+    } else {
+        Analysis::default()
+    };
+    query_annotations(&mut t.annotations, &a, Some("Table"));
 }
 
 /// A new shared expression.
@@ -75,6 +83,9 @@ pub(crate) fn new_table(t: &mut Table) {
 /// `"""TRUE"";""TRUE"";""FALSE"""`).
 const BOOLEAN_FORMAT: &str = "\"TRUE\";\"TRUE\";\"FALSE\"";
 
+/// The format string of a percentage: of a column read as `Percentage.Type`, of a share shown.
+pub(crate) const PERCENT_FORMAT: &str = "0.00%";
+
 /// The boolean format earlier bicraft versions wrote (the TMDL spelling stored as the value,
 /// so quoted twice in the files): still a default, replaced when the column's type changes.
 const LEGACY_BOOLEAN_FORMAT: &str = "\"\"\"TRUE\"\";\"\"TRUE\"\";\"\"FALSE\"\"\"";
@@ -95,7 +106,7 @@ pub(crate) fn new_column(c: &mut Column, summarize_given: bool, date_kind: Optio
     if let Some(u) = underlying(c.data_type, date_kind) {
         set_annotation(&mut c.annotations, UNDERLYING_DATE_TIME, u);
     }
-    if !given_format && c.data_type == DataType::Double {
+    if !given_format && c.format_string.is_none() && c.data_type == DataType::Double {
         set_annotation(&mut c.annotations, FORMAT_HINT, "{\"isGeneralNumber\":true}");
     }
 }
@@ -105,6 +116,7 @@ pub(crate) fn new_column(c: &mut Column, summarize_given: bool, date_kind: Optio
 fn default_format(t: DataType, date_kind: Option<DateKind>) -> Option<&'static str> {
     match (t, date_kind) {
         (DataType::Int64, _) => Some("0"),
+        (DataType::Double, Some(DateKind::Percentage)) => Some(PERCENT_FORMAT),
         (DataType::Boolean, _) => Some(BOOLEAN_FORMAT),
         (DataType::DateTime, Some(DateKind::Date)) => Some("Long Date"),
         (DataType::DateTime, Some(DateKind::Time)) => Some("Long Time"),
@@ -177,7 +189,8 @@ fn is_default_format(f: &str) -> bool {
 
 /// `column.set` changed data column `c`'s type from `old` (the format string was not given):
 /// the type's default format string replaces a default one (or none), and the
-/// `UnderlyingDateTimeDataType` annotation follows the new type, as Desktop does.
+/// `UnderlyingDateTimeDataType` annotation follows the new type, as Desktop does. A column that is no
+/// longer a number is not summarized.
 pub(crate) fn data_type_changed(
     c: &mut Column,
     old: DataType,
@@ -189,6 +202,14 @@ pub(crate) fn data_type_changed(
     }
     if !format_given && c.format_string.as_deref().is_none_or(is_default_format) {
         c.format_string = default_format(c.data_type, date_kind).map(str::to_string);
+    }
+    // only numbers are added up
+    let number = matches!(
+        c.data_type,
+        DataType::Int64 | DataType::Double | DataType::Decimal
+    );
+    if !number && c.summarize_by.as_deref().is_some_and(|s| s != "none") {
+        c.summarize_by = Some("none".into());
     }
     c.annotations.retain(|a| a.name != UNDERLYING_DATE_TIME);
     if let Some(u) = underlying(c.data_type, date_kind) {

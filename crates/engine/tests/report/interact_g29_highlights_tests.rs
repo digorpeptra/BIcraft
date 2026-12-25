@@ -39,14 +39,7 @@ fn play(s: &mut Session, step: &Value) {
 
 /// The document of the bookmark `bookmark.capture` just added.
 fn last_bookmark(s: &Session) -> Value {
-    s.report
-        .as_ref()
-        .unwrap()
-        .bookmarks
-        .last()
-        .unwrap()
-        .document
-        .clone()
+    Value::clone(&s.report.as_ref().unwrap().bookmarks.last().unwrap().document)
 }
 
 fn visual_data(snap: &Value, name: &str) -> Value {
@@ -152,7 +145,8 @@ fn desktops_bookmarks_of_cells_points_and_rows_select_them_again() {
             name: name.clone(),
             document: json!({"name": name, "displayName": name, "options": bm["options"],
                 "explorationState": {"version": bm["exploration_version"], "activeSection": "Hl",
-                    "sections": {"Hl": {"visualContainers": {v: {"highlight": bm["highlight"]}}}}}}),
+                    "sections": {"Hl": {"visualContainers": {v: {"highlight": bm["highlight"]}}}}}})
+            .into(),
         });
         run(
             &mut s,

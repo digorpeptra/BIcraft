@@ -111,6 +111,8 @@ pub struct Request {
     pub bearer: bool,
     /// `X-Trino-Role`, when sent.
     pub role: Option<String>,
+    /// `X-Trino-Client-Capabilities`, when sent.
+    pub capabilities: Option<String>,
 }
 
 /// What the server saw.
@@ -238,6 +240,7 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>, port: u16) -> s
             authorization,
             bearer,
             role: header("x-trino-role"),
+            capabilities: header("x-trino-client-capabilities"),
         });
         if !ok {
             let text = "Unauthorized";

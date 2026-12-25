@@ -329,7 +329,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            widgets::dialog_width(ui, 420.0);
             widgets::dialog_body(ui, "bicraft-remove-custom-visual-body", |ui| {
                 if list.is_empty() {
                     ui.label(egui::RichText::new(no_visual(l)).color(t.text_dim));

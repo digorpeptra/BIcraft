@@ -28,9 +28,14 @@
 //! ([`CompressionMode::Exact`]) or with independently primed chunk encoders running in
 //! parallel ([`CompressionMode::Balanced`], [`CompressionMode::Fast`], the default).
 
+use std::borrow::Cow;
+use std::ops::Range;
+use std::time::Instant;
+
 use crate::dec_fast::Unit;
 use crate::dec_lz77::{BlockHeader, Decoder};
 use crate::dec_par;
+use crate::dec_ranges::PartSource;
 use crate::enc_lz77::{Encoder, EncoderParams};
 use crate::misc::xpress9_crc32;
 use crate::{Error, WINDOW_SIZE_LOG2_MAX, WINDOW_SIZE_LOG2_MIN};
@@ -216,9 +221,8 @@ pub(crate) struct Framing {
     trailing_bytes: usize,
 }
 
-/// A chunk located in the part: (envelope offset, uncompressed size, payload).
+/// A chunk located in the part, with its payload.
 struct RawChunk<'a> {
-    offset: usize,
     session: usize,
     uncompressed_size: u32,
     payload: &'a [u8],
@@ -226,10 +230,7 @@ struct RawChunk<'a> {
 
 pub(crate) struct Parsed<'a> {
     pub layout: Layout,
-    header: Option<MultiThreadedHeader>,
     chunks: Vec<RawChunk<'a>>,
-    sessions: usize,
-    trailing_bytes: usize,
 }
 
 pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
@@ -241,7 +242,6 @@ pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
     })?;
     let chunk = |c: ChunkAt| {
         Ok(RawChunk {
-            offset: c.offset,
             session: c.session,
             uncompressed_size: c.uncompressed_size,
             payload: part.get(c.payload).ok_or_else(outside)?,
@@ -249,10 +249,7 @@ pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
     };
     Ok(Parsed {
         layout: f.layout,
-        header: f.header,
         chunks: f.chunks.into_iter().map(chunk).collect::<Result<_, Error>>()?,
-        sessions: f.sessions,
-        trailing_bytes: f.trailing_bytes,
     })
 }
 
@@ -343,18 +340,30 @@ pub(crate) fn framing(len: usize, read: ReadPart<'_>) -> Result<Framing, Error> 
 
 /// Describe the framing of a `DataModel` part: layout, chunk envelopes and block headers.
 pub fn inspect_datamodel(part: &[u8]) -> Result<DataModelInfo, Error> {
-    let parsed = parse(part)?;
+    inspect_source(&part)
+}
+
+/// [`inspect_datamodel`] of a part read where it is: its envelopes and block headers.
+pub fn inspect_source(part: &dyn PartSource) -> Result<DataModelInfo, Error> {
+    let size = part.size();
+    let reader = part.reader()?;
+    let parsed = framing(size, &mut |at, buf| reader.read(at, buf))?;
     let mut chunks = Vec::with_capacity(parsed.chunks.len());
     let mut total_uncompressed: u64 = 0;
     for c in &parsed.chunks {
         let mut blocks = Vec::new();
-        let mut at = 0usize;
-        while at < c.payload.len() {
-            let h = BlockHeader::parse(c.payload.get(at..).unwrap_or(&[]))?;
+        let mut at = c.payload.start;
+        while at < c.payload.end {
+            let mut head = [0u8; crate::BLOCK_HEADER_SIZE];
+            let head = head
+                .get_mut(..(c.payload.end - at).min(crate::BLOCK_HEADER_SIZE))
+                .ok_or(Error::Internal("block header"))?;
+            reader.read(at, head)?;
+            let h = BlockHeader::parse(head)?;
             at = at
                 .checked_add(h.block_size())
                 .ok_or(Error::Framing("block size overflow"))?;
-            if at > c.payload.len() {
+            if at > c.payload.end {
                 return Err(Error::Truncated("block extends past its chunk"));
             }
             blocks.push(h);
@@ -369,11 +378,15 @@ pub fn inspect_datamodel(part: &[u8]) -> Result<DataModelInfo, Error> {
         });
     }
     if parsed.layout == Layout::Uncompressed {
-        total_uncompressed = part.len() as u64;
+        total_uncompressed = size as u64;
     }
     let banner = match parsed.layout {
         Layout::Uncompressed => Vec::new(),
-        _ => part.get(..BANNER_SIZE).unwrap_or_default().to_vec(),
+        _ => {
+            let mut banner = vec![0u8; size.min(BANNER_SIZE)];
+            reader.read(0, &mut banner)?;
+            banner
+        }
     };
     Ok(DataModelInfo {
         layout: parsed.layout,
@@ -630,6 +643,26 @@ impl FramingPlan {
         }
     }
 
+    /// An error when nothing can be written with these settings.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.banner.len() != BANNER_SIZE {
+            return Err(Error::BadArgument("the banner must be 102 bytes"));
+        }
+        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK_SIZE {
+            return Err(Error::BadArgument("chunk size out of range (1 byte to 2 MiB)"));
+        }
+        Ok(())
+    }
+
+    /// The settings the encoders of the parallel modes run with.
+    pub(crate) fn parallel(&self) -> FramingPlan {
+        let mut plan = self.clone();
+        if plan.mode == CompressionMode::Fast {
+            plan.params.lookup_depth = plan.params.lookup_depth.min(1);
+        }
+        plan
+    }
+
     /// The same plan with another [`CompressionMode`].
     pub fn with_mode(mut self, mode: CompressionMode) -> FramingPlan {
         self.mode = mode;
@@ -640,16 +673,59 @@ impl FramingPlan {
 /// A session seed derived from the content (FNV-1a over the length and the first and last
 /// 64 KiB, mixed with their CRC), so the output is reproducible for a given input. The decoder
 /// only checks that the signature is constant within a session (docs/formats/xpress9.md §6.2).
-fn session_seed(abf: &[u8]) -> u64 {
+pub(crate) fn session_seed(abf: &Input<'_>) -> Result<u64, Error> {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let head = abf.get(..abf.len().min(1 << 16)).unwrap_or_default();
-    let tail = abf.get(abf.len().saturating_sub(1 << 16)..).unwrap_or_default();
-    for b in (abf.len() as u64).to_le_bytes().iter().chain(head).chain(tail) {
+    let len = abf.len();
+    let head = abf.get(0..len.min(1 << 16))?;
+    let tail = abf.get(len.saturating_sub(1 << 16)..len)?;
+    let size = (len as u64).to_le_bytes();
+    for b in size.iter().chain(head.iter()).chain(tail.iter()) {
         h ^= u64::from(*b);
         h = h.wrapping_mul(PRIME);
     }
-    h ^ u64::from(xpress9_crc32(tail, xpress9_crc32(head, 0)))
+    Ok(h ^ u64::from(xpress9_crc32(&tail, xpress9_crc32(&head, 0))))
+}
+
+/// The bytes to compress: all in memory, or read a range at a time.
+pub(crate) enum Input<'a> {
+    Whole(&'a [u8]),
+    Ranges {
+        len: usize,
+        read: ReadRange<'a>,
+        done: Option<Done<'a>>,
+    },
+}
+
+/// Told a place in the bytes to compress, those before it being asked for no more.
+pub(crate) type Done<'a> = &'a (dyn Fn(usize) + Sync);
+
+/// Reads a range of the bytes to compress, from several threads at once.
+pub(crate) type ReadRange<'a> = &'a (dyn Fn(Range<usize>) -> Result<Vec<u8>, Error> + Sync);
+
+impl Input<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Input::Whole(b) => b.len(),
+            Input::Ranges { len, .. } => *len,
+        }
+    }
+
+    pub(crate) fn get(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Error> {
+        let bad = Error::Internal("range of the input");
+        match self {
+            Input::Whole(b) => b.get(range).map(Cow::Borrowed).ok_or(bad),
+            Input::Ranges { read, .. } => {
+                let size = range.len();
+                let bytes = read(range)?;
+                if bytes.len() == size {
+                    Ok(Cow::Owned(bytes))
+                } else {
+                    Err(bad)
+                }
+            }
+        }
+    }
 }
 
 /// Compresses an ABF into a PBIX `DataModel` part (or a PBIP `cache.abf`) in the
@@ -671,45 +747,56 @@ pub fn compress_datamodel(abf: &[u8], like: Option<&DataModelInfo>) -> Result<Ve
     compress_with_plan(abf, &FramingPlan::new(like))
 }
 
+/// [`compress_datamodel`] that gives up at `until` ([`Error::OutOfTime`]).
+pub fn compress_datamodel_until(
+    abf: &[u8],
+    like: Option<&DataModelInfo>,
+    until: Option<Instant>,
+) -> Result<Vec<u8>, Error> {
+    compress_until(abf, &FramingPlan::new(like), until)
+}
+
 /// [`compress_datamodel`] with explicit settings.
 pub fn compress_with_plan(abf: &[u8], plan: &FramingPlan) -> Result<Vec<u8>, Error> {
-    if plan.banner.len() != BANNER_SIZE {
-        return Err(Error::BadArgument("the banner must be 102 bytes"));
-    }
-    if plan.chunk_size == 0 || plan.chunk_size > MAX_CHUNK_SIZE {
-        return Err(Error::BadArgument("chunk size out of range (1 byte to 2 MiB)"));
-    }
+    compress_until(abf, plan, None)
+}
+
+/// Whether `until` has come.
+pub(crate) fn over(until: Option<Instant>) -> bool {
+    until.is_some_and(|at| Instant::now() >= at)
+}
+
+fn compress_until(abf: &[u8], plan: &FramingPlan, until: Option<Instant>) -> Result<Vec<u8>, Error> {
+    plan.check()?;
     let mut out = Vec::new();
     out.extend_from_slice(&plan.banner);
     if abf.is_empty() {
         return Ok(out);
     }
-    let seed = session_seed(abf);
+    let input = Input::Whole(abf);
+    let seed = session_seed(&input)?;
     match plan.mode {
         CompressionMode::Exact => {
             let mut encoder = Encoder::with_flags(plan.params.window_size_log2, plan.encoder_flags)?;
             encoder.start_session(&plan.params, seed)?;
             for chunk in abf.chunks(plan.chunk_size) {
+                if over(until) {
+                    return Err(Error::OutOfTime);
+                }
                 let payload = encoder.compress(chunk, true)?;
                 push_chunk(&mut out, chunk.len(), &payload)?;
             }
         }
         CompressionMode::Balanced | CompressionMode::Fast => {
-            let mut plan = plan.clone();
-            if plan.mode == CompressionMode::Fast {
-                plan.params.lookup_depth = plan.params.lookup_depth.min(1);
-            }
-            let payloads = compress_chunks_parallel(abf, &plan, seed)?;
-            let mut block_index: u32 = 0;
-            let more = payloads
-                .iter()
-                .fold(0usize, |n, p| n.saturating_add(CHUNK_HEADER_SIZE + p.len()));
-            out.try_reserve_exact(more)
-                .map_err(|_| Error::LimitExceeded(more))?;
-            for (chunk, mut payload) in abf.chunks(plan.chunk_size).zip(payloads) {
-                renumber_blocks(&mut payload, &mut block_index)?;
-                push_chunk(&mut out, chunk.len(), &payload)?;
-            }
+            let chunks = abf.len().div_ceil(plan.chunk_size);
+            let work = ChunkWork {
+                input,
+                plan: plan.parallel(),
+                seed,
+                until,
+                verified: false,
+            };
+            out = work.append(0..chunks, Appended { out, blocks: 0 })?.out;
         }
     }
     Ok(out)
@@ -729,8 +816,13 @@ fn push_chunk(out: &mut Vec<u8>, uncompressed: usize, payload: &[u8]) -> Result<
 }
 
 /// Rewrites the block index (header word 6) of every block in `payload` so they continue the
-/// session's count from `*next`, and recomputes each header CRC (word 7).
-fn renumber_blocks(payload: &mut [u8], next: &mut u32) -> Result<(), Error> {
+/// session's count from `*next`, and recomputes each header CRC (word 7). Blocks of another session
+/// take this one's `signature` (word 5).
+pub(crate) fn renumber_blocks(
+    payload: &mut [u8],
+    next: &mut u32,
+    signature: Option<u32>,
+) -> Result<(), Error> {
     let mut at = 0usize;
     while at < payload.len() {
         let block = payload.get_mut(at..).ok_or(Error::Internal("block range"))?;
@@ -738,6 +830,12 @@ fn renumber_blocks(payload: &mut [u8], next: &mut u32) -> Result<(), Error> {
         let header = block
             .get_mut(..crate::BLOCK_HEADER_SIZE)
             .ok_or(Error::Internal("block header"))?;
+        if let Some(s) = signature {
+            header
+                .get_mut(20..24)
+                .ok_or(Error::Internal("block header"))?
+                .copy_from_slice(&s.to_le_bytes());
+        }
         header
             .get_mut(24..28)
             .ok_or(Error::Internal("block header"))?
@@ -770,115 +868,167 @@ fn worker_count(plan: &FramingPlan, chunks: usize) -> usize {
     wanted.clamp(1, chunks.max(1))
 }
 
-/// Compresses one chunk for the parallel modes: a fresh session (block indices from 0),
-/// primed with the input that precedes the chunk.
-fn compress_one_chunk(
-    encoder: &mut Encoder,
-    abf: &[u8],
-    index: usize,
-    plan: &FramingPlan,
-    seed: u64,
-) -> Result<Vec<u8>, Error> {
-    let start = index
-        .checked_mul(plan.chunk_size)
-        .ok_or(Error::Internal("chunk offset"))?;
-    let end = start.saturating_add(plan.chunk_size).min(abf.len());
-    let chunk = abf.get(start..end).ok_or(Error::Internal("chunk range"))?;
-    let history = abf
-        .get(start.saturating_sub(PARALLEL_HISTORY)..start)
-        .ok_or(Error::Internal("history range"))?;
-    encoder.start_session(&plan.params, seed)?;
-    if !history.is_empty() {
-        encoder.prime(history)?;
-    }
-    encoder.compress(chunk, true)
+/// Chunks compressed on their own, each by an encoder primed with the bytes before it
+/// ([`CompressionMode::Balanced`], [`CompressionMode::Fast`]).
+pub(crate) struct ChunkWork<'a> {
+    pub input: Input<'a>,
+    /// [`FramingPlan::parallel`].
+    pub plan: FramingPlan,
+    pub seed: u64,
+    pub until: Option<Instant>,
+    /// Each chunk is decoded again and compared before it is kept.
+    pub verified: bool,
 }
 
-/// The payload of every chunk, in order, compressed independently on up to
-/// [`worker_count`] threads. Workers take chunk indices from a shared counter; each result is
-/// stored at its index, so the output does not depend on scheduling.
-fn compress_chunks_parallel(abf: &[u8], plan: &FramingPlan, seed: u64) -> Result<Vec<Vec<u8>>, Error> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+/// A part being written: its bytes, and how many blocks they hold.
+pub(crate) struct Appended {
+    pub out: Vec<u8>,
+    pub blocks: u32,
+}
 
-    let chunks = abf.len().div_ceil(plan.chunk_size);
-    let workers = worker_count(plan, chunks);
-    let new_encoder = || Encoder::with_flags(plan.params.window_size_log2, plan.encoder_flags);
-    if workers <= 1 {
-        let mut encoder = new_encoder()?;
-        return (0..chunks)
-            .map(|i| compress_one_chunk(&mut encoder, abf, i, plan, seed))
-            .collect();
+impl ChunkWork<'_> {
+    /// The bytes of chunk `index` in the input.
+    pub(crate) fn chunk(&self, index: usize) -> Range<usize> {
+        let start = index.saturating_mul(self.plan.chunk_size);
+        start..start.saturating_add(self.plan.chunk_size).min(self.input.len())
     }
 
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let worker = || -> Vec<(usize, Result<Vec<u8>, Error>)> {
-        let mut done = Vec::new();
-        let mut encoder = match new_encoder() {
-            Ok(e) => e,
-            Err(e) => {
-                failed.store(true, Ordering::Relaxed);
-                done.push((usize::MAX, Err(e)));
-                return done;
-            }
-        };
-        while !failed.load(Ordering::Relaxed) {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= chunks {
-                break;
-            }
-            let r = compress_one_chunk(&mut encoder, abf, i, plan, seed);
-            if r.is_err() {
-                failed.store(true, Ordering::Relaxed);
-            }
-            done.push((i, r));
-        }
-        done
-    };
-
-    let mut slots: Vec<Option<Vec<u8>>> = Vec::new();
-    slots
-        .try_reserve_exact(chunks)
-        .map_err(|_| Error::LimitExceeded(abf.len()))?;
-    slots.resize_with(chunks, || None);
-    let mut first_error: Option<(usize, Error)> = None;
-    std::thread::scope(|scope| {
-        // the calling thread is one of the workers; a thread that cannot be spawned only
-        // leaves more chunks to the others
-        let handles: Vec<_> = (1..workers)
-            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
-            .collect();
-        let mut all = vec![worker()];
-        for handle in handles {
-            all.push(
-                handle
-                    .join()
-                    .unwrap_or_else(|_| vec![(usize::MAX, Err(Error::Internal("encoder thread panicked")))]),
+    /// The chunks before `next` are compressed: tells the input so.
+    pub(crate) fn done_before(&self, next: usize) {
+        if let Input::Ranges { done: Some(done), .. } = self.input {
+            // (the next chunk is primed with what precedes it)
+            done(
+                self.chunk(next)
+                    .start
+                    .min(self.input.len())
+                    .saturating_sub(PARALLEL_HISTORY),
             );
         }
-        for results in all {
-            for (i, r) in results {
-                match r {
-                    Ok(payload) => {
-                        if let Some(slot) = slots.get_mut(i) {
-                            *slot = Some(payload);
-                        }
-                    }
-                    // report the error of the lowest chunk, independently of scheduling
-                    Err(e) => {
-                        if first_error.as_ref().is_none_or(|(j, _)| i < *j) {
-                            first_error = Some((i, e));
-                        }
-                    }
+    }
+
+    /// One chunk: a fresh session (block indices from 0), primed with the input that precedes it.
+    fn compress(&self, encoder: &mut Encoder, index: usize) -> Result<Vec<u8>, Error> {
+        let Range { start, end } = self.chunk(index);
+        let from = start.saturating_sub(PARALLEL_HISTORY);
+        let bytes = self.input.get(from..end)?;
+        let (history, chunk) = bytes
+            .split_at_checked(start.saturating_sub(from))
+            .ok_or(Error::Internal("chunk range"))?;
+        encoder.start_session(&self.plan.params, self.seed)?;
+        if !history.is_empty() {
+            encoder.prime(history)?;
+        }
+        let payload = encoder.compress(chunk, true)?;
+        if self.verified && !dec_par::verify_after(&payload, &bytes, history.len(), WINDOW_SIZE_LOG2_MAX) {
+            return Err(Error::Internal("a compressed chunk does not read back"));
+        }
+        Ok(payload)
+    }
+
+    /// Appends the chunks `run` to `to`, in order, compressed independently on up to
+    /// [`worker_count`] threads. Workers take chunk indices from a shared counter and hand their
+    /// results to one [`Ordered`], so the output does not depend on scheduling.
+    pub(crate) fn append(&self, run: Range<usize>, to: Appended) -> Result<Appended, Error> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Mutex, PoisonError};
+
+        let workers = worker_count(&self.plan, run.len());
+        let ordered = Mutex::new(Ordered {
+            work: self,
+            to,
+            next: run.start,
+            ahead: std::collections::BTreeMap::new(),
+            failed: None,
+        });
+        let next = AtomicUsize::new(run.start);
+        let failed = AtomicBool::new(false);
+        let put = |i: usize, r: Result<Vec<u8>, Error>| {
+            let mut o = ordered.lock().unwrap_or_else(PoisonError::into_inner);
+            o.put(i, r);
+            if o.failed.is_some() {
+                failed.store(true, Ordering::Relaxed);
+            }
+        };
+        let worker = || {
+            let mut encoder =
+                match Encoder::with_flags(self.plan.params.window_size_log2, self.plan.encoder_flags) {
+                    Ok(e) => e,
+                    Err(e) => return put(usize::MAX, Err(e)),
+                };
+            if self.plan.mode == CompressionMode::Fast {
+                encoder.skip_where_matches_are_few();
+            }
+            while !failed.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= run.end {
+                    break;
+                }
+                if over(self.until) {
+                    return put(i, Err(Error::OutOfTime));
+                }
+                put(i, self.compress(&mut encoder, i));
+            }
+        };
+        std::thread::scope(|scope| {
+            // the calling thread is one of the workers; a thread that cannot be spawned only
+            // leaves more chunks to the others
+            let handles: Vec<_> = (1..workers)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
+                .collect();
+            worker();
+            for handle in handles {
+                if handle.join().is_err() {
+                    put(usize::MAX, Err(Error::Internal("encoder thread panicked")));
                 }
             }
+        });
+        let done = ordered.into_inner().unwrap_or_else(PoisonError::into_inner);
+        match done.failed {
+            Some((_, e)) => Err(e),
+            None if done.next == run.end => Ok(done.to),
+            None => Err(Error::Internal("a chunk was not compressed")),
         }
-    });
-    if let Some((_, e)) = first_error {
-        return Err(e);
     }
-    slots
-        .into_iter()
-        .map(|s| s.ok_or(Error::Internal("a chunk was not compressed")))
-        .collect()
+}
+
+/// The part being written by the parallel modes: chunks end in any order and are appended in
+/// theirs, so only those ahead of a chunk still being compressed are held beside the part.
+struct Ordered<'w, 'a> {
+    work: &'w ChunkWork<'a>,
+    to: Appended,
+    /// The next chunk to append.
+    next: usize,
+    ahead: std::collections::BTreeMap<usize, Vec<u8>>,
+    /// The error of the lowest chunk, independently of scheduling.
+    failed: Option<(usize, Error)>,
+}
+
+impl Ordered<'_, '_> {
+    fn put(&mut self, index: usize, payload: Result<Vec<u8>, Error>) {
+        match payload {
+            Ok(p) => {
+                self.ahead.insert(index, p);
+            }
+            Err(e) => self.fail(index, e),
+        }
+        while self.failed.is_none()
+            && let Some(mut payload) = self.ahead.remove(&self.next)
+        {
+            let at = self.next;
+            let len = self.work.chunk(at).len();
+            let done = renumber_blocks(&mut payload, &mut self.to.blocks, None)
+                .and_then(|()| push_chunk(&mut self.to.out, len, &payload));
+            if let Err(e) = done {
+                self.fail(at, e);
+            }
+            self.next = at.saturating_add(1);
+            self.work.done_before(self.next);
+        }
+    }
+
+    fn fail(&mut self, index: usize, e: Error) {
+        if self.failed.as_ref().is_none_or(|(j, _)| index < *j) {
+            self.failed = Some((index, e));
+        }
+    }
 }

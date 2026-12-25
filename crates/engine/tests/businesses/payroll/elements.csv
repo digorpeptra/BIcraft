@@ -1,0 +1,6 @@
+Element,Label,Kind
+BASE,Base pay,Gross
+OVT,Overtime,Gross
+BON,Bonus,Gross
+SOC,Contributions,Withheld
+EMP,Employer's share,Employer

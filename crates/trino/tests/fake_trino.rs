@@ -5,12 +5,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bicraft_data::SourceOptions;
+use bicraft_data::connect::Connectors;
 use bicraft_data::connect::{
     Arg, CmpOp, ConnectErrorKind, Connector, Literal, Pred, RemoteQuery, RemoteType, RemoteValue, Source,
 };
 use bicraft_trino::fake::{self, FakeServer, Reply, Script};
 use bicraft_trino::{AAD_FUNCTION, Credential, FUNCTION, Password, Settings, StarburstConnector, Token};
 use serde_json::{Value, json};
+
+#[path = "fake_trino/real_server.rs"]
+mod real_server;
 
 const USER: &str = "reader";
 const PASSWORD: &str = "sb-s3cret";
@@ -291,15 +296,24 @@ fn a_catalog_option_folds_filters_and_retries_a_busy_server() {
     );
     root.fetch(&q, 10).unwrap();
     let seen = srv.seen();
-    assert!(
-        seen.requests
-            .iter()
-            .filter(|r| r.method == "POST")
-            .all(|r| r.catalog.as_deref() == Some("tpch"))
-    );
+    assert!(seen.requests.iter().filter(|r| r.method == "POST").all(
+        |r| r.catalog.as_deref() == Some("tpch")
+                // dates and times come with all their digits, not rounded to the millisecond
+                && r.capabilities.as_deref() == Some("PARAMETRIC_DATETIME")
+    ));
     // two 503 answers, then the page
     let rows = root.fetch(&table("busy"), 10).unwrap();
     assert_eq!(rows.rows, vec![vec![RemoteValue::Int(4)]]);
+}
+
+/// Trino matches no `NaN` with another, which the evaluator does: two `double` keys are not joined
+/// there, one with a whole number is.
+#[test]
+fn two_double_keys_are_not_joined_at_the_source() {
+    let source = open(&connector(PASSWORD, plain()), &server(), None);
+    assert!(!source.joins_types(RemoteType::Double, RemoteType::Double));
+    assert!(source.joins_types(RemoteType::Double, RemoteType::Int64));
+    assert!(source.joins_types(RemoteType::Text, RemoteType::Text));
 }
 
 #[test]

@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::ast::Expr;
 use crate::binder::{Resolved, Scope, collect_declared_columns, resolve};
 use crate::index::{ModelIndex, Names};
+use crate::typecheck::quote_table;
 use crate::{Diagnostic, Severity, Span, lexer, parser};
 
 /// A model object that can depend on, or be depended on by, a DAX expression.
@@ -45,18 +46,14 @@ pub enum ObjectRef {
     },
 }
 
-fn quote(name: &str) -> String {
-    format!("'{}'", name.replace('\'', "''"))
-}
-
 impl fmt::Display for ObjectRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ObjectRef::Measure { name, .. } => write!(f, "[{name}]"),
-            ObjectRef::Column { table, name } => write!(f, "{}[{name}]", quote(table)),
-            ObjectRef::Table { name } => write!(f, "{}", quote(name)),
+            ObjectRef::Column { table, name } => write!(f, "{}[{name}]", quote_table(table)),
+            ObjectRef::Table { name } => write!(f, "{}", quote_table(name)),
             ObjectRef::RowFilter { role, table } => {
-                write!(f, "row filter of role {role} on {}", quote(table))
+                write!(f, "row filter of role {role} on {}", quote_table(table))
             }
         }
     }
@@ -64,7 +61,7 @@ impl fmt::Display for ObjectRef {
 
 impl ObjectRef {
     /// Case-insensitive identity (DAX object names are case-insensitive).
-    fn key(&self) -> (u8, String, String) {
+    pub(crate) fn key(&self) -> (u8, String, String) {
         let up = |s: &str| s.to_ascii_uppercase();
         match self {
             ObjectRef::Measure { name, .. } => (0, String::new(), up(name)),
@@ -240,6 +237,24 @@ pub fn expression_dependencies(
     references(Names::Scan(model), text, home, row_context)
 }
 
+/// [`expression_dependencies`] of many expressions of one model, its names indexed once.
+pub struct References<'m> {
+    index: ModelIndex<'m>,
+}
+
+impl<'m> References<'m> {
+    pub fn new(model: &'m SemanticModel) -> Self {
+        Self {
+            index: ModelIndex::new(model),
+        }
+    }
+
+    /// See [`expression_dependencies`].
+    pub fn of(&self, text: &str, home: Option<&str>, row_context: bool) -> Vec<ObjectRef> {
+        references(Names::Index(&self.index), text, home, row_context)
+    }
+}
+
 fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: bool) -> Vec<ObjectRef> {
     let mut scratch = Vec::new();
     let tokens = lexer::lex(text, &mut scratch);
@@ -304,7 +319,14 @@ fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: boo
                     Resolved::Local | Resolved::Unresolved => {}
                 }
             }
-            Expr::Call { args, .. } => stack.extend(args.iter().flatten()),
+            Expr::Call { name, args, .. } => {
+                if crate::home::counts_home(&name.to_ascii_uppercase(), args)
+                    && let Some(t) = home.and_then(|h| names.table(h))
+                {
+                    push(ObjectRef::Table { name: t.name.clone() });
+                }
+                stack.extend(args.iter().flatten());
+            }
             Expr::Unary { operand, .. } => stack.push(operand),
             Expr::Binary { lhs, rhs, .. } => {
                 stack.push(lhs);
@@ -317,7 +339,7 @@ fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: boo
                 stack.extend(bindings.iter().map(|b| &b.value));
                 stack.push(body);
             }
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => {}
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => {}
         }
     }
     // Deterministic order.
@@ -571,6 +593,7 @@ fn uses_context_transition(names: Names<'_>, text: &str, home: &str) -> bool {
             }
             Expr::Number { .. }
             | Expr::Str { .. }
+            | Expr::Date { .. }
             | Expr::Bool { .. }
             | Expr::Name { .. }
             | Expr::Column { .. } => {}

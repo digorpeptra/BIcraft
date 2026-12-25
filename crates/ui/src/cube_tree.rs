@@ -328,8 +328,7 @@ pub fn show(ui: &mut Ui, item: usize, c: &mut Cube, l: Lang, t: &Tokens) -> bool
                 );
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, text));
                 let open = *open;
-                ui.ctx()
-                    .accesskit_node_builder(id, |node| node.set_expanded(open));
+                crate::widgets::unrolled(ui.ctx(), id, open);
                 let toggle = match keys {
                     Some(Key::ArrowRight) if !open => true,
                     Some(Key::ArrowRight) => {

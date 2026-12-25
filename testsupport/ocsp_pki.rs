@@ -240,21 +240,46 @@ pub fn ca() -> (Key, Vec<u8>) {
 
 /// A server certificate for `localhost` signed by the CA `ca`, and its key, both as PEM.
 pub fn server(ca: &Key) -> (Vec<u8>, Vec<u8>) {
+    server_named(ca, "localhost")
+}
+
+/// [`server`] for the host `name`.
+pub fn server_named(ca: &Key, name: &str) -> (Vec<u8>, Vec<u8>) {
     let key = Key::new();
     let der = cert(&Spec {
         serial: 2,
-        subject: "localhost",
+        subject: name,
         issuer: "bicraft ocsp test CA",
         key: &key,
         signer: ca,
         ca: false,
         usages: &[KP_SERVER_AUTH],
         ocsp_url: None,
-        dns_name: Some("localhost"),
+        dns_name: Some(name),
         not_before: "200101000000Z",
         not_after: "491231235959Z",
     });
     (pem("CERTIFICATE", &der), pem("PRIVATE KEY", &key.pkcs8))
+}
+
+/// A certificate for `localhost` that its own key signed, marked as an authority's when `ca` (as
+/// `openssl req -x509` does), valid until `not_after`, and the key.
+pub fn self_signed(ca: bool, not_after: &str) -> (Vec<u8>, Key) {
+    let key = Key::new();
+    let der = cert(&Spec {
+        serial: 3,
+        subject: "self",
+        issuer: "self",
+        key: &key,
+        signer: &key,
+        ca,
+        usages: &[],
+        ocsp_url: None,
+        dns_name: Some("localhost"),
+        not_before: "200101000000Z",
+        not_after,
+    });
+    (der, key)
 }
 
 /// PEM text of a DER element.

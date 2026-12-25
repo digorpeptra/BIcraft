@@ -221,6 +221,7 @@ fn copy_deferred<W: Write>(out: &mut Counted<W>, d: &Deferred, stored: bool, nam
     let mut left = d.compressed_size;
     let mut crc = crc32fast::Hasher::new();
     while left > 0 {
+        bicraft_env::deadline::check()?;
         let want = usize::try_from(left).unwrap_or(usize::MAX).min(COPY_CHUNK);
         let piece = buf.get_mut(..want).ok_or_else(|| too_large("a part"))?;
         let n = src.read(piece)?;
@@ -245,6 +246,7 @@ pub(crate) fn write_parts<W: Write>(parts: &[Part], writer: W, opts: &WriteOptio
     let mut out = Counted { inner: writer, at: 0 };
     let mut entries: Vec<Entry> = Vec::with_capacity(parts.len().min(1 << 16));
     for part in parts {
+        bicraft_env::deadline::check()?;
         let name = part.name.as_bytes().to_vec();
         let name_len = u16_of(name.len(), "a part name")?;
         let flags = if part.name.is_ascii() { 0 } else { FLAG_UTF8 };

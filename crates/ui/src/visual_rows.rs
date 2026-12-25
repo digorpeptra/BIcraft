@@ -18,7 +18,8 @@
 //! small multiples reads its multiples in windows instead (`data.multiples`, every row of each
 //! panel), so its grid scrolls through every multiple; an axis expanded several levels reads
 //! windows of its categories at every level. A chart whose categories the engine cannot window
-//! (a waterfall expanded several levels) keeps the snapshot's, and the status bar says why. A
+//! (a waterfall expanded several levels) keeps the snapshot's, and the visual says so, the status
+//! bar why ([`Further::unread`]). A
 //! hierarchy slicer (a slicer of several fields) reads its top-level items in windows from its
 //! first one the same way, each with the rows of the levels under it.
 //! A table's total row and a matrix's subtotals and grand total are the whole result's (the
@@ -91,11 +92,14 @@ pub struct Rows {
 }
 
 /// The renderer's view of the rows read further: the visuals whose scroll range spans their
-/// whole result, their windows, and a key of both for the page cache.
+/// whole result, their windows, those that cannot be read further, and a key of them all for the
+/// page cache.
 #[derive(Debug, Clone, Default)]
 pub struct Further {
     pub visuals: HashSet<String>,
     pub windows: HashMap<String, Arc<Value>>,
+    /// The visuals whose rows past the snapshot's cannot be read, with why: they say so.
+    pub unread: HashMap<String, String>,
     pub key: u64,
 }
 
@@ -103,6 +107,12 @@ impl Rows {
     /// Rows held in windows, every visual together.
     pub fn held_rows(&self) -> usize {
         self.held.values().map(|h| h.rows).sum()
+    }
+
+    /// The window of visual `visual` asked for and not answered.
+    #[cfg(test)]
+    pub(crate) fn asked(&self, visual: &str) -> Option<Step> {
+        self.pending.get(visual).cloned()
     }
 
     /// The first row of visual `visual`'s window in the whole result, if it has one.
@@ -256,13 +266,16 @@ fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
 /// asks for the window of each visual scrolled past the rows held. Returns what the renderer
 /// takes.
 pub fn update(app: &mut App, page: usize) -> Further {
-    // a viewer that asks its server nothing scrolls the snapshot's rows
-    if app.shell.view_only {
-        return Further::default();
-    }
     let Some((seq, snap)) = app.loaded.as_ref().map(|l| (l.seq, Arc::clone(&l.snap))) else {
         return Further::default();
     };
+    // a viewer that asks its server nothing scrolls the snapshot's rows, and says so
+    if app.shell.view_only {
+        return Further {
+            unread: bicraft_render::further::given_only(&snap, page),
+            ..Further::default()
+        };
+    }
     if app.rows.page != page {
         app.rows = Rows {
             page,
@@ -295,11 +308,21 @@ pub fn update(app: &mut App, page: usize) -> Further {
     let mut out = Further::default();
     for t in &list {
         let q = search(&t.name);
-        if app.rows.refused.get(&t.name).is_some_and(|(_, s, _)| s == q) {
+        if let Some((_, _, why)) = app.rows.refused.get(&t.name).filter(|(_, s, _)| s == q) {
+            // (a search refused leaves the list, not the visual, without its matches)
+            if q.is_empty() {
+                out.unread.insert(t.name.clone(), why.clone());
+            }
             continue;
         }
         out.visuals.insert(t.name.clone());
         let first = app.scroll.get(&t.name).copied().unwrap_or(0);
+        // scrolled past the last row read, as its window says: on that row
+        let first = app
+            .rows
+            .held
+            .get(&t.name)
+            .map_or(first, |h| bicraft_render::further::within(&h.data, first));
         let (above, in_view) = t.reads.reach();
         let want_end = first.saturating_add(in_view);
         // in the snapshot's rows: no window (a search reads its matches from the engine)
@@ -312,13 +335,12 @@ pub fn update(app: &mut App, page: usize) -> Further {
             .held
             .get(&t.name)
             .is_some_and(|h| h.offset <= first && want_end <= h.offset.saturating_add(h.rows.max(1)));
-        // a window that ends the result covers whatever follows it
+        // a window that ends the result, or what is read of it, covers whatever follows it
         let at_end = app.rows.held.get(&t.name).is_some_and(|h| {
+            let end = h.offset.saturating_add(h.rows);
             h.offset <= first
-                && h.data
-                    .get("truncated")
-                    .and_then(Value::as_bool)
-                    .is_some_and(|more| !more)
+                && (h.data.get("truncated").and_then(Value::as_bool) == Some(false)
+                    || bicraft_render::further::read_to(&h.data).is_some_and(|n| h.rows > 0 && n <= end))
         });
         if covered || at_end || app.rows.pending.contains_key(&t.name) {
             continue;
@@ -366,10 +388,14 @@ pub fn update(app: &mut App, page: usize) -> Further {
     keys.sort();
     let mut names: Vec<&String> = out.visuals.iter().collect();
     names.sort();
+    let mut unread: Vec<(&String, &String)> = out.unread.iter().collect();
+    unread.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     keys.hash(&mut h);
     names.hash(&mut h);
-    out.key = if names.is_empty() { 0 } else { h.finish() | 1 };
+    unread.hash(&mut h);
+    let none = names.is_empty() && unread.is_empty();
+    out.key = if none { 0 } else { h.finish() | 1 };
     out.windows = app
         .rows
         .held
@@ -381,8 +407,8 @@ pub fn update(app: &mut App, page: usize) -> Further {
 }
 
 /// The answer of `visual.rows` for `step`: the visual's window, or why its rows past the
-/// snapshot's cannot be read (said in the status bar, and the visual scrolls through the rows
-/// given only).
+/// snapshot's cannot be read (said in the status bar and under the visual, which scrolls through
+/// the rows given only).
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     if app.rows.pending.get(&step.visual) == Some(&step) {
         app.rows.pending.remove(&step.visual);
@@ -390,25 +416,26 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         // asked for data that has changed since, or for another page
         return;
     }
-    let refused = match r {
-        Ok(v) => match v.get("data") {
+    let mut r = r;
+    let refused = match &mut r {
+        Ok(v) => match v.get_mut("data") {
             Some(d) if d.get("status").and_then(Value::as_str) == Some("ok") => {
                 // a matrix's window: its body rows; a chart's: its categories, a waterfall's
                 // steps (from its first category's first step), its small multiples
                 let (offset, rows) = bicraft_render::further::window_span(d, step.offset);
-                let listed = step.visual == crate::focus::TABLE_VISUAL;
-                let data = if listed {
-                    crate::focus::table_data(d.clone())
-                } else {
-                    d.clone()
-                };
+                let mut data = d.take();
+                if step.visual == crate::focus::TABLE_VISUAL {
+                    data = crate::focus::table_data(data);
+                }
+                let data = Arc::new(data);
+                app.kept.keep(&data);
                 app.rows.held.insert(
                     step.visual.clone(),
                     Held {
                         offset,
                         rows,
                         asked: step.offset,
-                        data: Arc::new(data),
+                        data,
                         stamp: step.stamp,
                         search: step.search.clone(),
                     },
@@ -423,8 +450,9 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             ),
             None => Some("the rows could not be read".to_string()),
         },
-        Err(e) => Some(e),
+        Err(e) => Some(e.clone()),
     };
+    crate::discard::later(r);
     if let Some(why) = refused {
         let l = app.lang;
         app.status = crate::tr!(

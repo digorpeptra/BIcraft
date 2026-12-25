@@ -12,11 +12,11 @@ keywords = ["vertipaq", "power-bi", "pbix", "columnar"]
 categories = ["compression", "database"]
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-collation.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bicraft-env.workspace = true
 # tests/large.rs reads the JSON manifests of the local-only large-model data
 serde_json.workspace = true
 

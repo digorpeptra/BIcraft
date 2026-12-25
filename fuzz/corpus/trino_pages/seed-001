@@ -1,0 +1,2 @@
+{"id":"q2","nextUri":"http://h/v1/statement/queued/q2/1"}
+{"id":"q2","error":{"message":"line 1:8: Column 'x' cannot be resolved","errorCode":47,"errorName":"COLUMN_NOT_FOUND","errorType":"USER_ERROR"}}

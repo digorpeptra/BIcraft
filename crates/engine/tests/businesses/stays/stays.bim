@@ -1,0 +1,284 @@
+{
+ "name": "stays",
+ "compatibilityLevel": 1600,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Date",
+    "columns": [
+     {
+      "name": "Date",
+      "dataType": "dateTime",
+      "sourceColumn": "[Date]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "isKey": true
+     },
+     {
+      "name": "Year",
+      "dataType": "int64",
+      "sourceColumn": "[Year]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Quarter",
+      "dataType": "string",
+      "sourceColumn": "[Quarter]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month",
+      "dataType": "int64",
+      "sourceColumn": "[Month]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Month No",
+      "dataType": "int64",
+      "sourceColumn": "[Month No]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     },
+     {
+      "name": "Weekday",
+      "dataType": "int64",
+      "sourceColumn": "[Weekday]",
+      "type": "calculatedTableColumn",
+      "isNameInferred": true,
+      "isDataTypeInferred": true
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Date",
+      "mode": "import",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2023, 1, 1), DATE(2025, 12, 31)), \"Year\", YEAR([Date]), \"Quarter\", YEAR([Date]) & \" Q\" & QUARTER([Date]), \"Month\", YEAR([Date]) * 100 + MONTH([Date]), \"Month No\", MONTH([Date]), \"Weekday\", WEEKDAY([Date], 2))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Ward",
+    "columns": [
+     {
+      "name": "Ward Code",
+      "dataType": "string",
+      "sourceColumn": "Ward Code"
+     },
+     {
+      "name": "Ward",
+      "dataType": "string",
+      "sourceColumn": "Ward"
+     },
+     {
+      "name": "Division",
+      "dataType": "string",
+      "sourceColumn": "Division"
+     },
+     {
+      "name": "Beds",
+      "dataType": "int64",
+      "sourceColumn": "Beds"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Ward",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"wards.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Ward Code\", Text.Trim, type text}, {\"Ward\", Text.Trim, type text}, {\"Division\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Ward Code\", \"Ward\", \"Division\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Ward Code\", type text}, {\"Ward\", type text}, {\"Division\", type text}, {\"Beds\", Int64.Type}}, \"en-US\")\nin\n    #\"Changed Type\""
+      }
+     }
+    ]
+   },
+   {
+    "name": "Stay",
+    "columns": [
+     {
+      "name": "Stay",
+      "dataType": "string",
+      "sourceColumn": "Stay"
+     },
+     {
+      "name": "Patient",
+      "dataType": "string",
+      "sourceColumn": "Patient"
+     },
+     {
+      "name": "Ward Code",
+      "dataType": "string",
+      "sourceColumn": "Ward Code"
+     },
+     {
+      "name": "Admitted At",
+      "dataType": "dateTime",
+      "sourceColumn": "Admitted At"
+     },
+     {
+      "name": "Discharged At",
+      "dataType": "dateTime",
+      "sourceColumn": "Discharged At"
+     },
+     {
+      "name": "Entry",
+      "dataType": "string",
+      "sourceColumn": "Entry"
+     },
+     {
+      "name": "Cost",
+      "dataType": "double",
+      "sourceColumn": "Cost"
+     },
+     {
+      "name": "Exit",
+      "dataType": "string",
+      "sourceColumn": "Exit"
+     },
+     {
+      "name": "Sent At",
+      "dataType": "dateTime",
+      "sourceColumn": "Sent At"
+     },
+     {
+      "type": "calculated",
+      "name": "Admitted",
+      "dataType": "dateTime",
+      "expression": "DATE(YEAR(Stay[Admitted At]), MONTH(Stay[Admitted At]), DAY(Stay[Admitted At]))"
+     },
+     {
+      "type": "calculated",
+      "name": "Discharged",
+      "dataType": "dateTime",
+      "expression": "IF(NOT ISBLANK(Stay[Discharged At]), DATE(YEAR(Stay[Discharged At]), MONTH(Stay[Discharged At]), DAY(Stay[Discharged At])))"
+     },
+     {
+      "type": "calculated",
+      "name": "Nights",
+      "dataType": "int64",
+      "expression": "IF(NOT ISBLANK(Stay[Discharged]), DATEDIFF(Stay[Admitted], Stay[Discharged], DAY))"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Stay",
+      "mode": "import",
+      "source": {
+       "type": "m",
+       "expression": "let\n    #\"Source\" = Csv.Document(File.Contents(Folder & \"stays.csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    #\"Promoted Headers\" = Table.PromoteHeaders(#\"Source\", [PromoteAllScalars=true]),\n    #\"Trimmed Text\" = Table.TransformColumns(#\"Promoted Headers\", {{\"Stay\", Text.Trim, type text}, {\"Patient\", Text.Trim, type text}, {\"Ward Code\", Text.Trim, type text}, {\"Entry\", Text.Trim, type text}, {\"Exit\", Text.Trim, type text}}),\n    #\"Blanks for Empty Text\" = Table.ReplaceValue(#\"Trimmed Text\", \"\", null, Replacer.ReplaceValue, {\"Stay\", \"Patient\", \"Ward Code\", \"Entry\", \"Exit\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Blanks for Empty Text\", {{\"Stay\", type text}, {\"Patient\", type text}, {\"Ward Code\", type text}, {\"Admitted At\", type datetime}, {\"Discharged At\", type datetime}, {\"Entry\", type text}, {\"Cost\", type number}, {\"Exit\", type text}, {\"Sent At\", type datetime}}, \"en-US\"),\n    #\"One Case\" = Table.TransformColumns(#\"Changed Type\", {{\"Entry\", Text.Proper, type text}}),\n    #\"Last First\" = Table.Buffer(Table.Sort(#\"One Case\", {{\"Sent At\", Order.Descending}})),\n    #\"One Line a Stay\" = Table.Distinct(#\"Last First\", {\"Stay\"})\nin\n    #\"One Line a Stay\""
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Stays Count",
+      "expression": "COUNTROWS(Stay)"
+     },
+     {
+      "name": "Stays",
+      "expression": "[Stays Count]"
+     },
+     {
+      "name": "Average Length of Stay",
+      "expression": "CALCULATE(AVERAGE(Stay[Nights]), Stay[Nights] > 0)"
+     },
+     {
+      "name": "Median Length of Stay",
+      "expression": "MEDIAN(Stay[Nights])"
+     },
+     {
+      "name": "Ambulatory Share",
+      "expression": "DIVIDE(COUNTROWS(FILTER(Stay, Stay[Nights] == 0)), COUNT(Stay[Discharged At]))"
+     },
+     {
+      "name": "Census",
+      "expression": "VAR Last = MAX('Date'[Date]) RETURN CALCULATE([Stays Count], REMOVEFILTERS('Date'), Stay[Admitted] <= Last, Stay[Discharged] > Last || ISBLANK(Stay[Discharged]))"
+     },
+     {
+      "name": "Patient Days",
+      "expression": "VAR First = MIN('Date'[Date]) VAR Upto = MAX('Date'[Date]) + 1 RETURN CALCULATE(SUMX(Stay, DATEDIFF(MAX(Stay[Admitted], First), MIN(IF(ISBLANK(Stay[Discharged]), Upto, Stay[Discharged]), Upto), DAY)), REMOVEFILTERS('Date'), Stay[Admitted] < Upto, Stay[Discharged] > First || ISBLANK(Stay[Discharged]))"
+     },
+     {
+      "name": "Occupancy",
+      "expression": "DIVIDE([Patient Days], SUM(Ward[Beds]) * COUNTROWS('Date'))"
+     },
+     {
+      "name": "Readmissions",
+      "expression": "SUMX(Stay, VAR Out = Stay[Discharged At] VAR Next = CALCULATE(MIN(Stay[Admitted At]), ALLEXCEPT(Stay, Stay[Patient]), Stay[Admitted At] > Out) RETURN IF(NOT ISBLANK(Out) && NOT ISBLANK(Next) && Next <= Out + 30, 1))"
+     },
+     {
+      "name": "Mortality",
+      "expression": "DIVIDE(CALCULATE([Stays Count], Stay[Exit] = \"Deceased\"), COUNT(Stay[Discharged At]))"
+     },
+     {
+      "name": "Emergency Share",
+      "expression": "DIVIDE(CALCULATE([Stays Count], KEEPFILTERS(Stay[Entry] = \"Emergency\")), [Stays Count])"
+     },
+     {
+      "name": "Cost per Stay",
+      "expression": "AVERAGE(Stay[Cost])"
+     },
+     {
+      "name": "Costly Stays",
+      "expression": "SUMX(VALUES(Ward[Ward Code]), VAR Limit = CALCULATE(PERCENTILE.INC(Stay[Cost], 0.95)) RETURN CALCULATE([Stays Count], Stay[Cost] > Limit))"
+     },
+     {
+      "name": "Patients",
+      "expression": "DISTINCTCOUNT(Stay[Patient])"
+     },
+     {
+      "name": "Stays Against Last Year",
+      "expression": "VAR Prior = CALCULATE([Stays Count], SAMEPERIODLASTYEAR('Date'[Date])) RETURN DIVIDE([Stays Count] - Prior, Prior)"
+     },
+     {
+      "name": "Discharges Before Noon",
+      "expression": "CALCULATE(DIVIDE(COUNTROWS(FILTER(Stay, HOUR(Stay[Discharged At]) < 12)), COUNTROWS(Stay)), USERELATIONSHIP(Stay[Discharged], 'Date'[Date]), NOT ISBLANK(Stay[Discharged At]))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Stay_Admitted",
+    "fromTable": "Stay",
+    "fromColumn": "Admitted",
+    "toTable": "Date",
+    "toColumn": "Date"
+   },
+   {
+    "name": "Stay_Discharged",
+    "fromTable": "Stay",
+    "fromColumn": "Discharged",
+    "toTable": "Date",
+    "toColumn": "Date",
+    "isActive": false
+   },
+   {
+    "name": "Stay_Ward Code",
+    "fromTable": "Stay",
+    "fromColumn": "Ward Code",
+    "toTable": "Ward",
+    "toColumn": "Ward Code"
+   }
+  ],
+  "expressions": [
+   {
+    "name": "Folder",
+    "kind": "m",
+    "expression": "\"@FOLDER@\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+   }
+  ]
+ }
+}

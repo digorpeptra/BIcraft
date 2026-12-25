@@ -436,6 +436,7 @@ mod tests {
             bicraft_parts::ICONS,
             bicraft_parts::TEMPLATES,
             bicraft_parts::BASEMAP,
+            bicraft_parts::PLACES,
             bicraft_parts::REGIONS,
         ]
         .into_iter()

@@ -73,7 +73,10 @@ fn command(
     let keys = registry::find(id).and_then(|c| c.shortcut_for(app.caps().reserved_keys));
     let mut tip = name.to_string();
     if let Some(k) = keys {
-        tip.push_str(&format!(" ({})", crate::chord_label::label(k, ui.ctx().os())));
+        tip.push_str(&format!(
+            " ({})",
+            crate::chord_label::keys(k, app.lang, ui.ctx().os())
+        ));
     }
     let r = widgets::icon_toggle(ui, icon, &tip, st.is_ok(), false).why_state(app.lang, st);
     if r.clicked() {

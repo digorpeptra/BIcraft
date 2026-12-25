@@ -94,6 +94,13 @@ function moved(p: any, dx: number): any {
     return q;
 }
 
+/** Moves the primitives of `prims` from `from` on by `dx` (a plot beside a legend at the left). */
+export function shift(prims: any[], from: number, dx: number): void {
+    for (let i = from; i < prims.length; i++) {
+        prims[i] = moved(prims[i], dx);
+    }
+}
+
 /** Primitives `from` to `to` (not included) around the vertical `cx` go to the other side as they are: a dial, read clockwise in every language. */
 export interface Kept {
     from: number;

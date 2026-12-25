@@ -2,21 +2,23 @@
 //! `Splitter.*`, `Combiner.*`, `Replacer.*`, `Comparer.*`, `Error.Record`.
 
 use crate::m::described::Meta;
+use std::io::Read;
 use std::rc::Rc;
 
 use super::misc_more::{
     CharTest, opt_bool, rev, split_at_transitions, split_quoted, split_whitespace, splitter_steps,
 };
 use super::{
-    Builtin, arg, b, conv_err, count, culture_arg, decimal_precision, func, items, list, mtype, names,
-    native, opt_number, opt_text, record, text,
+    Builtin, arg, b, conv_err, count, culture_arg, decimal_precision, func, items, list, mtype, name_taken,
+    names, native, opt_number, opt_text, record, text,
 };
 use crate::m::ast::BinOp;
 use crate::m::convert;
 use crate::m::eval::{Interp, conforms, values_equal};
 use crate::m::lib::table::make;
 use crate::m::value::{
-    Column, Kind, MError, MType, Native, Num, Record, Res, Value, err, expr_err, fatal, unsupported,
+    Bin, Column, Kind, MError, MType, Native, Num, Packing, Record, Res, Value, err, expr_err, fatal,
+    unsupported,
 };
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -57,7 +59,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Binary.FromList", 1, 1, binary_from_list),
     b("Binary.ToList", 1, 1, binary_to_list),
     b("Binary.Length", 1, 1, binary_length),
-    b("Binary.Buffer", 1, 1, first_arg),
+    b("Binary.Buffer", 1, 1, binary_buffer),
     b("Binary.Decompress", 2, 2, decompress),
     b("#binary", 1, 1, hash_binary),
     b("Text.FromBinary", 1, 2, text_from_binary),
@@ -124,14 +126,19 @@ fn fields_of(r: &Record) -> Vec<(Rc<str>, Value)> {
     r.names.iter().cloned().zip(r.values.iter().cloned()).collect()
 }
 
-fn add_field(_: &mut Interp, a: &[Value]) -> Res<Value> {
+fn add_field(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let r = record(arg(a, 0))?;
     let n = text(arg(a, 1))?;
     if r.index(n).is_some() {
-        return expr_err(format!("The field '{n}' already exists in the record."));
+        return name_taken(n);
     }
     let mut f = fields_of(r);
-    f.push((n.into(), arg(a, 2).clone()));
+    // a delayed value is a function without parameters, which gives the field's value
+    let v = match arg(a, 3) {
+        Value::Logical(true) => Value::store(interp.call_whole(&func(arg(a, 2))?.clone(), Vec::new()))?,
+        _ => arg(a, 2).clone(),
+    };
+    f.push((n.into(), v));
     Ok(Value::Record(Rc::new(Record::new(f))))
 }
 
@@ -157,17 +164,12 @@ fn remove_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn rename_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let r = record(arg(a, 0))?;
     let mut f = fields_of(r);
-    let pairs = items(arg(a, 1))?;
-    let pairs: Vec<Vec<Value>> = if pairs.first().is_some_and(|p| matches!(p, Value::List(_))) {
-        pairs.iter().map(items).collect::<Res<_>>()?
-    } else {
-        vec![pairs]
-    };
     let mode = missing(arg(a, 2))?;
-    for p in pairs {
+    for p in super::table::pairs(arg(a, 1))? {
         let old = text(p.first().unwrap_or(&Value::Null))?;
         let new = text(p.get(1).unwrap_or(&Value::Null))?;
-        match f.iter_mut().find(|(n, _)| &**n == old) {
+        // the names are those of the record given: two fields may exchange theirs
+        match r.index(old).and_then(|i| f.get_mut(i)) {
             Some(slot) => slot.0 = new.into(),
             None if mode == 0.0 => {
                 return expr_err(format!("The field '{old}' of the record wasn't found."));
@@ -176,7 +178,7 @@ fn rename_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
             None => {}
         }
     }
-    Ok(Value::Record(Rc::new(Record::new(f))))
+    super::distinct_fields(Record::new(f))
 }
 
 fn select_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -197,21 +199,14 @@ fn select_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn transform_fields(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let r = record(arg(a, 0))?.clone();
     let mut f = fields_of(&r);
-    let ops = items(arg(a, 1))?;
-    let ops: Vec<Vec<Value>> = if ops.first().is_some_and(|p| matches!(p, Value::List(_))) {
-        ops.iter().map(items).collect::<Res<_>>()?
-    } else {
-        vec![ops]
-    };
     let mode = missing(arg(a, 2))?;
-    for p in ops {
+    for p in super::table::pairs(arg(a, 1))? {
         let n = text(p.first().unwrap_or(&Value::Null))?;
         let fun = func(p.get(1).unwrap_or(&Value::Null))?.clone();
         match f.iter_mut().find(|(m, _)| &**m == n) {
-            Some(slot) => {
-                let v = slot.1.clone().check()?;
-                slot.1 = Value::store(interp.call_whole(&fun, vec![v]))?;
-            }
+            // a field that is an error stays one, without the others
+            Some((_, Value::Error(_))) => {}
+            Some(slot) => slot.1 = Value::store(interp.call_whole(&fun, vec![slot.1.clone()]))?,
             None if mode == 2.0 => f.push((n.into(), Value::Null)),
             None if mode == 1.0 => {}
             None => return expr_err(format!("The field '{n}' of the record wasn't found.")),
@@ -262,9 +257,7 @@ fn record_from_list(_: &mut Interp, a: &[Value]) -> Res<Value> {
     if ns.len() != vals.len() {
         return expr_err("The number of field names and values must match.");
     }
-    Ok(Value::Record(Rc::new(Record::new(
-        ns.into_iter().zip(vals.iter().cloned()).collect(),
-    ))))
+    super::distinct_fields(Record::new(ns.into_iter().zip(vals.iter().cloned()).collect()))
 }
 
 fn record_from_table(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -277,7 +270,7 @@ fn record_from_table(_: &mut Interp, a: &[Value]) -> Res<Value> {
         let name = text(r.get(n).unwrap_or(&Value::Null))?;
         f.push((Rc::from(name), r.get(v).cloned().unwrap_or(Value::Null)));
     }
-    Ok(Value::Record(Rc::new(Record::new(f))))
+    super::distinct_fields(Record::new(f))
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +285,7 @@ fn value_as(_: &mut Interp, a: &[Value]) -> Res<Value> {
     if conforms(arg(a, 0), &t) {
         Ok(arg(a, 0).clone())
     } else {
-        conv_err(arg(a, 0), &crate::m::eval::title(t.name()))
+        conv_err(arg(a, 0), super::kind_title(t.kind))
     }
 }
 
@@ -595,6 +588,9 @@ pub(crate) fn binary_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 pub(crate) fn binary_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    if arg(a, 0).is_null() {
+        return Ok(Value::Null);
+    }
     let b = binary(arg(a, 0))?;
     if opt_number(arg(a, 1))? == Some(1.0) {
         return Ok(Value::text(
@@ -626,7 +622,25 @@ fn binary_to_list(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn binary_length(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    if arg(a, 0).is_null() {
+        return Ok(Value::Null);
+    }
+    // a file not read yet is not read to be measured
+    if let Value::Binary(bin) = arg(a, 0)
+        && let Some(size) = bin.unread_size()?
+    {
+        return Ok(Value::num(size as f64));
+    }
     Ok(Value::num(binary(arg(a, 0))?.len() as f64))
+}
+
+fn binary_buffer(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    if let Value::Binary(bin) = arg(a, 0)
+        && let Some(large) = bin.buffered()
+    {
+        return Ok(Value::Binary(Rc::new(large)));
+    }
+    first_arg(interp, a)
 }
 
 fn hash_binary(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -638,56 +652,60 @@ fn hash_binary(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn decompress(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let data = match arg(a, 0) {
-        Value::Null => return Ok(Value::Null),
-        v => binary(v)?,
-    };
-    let data: &[u8] = &data;
+    if arg(a, 0).is_null() {
+        return Ok(Value::Null);
+    }
     let kind = opt_number(arg(a, 1))?.unwrap_or(f64::NAN);
+    let max = interp.limits.max_bytes;
+    let not_gzip = || err("DataFormat.Error", "The data is not valid gzip.");
+    // a file is unpacked as far as it is read (the first rows of a text file)
+    let how = match kind {
+        0.0 => Some(Packing::Gzip),
+        1.0 => Some(Packing::Deflate),
+        _ => None,
+    };
+    if let Some(how) = how
+        && let Value::Binary(bin) = arg(a, 0)
+        && let Some(file) = bin.origin().and_then(|file| file.unpacked(how, max))
+    {
+        if how == Packing::Gzip && !crate::gunzip::is_gzip(&bin.head(3)?.0) {
+            return not_gzip();
+        }
+        return Ok(Value::Binary(Rc::new(Bin::file(file))));
+    }
+    let data = binary(arg(a, 0))?;
+    let data: &[u8] = &data;
     if kind == -1.0 {
         return Ok(arg(a, 0).clone());
     }
-    let max = interp.limits.max_bytes;
-    let raw: &[u8] = if kind == 0.0 {
-        // GZip: skip the header (RFC 1952) and the 8-byte trailer.
-        gzip_body(data).map_or_else(|| err("DataFormat.Error", "The data is not valid gzip."), Ok)?
-    } else if kind == 1.0 {
-        data
-    } else {
-        return unsupported("a `Binary.Decompress` compression other than Deflate or GZip");
+    let larger = || {
+        fatal(crate::Error::LimitExceeded(format!(
+            "decompressed data is larger than {max} bytes"
+        )))
     };
+    let corrupt = || err("DataFormat.Error", "The data could not be decompressed.");
     interp.tick((data.len() / 64) as u64)?;
-    match miniz_oxide::inflate::decompress_to_vec_with_limit(raw, max) {
-        Ok(v) => Ok(Value::bytes(v)),
-        Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => fatal(
-            crate::Error::LimitExceeded(format!("decompressed data is larger than {max} bytes")),
-        ),
-        Err(_) => err("DataFormat.Error", "The data could not be decompressed."),
-    }
-}
-
-fn gzip_body(d: &[u8]) -> Option<&[u8]> {
-    if d.get(0..3)? != [0x1f, 0x8b, 8] {
-        return None;
-    }
-    let flags = *d.get(3)?;
-    let mut p = 10usize;
-    if flags & 4 != 0 {
-        let xlen = usize::from(u16::from_le_bytes([*d.get(p)?, *d.get(p + 1)?]));
-        p = p.checked_add(2 + xlen)?;
-    }
-    for bit in [8u8, 16] {
-        if flags & bit != 0 {
-            while *d.get(p)? != 0 {
-                p += 1;
-            }
-            p += 1;
+    if kind == 0.0 {
+        if !crate::gunzip::is_gzip(data) {
+            return not_gzip();
         }
+        let mut out = Vec::new();
+        let most = (max as u64).saturating_add(1);
+        let read = crate::gunzip::Gunzip::new(data).and_then(|g| g.take(most).read_to_end(&mut out));
+        return match read {
+            Ok(_) if out.len() > max => larger(),
+            Ok(_) => Ok(Value::bytes(out)),
+            Err(_) => corrupt(),
+        };
     }
-    if flags & 2 != 0 {
-        p += 2;
+    if kind != 1.0 {
+        return unsupported("a `Binary.Decompress` compression other than Deflate or GZip");
     }
-    d.get(p..d.len().checked_sub(8)?)
+    match miniz_oxide::inflate::decompress_to_vec_with_limit(data, max) {
+        Ok(v) => Ok(Value::bytes(v)),
+        Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => larger(),
+        Err(_) => corrupt(),
+    }
 }
 
 /// Decodes bytes with a code page (65001 UTF-8, 1200/1201 UTF-16, 1252, 28591, 20127 and the
@@ -1190,44 +1208,40 @@ impl<'n> Split<'n> {
     }
 
     fn forward(&self, t: &str) -> Vec<String> {
-        let chars = || t.chars().collect::<Vec<char>>();
+        use super::text::{place, slice};
         match &self.by {
             By::Delimiters(ds, csv, always) => split_text(t, ds, *csv, *always),
             By::Positions(ps) => {
-                let c = chars();
-                let mut out = Vec::new();
-                for (i, &p) in ps.iter().enumerate() {
-                    let end = ps.get(i + 1).copied().unwrap_or(c.len()).min(c.len());
-                    let start = p.min(end);
-                    out.push(c.get(start..end).unwrap_or(&[]).iter().collect());
-                }
-                out
+                let one = |(i, &p): (usize, &usize)| {
+                    let end = ps.get(i.saturating_add(1)).copied().unwrap_or(usize::MAX);
+                    slice(t, p, end.saturating_sub(p)).to_string()
+                };
+                ps.iter().enumerate().map(one).collect()
             }
             By::Lengths(ls) => {
-                let c = chars();
-                let mut out = Vec::new();
-                let mut p = 0usize;
-                for &l in ls.iter() {
-                    let end = p.saturating_add(l).min(c.len());
-                    out.push(c.get(p.min(end)..end).unwrap_or(&[]).iter().collect());
-                    p = end;
-                }
-                out
+                let mut rest = t;
+                let one = |&l: &usize| {
+                    let (part, after) = rest.split_at(place(rest, l));
+                    rest = after;
+                    part.to_string()
+                };
+                ls.iter().map(one).collect()
             }
             By::Quoted(ds, csv, each) => split_quoted(t, ds, *csv, *each),
             By::Ranges(ranges) => {
-                let c = chars();
-                let one = |&(offset, count): &(usize, usize)| {
-                    let start = offset.min(c.len());
-                    let stop = start.saturating_add(count).min(c.len());
-                    c.get(start..stop).unwrap_or_default().iter().collect()
-                };
+                let one = |&(offset, count): &(usize, usize)| slice(t, offset, count).to_string();
                 ranges.iter().map(one).collect()
             }
-            By::RepeatedLengths(len) => chars()
-                .chunks((*len).max(1))
-                .map(|c| c.iter().collect())
-                .collect(),
+            By::RepeatedLengths(len) => {
+                let mut parts = Vec::new();
+                let mut rest = t;
+                while !rest.is_empty() {
+                    let (part, after) = rest.split_at(place(rest, (*len).max(1)));
+                    parts.push(part.to_string());
+                    rest = after;
+                }
+                parts
+            }
             By::Whitespace(csv) => split_whitespace(t, *csv),
             By::Transition(before, after) => {
                 let mut parts = Vec::new();

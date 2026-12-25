@@ -71,10 +71,13 @@ fn send(tx: &Sender<Vec<u8>>, id: u64, method: &str, params: serde_json::Value) 
 fn idle_hook_republishes_until_done_and_never_blocks_calls() {
     let runs = Arc::new(AtomicUsize::new(0));
     let more = Arc::new(AtomicBool::new(true));
-    let (r, m) = (Arc::clone(&runs), Arc::clone(&more));
+    let done = Arc::new(AtomicBool::new(false));
+    let (r, m, d) = (Arc::clone(&runs), Arc::clone(&more), Arc::clone(&done));
     let mut server = Server::new().with_idle(move |_| {
         r.fetch_add(1, Ordering::SeqCst);
-        m.load(Ordering::SeqCst)
+        let again = m.load(Ordering::SeqCst);
+        d.store(!again, Ordering::SeqCst);
+        again
     });
     let (tx, rx) = channel();
     let out = Out::default();
@@ -93,7 +96,7 @@ fn idle_hook_republishes_until_done_and_never_blocks_calls() {
     wait_until("the ping reply", || out.lines() >= 1);
     // done: the hook stops being called
     more.store(false, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(60));
+    wait_until("the last run", || done.load(Ordering::SeqCst));
     let settled = runs.load(Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(80));
     assert_eq!(

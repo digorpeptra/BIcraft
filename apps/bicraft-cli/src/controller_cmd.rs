@@ -7,16 +7,21 @@
 //! `--admin SUBJECT` (or `BICRAFT_CONTROLLER_ADMINS`, `;`-separated) names who may create and
 //! delete workspaces. The configuration (classes, egress profiles, pod settings) is a JSON file:
 //! `--config FILE` or `BICRAFT_CONTROLLER_CONFIG`.
+//!
+//! With `--lease NAME`, several controllers run and the one that holds this `Lease` acts, the others
+//! standing by (docs/web-deployment.md, "Two controllers, one leader").
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_auth::acl::Acl;
 use bicraft_auth::{Authenticator, Grant};
-use bicraft_controller::{Config, Controller, Gateway, GatewayConfig, HttpKube, Kube, Upstream};
+use bicraft_controller::leader::{self, Step};
+use bicraft_controller::spec::read_name;
+use bicraft_controller::{Config, Controller, Gateway, GatewayConfig, HttpKube, Kube, Leader, Upstream};
 use bicraft_mcp::{HostPolicy, ShutdownSignal};
 
 use super::serve_cmd::{AuthFlags, auth_config, auth_flag, env_var, host_policy};
@@ -27,6 +32,8 @@ const DEFAULT_INTERVAL_SECS: u64 = 5;
 const DEFAULT_GRACE_SECS: u64 = 30;
 /// Exit code when connections were still open at the end of the grace period.
 const SHUTDOWN_LOST: u8 = 3;
+/// Exit code of a leader another controller has replaced: started again, it stands by.
+const REPLACED: u8 = 4;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControllerOptions {
@@ -37,6 +44,7 @@ pub(crate) struct ControllerOptions {
     pub admins: Vec<String>,
     pub interval_secs: Option<u64>,
     pub grace_secs: Option<u64>,
+    pub lease: Option<String>,
     pub auth: AuthFlags,
 }
 
@@ -63,6 +71,15 @@ pub(crate) fn parse(args: &[String]) -> Result<ControllerOptions, Failure> {
                     return Err(usage("--interval needs at least 1 second"));
                 }
                 o.interval_secs = Some(v);
+            }
+            "--lease" => {
+                let v = value(&mut it, flag)?;
+                if !bicraft_controller::config::dns_subdomain(v) {
+                    return Err(usage(format!(
+                        "--lease needs the name of a Kubernetes Lease, not `{v}`"
+                    )));
+                }
+                o.lease = Some(v.to_string());
             }
             "--shutdown-grace" => o.grace_secs = Some(secs(flag, value(&mut it, flag)?, 86_400)?),
             other => {
@@ -106,6 +123,28 @@ fn trusted_cidrs(cfg: &Config, pod_ip: Option<String>) -> Result<Vec<String>, St
     }])
 }
 
+/// This process's name in the lease: its pod's, and random digits so that no two are ever the same.
+fn lease_identity(env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let pod = ["POD_NAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| env(k).filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "controller".into());
+    Ok(format!("{}_{}", pod.trim(), bicraft_auth::tokens::random_hex(8)?))
+}
+
+/// What a controller among several needs besides its lease: addresses the workspace pods trust that
+/// a take-over does not change.
+fn lease_check(cfg: &Config) -> Result<(), String> {
+    if cfg.gateway_trusted_cidrs.is_empty() {
+        return Err(
+            "--lease needs gatewayTrustedCidrs in the configuration (the controller pods' addresses): trusting \
+             one pod's own address, every take-over would restart the awake workspaces"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
     let o = parse(args)?;
     let fail = |e: String| (USAGE_ERROR, format!("controller: {e}"));
@@ -127,6 +166,12 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
         None => HttpKube::in_cluster(&cfg.crd_group, &cfg.namespace),
     }
     .map_err(fail)?;
+    // a call given up in time never outlives the lease it was made under
+    let kube = if o.lease.is_some() {
+        kube.with_timeout(leader::CALL)
+    } else {
+        kube
+    };
     cfg.namespace = kube.namespace().to_string();
     cfg.check().map_err(fail)?;
 
@@ -156,9 +201,12 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
             "controller: a non-loopback --listen needs --public-url or --allow-host (the Host names answered)",
         ));
     }
+    if o.lease.is_some() {
+        lease_check(&cfg).map_err(fail)?;
+    }
     let trusted = trusted_cidrs(&cfg, std::env::var("POD_IP").ok()).map_err(fail)?;
     if admin_subjects.is_empty() {
-        eprintln!(
+        errln!(
             "bicraft controller: warning: no --admin: nobody can create or delete workspaces through the API \
              (BicraftWorkspace resources still can be, with kubectl)"
         );
@@ -168,9 +216,39 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
     let port = cfg.port;
     let allowed_origins = cfg.pod.allowed_origins.clone();
     let kube: Arc<dyn Kube> = Arc::new(kube);
-    let ctl = Controller::new(cfg, kube, trusted.clone());
-    let upstream: Upstream = Arc::new(move |ws: &str| format!("bws-{ws}.{namespace}.svc:{port}"));
+    let grace = Duration::from_secs(o.grace_secs.unwrap_or(DEFAULT_GRACE_SECS));
+    let leader = match &o.lease {
+        Some(name) => {
+            let me = lease_identity(&env_var).map_err(fail)?;
+            Some(Leader::new(
+                Arc::clone(&kube),
+                &namespace,
+                name,
+                &me,
+                Arc::new(Instant::now),
+            ))
+        }
+        None => None,
+    };
+    let ctl = match &leader {
+        Some(l) => Controller::elected(
+            cfg,
+            kube,
+            trusted.clone(),
+            Arc::clone(l),
+            grace.saturating_add(leader::LEASE),
+        ),
+        None => Controller::new(cfg, kube, trusted.clone()),
+    };
+    let ns = namespace.clone();
+    let upstream: Upstream = Arc::new(move |ws: &str| format!("bws-{ws}.{ns}.svc:{port}"));
     let mut gw_cfg = GatewayConfig::new(Arc::clone(&auth), Acl { grants: admin_grants }, upstream);
+    gw_cfg.read_upstream = Arc::new(move |ws: &str| {
+        format!("{}.{namespace}.svc:{port}", read_name(ws))
+            .to_socket_addrs()
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    });
     gw_cfg.hosts = hosts;
     gw_cfg.allowed_origins = allowed_origins;
 
@@ -184,7 +262,7 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
         .map_err(|e| fail(format!("reconciler thread: {e}")))?;
     let gateway =
         Gateway::start(listen, Arc::clone(&ctl), gw_cfg).map_err(|e| fail(format!("{listen}: {e}")))?;
-    eprintln!(
+    errln!(
         "bicraft {}: workspace controller for namespace {} (resources {}/{}), gateway on {} ({}; admins: {}; \
          workspace pods trust identity headers from {})",
         env!("CARGO_PKG_VERSION"),
@@ -205,27 +283,73 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
         }
         handler_signal.raise();
     }) {
-        eprintln!("bicraft controller: warning: no signal handler ({e})");
+        errln!("bicraft controller: warning: no signal handler ({e})");
     }
+    let replaced = Arc::new(AtomicBool::new(false));
+    let elector = match &leader {
+        Some(l) => {
+            errln!(
+                "bicraft controller: one of several: {} for the lease {}",
+                l.identity(),
+                o.lease.as_deref().unwrap_or_default()
+            );
+            let (l, ctl, stop) = (Arc::clone(l), Arc::clone(&ctl), Arc::clone(&stop));
+            let (signal, replaced) = (Arc::clone(&signal), Arc::clone(&replaced));
+            let t = std::thread::Builder::new()
+                .name("bicraft-lease".into())
+                .spawn(move || {
+                    l.run(&stop, &|step| match step {
+                        Step::Leading => {
+                            errln!("bicraft controller: leading");
+                            ctl.kick();
+                        }
+                        Step::Standby => errln!("bicraft controller: standing by: another one leads"),
+                        Step::Cut(e) => errln!("bicraft controller: the lease cannot be renewed: {e}"),
+                        Step::Deposed => {
+                            errln!("bicraft controller: another one leads now: stopping");
+                            replaced.store(true, Ordering::SeqCst);
+                            signal.raise();
+                        }
+                    });
+                })
+                .map_err(|e| fail(format!("lease thread: {e}")))?;
+            Some(t)
+        }
+        None => None,
+    };
     signal.wait();
-    let grace = Duration::from_secs(o.grace_secs.unwrap_or(DEFAULT_GRACE_SECS));
-    eprintln!(
+    errln!(
         "bicraft controller: shutting down: no new connections, {} s for the open ones",
         grace.as_secs()
     );
     stop.store(true, Ordering::SeqCst);
     ctl.kick();
+    // the lease first: the one standing by serves new requests while the open ones end here
+    if let (Some(l), Some(t)) = (&leader, elector) {
+        let _ = t.join();
+        if l.release() {
+            errln!("bicraft controller: lease given back");
+        }
+    }
     let clean = gateway.stop(grace);
     let _ = reconciler.join();
-    eprintln!(
+    errln!(
         "bicraft controller: stopped ({})",
-        if clean {
+        if replaced.load(Ordering::SeqCst) {
+            "replaced by another controller: exit 4"
+        } else if clean {
             "exit 0"
         } else {
             "connections cut: exit 3"
         }
     );
-    Ok(if clean { OK } else { SHUTDOWN_LOST })
+    Ok(if replaced.load(Ordering::SeqCst) {
+        REPLACED
+    } else if clean {
+        OK
+    } else {
+        SHUTDOWN_LOST
+    })
 }
 
 #[cfg(test)]
@@ -488,6 +612,10 @@ mod tests {
         assert_eq!(o.auth.api_tokens, Some(PathBuf::from("t.json")));
         assert_eq!(o.interval_secs, Some(2));
         assert!(parse(&args(&["--interval", "0"])).is_err());
+        assert_eq!(o.lease, None);
+        let l = parse(&args(&["--lease", "bi-ctl"])).unwrap();
+        assert_eq!(l.lease.as_deref(), Some("bi-ctl"));
+        assert!(parse(&args(&["--lease", "Not a name"])).is_err());
         assert!(parse(&args(&["--bogus"])).is_err());
         assert!(parse(&args(&["--admin"])).is_err());
         let env = |k: &str| (k == "BICRAFT_CONTROLLER_ADMINS").then(|| "group:ops; token:ci".to_string());
@@ -513,5 +641,35 @@ mod tests {
         let mut c2 = cfg.clone();
         c2.gateway_trusted_cidrs = vec!["10.0.0.0/8".into()];
         assert_eq!(trusted_cidrs(&c2, None).unwrap(), ["10.0.0.0/8"]);
+        // among several, a pod's own address would change at each take-over
+        assert!(lease_check(&cfg).unwrap_err().contains("gatewayTrustedCidrs"));
+        assert!(lease_check(&c2).is_ok());
+    }
+
+    /// The arguments the controller gives a read replica start a read-only server, with every pod
+    /// option on.
+    #[test]
+    fn serve_takes_a_read_replicas_arguments() {
+        use bicraft_controller::{config::SecretKey, render, spec};
+        let mut cfg = Config::from_json(CONFIG).unwrap();
+        cfg.pod.allow_autosave = true;
+        cfg.pod.viewer_logins = true;
+        cfg.pod.viewer_control = Some(SecretKey {
+            name: "ctl".into(),
+            key: "token".into(),
+        });
+        cfg.pod.embed_origins = vec!["https://portal.example.com".into()];
+        cfg.pod.view_idle_seconds = 600;
+        let w = spec::resolve(&cfg, "sales", "u", 1, &spec::WorkspaceSpec::default()).unwrap();
+        let serve = |d: Value| {
+            let list: Vec<String> =
+                serde_json::from_value(d["spec"]["template"]["spec"]["containers"][0]["args"].clone())
+                    .unwrap();
+            super::super::serve_cmd::parse(&list).unwrap()
+        };
+        assert!(serve(render::read_deployment(&cfg, &w, 1, &[])).read_only);
+        let main = serve(render::deployment(&cfg, &w, 1, &[]));
+        assert!(!main.read_only);
+        assert_eq!(main.viewer_logins_dir, Some(PathBuf::from(render::LOGINS_DIR)));
     }
 }

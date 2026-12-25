@@ -126,6 +126,16 @@ server:
   # --max-batch: the most commands one `batch` call holds; a longer batch is refused whole.
   # 0: the server's default (500).
   maxBatch: 0
+  # --max-command-time, --max-refresh-time in seconds: how long one call may run, a whole batch
+  # included, and one that refreshes the model; past it the call is stopped, the files stay as they
+  # were and the workspace is free again. 0: the server's defaults (600, 7200).
+  maxCommandSeconds: 0
+  maxRefreshSeconds: 0
+  # --workspace-quota: the disk the workspace may take, its recovery journals included, e.g. 16Gi.
+  # Uploads and exports that do not fit are refused; the open file can always be saved. Leave room
+  # in persistence.size beside it: a file is written next to the one it replaces. Empty: what the
+  # volume holds.
+  workspaceQuota: ""
   # --rate-limit PER_MINUTE[:BURST]: requests per authenticated identity (docs/auth.md, "Rate
   # limits"); over it, 429 with Retry-After. Empty: off.
   rateLimit: ""
@@ -163,6 +173,24 @@ viewer:
     # --view-idle: seconds after which an unused document view closes (default 1800; four times as
     # long with unsaved edits, which then stay in the recovery journal).
     idleSeconds: 0
+  # --viewer-logins-dir on a volume of its own: browser logins, the embed tokens issued and revoked, and
+  # what readers left in their reports outlive a restart (docs/auth.md, "Logins kept across restarts").
+  # Off: they live in the pod's memory. Not with replicaCount above 1 (each pod would write its own
+  # logins over the others').
+  logins:
+    enabled: false
+    mountPath: /var/lib/bicraft/logins
+    persistence:
+      # Use an existing claim instead of creating one.
+      existingClaim: ""
+      # Empty: the cluster's default storage class.
+      storageClass: ""
+      accessModes:
+        - ReadWriteOnce
+      # A few KB per login and per reader's state (32 MiB at most for the latter).
+      size: 100Mi
+      # Keep the claim when the release is uninstalled.
+      keep: true
   # The UI control channel relayed to editors' app pages (`--viewer-control`, docs/web-deployment.md
   # "UI control channel"): agents with an editor credential plus the token in X-Bicraft-Control drive
   # and screenshot their own pages. The token comes from a Secret (BICRAFT_VIEWER_CONTROL_TOKEN, at
@@ -327,6 +355,37 @@ auth:
     existingSecret: ""
     key: auth.json
     json: ""
+    # The certificates (PEM) of a private authority that signs an issuer's own: put next to the
+    # configuration, whose issuer names it `"ca_file": "ca.pem"` (docs/auth.md "OIDC"). Its text, with
+    # `json`; or its key in `existingSecret`.
+    ca: ""
+    caKey: ""
+
+# How the pod reaches the network (docs/proxy.md).
+network:
+  # The proxy every web request goes through: connectors over HTTP, sign-ins, OIDC issuers. Databases'
+  # own protocols are not carried by one. The NetworkPolicy has to let the pod out to it (networkPolicy.egressCidrs and egressPorts).
+  proxy:
+    # http://host:port, without a user or a password. Empty: no proxy.
+    url: ""
+    # Hosts reached without it, with everything below them; an address, or a range (10.0.0.0/8).
+    noProxy:
+      - .svc
+      - .cluster.local
+    # A Secret holding the user name and the password on the proxy.
+    existingSecret: ""
+    userKey: username
+    passwordKey: password
+    # --proxy-resolves: the proxy finds the names, for a cluster that cannot, or a proxy that filters by
+    # name. Only with a proxy that refuses the cloud's metadata service and its own machine (docs/proxy.md).
+    resolves: false
+  # The certificates (PEM) of the organization's own authorities, trusted besides the public ones
+  # (BICRAFT_CA_FILE, docs/auth.md "An organization's own authority"): a proxy that opens TLS signs with
+  # one. A ConfigMap or a Secret of the release's namespace.
+  ca:
+    configMapName: ""
+    secretName: ""
+    key: ca.crt
 
 # The Databricks connector of `model.refresh` (network access; off by default).
 databricks:

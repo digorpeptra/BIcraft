@@ -150,9 +150,10 @@ fn the_diagram_table_menu_names_the_table() {
 /// Both shells refresh on F5 (the browser shell keeps F5 for the app).
 #[test]
 fn both_shells_refresh_the_same_way() {
-    let path = pbix("shells");
-    let mut desktop = open(Caps::DESKTOP, &path);
-    let mut browser = open(Caps::BROWSER, &path);
+    // a file each: a refresh over the other window's would be refused
+    let (one, two) = (pbix("shells-desktop"), pbix("shells-browser"));
+    let mut desktop = open(Caps::DESKTOP, &one);
+    let mut browser = open(Caps::BROWSER, &two);
     for h in [&mut desktop, &mut browser] {
         press(h, Key::F5);
         assert_eq!(last_refresh(h), Some(json!({})));

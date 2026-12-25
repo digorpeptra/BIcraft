@@ -1,22 +1,27 @@
-//! A table's or a one-field slicer's whole result kept as columns for its windows (`visual.rows`,
-//! G247): each grouping column's codes, each value as a number, and the order of the rows. A
-//! window writes its own rows only; the million others are never written as values, nor sorted by
-//! their texts, nor packed. The rows, their order and their count are those of the result written
-//! row by row ([`super::finish_data`]), which answers whatever this does not cover: values that
-//! are not numbers, an order by two values, anything that reads every row after the evaluation.
+//! A visual's whole result kept as columns for its windows (`visual.rows`, G247, G165): each
+//! grouping column's codes, each value as a number (another value as its place among the
+//! different ones), and the order of the rows. A window writes its own rows only; the million
+//! others are never written as values, nor sorted by their texts, nor packed. The rows, their
+//! order and their count are those of the result written row by row ([`super::finish_data`]).
+//! The evaluators make them ([`Eval::all_rows`], [`Eval::groups_as_columns`]) for what they can
+//! order by a key, else they are made of the rows evaluated ([`ColumnRows::of_rows`]). What
+//! follows the evaluation reads and adds columns: percentages, visual calculations.
 //! Role: store column row
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use bicraft_render::lines;
 use bicraft_report::Visual;
 use bicraft_vertipaq::CellValue;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::store::ColData;
 use super::{
-    Ctx, Eval, Fail, Field, GROUP_BLOCK, Kind, LeafRows, MAX_FALLBACK_GROUPS, Out, Ranked, cell_json,
-    each_once, eval, num_json, order_spec, rank_classes, rank_keys, sort, unsupported, whole,
+    Ctx, Eval, Fail, Field, GROUP_BLOCK, Kind, LeafRows, Out, Ranked, each_once, eval, order_spec, out_json,
+    rank_classes, rank_keys, sort, unsupported, whole,
 };
+use crate::row_slots::Slots;
 
 /// Whether the evaluation running keeps its rows as columns.
 #[derive(Debug, Default)]
@@ -25,22 +30,37 @@ pub(super) enum AsColumns {
     No,
     /// When it can.
     Wanted,
+    /// When it can and there are many rows ([`MANY_ROWS`]), of which the first only are shown.
+    WantedIfMany,
     /// It did: the grid it gave has no rows.
     Made(ColumnRows),
 }
 
+/// Combinations of a table's grouping columns from which its first rows are taken from columns: each
+/// as a row of values, sorted by its texts, takes a hundred times the memory of its codes. (Few in
+/// tests, so that they do.)
+#[cfg(not(test))]
+const MANY_ROWS: usize = 1 << 14;
+#[cfg(test)]
+const MANY_ROWS: usize = 64;
+
 /// Rows kept as columns, in order.
 #[derive(Debug)]
 pub(crate) struct ColumnRows {
-    /// The cells of each field.
+    /// The cells of each field evaluated: the visual's, the hidden ones its formats read, then the
+    /// columns added since.
     fields: Vec<Cells>,
+    /// The fields evaluated.
+    evaluated: usize,
+    /// The field of each column of the data, in its order (`None`: a column of blanks).
+    written: Vec<Option<usize>>,
     /// The codes of each row met, `width` a row.
     codes: Vec<u32>,
     width: usize,
     /// The rows given, in the visual's order, by their place in `codes`.
     order: Vec<u32>,
-    /// How a grouping column's value is written.
-    write: fn(&CellValue) -> Value,
+    /// How a grouping column's value is read.
+    read: fn(&CellValue) -> Out,
 }
 
 /// The cells of one field.
@@ -49,6 +69,8 @@ pub(super) enum Cells {
     /// The codes at this place of each row's, and their column.
     Group(usize, Arc<ColData>),
     Numbers(Numbers),
+    /// The place of each row's value among these.
+    Values(Vec<u32>, Arc<Vec<Out>>),
 }
 
 /// A value per row, blank or a number.
@@ -58,24 +80,20 @@ pub(super) struct Numbers {
     blank: Vec<bool>,
     /// The whole numbers a double may not hold, by row.
     wholes: Vec<(usize, i64)>,
+    /// Whether a number without a fraction is written with a decimal point.
+    float: bool,
 }
 
 impl Numbers {
-    pub(super) fn with_capacity(n: usize) -> Numbers {
-        Numbers {
-            numbers: Vec::with_capacity(n),
-            blank: Vec::with_capacity(n),
-            wholes: Vec::new(),
-        }
-    }
-
     pub(super) fn push(&mut self, x: Option<f64>) {
         self.numbers.push(x.unwrap_or(0.0));
         self.blank.push(x.is_none());
     }
 
     pub(super) fn push_whole(&mut self, n: i64) {
-        self.wholes.push((self.numbers.len(), n));
+        if whole::is_past(n as f64) {
+            self.wholes.push((self.numbers.len(), n));
+        }
         self.push(Some(n as f64));
     }
 
@@ -113,6 +131,118 @@ impl Numbers {
     fn get(&self, row: usize) -> Option<f64> {
         let blank = self.blank.get(row).copied().unwrap_or(true);
         self.numbers.get(row).copied().filter(|_| !blank)
+    }
+
+    /// The value of `row`.
+    fn out(&self, row: usize) -> Out {
+        match self.get(row) {
+            None => Out::Blank,
+            Some(x) if whole::is_past(x) => match self.whole(row) {
+                Some(n) => Out::Cell(CellValue::Int(n)),
+                None => Out::Num(x),
+            },
+            Some(x) => Out::Num(x),
+        }
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self.numbers.as_slice())
+            .saturating_add(self.blank.len())
+            .saturating_add(size_of_val(self.wholes.as_slice()))
+    }
+}
+
+/// What tells a cell apart: what is written of it (two dates of one second are written alike).
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Ident<'a> {
+    Blank,
+    Bool(bool),
+    Whole(i64),
+    Real(u64),
+    /// A date: twice its seconds since 1899-12-30, and one for a time under a second past them.
+    Date(i64),
+    Text(Cow<'a, str>),
+}
+
+impl Ident<'_> {
+    fn number(x: f64) -> Ident<'static> {
+        // (`num_json`)
+        if !x.is_finite() {
+            Ident::Blank
+        } else if x.fract() == 0.0 && x.abs() < 9.0e15 {
+            Ident::Whole(x as i64)
+        } else {
+            Ident::Real(x.to_bits())
+        }
+    }
+
+    fn cell(c: &CellValue) -> Ident<'_> {
+        match c {
+            CellValue::Text(t) => Ident::Text(Cow::Borrowed(t)),
+            c => Ident::plain(c),
+        }
+    }
+
+    /// [`Ident::cell`] of any value but a text.
+    fn plain(c: &CellValue) -> Ident<'static> {
+        match c {
+            CellValue::Null | CellValue::Text(_) => Ident::Blank,
+            CellValue::Int(n) => Ident::Whole(*n),
+            CellValue::Real(x) => Ident::number(*x),
+            CellValue::Decimal(n) => Ident::number(*n as f64 / 10_000.0),
+            CellValue::Bool(b) => Ident::Bool(*b),
+            // (`ole_to_iso`)
+            CellValue::DateTime(x) if x.is_finite() && x.abs() <= 3_000_000.0 => {
+                let days = x.floor();
+                let ms = ((x - days) * 86_400_000.0).round() as i64;
+                let ms = (days as i64).saturating_mul(86_400_000).saturating_add(ms);
+                let half = i64::from(ms.rem_euclid(86_400_000) != 0);
+                Ident::Date(ms.div_euclid(1000).saturating_mul(2).saturating_add(half))
+            }
+            CellValue::DateTime(_) => Ident::Blank,
+        }
+    }
+
+    fn out(o: &Out) -> Ident<'_> {
+        match o {
+            Out::Blank | Out::Wrong(_) => Ident::Blank,
+            Out::Num(x) => Ident::number(*x),
+            Out::Cell(c) => Ident::cell(c),
+        }
+    }
+}
+
+/// Rows numbered by what some of their cells are written as, in order of first appearance.
+#[derive(Debug, Default)]
+pub(crate) struct Numbered {
+    /// The number of each row.
+    pub(crate) of: Vec<u32>,
+    /// The first row of each number.
+    pub(crate) first: Vec<u32>,
+}
+
+impl Numbered {
+    /// The rows numbered by both.
+    pub(crate) fn and(&self, other: &Numbered) -> Numbered {
+        let at = |v: &[u32], r: u32| v.get(r as usize).copied().unwrap_or(u32::MAX);
+        let mut slots = Slots::default();
+        let mut out = Numbered {
+            of: Vec::with_capacity(self.of.len()),
+            first: Vec::new(),
+        };
+        for (r, pair) in (0u32..).zip(self.of.iter().copied().zip(other.of.iter().copied())) {
+            let next = u32::try_from(out.first.len()).unwrap_or(u32::MAX);
+            let first = &out.first;
+            let n = slots.find_or_add(&pair, next, |n| {
+                let r = at(first, n);
+                (at(&self.of, r), at(&other.of, r))
+            });
+            if n == next {
+                out.first.push(r);
+            }
+            out.of.push(n);
+        }
+        out
     }
 }
 
@@ -160,6 +290,7 @@ pub(super) fn sort_by(
     for (i, desc) in order_spec(v, is_group) {
         by.push(match cells.get(i)? {
             Cells::Numbers(_) => SortBy::Numbers(i, desc),
+            Cells::Values(..) => return None,
             Cells::Group(at, data) => {
                 let (t, c) = names.get(i)?.clone()?;
                 let (ranked, _) = rank_classes(ctx, &[(t, c, Arc::clone(data), desc)])?;
@@ -171,16 +302,26 @@ pub(super) fn sort_by(
 }
 
 impl ColumnRows {
-    /// The rows of `codes` (`width` a row) that show a value (some field of numbers is not blank),
-    /// in the order of `by`, ties in the order given: the first `cap` of them, and how many there
-    /// are. `None` when the order is not one this makes.
+    /// Whether the values of field `f`, evaluated for each row, are texts and nothing else (a date a
+    /// measure gives is one its cells' text cannot tell from a text).
+    pub(super) fn texts_only(&self, f: usize) -> bool {
+        match self.fields.get(f) {
+            Some(Cells::Values(_, values)) => super::texts_only(values.iter()),
+            _ => false,
+        }
+    }
+
+    /// The rows of `codes` (`width` a row) that show a value (some value field of the `shown`
+    /// first is not blank; every row when none of them is a value), in the order of `by`, ties in
+    /// the order given: the first `cap` of them, and how many there are. `None` when the order is
+    /// not one this makes.
     pub(super) fn sorted(
-        fields: Vec<Cells>,
+        (fields, shown): (Vec<Cells>, usize),
         codes: Vec<u32>,
         width: usize,
         by: &[SortBy],
         cap: usize,
-        write: fn(&CellValue) -> Value,
+        read: fn(&CellValue) -> Out,
     ) -> Option<(ColumnRows, usize)> {
         let numbers = |f: usize| match fields.get(f) {
             Some(Cells::Numbers(n)) => Some(n),
@@ -193,15 +334,28 @@ impl ColumnRows {
         spans.clone().try_fold(1u128, |a, b| a.checked_mul(b))?;
         let spans: Vec<u128> = spans.collect();
         let rows = u32::try_from(codes.len().checked_div(width)?).ok()?;
-        let shows = |r: &u32| {
-            fields.iter().any(|f| match f {
-                Cells::Numbers(n) => n.blank.get(*r as usize) == Some(&false),
-                Cells::Group(..) => false,
-            })
+        let values = || {
+            fields
+                .iter()
+                .take(shown)
+                .filter(|f| !matches!(f, Cells::Group(..)))
         };
-        let shown: Vec<u32> = (0..rows).filter(shows).collect();
+        let every = values().next().is_none();
+        let shows = |r: &u32| {
+            let r = *r as usize;
+            every
+                || values().any(|f| match f {
+                    Cells::Numbers(n) => n.blank.get(r) == Some(&false),
+                    Cells::Values(of, values) => of
+                        .get(r)
+                        .and_then(|v| values.get(*v as usize))
+                        .is_some_and(|o| *o != Out::Blank),
+                    Cells::Group(..) => false,
+                })
+        };
+        let given: Vec<u32> = (0..rows).filter(shows).collect();
         let key = |i: usize| -> Option<u128> {
-            let r = *shown.get(i)? as usize;
+            let r = *given.get(i)? as usize;
             let mut key = 0u128;
             for (b, span) in by.iter().zip(&spans) {
                 let at = match b {
@@ -222,20 +376,53 @@ impl ColumnRows {
             }
             Some(key)
         };
-        let order = sort::sorted(shown.len(), key, u128::cmp)?;
+        let order = sort::sorted(given.len(), key, u128::cmp)?;
         let order = order
             .into_iter()
             .take(cap)
-            .map(|i| shown.get(i as usize).copied())
+            .map(|i| given.get(i as usize).copied())
             .collect::<Option<Vec<u32>>>()?;
-        let made = ColumnRows {
+        let count = given.len();
+        Some((ColumnRows::new((fields, shown), codes, width, order, read), count))
+    }
+
+    fn new(
+        (fields, shown): (Vec<Cells>, usize),
+        codes: Vec<u32>,
+        width: usize,
+        order: Vec<u32>,
+        read: fn(&CellValue) -> Out,
+    ) -> ColumnRows {
+        ColumnRows {
+            evaluated: fields.len(),
+            written: (0..shown.min(fields.len())).map(Some).collect(),
             fields,
             codes,
             width,
             order,
-            write,
-        };
-        Some((made, shown.len()))
+            read,
+        }
+    }
+
+    /// `rows` as they come, each freed once read: the visual's `shown` first fields, then the hidden
+    /// ones. `None` past the numbers of rows it holds.
+    pub(super) fn of_rows(rows: Vec<Vec<Out>>, fields: usize, shown: usize) -> Option<ColumnRows> {
+        let n = u32::try_from(rows.len()).ok().filter(|n| *n < u32::MAX)?;
+        let mut made: Vec<Made> = (0..fields).map(|_| Made::default()).collect();
+        for row in rows {
+            let mut cells = row.into_iter();
+            for m in &mut made {
+                m.push(cells.next().unwrap_or(Out::Blank));
+            }
+        }
+        let fields = made.into_iter().map(Made::cells).collect();
+        Some(ColumnRows::new(
+            (fields, shown),
+            Vec::new(),
+            0,
+            (0..n).collect(),
+            stored,
+        ))
     }
 
     /// Rows held.
@@ -245,45 +432,447 @@ impl ColumnRows {
 
     /// The bytes held in memory, without the values of the columns, which are the model's.
     pub(crate) fn size(&self) -> usize {
-        let numbers = self.fields.iter().map(|f| match f {
-            Cells::Numbers(n) => size_of_val(n.numbers.as_slice())
-                .saturating_add(n.blank.len())
-                .saturating_add(size_of_val(n.wholes.as_slice())),
+        let fields = self.fields.iter().map(|f| match f {
+            Cells::Numbers(n) => n.size(),
+            Cells::Values(of, values) => {
+                let texts = values.iter().map(|o| match o {
+                    Out::Cell(CellValue::Text(t)) => t.len(),
+                    _ => 0,
+                });
+                texts.fold(
+                    size_of_val(of.as_slice()).saturating_add(size_of_val(values.as_slice())),
+                    usize::saturating_add,
+                )
+            }
             Cells::Group(..) => 0,
         });
-        numbers.fold(
+        fields.fold(
             size_of_val(self.codes.as_slice()).saturating_add(size_of_val(self.order.as_slice())),
             usize::saturating_add,
         )
     }
 
-    fn cell(&self, row: usize, f: &Cells) -> Value {
-        match f {
-            Cells::Group(at, data) => row
-                .checked_mul(self.width)
-                .and_then(|r| self.codes.get(r.checked_add(*at)?))
-                .and_then(|code| data.values.get(*code as usize))
-                .map_or(Value::Null, self.write),
-            Cells::Numbers(n) => match n.get(row) {
-                None => Value::Null,
-                Some(x) if whole::is_past(x) => n.whole(row).map_or_else(|| num_json(x), Value::from),
-                Some(x) => num_json(x),
-            },
+    /// The place among its field's values of the value of field `f` on the row met `row`-th.
+    fn code(&self, row: usize, f: usize) -> Option<u32> {
+        match self.fields.get(f)? {
+            Cells::Group(at, _) => self.codes.get(row.checked_mul(self.width)?.checked_add(*at)?),
+            Cells::Values(of, _) => of.get(row),
+            Cells::Numbers(_) => None,
+        }
+        .copied()
+    }
+
+    /// The value of field `f` on the row met `row`-th.
+    fn cell(&self, row: usize, f: usize) -> Out {
+        let code = || self.code(row, f).map(|c| c as usize);
+        match self.fields.get(f) {
+            Some(Cells::Group(_, data)) => code().map_or(Out::Blank, |c| (self.read)(&data.values.cell(c))),
+            Some(Cells::Values(_, values)) => {
+                code().and_then(|c| values.get(c)).cloned().unwrap_or(Out::Blank)
+            }
+            Some(Cells::Numbers(n)) => n.out(row),
+            None => Out::Blank,
         }
     }
 
-    /// The first cell of row `i`.
-    pub(crate) fn first(&self, i: usize) -> Option<Value> {
-        Some(self.cell(*self.order.get(i)? as usize, self.fields.first()?))
+    /// What tells apart the value of field `f` on the row met `row`-th.
+    fn ident(&self, row: usize, f: usize) -> Ident<'_> {
+        let code = || self.code(row, f).map(|c| c as usize);
+        match self.fields.get(f) {
+            Some(Cells::Group(_, data)) => match code().map(|c| data.values.cell(c)) {
+                Some(Cow::Borrowed(c)) => Ident::cell(c),
+                Some(Cow::Owned(CellValue::Text(t))) => Ident::Text(Cow::Owned(t)),
+                Some(Cow::Owned(c)) => Ident::plain(&c),
+                None => Ident::Blank,
+            },
+            Some(Cells::Values(_, values)) => code()
+                .and_then(|c| values.get(c))
+                .map_or(Ident::Blank, Ident::out),
+            Some(Cells::Numbers(n)) => match n.out(row) {
+                Out::Num(x) if n.float && x.is_finite() => Ident::Real(x.to_bits()),
+                Out::Num(x) => Ident::number(x),
+                Out::Cell(CellValue::Int(x)) => Ident::Whole(x),
+                _ => Ident::Blank,
+            },
+            None => Ident::Blank,
+        }
+    }
+
+    /// The place of row `i` among the rows met.
+    fn met(&self, i: usize) -> Option<usize> {
+        self.order.get(i).map(|r| *r as usize)
+    }
+
+    /// The field of column `column` of the data.
+    pub(super) fn field(&self, column: usize) -> Option<usize> {
+        self.written.get(column).copied().flatten()
+    }
+
+    /// The column of the data field `f` is written in.
+    pub(super) fn column_of(&self, f: usize) -> Option<usize> {
+        self.written.iter().position(|w| *w == Some(f))
+    }
+
+    /// The value evaluated for field `f` (the visual's, then the hidden ones) on row `i`.
+    pub(super) fn evaluated(&self, i: usize, f: usize) -> Out {
+        self.met(i).map_or(Out::Blank, |r| self.cell(r, f))
+    }
+
+    /// Every field evaluated of row `i`.
+    pub(super) fn row(&self, i: usize) -> Vec<Out> {
+        (0..self.evaluated).map(|f| self.evaluated(i, f)).collect()
+    }
+
+    /// Column `column` of row `i` of the data.
+    pub(super) fn out(&self, i: usize, column: usize) -> Out {
+        match (self.met(i), self.field(column)) {
+            (Some(r), Some(f)) => self.cell(r, f),
+            _ => Out::Blank,
+        }
+    }
+
+    /// Column `column` of row `i` of the data, as it is written.
+    pub(crate) fn value(&self, i: usize, column: usize) -> Value {
+        let float = self
+            .field(column)
+            .is_some_and(|f| matches!(self.fields.get(f), Some(Cells::Numbers(n)) if n.float));
+        match self.out(i, column) {
+            Out::Num(x) if float => json!(x),
+            o => out_json(&o),
+        }
+    }
+
+    /// Gives `take` each row and what `make` makes of its value in column `column` of the data, made
+    /// once for a value the rows share.
+    pub(super) fn each<T: Copy>(
+        &self,
+        column: usize,
+        mut make: impl FnMut(Out) -> T,
+        mut take: impl FnMut(usize, T),
+    ) {
+        let Some(f) = self.field(column) else { return };
+        let mut known: Vec<Option<T>> = vec![None; self.values_of(f)];
+        for (i, row) in self.order.iter().enumerate() {
+            let row = *row as usize;
+            let slot = self.code(row, f).and_then(|c| known.get_mut(c as usize));
+            let made = match slot {
+                Some(k) => *k.get_or_insert_with(|| make(self.cell(row, f))),
+                None => make(self.cell(row, f)),
+            };
+            take(i, made);
+        }
+    }
+
+    /// The columns of the data.
+    pub(crate) fn columns(&self) -> usize {
+        self.written.len()
     }
 
     /// The rows `at`, in that order (null for a row not held).
     pub(crate) fn pick(&self, at: &[usize]) -> Value {
-        let row = |i: &usize| match self.order.get(*i) {
-            Some(r) => Value::Array(self.fields.iter().map(|f| self.cell(*r as usize, f)).collect()),
-            None => Value::Null,
+        let row = |i: &usize| match *i < self.len() {
+            true => Value::Array((0..self.columns()).map(|c| self.value(*i, c)).collect()),
+            false => Value::Null,
         };
         Value::Array(at.iter().map(row).collect())
+    }
+
+    /// The rows numbered by the values of `columns` of the data.
+    pub(crate) fn numbered(&self, columns: &[usize]) -> Numbered {
+        let mut made = columns.iter().map(|c| self.numbered_by(*c));
+        let Some(first) = made.next() else {
+            return Numbered {
+                of: vec![0; self.len()],
+                first: self.order.first().map(|_| 0).into_iter().collect(),
+            };
+        };
+        made.fold(first, |a, b| a.and(&b))
+    }
+
+    fn numbered_by(&self, column: usize) -> Numbered {
+        let f = self.field(column).unwrap_or(usize::MAX);
+        let ident = |i: u32| {
+            self.met(i as usize)
+                .map_or(Ident::Blank, |row| self.ident(row, f))
+        };
+        let mut slots = Slots::default();
+        // the number of each code met: two codes may be written alike
+        let mut known: Vec<u32> = Vec::new();
+        let mut out = Numbered {
+            of: Vec::with_capacity(self.len()),
+            first: Vec::new(),
+        };
+        for (i, row) in (0u32..).zip(&self.order) {
+            let code = self.code(*row as usize, f).map(|c| c as usize);
+            if let Some(n) = code.and_then(|c| known.get(c)).filter(|n| **n != u32::MAX) {
+                out.of.push(*n);
+                continue;
+            }
+            let next = u32::try_from(out.first.len()).unwrap_or(u32::MAX);
+            let first = &out.first;
+            let n = slots.find_or_add(&ident(i), next, |n| {
+                first.get(n as usize).map_or(Ident::Blank, |i| ident(*i))
+            });
+            if n == next {
+                out.first.push(i);
+            }
+            if let Some(c) = code.filter(|c| *c < self.values_of(f)) {
+                if known.is_empty() {
+                    known.resize(self.values_of(f), u32::MAX);
+                }
+                if let Some(k) = known.get_mut(c) {
+                    *k = n;
+                }
+            }
+            out.of.push(n);
+        }
+        out
+    }
+
+    /// The values field `f` has a code for.
+    fn values_of(&self, f: usize) -> usize {
+        match self.fields.get(f) {
+            Some(Cells::Group(_, data)) => data.values.len(),
+            Some(Cells::Values(_, values)) => values.len(),
+            _ => 0,
+        }
+    }
+
+    /// Keeps the rows where `keep` is true.
+    pub(crate) fn keep(&mut self, keep: &[bool]) {
+        let mut on = keep.iter();
+        self.order.retain(|_| on.next() == Some(&true));
+    }
+
+    /// Puts the rows in the order `at` gives their places.
+    pub(super) fn reorder(&mut self, at: &[u32]) {
+        let row = |i: &u32| self.order.get(*i as usize).copied();
+        if let Some(order) = at.iter().map(row).collect::<Option<Vec<u32>>>() {
+            self.order = order;
+        }
+    }
+
+    /// The fields evaluated, and those counted among them ([`ColumnRows::read_added`]).
+    pub(super) fn evaluated_fields(&self) -> usize {
+        self.evaluated
+    }
+
+    /// Counts the columns added since among the fields evaluated: what dresses the rows reads them.
+    pub(super) fn read_added(&mut self) {
+        self.evaluated = self.fields.len();
+    }
+
+    /// Puts the columns of the data at places `at` of `width`, blanks elsewhere (a matrix's level
+    /// lacks the fields under it).
+    pub(super) fn widen(&mut self, at: &[usize], width: usize) {
+        let mut wide = vec![None; width];
+        for (to, f) in at.iter().zip(&self.written) {
+            if let Some(w) = wide.get_mut(*to) {
+                *w = *f;
+            }
+        }
+        self.written = wide;
+    }
+
+    /// Adds a column at `at` of the data, `value(i)` on row `i`; `float`: a number without a
+    /// fraction keeps its decimal point.
+    pub(super) fn add(&mut self, at: usize, float: bool, value: impl Fn(usize) -> Out) {
+        let f = self.make(float, value);
+        self.written.insert(at.min(self.written.len()), Some(f));
+    }
+
+    /// Writes `value(i)` in column `at` of the data on row `i`, instead of what it held.
+    pub(super) fn replace(&mut self, at: usize, float: bool, value: impl Fn(usize) -> Out) {
+        let f = self.make(float, value);
+        if let Some(w) = self.written.get_mut(at) {
+            *w = Some(f);
+        }
+    }
+
+    fn make(&mut self, float: bool, value: impl Fn(usize) -> Out) -> usize {
+        let mut made = Made::default();
+        (0..self.len()).for_each(|i| made.push(value(i)));
+        // from the rows' order to the order they were met in
+        let met = self
+            .order
+            .iter()
+            .max()
+            .map_or(0, |r| (*r as usize).saturating_add(1));
+        let cells = match made.cells() {
+            Cells::Numbers(n) => {
+                let mut out = Numbers {
+                    numbers: vec![0.0; met],
+                    blank: vec![true; met],
+                    wholes: Vec::with_capacity(n.wholes.len()),
+                    float,
+                };
+                for (i, r) in self.order.iter().enumerate() {
+                    let r = *r as usize;
+                    if let (Some(x), Some(to), Some(blank)) =
+                        (n.get(i), out.numbers.get_mut(r), out.blank.get_mut(r))
+                    {
+                        (*to, *blank) = (x, false);
+                    }
+                }
+                for (i, whole) in &n.wholes {
+                    out.wholes.extend(self.met(*i).map(|r| (r, *whole)));
+                }
+                out.wholes.sort_unstable();
+                Cells::Numbers(out)
+            }
+            Cells::Values(of, values) => {
+                let mut out = vec![u32::MAX; met];
+                for (v, r) in of.iter().zip(&self.order) {
+                    if let Some(to) = out.get_mut(*r as usize) {
+                        *to = *v;
+                    }
+                }
+                Cells::Values(out, values)
+            }
+            group => group,
+        };
+        self.fields.push(cells);
+        self.fields.len().saturating_sub(1)
+    }
+}
+
+impl super::every::Numbers for ColumnRows {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn number(&self, row: usize, field: usize) -> Option<f64> {
+        let row = self.met(row)?;
+        let code = || self.code(row, field).map(|c| c as usize);
+        match self.fields.get(field)? {
+            Cells::Group(_, data) => super::as_num(&data.values.cell(code()?)),
+            Cells::Values(_, values) => values.get(code()?).and_then(super::out_num),
+            Cells::Numbers(n) => n.get(row),
+        }
+    }
+}
+
+/// A grouping column's value as the rows hold it.
+pub(super) fn stored(c: &CellValue) -> Out {
+    match c {
+        CellValue::Null => Out::Blank,
+        c => Out::Cell(c.clone()),
+    }
+}
+
+/// The cells of a field made a value at a time: numbers until another value comes.
+#[derive(Default)]
+struct Made {
+    numbers: Numbers,
+    values: Option<(Vec<u32>, Vec<Out>, Slots)>,
+}
+
+/// What tells two values apart, whatever is written of them.
+#[derive(PartialEq, Eq, Hash)]
+enum Exact<'a> {
+    Blank,
+    Bits(u8, u64),
+    Text(&'a str),
+}
+
+impl Exact<'_> {
+    fn of(o: Option<&Out>) -> Exact<'_> {
+        match o {
+            None | Some(Out::Blank | Out::Wrong(_) | Out::Cell(CellValue::Null)) => Exact::Blank,
+            Some(Out::Num(x)) => Exact::Bits(0, x.to_bits()),
+            Some(Out::Cell(c)) => match c {
+                CellValue::Null => Exact::Blank,
+                CellValue::Int(n) => Exact::Bits(1, n.cast_unsigned()),
+                CellValue::Real(x) => Exact::Bits(2, x.to_bits()),
+                CellValue::Decimal(n) => Exact::Bits(3, n.cast_unsigned()),
+                CellValue::DateTime(x) => Exact::Bits(4, x.to_bits()),
+                CellValue::Bool(b) => Exact::Bits(5, u64::from(*b)),
+                CellValue::Text(t) => Exact::Text(t),
+            },
+        }
+    }
+}
+
+impl Made {
+    fn push(&mut self, o: Out) {
+        if self.values.is_none() {
+            match &o {
+                Out::Blank | Out::Wrong(_) | Out::Cell(CellValue::Null) => {
+                    return self.numbers.push(None);
+                }
+                Out::Num(x) | Out::Cell(CellValue::Real(x)) => return self.numbers.push(Some(*x)),
+                Out::Cell(CellValue::Int(n)) => return self.numbers.push_whole(*n),
+                Out::Cell(CellValue::Decimal(n)) => {
+                    return self.numbers.push(Some(*n as f64 / 10_000.0));
+                }
+                Out::Cell(_) => {
+                    let numbers = std::mem::take(&mut self.numbers);
+                    self.values = Some(Default::default());
+                    for r in 0..numbers.numbers.len() {
+                        self.value(numbers.out(r));
+                    }
+                }
+            }
+        }
+        self.value(o);
+    }
+
+    fn value(&mut self, o: Out) {
+        let Some((of, values, slots)) = &mut self.values else {
+            return;
+        };
+        let next = u32::try_from(values.len()).unwrap_or(u32::MAX);
+        let n = slots.find_or_add(&Exact::of(Some(&o)), next, |n| {
+            // (a row's own number is not looked up before it is held)
+            Exact::of(values.get(n as usize))
+        });
+        of.push(n);
+        if n == next {
+            values.push(o);
+        }
+    }
+
+    fn cells(self) -> Cells {
+        match self.values {
+            Some((of, values, _)) => Cells::Values(of, Arc::new(values)),
+            None => Cells::Numbers(self.numbers),
+        }
+    }
+}
+
+impl lines::Rows for ColumnRows {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn cell(&self, row: usize, column: usize) -> lines::Cell<'_> {
+        let (Some(row), Some(f)) = (self.met(row), self.field(column)) else {
+            return lines::Cell::Blank;
+        };
+        let code = || self.code(row, f).map(|c| c as usize);
+        match self.fields.get(f) {
+            // (a text is borrowed: the values are then written out)
+            Some(Cells::Group(_, data)) if data.values.texts() => code()
+                .and_then(|c| data.values.get(c))
+                .map_or(lines::Cell::Blank, super::analytics::line_cell),
+            Some(Cells::Group(_, data)) => code().map_or(lines::Cell::Blank, |c| {
+                super::analytics::line_plain(&data.values.cell(c))
+            }),
+            Some(Cells::Values(_, values)) => match code().and_then(|c| values.get(c)) {
+                Some(Out::Num(x)) if x.is_finite() => lines::Cell::Num(*x),
+                Some(Out::Cell(c)) => super::analytics::line_cell(c),
+                _ => lines::Cell::Blank,
+            },
+            Some(Cells::Numbers(n)) => match n.get(row) {
+                Some(x) if x.is_finite() => lines::Cell::Num(x),
+                _ => lines::Cell::Blank,
+            },
+            None => lines::Cell::Blank,
+        }
+    }
+
+    fn value(&self, row: usize, column: usize) -> Value {
+        ColumnRows::value(self, row, column)
     }
 }
 
@@ -291,8 +880,8 @@ impl Eval<'_, '_> {
     /// The distinct combinations of the grouping columns among `table`'s visible rows, as
     /// [`Eval::top_rows`] gives them, all kept as columns: the first `cap` in the visual's order
     /// (`spec`: grouping column, descending) and how many there are; `fields`: the grouping column
-    /// of each field. `None` where that has none, past [`MAX_FALLBACK_GROUPS`] combinations or the
-    /// memory a limit admits.
+    /// of each field. `None` where that has none, past `cap` combinations or the memory a limit
+    /// admits.
     pub(super) fn all_rows(
         &mut self,
         table: &str,
@@ -304,7 +893,7 @@ impl Eval<'_, '_> {
         if order.len() != self.groups.len() {
             return Ok(None);
         }
-        let Some(ranked) = self.ranked(&order) else {
+        let Some(ranked) = self.ranked(&order)? else {
             return Ok(None);
         };
         let rows = self.ctx.rows(table)?;
@@ -314,7 +903,7 @@ impl Eval<'_, '_> {
         }
         let mask = self.masks.get(&table.to_lowercase()).cloned().flatten();
         // the keys met, sorted and each once whenever twice as many as may be are held
-        let most = MAX_FALLBACK_GROUPS.saturating_mul(2);
+        let most = cap.saturating_mul(2).max(GROUP_BLOCK);
         let mut charge = self.ctx.st.memory.pool().empty(bicraft_mem::Class::Query);
         if charge
             .try_grow(rows.min(most).saturating_mul(size_of::<u128>()))
@@ -338,7 +927,7 @@ impl Eval<'_, '_> {
             if keys.len().saturating_add(len) > most {
                 keys.sort_unstable();
                 keys.dedup();
-                if keys.len() > MAX_FALLBACK_GROUPS {
+                if keys.len() > cap {
                     return Ok(None);
                 }
             }
@@ -357,10 +946,9 @@ impl Eval<'_, '_> {
         keys.sort_unstable();
         keys.dedup();
         let count = keys.len();
-        if count > MAX_FALLBACK_GROUPS {
+        if count > cap {
             return Ok(None);
         }
-        keys.truncate(cap);
         let Ok(kept) = u32::try_from(keys.len()) else {
             return Ok(None);
         };
@@ -382,48 +970,54 @@ impl Eval<'_, '_> {
         let Some(fields) = fields.iter().map(cells).collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
-        let made = ColumnRows {
-            fields,
-            codes,
-            width,
-            order: (0..kept).collect(),
-            write: cell_json,
-        };
+        let shown = fields.len();
+        let made = ColumnRows::new((fields, shown), codes, width, (0..kept).collect(), stored);
         Ok(Some((made, count)))
     }
 }
 
 impl Eval<'_, '_> {
     /// The rows of the groups `rows` (their aggregations of `kinds`), as [`super::evaluate`] writes
-    /// them, kept as columns: the first `cap` in the visual's order and how many there are. `None`
-    /// for a value that is not a number, or an order no key says.
+    /// them, kept as columns: the first `cap` in the visual's order and how many there are; the
+    /// `shown` first of `fields` are the visual's. `None` for an order no key says.
     pub(super) fn groups_as_columns(
         &mut self,
         order: Ordered<'_>,
-        fields: &[Field],
+        (fields, shown): (&[Field], usize),
         (rows, kinds): (&LeafRows, &[Kind]),
+        cap: usize,
+    ) -> Result<Option<(ColumnRows, usize)>, (usize, super::currency::Wrong)> {
+        let n = rows.keys.len();
+        let mut values = Vec::with_capacity(fields.len());
+        for (i, f) in fields.iter().enumerate() {
+            values.push(match f {
+                Field::Group(_) => None,
+                Field::Value(ir) => {
+                    let mut made = Made::default();
+                    for r in 0..n {
+                        made.push(eval(ir, rows.of(r), kinds).map_err(|w| (i, w))?);
+                    }
+                    Some(made.cells())
+                }
+            });
+        }
+        Ok(self.valued_as_columns(order, (fields, values, shown), rows, cap))
+    }
+
+    /// [`Eval::groups_as_columns`], the cells of the values made (`None`: a grouping column).
+    fn valued_as_columns(
+        &mut self,
+        order: Ordered<'_>,
+        (fields, values, shown): (&[Field], Vec<Option<Cells>>, usize),
+        rows: &LeafRows,
         cap: usize,
     ) -> Option<(ColumnRows, usize)> {
         let n = rows.keys.len();
         let mut cells = Vec::with_capacity(fields.len());
-        for f in fields {
-            cells.push(match f {
-                Field::Group(g) => Cells::Group(*g, Arc::clone(&self.groups.get(*g)?.data)),
-                Field::Value(ir) => {
-                    let mut kept = Numbers::with_capacity(n);
-                    for r in 0..n {
-                        kept.push(match eval(ir, rows.of(r), kinds) {
-                            Out::Blank => None,
-                            Out::Num(x) => Some(x),
-                            Out::Cell(CellValue::Int(n)) => {
-                                kept.push_whole(n);
-                                continue;
-                            }
-                            Out::Cell(_) => return None,
-                        });
-                    }
-                    Cells::Numbers(kept)
-                }
+        for (f, value) in fields.iter().zip(values) {
+            cells.push(match (f, value) {
+                (Field::Group(g), _) => Cells::Group(*g, Arc::clone(&self.groups.get(*g)?.data)),
+                (Field::Value(_), value) => value?,
             });
         }
         let by = sort_by(self.ctx, order, &cells)?;
@@ -441,8 +1035,15 @@ impl Eval<'_, '_> {
                 rest /= card;
             }
         }
-        ColumnRows::sorted(cells, codes, cards.len(), &by, cap, cell_json)
+        ColumnRows::sorted((cells, shown), codes, cards.len(), &by, cap, stored)
     }
+}
+
+/// The cells of a field whose values are `values`, a row each.
+pub(super) fn column(values: impl Iterator<Item = Out>) -> Cells {
+    let mut made = Made::default();
+    values.for_each(|o| made.push(o));
+    made.cells()
 }
 
 #[cfg(test)]
@@ -462,20 +1063,56 @@ pub(super) fn columns_off() -> bool {
     OFF.with(std::cell::Cell::get)
 }
 
+#[cfg(not(test))]
+const fn columns_off() -> bool {
+    false
+}
+
 /// The whole results kept as columns so far on this thread (tests).
 #[cfg(test)]
 pub(crate) fn columns_made() -> usize {
     MADE.with(std::cell::Cell::get)
 }
 
+/// Whether whole results are kept as columns: always, but in some tests.
+pub(super) fn on() -> bool {
+    !columns_off()
+}
+
 impl AsColumns {
-    /// Asked of the evaluation of a whole result.
-    pub(super) fn wanted() -> AsColumns {
+    /// Asked of the evaluation of a visual whose every row is kept, when nothing changes its rows
+    /// after it (`direct`).
+    pub(super) fn wanted(direct: bool) -> AsColumns {
+        match direct && on() {
+            true => AsColumns::Wanted,
+            false => AsColumns::No,
+        }
+    }
+
+    /// Asked of the evaluation of a table whose first rows are shown.
+    pub(super) fn wanted_if_many() -> AsColumns {
         #[cfg(test)]
         if columns_off() {
             return AsColumns::No;
         }
-        AsColumns::Wanted
+        AsColumns::WantedIfMany
+    }
+
+    /// The most rows kept: every one, or the first that are shown.
+    pub(super) fn most(&self, limits: &super::PreviewLimits) -> usize {
+        match self {
+            AsColumns::WantedIfMany => limits.rows_per_visual,
+            _ => crate::visual_rows::whole_rows(),
+        }
+    }
+
+    /// Whether the evaluation of `rows` rows keeps them as columns.
+    pub(super) fn wants(&self, rows: usize) -> bool {
+        match self {
+            AsColumns::Wanted => true,
+            AsColumns::WantedIfMany => rows >= MANY_ROWS,
+            AsColumns::No | AsColumns::Made(_) => false,
+        }
     }
 
     /// The rows made, if any; the next evaluation keeps none.

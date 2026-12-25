@@ -1,0 +1,4 @@
+Written by BIcraft's maintainers: synthetic files (files/), Power Query queries of our own over them and the
+tables they must load (cases.json). oracles/everyday-queries/make.py writes the three from the same rows; it
+works the tables out in plain Python and uses no Power Query engine and nothing from Microsoft.
+Do not edit them by hand: change the script and run it again.

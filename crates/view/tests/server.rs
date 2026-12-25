@@ -293,6 +293,16 @@ fn slow_clients_time_out() {
 fn many_connections_do_not_block_publish() {
     let view = start();
     let addr = view.addr();
+    let payload = "p".repeat(300_000);
+    let publish = || {
+        let started = Instant::now();
+        for revision in 0..30 {
+            view.publish(json!({ "revision": revision, "payload": payload }));
+        }
+        started.elapsed()
+    };
+    // what publishing costs on this machine, with nobody there
+    let alone = publish();
     // Idle connections (more than the cap) and SSE subscribers that never read.
     let idle: Vec<TcpStream> = (0..100).map(|_| connect(addr)).collect();
     let mut stalled = Vec::new();
@@ -302,15 +312,11 @@ fn many_connections_do_not_block_publish() {
             .unwrap();
         stalled.push(s);
     }
-    let payload = "p".repeat(300_000);
-    let started = Instant::now();
-    for revision in 0..30 {
-        view.publish(json!({ "revision": revision, "payload": payload }));
-    }
+    // Waiting for one of them costs the server's write timeout (10 s) and more.
+    let took = publish();
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "publish blocked for {:?}",
-        started.elapsed()
+        took < Duration::from_secs(3) + alone * 4,
+        "publish blocked for {took:?} ({alone:?} with nobody there)"
     );
     drop(idle);
     drop(stalled);
@@ -1184,6 +1190,14 @@ fn drawn_pages_scroll_from_the_readers_positions() {
     );
     // the tooltip route takes them too
     assert_eq!(drawn("/api/drawn/0?s=0.10").1["first"].as_u64(), Some(10));
+    // each region names its visual (page.html cuts one visual out of the page)
+    let body = json_body(&get(addr, "/api/drawn/0"));
+    let named = |v: &str| {
+        let hits = body["hits"].as_array().unwrap();
+        hits.iter().filter(|h| h["visual"] == v).count()
+    };
+    assert!(named("s") > 0 && named("c") > 0, "{body}");
+    assert_eq!(named("s") + named("c"), body["hits"].as_array().unwrap().len());
     // the fourth part is a legend's position
     let legend = |path: &str| {
         let hits = json_body(&get(addr, path))["hits"]
@@ -1204,7 +1218,8 @@ fn drawn_pages_scroll_from_the_readers_positions() {
         "0.",
         "0.1.2.x",
         "0.1.2.3.4",
-        "0.1000001",
+        "0.2000000001",
+        "0.10000000000",
         "0.-1",
         "x",
         &many,

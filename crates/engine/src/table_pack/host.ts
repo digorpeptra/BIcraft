@@ -10,7 +10,8 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import { Point, RoleColumn, element, roleColumn, styleOptions } from "./base";
-import { Hit, paneText, textOpts, turnedInput } from "./kit";
+import { Hit, paneText, said, textOpts, turnedInput } from "./kit";
+import { MAX_ROWS, unreadOf } from "./runtime/cuts";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { boundRoles, objectValue } from "./runtime/data";
 import { turnRoot } from "./runtime/direction";
@@ -44,19 +45,14 @@ export function roleColumns(dataView: any, role: string, max: number): RoleColum
     return out;
 }
 
-/** A font family and size row (the API's `FontControl`) of `<object>.fontFamily` and `fontSize`. */
-export function fontSlice(object: string, name: string, family: string, size: number): Slice {
-    return {
-        uid: `${object}_font`,
-        displayName: name,
-        control: {
-            type: "FontControl",
-            properties: {
-                fontFamily: { descriptor: { objectName: object, propertyName: "fontFamily" }, value: family },
-                fontSize: { descriptor: { objectName: object, propertyName: "fontSize" }, value: size },
-            },
-        },
-    } as any;
+/** A font row of `object`: family, size, and the switches bold, italic and underline. */
+export function fontSlice(object: string, name: string, family: string, size: number, on: { [property: string]: boolean }): Slice {
+    const d = (propertyName: string) => ({ objectName: object, propertyName });
+    const properties: any = { fontFamily: { descriptor: d("fontFamily"), value: family }, fontSize: { descriptor: d("fontSize"), value: size } };
+    for (const p of Object.keys(on)) {
+        properties[p] = { descriptor: d(p), value: on[p] };
+    }
+    return { uid: `${object}_font`, displayName: name, control: { type: "FontControl", properties } };
 }
 
 export abstract class TableVisual {
@@ -125,6 +121,8 @@ export abstract class TableVisual {
     protected act(hit: Hit, multi: boolean): boolean {
         return false;
     }
+    /** Whether an empty drawing says nothing (a slicer without an item is a slicer). */
+    protected bare = false;
     /** After drawing: roles and states of the elements the runtime does not know. */
     protected wired(svg: Element, points: { el: Element; hit: Hit }[], contrast: Contrast | null, rtl: boolean): void {
         // nothing by default
@@ -174,10 +172,24 @@ export abstract class TableVisual {
         return paneText(textOpts(text, part, size, ink), true, bold);
     }
 
-    /** A card of `object`'s show switch (when `show` is not null), font and colour, `rows` before them. */
-    protected textCard(object: string, name: string, show: boolean | null, size: number, ink: string, rows: Slice[]): Card {
+    /** The font and colour set on `object`, as the layout's flat options of `prefix` (`optsOf`). */
+    protected font(prefix: string, object: string): { [option: string]: any } {
+        const out: { [option: string]: any } = {};
+        const all: [string, string, any][] = [["Family", "fontFamily", ""], ["Size", "fontSize", NaN], ["Color", "color", ""], ["Bold", "bold", null], ["Italic", "italic", false], ["Underline", "underline", false]];
+        for (const [key, property, none] of all) {
+            out[prefix + key] = none === null ? this.value<any>(object, property, undefined) : this.value(object, property, none);
+        }
+        return out;
+    }
+
+    /** A card of `object`'s show switch (when `show` is not null), font (`bold` by default or not) and colour, `rows` before them. */
+    protected textCard(object: string, name: string, show: boolean | null, bold: boolean, size: number, ink: string, rows: Slice[]): Card {
         const l = rows.concat([
-            fontSlice(object, this.say("Font"), this.value(object, "fontFamily", "Segoe UI"), this.value(object, "fontSize", size)),
+            fontSlice(object, this.say("Font"), this.value(object, "fontFamily", "Segoe UI"), this.value(object, "fontSize", size), {
+                bold: this.value(object, "bold", bold),
+                italic: this.value(object, "italic", false),
+                underline: this.value(object, "underline", false),
+            }),
             color(object, "color", this.say("Color"), this.value(object, "color", ink)),
         ]);
         const c: any = card(object, name, [group(`${object}_group`, name, l)]);
@@ -228,7 +240,9 @@ export abstract class TableVisual {
         input.text = this.text();
         input.first = this.first.down;
         input.firstAcross = this.first.across;
-        const out = turnTable(input, this.layout(input, this.w, this.h), this.w);
+        // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
+        input.unread = input.unread || unreadOf(this.dataView);
+        const out = turnTable(input, said(input, this.h, MAX_ROWS, (h) => this.layout(input, this.w, h), this.bare), this.w);
         this.bars = out.scroll;
         const bar = (across: boolean) => out.scroll.filter((s) => s.across === across)[0];
         this.first = { down: bar(false) ? bar(false).first : 0, across: bar(true) ? bar(true).first : 0 };

@@ -11,6 +11,10 @@ exclude.workspace = true
 keywords = ["power-bi", "tabular", "semantic-model"]
 categories = ["data-structures"]
 
+[features]
+# Tests and benches of other crates: `NAMES_READ`, the names lookups read.
+count-lookups = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

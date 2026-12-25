@@ -367,6 +367,13 @@ fn scalar(r: &mut Rng, cols: &[String], depth: usize) -> String {
                 "Date.MonthName",
                 "Int64.From",
                 "Currency.From",
+                "Number.Ln",
+                "Number.Factorial",
+                "Number.Atan",
+                "Date.StartOfDay",
+                "Date.EndOfDay",
+                "Time.StartOfHour",
+                "Date.WeekOfMonth",
             ]);
             format!("{f}({})", scalar(r, cols, d))
         }
@@ -438,6 +445,7 @@ const SHAPES: &[&str] = &[
     "try List.Count({$a, $b}) otherwise 0",
     "List.Max({$a, $b})",
     "List.Sum({$a, $b, 1})",
+    "List.NonNullCount(List.Distinct({$a, $b, $a, null}))",
     "Text.Combine({Text.From($a), Text.From($b)}, \"-\")",
     "Text.Combine(List.RemoveNulls({try Text.From($a) otherwise null, \"z\"}), \"/\")",
     "List.Transform({$a, $b, 1}, (x) => try x + Param otherwise x)",
@@ -671,7 +679,9 @@ impl Query {
                     format!("\"{c}\", \"{}\"", self.col(r))
                 };
                 let of = self.col(r);
-                let agg = |r: &mut Rng| match r.below(24) {
+                let agg = |r: &mut Rng| match r.below(26) {
+                    21 => "each Table.RowCount(Table.Distinct(_))".to_string(),
+                    22 => format!("each List.NonNullCount(List.Distinct([{of}]))"),
                     12 => format!("each List.Sum(List.Transform([{of}], each _ * 2))"),
                     13 => format!("each List.Sum([{of}]) - List.Min([{of}])"),
                     14 => format!("each List.First([{of}])"),
@@ -748,7 +758,11 @@ impl Query {
                         "Table.Sort({prev}, {{{{\"{c}\", {order}}}, {{\"{}\", Order.Ascending}}}})",
                         self.col(r)
                     ),
-                    1 => format!("Table.FirstN(Table.Sort({prev}, {{{{\"{c}\", {order}}}}}), 9)"),
+                    1 => format!(
+                        "Table.FirstN(Table.Sort({prev}, {{{{\"{c}\", {order}}}, {{\"{}\", Order.Descending}}}}), {})",
+                        self.col(r),
+                        r.pick(&["9", "1", "40", "0"])
+                    ),
                     _ if r.chance(40) => {
                         format!("Table.Distinct({prev}, {{\"{c}\", Comparer.OrdinalIgnoreCase}})")
                     }
@@ -766,7 +780,15 @@ impl Query {
                 0 => format!("Table.FillDown({prev}, {{\"{c}\"}})"),
                 1 => format!("Table.ReplaceValue({prev}, \"a\", \"z\", Replacer.ReplaceText, {{\"{c}\"}})"),
                 2 => format!("Table.RemoveRowsWithErrors({prev}, {{\"{c}\"}})"),
-                3 => format!("Table.ReplaceErrorValues({prev}, {{{{\"{c}\", null}}}})"),
+                3 => {
+                    let d = self.col(r);
+                    let more = if d == c {
+                        String::new()
+                    } else {
+                        format!(", {{\"{d}\", \"bad\"}}")
+                    };
+                    format!("Table.ReplaceErrorValues({prev}, {{{{\"{c}\", null}}{more}}})")
+                }
                 _ => format!("Table.SelectColumns({prev}, {{\"{c}\", \"extra\"}}, MissingField.UseNull)"),
             },
         };
@@ -776,7 +798,7 @@ impl Query {
     /// A step that puts tables together or reshapes `prev`, of its column `c` for one.
     fn reshaped(&mut self, r: &mut Rng, prev: &str, c: &str, new: &str) -> String {
         let d = self.col(r);
-        match r.below(8) {
+        match r.below(16) {
             0 => {
                 self.cols.extend(["c0", "c1"].map(String::from));
                 let more = r.pick(&[
@@ -865,6 +887,103 @@ impl Query {
                     "Table.ExpandRecordColumn(Table.AddColumn({prev}, \"rec\", each if [{c}] = \"100\" then {record} else [x = [{d}], y = 1]), \"rec\", {{\"x\", \"nope\"}}, {{\"{new}\", \"{new}b\"}})"
                 )
             }
+            8 => {
+                self.cols = vec!["Column1".into(), "Column2".into()];
+                format!("Table.DemoteHeaders({prev})")
+            }
+            9 => {
+                self.cols = vec![c.into(), new.into()];
+                let cut = r.pick(&[
+                    "_",
+                    "_",
+                    "Table.Skip(_, 1)",
+                    "Table.FirstN(Other, Table.RowCount(_))",
+                ]);
+                if r.chance(25) {
+                    // the groups of two tables in one column
+                    return format!(
+                        "Table.ExpandTableColumn(Table.Combine({{Table.Group({prev}, {{\"{c}\"}}, {{{{\"all\", each _}}}}), Table.Group(Other, {{\"c1\"}}, {{{{\"all\", each _}}}})}}), \"all\", {{\"{d}\", \"c0\"}}, {{\"{new}\", \"{new}b\"}})"
+                    );
+                }
+                format!(
+                    "Table.ExpandTableColumn(Table.Group({prev}, {{\"{c}\"}}, {{{{\"all\", each {cut}, type table}}}}), \"all\", {{\"{d}\", \"c1\"}}, {{\"{new}\", \"{new}b\"}})"
+                )
+            }
+            10 => {
+                self.cols.push(new.into());
+                let kind = r.pick(&["LeftOuter", "LeftOuter", "Inner", "FullOuter"]);
+                let mut agg = || {
+                    r.pick(&[
+                        "List.Sum",
+                        "List.Count",
+                        "List.NonNullCount",
+                        "List.Max",
+                        "List.Min",
+                        "List.Average",
+                        "each List.Count(_) + 1",
+                        "List.First",
+                    ])
+                };
+                let (a, b) = (agg(), agg());
+                format!(
+                    "Table.AggregateTableColumn(Table.NestedJoin({prev}, {{\"{c}\"}}, Other, {{\"c0\"}}, \"nested\", JoinKind.{kind}), \"nested\", {{{{\"c1\", {a}, \"{new}\"}}, {{\"c0\", {b}, \"{new}b\"}}}})"
+                )
+            }
+            11 | 12 => {
+                self.cols.push(new.into());
+                let list = r.pick(&[
+                    "each {[C], [D]}",
+                    "each if [C] = null then null else if [C] = [D] then {} else {[C], null, {1}}",
+                    "each Text.Split(Text.From([C]), \"-\")",
+                    "each if [C] = \"100\" then 1 else {[D]}",
+                    "",
+                ]);
+                if list.is_empty() {
+                    let by = r.pick(&[
+                        "Splitter.SplitTextByDelimiter(\"-\", QuoteStyle.Csv)",
+                        "Splitter.SplitTextByRepeatedLengths(2)",
+                        "Splitter.SplitTextByPositions({0, 1, 1, 3})",
+                        "Splitter.SplitTextByLengths({1, 0, 2})",
+                    ]);
+                    self.cols.pop();
+                    let split = format!("Table.TransformColumns({prev}, {{{{\"{c}\", {by}}}}})");
+                    return match r.below(4) {
+                        0 => split,
+                        1 => format!(
+                            "Table.ExpandListColumn(Table.Skip(Table.Sort({split}, {{\"{d}\"}}), 2), \"{c}\")"
+                        ),
+                        2 => format!(
+                            "Table.FillDown(Table.AddColumn({split}, \"{new}\", each try List.Count([{c}]) otherwise -1), {{\"{c}\"}})"
+                        ),
+                        _ => format!("Table.ExpandListColumn({split}, \"{c}\")"),
+                    };
+                }
+                let list = list
+                    .replace("[C]", &format!("[{c}]"))
+                    .replace("[D]", &format!("[{d}]"));
+                format!("Table.ExpandListColumn(Table.AddColumn({prev}, \"{new}\", {list}), \"{new}\")")
+            }
+            13 => {
+                let blank = r.pick(&["\"\", null", "null, \"\"", "null", "\"\", 1, null, \"a\""]);
+                format!(
+                    "Table.SelectRows(Table.SelectColumns({prev}, List.Distinct({{\"{c}\", \"{d}\"}})), each not List.IsEmpty(List.RemoveMatchingItems(Record.FieldValues(_), {{{blank}}})))"
+                )
+            }
+            14 => {
+                self.cols.push(new.into());
+                let of = r.pick(&[
+                    "if [C] = null then null else if [C] = [D] then Other else Table.FirstN(Other, 2)",
+                    "if [C] = [D] then #table({\"c1\"}, {}) else #table({\"c1\", \"z\"}, {{[C], 1}, {[D], 2}})",
+                    "if [C] = \"100\" then 5 else Other",
+                    "if [C] = [D] then {[c0 = 1], [c1 = 2]} else Other",
+                ]);
+                let of = of
+                    .replace("[C]", &format!("[{c}]"))
+                    .replace("[D]", &format!("[{d}]"));
+                format!(
+                    "Table.ExpandTableColumn(Table.AddColumn({prev}, \"{new}t\", each {of}), \"{new}t\", {{\"c1\", \"nope\"}}, {{\"{new}\", \"{new}b\"}})"
+                )
+            }
             _ => {
                 let kind = r.pick(&[
                     "Inner",
@@ -906,8 +1025,13 @@ impl Query {
 
 #[test]
 fn generated_steps_give_the_same_table_by_columns_and_by_rows() {
-    let mut stopped = 0;
-    for seed in 1..=600u64 {
+    let mut stopped = 0u64;
+    // `SEEDS=5000` for a longer look
+    let seeds: u64 = std::env::var("SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    for seed in 1..=seeds {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let width = 3 + r.below(3);
         let rows = r.below(60);
@@ -933,10 +1057,10 @@ fn generated_steps_give_the_same_table_by_columns_and_by_rows() {
         }
         let opts = culture(r.pick(CULTURES));
         let got = same(&q.text(&data, &other), &opts);
-        stopped += usize::from(!got.value.starts_with("table"));
+        stopped += u64::from(!got.value.starts_with("table"));
     }
     // most queries give a table: the comparison is not only one of errors
-    assert!(stopped < 400, "{stopped} queries stopped");
+    assert!(stopped * 3 < seeds * 2, "{stopped} queries stopped");
 }
 
 /// The forms of `Csv.Document` its columns are not sliced for, a comparer of the query's own,
@@ -1652,9 +1776,24 @@ fn rows_of_sources_are_the_evaluators() {
     }
     let dir = TempDir::new("rows");
     opts.file_roots = vec![dir.to_path_buf()];
-    let bytes = |n: usize| {
-        use bicraft_parquet::write::{Column as C, File, Logical};
+    // every type, plain and by a dictionary; `odd`: some columns hold values without a cell, in a part of
+    // the file only for one
+    let bytes = |n: usize, odd: bool| {
+        use bicraft_parquet::write::{Column as C, Encoding, File, Logical, Unit};
         let int = |i: usize| (!i.is_multiple_of(5)).then_some(i as i64);
+        let utc = |utc: bool| Logical::Timestamp {
+            utc,
+            unit: Unit::Millis,
+        };
+        let far = |i: usize| {
+            if odd && i > 40 {
+                i as i32 * 60_000
+            } else {
+                i as i32
+            }
+        };
+        let words: Vec<String> = (0..n).map(|i| format!("w{}", i % 4)).collect();
+        let word = |i: usize| (!i.is_multiple_of(6)).then(|| words[i].as_str());
         File::new()
             .group_rows(17)
             .column(C::int64("i", (0..n).map(int).collect()))
@@ -1662,13 +1801,27 @@ fn rows_of_sources_are_the_evaluators() {
                 "t",
                 (0..n).map(|i| (!i.is_multiple_of(7)).then_some("é")).collect(),
             ))
+            .column(C::text("w", (0..n).map(word).collect()).encoding(Encoding::Dictionary))
+            .column(C::double(
+                "x",
+                (0..n).map(|i| (i % 3 > 0).then_some(i as f64 / 7.0)).collect(),
+            ))
+            .column(C::boolean(
+                "b",
+                (0..n).map(|i| (i % 4 > 0).then_some(i % 2 == 0)).collect(),
+            ))
+            .column(C::int64(
+                "big",
+                (0..n).map(|i| Some(i64::MAX / (i as i64 + 1))).collect(),
+            ))
+            .column(C::int64("at", (0..n).map(|i| Some(i as i64 * 98_765_432)).collect()).logical(utc(odd)))
             // the last days are past year 9999: errors in their cells
-            .column(C::int32("d", (0..n).map(|i| Some(i as i32 * 60_000)).collect()).logical(Logical::Date))
+            .column(C::int32("d", (0..n).map(|i| Some(far(i))).collect()).logical(Logical::Date))
             .to_bytes()
     };
-    for n in [3, 19, 20, 75] {
-        let path = dir.join(format!("{n}.parquet"));
-        std::fs::write(&path, bytes(n)).unwrap();
+    for (n, odd) in [(3, true), (19, false), (20, true), (75, true), (75, false)] {
+        let path = dir.join(format!("{n}{odd}.parquet"));
+        std::fs::write(&path, bytes(n, odd)).unwrap();
         let file = path.to_string_lossy().replace('"', "\"\"");
         let got = same(&format!("Parquet.Document(File.Contents(\"{file}\"))"), &opts);
         assert!(got.value.starts_with("table"), "{:.300}", got.value);
@@ -1718,4 +1871,44 @@ fn many_records_make_the_evaluators_table() {
         stopped += usize::from(!got.value.starts_with("table"));
     }
     assert!((5..40).contains(&stopped), "{stopped} queries stopped");
+}
+
+/// A short list has the distinct values a long one, whose values are hashed, has.
+#[test]
+fn a_few_values_are_distinct_as_many_are() {
+    let mut values: Vec<String> = NUMBERS.iter().chain(TEXTS).map(|t| quoted(t)).collect();
+    let made = "0, -0.0, 1, 1.0, #nan, -#nan, 0.1, 123456789012345678, null, true, #date(2026, 1, 5)";
+    values.extend(
+        made.split_inclusive(", ")
+            .take(8)
+            .map(|v| v.trim_end_matches(", ").to_string()),
+    );
+    values.extend(
+        [
+            "null",
+            "true",
+            "#date(2026, 1, 5)",
+            "#datetime(2026, 1, 5, 0, 0, 0)",
+            "#time(0, 0, 0)",
+        ]
+        .map(String::from),
+    );
+    values.extend(["#duration(0, 0, 0, 0)".to_string(), "Decimal.From(1)".to_string()]);
+    let query = format!(
+        "let V = {{{}}}, More = List.Transform({{1..9}}, each \"filler \" & Text.From(_)), \
+         Pair = (a, b) => {{List.Count(List.Distinct({{a, b}})), List.Count(List.Distinct({{a, b}} & More)) - 9}} in \
+         List.TransformMany(V, each V, (a, b) => Pair(a, b))",
+        values.join(", ")
+    );
+    let got = run(&query, &culture("en-US"), true).value;
+    let pairs: Vec<&str> = got.split("{F ").skip(1).collect();
+    assert!(pairs.len() > 3000, "{got:.300}");
+    for p in pairs {
+        let counts: Vec<&str> = p
+            .split(", ")
+            .take(2)
+            .map(|x| x.trim_start_matches("F "))
+            .collect();
+        assert_eq!(counts.first(), counts.last(), "{p}");
+    }
 }

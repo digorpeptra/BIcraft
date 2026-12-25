@@ -1,4 +1,4 @@
-//! The grouped-sum kernel (`sum_by_id_multi`): randomized differential tests against a naive
+//! The grouped sums ([`SumScan`]): randomized differential tests against a naive
 //! loop, and its micro-bench on the shapes of the engine bench's grouped scans (Q03, Q04, Q05,
 //! a filtered one): `cargo test --release -p bicraft-scan kernel_micro -- --ignored --nocapture`.
 
@@ -7,16 +7,63 @@ use std::time::Instant;
 
 use super::*;
 
-fn splitmix(mut x: u64) -> u64 {
+pub(super) fn splitmix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
 }
 
+/// A value-encoded column whose values are its data ids, the ids below 3 blanks.
+pub(crate) fn affine() -> IdValues<'static> {
+    IdValues::Affine {
+        first: 3,
+        base: 0,
+        step: 1,
+    }
+}
+
+/// Per group, a sum and a count.
+type GroupSums = (Vec<i128>, Vec<u64>);
+
+/// What a scan gave, as [`naive`] gives it.
+fn plain(got: Option<Vec<Sums>>) -> Option<Vec<GroupSums>> {
+    Some(got?.iter().map(|s| s.iter().unzip()).collect())
+}
+
+/// The sums of `cols` by group on `threads` threads.
+pub(crate) fn sum_by_id_multi(
+    sel: &Selection<'_>,
+    key: &Key<'_>,
+    cols: &[(&Packed, IdValues<'_>)],
+    threads: usize,
+) -> Option<Vec<GroupSums>> {
+    let got = plain(SumScan::new(sel, key, cols, usize::MAX).on(threads).run());
+    // the same with the tables of values made before, as a column keeps them, used by a scan of one
+    // group first
+    let tables: Vec<Option<ValueTable>> = cols
+        .iter()
+        .map(|(_, v)| match v {
+            IdValues::Table { values, valid } => Some(ValueTable::new(values.len().min(valid.len()), |i| {
+                valid[i].then_some(values[i])
+            })),
+            _ => None,
+        })
+        .collect();
+    let kept: Vec<(&Packed, IdValues<'_>)> = cols
+        .iter()
+        .zip(&tables)
+        .map(|((p, v), t)| (*p, t.as_ref().map_or(*v, IdValues::Kept)))
+        .collect();
+    let _ = SumScan::new(sel, &Key::single(), &kept, usize::MAX).on(1).run();
+    let again = plain(SumScan::new(sel, key, &kept, usize::MAX).on(threads).run());
+    assert_eq!(got, again, "tables kept");
+    got
+}
+
 /// How [`pack_as`] stores a segment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Layout {
+pub(super) enum Layout {
     /// Bit-packed.
     Plain,
     /// Hybrid RLE (runs of 4 equal ids and longer, the rest bit-packed).
@@ -25,8 +72,28 @@ enum Layout {
     Mixed,
 }
 
+/// Data ids `code + 3` (blank, code 0: id 2) in fields of 32 bits, without a code for each: ids as large
+/// as they get.
+pub(crate) fn pack_ids(codes: &[u32], seg: usize) -> Packed {
+    let segs = codes.chunks(seg).map(|chunk| {
+        let ids: Vec<u32> = chunk.iter().map(|c| if *c == 0 { 2 } else { c + 3 }).collect();
+        let pair = |p: &[u32]| p.iter().rev().fold(0u64, |w, id| w << 32 | u64::from(*id));
+        Segment {
+            rows: chunk.len(),
+            min_id: *ids.iter().min().unwrap(),
+            max_id: *ids.iter().max().unwrap(),
+            data: SegData::Plain(Ids::Bits {
+                width: 32,
+                base: 0,
+                words: ids.chunks(2).map(pair).collect(),
+            }),
+        }
+    });
+    Packed::new(segs.collect(), vec![0])
+}
+
 /// `codes` as VertiPaq-like segments of `seg` rows: data id = code + 3 (blank, code 0: id 2).
-fn pack_as(codes: &[u32], seg: usize, layout: Layout) -> Packed {
+pub(super) fn pack_as(codes: &[u32], seg: usize, layout: Layout) -> Packed {
     let id = |c: u32| if c == 0 { 2 } else { c + 3 };
     let width = |max: u32| {
         let bits = 32 - max.leading_zeros();
@@ -140,12 +207,14 @@ fn naive(
         let id = if codes[i] == 0 { 2 } else { codes[i] + 3 };
         let g = group(i);
         match vals {
-            IdValues::Affine { first } => {
+            IdValues::Affine { first, .. } => {
                 if id >= first {
                     sums[g] += i128::from(id);
                     counts[g] += 1;
                 }
             }
+            // (the tests give this loop the values themselves)
+            IdValues::Kept(_) => {}
             IdValues::Table { values, valid } => {
                 if valid.get(id as usize).copied().unwrap_or(false) {
                     sums[g] += i128::from(values.get(id as usize).copied().unwrap_or(0));
@@ -163,14 +232,19 @@ fn naive(
 /// of one id across blocks, value tables whose invalid ids are only the blank ids (count-once) or
 /// also others, one key / two keys / a key in runs / a key with few or many groups (one or four
 /// accumulator copies), with and without a filter (dropped rows to the dummy slot), 1 and 4
-/// threads. Deterministic by seed (`BICRAFT_KERNEL_CASES` for more cases).
+/// threads. Deterministic by seed (`BICRAFT_KERNEL_CASES` for more cases, `BICRAFT_FUZZ_SEED`
+/// for others).
 #[test]
 fn kernel_matches_a_naive_loop_on_random_shapes() {
     let cases: u64 = bicraft_env::var("BICRAFT_KERNEL_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
-    for case in 0..cases {
+    let start: u64 = bicraft_env::var("BICRAFT_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for case in (0..cases).map(|k| start.wrapping_add(k)) {
         let r = |k: u64| splitmix(case.wrapping_mul(1_000_003).wrapping_add(k));
         let n = 3_000 + (r(1) % 40_000) as usize;
         let seg = [2048usize, 4096, 5000, 8192, 65536][(r(2) % 5) as usize];
@@ -309,6 +383,7 @@ fn kernel_matches_a_naive_loop_on_random_shapes() {
             .collect(),
             masks: if filter == 2 { vec![&mask[..]] } else { Vec::new() },
             none: false,
+            ..Selection::default()
         };
         let selected = |i: usize| {
             (filter < 1 || allowed[key_codes[i] as usize])
@@ -316,8 +391,8 @@ fn kernel_matches_a_naive_loop_on_random_shapes() {
                 && (filter != 3 || rare_allowed[rare[i] as usize])
         };
         let spec: Vec<(&Packed, &[u32], IdValues<'_>)> = vec![
-            (&pv, &vals, IdValues::Affine { first: 3 }),
-            (&pr, &runs, IdValues::Affine { first: 3 }),
+            (&pv, &vals, affine()),
+            (&pr, &runs, affine()),
             (
                 &pv,
                 &vals,
@@ -412,7 +487,7 @@ fn run_columns_alone_match_a_naive_loop() {
         let group = |i: usize| key_codes[i] as usize;
         let values: Vec<i64> = (0..320i64).map(|i| i * 7 - 50).collect();
         let valid: Vec<bool> = (0..320usize).map(|i| i >= 3 && i % 13 != 6).collect();
-        let affine = IdValues::Affine { first: 3 };
+        let affine = affine();
         let table = IdValues::Table {
             values: &values,
             valid: &valid,
@@ -431,6 +506,7 @@ fn run_columns_alone_match_a_naive_loop() {
             },
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         let selected = |i: usize| !filtered || allowed[key_codes[i] as usize];
         let sets: Vec<Vec<(&Packed, &[u32], IdValues<'_>)>> = vec![
@@ -460,23 +536,19 @@ fn run_columns_alone_match_a_naive_loop() {
     }
 }
 
-/// When columns in one run take deltas: never for one run column by 1,001 groups whose rows no
-/// other column counts (Q16: one pass that adds and counts), and for a run column next to a
-/// counting one by 36 groups (Q04); never when the accumulators outnumber the rows.
+/// When columns in runs are read from the rows another column counts: for a few groups or long
+/// runs, never when reading every word costs more than adding every row.
 #[test]
-fn run_deltas_only_where_they_save_steps() {
-    let q16 = Lanes::new(1001).unwrap().len();
-    let q04 = Lanes::new(36).unwrap().len();
-    assert!(!defer_runs(q16, BLOCK, 1, false));
-    assert!(!defer_runs(q16, BLOCK, 1, true));
-    assert!(!defer_runs(q16, BLOCK, 2, false));
-    assert!(defer_runs(q04, BLOCK, 1, true));
-    assert!(!defer_runs(q04, BLOCK, 1, false));
-    assert!(defer_runs(q04, BLOCK, 2, false));
-    assert!(!defer_runs(q04, BLOCK, 0, true));
-    assert!(!defer_runs(q04, 100, 1, true));
-    assert!(!defer_runs(Lanes::new(5000).unwrap().len(), BLOCK, 3, true));
-    assert!(!defer_runs(usize::MAX, usize::MAX, usize::MAX, true));
+fn stretches_only_where_they_save_additions() {
+    use super::sums::worth_a_stretch;
+    // 36 groups in 4 copies (Q04), by blocks; 1,827 data ids over a morsel, then over a block
+    assert!(worth_a_stretch(37 * 4, BLOCK, 1));
+    assert!(worth_a_stretch(1_828, MORSEL, 1));
+    assert!(!worth_a_stretch(1_828, BLOCK, 1));
+    assert!(!worth_a_stretch(37 * 4, 200, 1));
+    assert!(!worth_a_stretch(70_000, MORSEL, 3));
+    assert!(!worth_a_stretch(37 * 4, BLOCK, 0));
+    assert!(!worth_a_stretch(usize::MAX, usize::MAX, usize::MAX));
 }
 
 /// Segment statistics: the ids from `first` on and below a limit, exactly (blank ids anywhere in
@@ -531,6 +603,7 @@ fn kernel_edges() {
         preds: Vec::new(),
         masks: vec![&mask[..]],
         none: false,
+        ..Selection::default()
     };
     for key in [
         Key::single(),
@@ -550,7 +623,7 @@ fn kernel_edges() {
             }
         };
         for v in [
-            IdValues::Affine { first: 3 },
+            affine(),
             IdValues::Table {
                 values: &values,
                 valid: &valid,
@@ -568,59 +641,339 @@ fn kernel_edges() {
     }
 }
 
-/// The sums of data ids by a grouping (`scan_groups_ids_within`) against a naive loop: many
-/// groups (radix-partitioned, routed by small windows or all at once) and few (one sink per
-/// worker), with blank ids, a filter and a selection that keeps nothing.
+/// Sums by many groups, the rows sorted by ranges of groups first, against a naive loop: words
+/// numbered by the data ids of the grouping column (each its own group, or several to one group),
+/// by the groups (two grouping columns), with and without a filter or a selection that keeps
+/// nothing, blanks, value-encoded columns, tables of narrow and wide values, several columns at
+/// once, ranges of 64 groups and up, 1 to 16 morsels sorted at a time, 1 and 4 threads.
 #[test]
-fn id_sums_by_many_groups_match_a_naive_loop() {
-    let n = 300_000usize;
-    let vals: Vec<u32> = (0..n)
-        .map(|i| {
-            let r = splitmix(i as u64 ^ 0xA5);
-            if r.is_multiple_of(17) {
-                0
-            } else {
-                1 + (r % 5_000) as u32
-            }
-        })
-        .collect();
-    let pv = pack_as(&vals, 65_536, Layout::Mixed);
-    let mask: Vec<bool> = (0..n).map(|i| !splitmix(i as u64).is_multiple_of(5)).collect();
-    let affine = IdValues::Affine { first: 3 };
-    set_threads(Some(4));
-    for card in [400_000usize, 1_000] {
-        let key_codes: Vec<u32> = (0..n)
-            .map(|i| (splitmix(i as u64 ^ 0x77) % card as u64) as u32)
+fn sums_by_ranges_of_groups_match_a_naive_loop() {
+    for case in 0..18u64 {
+        let r = |k: u64| splitmix(case.wrapping_mul(15_485_863).wrapping_add(k));
+        let n = 150_000 + (r(1) % 150_000) as usize;
+        let card = [900usize, 30_000, 200_000][(case % 3) as usize];
+        let seg = [5_000usize, 65_536, 1 << 20][(r(2) % 3) as usize];
+        let layout = [Layout::Plain, Layout::Mixed][(r(3) % 2) as usize];
+        // (skewed: half of the rows in one group)
+        let skewed = r(4).is_multiple_of(3);
+        let keys: Vec<u32> = (0..n)
+            .map(|i| match splitmix(i as u64 ^ r(5)) {
+                x if skewed && x >> 63 == 1 => 7,
+                x => (x % card as u64) as u32,
+            })
             .collect();
-        let pk = pack_as(&key_codes, 65_536, Layout::Plain);
-        let key = Key::new(vec![KeyPart {
-            codes: Col::Packed(&pk),
-            lut: None,
+        let second: Vec<u32> = (0..n).map(|i| (splitmix(i as u64 ^ r(6)) % 3) as u32).collect();
+        let vals: Vec<u32> = (0..n)
+            .map(|i| match splitmix(i as u64 ^ r(7)) {
+                x if x.is_multiple_of(17) => 0,
+                x => 1 + (x % 5_000) as u32,
+            })
+            .collect();
+        let full: Vec<u32> = (0..n)
+            .map(|i| 1 + (splitmix(i as u64 ^ r(8)) % 40) as u32)
+            .collect();
+        let (pk, ps, pv, pf) = (
+            pack_as(&keys, seg, layout),
+            pack_as(&second, seg, layout),
+            pack_as(&vals, seg, layout),
+            pack_as(&full, seg, layout),
+        );
+        let fold: Vec<u32> = (0..card as u32).map(|c| c.wrapping_mul(7) % 500).collect();
+        let part = |codes, lut, card| KeyPart {
+            codes: Col::Packed(codes),
+            lut,
             card,
-        }])
-        .unwrap();
-        let group = |i: usize| key_codes[i] as usize;
+        };
+        type Group<'k> = Box<dyn Fn(usize) -> usize + 'k>;
+        let (key, group): (Key<'_>, Group<'_>) = match r(9) % 4 {
+            0 | 1 => (
+                Key::new(vec![part(&pk, None, card)]).unwrap(),
+                Box::new(|i| keys[i] as usize),
+            ),
+            2 => (
+                Key::new(vec![part(&pk, Some(&fold), 500)]).unwrap(),
+                Box::new(|i| fold[keys[i] as usize] as usize),
+            ),
+            _ => (
+                Key::new(vec![part(&ps, None, 3), part(&pk, None, card)]).unwrap(),
+                Box::new(|i| second[i] as usize * card + keys[i] as usize),
+            ),
+        };
+        let mask: Vec<bool> = (0..n)
+            .map(|i| !splitmix(i as u64 ^ r(10)).is_multiple_of(5))
+            .collect();
+        let few: Vec<bool> = (0..41).map(|c| c == 9).collect();
+        let filter = r(11) % 3;
         let sel = Selection {
             rows: n,
-            preds: Vec::new(),
-            masks: vec![&mask[..]],
+            preds: match filter {
+                1 => vec![Pred {
+                    codes: Col::Packed(&pf),
+                    allowed: &few,
+                }],
+                _ => Vec::new(),
+            },
+            masks: if filter == 2 { vec![&mask[..]] } else { Vec::new() },
             none: false,
+            ..Selection::default()
         };
-        let want = naive(n, &|i| mask[i], &group, card, &vals, affine);
-        for routed in [usize::MAX, 1 << 20] {
-            let got =
-                scan_groups_ids_within(&sel, &key, &pv, 24, routed, |len| IdSums::new(len, affine)).unwrap();
-            assert_eq!((got.sums, got.counts), want, "{card} groups, routed {routed}");
+        let selected = |i: usize| match filter {
+            1 => full[i] == 9,
+            2 => mask[i],
+            _ => true,
+        };
+        let narrow: Vec<i64> = (0..5_004i64).map(|i| i * 10_000 - 7_000_000).collect();
+        let wide: Vec<i64> = (0..5_004i64).map(|i| (i - 2_500) * (1 << 50)).collect();
+        let valid: Vec<bool> = (0..5_004usize).map(|i| i >= 3 && i % 11 != 5).collect();
+        let table = |values| IdValues::Table {
+            values,
+            valid: &valid,
+        };
+        let spec: Vec<(&Packed, &[u32], IdValues<'_>)> = match r(12) % 3 {
+            0 => vec![(&pv, &vals, affine())],
+            1 => vec![(&pv, &vals, table(&narrow)), (&pf, &full, affine())],
+            _ => vec![
+                (&pf, &full, affine()),
+                (&pv, &vals, table(&wide)),
+                (&pv, &vals, affine()),
+            ],
+        };
+        let cols: Vec<(&Packed, IdValues<'_>)> = spec.iter().map(|(p, _, v)| (*p, *v)).collect();
+        let groups = key.groups();
+        let want: Vec<GroupSums> = spec
+            .iter()
+            .map(|(_, codes, v)| naive(n, &selected, &group, groups, codes, *v))
+            .collect();
+        for (bits, chunk, threads) in [(6, 1, 4), (10, 2, 4), (14, 4, 4), (14, 16, 1)] {
+            let scan = SumScan::new(&sel, &key, &cols, usize::MAX);
+            let got = plain(scan.on(threads).in_ranges(bits, chunk).run()).unwrap();
+            assert!(
+                got == want,
+                "case {case}: ranges of 2^{bits}, {chunk} morsels, {threads} threads"
+            );
         }
         let none = Selection {
             none: true,
             ..sel.clone()
         };
-        let got =
-            scan_groups_ids_within(&none, &key, &pv, 24, usize::MAX, |len| IdSums::new(len, affine)).unwrap();
-        assert_eq!((got.sums, got.counts), (vec![0; card], vec![0; card]));
+        let got = SumScan::new(&none, &key, &cols, usize::MAX).run().unwrap();
+        assert!(
+            got.iter()
+                .all(|s| s.len() == groups && s.iter().all(|x| x == (0, 0)))
+        );
     }
+}
+
+/// Sums and counts past what a word holds: ids near 2^32 (a word takes 65,535 rows of them), many
+/// rows of one group, in one word, in copies, in a run and by ranges of groups; the values of the
+/// ids are `base + step × id`.
+#[test]
+fn words_are_emptied_before_they_overflow() {
+    let n = 300_000usize;
+    let top = u32::MAX - 15;
+    let nibble = |i: usize| (splitmix(i as u64) % 16) as u32;
+    let words = |from: usize, rows: usize| {
+        (from..from + rows)
+            .step_by(16)
+            .map(|at| (0..16).fold(0u64, |w, k| w | (u64::from(nibble(at + k)) << (4 * k))))
+            .collect::<Vec<u64>>()
+    };
+    let seg = 1 << 16;
+    let segs: Vec<Segment> = (0..n)
+        .step_by(seg)
+        .map(|at| Segment {
+            rows: seg.min(n - at),
+            data: SegData::Plain(Ids::Bits {
+                width: 4,
+                base: top,
+                words: words(at, seg.min(n - at)),
+            }),
+            min_id: top,
+            max_id: u32::MAX,
+        })
+        .collect();
+    let big = Packed::new(segs, Vec::new());
+    let runs = pack_as(&vec![5u32; n], seg, Layout::Rle);
+    let few: Vec<u32> = (0..n).map(|i| 1 + u32::from(i % 1_000 == 0)).collect();
+    let many: Vec<u32> = (0..n)
+        .map(|i| 1 + (i % 1_000) as u32 * u32::from(i % 9 == 0))
+        .collect();
+    let (pfew, pmany) = (
+        pack_as(&few, seg, Layout::Plain),
+        pack_as(&many, seg, Layout::Plain),
+    );
+    let (base, step) = (-7i64, 1i64 << 40);
+    let high = IdValues::Affine { first: 3, base, step };
+    let all = Selection::all(n);
+    for (codes, packed, card) in [(&few, &pfew, 3usize), (&many, &pmany, 1_001)] {
+        let key = Key::new(vec![KeyPart {
+            codes: Col::Packed(packed),
+            lut: None,
+            card,
+        }])
+        .unwrap();
+        let mut want = vec![(vec![0i128; card], vec![0u64; card]); 2];
+        for (i, c) in codes.iter().enumerate() {
+            let g = *c as usize;
+            want[0].0[g] += i128::from(base) + i128::from(step) * i128::from(top + nibble(i));
+            want[0].1[g] += 1;
+            want[1].0[g] += 8;
+            want[1].1[g] += 1;
+        }
+        let cols = [(&big, high), (&runs, affine())];
+        for threads in [1, 4] {
+            let scan = || SumScan::new(&all, &key, &cols, usize::MAX).on(threads);
+            assert!(
+                plain(scan().run()).unwrap() == want,
+                "{card} groups, {threads} threads"
+            );
+            let ranges = plain(scan().in_ranges(8, 2).run()).unwrap();
+            assert!(ranges == want, "{card} groups by ranges, {threads} threads");
+        }
+    }
+    // one group: every row in one word
+    let got = plain(SumScan::new(&all, &Key::single(), &[(&big, high)], usize::MAX).run()).unwrap();
+    let ids: i128 = (0..n).map(|i| i128::from(top + nibble(i))).sum();
+    assert_eq!(
+        got[0],
+        (
+            vec![i128::from(base) * n as i128 + i128::from(step) * ids],
+            vec![n as u64]
+        )
+    );
+}
+
+/// The sum of more ids than a 64-bit number holds: a file of a few runs can say so many rows.
+#[test]
+fn sums_of_ids_past_64_bits_are_exact() {
+    let (rows, segs, id) = (1usize << 31, 3usize, u32::MAX - 1);
+    let seg = Segment {
+        rows,
+        data: SegData::Rle {
+            runs: vec![Run {
+                start: 0,
+                len: 1 << 31,
+                id,
+                packed: false,
+            }],
+            sub: Ids::Seq { first: 0 },
+        },
+        min_id: id,
+        max_id: id,
+    };
+    let col = Packed::new(vec![seg; segs], Vec::new());
+    let n = rows * segs;
+    let ids = IdValues::Affine {
+        first: 3,
+        base: 0,
+        step: 1,
+    };
+    let (all, key) = (Selection::all(n), Key::single());
+    let got = plain(SumScan::new(&all, &key, &[(&col, ids)], usize::MAX).on(1).run()).unwrap();
+    assert_eq!(got[0], (vec![i128::from(id) * n as i128], vec![n as u64]));
+}
+
+/// The memory a scan says it holds shrinks with the room it is given: fewer threads, then fewer
+/// rows sorted at a time, down to one thread that holds one word per group.
+#[test]
+fn a_scan_takes_the_room_it_is_given() {
+    let n = 400_000usize;
+    let keys: Vec<u32> = (0..n)
+        .map(|i| 1 + (splitmix(i as u64) % 300_000) as u32)
+        .collect();
+    let vals: Vec<u32> = (0..n).map(|i| 1 + (i % 100) as u32).collect();
+    let (pk, pv) = (
+        pack_as(&keys, 1 << 16, Layout::Plain),
+        pack_as(&vals, 1 << 16, Layout::Plain),
+    );
+    let key = Key::new(vec![KeyPart {
+        codes: Col::Packed(&pk),
+        lut: None,
+        card: 300_001,
+    }])
+    .unwrap();
+    set_threads(Some(4));
+    let all = Selection::all(n);
+    let cols = [(&pv, affine())];
+    let free = SumScan::new(&all, &key, &cols, usize::MAX);
+    let tight = SumScan::new(&all, &key, &cols, free.bytes() - 1);
+    assert!(tight.bytes() < free.bytes());
+    let least = SumScan::new(&all, &key, &cols, 0);
+    assert!(least.bytes() <= tight.bytes());
+    assert!(least.bytes() >= 300_001 * (8 + 12), "{}", least.bytes());
+    let want = plain(free.run()).unwrap();
+    assert!(plain(tight.run()).unwrap() == want && plain(least.run()).unwrap() == want);
+    // amounts of 26 bits through a table: one word a group, whatever the number of groups, and the
+    // result keeps them as they are
+    let values: Vec<i64> = (0..104i64).map(|i| i * 500_000).collect();
+    let valid: Vec<bool> = (0..104).map(|i| i >= 3).collect();
+    let table = IdValues::Table {
+        values: &values,
+        valid: &valid,
+    };
+    let sums = SumScan::new(&all, &key, &[(&pv, table)], usize::MAX)
+        .run()
+        .unwrap();
+    assert!(sums[0].bytes() < 300_001 * 9, "{}", sums[0].bytes());
+    let some: Vec<usize> = (0..300_100).step_by(3).collect();
+    let of = some.iter().map(|g| sums[0].get(*g));
+    let both = of.fold((0i128, 0u64), |(s, n), x| (s + x.0, n + x.1));
+    assert_eq!(sums[0].total(&some), both);
     set_threads(None);
+}
+
+/// Totals are held in 64 bits only when no group can pass them: just within, and just past, one group
+/// having nearly every row.
+#[test]
+fn totals_near_64_bits_are_exact() {
+    let n = 150_000usize;
+    let keys: Vec<u32> = (0..n)
+        .map(|i| 1 + if i % 50 == 0 { (i % 9_000) as u32 } else { 0 })
+        .collect();
+    let vals: Vec<u32> = (0..n).map(|i| 1 + u32::from(i % 1_000 == 0)).collect();
+    let (pk, pv) = (
+        pack_as(&keys, 1 << 16, Layout::Plain),
+        pack_as(&vals, 1 << 16, Layout::Plain),
+    );
+    let key = Key::new(vec![KeyPart {
+        codes: Col::Packed(&pk),
+        lut: None,
+        card: 9_001,
+    }])
+    .unwrap();
+    let all = Selection::all(n);
+    let most = i64::MAX / n as i64;
+    for (value, bytes) in [
+        (most, 12),
+        (-most, 12),
+        (most + 1, 24),
+        (i64::MAX, 24),
+        (i64::MIN, 24),
+    ] {
+        // (by data id: three more than the code)
+        let values = [0, 0, 0, 0, value, 0];
+        let valid = [false, false, false, false, true, true];
+        let table = IdValues::Table {
+            values: &values,
+            valid: &valid,
+        };
+        let mut want = vec![(0i128, 0u64); 9_001];
+        for (k, v) in keys.iter().zip(&vals) {
+            want[*k as usize].0 += i128::from(values[*v as usize + 3]);
+            want[*k as usize].1 += 1;
+        }
+        for threads in [1, 4] {
+            let scan = SumScan::new(&all, &key, &[(&pv, table)], usize::MAX);
+            let got = scan.on(threads).in_ranges(9, 1).run().unwrap();
+            assert!(got[0].iter().eq(want.iter().copied()), "{value}");
+            assert_eq!(got[0].bytes(), 9_001 * bytes, "{value}");
+            // (several groups together, one past the last among them)
+            let some: Vec<usize> = (0..9_100).step_by(7).collect();
+            let of = some.iter().filter_map(|g| want.get(*g));
+            let both = of.fold((0i128, 0u64), |(s, n), x| (s + x.0, n + x.1));
+            assert_eq!(got[0].total(&some), both, "{value}");
+        }
+    }
 }
 
 /// Throughput of the grouped-sum kernel on the engine bench's shapes, 1 and all threads, best of
@@ -637,7 +990,9 @@ fn id_sums_by_many_groups_match_a_naive_loop() {
 /// - Q15-like: one group under a filter that keeps a range of values, 30 % of the rows, the column
 ///   value-encoded, then read through a table;
 /// - Q09-like: two columns by a foreign key under two filters that keep 1 row in 15 together;
-/// - Q10-like: one column by the days of one year, the filter and the grouping on one column.
+/// - Q10-like: one column by the days of one year, the filter and the grouping on one column;
+/// - Q17: one column by customer, a tenth as many as the rows, numbered in no order, the column
+///   value-encoded, then read through a table.
 #[test]
 #[ignore]
 fn kernel_micro() {
@@ -667,6 +1022,21 @@ fn kernel_micro() {
         .map(|i| 1 + (splitmix(i as u64 ^ 0xA5) % 10) as u32)
         .collect();
     let pbasket = pack_as(&basket, seg, Layout::Plain);
+    let customers = (n / 10).max(1);
+    let customer: Vec<u32> = (0..n)
+        .map(|i| 1 + (splitmix(i as u64 ^ 0xC0) % customers as u64) as u32)
+        .collect();
+    let pcustomer = pack_as(&customer, seg, Layout::Plain);
+    // (7,919 is prime: another customer for each, but where the number of them is a multiple of it)
+    let shuffled: Vec<u32> = (0..=customers as u64)
+        .map(|c| (c * 7_919 % (customers as u64 + 1)) as u32)
+        .collect();
+    let by_customer = Key::new(vec![KeyPart {
+        codes: Col::Packed(&pcustomer),
+        lut: Some(&shuffled),
+        card: customers + 1,
+    }])
+    .unwrap();
     let (pfk, pdate, pstore, pamount, pqty, pprice) = (
         pack_as(&fk, seg, Layout::Plain),
         pack_as(&date, seg, Layout::Plain),
@@ -675,7 +1045,7 @@ fn kernel_micro() {
         pack_as(&qty, seg, Layout::Rle),
         pack_as(&price, seg, Layout::Plain),
     );
-    drop((fk, date, store, amount, qty, price, basket));
+    drop((fk, date, store, amount, qty, price, basket, customer));
     println!("rows {n}, built in {:?}", t0.elapsed());
     let cat_lut: Vec<u32> = (0..1001u32).map(|c| c % 10).collect();
     let month_lut: Vec<u32> = (0..1097u32).map(|c| (c / 31) % 36).collect();
@@ -722,6 +1092,7 @@ fn kernel_micro() {
         }],
         masks: Vec::new(),
         none: false,
+        ..Selection::default()
     };
     let pred = |codes, allowed| Pred { codes, allowed };
     let of = |preds| Selection {
@@ -729,6 +1100,7 @@ fn kernel_micro() {
         preds,
         masks: Vec::new(),
         none: false,
+        ..Selection::default()
     };
     // 3 baskets of 10; a year of three; that year and 2 categories of 10
     let big_basket: Vec<bool> = (0..11).map(|c| c >= 8).collect();
@@ -757,7 +1129,7 @@ fn kernel_micro() {
         card: 366,
     }])
     .unwrap();
-    let affine = IdValues::Affine { first: 3 };
+    let affine = affine();
     let table = IdValues::Table {
         values: &values,
         valid: &valid,
@@ -814,7 +1186,25 @@ fn kernel_micro() {
             &by_day,
             vec![(&pamount, affine)],
         ),
+        ("Q17 by customer", &all, &by_customer, vec![(&pamount, affine)]),
+        (
+            "Q17 by customer, table values",
+            &all,
+            &by_customer,
+            vec![(&pprice, table)],
+        ),
     ];
+    let more = MoreGroupings::new(n, seg);
+    let (keys, by) = (more.keys(), Selection::all(n));
+    let mut cases = cases;
+    for (name, key, columns) in &keys {
+        let all = [&more.amount, &more.price, &more.quantity];
+        let read = [affine, table, affine];
+        let cols = all.into_iter().zip(read).take(*columns).collect();
+        cases.push((*name, &by, key, cols));
+    }
+    let only = bicraft_env::var("BICRAFT_MICRO_ONLY").unwrap_or_default();
+    cases.retain(|c| only.is_empty() || only.split(',').any(|o| c.0.contains(o)));
     let max = configured_threads();
     let time = |f: &mut dyn FnMut()| {
         f();
@@ -833,19 +1223,175 @@ fn kernel_micro() {
     // warm-up: the pool's workers and the clock
     for (_, sel, key, cols) in &cases {
         for _ in 0..5 {
-            let _ = sum_by_id_multi(sel, key, cols, max);
+            let _ = SumScan::new(sel, key, cols, usize::MAX).run();
         }
     }
     for t in [1usize, max] {
         for (name, sel, key, cols) in &cases {
             let s = time(&mut || {
-                let _ = sum_by_id_multi(sel, key, cols, t);
+                let _ = SumScan::new(sel, key, cols, usize::MAX).on(t).run();
             });
             println!(
                 "threads {t:>2}  {name:<36} {:>8.2} ms  {:>7.0} M rows/s",
                 s * 1e3,
                 n as f64 / s / 1e6
             );
+        }
+    }
+}
+
+/// Groupings unlike the bench's, for [`kernel_micro`]: more keys and columns, keys of unequal weight, rows
+/// in the order of their key, and numbers of groups between a few and one for each row.
+struct MoreGroupings {
+    amount: Packed,
+    price: Packed,
+    quantity: Packed,
+    /// Columns to group by, how many groups each makes, and the group of each data id.
+    by: Vec<(Packed, usize, Vec<u32>)>,
+}
+
+impl MoreGroupings {
+    fn new(n: usize, seg: usize) -> MoreGroupings {
+        let column = |salt: u64, distinct: u64| -> Vec<u32> {
+            let row = |i: usize| 1 + ((splitmix(i as u64 ^ salt) >> 7) % distinct) as u32;
+            (0..n).map(row).collect()
+        };
+        let plain = |ids: Vec<u32>| pack_as(&ids, seg, Layout::Plain);
+        let same = |ids: u32| (0..=ids).collect::<Vec<u32>>();
+        // one id in two rows out of three, the others seldom
+        let skewed = |ids: Vec<u32>| ids.into_iter().map(|x| if x % 3 == 0 { x } else { 7 });
+        let sorted = (0..n).map(|i| 1 + (i / 10) as u32).collect();
+        let by = [
+            (plain(column(1, 200)), 201, same(200)),
+            (plain(column(2, 1_000)), 11, (0..=1_000).map(|c| c % 11).collect()),
+            (plain(column(3, 1_826)), 6, (0..=1_826).map(|c| c / 366).collect()),
+            (plain(column(4, 5)), 6, same(5)),
+            (plain(column(5, 20_000)), 20_001, same(20_000)),
+            (plain(column(6, 200_000)), 200_001, same(200_000)),
+            (
+                plain(skewed(column(7, 200_000)).collect()),
+                200_001,
+                same(200_000),
+            ),
+            (plain(sorted), n / 10 + 2, same((n / 10 + 1) as u32)),
+            (plain(column(8, n as u64)), n + 1, same(n as u32)),
+            (plain(skewed(column(9, 200)).collect()), 201, same(200)),
+        ];
+        MoreGroupings {
+            amount: plain(column(10, (1 << 21) - 8)),
+            price: plain(column(11, 60_000)),
+            quantity: plain(column(12, 10)),
+            by: by.into(),
+        }
+    }
+
+    /// Each grouping with its name, and how many of the three columns it adds up.
+    fn keys(&self) -> Vec<(&'static str, Key<'_>, usize)> {
+        let cases: [(&'static str, &[usize], usize); 12] = [
+            ("three keys, 13,000 groups", &[0, 1, 2], 1),
+            ("four keys, 80,000 groups", &[0, 1, 2, 3], 1),
+            ("two keys, 3 columns", &[0, 1], 3),
+            ("three keys, 3 columns", &[1, 2, 3], 3),
+            ("20,000 groups", &[4], 1),
+            ("20,000 groups, 3 columns", &[4], 3),
+            ("200,000 groups", &[5], 1),
+            ("200,000 groups, 3 columns", &[5], 3),
+            ("200,000 groups, skewed", &[6], 1),
+            ("a group per 10 rows, in order", &[7], 1),
+            ("a group per row", &[8], 1),
+            ("skewed store x category", &[9, 1], 1),
+        ];
+        let key = |by: &[usize]| {
+            let part = |k: &usize| {
+                let (codes, card, lut) = &self.by[*k];
+                KeyPart {
+                    codes: Col::Packed(codes),
+                    lut: Some(lut),
+                    card: *card,
+                }
+            };
+            Key::new(by.iter().map(part).collect()).unwrap()
+        };
+        cases.map(|(name, by, columns)| (name, key(by), columns)).into()
+    }
+}
+
+/// Sums by one to five keys whose tables are of every length the loops know and past the longest, over a few
+/// groups or many, one or three columns, with and without a filter: a naive loop's.
+#[test]
+fn sums_by_any_number_of_keys_match_a_naive_loop() {
+    // data ids of each key: tables of 4,096, 65,536 and 1,048,576 entries, and one longer
+    let lengths = [20usize, 4_095, 4_096, 5_000, 70_000, 1_100_000];
+    for case in 0..48u64 {
+        let r = |k: u64| splitmix(case.wrapping_mul(7_919).wrapping_add(k));
+        let n = 2_000 + (r(1) % 30_000) as usize;
+        let seg = [4_096usize, 5_000, 65_536][(r(2) % 3) as usize];
+        let keys = 1 + (case % 5) as usize;
+        let columns: Vec<(Vec<u32>, Vec<u32>, usize)> = (0..keys as u64)
+            .map(|k| {
+                let ids = lengths[(r(10 + k) % lengths.len() as u64) as usize];
+                let card = [3usize, 7, 40][(r(20 + k) % 3) as usize];
+                // (one key in runs now and then)
+                let every = if r(30 + k).is_multiple_of(5) { 900 } else { 1 };
+                let id = |i: usize| 1 + (splitmix((i / every) as u64 ^ r(40 + k)) % ids as u64) as u32;
+                let table = (0..=ids).map(|c| (splitmix(c as u64 ^ r(50 + k)) % card as u64) as u32);
+                ((0..n).map(id).collect(), table.collect(), card)
+            })
+            .collect();
+        let packed: Vec<Packed> = columns
+            .iter()
+            .map(|(ids, ..)| pack_as(ids, seg, Layout::Mixed))
+            .collect();
+        let parts = packed.iter().zip(&columns).map(|(p, (_, table, card))| KeyPart {
+            codes: Col::Packed(p),
+            lut: Some(table),
+            card: *card,
+        });
+        let key = Key::new(parts.collect()).unwrap();
+        let group = |i: usize| {
+            columns.iter().fold(0, |g, (ids, table, card)| {
+                g * card + table[ids[i] as usize] as usize
+            })
+        };
+        let values: Vec<Vec<u32>> = (0..if r(3).is_multiple_of(2) { 1 } else { 3 })
+            .map(|c| {
+                (0..n)
+                    .map(|i| (splitmix(i as u64 ^ r(60 + c)) % 900) as u32)
+                    .collect()
+            })
+            .collect();
+        let held: Vec<Packed> = values.iter().map(|v| pack_as(v, seg, Layout::Plain)).collect();
+        let cols: Vec<_> = held.iter().map(|p| (p, affine())).collect();
+        let mask: Vec<bool> = (0..n)
+            .map(|i| splitmix(i as u64 ^ r(70)) % 9 < r(71) % 9)
+            .collect();
+        let sel = Selection {
+            masks: if r(4).is_multiple_of(3) {
+                vec![&mask[..]]
+            } else {
+                Vec::new()
+            },
+            ..Selection::all(n)
+        };
+        for threads in [1, 4] {
+            let sums = SumScan::new(&sel, &key, &cols, usize::MAX)
+                .on(threads)
+                .run()
+                .unwrap();
+            for (v, got) in values.iter().zip(&sums) {
+                let mut want = vec![(0i128, 0u64); key.groups()];
+                for i in (0..n).filter(|i| sel.masks.first().is_none_or(|m| m[*i])) {
+                    // (0: the blank)
+                    if v[i] != 0 {
+                        let w = &mut want[group(i)];
+                        *w = (w.0 + i128::from(v[i] + 3), w.1 + 1);
+                    }
+                }
+                assert!(
+                    got.iter().eq(want),
+                    "case {case}: {keys} keys, {n} rows, {threads} threads"
+                );
+            }
         }
     }
 }
@@ -986,6 +1532,7 @@ fn groups_micro() {
             ],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         let by_store = key_of(pstore, 201);
         time("preds: 90 % then 10 %, counts by store", &mut || {
@@ -1010,6 +1557,7 @@ fn groups_micro() {
             ],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         time("preds: 90 % then 10 % (in runs), sorted, count", &mut || {
             let c = scan(&sel, &Key::single(), None, configured_threads(), || {
@@ -1029,6 +1577,7 @@ fn groups_micro() {
             }],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         time("skip: one store, sorted segments, count", &mut || {
             let c = scan(&sel, &Key::single(), None, configured_threads(), || {
@@ -1048,6 +1597,7 @@ fn groups_micro() {
             }],
             masks: Vec::new(),
             none: false,
+            ..Selection::default()
         };
         time("skip: customer range, ordered fact, count", &mut || {
             let c = scan(&sel, &Key::single(), None, configured_threads(), || {
@@ -1057,4 +1607,107 @@ fn groups_micro() {
             c.0[0] as usize
         });
     }
+}
+
+/// The rows a scan notes while it filters them are those its filters keep, and the scans that read
+/// them in place of the filters give the same: predicates and masks, runs and packed segments,
+/// segments no row of which passes, several kernels, tables that end inside a block. A scan
+/// that leaves blocks out has not found them.
+#[test]
+fn rows_noted_by_a_scan_filter_the_next_ones() {
+    for case in 0..24u64 {
+        let r = |k: u64| splitmix(case.wrapping_mul(32_452_843).wrapping_add(k));
+        let n = 1 + (r(1) % 300_000) as usize;
+        let seg = [3_000usize, 65_536, 1 << 20][(r(2) % 3) as usize];
+        let layout = [Layout::Plain, Layout::Mixed][(r(3) % 2) as usize];
+        let card = [6u64, 400][(r(4) % 2) as usize];
+        // (in order or not: whole segments then lie outside of a range)
+        let sorted = r(5).is_multiple_of(2);
+        let a: Vec<u32> = (0..n)
+            .map(|i| match sorted {
+                true => (i as u64 * card / n as u64) as u32,
+                false => (splitmix(i as u64 ^ r(6)) % card) as u32,
+            })
+            .collect();
+        let b: Vec<u32> = (0..n).map(|i| (splitmix(i as u64 ^ r(7)) % 9) as u32).collect();
+        let vals: Vec<u32> = (0..n)
+            .map(|i| 1 + (splitmix(i as u64 ^ r(8)) % 90) as u32)
+            .collect();
+        let (pa, pb, pv) = (
+            pack_as(&a, seg, layout),
+            pack_as(&b, seg, layout),
+            pack_as(&vals, seg, layout),
+        );
+        let few = [2u64, 50, 90][(r(9) % 3) as usize];
+        let ok_a: Vec<bool> = (0..card).map(|c| splitmix(c ^ r(10)) % 100 < few).collect();
+        let ok_b: Vec<bool> = (0..9).map(|c| splitmix(c ^ r(11)) % 100 < 70).collect();
+        let mask: Vec<bool> = (0..n)
+            .map(|i| !splitmix(i as u64 ^ r(12)).is_multiple_of(5))
+            .collect();
+        let pred = |codes, allowed| Pred {
+            codes: Col::Packed(codes),
+            allowed,
+        };
+        let filters = Selection {
+            rows: n,
+            preds: vec![pred(&pa, &ok_a[..]), pred(&pb, &ok_b[..])],
+            masks: if r(13).is_multiple_of(2) {
+                vec![&mask[..]]
+            } else {
+                Vec::new()
+            },
+            ..Selection::default()
+        };
+        let keeps =
+            |i: usize| ok_a[a[i] as usize] && ok_b[b[i] as usize] && (filters.masks.is_empty() || mask[i]);
+        let key = || {
+            Key::new(vec![KeyPart {
+                codes: Col::Packed(&pb),
+                lut: None,
+                card: 9,
+            }])
+            .unwrap()
+        };
+        let found = Found::new(n);
+        assert!(found.set().is_none());
+        let noting = Selection {
+            found: Some(&found),
+            ..filters.clone()
+        };
+        let threads = 1 + (r(14) % 4) as usize;
+        let first = scan(&noting, &key(), None, threads, || Counts::new(9)).unwrap();
+        let set = found.set().unwrap();
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            (0..n).filter(|i| keeps(*i)).collect::<Vec<_>>()
+        );
+        let known = Selection {
+            kept: Some(&set),
+            ..filters.clone()
+        };
+        assert_eq!(
+            first.0,
+            scan(&known, &key(), None, threads, || Counts::new(9)).unwrap().0
+        );
+        assert_eq!(mask_of(&filters), mask_of(&known));
+        for key in [key(), Key::single()] {
+            let sums = |sel| sum_by_id_multi(sel, &key, &[(&pv, affine())], threads).unwrap();
+            assert_eq!(sums(&filters), sums(&known), "case {case}");
+            let met = |sel| distinct_bits(sel, &key, Col::Packed(&pv), 91).unwrap().bits;
+            assert_eq!(met(&filters), met(&known), "case {case}");
+        }
+        let read: Vec<u32> = (0..n).filter(|i| keeps(*i)).map(|i| vals[i]).collect();
+        assert_eq!(set.codes_of(Col::Packed(&pv)).unwrap(), read);
+        assert_eq!(set.codes_of(Col::Plain(&vals)).unwrap(), read);
+        // half of the blocks only
+        let half = Found::new(n);
+        for start in (0..n).step_by(BLOCK * 2) {
+            half.note(start, &vec![true; BLOCK.min(n - start)]);
+        }
+        assert_eq!(half.set().is_some(), n <= BLOCK);
+    }
+}
+
+fn mask_of(sel: &Selection<'_>) -> Vec<bool> {
+    mask(sel, 4)
 }

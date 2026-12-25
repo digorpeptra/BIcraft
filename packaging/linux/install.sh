@@ -19,6 +19,19 @@ for f in bin/bicraft bin/bicraft-cli share/applications/io.github.digorpeptra.bi
         exit 1
     fi
 done
+
+# Programs that do not start here are not installed: an older glibc, a distribution without glibc
+# (Alpine), another processor.
+if ! why=$("$here/bin/bicraft-cli" --version 2>&1); then
+    libc=$(ldd --version 2>&1 | head -n 1) || true
+    {
+        echo "install.sh: bicraft-cli does not start on this system, so nothing was installed:"
+        echo "  $why"
+        echo "BIcraft needs Linux x64 with glibc; share/doc/bicraft/README.md says from which version."
+        echo "This system: $(uname -m), ${libc:-no ldd}"
+    } >&2
+    exit 1
+fi
 mkdir -p "$prefix/bin"
 prefix=$(CDPATH= cd -- "$prefix" && pwd)
 

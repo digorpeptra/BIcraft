@@ -357,12 +357,7 @@ fn targets(p: &Value) -> Result<Vec<(String, String)>, String> {
 
 fn check_group_name(name: &str) -> Result<(), String> {
     crate::edit::check_name("sync group", name.trim())?;
-    if name.trim().chars().count() > MAX_GROUP_NAME {
-        return Err(format!(
-            "a sync group name is longer than {MAX_GROUP_NAME} characters"
-        ));
-    }
-    Ok(())
+    crate::edit::check_name_length("sync group", name.trim(), MAX_GROUP_NAME)
 }
 
 #[cfg(test)]

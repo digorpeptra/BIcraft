@@ -10,6 +10,7 @@ use bicraft_locale::collation::{EquivalenceKey, TextIdentity, TextOrder};
 use serde_json::Value;
 
 use crate::canvas::Rgb;
+use crate::cuts::MAX_ROWS;
 use crate::fmt::{ColFmt, Locale, fmt_cell, fmt_parts, iso_serial, month_name};
 use crate::fonts::FontBook;
 use crate::places::Meaning;
@@ -199,21 +200,21 @@ pub fn cmp_col(lang: TextOrder, c: Option<&Col>, a: &Value, b: &Value) -> std::c
 }
 
 /// A column's model sort-by keys: the key of each of its values ([`key_of`]).
-type SortKeys = HashMap<String, Value>;
+pub type SortKeys = HashMap<String, Value>;
 
 /// The `sort_keys` of a data column of the snapshot.
-fn sort_keys_of(c: &Value) -> Option<SortKeys> {
+pub fn sort_keys_of(c: &Value) -> Option<SortKeys> {
     let pairs = arr(get(c, "sort_keys"));
     (!pairs.is_empty()).then(|| {
         pairs
             .iter()
-            .take(5000)
+            .take(MAX_ROWS)
             .filter_map(|p| Some((key_of(p.get(0)?), p.get(1)?.clone())))
             .collect()
     })
 }
 
-fn cmp_by(lang: TextOrder, keys: Option<&SortKeys>, a: &Value, b: &Value) -> std::cmp::Ordering {
+pub(crate) fn cmp_by(lang: TextOrder, keys: Option<&SortKeys>, a: &Value, b: &Value) -> std::cmp::Ordering {
     if let Some(keys) = keys {
         let o = match (keys.get(&key_of(a)), keys.get(&key_of(b))) {
             (Some(x), Some(y)) => cmp_raw(lang, x, y),
@@ -289,6 +290,56 @@ fn mark_spellings(visual: &mut Value, same: TextIdentity) {
 pub fn mark_texts(visual: &mut Value, culture: Option<&str>) {
     mark_spellings(visual, TextIdentity::for_culture(culture));
     mark_orders(visual, culture.unwrap_or_default());
+    mark_wholes(visual);
+}
+
+/// Most long whole numbers of a list of rows written for the web page.
+const MAX_WHOLES: usize = 100_000;
+
+/// Tells the web page the digits of the long whole numbers of a table or a matrix, which a browser
+/// reads as doubles: `data.wholes` (`[row, column, digits]`, of the total row `null` for its row), and
+/// `wholes` of each entry of `data.subtotals`.
+fn mark_wholes(visual: &mut Value) {
+    if !matches!(sk(visual, "type"), "tableEx" | "pivotTable") {
+        return;
+    }
+    let of_row = |at: Value, row: &Value| -> Vec<Value> {
+        arr(row)
+            .iter()
+            .enumerate()
+            .filter_map(|(c, x)| {
+                let n = x
+                    .as_i64()
+                    .filter(|n| n.unsigned_abs() >= crate::fmt::LONG_WHOLE)?;
+                Some(serde_json::json!([at, c, n.to_string()]))
+            })
+            .collect()
+    };
+    let of_rows = |rows: &Value| -> Vec<Value> {
+        let rows = arr(rows).iter().enumerate();
+        rows.flat_map(|(r, row)| of_row(Value::from(r), row))
+            .take(MAX_WHOLES)
+            .collect()
+    };
+    let Some(d) = visual.get_mut("data").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut all = d.get("rows").map(of_rows).unwrap_or_default();
+    all.extend(d.get("totals").into_iter().flat_map(|t| of_row(Value::Null, t)));
+    if !all.is_empty() {
+        d.insert("wholes".into(), Value::Array(all));
+    }
+    for l in d
+        .get_mut("subtotals")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let all = of_rows(get(l, "data"));
+        if let Some(l) = l.as_object_mut().filter(|_| !all.is_empty()) {
+            l.insert("wholes".into(), Value::Array(all));
+        }
+    }
 }
 
 /// Tells the web page the order this renderer lists a visual's values in, which a browser has no
@@ -454,6 +505,8 @@ pub struct Ctx<'a> {
     pub read_further: std::collections::HashSet<String>,
     /// Not drawn again as the reader scrolls (`RenderOptions::still`).
     pub still: bool,
+    /// The visuals whose rows past those given cannot be read, with why (`RenderOptions::unread`).
+    pub unread: HashMap<String, String>,
     /// The reader's today, a serial day (`RenderOptions::today`).
     pub today: Option<f64>,
     /// The theme's `good` and `bad` sentiment colours (`theme.good`, `theme.bad`), when it sets
@@ -563,6 +616,12 @@ impl<'a> Ctx<'a> {
     /// (`RenderOptions::read_further`, #35).
     pub fn reads_further(&self) -> bool {
         self.read_further.contains(&self.ix.page_visual().1)
+    }
+
+    /// Why the rows of the visual being drawn past those given cannot be read, when they cannot
+    /// (`RenderOptions::unread`).
+    pub fn unread_of(&self) -> Option<&str> {
+        self.unread.get(&self.ix.page_visual().1).map(String::as_str)
     }
 
     /// The first column the reader scrolled the grid being drawn to sideways
@@ -686,6 +745,7 @@ impl<'a> Ctx<'a> {
             whole_trees: false,
             read_further: std::collections::HashSet::new(),
             still: false,
+            unread: HashMap::new(),
             today: None,
             theme_good: Rgb::from_value(get(t, "good")),
             theme_bad: Rgb::from_value(get(t, "bad")),
@@ -1148,14 +1208,17 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             sk(c, "data_type").to_string()
         },
         // a data column's own format wins (a "Show value as" percentage: `0.00%`)
-        fmt: if sk(c, "format_string").is_empty() {
-            base.fmt
-        } else if get(c, "visual_format") == &Value::Bool(true) {
-            // the visual's own format for the field: a lowercase `m` is minutes there
-            crate::fmt::visual_date_format(&clip(sk(c, "format_string"), 200)).into_owned()
-        } else {
-            clip(sk(c, "format_string"), 200)
-        },
+        fmt: crate::fmt::plain_format(
+            if sk(c, "format_string").is_empty() {
+                base.fmt
+            } else if get(c, "visual_format") == &Value::Bool(true) {
+                // the visual's own format for the field: a lowercase `m` is minutes there
+                crate::fmt::visual_date_format(&clip(sk(c, "format_string"), 200)).into_owned()
+            } else {
+                clip(sk(c, "format_string"), 200)
+            },
+            &ctx.loc,
+        ),
         own: None,
         func: base.func,
         image: base.image,
@@ -1304,7 +1367,8 @@ pub struct CellStyle {
     /// Data bars' Show bar only: the value's text is not drawn.
     pub bar_only: bool,
     pub icon: Option<(String, String, String)>,
-    pub url: bool,
+    /// The web address its text links to.
+    pub url: Option<Arc<str>>,
     /// A chart's data label colour for this point.
     pub label: Option<Rgb>,
     /// A card's category label colour.
@@ -1339,29 +1403,32 @@ impl CellFormats {
 }
 
 /// `data.formats`: the formats of the rows, of each column's total, and of each subtotal level.
-fn formats(d: &Value) -> (CellFormats, HashMap<usize, Option<Arc<str>>>, Vec<CellFormats>) {
+fn formats(
+    d: &Value,
+    loc: &crate::fmt::Locale,
+) -> (CellFormats, HashMap<usize, Option<Arc<str>>>, Vec<CellFormats>) {
     let f = get(d, "formats");
     let texts: Vec<Arc<str>> = arr(get(f, "texts"))
         .iter()
         .take(200_000)
-        .map(|t| Arc::from(clip(t.as_str().unwrap_or(""), 200)))
+        .map(|t| Arc::from(crate::fmt::plain_format(clip(t.as_str().unwrap_or(""), 200), loc)))
         .collect();
     let text = |i: &Value| texts.get(usize::try_from(i.as_u64()?).ok()?).cloned();
     let (mut rows, mut total, mut levels) =
         (CellFormats::default(), HashMap::new(), Vec::<CellFormats>::new());
-    for e in arr(get(f, "columns")).iter().take(40) {
+    for e in arr(get(f, "columns")).iter().take(MAX_FIELDS) {
         let Some(c) = get(e, "c").as_u64().and_then(|c| usize::try_from(c).ok()) else {
             continue;
         };
         rows.0
-            .insert(c, arr(get(e, "rows")).iter().take(5000).map(text).collect());
+            .insert(c, arr(get(e, "rows")).iter().take(MAX_ROWS).map(text).collect());
         total.insert(c, text(get(e, "total")));
         for (i, l) in arr(get(e, "subtotals")).iter().take(64).enumerate() {
             if levels.len() <= i {
                 levels.resize_with(i + 1, CellFormats::default);
             }
             if let Some(slot) = levels.get_mut(i) {
-                slot.0.insert(c, arr(l).iter().take(5000).map(text).collect());
+                slot.0.insert(c, arr(l).iter().take(MAX_ROWS).map(text).collect());
             }
         }
     }
@@ -1403,6 +1470,8 @@ pub struct Dataset {
     pub col_level_totals: Vec<LevelTotal>,
     /// Rows of the whole result ([`whole_rows`]), more than `rows` when truncated.
     pub total_rows: Option<usize>,
+    /// The whole result has more rows than `total_rows` can say (`data.total_rows_over`).
+    pub over: bool,
     /// The whole result's rows before `rows`: a window read past the snapshot's rows
     /// (`data.offset`, `visual.rows`, #35); 0 for the snapshot's own. A matrix's window counts
     /// body rows instead ([`Dataset::body`]).
@@ -1573,12 +1642,12 @@ pub struct ErrRows {
     pub lower: Vec<Option<f64>>,
 }
 
-/// `data.error_bars`, at most 12 entries of 5000 rows.
+/// `data.error_bars`, at most 12 entries.
 fn err_rows(d: &Value) -> Vec<ErrRows> {
     let nums = |x: &Value| -> Vec<Option<f64>> {
         arr(x)
             .iter()
-            .take(5000)
+            .take(MAX_ROWS)
             .map(|n| fin(n).map(|n| n.clamp(-1e15, 1e15)))
             .collect()
     };
@@ -1606,7 +1675,7 @@ pub struct Level {
     pub fmts: CellFormats,
 }
 
-/// `data.subtotals` (at most 64 levels of 5000 rows).
+/// `data.subtotals` (at most 64 levels).
 fn levels(d: &Value, fmts: &[CellFormats]) -> Vec<Level> {
     arr(get(d, "subtotals"))
         .iter()
@@ -1619,7 +1688,7 @@ fn levels(d: &Value, fmts: &[CellFormats]) -> Vec<Level> {
                 data: arr(get(l, "data"))
                     .iter()
                     .filter_map(Value::as_array)
-                    .take(5000)
+                    .take(MAX_ROWS)
                     .cloned()
                     .collect(),
                 fmts: fmts.get(i).cloned().unwrap_or_default(),
@@ -1671,9 +1740,9 @@ pub struct BodyWindow {
     pub depth: usize,
 }
 
-/// Most categories a chart's window places itself among (the engine's
-/// `visual_rows::CHART_SOURCE_ROWS`, the rows a chart's categories are cut from).
-pub const MAX_WINDOWED_CATEGORIES: usize = 1_000_000;
+/// Most items (rows, body rows, categories, steps, multiples) a visual's window places itself among:
+/// the largest offset `visual.rows` takes. Numbers only: what is drawn are the window's.
+pub const MAX_ITEMS: usize = 2_000_000_000;
 
 /// A window of a chart's categories (`data.categories`, #35): its rows are those of `lead`
 /// categories above the window (a waterfall's previous category, from which its first steps
@@ -1697,7 +1766,7 @@ pub struct CatWindow {
 
 fn cat_window(v: &Value) -> Option<CatWindow> {
     let n = |x: &Value, k: &str| get(x, k).as_u64().and_then(|n| usize::try_from(n).ok());
-    let all = n(v, "all")?.min(MAX_WINDOWED_CATEGORIES);
+    let all = n(v, "all")?.min(MAX_ITEMS);
     let offset = n(v, "offset")?.min(all);
     let steps = get(v, "steps");
     let sampled = n(v, "sampled");
@@ -1715,8 +1784,7 @@ fn cat_window(v: &Value) -> Option<CatWindow> {
         sampled,
         series: arr(get(v, "series")).iter().take(1_000).cloned().collect(),
         steps: n(steps, "all").map(|a| {
-            // a category's steps: its items' changes (at most 1,000), Other and its column
-            let a = a.min(MAX_WINDOWED_CATEGORIES.saturating_mul(4));
+            let a = a.min(MAX_ITEMS);
             (a, n(steps, "offset").unwrap_or(0).min(a))
         }),
     })
@@ -1727,7 +1795,7 @@ fn body_window(v: &Value) -> Option<BodyWindow> {
         get(v, k)
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
-            .map(|n| n.min(1_000_000))
+            .map(|n| n.min(MAX_ITEMS))
     };
     Some(BodyWindow {
         all: n("rows")?,
@@ -1801,32 +1869,48 @@ fn web_url(v: &Value) -> bool {
         && (t.to_ascii_lowercase().starts_with("http://") || t.to_ascii_lowercase().starts_with("https://"))
 }
 
-/// Rows of the whole result `d` (a visual's `data`): `total_rows`, or, of a large table that gives
-/// its first rows and only says it has more than `total_rows_over`, that number and one.
+/// Rows of the whole result `d` (a visual's `data`) the reader can scroll through: `total_rows`,
+/// or, of a large table that gives its first rows and only says it has more than
+/// `total_rows_over`, that number and one; not those it says are not read ([`further::Unread`]).
+///
+/// [`further::Unread`]: crate::further::Unread
 pub(crate) fn whole_rows(d: &Value) -> Option<usize> {
     let count = |k: &str| get(d, k).as_u64().and_then(|n| usize::try_from(n).ok());
-    count("total_rows").or_else(|| count("total_rows_over")?.checked_add(1))
+    let all = count("total_rows").or_else(|| count("total_rows_over")?.checked_add(1))?;
+    Some(crate::further::read_to(d).map_or(all, |n| n.min(all)))
+}
+
+/// Most fields of a visual that are read: a table's most columns, a matrix's most values.
+pub const MAX_FIELDS: usize = 200;
+
+/// How many columns of visual `v`'s data past [`MAX_FIELDS`] are left out.
+pub fn fields_left(v: &Value) -> usize {
+    arr(get(get(v, "data"), "columns"))
+        .iter()
+        .skip(MAX_FIELDS)
+        .filter(|c| get(c, "hidden") != &Value::Bool(true))
+        .count()
 }
 
 pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
     let fields: Vec<Value> = arr(get(v, "fields"))
         .iter()
         .filter(|f| f.is_object())
-        .take(40)
+        .take(MAX_FIELDS)
         .cloned()
         .collect();
     let d = get(v, "data");
     if d.is_object() && sk(d, "status") == "ok" {
         let mut cols: Vec<Col> = arr(get(d, "columns"))
             .iter()
-            .take(40)
+            .take(MAX_FIELDS)
             .map(|c| data_col(c, &fields, ctx))
             .collect();
         if !cols.is_empty() {
             let rows: Vec<Vec<Value>> = arr(get(d, "rows"))
                 .iter()
                 .filter_map(Value::as_array)
-                .take(5000)
+                .take(MAX_ROWS)
                 .cloned()
                 .collect();
             let mut styles = HashMap::new();
@@ -1876,7 +1960,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                             .map(|c| (clampf(nk(bar, "axis", 0.0) as f32, 0.0, 1.0), c)),
                         bar_only: bc.is_some() && get(bar, "only") == &Value::Bool(true),
                         icon,
-                        url: web_url(get(s, "url")),
+                        url: web_url(get(s, "url")).then(|| sk(s, "url").into()),
                         label: Rgb::from_value(get(s, "label")),
                         cat: Rgb::from_value(get(s, "cat")),
                     },
@@ -1886,7 +1970,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 let r = sk(d, "filters_ignored_reason");
                 clip(if r.is_empty() { "filters not applied" } else { r }, 600)
             });
-            let (fmts, totals, level_fmts) = formats(d);
+            let (fmts, totals, level_fmts) = formats(d, &ctx.loc);
             let subtotals = levels(d, &level_fmts);
             settle_formats(&mut cols, totals, &rows, &fmts, &subtotals);
             let mut ds = Dataset {
@@ -1915,11 +1999,12 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 col_exp: expansion(get(d, "column_expansion")),
                 row_level_totals: level_totals(get(d, "row_level_totals")),
                 col_level_totals: level_totals(get(d, "column_level_totals")),
-                total_rows: whole_rows(d).map(|n| n.min(1_000_000)),
+                total_rows: whole_rows(d).map(|n| n.min(MAX_ITEMS)),
+                over: get(d, "total_rows").is_null() && get(d, "total_rows_over").is_number(),
                 offset: get(d, "offset")
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
-                    .map_or(0, |n| n.min(1_000_000)),
+                    .map_or(0, |n| n.min(MAX_ITEMS)),
                 body: body_window(get(d, "body")),
                 cats: cat_window(get(d, "categories")),
                 multiples: cat_window(get(d, "multiples")),
@@ -1928,12 +2013,11 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 gradient: gradient_legend(get(d, "gradient_legend")),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
                 hl: get(d, "highlights").as_array().map(|a| {
-                    // as many rows as BIcraft's own visuals read
                     a.iter()
-                        .take(30_000)
+                        .take(MAX_ROWS)
                         .map(|x| {
                             x.as_array()
-                                .map(|r| r.iter().take(40).cloned().collect())
+                                .map(|r| r.iter().take(MAX_FIELDS).cloned().collect())
                                 .unwrap_or_default()
                         })
                         .collect()
@@ -1952,7 +2036,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
             // hidden fields (visual calculations' inputs) stay in the data, not on the visual
             let hidden: Vec<bool> = arr(get(d, "columns"))
                 .iter()
-                .take(40)
+                .take(MAX_FIELDS)
                 .map(|c| get(c, "hidden") == &Value::Bool(true))
                 .collect();
             if hidden.iter().any(|h| *h) {
@@ -2513,8 +2597,62 @@ pub const NO_TITLE: [&str; 15] = [
 ];
 pub const NO_BG: [&str; 5] = ["shape", "image", "button", "nav", "bmnav"];
 
+/// The settings of `format` that name a data column by `column`, in lists.
+const BY_COLUMN: [&str; 5] = [
+    "series_colors",
+    "column_styles",
+    "reference_lines",
+    "series_labels",
+    "series_lines",
+];
+
+/// The format of `v` when its data has hidden fields, which [`dataset`] drops: its settings by data
+/// column moved with the columns, those of a hidden one left out. `None` without a hidden field.
+fn moved_format(v: &Value) -> Option<Value> {
+    let columns = arr(get(get(v, "data"), "columns"));
+    let hidden = |c: &Value| get(c, "hidden") == &Value::Bool(true);
+    if !columns.iter().take(MAX_FIELDS).any(hidden) {
+        return None;
+    }
+    let mut next = 0usize;
+    let places: Vec<Option<usize>> = columns
+        .iter()
+        .take(MAX_FIELDS)
+        .map(|c| {
+            (!hidden(c)).then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect();
+    // whether the setting stays, its column at its new place
+    let keep = |e: &mut Value| -> bool {
+        let Some(c) = get(e, "column").as_u64().and_then(|c| usize::try_from(c).ok()) else {
+            return true;
+        };
+        let to = places.get(c).copied().flatten();
+        if let (Some(to), Some(o)) = (to, e.as_object_mut()) {
+            o.insert("column".into(), Value::from(to));
+        }
+        to.is_some()
+    };
+    let mut f = get(v, "format").clone();
+    for k in BY_COLUMN {
+        if let Some(l) = f.get_mut(k).and_then(Value::as_array_mut) {
+            l.retain_mut(keep);
+        }
+    }
+    if f.get_mut("small_multiples").is_some_and(|m| !keep(m))
+        && let Some(o) = f.as_object_mut()
+    {
+        o.remove("small_multiples");
+    }
+    Some(f)
+}
+
 pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
-    let f = get(v, "format");
+    let moved = moved_format(v);
+    let f = moved.as_ref().unwrap_or(get(v, "format"));
     let (t, b, bo, lg, sub, dv) = (
         get(f, "title"),
         get(f, "background"),
@@ -2904,13 +3042,55 @@ pub struct ChartData {
     /// and their values, per category.
     pub more: Vec<usize>,
     pub raw_more: Vec<Vec<Value>>,
+    /// Of a window of the categories: where the first of `cats` stands in the whole result, and
+    /// how many categories that result has.
+    pub among: Option<(usize, usize)>,
 }
 
 pub const BLANK: &str = "(Blank)";
 
+/// Items laid out from the reader's first one at least (a chart shows fewer).
+const LAID_OUT: usize = 1_000;
+
+/// Where a window of a chart's items (categories, a waterfall's steps), those of `held` among
+/// `all`, is laid out for the reader at item `want`: the place of the first item laid out, the
+/// blank ones before the window's and how many are laid out in all. Blank ones stand where the
+/// reader is and the window is not; the rest of the whole result is only counted. A window far
+/// from the reader comes after them, out of sight: its values still give the value axis.
+pub(crate) fn laid_out(held: std::ops::Range<usize>, all: usize, want: usize) -> (usize, usize, usize) {
+    let near = want.min(all.saturating_sub(LAID_OUT));
+    let end = near.saturating_add(LAID_OUT).min(all);
+    if end < held.start || held.end < near {
+        let blank = end.saturating_sub(near);
+        return (near, blank, blank.saturating_add(held.len()));
+    }
+    let start = held.start.min(near);
+    (
+        start,
+        held.start.saturating_sub(start),
+        held.end.max(end).saturating_sub(start),
+    )
+}
+
 /// Most series a chart draws: a stack that left some out would be too low without a word.
 /// BIcraft's limit.
 const MAX_SERIES: usize = 60;
+
+/// How many series past [`MAX_SERIES`] a chart of `ds` leaves out: the legend's values, over the
+/// whole result when a window says them, else the value fields.
+pub(crate) fn series_left(ds: &Dataset) -> usize {
+    let legend = ds.cols.iter().position(|c| c.rc == Rc::Leg);
+    let n = match legend {
+        Some(l) => {
+            let named = ds.cats.iter().flat_map(|w| &w.series).chain(&ds.legend);
+            let given = ds.rows.iter().filter_map(|r| r.get(l));
+            let all: std::collections::HashSet<String> = named.chain(given).map(key_of).collect();
+            all.len()
+        }
+        None => ds.cols.iter().filter(|c| c.rc == Rc::Val).count(),
+    };
+    n.saturating_sub(MAX_SERIES)
+}
 
 fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
     if a.len() <= i {
@@ -2922,8 +3102,9 @@ fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
 }
 
 /// Categories × series. A legend splits the first value column into series. A window of the
-/// categories read past the snapshot's (`data.categories`, #35) keeps each category at its index
-/// among all of them: those not held are blank, without values.
+/// categories read past the snapshot's (`data.categories`, #35) gives those it holds and, blank
+/// and without values, those not read yet around the reader's position, not every one of the
+/// whole result ([`ChartData::among`]).
 pub fn chart_data(
     ds: &Dataset,
     ctx: &Ctx<'_>,
@@ -2945,9 +3126,12 @@ pub(crate) fn chart_data_of(
     window: Option<&CatWindow>,
 ) -> ChartData {
     let (cols, rows) = (&ds.cols, &ds.rows);
-    // a window: the categories before it (less those its rows give) are blank, and it reads as
-    // many categories as it holds
-    let max_cats = window.map_or(max_cats, |w| max_cats.max(w.offset.saturating_add(w.count)));
+    // a window's categories, among blank ones where the reader is
+    let laid = window.map(|w| {
+        let held = w.offset.saturating_sub(w.lead)..w.offset.saturating_add(w.count);
+        laid_out(held, w.all, ctx.scrolled_to())
+    });
+    let max_cats = laid.map_or(max_cats, |(_, _, n)| n);
     let is_n: Vec<bool> = cols
         .iter()
         .enumerate()
@@ -2989,8 +3173,8 @@ pub(crate) fn chart_data_of(
         ..ChartData::default()
     };
     let mut at: HashMap<String, usize> = HashMap::new();
-    if let Some(w) = window {
-        let before = w.offset.saturating_sub(w.lead);
+    if let (Some(w), Some((start, before, _))) = (window, laid) {
+        cd.among = Some((start, w.all));
         cd.cats = vec![String::new(); before];
         cd.raw = vec![Value::Null; before];
         cd.raw_more = vec![Vec::new(); before];
@@ -3266,11 +3450,11 @@ pub(crate) fn chart_data_of(
             }
         }
     }
-    // a window: the categories after it are blank too
-    if let Some(w) = window.filter(|w| w.all > cd.cats.len()) {
-        cd.cats.resize(w.all, String::new());
-        cd.raw.resize(w.all, Value::Null);
-        cd.raw_more.resize(w.all, Vec::new());
+    // a window: the categories laid out after it are blank too
+    if max_cats > cd.cats.len() && laid.is_some() {
+        cd.cats.resize(max_cats, String::new());
+        cd.raw.resize(max_cats, Value::Null);
+        cd.raw_more.resize(max_cats, Vec::new());
     }
     let n = cd.cats.len();
     for s in &mut series {

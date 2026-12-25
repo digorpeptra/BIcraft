@@ -1,8 +1,8 @@
 # ClickHouse connector (ClickHouse's HTTP interface, `crates/clickhouse`)
 
-Status: implemented 2026-12-13 (G21), **not yet tried against a real ClickHouse server**: no
-ClickHouse server was available, so the interface is implemented from the sources below and tested
-against the scripted HTTP server of `crates/clickhouse/src/fake.rs` only.
+Status: implemented 2026-12-13 (G21) from the sources below, and tested against the scripted HTTP server of
+`crates/clickhouse/src/fake.rs`; run against a real ClickHouse 26.12.5.12 (the public container image, plain
+HTTP) since 2026-12-23 (G482, *Tested*). ClickHouse Cloud was not reached.
 `ClickHouse.Database(server, port [, database [, options]])` in BIcraft's Power Query evaluator,
 over ClickHouse's HTTP interface, HTTPS unless the caller turns encryption off, signing in with a
 user name and password. Opt-in like the other database connectors ([data-sources.md](data-sources.md),
@@ -130,12 +130,26 @@ same call) and DirectQuery's grouped query are written in ClickHouse's SQL (`sql
   `` `db`.`t` ``.
 - **Texts** in single quotes, `'` and `\` escaped with a backslash, NUL written `\0`. Strings
   compare byte for byte, so no `COLLATE` is written.
-- **Dates** as `toDate32('yyyy-mm-dd')`, years 1900 to 2299 (`Date32`'s range); a date outside is
-  not sent. Logical constants as `true` and `false`; an empty `IN` list as `1 = 0`.
+- **Dates** as `toDate32('yyyy-mm-dd')`, years 1900 to 2299 (`Date32`'s range); a comparison with a date
+  outside is not folded. Logical constants as `true` and `false`; an empty `IN` list as `1 = 0`.
+- **Decimals** (`UInt64` columns too, read as decimals): a constant past 32 bits is `toDecimal256(n, 0)`
+  and a list is written as equalities joined by `OR`, since a comparison may fail with the code 407 and
+  an `IN` with the code 69 on a constant the column's type does not hold (observed).
 - **Sorts** write `NULLS FIRST` ascending and `NULLS LAST` descending, M's order (ClickHouse puts
-  nulls last both ways by default).
-- **Casts** to `Int64` and `Float64`; the sum of a whole-number column is `CAST(sum(c) AS Int64)`,
-  so its type does not depend on the column's width. Without keys, a grouped query adds `HAVING
+  nulls last both ways by default). Both place `NaN` with the nulls (observed, as its *ORDER BY* page says), so a
+  `Float64` column is sorted by `isNaN(c)` first.
+- **Casts** to `Nullable(Int64)` and `Nullable(Float64)`: a cast to `Int64` is an error on a null (code 349,
+  observed). The sum of a whole-number column is `CAST(sum(c) AS Nullable(Int64))`,
+  so its type does not depend on the column's width, and a count `CAST(count(c) AS Int64)` (`count` is a
+  `UInt64`). For M's own sums an `Int64` column is added as `Decimal(38, 0)`, since `sum` wraps past 64 bits
+  without an error (observed). DirectQuery's sums are 64-bit ones: a sum of an `Int64`, and any whole-number value of a
+  row expression, is computed in doubles too, and is 9223372036854775807 where those say it is past or
+  near the bounds, which the engine answers from the rows (since 2026-12-24, G612).
+- **Wide sums** (since 2026-12-24, G612): `sum` of a `Decimal(38, s)` or a `UInt64` wraps past the digits of its type,
+  without an error (observed): a decimal is multiplied by `toDecimal256(1, 0)` first, so the sum has 76 digits.
+- **`max`** passes `NaN` over (observed): a `Float64`'s is `CASE WHEN max(isNaN(c)) = 1 THEN nan ELSE max(c) END`, by which
+  DirectQuery knows to read the rows.
+- **Joins** of a `Float64` key with an `Int64` or `Decimal` one are not folded (code 386, observed). Without keys, a grouped query adds `HAVING
   count(*) > 0` (no row for no rows, as M).
 - **Function names** as ClickHouse documents them, since its function names are case-sensitive
   (Syntax page, above): `count`, `sum`, `min`, `max`, `coalesce`, `nullIf`, `sign`, `floor`,
@@ -164,7 +178,15 @@ levels and Data source settings use the kind `clickhouse`, keyed by the same hos
 
 ## Tested
 
-Against the fake server only (`crates/clickhouse/tests/fake_clickhouse.rs`): the sign-in headers
+Against a real server (2026-12-23, ClickHouse 26.12.5.12), when `BICRAFT_CLICKHOUSE_TEST_SERVER`, `_USER`
+and `_PASSWORD` are set: random folded queries over difficult tables give what they give over the rows
+imported (`crates/clickhouse/tests/fake_clickhouse/real_server.rs`; [data-sources.md](data-sources.md),
+*Compared on real databases*), and random DirectQuery visuals the values of the tables imported
+(`crates/engine/src/direct_query_live_tests.rs`; since 2026-12-24 random models too,
+[model-objects.md](model-objects.md#the-same-rows-imported-g285-2026-12-24)). Sign-in, navigation by database and table, the JSON rows,
+the settings sent and SQL errors were as written; the SQL of nullable columns was not (*SQL and folding*).
+
+Against the fake server (`crates/clickhouse/tests/fake_clickhouse.rs`): the sign-in headers
 and a wrong password (code 516), navigation with and without a database, every type above, folded
 filters, sorts and limits, SQL errors before and after the rows, an endless answer stopped at the row
 cap, an endless answer and an over-wide row stopped at the byte cap, and a slow answer stopped by the
@@ -176,11 +198,7 @@ Data source settings; DirectQuery's grouped query equal to the rows' answer
 
 ## Not done
 
-- A real ClickHouse server or ClickHouse Cloud: the HTTP parameters, settings, error codes and the
-  `system` queries are from ClickHouse's documentation, never checked against one.
-- Rounded products checked against a real server: the fake applies ClickHouse's documented rules
-  (a `Float64` literal, no `Decimal` with a float, function names as documented), not ClickHouse
-  itself.
+- ClickHouse Cloud, and HTTPS to a real server.
 - `DateTime` time zones; `Int128` and wider as numbers;
   arrays, maps and tuples as M lists and records.
 - A CA file added to the bundled roots rather than replacing them; client certificates; proxies.

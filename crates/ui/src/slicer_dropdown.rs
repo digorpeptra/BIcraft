@@ -33,6 +33,45 @@ pub struct Reads<'a> {
     pub further: bool,
     pub held_search: Option<&'a str>,
     pub refused: Option<&'a str>,
+    /// The slicer reads from right to left: so do the rows of its list.
+    pub rtl: bool,
+}
+
+/// The width of a row read from right to left, the search box's.
+const TURNED_WIDTH: f32 = 240.0;
+
+/// A check box (a radio button when `single`) before its label, and whether it was clicked. From right
+/// to left the box is at the right, a click on the label counts too, and a label too long is cut.
+fn item(ui: &mut egui::Ui, rtl: bool, single: bool, on: bool, text: String) -> (Response, bool) {
+    let mut now = on;
+    if !rtl {
+        let r = if single {
+            ui.radio(on, text)
+        } else {
+            ui.checkbox(&mut now, text)
+        };
+        let clicked = r.clicked();
+        return (r, clicked);
+    }
+    let size = egui::vec2(TURNED_WIDTH, ui.spacing().interact_size.y);
+    let row = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, row, |ui| {
+        let r = if single {
+            ui.radio(on, "")
+        } else {
+            ui.add(egui::Checkbox::without_text(&mut now))
+        };
+        let r = r.accessible_name(&text);
+        // the keyboard and a screen reader have the box: the label is for the eye and the pointer
+        let label = egui::Label::new(text)
+            .truncate()
+            .selectable(false)
+            .sense(egui::Sense::CLICK);
+        let clicked = ui.add(label).clicked();
+        let clicked = clicked || r.clicked();
+        (r, clicked)
+    })
+    .inner
 }
 
 /// One row of the list: an item of the popup's spec, or a value not read yet.
@@ -143,10 +182,10 @@ pub fn list(
                 for i in range {
                     if i < lead {
                         let Some(sa) = &select_all else { continue };
-                        let mut on = sa.get("on").and_then(Value::as_bool).unwrap_or(false);
+                        let on = sa.get("on").and_then(Value::as_bool).unwrap_or(false);
                         let text = sa.get("label").and_then(Value::as_str).unwrap_or("Select all");
-                        let r = ui.checkbox(&mut on, clip(text, 120));
-                        if r.clicked() {
+                        let (r, clicked) = item(ui, reads.rtl, false, on, clip(text, 120));
+                        if clicked {
                             done.send = Some(p.action("slicer_select_all", json!({})));
                         }
                         done.first.get_or_insert(r);
@@ -163,14 +202,10 @@ pub fn list(
                             continue;
                         }
                     };
-                    let mut on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    let on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
                     let text = it.get("label").and_then(Value::as_str).unwrap_or("");
-                    let r = if single {
-                        ui.radio(on, clip(text, 120))
-                    } else {
-                        ui.checkbox(&mut on, clip(text, 120))
-                    };
-                    if r.clicked() {
+                    let (r, clicked) = item(ui, reads.rtl, single, on, clip(text, 120));
+                    if clicked {
                         let v = it.get("value").cloned().unwrap_or(Value::Null);
                         done.send = Some(p.action("slicer_toggle", json!({"value": v, "ctrl": ctrl})));
                     }

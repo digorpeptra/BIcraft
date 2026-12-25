@@ -169,3 +169,40 @@ fn the_focused_chart_reads_as_a_table() {
     assert_eq!(find("Wheels").as_deref(), Some("150"));
     assert_eq!(find("Toys").as_deref(), Some("5"));
 }
+
+/// The table a chart reads as says that it holds the first columns only.
+#[test]
+fn a_wide_visuals_table_says_how_many_columns_it_has() {
+    let mut loaded = shop_snapshot();
+    let snap = std::sync::Arc::make_mut(&mut loaded.snap);
+    for page in snap["report"]["pages"].as_array_mut().unwrap() {
+        for v in page["visuals"].as_array_mut().unwrap() {
+            let Some(cols) = v
+                .pointer_mut("/data/columns")
+                .and_then(serde_json::Value::as_array_mut)
+            else {
+                continue;
+            };
+            let more = 40 - cols.len();
+            for i in 0..more {
+                cols.push(
+                    serde_json::json!({"name": format!("More {i}"), "role": "Tooltips", "kind": "measure"}),
+                );
+            }
+            for r in v["data"]["rows"].as_array_mut().unwrap() {
+                for i in 0..more {
+                    r.as_array_mut().unwrap().push(serde_json::json!(i));
+                }
+            }
+        }
+    }
+    let mut h = shop("en-US", &loaded, (1440.0, 860.0));
+    on_the_chart(&mut h);
+    let label = h
+        .root()
+        .children_recursive()
+        .find(|n| n.accesskit_node().role() == Role::Table)
+        .and_then(|t| t.accesskit_node().label())
+        .expect("the chart's values");
+    assert!(label.contains("the first 30 of 40 columns"), "{label}");
+}

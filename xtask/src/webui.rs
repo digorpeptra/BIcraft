@@ -31,9 +31,10 @@ const PARTS: [(&str, &str, Option<&str>); 3] = [
 ];
 
 /// The parts that are files of the repository, as they are.
-const PART_FILES: [(&str, &str); 6] = [
+const PART_FILES: [(&str, &str); 7] = [
     ("crates/render/geo/ne_50m_basemap.bin", "basemap.bin"),
     ("crates/render/geo/ne_10m_regions.bin", "regions.bin"),
+    ("crates/render/geo/ne_10m_places.bin", "places.bin"),
     (
         "crates/render/fonts/carlito/Carlito-Regular-subset.ttf",
         "metric-sans-regular.ttf",

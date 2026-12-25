@@ -1,6 +1,6 @@
-//! Stream filters (ISO 32000-1 §7.4): `FlateDecode` with its PNG predictors, `ASCIIHexDecode`,
-//! `ASCII85Decode` and `RunLengthDecode`, each output capped. `LZWDecode` and the image filters
-//! are refused with their name.
+//! Stream filters (ISO 32000-1 §7.4): `FlateDecode` and `LZWDecode` with their PNG and TIFF
+//! predictors, `ASCIIHexDecode`, `ASCII85Decode` and `RunLengthDecode`, each output capped. The
+//! image filters are refused with their name.
 //!
 //! Role: decompress pdf
 
@@ -19,6 +19,10 @@ pub(crate) fn decode(
         let p = params.get(i).and_then(Option::as_ref);
         data = match name.as_slice() {
             b"FlateDecode" | b"Fl" => predict(inflate(&data, max)?, p, max)?,
+            b"LZWDecode" | b"LZW" => {
+                let early = p.and_then(|p| get(p, b"EarlyChange")).and_then(Obj::int);
+                predict(lzw(&data, early != Some(0), max)?, p, max)?
+            }
             b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data)?,
             b"ASCII85Decode" | b"A85" => ascii85(&data, max)?,
             b"RunLengthDecode" | b"RL" => run_length(&data, max)?,
@@ -57,19 +61,90 @@ fn inflate(data: &[u8], max: usize) -> R<Vec<u8>> {
     }
 }
 
-/// The PNG predictors (10–15) of `/DecodeParms`; predictor 1 is none, TIFF's 2 is refused.
+/// `LZWDecode` (§7.4.4): codes of 9 to 12 bits, high bit first, 256 clearing the table and 257
+/// ending the data; `early`: codes grow one entry before the table needs it (`EarlyChange` 1, the
+/// default). A table entry is a range of the output: the text of the code before it and the byte
+/// that followed.
+fn lzw(data: &[u8], early: bool, max: usize) -> R<Vec<u8>> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    const FIRST: usize = 258;
+    const FULL: usize = 4096;
+    let mut out: Vec<u8> = Vec::new();
+    let mut table: Vec<(usize, usize)> = Vec::new();
+    // the output range of the code before
+    let mut prev: Option<(usize, usize)> = None;
+    let (mut bits, mut have) = (0u32, 0u32);
+    let mut bytes = data.iter();
+    loop {
+        let next = FIRST + table.len() + usize::from(early);
+        let width = match next {
+            0..512 => 9,
+            512..1024 => 10,
+            1024..2048 => 11,
+            _ => 12,
+        };
+        while have < width {
+            let Some(&b) = bytes.next() else {
+                // some writers leave out the end code
+                return Ok(out);
+            };
+            bits = (bits << 8) | u32::from(b);
+            have += 8;
+        }
+        have -= width;
+        let code = (bits >> have) as usize & ((1 << width) - 1);
+        bits &= (1 << have) - 1;
+        if code == CLEAR {
+            table.clear();
+            prev = None;
+            continue;
+        }
+        if code == END {
+            return Ok(out);
+        }
+        if let Some((start, len)) = prev
+            && FIRST + table.len() < FULL
+        {
+            table.push((start, len + 1));
+        }
+        let at = out.len();
+        match u8::try_from(code) {
+            Ok(b) => {
+                out.push(b);
+                prev = Some((at, 1));
+            }
+            Err(_) => {
+                let Some(&(start, len)) = code.checked_sub(FIRST).and_then(|i| table.get(i)) else {
+                    return bad("LZWDecode data with an unknown code");
+                };
+                if len > max.saturating_sub(at) {
+                    return too_large(max);
+                }
+                // byte by byte: the newest entry ends with the first byte copied here
+                for i in start..start + len {
+                    let Some(&b) = out.get(i) else {
+                        return bad("LZWDecode data with an unknown code");
+                    };
+                    out.push(b);
+                }
+                prev = Some((at, len));
+            }
+        }
+        if out.len() > max {
+            return too_large(max);
+        }
+    }
+}
+
+/// The PNG predictors (10–15) and TIFF's (2) of `/DecodeParms`; predictor 1 is none.
 fn predict(data: Vec<u8>, p: Option<&Dict>, max: usize) -> R<Vec<u8>> {
     let int = |k: &[u8], d: i64| p.and_then(|p| get(p, k)).and_then(Obj::int).unwrap_or(d);
     let predictor = int(b"Predictor", 1);
     if predictor <= 1 {
         return Ok(data);
     }
-    if predictor == 2 {
-        return Err(PdfError::Unsupported(
-            "the TIFF predictor is not supported".into(),
-        ));
-    }
-    if !(10..=15).contains(&predictor) {
+    if predictor != 2 && !(10..=15).contains(&predictor) {
         return bad(format!("predictor {predictor}"));
     }
     let (colors, bits, columns) = (int(b"Colors", 1), int(b"BitsPerComponent", 8), int(b"Columns", 1));
@@ -79,6 +154,24 @@ fn predict(data: Vec<u8>, p: Option<&Dict>, max: usize) -> R<Vec<u8>> {
     let bits_per_pixel = (colors * bits) as usize;
     let bpp = bits_per_pixel.div_ceil(8);
     let row = (bits_per_pixel * columns as usize).div_ceil(8);
+    if predictor == 2 {
+        if bits != 8 {
+            return Err(PdfError::Unsupported(format!(
+                "the TIFF predictor over components of {bits} bits is not supported"
+            )));
+        }
+        // each component is stored as its difference from the one to its left
+        let mut out = data;
+        for line in out.chunks_mut(row) {
+            for i in bpp..line.len() {
+                let left = line.get(i - bpp).copied().unwrap_or(0);
+                if let Some(x) = line.get_mut(i) {
+                    *x = x.wrapping_add(left);
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut out = Vec::with_capacity(data.len().min(max));
     let mut prev = vec![0u8; row];
     for chunk in data.chunks(row + 1) {
@@ -294,9 +387,103 @@ mod tests {
             Err(PdfError::Limit(_))
         ));
         assert!(matches!(
-            decode(vec![], &names(&["LZWDecode"]), &[], 100),
+            decode(vec![], &names(&["DCTDecode"]), &[], 100),
             Err(PdfError::Unsupported(_))
         ));
         assert!(decode(vec![1, 2, 3], &names(&["FlateDecode"]), &[], 100).is_err());
+    }
+
+    /// Packs `data` for `LZWDecode`; its output for the text of `lzw_grows_its_codes` was compared
+    /// with libtiff's (`early`) once.
+    fn lzw_pack(data: &[u8], early: bool) -> Vec<u8> {
+        use std::collections::HashMap;
+        let (mut out, mut acc, mut have) = (Vec::new(), 0u32, 0u32);
+        let mut put = |code: u32, width: u32, last: bool| {
+            acc = (acc << width) | code;
+            have += width;
+            while have >= 8 {
+                have -= 8;
+                out.push((acc >> have) as u8);
+                acc &= (1 << have) - 1;
+            }
+            if last && have > 0 {
+                out.push((acc << (8 - have)) as u8);
+            }
+        };
+        let mut table: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut next = 258u32;
+        let mut run: Vec<u8> = Vec::new();
+        put(256, 9, false);
+        let width = |next: u32| (32 - (next - 1 + u32::from(early)).leading_zeros()).clamp(9, 12);
+        let code_of = |table: &HashMap<Vec<u8>, u32>, r: &[u8]| match r {
+            [b] => u32::from(*b),
+            r => table[r],
+        };
+        for &b in data {
+            let mut longer = run.clone();
+            longer.push(b);
+            if longer.len() == 1 || table.contains_key(&longer) {
+                run = longer;
+                continue;
+            }
+            put(code_of(&table, &run), width(next), false);
+            table.insert(longer, next);
+            next += 1;
+            if next == 4095 {
+                put(256, 12, false);
+                table.clear();
+                next = 258;
+            }
+            run = vec![b];
+        }
+        if !run.is_empty() {
+            put(code_of(&table, &run), width(next), false);
+            next += 1;
+        }
+        put(257, width(next), true);
+        out
+    }
+
+    #[test]
+    fn lzw_reads_the_specifications_example() {
+        // ISO 32000-1 §7.4.4.2, Example 2
+        let packed = vec![0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01];
+        let out = decode(packed, &names(&["LZWDecode"]), &[], 100).unwrap();
+        assert_eq!(out, [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]);
+    }
+
+    #[test]
+    fn lzw_grows_its_codes_at_either_change() {
+        // enough different runs for codes of 12 bits and a full table
+        let text: Vec<u8> = (0..40_000u32)
+            .map(|i| ((i * i) >> 7) as u8 ^ (i % 11) as u8)
+            .collect();
+        let late = vec![Some(vec![(b"EarlyChange".to_vec(), Obj::Int(0))])];
+        let lzw = names(&["LZWDecode"]);
+        assert_eq!(decode(lzw_pack(&text, true), &lzw, &[], 1 << 20).unwrap(), text);
+        assert_eq!(
+            decode(lzw_pack(&text, false), &lzw, &late, 1 << 20).unwrap(),
+            text
+        );
+        // a code the table does not have yet, and an output past the cap
+        assert!(decode(vec![0x80, 0x7f, 0xff], &lzw, &[], 100).is_err());
+        assert!(matches!(
+            decode(lzw_pack(&[7; 5000], true), &lzw, &[], 1000),
+            Err(PdfError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn the_tiff_predictor_adds_the_component_to_the_left() {
+        let params = vec![
+            (b"Predictor".to_vec(), Obj::Int(2)),
+            (b"Colors".to_vec(), Obj::Int(2)),
+            (b"Columns".to_vec(), Obj::Int(3)),
+        ];
+        // two rows of three pixels of two components
+        let raw = vec![1, 10, 1, 10, 1, 10, 5, 0, 0, 255, 0, 255];
+        let packed = lzw_pack(&raw, true);
+        let out = decode(packed, &names(&["LZWDecode"]), &[Some(params)], 100).unwrap();
+        assert_eq!(out, [1, 10, 2, 20, 3, 30, 5, 0, 5, 255, 5, 254]);
     }
 }

@@ -12,6 +12,10 @@
 //! it is there: the source tells which from the distinct keys of both tables, kept for the session.
 //! The other way round, a dimension of the sales that the visual neither reads nor filters changes
 //! nothing of it: its relationship is left out too, so its rows are not read.
+//!
+//! An inactive relationship gives a blank row as an active one does, so it is treated alike. Between two
+//! tables of the groups, whose copies do not hold its keys, it stays only where it gives one or a
+//! measure activates it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,8 +25,8 @@ use bicraft_model::{Column, Relationship, SemanticModel, Table};
 use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 
 use super::super::super::store::{ColData, LiteralTable, model_table};
-use super::super::{Pushed, cache, key_of, m_text, wrap};
-use super::{Grouped, MAX_HOPS, data_column, first_column, readable};
+use super::super::{Pushed, cache, key_of, learn, m_text, wrap};
+use super::{Grouped, MAX_HOPS, activatable, data_column, first_column, readable};
 use crate::Session;
 
 /// What the copy does with the tables the visual does not read.
@@ -38,53 +42,86 @@ pub(super) struct Others<'m> {
 #[derive(PartialEq, Eq, Hash)]
 enum Id {
     Text(EquivalenceKey),
+    /// A whole number, whichever type holds it: past 2^53 a double has none of its neighbours.
+    Whole(i64),
     Number(u64),
+}
+
+/// Whether some key of `many` is blank or none of `one`, the keys compared as the model relates them.
+pub(in crate::preview) fn unmatched(model: &SemanticModel, many: &[CellValue], one: &[CellValue]) -> bool {
+    let storage = TextStorage::for_culture(model.culture.as_deref().unwrap_or("en-US"), true);
+    let number = |x: f64| match x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
+        true => Id::Whole(x as i64),
+        false => Id::Number((x + 0.0).to_bits()),
+    };
+    let id = |v: &CellValue| match v {
+        CellValue::Null => None,
+        CellValue::Text(t) => Some(Id::Text(storage.equivalence_key(t))),
+        CellValue::Int(n) => Some(Id::Whole(*n)),
+        CellValue::Real(x) | CellValue::DateTime(x) => Some(number(*x)),
+        CellValue::Decimal(n) => Some(number(*n as f64 / 10_000.0)),
+        CellValue::Bool(b) => Some(Id::Whole(i64::from(*b))),
+    };
+    let one: HashSet<Id> = one.iter().filter_map(id).collect();
+    many.iter().any(|v| id(v).is_none_or(|v| !one.contains(&v)))
 }
 
 /// The tables related to those of `gs` that no group is of. One whose keys the source does not
 /// tell is read as it is, so the dimensions it is related to keep their keys
-/// (`super::Dim::keyless`).
+/// (`super::Dim::keyless`). `None`: an inactive relationship between two tables of the groups may give a
+/// blank row the visual shows, and the source does not tell.
 pub(super) fn of<'m>(
     s: &Session,
     model: &'m SemanticModel,
     gs: &mut [Grouped<'m>],
     pushed: &[(&Table, Vec<Pushed>)],
-) -> Others<'m> {
+) -> Option<Others<'m>> {
     let within = |gs: &[Grouped<'m>], x: &Table| {
         gs.iter()
             .any(|g| std::ptr::eq(g.table, x) || g.dims.iter().any(|d| d.keyed && std::ptr::eq(d.table, x)))
     };
     let strict = gs.iter().all(|g| g.strict);
+    let activated: Vec<&Relationship> = gs
+        .iter()
+        .flat_map(|g| &g.parts.leaves)
+        .filter_map(|l| activatable(model, l.simple.activates.as_deref()?).ok()?)
+        .collect();
     // by table: its relationships, each with whether it gives a blank row
     type Links<'m> = Vec<(usize, &'m Table, Option<bool>)>;
     let mut tables: Vec<(&'m Table, Links<'m>)> = Vec::new();
     let mut out = Others::default();
-    for (i, r) in model
-        .relationships
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.is_active)
-    {
+    for (i, r) in model.relationships.iter().enumerate() {
         let (Some(from), Some(to)) = (model_table(model, &r.from_table), model_table(model, &r.to_table))
         else {
             continue;
         };
-        if within(gs, from) == within(gs, to) {
+        let inside = within(gs, from);
+        // (a measure follows the one it activates, whatever the visual reads)
+        if activated.iter().any(|a| std::ptr::eq(*a, r))
+            || inside == within(gs, to) && (r.is_active || !inside)
+        {
             continue;
         }
         // a dimension nothing reads nor filters
-        if within(gs, from) {
+        if inside && !within(gs, to) {
             out.left_out.push(i);
             continue;
         }
         // a value nowhere but in the groups, or a filter sent to the dimension (which keeps no
         // blank: `super::super::text_condition`), hides the blank row
         let filtered = pushed.iter().any(|(x, c)| std::ptr::eq(*x, to) && !c.is_empty());
-        let blank = if strict || filtered {
+        let blank = if strict || filtered || !r.is_active && many_side(&r.to_cardinality) {
             Some(false)
         } else {
             gives_blank(s, model, r, 0)
         };
+        if inside {
+            // (the copy's rows hold no key of it: they are the blank ones)
+            if !blank? {
+                out.left_out.push(i);
+            }
+            continue;
+        }
         match tables.iter_mut().find(|(x, _)| std::ptr::eq(*x, from)) {
             Some((_, l)) => l.push((i, to, blank)),
             None => tables.push((from, vec![(i, to, blank)])),
@@ -103,7 +140,22 @@ pub(super) fn of<'m>(
         out.left_out
             .extend(links.iter().filter(|(.., b)| *b == Some(false)).map(|(i, ..)| *i));
     }
-    out
+    Some(out)
+}
+
+/// Whether the cardinality `c` of a relationship's to end is many: such a relationship gives no blank row.
+fn many_side(c: &Option<String>) -> bool {
+    c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("many"))
+}
+
+/// Whether no row of table `t` gives a table related to it a blank row.
+pub(in super::super) fn no_blank_row(s: &Session, model: &SemanticModel, t: &Table) -> bool {
+    model
+        .relationships
+        .iter()
+        .filter(|r| !many_side(&r.to_cardinality))
+        .filter(|r| model_table(model, &r.from_table).is_some_and(|x| std::ptr::eq(x, t)))
+        .all(|r| gives_blank(s, model, r, 0) == Some(false))
 }
 
 /// Whether relationship `r` gives its one side a blank row: a key of its many side is blank or no
@@ -123,27 +175,12 @@ fn gives_blank(s: &Session, model: &SemanticModel, r: &Relationship, depth: usiz
     {
         return None;
     }
-    let storage = TextStorage::for_culture(model.culture.as_deref().unwrap_or("en-US"), true);
-    let id = |v: &CellValue| match v {
-        CellValue::Null => None,
-        CellValue::Text(t) => Some(Id::Text(storage.equivalence_key(t))),
-        CellValue::Int(n) => Some(Id::Number((*n as f64).to_bits())),
-        CellValue::Real(x) | CellValue::DateTime(x) => Some(Id::Number((x + 0.0).to_bits())),
-        CellValue::Decimal(n) => Some(Id::Number((*n as f64 / 10_000.0).to_bits())),
-        CellValue::Bool(b) => Some(Id::Number(u64::from(*b))),
-    };
     let many = keys(s, model, from, data_column(from, &r.from_column)?)?;
-    let one: HashSet<Option<Id>> = keys(s, model, to, data_column(to, &r.to_column)?)?
-        .iter()
-        .map(id)
-        .collect();
-    if many.iter().any(|v| {
-        let v = id(v);
-        v.is_none() || !one.contains(&v)
-    }) {
+    let one = keys(s, model, to, data_column(to, &r.to_column)?)?;
+    if unmatched(model, &many, &one) {
         return Some(true);
     }
-    for next in model.relationships.iter().filter(|r| r.is_active) {
+    for next in &model.relationships {
         if model_table(model, &next.to_table).is_some_and(|x| std::ptr::eq(x, from))
             && gives_blank(s, model, next, depth.saturating_add(1))?
         {
@@ -165,8 +202,28 @@ pub(super) fn keys(s: &Session, model: &SemanticModel, t: &Table, c: &Column) ->
         return known;
     }
     let got = first_column(s, model, t, &text).map(Arc::new);
-    cache(s).keys.insert(key, got.clone());
+    learn(s, |c| c.keys.insert(key, got.clone()));
     got
+}
+
+/// [`keys`] of column `column` of `table`, when the session reads the table from its source; the rows of that
+/// one column where the source groups none (a time, of which it may hold more digits than the model).
+pub(in crate::preview) fn distinct_keys(
+    s: &Session,
+    model: &SemanticModel,
+    table: &str,
+    column: &str,
+) -> Option<Arc<Vec<CellValue>>> {
+    let t = model_table(model, table).filter(|t| readable(s, model, t))?;
+    let c = data_column(t, column)?;
+    if let Some(known) = keys(s, model, t, c) {
+        return Some(known);
+    }
+    let read = super::super::table(s, model, t, &[], Some(std::slice::from_ref(&c.name))).ok()?;
+    let d = read.data.columns.get(&c.name.to_lowercase())?;
+    let blank = (0..read.data.rows).any(|r| d.codes.get(r) == Some(0));
+    let values = d.values.iter().skip(usize::from(!blank));
+    Some(Arc::new(values.cloned().collect()))
 }
 
 /// One row of table `t`, every column blank.

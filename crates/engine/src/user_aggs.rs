@@ -330,7 +330,7 @@ pub(crate) fn table_set_aggregations(s: &mut Session, p: &Value) -> Result<Value
                 .columns
                 .iter()
                 .position(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(col))
-                .ok_or_else(|| format!("{} has no column named `{col}`", dax_table(&name)))?;
+                .ok_or_else(|| crate::not_found::column(t, col))?;
             let (Some(slot), Some(flag)) = (next.get_mut(ci), touched.get_mut(ci)) else {
                 return Err("internal: column index out of range".into());
             };

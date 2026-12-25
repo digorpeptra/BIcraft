@@ -60,7 +60,11 @@ fn shop() -> Session {
 }
 
 fn open() -> Harness<'static, App> {
-    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, shop)).with_sync_render();
+    open_with(shop)
+}
+
+fn open_with(make: fn() -> Session) -> Harness<'static, App> {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1400.0, 900.0));
     steps(&mut h, 6);
@@ -101,6 +105,45 @@ fn point_at(h: &Harness<'_, App>, v: &str, i: usize) -> Pos2 {
     let (x, y, w, hh) = t[i].bounds;
     let pl = h.state().placed.unwrap();
     pl.rect.min + egui::vec2(x + w / 2.0, y + hh / 2.0) * pl.zoom
+}
+
+/// The shop with a histogram of one bin whose tooltip is a page.
+fn shop_with_a_bin() -> Session {
+    let mut s = shop();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap();
+    let bin = run(
+        "visual.add",
+        json!({"page": page, "visual_type": "bicraftHistogram", "x": 20, "y": 340, "width": 500, "height": 300,
+               "fields": [{"role": "values", "field": "T[V]"}]}),
+    )["visual"]
+        .clone();
+    run(
+        "visual.format",
+        json!({"page": page, "visual": bin, "objects": [{"object": "bins", "property": "count", "value": 1}]}),
+    );
+    run("page.add", json!({"display_name": "Tip"}));
+    run("page.set_type", json!({"page": "Tip", "type": "tooltip"}));
+    run(
+        "visual.tooltip_page",
+        json!({"page": page, "visual": bin, "tooltip_page": "Tip"}),
+    );
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// A tooltip page is asked for under every row of the mark hovered, and drawn (G151).
+#[test]
+fn a_tooltip_page_is_asked_for_under_every_row_of_a_mark() {
+    let mut h = open_with(shop_with_a_bin);
+    let b = visual_named(&h, "bicraftHistogram4C8E1A7D3F9B2E6A0D5C").visual;
+    let p = point_at(&h, &b, 0);
+    h.hover_at(p);
+    steps(&mut h, 8);
+    let tip = h.state().loaded.as_ref().unwrap().snap["interaction"]["tooltip"].clone();
+    assert_eq!(tip["points"].as_array().map(Vec::len), Some(3), "{tip}");
+    assert!(crate::drill::tooltip_drawn(h.state()));
 }
 
 #[test]

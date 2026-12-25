@@ -31,6 +31,14 @@ pub struct Values {
     tables: HashMap<String, Arc<TextTable>>,
 }
 
+impl Values {
+    /// Lets go of the snapshot they were read from; the fonts stay.
+    pub(crate) fn forget(&mut self) {
+        self.of = None;
+        self.tables.clear();
+    }
+}
+
 /// The values of visual `name` of the page shown.
 fn values(app: &mut App, name: &str) -> Option<Arc<TextTable>> {
     let snap = Arc::clone(&app.loaded.as_ref()?.snap);
@@ -95,6 +103,19 @@ pub fn show(app: &mut App, ui: &Ui, owner: Id, page: Rect, zoom: f32) {
     } else {
         crate::tr!(l, "Values of {name}", "Valeurs de {name}", name = stop.label)
     };
+    let columns = t.columns.len().min(MAX_COLUMNS);
+    let label = if t.columns.len() > columns {
+        crate::tr!(
+            l,
+            "{label}, the first {n} of {total} columns",
+            "{label}, les {n} premières colonnes sur {total}",
+            label,
+            n = columns,
+            total = t.columns.len()
+        )
+    } else {
+        label
+    };
     let rect = crate::canvas::to_screen(page, zoom, stop.rect);
     let base = Id::unique("bicraft-visual-values").with(&name);
     let part = |id: Id, parent: Id, role: Role| {
@@ -109,7 +130,6 @@ pub fn show(app: &mut App, ui: &Ui, owner: Id, page: Rect, zoom: f32) {
         )
     };
     let table = part(base, parent, Role::Table);
-    let columns = t.columns.len().min(MAX_COLUMNS);
     ctx.accesskit_node_builder(table.unique_id(), |n| {
         n.set_label(label);
         n.set_read_only();

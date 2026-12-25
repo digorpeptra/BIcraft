@@ -206,6 +206,9 @@ underline.
 | Border of the marks | no | **new** | **new** | – (a box is its outline) | – | – | – | yes | – | – | yes | – | yes | – |
 | Legend: show, font | yes | – | – | – | yes | – | yes | yes | yes | – | yes | yes | – | – |
 | Legend: position | **new** | – | – | – | **new** | – | yes | yes | **new** | – | yes | yes | – | – |
+| Legend: at the left or right | no | – | – | – | **2nd** | – | **2nd** | **2nd** | **2nd** | – | **2nd** | **2nd** | – | – |
+| Legend: title | no | – | – | – | **2nd** | – | **2nd** | **2nd** | **2nd** | – | **2nd** | **2nd** | – | – |
+| Colours from a measure (fx) | no | no | value | no | start, end | no | no | default | no | no | markers | no | rise, fall; total, subtotal **2nd** | good, bad; value **2nd** |
 
 All fourteen share the runtime for the rest: tooltips, selection by the keyboard, no motion when
 the system asks for less of it, the host's colours in high contrast
@@ -219,8 +222,23 @@ the system asks for less of it, the host's colours in high contrast
 - **Box plot labels** write each median beside its box, and are left out where they would reach the
   next one. **Calendar labels** write a day's value where it fits its cell, not while the visual is
   highlighted.
-- **Still missing.** Gridline, axis line, plot area and border options on the Spec visual; legend
-  titles; legends at the left or right.
+- **2nd**: added the same day by the second step, below.
+- **Still missing.** Gridline, axis line, plot area and border options, a legend title and a legend at the
+  left or right on the Spec visual; one colour per series, group or category chosen by its name (the
+  Sankey's nodes alone have it).
+
+### Legends, and the card, the slicer and the matrix (second step)
+
+- **Legend title** (`legend.showTitle`, `legend.titleText`, Power BI's names): off by default; before the
+  items of a row, over those of a column. Without a text it is the name of the legend's field; the
+  dumbbell, whose legend names two measures, draws a title only when it has a text.
+- **Legend at the left or right** (`legend.position` `Left`, `Right`): one item a row in a column as wide as
+  its longest text, at most 154 px and 40 % of the visual; the plot is laid out in what is left. The side
+  named stays that side when the visual is read from right to left. The calendar's scale stands upright,
+  the highest value on top, and goes back to a row above the days when the visual is too low for it.
+  The Line / Area+ still writes its series' names at their ends unless that option is off.
+- **Card, list slicer and matrix** had no column in the table: what the built-in card, slicer and matrix
+  offer and they did not is in [table-pack.md](table-pack.md#format-options-g151).
 
 ## Kept on purpose
 

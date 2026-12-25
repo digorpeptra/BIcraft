@@ -168,6 +168,17 @@ impl Default for PlanState {
 }
 
 impl PlanState {
+    /// The next unit, of session 0, continues one that starts with `history` bytes; its blocks are
+    /// numbered from 0.
+    pub(crate) fn after(history: usize) -> PlanState {
+        PlanState {
+            out_pos: history,
+            current_session: 0,
+            session: None,
+            session_start: 0,
+        }
+    }
+
     /// The next unit is of session `id`.
     pub(crate) fn unit(&mut self, id: usize) {
         if id != self.current_session {
@@ -297,6 +308,7 @@ impl<'s, 'a> History<'s, 'a> {
 
 /// LSB-first bit reader with a 64-bit buffer. Bits past the end of the data read as zero, like
 /// [`BitReader`]; the caller checks the consumed count against the block's encoded size.
+#[derive(Clone, Copy)]
 struct Bits<'a> {
     data: &'a [u8],
     /// Next byte not yet counted in `n` (may run past the end: virtual zero bytes).
@@ -330,13 +342,34 @@ impl<'a> Bits<'a> {
     #[inline(always)]
     fn refill(&mut self) {
         if let Some(w) = self.data.get(self.next..).and_then(|s| s.first_chunk::<8>()) {
-            // n < 32 here, so the shifts stay below 64
+            // n < 56 here, so the shifts stay below 64
             self.buf |= u64::from_le_bytes(*w) << self.n;
             self.next += ((63 - self.n) >> 3) as usize;
             self.n |= 56;
         } else {
             self.refill_slow();
         }
+    }
+
+    /// Makes at least 56 bits available.
+    #[inline(always)]
+    fn fill(&mut self) {
+        if self.n < 56 {
+            self.refill();
+        }
+    }
+
+    /// Makes at least 56 bits available, but near the end of the data (`false`).
+    #[inline(always)]
+    fn fill_fast(&mut self) -> bool {
+        let Some(w) = self.data.get(self.next..).and_then(|s| s.first_chunk::<8>()) else {
+            return false;
+        };
+        // (nothing but the same bits again when the buffer already holds them)
+        self.buf |= u64::from_le_bytes(*w) << (self.n & 63);
+        self.next += ((63 - (self.n & 63)) >> 3) as usize;
+        self.n |= 56;
+        true
     }
 
     #[cold]
@@ -371,6 +404,28 @@ impl<'a> Bits<'a> {
     }
 }
 
+// The errors of the loops that decode are made when they are met: `ok_or` would make one, and drop it,
+// for each byte.
+#[cold]
+fn table_walk() -> Error {
+    Error::CorruptedData("Huffman table walk")
+}
+
+#[cold]
+fn copy_range() -> Error {
+    Error::Internal("match copy range")
+}
+
+#[cold]
+fn literal_position() -> Error {
+    Error::Internal("literal position")
+}
+
+#[cold]
+fn past_the_block() -> Error {
+    Error::CorruptedData("match runs past the block")
+}
+
 /// `HUFFMAN_DECODE_SYMBOL` on the 64-bit buffer. Needs 32 buffered bits.
 #[inline(always)]
 fn decode_symbol(
@@ -381,7 +436,7 @@ fn decode_symbol(
     tail_bits: u32,
 ) -> Result<usize, Error> {
     let idx = root + (bits.buf & ((1u64 << root_bits) - 1)) as usize;
-    let mut e = i32::from(*table.get(idx).ok_or(Error::CorruptedData("Huffman table walk"))?);
+    let mut e = i32::from(*table.get(idx).ok_or_else(table_walk)?);
     if e < 0 {
         e = walk(bits, table, root, e, tail_bits)?;
     }
@@ -406,8 +461,8 @@ fn walk(
         let idx = next
             .checked_add((bits.buf & ((1u64 << tail_bits) - 1)) as isize)
             .and_then(|i| usize::try_from(i).ok())
-            .ok_or(Error::CorruptedData("Huffman table walk"))?;
-        e = i32::from(*table.get(idx).ok_or(Error::CorruptedData("Huffman table walk"))?);
+            .ok_or_else(table_walk)?;
+        e = i32::from(*table.get(idx).ok_or_else(table_walk)?);
         if e >= 0 {
             return Ok(e);
         }
@@ -420,7 +475,13 @@ fn walk(
 /// With `overrun`, up to 15 bytes past `at + len` may be overwritten (positions not decoded
 /// yet), which allows 16- and 8-byte steps.
 #[inline(always)]
-fn copy_local(dst: &mut [u8], src: usize, at: usize, len: usize, overrun: bool) -> Result<(), Error> {
+pub(crate) fn copy_local(
+    dst: &mut [u8],
+    src: usize,
+    at: usize,
+    len: usize,
+    overrun: bool,
+) -> Result<(), Error> {
     let bad = || Error::Internal("match copy range");
     let dist = at.checked_sub(src).filter(|d| *d > 0).ok_or_else(bad)?;
     let end = at.checked_add(len).filter(|e| *e <= dst.len()).ok_or_else(bad)?;
@@ -495,11 +556,8 @@ fn copy_match(
     }
     let from_history = back - at;
     let n = len.min(from_history);
-    let end = at.checked_add(n).ok_or(Error::Internal("match copy range"))?;
-    history.copy_back(
-        from_history,
-        dst.get_mut(at..end).ok_or(Error::Internal("match copy range"))?,
-    )?;
+    let end = at.checked_add(n).ok_or_else(copy_range)?;
+    history.copy_back(from_history, dst.get_mut(at..end).ok_or_else(copy_range)?)?;
     if len > n {
         // the rest of the match reads the start of the job (`at + n - back == 0`)
         copy_local(dst, 0, end, len - n, overrun)?;
@@ -533,17 +591,30 @@ pub(crate) fn replay(pending: &[Pending], dst: &mut [u8], history: &History<'_, 
 
 // ---------------------------------------------------------------------------------- decoding
 
-/// Entries of the literal table: one per value of the next 12 bits.
-const LITERAL_TABLE_SIZE: usize = 1 << SHORT_ROOT_BITS;
+/// Bits a lookup of the literal table reads: one less than the root of the symbols' table, so that
+/// the tables of [`SIDE_BY_SIDE`] blocks fit in the first-level cache together.
+const LITERAL_BITS: u32 = SHORT_ROOT_BITS - 1;
+const LITERAL_TABLE_SIZE: usize = 1 << LITERAL_BITS;
+type Literals = [u32; LITERAL_TABLE_SIZE];
+
+/// Lookups of the literal table one filled bit buffer is enough for; each gives two bytes at most.
+const LOOKUPS: usize = 4;
+const _: () = assert!(LOOKUPS as u32 * LITERAL_BITS <= 56);
 
 /// Per-thread decoding state: Huffman tables and the deferred-mode bookkeeping.
 pub(crate) struct Scratch {
     short: Vec<DecodeEntry>,
     long: Vec<DecodeEntry>,
-    /// The literals the next 12 bits start with (see [`build_literal_table`]).
-    literals: Box<[u32; LITERAL_TABLE_SIZE]>,
+    /// The literals the next bits start with (see [`build_literal_table`]).
+    literals: Box<Literals>,
     /// Deferred mode: sorted, disjoint ranges of the job whose bytes are not known yet.
     unknown: Vec<(usize, usize)>,
+}
+
+impl Default for Scratch {
+    fn default() -> Scratch {
+        Scratch::new()
+    }
 }
 
 impl Scratch {
@@ -563,25 +634,25 @@ impl Scratch {
 const LIT_ONE: u32 = 1 << 30;
 const LIT_TWO: u32 = 2 << 30;
 
-/// For every value of the next 12 bits: the literal(s) they start with, when the first symbol
-/// is a literal with a codeword of at most 12 bits, and the second one too if both codewords
-/// fit in the 12 bits. Two literals per lookup halve the dependent table loads on text-like
+/// For every value of the next [`LITERAL_BITS`]: the literal(s) they start with, when the first
+/// symbol is a literal whose codeword fits in them, and the second one too if both codewords
+/// do; 0 when it is not. Two literals per lookup halve the dependent table loads on text-like
 /// data. Derived from the root of the short-symbol table, so it decodes exactly the same.
-fn build_literal_table(short: &[DecodeEntry], root: usize, out: &mut [u32; LITERAL_TABLE_SIZE]) {
+fn build_literal_table(short: &[DecodeEntry], root: usize, out: &mut Literals) {
     let entry = |i: usize| -> Option<(u32, u32)> {
         let e = i32::from(*short.get(root + i)?);
         let (symbol, len) = (e >> 4, (e & 15) as u32);
-        (e >= 0 && symbol < 256 && len >= 1).then_some((symbol as u32, len))
+        (e >= 0 && symbol < 256 && (1..=LITERAL_BITS).contains(&len)).then_some((symbol as u32, len))
     };
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = match entry(i) {
             None => 0,
             Some((first, len1)) => {
-                // the 12 - len1 bits after the first codeword pick the second root entry when
-                // the second codeword is that short
+                // the bits after the first codeword pick the second root entry when the second
+                // codeword is that short
                 let rest = i >> len1;
                 match entry(rest) {
-                    Some((second, len2)) if len1 + len2 <= SHORT_ROOT_BITS => {
+                    Some((second, len2)) if len1 + len2 <= LITERAL_BITS => {
                         LIT_TWO | first | second << 8 | len1 << 16 | (len1 + len2) << 21
                     }
                     _ => LIT_ONE | first | len1 << 16 | len1 << 21,
@@ -703,37 +774,90 @@ fn is_unknown(unknown: &[(usize, usize)], start: usize, len: usize) -> bool {
     }
 }
 
+/// A block being decoded: where its bits and its output are, and its match state.
+struct Run<'a> {
+    bits: Bits<'a>,
+    /// Bits the block's symbols take, tables included.
+    payload_bits: u64,
+    /// The next byte of the job to decode, and the first one after the block.
+    at: usize,
+    end: usize,
+    last_ptr: bool,
+    offsets: [usize; 4],
+    short_root: usize,
+    long_root: usize,
+}
+
+impl<'a> Run<'a> {
+    /// Reads the tables of the block that starts at `start` within the job.
+    fn open(block: &BlockRef<'a>, job: &Job, start: usize, scratch: &mut Scratch) -> Result<Run<'a>, Error> {
+        let header = &block.header;
+        let payload = block
+            .bytes
+            .get(BLOCK_HEADER_SIZE..)
+            .ok_or(Error::Truncated("block payload"))?;
+        let mut br = BitReader::new(payload);
+        let (last_ptr, offsets, short_root, long_root) = read_state(&mut br, &job.params, scratch)?;
+        if br.consumed_bits() != u64::from(header.huffman_table_bits()) {
+            return Err(Error::CorruptedData("Huffman table size mismatch"));
+        }
+        let end = start
+            .checked_add(header.original_size as usize)
+            .filter(|e| *e <= job.out_len)
+            .ok_or(Error::CorruptedData("block size mismatch"))?;
+        build_literal_table(&scratch.short, short_root, &mut scratch.literals);
+        Ok(Run {
+            bits: Bits::new(payload, br.consumed_bits()),
+            payload_bits: u64::from(header.encoded_size_bits)
+                .checked_sub(8 * BLOCK_HEADER_SIZE as u64)
+                .ok_or(Error::CorruptedData("block size mismatch"))?,
+            at: start,
+            end,
+            last_ptr,
+            offsets,
+            short_root,
+            long_root,
+        })
+    }
+
+    /// The position after the block, once every byte is decoded.
+    fn close(&self) -> Result<usize, Error> {
+        if self.at != self.end || self.bits.consumed_bits() != self.payload_bits {
+            return Err(Error::CorruptedData("block size mismatch"));
+        }
+        Ok(self.end)
+    }
+}
+
 /// Decodes one block at `at` within the job. `history` is `None` in deferred mode. Returns the
 /// position after the block, or `None` if the deferred decode gave up.
-#[allow(clippy::too_many_arguments)]
 fn decode_block(
     block: &BlockRef<'_>,
     job: &Job,
     history: Option<&History<'_, '_>>,
-    mut pending: Option<(&mut Vec<Pending>, usize)>,
+    pending: Option<(&mut Vec<Pending>, usize)>,
     start: usize,
     dst: &mut [u8],
     scratch: &mut Scratch,
 ) -> Result<Option<usize>, Error> {
-    let header = &block.header;
-    let params = &job.params;
-    let payload = block
-        .bytes
-        .get(BLOCK_HEADER_SIZE..)
-        .ok_or(Error::Truncated("block payload"))?;
-    let mut br = BitReader::new(payload);
-    let (mut last_ptr, [mut off0, mut off1, mut off2, mut off3], short_root, long_root) =
-        read_state(&mut br, params, scratch)?;
-    if br.consumed_bits() != u64::from(header.huffman_table_bits()) {
-        return Err(Error::CorruptedData("Huffman table size mismatch"));
+    let mut run = Run::open(block, job, start, scratch)?;
+    if !decode_symbols::<false>(&mut run, job, history, pending, dst, scratch)? {
+        return Ok(None);
     }
-    let payload_bits = u64::from(header.encoded_size_bits) - 8 * BLOCK_HEADER_SIZE as u64;
-    let mut bits = Bits::new(payload, br.consumed_bits());
+    run.close().map(Some)
+}
 
-    let end = start
-        .checked_add(header.original_size as usize)
-        .filter(|e| *e <= job.out_len)
-        .ok_or(Error::CorruptedData("block size mismatch"))?;
+/// Decodes the symbols of `run` to the end of its block, or one of them (or two literals) when
+/// `ONE`. Returns `false` if the deferred decode gave up.
+fn decode_symbols<const ONE: bool>(
+    run: &mut Run<'_>,
+    job: &Job,
+    history: Option<&History<'_, '_>>,
+    mut pending: Option<(&mut Vec<Pending>, usize)>,
+    dst: &mut [u8],
+    scratch: &mut Scratch,
+) -> Result<bool, Error> {
+    let params = &job.params;
     let window = 1usize << params.window_size_log2;
     let hist_len = job.history_len();
     let mtf_count = params.mtf_count;
@@ -743,14 +867,47 @@ fn decode_block(
         literals,
         unknown,
     } = scratch;
-    build_literal_table(short, short_root, literals);
     let (short, long, literals) = (&short[..], &long[..], &**literals);
     let empty = History::new(&[]);
+    let (short_root, long_root, end) = (run.short_root, run.long_root, run.end);
+    let mut bits = run.bits;
+    let mut last_ptr = run.last_ptr;
+    let [mut off0, mut off1, mut off2, mut off3] = run.offsets;
 
+    let start = run.at;
     let mut p = start;
-    while p < end {
+    while p < end && !(ONE && p > start) {
+        // literals follow one another where the data does not compress: up to eight of them from one
+        // filled buffer, written together
+        while !ONE && let Some(room) = dst.get_mut(p..end).and_then(|d| d.first_chunk_mut::<8>()) {
+            bits.fill();
+            let (mut word, mut n) = (0u64, 0u32);
+            let mut only = true;
+            for _ in 0..LOOKUPS {
+                let lit = literals
+                    .get((bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if lit < LIT_ONE {
+                    only = false;
+                    break;
+                }
+                bits.consume((lit >> 21) & 31);
+                word |= u64::from(lit & 0xffff) << (8 * n);
+                n += lit >> 30;
+            }
+            *room = word.to_le_bytes();
+            p += n as usize;
+            last_ptr &= n == 0;
+            if !only {
+                break;
+            }
+        }
+        if p >= end {
+            break;
+        }
         bits.ensure();
-        // literals first, two at a time when their codewords are short
+        // then one symbol, or two literals when their codewords are short
         let lit = literals
             .get((bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize)
             .copied()
@@ -759,21 +916,21 @@ fn decode_block(
             bits.consume((lit >> 21) & 31);
             *dst.get_mut(p..)
                 .and_then(|d| d.first_chunk_mut::<2>())
-                .ok_or(Error::Internal("literal position"))? = [lit as u8, (lit >> 8) as u8];
+                .ok_or_else(literal_position)? = [lit as u8, (lit >> 8) as u8];
             p += 2;
             last_ptr = false;
             continue;
         }
         if lit >= LIT_ONE {
             bits.consume((lit >> 16) & 31);
-            *dst.get_mut(p).ok_or(Error::Internal("literal position"))? = lit as u8;
+            *dst.get_mut(p).ok_or_else(literal_position)? = lit as u8;
             p += 1;
             last_ptr = false;
             continue;
         }
         let mut symbol = decode_symbol(&mut bits, short, short_root, SHORT_ROOT_BITS, SHORT_TAIL_BITS)?;
         if symbol < 256 {
-            *dst.get_mut(p).ok_or(Error::Internal("literal position"))? = symbol as u8;
+            *dst.get_mut(p).ok_or_else(literal_position)? = symbol as u8;
             p += 1;
             last_ptr = false;
             continue;
@@ -866,7 +1023,7 @@ fn decode_block(
         let match_end = p
             .checked_add(length)
             .filter(|e| *e <= end)
-            .ok_or(Error::CorruptedData("match runs past the block"))?;
+            .ok_or_else(past_the_block)?;
         let known = match history {
             Some(_) => true,
             // deferred: known when the source lies in the job and none of it is unknown yet
@@ -876,7 +1033,7 @@ fn decode_block(
             copy_match(dst, history.unwrap_or(&empty), p, offset, length, true)?;
         } else if let Some((list, cap)) = pending.as_mut() {
             if list.len() >= *cap {
-                return Ok(None);
+                return Ok(false);
             }
             let to_u32 = |v: usize| u32::try_from(v).map_err(|_| Error::Internal("job too large"));
             list.push(Pending {
@@ -893,8 +1050,182 @@ fn decode_block(
         }
         p = match_end;
     }
-    if bits.consumed_bits() != payload_bits {
-        return Err(Error::CorruptedData("block size mismatch"));
+    run.bits = bits;
+    run.at = p;
+    run.last_ptr = last_ptr;
+    run.offsets = [off0, off1, off2, off3];
+    Ok(true)
+}
+
+// ------------------------------------------------------------------------------- side by side
+
+/// Jobs one thread decodes side by side ([`decode_beside`]): three or four are no faster, and each
+/// holds its compressed bytes.
+pub(crate) const SIDE_BY_SIDE: usize = 2;
+
+/// A job [`decode_beside`] decodes, its history unknown.
+pub(crate) struct Beside<'a, 'o> {
+    pub blocks: &'o [BlockRef<'a>],
+    pub job: &'o Job,
+    pub dst: &'o mut [u8],
+    pub pending: &'o mut Vec<Pending>,
+    pub scratch: &'o mut Scratch,
+}
+
+/// A job being decoded beside others: its open block and the ones after it.
+struct Lane<'a, 'o> {
+    of: Beside<'a, 'o>,
+    left: std::slice::Iter<'o, BlockRef<'a>>,
+    run: Run<'a>,
+}
+
+impl Lane<'_, '_> {
+    /// Decodes to the end of the block, or past one symbol when `ONE`.
+    fn symbols<const ONE: bool>(&mut self) -> Result<(), Error> {
+        let Beside {
+            job,
+            dst,
+            pending,
+            scratch,
+            ..
+        } = &mut self.of;
+        let empty = History::new(&[]);
+        let history = (job.history_len() == 0).then_some(&empty);
+        let pending = Some((&mut **pending, usize::MAX));
+        match decode_symbols::<ONE>(&mut self.run, job, history, pending, dst, scratch)? {
+            true => Ok(()),
+            false => Err(Error::Internal("a job given up")),
+        }
     }
-    Ok(Some(end))
+
+    /// Goes to the next block worth decoding beside others, the ones before it decoded; `false`:
+    /// the job is done.
+    fn go_on(&mut self) -> Result<bool, Error> {
+        loop {
+            if self.run.at < self.run.end {
+                return Ok(true);
+            }
+            let at = self.run.close()?;
+            let Some(block) = self.left.next() else {
+                return match at == self.of.job.out_len {
+                    true => Ok(false),
+                    false => Err(Error::Internal("job size")),
+                };
+            };
+            self.run = Run::open(block, self.of.job, at, self.of.scratch)?;
+            // where matches are many, the bytes of one block already keep the processor busy
+            if !mostly_literals(&block.header) {
+                self.symbols::<false>()?;
+            }
+        }
+    }
+}
+
+/// Whether the block hardly compresses: long stretches of literals.
+pub(crate) fn mostly_literals(header: &BlockHeader) -> bool {
+    u64::from(header.encoded_size_bits) >= u64::from(header.original_size) * 7
+}
+
+/// Decodes `jobs`, their history unknown, as [`decode_job`] does each of them. Where a codeword
+/// starts is known once the one before it is read, so one block leaves most of the processor idle;
+/// several take their turns in the same loop.
+pub(crate) fn decode_beside(jobs: Vec<Beside<'_, '_>>) -> Result<(), Error> {
+    let mut lanes = Vec::with_capacity(jobs.len());
+    for of in jobs {
+        if of.dst.len() < of.job.out_len {
+            return Err(Error::Internal("job output too small"));
+        }
+        of.scratch.unknown.clear();
+        let blocks = of.blocks.get(of.job.blocks.clone());
+        let mut left = blocks.ok_or(Error::Internal("job blocks"))?.iter();
+        let Some(first) = left.next() else {
+            continue;
+        };
+        let run = Run::open(first, of.job, 0, of.scratch)?;
+        let mut lane = Lane { of, left, run };
+        if !mostly_literals(&first.header) {
+            lane.symbols::<false>()?;
+        }
+        if lane.go_on()? {
+            lanes.push(lane);
+        }
+    }
+    while let Some(some) = lanes.first_chunk_mut::<SIDE_BY_SIDE>() {
+        literals_beside(some);
+        let mut i = 0;
+        while let Some(lane) = lanes.get_mut(i) {
+            lane.symbols::<true>()?;
+            if lane.go_on()? {
+                i += 1;
+            } else {
+                lanes.remove(i);
+            }
+        }
+    }
+    for lane in &mut lanes {
+        while lane.go_on()? {
+            lane.symbols::<false>()?;
+        }
+    }
+    Ok(())
+}
+
+/// What [`literals_beside`] keeps of a lane in registers.
+struct Hot<'l> {
+    bits: Bits<'l>,
+    at: usize,
+    /// The literals found since the last write, and how many.
+    word: u64,
+    n: u32,
+    room: &'l mut [u8],
+    literals: &'l Literals,
+}
+
+/// Decodes the literals of the lanes, a few of each in turn, until one of them meets another
+/// symbol or the end of its data.
+fn literals_beside(lanes: &mut [Lane<'_, '_>; SIDE_BY_SIDE]) {
+    let mut hot = lanes.each_mut().map(|l| Hot {
+        bits: l.run.bits,
+        at: 0,
+        word: 0,
+        n: 0,
+        room: l.of.dst.get_mut(l.run.at..l.run.end).unwrap_or_default(),
+        literals: &l.of.scratch.literals,
+    });
+    let mut on = true;
+    while on
+        && hot
+            .iter_mut()
+            .all(|h| h.at + 8 <= h.room.len() && h.bits.fill_fast())
+    {
+        for h in &mut hot {
+            (h.word, h.n) = (0, 0);
+        }
+        for _ in 0..LOOKUPS {
+            for h in &mut hot {
+                let lit = h
+                    .literals
+                    .get((h.bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize)
+                    .copied()
+                    .unwrap_or(0);
+                // (an entry of no literal is 0: nothing is read, nothing is added)
+                on &= lit >= LIT_ONE;
+                h.bits.consume((lit >> 21) & 31);
+                h.word |= u64::from(lit & 0xffff) << ((8 * h.n) & 63);
+                h.n += lit >> 30;
+            }
+        }
+        for h in &mut hot {
+            if let Some(room) = h.room.get_mut(h.at..).and_then(|d| d.first_chunk_mut::<8>()) {
+                *room = h.word.to_le_bytes();
+            }
+            h.at += h.n as usize;
+        }
+    }
+    let done = hot.map(|h| (h.bits.next, h.bits.buf, h.bits.n, h.at));
+    for (lane, (next, buf, n, at)) in lanes.iter_mut().zip(done) {
+        (lane.run.bits.next, lane.run.bits.buf, lane.run.bits.n) = (next, buf, n);
+        lane.run.at += at;
+        lane.run.last_ptr &= at == 0;
+    }
 }

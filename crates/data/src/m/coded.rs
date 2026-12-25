@@ -37,6 +37,7 @@ pub(super) fn columns(
     declared: &[Option<Option<DataType>>],
     errors_as_null: bool,
 ) -> Vec<Option<(DataType, Values)>> {
+    t.rows.read_whole();
     let held = t.rows.held_cols().map(|c| c.as_slice()).unwrap_or_default();
     let cells: Vec<_> = declared
         .iter()

@@ -1,0 +1,194 @@
+# family | what changes | query ("@top groups ; items ; key ; filters": a table visual's first rows)
+
+# plain aggregations by one column
+sum | by 12 | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", [Sum])
+sum | by 12, two tables away | EVALUATE SUMMARIZECOLUMNS(Cat[Cat], "v", [Sum])
+sum | by product | @top Product[Product] ; "v", [Sum] ; [v]
+sum | by customer | @top Customer[Customer] ; "v", [Sum] ; [v]
+sum | whole numbers | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", [Units])
+sum | doubles | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUM(Sales[Price]))
+sum | doubles by customer | @top Customer[Customer] ; "v", SUM(Sales[Price]) ; [v]
+sum | doubles, average | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGE(Sales[Price]))
+sum | largest | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", MAX(Sales[Amount]))
+sum | largest double | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", MAX(Sales[Price]))
+sum | latest date | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", MAX(Sales[Date]))
+sum | row count | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", COUNTROWS(Sales))
+sum | median | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", MEDIAN(Sales[Amount]))
+sum | deviation by 10 | EVALUATE SUMMARIZECOLUMNS(Product[Color], "v", STDEV.P(Sales[Price]))
+sum | deviation | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", STDEV.P(Sales[Price]))
+
+# one more grouping column
+cols | product, month | @top Product[Product], 'Date'[Month] ; "v", [Sum] ; [v]
+cols | product, date | @top Product[Product], 'Date'[Date] ; "v", [Sum] ; [v]
+cols | customer, status | @top Customer[Customer], Sales[Status] ; "v", [Sum] ; [v]
+cols | customer, city | @top Customer[Customer], Customer[City] ; "v", [Sum] ; [v]
+cols | customer, month | @top Customer[Customer], 'Date'[Month] ; "v", [Sum] ; [v]
+cols | customer, product | @top Customer[Customer], Product[Product] ; "v", [Sum] ; [v]
+cols | customer, date, product | @top Customer[Customer], 'Date'[Date], Product[Product] ; "v", [Sum] ; [v]
+cols | order, product | @top Sales[OrderNo], Product[Product] ; "v", [Sum] ; [v]
+cols | customer, product, average | @top Customer[Customer], Product[Product] ; "v", [Avg price] ; [v]
+cols | customer, product, one year | @top Customer[Customer], Product[Product] ; "v", [Sum] ; [v] ; TREATAS({2024}, 'Date'[Year])
+cols | customer, product, one city | @top Customer[Customer], Product[Product] ; "v", [Sum] ; [v] ; TREATAS({"City 7"}, Customer[City])
+cols | five columns, one day | @top Customer[Customer], Customer[City], Product[Product], Store[Store], Sales[OrderNo] ; "v", [Sum] ; [v] ; TREATAS({DATE(2024,3,5)}, 'Date'[Date])
+
+cols | product, month, with a total | DEFINE VAR __core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Product[Product], 'Date'[Month]), "all"), "v", [Sum]) VAR __top = TOPN(502, __core, [all], 0, [v], 0) EVALUATE __top ORDER BY [all] DESC, [v] DESC
+cols | customer, status, with a total | DEFINE VAR __core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Customer[Customer], Sales[Status]), "all"), "v", [Sum]) VAR __top = TOPN(502, __core, [all], 0, [v], 0) EVALUATE __top ORDER BY [all] DESC, [v] DESC
+cols | customer, product, with a total | DEFINE VAR __core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Customer[Customer], Product[Product]), "all"), "v", [Sum]) VAR __top = TOPN(502, __core, [all], 0, [v], 0) EVALUATE __top ORDER BY [all] DESC, [v] DESC
+
+# tables on a page
+vis | product | @visual Product[Product], [Sum]
+vis | product, month | @visual Product[Product], 'Date'[Month], [Sum]
+vis | customer | @visual Customer[Customer], [Sum]
+vis | customer, city | @visual Customer[Customer], Customer[City], [Sum]
+vis | customer, product | @visual Customer[Customer], Product[Product], [Sum]
+vis | customer, product, a ratio | @visual Customer[Customer], Product[Product], [Avg price]
+vis | customer, product, two facts | @visual Product[Product], Store[Store], [Sum], [Refunds]
+vis | rows of a customer, product | @visual Customer[Customer], Product[Product]
+vis | rows of an order | @visual Sales[OrderNo], Customer[Customer], Sales[Date], Sales[Status]
+vis | order, customer, date | @visual Sales[OrderNo], Customer[Customer], 'Date'[Date], [Sum]
+
+# rows of a table by its columns, no value; sorted by a column
+rows | city, status | EVALUATE TOPN(501, SUMMARIZE(Sales, Customer[City], Sales[Status]), Customer[City], 1, Sales[Status], 1)
+rows | customer, product | EVALUATE TOPN(501, SUMMARIZE(Sales, Customer[Customer], Product[Product]), Customer[Customer], 1, Product[Product], 1)
+rows | customer, product, one year | EVALUATE CALCULATETABLE(TOPN(501, SUMMARIZE(Sales, Customer[Customer], Product[Product]), Customer[Customer], 0, Product[Product], 1), 'Date'[Year] = 2024)
+rows | order, customer, date | DEFINE VAR __core = SUMMARIZE(Sales, Sales[OrderNo], Customer[Customer], 'Date'[Date]) VAR __top = TOPN(501, __core, 'Date'[Date], 0, Sales[OrderNo], 1) EVALUATE __top ORDER BY 'Date'[Date] DESC, Sales[OrderNo]
+rows | a price of each | EVALUATE TOPN(501, SUMMARIZE(Sales, Customer[Customer], Sales[Price]), Sales[Price], 0, Customer[Customer], 1)
+rows | first ones alike | EVALUATE TOPN(3, SUMMARIZE(Sales, Product[Color], Store[Region]), Product[Color], 0)
+rows | ordered | EVALUATE SUMMARIZE(Sales, Product[Family], Store[Store], Sales[Channel]) ORDER BY Store[Store], Product[Family] DESC, Sales[Channel]
+rows | customers without a value | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Customer[Customer], Customer[City]), Customer[Customer], 1)
+rows | orders without a value | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Sales[OrderNo], Sales[Date], Sales[Status], TREATAS({2024}, 'Date'[Year])), Sales[Date], 0, Sales[OrderNo], 1)
+rows | with a sum | EVALUATE TOPN(501, ADDCOLUMNS(SUMMARIZE(Sales, Customer[Customer], Product[Product]), "v", [Sum]), [v], 0, Customer[Customer], 1, Product[Product], 1)
+rows | with a sum, in a variable | DEFINE VAR __rows = ADDCOLUMNS(SUMMARIZE(Sales, Customer[City], 'Date'[Month]), "v", [Sum], "w", [Buyers]) EVALUATE TOPN(20, __rows, [w], 0, Customer[City], 1, 'Date'[Month], 1)
+rows | with a sum, under pairs | EVALUATE CALCULATETABLE(TOPN(20, ADDCOLUMNS(SUMMARIZE(Sales, Customer[City]), "v", [Refunds], "w", [Sum]), Customer[City], 1), TREATAS({(2024, 202403), (2023, 202305)}, 'Date'[Year], 'Date'[Month]))
+rows | with a sum, under pairs of its column | EVALUATE CALCULATETABLE(TOPN(20, ADDCOLUMNS(SUMMARIZE(Sales, Sales[Status]), "v", [Sum]), Sales[Status], 1), TREATAS({("Status 1", "Channel 1"), ("Status 2", "Channel 2")}, Sales[Status], Sales[Channel]))
+rows | sums by customer, by name | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Customer[Customer], "v", [Sum]), Customer[Customer], 1)
+rows | sums by customer, month, by month | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Customer[Customer], 'Date'[Month], "v", [Sum]), 'Date'[Month], 0, Customer[Customer], 1)
+rows | sums by product, date, by family | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Family], Product[Product], 'Date'[Date], "v", [Sum]), Product[Family], 1, Product[Product], 1, 'Date'[Date], 1)
+
+# distinct counts
+dist | by 12 | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", [Buyers])
+dist | by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", [Buyers])
+dist | by product | @top Product[Product] ; "v", [Buyers] ; [v]
+dist | orders by 12 | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", [Orders])
+dist | by product, month | @top Product[Product], 'Date'[Month] ; "v", [Buyers] ; [v]
+dist | by city | @top Customer[City] ; "v", [Buyers] ; [v]
+dist | under a filter | EVALUATE SUMMARIZECOLUMNS(Product[Family], TREATAS({2024}, 'Date'[Year]), "v", [Buyers])
+dist | products | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", DISTINCTCOUNT(Sales[ProductKey]))
+dist | a dimension's column | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE(DISTINCTCOUNT(Customer[City]), Sales))
+dist | rows of VALUES | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", COUNTROWS(VALUES(Sales[CustomerKey])))
+dist | rows of DISTINCT, a dimension | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE(COUNTROWS(DISTINCT(Customer[City])), Sales))
+dist | through SUMMARIZE | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", COUNTROWS(SUMMARIZE(Sales, Customer[City])))
+
+# filters
+filter | a text | EVALUATE SUMMARIZECOLUMNS(Product[Family], TREATAS({"Status 1"}, Sales[Status]), "v", [Sum])
+filter | a text of a dimension | EVALUATE SUMMARIZECOLUMNS(Product[Family], TREATAS({"Region 1"}, Store[Region]), "v", [Sum])
+filter | two tables away | EVALUATE SUMMARIZECOLUMNS('Date'[Year], TREATAS({"Category 1"}, Cat[Cat]), "v", [Sum])
+filter | a city | EVALUATE SUMMARIZECOLUMNS(Product[Family], TREATAS({"City 7"}, Customer[City]), "v", [Sum])
+filter | 40 % of customers | EVALUATE SUMMARIZECOLUMNS(Product[Family], FILTER(ALL(Customer[CustomerKey]), Customer[CustomerKey] > 60000), "v", [Sum])
+filter | text contains | EVALUATE SUMMARIZECOLUMNS(Product[Family], FILTER(ALL(Customer[Customer]), CONTAINSSTRING(Customer[Customer], "7")), "v", [Sum])
+filter | amount range | EVALUATE SUMMARIZECOLUMNS(Product[Family], FILTER(ALL(Sales[Amount]), Sales[Amount] > 1000), "v", [Sum])
+filter | two columns together | EVALUATE SUMMARIZECOLUMNS(Product[Family], TREATAS({(2024, "Region 1"), (2023, "Region 2")}, 'Date'[Year], Store[Region]), "v", [Sum])
+filter | two columns of a table | EVALUATE SUMMARIZECOLUMNS(Product[Family], TREATAS({(2024, 202403), (2023, 202305)}, 'Date'[Year], 'Date'[Month]), "v", [Sum])
+filter | excluded pairs | EVALUATE SUMMARIZECOLUMNS(Product[Family], FILTER(ALL(Product[Color], Product[Family]), NOT((Product[Color], Product[Family]) IN {("Color 1", "Family 1")})), "v", [Sum])
+filter | a condition on a measure | EVALUATE SUMMARIZECOLUMNS(Product[Family], FILTER(VALUES(Customer[Customer]), [Sum] > 9000), "v", [Sum])
+filter | in CALCULATE | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", CALCULATE([Sum], Sales[Status] = "Status 1"))
+filter | in CALCULATE, amounts | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", CALCULATE([Sum], Sales[Amount] > 1000))
+filter | in CALCULATE, several | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", CALCULATE([Sum], Sales[Status] = "Status 1" || Sales[Channel] = "Channel 1"))
+filter | six statuses side by side | EVALUATE SUMMARIZECOLUMNS(Product[Family], "a", CALCULATE([Sum], Sales[Status] = "Status 1"), "b", CALCULATE([Sum], Sales[Status] = "Status 2"), "c", CALCULATE([Sum], Sales[Status] = "Status 3"), "d", CALCULATE([Sum], Sales[Status] = "Status 4"), "e", CALCULATE([Sum], Sales[Status] = "Status 5"), "f", CALCULATE([Sum], Sales[Status] = "Status 6"))
+filter | six regions side by side, by product | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Product], "a", CALCULATE([Sum], Store[Region] = "Region 1"), "b", CALCULATE([Sum], Store[Region] = "Region 2"), "c", CALCULATE([Sum], Store[Region] = "Region 3"), "d", CALCULATE([Sum], Store[Region] = "Region 4"), "e", CALCULATE([Sum], Store[Region] = "Region 5"), "f", CALCULATE([Sum], Store[Region] = "Region 6")), [a], 0, Product[Product], 1)
+filter | kept | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", CALCULATE([Sum], KEEPFILTERS(Product[Family] = "Family 1")))
+filter | other relationship | EVALUATE SUMMARIZECOLUMNS('Date'[Year], "v", CALCULATE([Sum], USERELATIONSHIP(Sales[Ship], 'Date'[Date])))
+filter | both directions | EVALUATE SUMMARIZECOLUMNS(Store[Region], "v", CALCULATE(COUNTROWS(Product), CROSSFILTER(Sales[ProductKey], Product[ProductKey], BOTH)))
+
+# time intelligence
+time | sum by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", [Sum])
+time | last year by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", [LY])
+time | year to date by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", [YTD])
+time | year to date by day | EVALUATE SUMMARIZECOLUMNS('Date'[Date], "v", [YTD])
+time | rolling year by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -12, MONTH)))
+time | growth by month, family | EVALUATE SUMMARIZECOLUMNS('Date'[Month], Product[Family], "v", [Growth])
+time | last year by product | @top Product[Product] ; "v", [LY] ; [v] ; TREATAS({2024}, 'Date'[Year])
+time | growth by product, month | @top Product[Product], 'Date'[Month] ; "v", [Growth] ; [v]
+time | last year's buyers by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Buyers], SAMEPERIODLASTYEAR('Date'[Date])))
+time | buyers to date by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", TOTALYTD([Buyers], 'Date'[Date]))
+time | doubles, year to date | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", TOTALYTD(SUM(Sales[Price]), 'Date'[Date]))
+time | previous month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], PREVIOUSMONTH('Date'[Date])))
+time | ship date | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], USERELATIONSHIP(Sales[Ship], 'Date'[Date]), SAMEPERIODLASTYEAR('Date'[Date])))
+
+# running totals
+run | by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))))
+run | by day | EVALUATE SUMMARIZECOLUMNS('Date'[Date], "v", CALCULATE([Sum], FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))))
+run | by month, family | EVALUATE SUMMARIZECOLUMNS('Date'[Month], Product[Family], "v", CALCULATE([Sum], FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))))
+run | selected | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(ALLSELECTED('Date'), 'Date'[Date] <= MAX('Date'[Date]))))
+run | doubles | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE(SUM(Sales[Price]), FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))))
+run | buyers | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Buyers], FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))))
+run | on the date column | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(ALL('Date'[Date]), 'Date'[Date] <= MAX('Date'[Date]))))
+run | on the fact's date | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], REMOVEFILTERS('Date'), Sales[Date] <= MAX('Date'[Date])))
+run | on the months | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", VAR m = MAX('Date'[Month]) RETURN CALCULATE([Sum], 'Date'[Month] <= m))
+
+# row iterators
+iter | list price by family | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, Sales[Qty] * RELATED(Product[List])))
+iter | by customer | @top Customer[Customer] ; "v", SUMX(Sales, Sales[Qty] * RELATED(Product[List])) ; [v]
+iter | by month | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", SUMX(Sales, Sales[Qty] * RELATED(Product[List])))
+iter | a double cost | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, Sales[Qty] * RELATED(Product[Cost])))
+iter | a price of each row | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, Sales[Qty] * Sales[Price]))
+iter | a price, by customer | @top Customer[Customer] ; "v", SUMX(Sales, Sales[Qty] * Sales[Price]) ; [v]
+iter | with a discount | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, Sales[Qty] * Sales[Price] * (1 - Sales[Discount])))
+iter | under a condition | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, IF(Sales[Status] = "Status 1", Sales[Amount], 0)))
+iter | rows filtered | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(FILTER(Sales, Sales[Status] = "Status 1"), Sales[Qty] * RELATED(Product[List])))
+iter | rows filtered on two columns | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(FILTER(Sales, Sales[Status] = "Status 1" && Sales[Channel] = "Channel 1"), Sales[Qty] * RELATED(Product[List])))
+iter | average of a product | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(Sales, Sales[Qty] * Sales[Amount]))
+iter | largest of a product | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", MAXX(Sales, Sales[Qty] * Sales[Amount]))
+iter | days to ship | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(Sales, Sales[Ship] - Sales[Date]))
+iter | days to ship, DATEDIFF | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(Sales, DATEDIFF(Sales[Date], Sales[Ship], DAY)))
+iter | rounded | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, ROUND(Sales[Qty] * Sales[Price], 2)))
+iter | a function of a text | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", SUMX(Sales, IF(LEFT(Sales[Status], 8) = "Status 1", Sales[Amount])))
+iter | a price by product | @top Product[Product] ; "v", SUMX(Sales, Sales[Qty] * Sales[Price]) ; [v]
+iter | a margin by customer, product | @top Customer[Customer], Product[Product] ; "v", SUMX(Sales, Sales[Amount] - Sales[Qty] * RELATED(Product[List])) ; [v]
+iter | list price, no grouping | EVALUATE ROW("v", SUMX(Sales, Sales[Qty] * RELATED(Product[List])))
+
+# iterators over values
+over | stores, by family | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(VALUES(Store[Store]), [Sum]))
+over | customers, by family | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(VALUES(Customer[Customer]), [Sum]))
+over | customers' key | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(VALUES(Sales[CustomerKey]), [Sum]))
+over | customers table | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(Customer, [Sum]))
+over | months, by family | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(VALUES('Date'[Month]), [Sum]))
+over | days, by product | @top Product[Product] ; "v", AVERAGEX(VALUES('Date'[Date]), [Sum]) ; [v]
+over | customers over an amount | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", COUNTROWS(FILTER(VALUES(Customer[Customer]), [Sum] > 2000)))
+over | customers over an amount, by family and year | EVALUATE SUMMARIZECOLUMNS('Date'[Year], Product[Family], "v", COUNTROWS(FILTER(VALUES(Customer[Customer]), [Sum] > 2000)))
+over | two columns | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(SUMMARIZE(Sales, Store[Store], 'Date'[Month]), [Sum]))
+over | a ratio per store | EVALUATE SUMMARIZECOLUMNS(Product[Family], "v", AVERAGEX(VALUES(Store[Store]), [Avg price]))
+
+# rankings
+rank | products | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Product], "v", RANKX(ALL(Product[Product]), [Sum])), [v], 1)
+rank | products by year | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Product], 'Date'[Year], "v", RANKX(ALL(Product[Product]), [Sum])), [v], 1)
+rank | products, average price | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Product], "v", RANKX(ALL(Product[Product]), [Avg price])), [v], 1)
+rank | in the selection | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Product], "v", RANKX(ALLSELECTED(Product[Product]), [Sum])), [v], 1)
+rank | within a family | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Product[Product], Product[Family], "v", RANKX(ALL(Product[Product]), [Sum])), [v], 1)
+rank | customers | EVALUATE TOPN(501, SUMMARIZECOLUMNS(Customer[Customer], "v", RANKX(ALL(Customer[Customer]), [Sum])), [v], 1)
+rank | best ten in a filter | EVALUATE SUMMARIZECOLUMNS(Store[Region], "v", CALCULATE([Sum], TOPN(10, ALL(Product[Product]), [Sum])))
+rank | best ten of each cell | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], TOPN(10, VALUES(Product[Product]), [Sum])))
+
+# measures made of measures
+comp | a ratio by product | @top Product[Product] ; "v", [Avg price] ; [v]
+comp | a ratio by product, month | @top Product[Product], 'Date'[Month] ; "v", [Avg price] ; [v]
+comp | a ratio by customer | @top Customer[Customer] ; "v", [Avg price] ; [v]
+comp | a share by product | @top Product[Product] ; "v", [Share] ; [v]
+comp | a share by product, month | @top Product[Product], 'Date'[Month] ; "v", [Share] ; [v]
+comp | a share of the family | @top Product[Product] ; "v", DIVIDE([Sum], CALCULATE([Sum], ALLEXCEPT(Product, Product[Family]))) ; [v]
+comp | a share of the selection | @top Product[Product] ; "v", DIVIDE([Sum], CALCULATE([Sum], ALLSELECTED())) ; [v]
+comp | two facts by product | @top Product[Product] ; "v", [Net] ; [v]
+comp | two facts by product, month | @top Product[Product], 'Date'[Month] ; "v", [Net] ; [v]
+comp | two facts side by side | @top Product[Product], 'Date'[Month] ; "v", [Sum], "w", [Refunds] ; [v]
+comp | two facts by product, date | @top Product[Product], 'Date'[Date] ; "v", [Sum], "w", [Refunds] ; [v]
+comp | a text | @top Product[Product] ; "v", [Sum], "w", IF([Sum] > 250000, "high", "low") ; [v]
+comp | a variable | @top Product[Product] ; "v", VAR s = [Sum] VAR u = [Units] RETURN IF(u > 0, s / u) ; [v]
+
+# rows of the fact table
+fact | an amount | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(Sales, Sales[Amount] > 1000)))
+fact | two columns | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(Sales, Sales[Amount] > 1000 && Sales[Status] = "Status 1")))
+fact | either column | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(Sales, Sales[Amount] > 1000 || Sales[Status] = "Status 1")))
+fact | an amount of two columns | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(Sales, Sales[Qty] * Sales[Price] > 5000)))
+fact | a related column | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(Sales, RELATED(Store[Region]) = "Region 1")))
+fact | counted | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", COUNTROWS(FILTER(Sales, Sales[Amount] > 1000)))
+fact | against the cell | EVALUATE SUMMARIZECOLUMNS('Date'[Month], "v", CALCULATE([Sum], FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Discount]) * 5000)))

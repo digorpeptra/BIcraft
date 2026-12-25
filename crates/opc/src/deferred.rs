@@ -117,6 +117,50 @@ impl ArchiveSource for FileSource {
     }
 }
 
+/// A part's bytes held once in memory, whatever the copies of the package
+/// ([`crate::Package::put_shared`]): the source, for as long as no file holds them.
+#[derive(Clone)]
+pub struct MemorySource(Arc<Vec<u8>>);
+
+impl MemorySource {
+    pub fn new(bytes: Vec<u8>) -> MemorySource {
+        MemorySource(Arc::new(bytes))
+    }
+}
+
+impl std::fmt::Debug for MemorySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MemorySource({} bytes)", self.0.len())
+    }
+}
+
+impl AsRef<[u8]> for MemorySource {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl ReadAt for MemorySource {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let bytes = usize::try_from(offset)
+            .ok()
+            .and_then(|at| self.0.get(at..at.checked_add(buf.len())?))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl ArchiveSource for MemorySource {
+    fn open(&self) -> io::Result<Box<dyn ReadSeek>> {
+        Ok(Box::new(io::Cursor::new(self.clone())))
+    }
+
+    fn positional(&self) -> Option<io::Result<Box<dyn ReadAt>>> {
+        Some(Ok(Box::new(self.clone())))
+    }
+}
+
 /// Where the bytes of a part that was not read into memory are.
 #[derive(Debug, Clone)]
 pub struct Deferred {
@@ -140,6 +184,12 @@ impl PartialEq for Deferred {
 impl Eq for Deferred {}
 
 impl Deferred {
+    /// The most bytes the part can decompress to, whatever size its header declares: DEFLATE
+    /// makes at most 258 bytes out of 2 bits (RFC 1951, 3.2.5), so 1,032 out of one.
+    pub(crate) fn most_bytes(&self) -> usize {
+        usize::try_from(self.compressed_size.saturating_mul(1032)).unwrap_or(usize::MAX)
+    }
+
     /// The compressed bytes as stored in the archive.
     pub fn raw_reader(&self) -> io::Result<Window<Box<dyn ReadSeek>>> {
         Window::new(self.source.open()?, self.data_offset, self.compressed_size)

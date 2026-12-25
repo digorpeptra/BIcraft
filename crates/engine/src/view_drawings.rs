@@ -1,9 +1,11 @@
-//! BIcraft's own visuals in the live viewer's HTML page (`bicraft-cli view`, docs/view-snapshot.md
-//! "BIcraft visuals"): the page draws no BIcraft visual itself, so the publisher adds to each one
+//! BIcraft's own visuals and the maps in the live viewer's HTML page (`bicraft-cli view`,
+//! docs/view-snapshot.md "BIcraft visuals"): the page draws none of them itself (a map's countries,
+//! regions and towns alone are more bytes than its picture), so the publisher adds to each one
 //! of the snapshot a `drawing`: the renderer's image of the visual (a PNG served at
 //! `/api/asset/<id>`, drawn as `report.render` and the app draw it, with its selection dimmed)
 //! and its hit map in the visual's own pixels (shapes, the `view.interact` action of a click, the
-//! tooltip rows), so a click there sends what a click in the app sends.
+//! tooltip rows), so a click there sends what a click in the app sends. A Gantt takes the
+//! same way.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::images::SnapshotAsset;
 
-/// Most BIcraft visuals drawn for one snapshot; the rest keep the viewer's placeholder.
+/// Most visuals drawn for one snapshot; the rest keep the viewer's placeholder.
 pub const MAX_DRAWINGS: usize = 64;
 /// Most hit regions sent for one visual.
 const MAX_VISUAL_HITS: usize = 5_000;
@@ -34,12 +36,14 @@ pub(crate) fn with_fonts<T>(f: impl FnOnce(&FontBook) -> T) -> T {
     FONTS.with(f)
 }
 
-/// Whether a snapshot visual is one of BIcraft's.
-fn is_own(v: &Value) -> bool {
-    v.get("type")
-        .and_then(Value::as_str)
-        .and_then(crate::builtin_visuals::find)
-        .is_some()
+/// The types drawn by the renderer besides BIcraft's: the maps, and the Gantt chart.
+const PICTURES: [&str; 5] = ["map", "filledMap", "shapeMap", "azureMap", "ganttChart"];
+
+/// Whether the page shows a snapshot visual as a picture: a map, a Gantt, or one of BIcraft's.
+fn is_left(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str).is_some_and(|t| {
+        PICTURES.iter().any(|m| m.eq_ignore_ascii_case(t)) || crate::builtin_visuals::find(t).is_some()
+    })
 }
 
 /// The snapshot `base` (the session's, without pages) with page `page` holding visual `v` alone,
@@ -64,7 +68,7 @@ fn alone(base: &Value, page: &Value, v: &Value, w: f64, h: f64) -> Value {
     out
 }
 
-/// Adds a `drawing` to every BIcraft visual of `snap` whose data is in (at most
+/// Adds a `drawing` to every visual of `snap` the page shows as a picture whose data is in (at most
 /// [`MAX_DRAWINGS`]) and returns the images to serve. A visual the renderer cannot draw keeps
 /// the viewer's placeholder.
 pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Vec<SnapshotAsset> {
@@ -77,7 +81,7 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
     if !pages.iter().any(|p| {
         p.get("visuals")
             .and_then(Value::as_array)
-            .is_some_and(|l| l.iter().any(is_own))
+            .is_some_and(|l| l.iter().any(is_left))
     }) {
         return Vec::new();
     }
@@ -91,7 +95,7 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
             if jobs.len() >= MAX_DRAWINGS {
                 break 'pages;
             }
-            if !is_own(v) || v.pointer("/data/status").and_then(Value::as_str) != Some("ok") {
+            if !is_left(v) || v.pointer("/data/status").and_then(Value::as_str) != Some("ok") {
                 continue;
             }
             let side = |k: &str| {
@@ -113,6 +117,7 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
         whole_trees: true,
         badges: false,
         still: true,
+        clear: true,
         ..RenderOptions::default()
     };
     let mut out: Vec<SnapshotAsset> = Vec::new();

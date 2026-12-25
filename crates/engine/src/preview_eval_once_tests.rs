@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use super::super::store::ColData;
 use super::once::once_hits;
+use super::storage::running::{running_hits, set_running_off};
+use super::storage::{set_dense_distinct_limit, set_histogram_limit};
 use super::storage_tests::{evaluate, same};
 use crate::Session;
 
@@ -547,7 +549,13 @@ fn allselected_and_a_column_variable_are_read_once() {
         let after = once_hits();
         (after.0 - before.0, after.1 - before.1)
     };
+    // (a sum too long to be a tree names `ALLSELECTED` as a short one does)
+    let long = format!(
+        "FILTER(ALL(D), D[Key] >= CALCULATE(MIN(D[Key]), ALLSELECTED(D)) + 3{})",
+        " + 0".repeat(200)
+    );
     for t in [
+        long.as_str(),
         "FILTER(ALL(D), D[Key] >= CALCULATE(MIN(D[Key]), ALLSELECTED(D)) + 3)",
         "FILTER(VALUES(D[Key]), D[Key] >= CALCULATE(MIN(D[Key]), ALLSELECTED(D[Key])) + 3)",
         "FILTER(D, D[Key] < CALCULATE([Last], ALLSELECTED()))",
@@ -571,4 +579,130 @@ fn allselected_and_a_column_variable_are_read_once() {
     ] {
         run(&mut s, t);
     }
+}
+
+/// `ISAFTER` and `ISONORAFTER` of columns beside values that read no row (over the table, over a
+/// column's values, as a boolean filter), and `EARLIER` in the condition of a `FILTER`, take the same
+/// ways as comparisons.
+#[test]
+fn places_in_a_sort_order_and_earlier_rows_match_the_reference() {
+    let mut r = Rng(env("BICRAFT_FUZZ_SEED", 0x6));
+    let cases = env("BICRAFT_FUZZ_CASES", 160);
+    let (mut answered, before) = (0u64, once_hits());
+    let mut s = star(r.next(), 150, "en-US", false);
+    for i in 0..cases {
+        if i % 25 == 24 {
+            let culture = r.pick(&["en-US", "tr-TR", "sv-SE"]);
+            let odd = r.below(3) == 0;
+            s = star(r.next(), 70 + r.below(200), culture, odd);
+        }
+        let pair = |r: &mut Rng| {
+            let (col, values) = VALUES[r.below(VALUES.len() as u64) as usize];
+            (
+                col,
+                format!("{col}, {}, {}", r.pick(values), r.pick(&["ASC", "DESC"])),
+            )
+        };
+        let f = r.pick(&["ISAFTER", "ISONORAFTER"]);
+        let ((col, one), (_, two)) = (pair(&mut r), pair(&mut r));
+        let item = match r.below(6) {
+            0 => format!("CONCATENATEX(FILTER(ALL(D), {f}({one})), D[Key], \",\")"),
+            1 => format!("CONCATENATEX(FILTER(ALL(D), {f}({one}, {two}) || D[Month] = 1), D[Key], \",\")"),
+            2 => format!("CALCULATE(COUNTROWS(F), FILTER(ALL({col}), {f}({one})))"),
+            3 => format!("CALCULATE(COUNTROWS(F), {f}({one}))"),
+            4 => format!(
+                "SUMX(D, COUNTROWS(FILTER(ALL(D), {col} {} EARLIER({col}) && D[Key] > EARLIER(D[Month]))))",
+                r.pick(OPS)
+            ),
+            _ => format!(
+                "SUMX(D, CALCULATE(COUNTROWS(F), FILTER(ALL(D), {f}({col}, EARLIER({col}), {}))))",
+                r.pick(&["ASC", "DESC"])
+            ),
+        };
+        let q = match r.below(2) {
+            0 => format!("{LAST}EVALUATE ROW(\"x\", {item})"),
+            _ => format!("{LAST}MEASURE F[M] = {item} EVALUATE SUMMARIZECOLUMNS(D[Month], \"m\", [M])"),
+        };
+        answered += u64::from(check(&mut s, &q).is_ok());
+    }
+    let after = once_hits();
+    assert!(answered * 3 > cases, "most conditions have an answer: {answered}");
+    assert!(
+        after.1 > before.1,
+        "the columns' order is read: {before:?} -> {after:?}"
+    );
+    // with an order given or not, a place is found once for each value of a column
+    let mut s = star(5, 150, "en-US", false);
+    for order in ["", ", DESC", ", ASC, D[Key], 9, DESC"] {
+        let before = once_hits().1;
+        let q = format!("EVALUATE FILTER(ALL(D), ISONORAFTER(D[Month], MAX(D[Month]) - 1{order}))");
+        check(&mut s, &q).expect("rows");
+        assert!(once_hits().1 > before, "{q}");
+    }
+}
+
+/// The distinct values and the median of a period are those of the last cell's, changed by the days
+/// that differ: what adding every day together gives, to the bit, for periods that grow, slide,
+/// start again and have nothing in common.
+#[test]
+fn a_running_distinct_count_or_median_changes_the_last_one() {
+    let mut wrong = Vec::new();
+    let mut kept = 0;
+    for seed in [3, 4, 5] {
+        let mut s = star(seed, 300, "en-US", false);
+        // (what a scan keeps of each day: a bitmap or a count per value, then lists)
+        let lists = seed == 4;
+        if lists {
+            set_dense_distinct_limit(0);
+            set_histogram_limit(0);
+        }
+        for of in [
+            "DISTINCTCOUNT(F[Qty])",
+            "DISTINCTCOUNT(F[Day])",
+            "DISTINCTCOUNTNOBLANK(F[DKey])",
+            "MEDIAN(F[Qty])",
+            "MEDIAN(F[Day])",
+            "MEDIAN(F[DKey])",
+        ] {
+            for period in [
+                "FILTER(ALL(D[Key]), D[Key] <= MAX(D[Key]))",
+                "FILTER(ALL(D), D[Key] >= MAX(D[Key]))",
+                "FILTER(ALL(D[Key]), D[Key] <= MAX(D[Key]) && D[Key] > MAX(D[Key]) - 40)",
+                "FILTER(ALL(D[Key]), INT(D[Key] / 50) = INT(MAX(D[Key]) / 50) && D[Key] <= MAX(D[Key]))",
+                "FILTER(ALL(D[Key]), MOD(D[Key], 7) = MOD(MAX(D[Key]), 7))",
+            ] {
+                let q = format!(
+                    "EVALUATE SUMMARIZECOLUMNS(D[Key], \"v\", CALCULATE({of}, {period})) ORDER BY D[Key]"
+                );
+                let fresh = |s: &mut Session, off: bool| {
+                    set_running_off(off);
+                    s.execute("dax.clear_cache", &json!({})).unwrap();
+                    let r = evaluate(s, &q, true);
+                    set_running_off(false);
+                    r
+                };
+                let afresh = fresh(&mut s, true);
+                let before = running_hits();
+                let got = fresh(&mut s, false);
+                kept += running_hits() - before;
+                if afresh.is_err() || afresh != got {
+                    wrong.push(format!("seed {seed} {q}"));
+                }
+            }
+        }
+        if lists {
+            set_dense_distinct_limit(64 << 20);
+            set_histogram_limit(1 << 22);
+        }
+        // (and the evaluator without the storage engine, on one of each)
+        for of in ["DISTINCTCOUNT(F[Qty])", "MEDIAN(F[DKey])"] {
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS(D[Key], \"v\", CALCULATE({of}, FILTER(ALL(D), D[Key] <= MAX(D[Key]))))"
+            );
+            check(&mut s, &q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+    // most cells of the periods that have something in common
+    assert!(kept > 3 * 6 * 3 * 200, "{kept} cells from the last");
 }

@@ -245,10 +245,7 @@ pub fn controls(app: &mut App, ui: &Ui, page: Rect, zoom: f32) {
                 // "Select all" with some items selected: mixed
                 _ => WidgetInfo::labeled(role, true, &c.label),
             });
-            ctx.accesskit_node_builder(wid, |node| {
-                node.set_position_in_set(c.index.saturating_add(1));
-                node.set_size_of_set(c.count);
-            });
+            crate::keyboard::place(&ctx, group.unique_id(), wid, c.index, c.count);
             if current && now.as_ref().is_some_and(|a| a.pending) {
                 target = Some(wid);
             }
@@ -385,4 +382,8 @@ fn announce(app: &mut App, ctx: &Context, all: &[Item]) {
         _ => l.t("partly selected", "partiellement sélectionné"),
     };
     app.status = format!("{}: {state}", i.check.label);
+    // the focused box says its new state itself
+    if ctx.memory(|m| m.has_focus(id(&s.visual, s.index))) {
+        app.said_by_focus = Some(app.status.clone());
+    }
 }

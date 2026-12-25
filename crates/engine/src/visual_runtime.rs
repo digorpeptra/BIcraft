@@ -8,7 +8,7 @@
 //! pane model builder. The capabilities those
 //! need are merged by [`with_capabilities`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bicraft_render::visual_words;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ pub const FOLDER: &str = "src/runtime";
 /// The runtime's modules: their name in [`FOLDER`] and their text.
 pub(crate) const FILES: &[(&str, &str)] = &[
     ("contrast.ts", include_str!("visual_runtime/contrast.ts")),
+    ("cuts.ts", include_str!("visual_runtime/cuts.ts")),
     ("data.ts", include_str!("visual_runtime/data.ts")),
     ("direction.ts", include_str!("visual_runtime/direction.ts")),
     ("fills.ts", include_str!("visual_runtime/fills.ts")),
@@ -31,6 +32,7 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("legend.ts", include_str!("visual_runtime/legend.ts")),
     ("paint.ts", include_str!("visual_runtime/paint.ts")),
     ("selection.ts", include_str!("visual_runtime/selection.ts")),
+    ("side_legend.ts", include_str!("visual_runtime/side_legend.ts")),
     ("strings.ts", include_str!("visual_runtime/strings.ts")),
     ("style.ts", include_str!("visual_runtime/style.ts")),
     ("textsettings.ts", include_str!("visual_runtime/textsettings.ts")),
@@ -57,6 +59,13 @@ pub(crate) fn add_sources(sources: &mut BTreeMap<String, String>) {
 /// take that module for its numbers and dates.
 fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
     let faults = sources.values().any(|s| s.contains("faultText("));
+    let literal = |k: &str| json!(k).to_string();
+    let texts: BTreeSet<String> = visual_words::languages()
+        .filter_map(|(lang, _)| visual_words::phrases(lang))
+        .flat_map(BTreeMap::keys)
+        .map(|k| literal(k))
+        .collect();
+    let written = written(sources, &texts, faults);
     let mut cultures = serde_json::Map::new();
     let mut words = serde_json::Map::new();
     for (lang, _) in visual_words::languages() {
@@ -64,13 +73,7 @@ fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
         let used: serde_json::Map<String, Value> = visual_words::phrases(lang)
             .into_iter()
             .flatten()
-            .filter(|(k, _)| {
-                let text = json!(k).to_string();
-                let fault = format!("fault({text}");
-                sources.values().any(|s| {
-                    s.contains(&text) && (faults || s.matches(&text).count() > s.matches(&fault).count())
-                })
-            })
+            .filter(|(k, _)| written.contains(literal(k).as_str()))
             .map(|(k, v)| (k.clone(), json!(v)))
             .collect();
         if !used.is_empty() {
@@ -87,6 +90,50 @@ fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
         pretty(cultures),
         pretty(words)
     )
+}
+
+/// Those of `texts` (string literals, their quotes included) that one of `sources` holds; without
+/// `faults`, more often than as what a `fault(` says. Each source is read once: a literal starts and
+/// ends with a quote, so only the stretches from a quote to one of the next can be one.
+fn written<'a>(
+    sources: &BTreeMap<String, String>,
+    texts: &'a BTreeSet<String>,
+    faults: bool,
+) -> HashSet<&'a str> {
+    let quotes_in = |t: &str| t.matches('"').count();
+    let most = texts.iter().map(|t| quotes_in(t)).max().unwrap_or(0);
+    let mut found = HashSet::new();
+    for s in sources.values() {
+        let quotes: Vec<usize> = s.match_indices('"').map(|(at, _)| at).collect();
+        // of each text: how often it is written, how often after `fault(`, where the last one ends
+        let mut seen: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+        for (n, &from) in quotes.iter().enumerate() {
+            for &to in quotes
+                .iter()
+                .skip(n.saturating_add(1))
+                .take(most.saturating_sub(1))
+            {
+                let Some(text) = s.get(from..=to).and_then(|t| texts.get(t)) else {
+                    continue;
+                };
+                let (times, of_faults, end) = seen.entry(text.as_str()).or_default();
+                if from < *end {
+                    continue;
+                }
+                *times = times.saturating_add(1);
+                if s.get(..from).is_some_and(|before| before.ends_with("fault(")) {
+                    *of_faults = of_faults.saturating_add(1);
+                }
+                *end = to.saturating_add(1);
+            }
+        }
+        found.extend(
+            seen.into_iter()
+                .filter(|(_, (times, of_faults, _))| faults || times > of_faults)
+                .map(|(text, _)| text),
+        );
+    }
+    found
 }
 
 /// The culture of language `lang` as `strings.ts` `Culture`: the display data of the renderer's
@@ -143,15 +190,20 @@ pub(crate) struct Uses {
 /// (`general.formatString`: "Custom visual dynamic format API", on Microsoft Learn;
 /// `runtime/data.ts` `ownFormat`). Keys the visual already sets are kept.
 pub(crate) fn with_capabilities(mut caps: Value, uses: Uses) -> Value {
+    // the Tooltips well belongs to the default tooltip: the host shows it for that choice, and a
+    // page to pick for a report page (Microsoft Learn, "Add tooltips to Power BI custom visuals")
+    let mut tooltips = json!({"supportedTypes": {"default": true, "canvas": true}});
+    let well = |r: &Value| r.get("name").and_then(Value::as_str) == Some("tooltips");
+    let roles = caps.get("dataRoles").and_then(Value::as_array);
+    if roles.is_some_and(|l| l.iter().any(well)) {
+        tooltips["roles"] = json!(["tooltips"]);
+    }
     if let Value::Object(o) = &mut caps {
         let mut add = |k: &str, v: Value| {
             o.entry(k.to_string()).or_insert(v);
         };
         add("privileges", json!([]));
-        add(
-            "tooltips",
-            json!({"supportedTypes": {"default": true, "canvas": true}}),
-        );
+        add("tooltips", tooltips);
         add("supportsLandingPage", json!(true));
         add("supportsEmptyDataView", json!(true));
         add("supportsKeyboardFocus", json!(true));
@@ -541,6 +593,60 @@ pub fn helpers_script() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`written`] finds what looking for each text in each source finds.
+    #[test]
+    fn the_phrases_a_visual_writes_are_found_in_one_reading() {
+        let one_by_one = |sources: &BTreeMap<String, String>, texts: &BTreeSet<String>, faults: bool| {
+            texts
+                .iter()
+                .filter(|t| {
+                    let fault = format!("fault({t}");
+                    sources.values().any(|s| {
+                        s.contains(t.as_str())
+                            && (faults || s.matches(t.as_str()).count() > s.matches(&fault).count())
+                    })
+                })
+                .cloned()
+                .collect::<BTreeSet<String>>()
+        };
+        let of = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(n, s)| ((*n).into(), (*s).into())).collect()
+        };
+        let own = of(&[
+            (
+                "a.ts",
+                r#"t("Total"); fault("Not a number"); x = "a"a"a"; y = "say \"hi\" twice"; "unclosed"#,
+            ),
+            (
+                "b.ts",
+                r#"fault("Not a number"); fault("Said"); say("Said"); 'Lost'; "é…" + "Total";"#,
+            ),
+        ]);
+        let own_texts: BTreeSet<String> = [
+            r#""Total""#,
+            r#""Not a number""#,
+            r#""Said""#,
+            r#""a""#,
+            r#""say \"hi\" twice""#,
+            r#""Lost""#,
+            r#""é…""#,
+            r#""unclosed""#,
+            r#""""#,
+        ]
+        .map(String::from)
+        .into();
+        let phrases = visual_words::phrases("fr").unwrap();
+        let texts: BTreeSet<String> = phrases.keys().map(|k| json!(k).to_string()).collect();
+        for (sources, texts) in [(own, own_texts), (of(FILES), texts)] {
+            for faults in [false, true] {
+                let found = written(&sources, &texts, faults);
+                let found: BTreeSet<String> = found.into_iter().map(String::from).collect();
+                assert_eq!(found, one_by_one(&sources, &texts, faults), "faults: {faults}");
+                assert!(!found.is_empty() && found.len() < texts.len());
+            }
+        }
+    }
 
     /// Every module of the runtime compiles with BIcraft's bundler: `index.ts` exports from
     /// each of them.

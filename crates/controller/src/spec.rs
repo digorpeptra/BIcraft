@@ -7,7 +7,9 @@ use bicraft_auth::acl::{Access, Grant, Subject, Workspaces};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Config, EgressProfile, Reclaim, SizeClass, dns_label, dns_subdomain, quantity_bytes};
+use crate::config::{
+    AccessMode, Config, EgressProfile, Reclaim, SizeClass, dns_label, dns_subdomain, quantity_bytes,
+};
 
 /// Longest workspace name: `bws-<name>-recovery` and the label values stay within 63 characters.
 pub const MAX_NAME: usize = 40;
@@ -20,10 +22,21 @@ pub const MAX_GRANTS: usize = 256;
 pub struct VolumeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
+    /// What the workspace may hold (`--workspace-quota`), at most the volume's size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaim_policy: Option<Reclaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
+}
+
+impl Serialize for AccessMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
 }
 
 impl Serialize for Reclaim {
@@ -147,6 +160,9 @@ pub struct WorkspaceSpec {
     pub egress: Vec<String>,
     #[serde(default)]
     pub suspend: bool,
+    /// Read-only pods beside the workspace's own, for its readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_replicas: Option<u32>,
 }
 
 /// A workspace whose spec passed the checks: everything needed to render its objects.
@@ -158,18 +174,27 @@ pub struct Workspace {
     pub class_name: String,
     pub class: SizeClass,
     pub volume_size: String,
+    /// Bytes the workspace may hold (`None`: what the volume holds).
+    pub quota: Option<u64>,
     pub storage_class: String,
     pub reclaim: Reclaim,
+    pub access_mode: AccessMode,
     /// `None`: never stopped for idleness.
     pub idle_timeout: Option<Duration>,
     pub grants: Vec<Grant>,
     pub egress: Vec<(String, EgressProfile)>,
     pub suspend: bool,
+    pub read_replicas: u32,
 }
 
 /// Names derived from a workspace's name.
 pub fn object_name(ws: &str) -> String {
     format!("bws-{ws}")
+}
+/// The objects of the workspace's read replicas. A prefix of their own: `bws-<ws>-read` is also the
+/// name of a workspace `<ws>-read`'s objects.
+pub fn read_name(ws: &str) -> String {
+    format!("bwr-{ws}")
 }
 pub fn claim_name(ws: &str) -> String {
     format!("bws-{ws}-data")
@@ -220,6 +245,22 @@ pub fn resolve(
             class.max_volume_size
         ));
     }
+    let quota = match &spec.volume.quota {
+        None => None,
+        Some(q) => match quantity_bytes(q) {
+            Some(n) if n > 0 && n <= bytes => Some(n),
+            _ => {
+                return Err(format!(
+                    "volume.quota `{q}` is not a quantity of at most the volume's size ({volume_size})"
+                ));
+            }
+        },
+    };
+    // the admin's holds whatever the workspace asks for
+    let quota = quota
+        .into_iter()
+        .chain(quantity_bytes(&cfg.pod.workspace_quota))
+        .min();
     let storage_class = spec
         .volume
         .storage_class
@@ -234,6 +275,13 @@ pub fn resolve(
         .unwrap_or(cfg.default_idle_timeout_seconds);
     if idle > 30 * 86_400 {
         return Err("idleTimeoutSeconds above 30 days".into());
+    }
+    let read_replicas = spec.read_replicas.unwrap_or(0);
+    if read_replicas > cfg.max_read_replicas {
+        return Err(format!(
+            "readReplicas {read_replicas} is above the {} allowed (maxReadReplicas)",
+            cfg.max_read_replicas
+        ));
     }
     if spec.grants.len().saturating_add(spec.readers.len()) > MAX_GRANTS {
         return Err(format!("more than {MAX_GRANTS} grants"));
@@ -270,12 +318,15 @@ pub fn resolve(
         class_name,
         class,
         volume_size,
+        quota,
         storage_class,
         reclaim,
+        access_mode: spec.volume.access_mode.unwrap_or_default(),
         idle_timeout: (idle > 0).then(|| Duration::from_secs(idle)),
         grants,
         egress,
         suspend: spec.suspend,
+        read_replicas,
     })
 }
 
@@ -361,6 +412,14 @@ mod tests {
                 .contains("above")
         );
         assert!(spec(&|s| s.volume.size = Some("lots".into())).is_err());
+        for q in ["lots", "0", "2Gi"] {
+            assert!(
+                spec(&|s| s.volume.quota = Some(q.into()))
+                    .unwrap_err()
+                    .contains("volume.quota"),
+                "{q}"
+            );
+        }
         assert!(spec(&|s| s.grants = vec!["nobody".into()]).is_err());
         assert!(
             spec(&|s| s.egress = vec!["internet".into()])

@@ -32,7 +32,7 @@
 //! selected.
 
 use bicraft_model::SemanticModel;
-use bicraft_report::{Report, Visual};
+use bicraft_report::{Page, Report, Visual};
 use serde_json::{Map, Value, json};
 
 use super::{Interactions, RANGE_PROPS, RELATIVE_PROPS, SlicerState, put_slicer, stored_state};
@@ -111,6 +111,9 @@ pub(super) fn apply(
     let sections = state.get("sections").and_then(Value::as_object).unwrap_or(&empty);
     let mut hidden: Vec<Value> = Vec::new();
     let mut slicers: Vec<Value> = Vec::new();
+    // the slicers the bookmark holds a selection of, and that selection
+    let mut restored: Vec<(String, String)> = Vec::new();
+    let mut states: Vec<SlicerState> = Vec::new();
     let filters_before = view.filters.clone();
     // the visuals the bookmark puts in spotlight (the page shown first)
     let mut spotlights: Vec<(String, String)> = Vec::new();
@@ -174,15 +177,9 @@ pub(super) fn apply(
                         );
                     }
                     if let Some(st) = containers.get(&v.name).and_then(|c| slicer_state(v, c)) {
-                        let k = (page.name.clone(), v.name.clone());
-                        let before = view.applied.get(&k).cloned();
-                        let was_pending = view.pending.remove(&k).is_some();
-                        if same_selection(v, &st) {
-                            view.applied.remove(&k);
-                        } else {
-                            view.applied.insert(k.clone(), st);
-                        }
-                        if was_pending || view.applied.get(&k) != before.as_ref() {
+                        restored.push((page.name.clone(), v.name.clone()));
+                        states.push(st.clone());
+                        if select(view, page, v, st) {
                             slicers.push(json!({"page": page.name, "visual": v.name}));
                         }
                     }
@@ -203,6 +200,19 @@ pub(super) fn apply(
                 containers,
                 page.visuals.iter().filter(|v| in_targets(&v.name)),
             );
+        }
+    }
+    // the slicers synced with them on the other pages, as a click would
+    for (page_name, visual, i) in crate::bookmarks::synced_elsewhere(r, sections, &restored) {
+        let slicer = r
+            .pages
+            .iter()
+            .find(|p| p.name == page_name)
+            .and_then(|p| Some((p, p.visual(&visual)?)));
+        if let (Some((page, v)), Some(st)) = (slicer, states.get(i))
+            && select(view, page, v, st.clone())
+        {
+            slicers.push(json!({"page": page_name, "visual": visual}));
         }
     }
     if !flag("suppressData")
@@ -231,6 +241,19 @@ pub(super) fn apply(
     out.insert("slicers".into(), Value::Array(slicers));
     out.insert("warnings".into(), json!(warnings));
     Ok(out)
+}
+
+/// Gives slicer `v` the selection `st` a bookmark holds; whether that changed what it shows.
+fn select(view: &mut Interactions, page: &Page, v: &Visual, st: SlicerState) -> bool {
+    let k = (page.name.clone(), v.name.clone());
+    let before = view.applied.get(&k).cloned();
+    let was_pending = view.pending.remove(&k).is_some();
+    if same_selection(v, &st) {
+        view.applied.remove(&k);
+    } else {
+        view.applied.insert(k.clone(), st);
+    }
+    was_pending || view.applied.get(&k) != before.as_ref()
 }
 
 /// The filter override of one container: the stored `filterConfig` with the bookmark's filters

@@ -195,6 +195,106 @@ fn a_visual_too_large_to_record_is_placed_as_an_image() {
 }
 
 #[test]
+fn links_go_where_the_reports_do() {
+    let words = json!({"name": "t", "type": "textbox", "x": 20, "y": 10, "width": 500, "height": 40,
+        "text": {"paragraphs": [{"runs": [{"text": "Read ", "font_size": 18},
+            {"text": "the two pages", "font_size": 18, "url": "https://example.com/a (b)?q=\u{e9}"},
+            {"text": " first", "font_size": 18}]}]}});
+    let table = json!({"name": "tb", "type": "tableEx", "x": 20, "y": 100, "width": 400, "height": 200,
+        "fields": [{"role": "Values", "name": "Site"}],
+        "data": {"status": "ok", "columns": [{"name": "Site", "kind": "column", "data_type": "string"}],
+            "rows": [["here"], ["there"]],
+            "cell_styles": [{"r": 0, "c": 0, "url": "https://example.com/here"},
+                            {"r": 1, "c": 0, "url": "javascript:alert(1)"}]}});
+    let button = |name: &str, x: i32, b: Value| {
+        json!({"name": name, "type": "actionButton", "x": x, "y": 400, "width": 100, "height": 40,
+               "text": {"content": name}, "interaction": {"button": b}})
+    };
+    let s = report(json!([
+        {"name": "p1", "display_name": "First", "width": 1280, "height": 720, "visuals": [words, table,
+            button("next", 20, json!({"kind": "PageNavigation", "page": "p2", "enabled": true})),
+            button("gone", 200, json!({"kind": "PageNavigation", "page": "p3", "enabled": true})),
+            button("site", 400, json!({"kind": "WebUrl", "url": "https://example.com/", "enabled": true}))]},
+        {"name": "p2", "display_name": "Second", "width": 800, "height": 600, "visuals": []},
+        {"name": "p3", "display_name": "Third", "width": 800, "height": 600, "visuals": []}
+    ]));
+    let doc = pdf(&s, &[0, 1]);
+    let info = pdf_read::inspect(&doc.bytes).unwrap();
+    let links = &info.pages[0].links;
+    let to = |url: &str| links.iter().filter(|l| l.url.as_deref() == Some(url)).count();
+    // one link for the words of a run, one for a cell, one for a button
+    assert_eq!(to("https://example.com/a%20(b)?q=%C3%A9"), 1, "{links:?}");
+    assert_eq!(to("https://example.com/here"), 1, "{links:?}");
+    assert_eq!(to("https://example.com/"), 1, "{links:?}");
+    // a page of the document; not one it leaves out, nor an address that is no page of the web
+    assert_eq!(links.iter().filter(|l| l.page == Some(1)).count(), 1);
+    assert_eq!(links.len(), 4, "{links:?}");
+    let words = links.iter().find(|l| l.contents == "the two pages").unwrap();
+    // over its words: under the page's top, after the first word, narrower than the text box
+    let [l, b, r, t] = words.rect;
+    assert!(l > 15.0 + 10.0 && r < 390.0 && r - l > 50.0, "{:?}", words.rect);
+    assert!(t <= 540.0 - 7.0 && b >= 540.0 - 38.0, "{:?}", words.rect);
+    // tagged: the link's words are its own, in the paragraph they are read in
+    let at = info
+        .structure
+        .iter()
+        .position(|n| n.text == "the two pages")
+        .unwrap();
+    assert_eq!(info.structure[at].role, "Link");
+    let para = info.structure[..at]
+        .iter()
+        .rev()
+        .find(|n| n.depth < info.structure[at].depth);
+    let para = para.unwrap();
+    assert!(
+        para.role == "P" && para.text.contains("Read") && para.text.contains("first"),
+        "{para:?}"
+    );
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
+}
+
+#[test]
+fn a_character_no_face_has_is_still_text() {
+    let s = report(
+        json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360,
+        "visuals": [textbox("t", "ok \u{58f2}\u{4e0a} end")]}]),
+    );
+    let doc = pdf(&s, &[0]);
+    let info = pdf_read::inspect(&doc.bytes).unwrap();
+    let text = &info.pages[0].text;
+    assert!(text.contains("ok \u{58f2}\u{4e0a} end"), "{text:?}");
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
+}
+
+#[test]
+fn a_pages_pixels_are_drawn_only_when_something_reads_them() {
+    let s = sample();
+    let fonts = FontBook::bundled_only();
+    let assets = HashMap::<String, Vec<u8>>::new();
+    let blank = |d: &Drawn| d.cv.pm.data().iter().all(|b| *b == 0);
+    // (operations a canvas records at most, high contrast, whether the pixels are read)
+    for (cap, high_contrast, read) in [
+        (canvas::MAX_VECTOR_OPS, false, false),
+        (40, false, true),
+        (canvas::MAX_VECTOR_OPS, true, true),
+    ] {
+        let o = RenderOptions {
+            high_contrast,
+            ..opts()
+        };
+        let _vector = canvas::VectorScope::with_cap(cap);
+        let _contrast = canvas::ContrastScope::new(high_contrast);
+        let (d, body) = record_page(&s, 0, &assets, &fonts, &o).unwrap();
+        assert_eq!(blank(&d), !read, "{cap} {high_contrast}");
+        // and what is recorded is what a painted drawing records, its images included
+        let painted = draw_page(&s, 0, &assets, &fonts, &o).unwrap();
+        assert!(!blank(&painted));
+        let same = format!("{body:?}") == format!("{:?}", painted.cv.take_ops());
+        assert!(same, "{cap} {high_contrast}");
+    }
+}
+
+#[test]
 fn missing_glyphs_and_hostile_pages_do_not_crash() {
     let s = report(
         json!([{"name": "p1", "display_name": "P", "width": 1e9, "height": 400,
@@ -319,7 +419,7 @@ fn the_document_is_tagged_with_a_section_per_page_and_visual() {
     let tree: Vec<(usize, &str, Option<&str>)> = info
         .structure
         .iter()
-        .filter(|n| n.role != "P")
+        .filter(|n| !matches!(n.role.as_str(), "P" | "TR" | "TH" | "TD"))
         .map(|n| (n.depth, n.role.as_str(), n.title.as_deref()))
         .collect();
     assert_eq!(
@@ -327,14 +427,20 @@ fn the_document_is_tagged_with_a_section_per_page_and_visual() {
         [
             (0, "Document", None),
             (1, "Sect", Some("Overview")),
+            (2, "H1", None),
             (2, "Sect", Some("textbox")),
             (2, "Sect", Some("Total by Region")),
+            (3, "H2", None),
             (3, "Figure", None),
+            (3, "Table", None),
             (1, "Sect", Some("Details")),
+            (2, "H1", None),
             (2, "Sect", Some("textbox")),
         ]
     );
-    // the chart (it has alt text) is a figure, its marks and labels inside it
+    // the chart (it has alt text) is a figure, its marks and labels inside it, its title a heading
+    let head = info.structure.iter().find(|n| n.role == "H2").unwrap();
+    assert_eq!(head.text, "Total by Region");
     let fig = info.structure.iter().find(|n| n.role == "Figure").unwrap();
     assert_eq!(fig.alt.as_deref(), Some("Column chart of total sales by region"));
     assert_eq!(fig.page, Some(0));
@@ -347,23 +453,25 @@ fn the_document_is_tagged_with_a_section_per_page_and_visual() {
         .map(|n| n.text.as_str())
         .collect();
     assert_eq!(paras, ["Sales overview Δ 2025", "Details page"]);
-    // without alt text, a chart's labels are paragraphs of their own and its marks a figure
-    // labelled with its title
-    let plain = pdf_read::inspect(&pdf(&sample(), &[0]).bytes).unwrap();
-    assert!(
-        plain
-            .structure
-            .iter()
-            .filter(|n| n.role == "Figure")
-            .all(|n| n.alt.as_deref() == Some("Total by Region") && n.text.is_empty())
-    );
+    // where its values may not be given as data, a chart's labels are paragraphs of their own beside
+    // the figure
+    let kept = RenderOptions {
+        data_tables: false,
+        ..opts()
+    };
+    let none = HashMap::<String, Vec<u8>>::new();
+    let d = render_pdf(&sample(), &[0], &none, &FontBook::bundled_only(), &kept, "T").unwrap();
+    let plain = pdf_read::inspect(&d.bytes).unwrap();
+    assert!(!plain.structure.iter().any(|n| n.role == "Table"));
+    let fig = plain.structure.iter().find(|n| n.role == "Figure").unwrap();
+    assert!(fig.alt.is_some() && fig.text.is_empty());
     let labels: Vec<&str> = plain
         .structure
         .iter()
         .filter(|n| n.role == "P")
         .map(|n| n.text.as_str())
         .collect();
-    for want in ["Total by Region", "North", "South", "East"] {
+    for want in ["North", "South", "East"] {
         assert!(labels.contains(&want), "`{want}` not in {labels:?}");
     }
     // every piece of text is tagged or an artifact, and marked content nests
@@ -393,13 +501,20 @@ fn text_inside_a_transparency_group_is_tagged_through_the_group() {
     let doc = pdf(&s, &[0]);
     let b = String::from_utf8_lossy(&doc.bytes);
     assert!(b.contains("/S /Transparency"));
-    assert!(b.contains("/Stm "), "no marked content reference into a form");
+    let form = b
+        .split("/Subtype /Form")
+        .nth(1)
+        .and_then(|f| f.split("stream").next());
+    assert!(
+        form.is_some_and(|f| f.contains("/StructParents ")),
+        "no key for the form's content"
+    );
     let info = pdf_read::inspect(&doc.bytes).unwrap();
     assert!(info.structure_issues.is_empty(), "{:?}", info.structure_issues);
     assert!(
         info.structure
             .iter()
-            .any(|n| n.role == "P" && n.text.contains("Preview chart")),
+            .any(|n| n.role == "H2" && n.text.contains("Preview chart")),
         "{:?}",
         info.structure
     );
@@ -615,16 +730,153 @@ fn a_matrix_is_tagged_as_a_table_with_spanning_column_headers_and_row_headers_pe
     );
 }
 
+/// The rows of the first `Table` under a visual's section, each cell by what it says or shows.
+fn table_rows(info: &pdf_read::PdfInfo) -> Vec<Vec<&str>> {
+    let mut rows: Vec<Vec<&str>> = Vec::new();
+    for n in info.structure.iter().skip_while(|n| n.role != "Table").skip(1) {
+        match n.role.as_str() {
+            "TR" => rows.push(Vec::new()),
+            "TH" | "TD" => {
+                if let Some(r) = rows.last_mut() {
+                    r.push(n.said.as_deref().unwrap_or(&n.text));
+                }
+            }
+            _ => break,
+        }
+    }
+    rows
+}
+
 #[test]
-fn a_chart_without_alt_text_is_a_figure_labelled_with_its_title_and_keeps_its_text() {
+fn a_chart_without_alt_text_says_what_it_shows_and_gives_its_values_as_a_table() {
     let info = pdf_read::inspect(&pdf(&sample(), &[0]).bytes).unwrap();
     let fig = info.structure.iter().find(|n| n.role == "Figure").unwrap();
-    assert_eq!(fig.alt.as_deref(), Some("Total by Region"));
-    // its labels stay paragraphs a reader reads (only real alt text stands for them)
-    assert!(fig.text.is_empty(), "{:?}", fig.text);
-    assert!(info.structure.iter().any(|n| n.role == "P" && n.text == "North"));
+    let alt = fig.alt.as_deref().unwrap();
+    for want in ["Total by Region", "column chart", "North (120)", "East (45.5)"] {
+        assert!(alt.contains(want), "`{want}` not in {alt:?}");
+    }
+    // its labels are the figure's: the table says them, once
+    assert!(fig.text.contains("North"), "{:?}", fig.text);
+    assert_eq!(
+        table_rows(&info),
+        [
+            ["Region", "Total"],
+            ["North", "120"],
+            ["South", "80"],
+            ["East", "45.5"]
+        ]
+    );
+    // nothing of the table is drawn, so a copy of the page has its texts once
+    assert_eq!(info.pages[0].text.matches("North").count(), 1);
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
     // a text box is no figure
     assert_eq!(info.structure.iter().filter(|n| n.role == "Figure").count(), 1);
+}
+
+#[test]
+fn a_charts_words_are_in_the_documents_language_or_say_theirs() {
+    let told = |culture: &str| {
+        let mut s = sample();
+        s["model"]["culture"] = json!(culture);
+        let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+        let fig = info.structure.into_iter().find(|n| n.role == "Figure").unwrap();
+        (fig.alt.unwrap(), fig.lang)
+    };
+    let (fr, lang) = told("fr-FR");
+    assert!(
+        fr.contains("maximum North (120)") && fr.contains("(45,5)"),
+        "{fr}"
+    );
+    assert_eq!(lang, None);
+    let (ja, lang) = told("ja-JP");
+    assert!(ja.contains("集合縦棒グラフ。") && lang.is_none(), "{ja}");
+    // no words in Arabic: English ones, said to be
+    let (ar, lang) = told("ar-SA");
+    assert!(ar.contains("highest"), "{ar}");
+    assert_eq!(lang.as_deref(), Some("en"));
+}
+
+#[test]
+fn a_long_result_says_which_of_its_rows_are_given() {
+    let mut s = sample();
+    let rows: Vec<Value> = (0..150).map(|i| json!([format!("R{i}"), i])).collect();
+    let v = &mut s["report"]["pages"][0]["visuals"][1];
+    v["data"]["rows"] = json!(rows);
+    v["data"]["total_rows"] = json!(2150);
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    let t = info.structure.iter().find(|n| n.role == "Table").unwrap();
+    let summary = t.summary.as_deref().unwrap();
+    assert!(
+        summary.contains("Total by Region") && summary.contains("of 2,150"),
+        "{summary}"
+    );
+    assert!(table_rows(&info).len() <= 101);
+    // a table visual: the rows it shows, of all it has
+    let mut t = table("t", 20, 20);
+    t["data"]["rows"] = json!(rows);
+    let s = report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [t]}]));
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    let t = info.structure.iter().find(|n| n.role == "Table").unwrap();
+    let summary = t.summary.as_deref().unwrap();
+    assert!(
+        summary.starts_with("Rows 1 to ") && summary.ends_with(" of 150"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_result_of_unknown_length_is_not_counted() {
+    let mut s = sample();
+    let d = &mut s["report"]["pages"][0]["visuals"][1]["data"];
+    d["total_rows"] = Value::Null;
+    d["total_rows_over"] = json!(1000);
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    let t = info.structure.iter().find(|n| n.role == "Table").unwrap();
+    let summary = t.summary.as_deref().unwrap();
+    assert!(summary.contains("Rows 1 to 3 of more than 1,000"), "{summary}");
+}
+
+#[test]
+fn a_slicer_says_what_is_selected() {
+    let mut v = json!({"name": "s", "type": "slicer", "x": 10, "y": 10, "width": 200, "height": 200,
+        "fields": [{"role": "Values", "kind": "column", "table": "Sales", "name": "Region"}],
+        "data": {"status": "ok", "rows": [["North"], ["South"], ["East"]],
+                 "columns": [{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]}});
+    let said = |v: &Value| -> Vec<String> {
+        let s =
+            report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [v]}]));
+        let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+        let p = info.structure.into_iter().filter(|n| n.role == "P");
+        p.filter_map(|n| n.said).collect()
+    };
+    assert!(said(&v).is_empty(), "{:?}", said(&v));
+    v["slicer"] = json!({"mode": "list", "selected": ["South", "East"]});
+    assert_eq!(said(&v), ["Selected: South, East"]);
+}
+
+#[test]
+fn a_table_with_alt_text_is_still_a_table_after_it() {
+    let mut t = table("t", 20, 20);
+    t["alt_text"] = json!("Sales of each region");
+    let s = report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [t]}]));
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    let at = |p: &dyn Fn(&pdf_read::StructNode) -> bool| info.structure.iter().position(p);
+    let alt = at(&|n| n.said.as_deref() == Some("Sales of each region")).unwrap();
+    assert!(alt < at(&|n| n.role == "Table").unwrap());
+    assert_eq!(table_rows(&info)[1], ["North", "120"]);
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
+}
+
+#[test]
+fn a_text_cut_to_fit_and_one_from_right_to_left_are_said_whole() {
+    let long = "A region whose name is far too long for the column that shows it in this small table";
+    let mut t = table("t", 20, 20);
+    t["width"] = json!(160);
+    t["data"]["rows"] = json!([[long, 120.0], ["المنطقة (1)", 80.0]]);
+    let s = report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [t]}]));
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    let rows = table_rows(&info);
+    assert_eq!((rows[1][0], rows[2][0]), (long, "المنطقة (1)"));
 }
 
 #[test]

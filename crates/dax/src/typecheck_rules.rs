@@ -144,7 +144,7 @@ fn looks_like_order(a: &Option<Expr>) -> bool {
         Some(Expr::Name {
             name, quoted: false, ..
         }) => ["ASC", "DESC"].iter().any(|k| k.eq_ignore_ascii_case(name)),
-        Some(Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. }) => true,
+        Some(Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }) => true,
         Some(Expr::Unary { operand, .. }) => matches!(**operand, Expr::Number { .. }),
         Some(_) => false,
     }
@@ -533,7 +533,7 @@ impl<'m> Checker<'_, 'm> {
                     Expr::Name {
                         name, quoted: false, ..
                     } => ["ASC", "DESC"].iter().any(|k| k.eq_ignore_ascii_case(name)),
-                    Expr::Number { .. } | Expr::Bool { .. } => previous_was_expression,
+                    Expr::Number { .. } | Expr::Date { .. } | Expr::Bool { .. } => previous_was_expression,
                     // Text after an expression stands in the order's place, which the engine
                     // refuses (M11.40 signature probes).
                     Expr::Str { span, .. } if previous_was_expression => {

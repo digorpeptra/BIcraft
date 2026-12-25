@@ -78,7 +78,7 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
     const ink = inkOf(p);
     if (ink && ink.kind === "hollow" && p.t !== "circle") {
         as = "hollow";
-    } else if (ink && ink.kind !== "hollow" && (p.t !== "circle" || p.opacity !== 0)) {
+    } else if (ink && ink.kind !== "hollow" && (p.t !== "circle" || p.opacity !== 0 || p.stroke)) {
         return inkPrim(q, ink, c);
     }
     if (p.role === "plot") {
@@ -101,7 +101,10 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
         case "rect":
         case "circle":
             if (p.t === "circle" && p.opacity === 0) {
-                // a line's point that only takes the pointer stays unseen
+                // a line's point that only takes the pointer stays unseen, one drawn as a ring is seen
+                if (p.stroke) {
+                    q.stroke = c.foreground;
+                }
                 break;
             }
             q.fill = c.foreground;

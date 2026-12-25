@@ -18,10 +18,12 @@ use serde_json::{Map, Value, json};
 
 use crate::canvas::Canvas;
 use crate::charts::Bx;
+use crate::cuts::{self, Cuts};
 use crate::data::{Ctx, Dataset, arr, get, sk};
 use crate::inks::Ink;
 use crate::legends::{Place, SWATCH};
 use crate::look::{Look, clip_to, width_units};
+use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, fmt_auto, r2, text_opts};
 
 pub mod calendar;
@@ -130,6 +132,11 @@ pub struct Out {
     pub scroll: Vec<table::Scroll>,
     /// The legend whose entries overflow its row.
     pub legend: Option<crate::legends::LegendView>,
+    /// The primitives from the first number on, and the plot area, stand the second number of
+    /// pixels further right (a legend at the left).
+    pub(crate) moved: Option<(usize, f64)>,
+    /// What the layout leaves out past its limits.
+    pub cuts: Cuts,
 }
 
 impl Out {
@@ -154,6 +161,13 @@ impl Out {
 
     pub(crate) fn hit(&mut self, row: i64, extra: Value) {
         self.hit_at(row, self.prims.len(), extra);
+    }
+
+    /// What is drawn from now on stands beside a column `wide` pixels wide at `place`.
+    pub(crate) fn beside(&mut self, place: &str, wide: f64) {
+        if place == "Left" {
+            self.moved = Some((self.prims.len(), wide));
+        }
     }
 
     /// A hit on the primitive `prim` (one already drawn).
@@ -188,9 +202,37 @@ pub(crate) fn fill_at(input: &Value, key: &str, row: i64) -> Option<String> {
 /// `turn`).
 pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     let mut out = laid_out(kind, input, w, h);
-    let direction = options_of(input).get("styleDirection").and_then(Value::as_str);
-    let locale = input.get("locale").and_then(Value::as_str).unwrap_or("");
-    if crate::direction::turned(direction, locale) {
+    // what it leaves out is said on a line under it: laid out again a line lower
+    let room = out.cuts.room(h);
+    let mut said = room < h;
+    if said {
+        let lower = laid_out(kind, input, w, room);
+        said = !lower.prims.is_empty() || out.prims.is_empty();
+        if said {
+            out = lower;
+        }
+    }
+    if let Some((from, by)) = out.moved.take() {
+        for p in out.prims.iter_mut().skip(from) {
+            p.shift_x(by);
+        }
+        if let Some((x, ..)) = &mut out.plot {
+            *x += by;
+        }
+    }
+    let (k, lang) = (look_of(input), lang_of(input));
+    if out.cuts.empty() {
+        out.prims.clear();
+        out.hits.clear();
+        out.scroll.clear();
+    } else if said {
+        out.cuts.say(&mut out.prims, &k, lang, w, h);
+    }
+    // (a slicer without an item is a slicer)
+    if kind != "slicer" && KINDS.contains(&kind) {
+        out.cuts.say_empty(&mut out.prims, &k, lang, w, h);
+    }
+    if turned_input(input) {
         crate::direction::mirror(&mut out.prims, w, &out.kept);
         if let Some((x, _, wide, _)) = &mut out.plot {
             *x = w - *x - *wide;
@@ -205,7 +247,31 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
+/// Whether the input's visual is read from right to left (the Style card's `direction` and the
+/// host's `locale`; kit.ts `turnedInput`).
+fn turned_input(input: &Value) -> bool {
+    let direction = options_of(input).get("styleDirection").and_then(Value::as_str);
+    let locale = input.get("locale").and_then(Value::as_str).unwrap_or("");
+    crate::direction::turned(direction, locale)
+}
+
 fn laid_out(kind: &str, input: &Value, w: f64, h: f64) -> Out {
+    let mut out = layout_of(kind, input, w, h);
+    let most = if kind == "scatter" {
+        scatter::MAX_POINTS
+    } else {
+        cuts::MAX_ROWS
+    };
+    match cuts::unread(input, most) {
+        // Scatter+ names its points in its own note
+        Some((_, Some(_))) if kind == "scatter" => {}
+        Some((read, all)) => out.cuts.rows(read, all),
+        None => {}
+    }
+    out
+}
+
+fn layout_of(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     match kind {
         "org" => org::layout(input, w, h),
         "venn" => venn::layout(input, w, h),
@@ -258,6 +324,31 @@ pub(crate) fn fit(s: &str, size: f64, width: f64) -> String {
     clip_to(s, n.min(1e6) as usize)
 }
 
+/// Each text's place among `most`, in the order seen: when there are more, those past the first
+/// `most - 1` share the last place, Other; how many they are (0: every text has its own) (kit.ts
+/// `placesOf`).
+pub(crate) fn places_of(texts: impl Iterator<Item = String>, most: usize) -> (HashMap<String, usize>, usize) {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for t in texts {
+        let n = at.len();
+        at.entry(t).or_insert(n);
+    }
+    if at.len() <= most {
+        return (at, 0);
+    }
+    let last = most.saturating_sub(1);
+    let more = at.len() - last;
+    for i in at.values_mut() {
+        *i = (*i).min(last);
+    }
+    (at, more)
+}
+
+/// The colour of what is grouped as Other: a grey of the look (kit.ts `otherInk`).
+pub(crate) fn other_ink(k: &Look) -> String {
+    crate::look::mix(k.text, &k.surface, 0.5)
+}
+
 /// A cell as text: numbers as BIcraft writes them, booleans as true / false, else "".
 pub(crate) fn cell_text(v: Option<&Value>) -> String {
     match v {
@@ -269,6 +360,16 @@ pub(crate) fn cell_text(v: Option<&Value>) -> String {
             .unwrap_or_default(),
         Some(Value::Bool(b)) => b.to_string(),
         _ => String::new(),
+    }
+}
+
+/// Whether the input names the field of cell `k` (its `names`, or `categoryName` for the first
+/// cell when the names are those of a role of several fields).
+fn named(input: &Value, k: usize) -> bool {
+    let some = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    match input.get("categoryName") {
+        Some(first) => k == 0 && some(Some(first)),
+        None => some(input.get("names").and_then(|l| l.get(k))),
     }
 }
 
@@ -291,6 +392,10 @@ pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
         return l;
     }
     match v {
+        // a blank of a field that is there (an unbound role has no name)
+        None | Some(Value::Null) if named(input, k) => {
+            crate::visual_words::word(lang_of(input), "(Blank)").to_string()
+        }
         Some(Value::Number(_)) => crate::spec::local_num(&cell_text(v), lang_of(input)),
         _ => cell_text(v),
     }
@@ -615,14 +720,16 @@ pub(crate) fn legend_extra(k: &Look, t: &TextOpts) -> f64 {
     (t.set.size - k.name).max(0.0)
 }
 
-/// A legend row at `y` (swatch 10×10 and name in the legend's text `t`) from `x0`, from the entry
-/// the reader scrolled to (the input's `legendFirst`) with how many are out of view when they do
-/// not all fit; `ink` tells item `i` from the others in high contrast.
+/// A legend row at `y` (swatch 10×10 and name in the legend's text `t`) from `x0`, after the
+/// legend's `title` (""), from the entry the reader scrolled to (the input's `legendFirst`) with
+/// how many are out of view when they do not all fit; `ink` tells item `i` from the others in high
+/// contrast.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
     out: &mut Out,
     input: &Value,
     k: &Look,
+    title: &str,
     names: &[String],
     colors: &[String],
     x0: f64,
@@ -635,7 +742,7 @@ pub(crate) fn legend(
     let extra = legend_extra(k, t);
     let cy = y + 5.0 + extra / 2.0;
     let at = Place {
-        x0,
+        x0: title_before(&mut out.prims, k, title, x0, cy, right, t),
         right,
         top: y - 4.0,
         height: 20.0 + extra,
@@ -655,6 +762,85 @@ pub(crate) fn legend(
         out.prims.push(dressed(text(x, cy, s, size, k.label, "start"), t));
     }
     out.legend = row.view;
+}
+
+/// A legend's title before its items, its middle at `cy`, when it fits; where the items start.
+pub(crate) fn title_before(
+    out: &mut Vec<Prim>,
+    k: &Look,
+    title: &str,
+    x0: f64,
+    cy: f64,
+    right: f64,
+    t: &TextOpts,
+) -> f64 {
+    let size = t.set.size;
+    let s = fit(title, size, 140.0);
+    let wd = est(&s, size);
+    if s.is_empty() || x0 + wd > right {
+        return x0;
+    }
+    let p = crate::look::text_w(x0, cy, s, size, k.label, "start", 0.0, 600);
+    out.push(dressed(p, t));
+    x0 + wd + 14.0
+}
+
+/// The legend's place in the input's options (`legendPosition`, else `def`), before the layout is
+/// turned.
+pub(crate) fn legend_place(input: &Value, def: &'static str) -> &'static str {
+    let place = opt_enum(options_of(input), "legendPosition", side_legend::PLACES, def);
+    side_legend::placed(place, turned_input(input))
+}
+
+/// The legend's title: the text set (`legendTitle`), else field `field`'s name; "" while its
+/// switch (`legendTitleShow`) is off.
+pub(crate) fn legend_title(input: &Value, field: usize) -> String {
+    let o = options_of(input);
+    if !opt_bool(o, "legendTitleShow", false) {
+        return String::new();
+    }
+    let own = opt_text(o, "legendTitle", 200);
+    match own.trim() {
+        "" => names_of(input, &[field]),
+        s => s.to_string(),
+    }
+}
+
+/// Draws the legend at the left or right (`place`) of a visual `w` by `h` and moves over what is
+/// drawn after it; the width it takes (0: at the top or bottom, or no room).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn legend_aside(
+    out: &mut Out,
+    k: &Look,
+    place: &'static str,
+    title: &str,
+    names: &[String],
+    colors: &[String],
+    (w, h): (f64, f64),
+    t: &TextOpts,
+    ink: &dyn Fn(usize) -> Ink,
+) -> f64 {
+    if !side_legend::aside(place) {
+        return 0.0;
+    }
+    let wide = side_legend::width(title, names.iter().map(String::as_str), t.set.size, w);
+    if wide > 0.0 {
+        let side = side_legend::Side {
+            place,
+            wide,
+            title,
+            ink: k.label,
+        };
+        let items = names
+            .iter()
+            .map(String::as_str)
+            .zip(colors.iter().map(String::as_str));
+        side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), &|p, i| {
+            p.inked(ink(i))
+        });
+        out.beside(place, wide);
+    }
+    wide
 }
 
 /// One of `items` (`def` when the option is missing or not one of them).
@@ -927,6 +1113,9 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
             )
         })
         .collect();
+    if let Some(u) = cuts::unread_value(ds) {
+        input["unread"] = u;
+    }
     if !ds.empty && own.iter().any(Option::is_some) {
         input["own"] = json!(own);
     }
@@ -992,8 +1181,15 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
 }
 
 /// The body of a visual of the pack: its layout over its data, drawn as its TypeScript draws
-/// it in Power BI (unselected, every node as its saved collapse state says).
-pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) -> Result<(), String> {
+/// it in Power BI (unselected, every node as its saved collapse state says); what it leaves out
+/// past its limits, in English.
+pub(crate) fn body(
+    cv: &mut Canvas,
+    v: &Value,
+    ds: &Dataset,
+    b: Bx,
+    ctx: &Ctx<'_>,
+) -> Result<Option<String>, String> {
     let kind = sk(get(v, "chart_pack"), "kind");
     if !KINDS.contains(&kind) {
         return Err(format!("unknown chart pack kind `{}`", clip(kind, 40)));
@@ -1016,7 +1212,7 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
         pivot.draw(cv, &input, &out, v, ds, ctx);
         table::scroll_regions(cv, ctx, &out, 0);
-        return Ok(());
+        return Ok(out.cuts.note());
     }
     if kind == "slicer" {
         // its items are choices, not data points: a click filters the page
@@ -1024,7 +1220,7 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         crate::own_hits::draw(cv, &out.prims, &[], v, ds, &[], ctx);
         slicer::hits(cv, &input, &out, ds, ctx);
         table::scroll_regions(cv, ctx, &out, 0);
-        return Ok(());
+        return Ok(out.cuts.note());
     }
     if kind == "org" {
         // where the reader moved a tree larger than the visual; nowhere yet: its own start
@@ -1069,7 +1265,7 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     }
     crate::legends::regions(cv, out.legend.as_ref(), ctx);
     table::scroll_regions(cv, ctx, &out, 0);
-    Ok(())
+    Ok(out.cuts.note())
 }
 
 /// Most pixels decoded for the pictures of one organization chart; the nodes past it keep their
@@ -1080,7 +1276,7 @@ const MAX_PICTURE_PIXELS: u64 = 64_000_000;
 /// does: those inside their `data:` URL only ([`org::is_picture`]), so nothing is ever fetched. A
 /// broken one leaves the avatar's letter.
 fn pictures(cv: &mut Canvas, input: &Value, out: &Out) {
-    let rows = rows_of(input, org::MAX_NODES);
+    let rows = rows_of(input, cuts::MAX_ROWS);
     // a small picture's worth of pixels a device pixel: sharp when a PDF or an SVG is zoomed in
     let density = cv.scale.clamp(0.1, 16.0) * if cv.recording() { 4.0 } else { 1.0 };
     let mut left = MAX_PICTURE_PIXELS;
@@ -1188,6 +1384,11 @@ fn targets(
             }
         }
     }
+    let paths = if kind == "sankey" {
+        sankey::Paths::of(&rows)
+    } else {
+        sankey::Paths::default()
+    };
     let mut list = Vec::new();
     for h in &out.hits {
         let Some(prim) = h
@@ -1271,6 +1472,17 @@ fn targets(
                 let mut tip = at(col("category"));
                 tip.extend(at(col("series")));
                 tip.extend(at(col("value")));
+                if h.get("other").is_some() {
+                    // several rows' values, under a category or a series named Other
+                    tip.push((field(0, "Category"), s(h, "categoryLabel")));
+                    if col("series").is_some() {
+                        tip.push((field(1, "Series"), s(h, "seriesLabel")));
+                    }
+                    tip.push((
+                        field(2, "Value"),
+                        num_text(ds, col("value"), num(h, "value"), ctx),
+                    ));
+                }
                 let share = num(h, "share");
                 if share.is_finite() {
                     let pct = crate::fmt::ColFmt {
@@ -1324,6 +1536,15 @@ fn targets(
                     let name = row.map(|r| text_at(r, 1)).unwrap_or_default();
                     let sel = (0..rows.len()).filter(|r| text_at(*r, 1) == name).collect();
                     (sel, at(col("series")))
+                } else if h.get("other").is_some() {
+                    // several series' values: no row of its own
+                    let mut tip = at(col("axis"));
+                    tip.push((field(1, "Series"), word(ctx, "Other")));
+                    tip.push((
+                        field(2, "Value"),
+                        num_text(ds, col("value"), num(h, "value"), ctx),
+                    ));
+                    (Vec::new(), tip)
                 } else {
                     let mut tip = at(col("axis"));
                     for role in ["series", "value", "value2"] {
@@ -1339,9 +1560,7 @@ fn targets(
                 if h.get("link").is_some() {
                     let (src, dst) = (s(h, "source"), s(h, "target"));
                     // the rows whose path runs through the link (G113: through their steps)
-                    let sel = (0..rows.len())
-                        .filter(|r| rows.get(*r).is_some_and(|x| sankey::path_links(x, &src, &dst)))
-                        .collect();
+                    let sel = paths.links.get(&(src, dst)).cloned().unwrap_or_default();
                     let tip = vec![
                         (field(0, "Source"), s(h, "sourceLabel")),
                         (field(1, "Destination"), s(h, "targetLabel")),
@@ -1350,12 +1569,7 @@ fn targets(
                     (sel, tip)
                 } else {
                     let name = s(h, "name");
-                    let sel = (0..rows.len())
-                        .filter(|r| {
-                            rows.get(*r)
-                                .is_some_and(|x| sankey::path_of(x).iter().any(|(_, t)| *t == name))
-                        })
-                        .collect();
+                    let sel = paths.nodes.get(&name).cloned().unwrap_or_default();
                     let mut tip = vec![(word(ctx, "Node"), s(h, "label"))];
                     for (k, en) in [("inflow", "Incoming"), ("outflow", "Outgoing")] {
                         let x = num(h, k);

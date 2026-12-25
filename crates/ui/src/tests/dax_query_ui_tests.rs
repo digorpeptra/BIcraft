@@ -132,6 +132,23 @@ fn the_view_opens_with_a_first_tab_and_keeps_it() {
     assert_eq!(names(&h), ["Query 1"], "the same tab, kept");
 }
 
+/// The whole box takes the cursor, not only its lines.
+#[test]
+fn a_click_under_the_last_line_is_in_the_editor() {
+    let mut h = view("en-US");
+    let id = h.get_by_label("Query detail").rect();
+    let at = egui::pos2(id.center().x + 200.0, id.top() - 30.0);
+    h.hover_at(at);
+    h.step();
+    h.drag_at(at);
+    h.step();
+    h.drop_at(at);
+    steps(&mut h, 2);
+    h.event(egui::Event::Text("EVALUATE Sales".into()));
+    steps(&mut h, 2);
+    assert_eq!(text(&h), "EVALUATE Sales");
+}
+
 #[test]
 fn ctrl_enter_runs_the_query_and_the_grid_shows_its_rows_and_count() {
     let mut h = view("en-US");

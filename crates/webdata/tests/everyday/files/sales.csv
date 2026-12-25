@@ -1,0 +1,42 @@
+﻿Id,Date,Region,Product,Qty,Price,Note
+1,2024-01-12,West,Shelf,6,11.32,note 1
+2,2024-01-21,East,Desk,2,12.69,note 2
+3,2024-01-27,South,Stool,7,14.06,"said ""yes"", then left"
+4,2024-02-05,North,Chair,3,15.43,note 4
+5,2024-02-14,North,Lamp,8,16.8,note 5
+6,2024-02-20,West,Shelf,4,18.17,note 6
+7,2024-02-29,East,Chair,9,10.54,note 7
+8,2024-03-09,South,Lamp,5,11.91,note 8
+9,2024-03-15,North,Shelf,1,13.28,note 9
+10,2024-03-24,North,Desk,6,14.65,note 10
+11,2024-04-02,West,Stool,2,16.02,"two
+lines"
+12,2024-04-08,East,Chair,7,17.39,note 12
+13,2024-04-17,South,Lamp,,18.76,note 13
+14,2024-04-26,North,Stool,8,11.13,note 14
+15,2024-05-02,North,Chair,4,12.5,note 15
+16,2024-05-11,West,Lamp,9,13.87,note 16
+17,2024-05-20,East,Shelf,5,15.24,
+18,2024-05-26,South,Desk,1,16.61,note 18
+19,2024-06-04,North,Stool,6,17.98,note 19
+20,2024-06-13,North,Chair,2,10.35,note 20
+21,2024-06-19,West,Desk,7,11.72,note 21
+22,2024-06-28,East,Stool,3,13.09,note 22
+23,2024-07-07,South,Chair,8,14.46,note 23
+24,2024-07-13,North,Lamp,4,15.83,note 24
+25,2024-07-22,North,Shelf,9,17.2,note 25
+26,2024-07-31,West,Desk,,18.57,déjà vu
+27,2024-08-06,East,Stool,1,10.94,note 27
+28,2024-08-15,South,Shelf,6,12.31,note 28
+29,2024-08-24,North,Desk,2,13.68,note 29
+30,2024-08-30,North,Stool,7,15.05,note 30
+31,2024-09-08,West,Chair,3,16.42,note 31
+32,2024-09-17,East,Lamp,8,17.79,note 32
+33,2024-09-23,South,Shelf,4,10.16,note 33
+34,2024-10-02,North,Desk,9,11.53,note 34
+35,2024-10-11,North,Lamp,5,12.9,note 35
+36,2024-10-17,West,Shelf,1,14.27,note 36
+37,2024-10-26,East,Desk,6,15.64,note 37
+38,2024-11-04,South,Stool,2,17.01,note 38
+39,2024-11-10,North,Chair,,18.38,note 39
+40,2024-11-19,North,Lamp,3,10.75,note 40

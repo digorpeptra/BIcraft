@@ -2,24 +2,28 @@
 //! a headless browser loads the browser app from `bicraft-cli view --control` and from
 //! `bicraft-cli serve --viewer-control`, and `bicraft-cli ui` drives the page through the server's relay:
 //! open a file, run a command, switch the page and the ribbon tab, the palette and a form, and a
-//! screenshot of the canvas as the GPU drew it. A last test frames a report in a page of another
+//! screenshot of the canvas as the GPU drew it. Others press keys in the page, and one frames a report in a page of another
 //! origin (docs/embedding.md) and renews its token there.
 //!
 //! Ignored by default: it needs a `bicraft-cli` built with the browser app embedded
-//! (`cargo xtask webui`, then `BICRAFT_WEBUI_DIR` at build time) and Firefox or a Chromium
-//! browser; no display, no GPU and no driver (docs/ci.md, "The browser tests"). Run it with
+//! (`cargo xtask webui`, then `BICRAFT_WEBUI_DIR` at build time) and a browser: Chromium, Firefox or
+//! WebKit, each test once in each (docs/ci.md, "The browser tests"). No GPU, and no display but for
+//! WebKit. Run it with
 //!
 //! ```text
+//! set BICRAFT_CHROMIUM=/usr/bin/google-chrome
 //! set BICRAFT_FIREFOX=C:\Program Files\Mozilla Firefox\firefox.exe   # or /usr/bin/firefox
-//! set BICRAFT_CHROMIUM=/usr/bin/google-chrome                         # in place of Firefox
+//! set BICRAFT_GECKODRIVER=/usr/bin/geckodriver                        # for the keys and the frames in Firefox
+//! set BICRAFT_WEBKIT_DRIVER=/usr/bin/WebKitWebDriver                  # or /usr/bin/safaridriver
 //! set BICRAFT_BROWSER_SHOTS=<DIR>                                     # optional: keeps the PNGs
 //! cargo test -p bicraft-cli --test browser_control -- --ignored --test-threads 1
 //! ```
 //!
-//! Each test prints a note and passes when the browser or the embedded app is missing, unless
-//! `BICRAFT_BROWSER_REQUIRED` is set (CI: a missing part then fails the test). The browser runs
-//! headless with a throwaway profile; nothing drives it but the page itself: every action is a
-//! control request, never synthetic input.
+//! `chromium::`, `firefox::` or `webkit::` after `--ignored` runs one browser's. Each test prints a
+//! note and passes when its browser or the embedded app is missing, unless `BICRAFT_BROWSER_REQUIRED`
+//! is set (CI): to the browsers that must be there (`chromium,firefox`), or to `1` for all three. The
+//! browser runs with a throwaway profile. The control channel's tests act through control requests
+//! alone; the others press keys through the browser's own protocol ([`Page`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -34,12 +38,120 @@ use serde_json::{Value, json};
 mod tempdir;
 use tempdir::TempDir;
 
-mod devtools;
-use devtools::{CTRL, Page, SHIFT};
 #[path = "browser_control/cdp.rs"]
 mod cdp;
+#[path = "browser_control/day.rs"]
+mod day;
+#[path = "browser_control/editors.rs"]
+mod editors;
 #[path = "browser_control/embedding.rs"]
 mod embedding;
+#[path = "browser_control/webdriver.rs"]
+mod webdriver;
+
+/// Each test once in each browser.
+macro_rules! in_each_browser {
+    ($($browser:ident $which:ident),*; $tests:tt) => {
+        $(in_each_browser!(@one $browser $which $tests);)*
+    };
+    (@one $browser:ident $which:ident {$($test:ident),* ; $($embedded:ident),* $(,)?}) => {
+        mod $browser {
+            $(#[test]
+            #[ignore = "needs this browser and the embedded browser app (module docs)"]
+            fn $test() {
+                super::$test(super::Which::$which);
+            })*
+            $(#[test]
+            #[ignore = "needs this browser and the embedded browser app (module docs)"]
+            fn $embedded() {
+                super::embedding::$embedded(super::Which::$which);
+            })*
+        }
+    };
+}
+
+in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
+    bicraft_view_in_a_browser,
+    bicraft_serve_in_a_browser,
+    a_report_framed_by_another_site_in_a_browser,
+    shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser,
+    the_page_says_what_the_focus_reached_in_a_browser,
+    the_panes_are_elements_of_the_page_in_a_browser,
+    the_app_has_its_keys_before_the_browser,
+    text_goes_through_the_clipboard_both_ways,
+    two_editors_for_a_day,
+    a_page_open_for_days;
+    the_guides_page_embeds_a_report,
+    a_site_that_is_not_allowed_shows_nothing,
+    two_replicas_show_each_reader_its_rows,
+    a_frame_exports_what_its_token_allows,
+    a_frame_waits_for_room_on_the_server,
+    a_frame_is_worked_by_keyboard_alone,
+    a_frame_wakes_a_workspace_that_sleeps,
+});
+
+const CTRL: u8 = 2;
+const SHIFT: u8 = 8;
+const ALT: u8 = 1;
+
+/// A page as the browser's own protocol shows and works it: DevTools for Chromium
+/// ([`cdp::Tab`]), WebDriver for the others ([`webdriver::Session`]). The browser ends with it.
+trait Page {
+    /// The value of an expression in the page.
+    fn eval(&mut self, script: &str) -> Value;
+
+    /// The value of an expression in the page's frame; null while there is none or it loads.
+    fn in_frame(&mut self, script: &str) -> Value;
+
+    /// Presses a key where the keyboard's focus is, as the browser takes it from a keyboard. `code`:
+    /// its `keyCode`; `modifiers`: [`ALT`], [`CTRL`], [`SHIFT`].
+    fn press(&mut self, key: &str, code: u32, modifiers: u8);
+
+    /// What the frame gives a screen reader, as `role "name"` lines.
+    fn accessibility(&mut self) -> Vec<String>;
+
+    /// A PNG of the page, for a person to look at.
+    fn picture(&mut self, to: &Path);
+
+    /// Closes the tabs the browser opened beside the page's, as a person does to come back to it.
+    fn close_others(&mut self) {}
+
+    /// Lets the page run for `time`.
+    fn listen(&mut self, time: Duration);
+
+    /// What the browser said of the page's requests and errors, where its protocol tells.
+    fn log(&self) -> Option<&[String]> {
+        None
+    }
+
+    /// Waits until `script`, in the frame, gives something true; its value.
+    fn wait_in_frame(&mut self, what: &str, script: &str, time: Duration) -> Value {
+        let start = Instant::now();
+        loop {
+            let v = self.in_frame(script);
+            if !matches!(v, Value::Null | Value::Bool(false)) {
+                return v;
+            }
+            if start.elapsed() > time {
+                let words = self.in_frame("document.body.textContent");
+                panic!("{what}: not within {time:?}; the frame says {words}");
+            }
+            self.listen(Duration::from_millis(200));
+        }
+    }
+
+    /// Waits until `script` is true in the page.
+    fn until(&mut self, script: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.eval(script) != true {
+            if Instant::now() >= deadline {
+                let words = self.eval("document.getElementById('bicraft_words')?.innerText");
+                panic!("never true: {script}\nthe page's words: {words}");
+            }
+            self.listen(Duration::from_millis(50));
+        }
+    }
+}
 
 /// Kills the child when the test ends, even on failure.
 struct Kill(Child);
@@ -56,25 +168,90 @@ fn fixture() -> PathBuf {
         .join("../../crates/engine/tests/fixtures/layout-oracle/visuals/legacy")
 }
 
-/// The browser the tests run.
-enum Browser {
-    Firefox(PathBuf),
-    Chromium(PathBuf),
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    Chromium,
+    Firefox,
+    WebKit,
 }
 
-/// `BICRAFT_FIREFOX`, else `BICRAFT_CHROMIUM`; `None` (with a note) without either.
-fn installed() -> Option<Browser> {
+/// A browser the tests run.
+enum Browser {
+    Chromium(PathBuf),
+    /// Firefox alone, which shows a page and takes no key.
+    Firefox(PathBuf),
+    /// A browser and its WebDriver.
+    Driven(webdriver::Kind, PathBuf),
+}
+
+impl Browser {
+    /// The browser on `url`, its page driven. What the browser keeps goes in `profile`, what the
+    /// page saves in its folder `downloads`.
+    fn open(&self, profile: &Path, url: &str) -> Box<dyn Page> {
+        std::fs::create_dir_all(profile.join("downloads")).unwrap();
+        match self {
+            Browser::Chromium(exe) => {
+                let more = ["--lang=en-US", "--force-renderer-accessibility"];
+                let browser = chromium(exe, profile, "about:blank", &more);
+                Box::new(cdp::Tab::open(browser, profile, url))
+            }
+            Browser::Driven(kind, driver) => Box::new(webdriver::Session::open(kind, driver, profile, url)),
+            Browser::Firefox(_) => unreachable!("`driven` gives none"),
+        }
+    }
+}
+
+/// The browser `which` as the variables of the module docs name it; `None` (with a note) without.
+fn installed(which: Which) -> Option<Browser> {
     let var = |name: &str| {
         let p = PathBuf::from(std::env::var_os(name)?);
         p.is_file().then_some(p)
     };
-    let found = var("BICRAFT_FIREFOX")
-        .map(Browser::Firefox)
-        .or_else(|| var("BICRAFT_CHROMIUM").map(Browser::Chromium));
+    let (found, name) = match which {
+        Which::Chromium => (var("BICRAFT_CHROMIUM").map(Browser::Chromium), "BICRAFT_CHROMIUM"),
+        Which::Firefox => {
+            let found = var("BICRAFT_FIREFOX").map(|exe| match var("BICRAFT_GECKODRIVER") {
+                Some(driver) => Browser::Driven(webdriver::Kind::Firefox(exe), driver),
+                None => Browser::Firefox(exe),
+            });
+            (found, "BICRAFT_FIREFOX")
+        }
+        Which::WebKit => {
+            let driver = var("BICRAFT_WEBKIT_DRIVER");
+            let found = driver.map(|d| Browser::Driven(webdriver::Kind::WebKit, d));
+            (found, "BICRAFT_WEBKIT_DRIVER")
+        }
+    };
     if found.is_none() {
-        skipped("neither BICRAFT_FIREFOX nor BICRAFT_CHROMIUM names a browser");
+        missing(which, &format!("{name} names no program"));
     }
     found
+}
+
+/// The browser `which` when its pages can be read and worked; `None` (with a note) otherwise.
+fn driven(which: Which) -> Option<Browser> {
+    let found = installed(which)?;
+    if matches!(found, Browser::Firefox(_)) {
+        missing(which, "BICRAFT_GECKODRIVER names no program");
+        return None;
+    }
+    Some(found)
+}
+
+/// A browser that is not there: a note, or a failure where it is required.
+fn missing(which: Which, why: &str) {
+    let name = match which {
+        Which::Chromium => "chromium",
+        Which::Firefox => "firefox",
+        Which::WebKit => "webkit",
+    };
+    let required = std::env::var("BICRAFT_BROWSER_REQUIRED").unwrap_or_default();
+    let mut required = required.split(',').map(str::trim);
+    assert!(
+        !required.any(|r| r == "1" || r == name),
+        "BICRAFT_BROWSER_REQUIRED: {why}"
+    );
+    eprintln!("note: {why}; skipped");
 }
 
 /// A test that cannot run says why, and fails where the browser tests are required.
@@ -130,12 +307,13 @@ fn spawn(args: &[&str], ready: &str) -> Option<Kill> {
     }
 }
 
-/// The headless browser on `url`, with a throwaway profile.
-fn browser(which: &Browser, profile: &Path, url: &str) -> Kill {
+/// The browser on `url`, with a throwaway profile, until what this gives is dropped.
+fn browser(which: &Browser, profile: &Path, url: &str) -> Box<dyn std::any::Any> {
     std::fs::create_dir_all(profile).unwrap();
     let exe = match which {
         Browser::Firefox(exe) => exe,
-        Browser::Chromium(exe) => return chromium(exe, profile, url, &[]),
+        Browser::Chromium(exe) => return Box::new(chromium(exe, profile, url, &[])),
+        Browser::Driven(..) => return Box::new(which.open(profile, url)),
     };
     std::fs::write(
         profile.join("user.js"),
@@ -166,7 +344,7 @@ fn browser(which: &Browser, profile: &Path, url: &str) -> Kill {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    Kill(child)
+    Box::new(Kill(child))
 }
 
 /// Headless Chromium, its WebGL drawn on the CPU (SwiftShader) as a machine without a GPU needs.
@@ -185,7 +363,7 @@ fn chromium(exe: &Path, profile: &Path, url: &str, more: &[&str]) -> Kill {
             "--use-angle=swiftshader",
             "--enable-unsafe-swiftshader",
             "--window-size=1280,800",
-            // the port is the browser's choice, written in its profile (`devtools`)
+            // the port is the browser's choice, written in its profile (`cdp`)
             "--remote-debugging-port=0",
         ])
         .args(more)
@@ -309,10 +487,8 @@ fn page_names(inspect: &Value) -> Vec<String> {
 }
 
 /// `bicraft-cli view --control`: the page connects to the relay, takes the requests and answers them.
-#[test]
-#[ignore = "needs a browser and the embedded browser app: BICRAFT_FIREFOX or BICRAFT_CHROMIUM (module docs)"]
-fn bicraft_view_in_a_browser() {
-    let Some(exe) = installed() else {
+fn bicraft_view_in_a_browser(which: Which) {
+    let Some(exe) = installed(which) else {
         return;
     };
     let tmp = TempDir::new("browser-view");
@@ -371,13 +547,10 @@ fn bicraft_view_in_a_browser() {
     agent.shot("view-4-model.png");
 }
 
-/// `bicraft-cli view --control` in Chromium, its page driven through DevTools: real key presses.
-/// `None` (with a note) without Chromium or the browser app.
-fn pressed_page(tmp: &TempDir) -> Option<(Kill, Kill, Agent, Page)> {
-    let Some(exe) = std::env::var_os("BICRAFT_CHROMIUM").map(PathBuf::from) else {
-        skipped("BICRAFT_CHROMIUM names no browser: the keys are pressed through its DevTools");
-        return None;
-    };
+/// `bicraft-cli view --control` in a browser that takes real key presses. `None` (with a note)
+/// without it or the browser app.
+fn pressed_page(which: Which, tmp: &TempDir) -> Option<(Kill, Agent, Box<dyn Page>)> {
+    let browser = driven(which)?;
     let file = tmp.path().join("control.json");
     let port = free_port().to_string();
     let pbip = fixture().join("visuals.pbip");
@@ -395,22 +568,21 @@ fn pressed_page(tmp: &TempDir) -> Option<(Kill, Kill, Agent, Page)> {
     let server = spawn(&args, "UI control channel at")?;
     let profile = tmp.path().join("profile");
     let url = format!("http://127.0.0.1:{port}/app/");
-    let browser = browser(&Browser::Chromium(exe), &profile, &url);
+    let mut page = browser.open(&profile, &url);
     let agent = Agent {
         base: vec!["--control".into(), file.to_string_lossy().into_owned()],
         shots: shots_dir(tmp, "keys"),
     };
     agent.wait_ready();
-    let mut page = Page::connect(&profile, &url);
     page.eval("document.getElementById('bicraft_canvas').focus()");
-    Some((server, browser, agent, page))
+    Some((server, agent, page))
 }
 
 /// The page's region of what the focus reached.
 const SAID: &str = "document.getElementById('bicraft_words_focus').textContent";
 
 /// Presses a key until the focus region says something that contains `words`, at most `n` times.
-fn press_until(page: &mut Page, key: (&str, u32, u8), words: &str, n: usize) -> String {
+fn press_until(page: &mut dyn Page, key: (&str, u32, u8), words: &str, n: usize) -> String {
     let mut heard = Vec::new();
     for _ in 0..n {
         let before = page.eval(SAID).as_str().unwrap_or_default().to_string();
@@ -425,18 +597,16 @@ fn press_until(page: &mut Page, key: (&str, u32, u8), words: &str, n: usize) -> 
     panic!("{key:?} never said {words:?}: {heard:?}");
 }
 
-/// Shift+F10 on a focused visual opens its menu at every press, whatever Chromium's own
+/// Shift+F10 on a focused visual opens its menu at every press, whatever the browser's own
 /// `contextmenu` event and the time the page takes to draw.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser() {
+fn shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser(which: Which) {
     let tmp = TempDir::new("browser-menu");
-    let Some((_server, _browser, agent, mut page)) = pressed_page(&tmp) else {
+    let Some((_server, agent, mut page)) = pressed_page(which, &tmp) else {
         return;
     };
-    page.eval("window.menus = 0; addEventListener('contextmenu', () => window.menus++, true); 0");
-    press_until(&mut page, ("F6", 117, CTRL), "Report canvas", 12);
-    let visual = press_until(&mut page, ("Tab", 9, 0), ", visual", 4);
+    page.eval("(window.menus = 0, addEventListener('contextmenu', () => window.menus++, true), 0)");
+    press_until(&mut *page, ("F6", 117, CTRL), "Report canvas", 12);
+    let visual = press_until(&mut *page, ("Tab", 9, 0), ", visual", 4);
     let mut opened = 0;
     for _ in 0..20 {
         page.press("F10", 121, SHIFT);
@@ -465,24 +635,22 @@ fn shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser() {
 
 /// The page's region says, once each, the control the keyboard reached, its section and the
 /// dialog it entered, and nothing once the pointer is used.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn the_page_says_what_the_focus_reached_in_a_browser() {
+fn the_page_says_what_the_focus_reached_in_a_browser(which: Which) {
     let tmp = TempDir::new("browser-said");
-    let Some((_server, _browser, agent, mut page)) = pressed_page(&tmp) else {
+    let Some((_server, agent, mut page)) = pressed_page(which, &tmp) else {
         return;
     };
     assert_eq!(page.eval(SAID), "", "nothing before a key");
     // every text the region takes, as a screen reader hears it
     page.eval(
-        "window.said = []; new MutationObserver(() => window.said.push(document.getElementById(
+        "(window.said = [], new MutationObserver(() => window.said.push(document.getElementById(
          'bicraft_words_focus').textContent)).observe(document.getElementById(
-         'bicraft_words_focus'), {childList: true, characterData: true, subtree: true}); 0",
+         'bicraft_words_focus'), {childList: true, characterData: true, subtree: true}), 0)",
     );
-    press_until(&mut page, ("F6", 117, CTRL), ", ", 1);
-    let first = press_until(&mut page, ("F6", 117, CTRL), "Focus: ", 1);
+    press_until(&mut *page, ("F6", 117, CTRL), ", ", 1);
+    let first = press_until(&mut *page, ("F6", 117, CTRL), "Focus: ", 1);
     assert!(first.contains(", button") || first.contains(", tab"), "{first:?}");
-    let next = press_until(&mut page, ("Tab", 9, 0), "", 1);
+    let next = press_until(&mut *page, ("Tab", 9, 0), "", 1);
     assert_ne!(next, first);
     agent.call("ui.wait", json!({}));
     std::thread::sleep(Duration::from_millis(500));
@@ -494,14 +662,77 @@ fn the_page_says_what_the_focus_reached_in_a_browser() {
     page.until(&format!("{SAID}.includes(', dialog')"));
 }
 
+/// The keys of the app that a browser has a use for too are kept from the browser, and those the app
+/// does not use where it is are left to it; Alt+Q opens the palette, whose Ctrl+Shift+P Firefox keeps.
+fn the_app_has_its_keys_before_the_browser(which: Which) {
+    let tmp = TempDir::new("browser-kept");
+    let Some((_server, agent, mut page)) = pressed_page(which, &tmp) else {
+        return;
+    };
+    // after the page's own listener, which came first on the window
+    page.eval(
+        "(window.kept = {}, addEventListener('keydown', e => { kept[e.key] = e.defaultPrevented }, true), 0)",
+    );
+    let mut kept = |key: &str, code: u32, modifiers: u8| {
+        page.eval(&format!("(delete kept[{0}], 0)", json!(key)));
+        page.press(key, code, modifiers);
+        page.until(&format!("{} in kept", json!(key)));
+        let focused = page.eval("document.hasFocus()");
+        assert_eq!(focused, true, "{key}: the browser took the focus");
+        page.eval(&format!("kept[{}]", json!(key))) == true
+    };
+    assert!(kept("F6", 117, CTRL));
+    assert!(kept("F6", 117, CTRL | SHIFT));
+    assert!(kept("F6", 117, 0));
+    assert!(!kept("f", 70, CTRL), "the browser's find, on the report");
+    agent.call("ui.set", json!({"view": "query"}));
+    agent.call("ui.wait", json!({}));
+    assert!(kept("f", 70, CTRL), "the query's find");
+    agent.call("ui.set", json!({"view": "report"}));
+    agent.call("ui.wait", json!({}));
+    assert!(kept("q", 81, ALT));
+    agent.call("ui.wait", json!({}));
+    let state = agent.call("ui.inspect", json!({}));
+    assert!(state["palette"].is_object(), "{}", state["palette"]);
+}
+
+/// Text copied in the app is pasted in a field of the page, and the other way round, through the
+/// browser's clipboard.
+fn text_goes_through_the_clipboard_both_ways(which: Which) {
+    let tmp = TempDir::new("browser-clipboard");
+    let Some((_server, agent, mut page)) = pressed_page(which, &tmp) else {
+        return;
+    };
+    let (all, copy, paste) = (("a", 65), ("c", 67), ("v", 86));
+    let press = |page: &mut dyn Page, keys: &[(&str, u32)]| {
+        for (key, code) in keys {
+            page.press(key, *code, CTRL);
+            page.listen(Duration::from_millis(300));
+        }
+    };
+    agent.call("ui.palette", json!({"open": true, "query": "measure"}));
+    agent.call("ui.wait", json!({}));
+    press(&mut *page, &[all, copy]);
+    page.eval("(window.box = document.body.appendChild(document.createElement('textarea')), box.style.position = 'fixed', box.focus(), 0)");
+    press(&mut *page, &[paste]);
+    page.until("box.value === 'measure'");
+    page.eval("(box.value = 'slicer', 0)");
+    press(&mut *page, &[all, copy]);
+    page.eval("(box.remove(), document.getElementById('bicraft_canvas').focus(), 0)");
+    agent.call("ui.palette", json!({"open": true, "query": ""}));
+    agent.call("ui.wait", json!({}));
+    press(&mut *page, &[paste]);
+    agent.call("ui.wait", json!({}));
+    let state = agent.call("ui.inspect", json!({}));
+    assert_eq!(state["palette"]["query"], "slicer", "{}", state["palette"]);
+}
+
 /// The full app's panes as elements of the page, as a screen reader's own keys walk them: headings,
 /// lists and buttons once asked for, kept in place when nothing about them changed, whose use is a
 /// click on what they stand for.
-#[test]
-#[ignore = "needs Chromium and the embedded browser app: BICRAFT_CHROMIUM (module docs)"]
-fn the_panes_are_elements_of_the_page_in_a_browser() {
+fn the_panes_are_elements_of_the_page_in_a_browser(which: Which) {
     let tmp = TempDir::new("browser-panes");
-    let Some((_server, _browser, agent, mut page)) = pressed_page(&tmp) else {
+    let Some((_server, agent, mut page)) = pressed_page(which, &tmp) else {
         return;
     };
     const WINDOW: &str = "document.getElementById('bicraft_words_window')";
@@ -541,8 +772,8 @@ fn the_panes_are_elements_of_the_page_in_a_browser() {
     page.until(&format!("{WINDOW}.querySelectorAll('table').length === 1"));
     // the second page's tab: its button does what the tab does, and stays the element the reader is on
     page.eval(&format!(
-        "window.tab = [...{WINDOW}.querySelectorAll('h2')].find(e => e.textContent === 'Page tabs')
-         .nextElementSibling.nextElementSibling; window.tab.focus(); window.tab.click()"
+        "(window.tab = [...{WINDOW}.querySelectorAll('h2')].find(e => e.textContent === 'Page tabs')
+         .nextElementSibling.nextElementSibling, window.tab.focus(), window.tab.click())"
     ));
     page.until("window.tab.getAttribute('aria-pressed') === 'true'");
     assert!(
@@ -557,10 +788,8 @@ fn the_panes_are_elements_of_the_page_in_a_browser() {
 /// `bicraft-cli serve --viewer-control`: the workspace's app page opens a file in a document tab,
 /// runs a command on it, switches page and tab, opens the palette and a form; the agent lists its
 /// views and addresses the document view.
-#[test]
-#[ignore = "needs a browser and the embedded browser app: BICRAFT_FIREFOX or BICRAFT_CHROMIUM (module docs)"]
-fn bicraft_serve_in_a_browser() {
-    let Some(exe) = installed() else {
+fn bicraft_serve_in_a_browser(which: Which) {
+    let Some(exe) = installed(which) else {
         return;
     };
     let tmp = TempDir::new("browser-serve");
@@ -672,6 +901,16 @@ fn bicraft_serve_in_a_browser() {
     agent.shot("serve-6-model.png");
 }
 
+/// One page left open for days ([`day`]).
+fn a_page_open_for_days(which: Which) {
+    day::a_page_open_for_days(which);
+}
+
+/// Two people edit one report at once for a day while five read it ([`editors`]).
+fn two_editors_for_a_day(which: Which) {
+    editors::two_editors_for_a_day(which);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -724,10 +963,8 @@ fn embed_token(secret: &Path, file: &str) -> String {
 /// address holds, and answers its parent page, which hands it a new token for the same report
 /// (accepted) and one for another report (refused). The frame answers only once it runs, so this
 /// also says that the framing rule, the bundle and the drawing's start hold in a real browser.
-#[test]
-#[ignore = "needs a browser and the embedded browser app: BICRAFT_FIREFOX or BICRAFT_CHROMIUM (module docs)"]
-fn a_report_framed_by_another_site_in_a_browser() {
-    let Some(exe) = installed() else {
+fn a_report_framed_by_another_site_in_a_browser(which: Which) {
+    let Some(exe) = installed(which) else {
         return;
     };
     let tmp = TempDir::new("browser-embed");

@@ -131,6 +131,26 @@ fn set_writes_the_policy_and_remove_takes_it_away() {
     assert!(policy(&s, "Orders").is_some());
 }
 
+/// The polling expression names the column in brackets, which its name may hold too.
+#[test]
+fn a_polled_column_with_brackets_and_quotes_in_its_name_is_read_back() {
+    for name in ["a]b", "a\"]b", "#(lf)", "x\"\"]"] {
+        let mut s = model(true);
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Orders", "name": name, "data_type": "dateTime"}),
+        );
+        run(
+            &mut s,
+            "table.set_refresh_policy",
+            json!({"table": "Orders", "store": {"n": 5, "unit": "year"}, "refresh": {"n": 10, "unit": "day"},
+                   "detect_changes": name}),
+        );
+        assert_eq!(table_snap(&s, "Orders")["refresh_policy"]["detect_changes"], name);
+    }
+}
+
 #[test]
 fn what_is_missing_is_explained() {
     let periods = json!({"n": 1, "unit": "year"});

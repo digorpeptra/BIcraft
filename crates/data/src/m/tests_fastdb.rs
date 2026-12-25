@@ -61,6 +61,7 @@ fn kinds(q: &str, opts: &SourceOptions) -> Vec<&'static str> {
             .map(|c| match c.values {
                 crate::Values::Cells(_) => "cells",
                 crate::Values::Coded(_) => "coded",
+                crate::Values::Texts(_) => "texts",
                 crate::Values::Int { .. } => "int",
                 crate::Values::Decimal { .. } => "decimal",
                 crate::Values::Real { .. } => "real",
@@ -242,12 +243,20 @@ fn sqlite_tables_load_as_the_evaluator_loads_them() {
         assert!(e.is_err_and(|e| e.to_string().contains("row 4001")));
         assert_eq!(
             kinds(&query(&path, "", "typed", None), &opts),
-            ["int", "int", "real", "coded", "coded", "real"]
+            ["int", "int", "real", "texts", "texts", "real"]
         );
         assert_eq!(
             kinds(&query(&path, "", "typed", Some("{{\"d\", type date}}")), &opts)[4],
             "date"
         );
+        // currencies of whole numbers, of doubles with and without more than four decimals and past
+        // their range; dates and times of texts met many times
+        for steps in [
+            "{{\"id\", Currency.Type}, {\"n\", Currency.Type}, {\"x\", Currency.Type}, {\"d\", type date}}",
+            "{{\"m\", Currency.Type}, {\"d\", type datetime}, {\"t\", type date}}",
+        ] {
+            compare(db_fast, &query(&path, "", "typed", Some(steps)), &opts, true);
+        }
     }
     assert!(stepped >= 60, "{stepped}");
 }

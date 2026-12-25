@@ -27,11 +27,12 @@
 //! documented, so no text comparison is folded); it folds columns, filters and row limits only,
 //! its tables and views from `information_schema.tables` ([`DATAVIRTUALITY_OBJECTS`]).
 
-use bicraft_data::connect::{
-    AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
-};
 #[cfg(test)]
-use bicraft_data::connect::{CmpOp, Pred};
+use bicraft_data::connect::Pred;
+use bicraft_data::connect::{
+    AggFn, Arg, Change, CmpOp, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind,
+    RowSql,
+};
 use bicraft_data::sql_text::{self, Dialect, find_column};
 
 use crate::proto::Param;
@@ -131,8 +132,15 @@ fn chr_text(t: &str, product: &str) -> Result<String, String> {
     })
 }
 
-/// The dialect of [`sql_text`].
-struct Pg;
+/// The dialect of [`sql_text`]. PostgreSQL takes `NaN` for greater than every number (PostgreSQL
+/// documentation, *Numeric Types*, "Floating-Point Types"), where M finds it greater than nothing:
+/// a comparison that would keep it says it is not `NaN`. Both sort it after the numbers, group it
+/// and join it with itself.
+#[derive(Default)]
+struct Pg {
+    /// The columns in scope that may hold `NaN` (`double precision`, `numeric`).
+    may_be_nan: Vec<String>,
+}
 
 impl Dialect for Pg {
     fn ident(&self, name: &str) -> String {
@@ -145,6 +153,32 @@ impl Dialect for Pg {
 
     fn operand(&self, column: &str, value: &Literal) -> String {
         operand(column, value)
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| matches!(c.ty, RemoteType::Double | RemoteType::Decimal);
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if matches!(op, CmpOp::Gt | CmpOp::Ge) && self.may_be_nan.iter().any(|c| c == column) {
+            format!("({comparison} AND {} <> 'NaN')", ident(column))
+        } else {
+            comparison
+        }
+    }
+
+    /// `COALESCE(a, x) = COALESCE(b, x) AND (a IS NULL) = (b IS NULL)`: two equalities, by which
+    /// PostgreSQL hashes the rows (and makes a `FULL JOIN`, which takes no other condition), where
+    /// `IS NOT DISTINCT FROM` compares every pair.
+    fn same(&self, a: &str, b: &str, ty: RemoteType) -> String {
+        let blank = match ty {
+            RemoteType::Text => "''",
+            RemoteType::Logical => "FALSE",
+            RemoteType::Date => "make_date(1, 1, 1)",
+            _ => "0",
+        };
+        format!("COALESCE({a}, {blank}) = COALESCE({b}, {blank}) AND ({a} IS NULL) = ({b} IS NULL)")
     }
 
     /// Under `COLLATE "C"`, whose case mapping changes ASCII letters only, whatever the
@@ -255,9 +289,22 @@ enum Texts {
 }
 
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
-/// …) AS bicraft_union`, `names` holding each branch's quoted table name.
-pub fn union(q: &RemoteQuery, names: &[String]) -> Result<String, String> {
-    sql_text::union_all(&mut Pg, &q.union, names, true)
+/// …) AS bicraft_union`, `names` holding each branch's quoted table name and `columns` the
+/// columns each table has.
+pub fn union(q: &RemoteQuery, names: &[String], columns: &[RemoteColumn]) -> Result<String, String> {
+    let mut d = Pg::default();
+    d.scope(columns);
+    sql_text::union_all(&mut d, &q.union, names, true)
+}
+
+/// The rows of the statement `sql`, whose columns are `columns`, as a table, after `change`
+/// ([`RemoteQuery::rows`]); and its columns.
+pub fn rows(
+    sql: &str,
+    columns: &[RemoteColumn],
+    change: Option<&Change>,
+) -> Result<(String, Vec<RemoteColumn>), String> {
+    sql_text::rows(&mut Pg::default(), sql, columns, change)
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -270,13 +317,13 @@ pub fn select(
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
     sql_text::select_limit(
-        &mut Pg,
+        &mut Pg::default(),
         q,
         table,
         columns,
         joined,
         ("ASC NULLS FIRST", "DESC NULLS LAST"),
-        |_, g, from, all| grouped(&mut Pg, Texts::Pg, q, g, from, all),
+        |d, g, from, all| grouped(d, Texts::Pg, q, g, from, all),
     )
 }
 
@@ -369,16 +416,15 @@ fn grouped<D: Dialect>(
 ) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
-        items.push(ident(&find_column(columns, k)?.name));
+        items.push(sql_text::key_item(d, find_column(columns, k)?));
     }
     for a in &g.aggregates {
         let e = match &a.function {
             AggFn::Sum(c) => {
                 let c = find_column(columns, c)?;
-                if matches!(
-                    c.ty,
-                    RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
-                ) {
+                // `SUM` of a `bigint` is a `numeric`, which may be past one
+                let narrow = !q.wide_sums && c.ty == RemoteType::Int64;
+                if narrow || matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) {
                     format!("CAST(SUM({}) AS bigint)", ident(&c.name))
                 } else {
                     format!("SUM({})", ident(&c.name))
@@ -392,6 +438,12 @@ fn grouped<D: Dialect>(
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which overflow nothing
+                let kind = if q.wide_sums && kind == RowKind::Whole {
+                    RowKind::Double
+                } else {
+                    kind
+                };
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
                     (RowKind::Double, _) => format!("CAST({} AS double precision)", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
@@ -428,7 +480,12 @@ fn grouped<D: Dialect>(
                     text: &text,
                     text_column: &text_column,
                 };
-                let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
+                let e = e.sql_typed(kind, columns, &w, &int)?;
+                let e = match f {
+                    // of doubles: the middle value, or the mean of the middle two
+                    ListFn::Median => format!("percentile_cont(0.5) WITHIN GROUP (ORDER BY {e})"),
+                    f => format!("{}({e})", f.sql()),
+                };
                 if kind == RowKind::Whole && *f == ListFn::Sum {
                     format!("CAST({e} AS bigint)")
                 } else {
@@ -452,13 +509,53 @@ pub fn columns(table: &str) -> String {
     format!("SELECT * FROM {table} LIMIT 0")
 }
 
-/// The tables, partitioned tables, foreign tables, views and materialized views the user may
-/// read, outside the system schemas and without the partitions of a partitioned table.
-pub const OBJECTS: &str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_catalog.pg_class AS c \
+/// [`PLAIN_OBJECTS`], and of each the numbers (`attnum`, joined by commas) of its columns whose
+/// collation is not deterministic (`pg_collation.collisdeterministic`, PostgreSQL 12: texts of
+/// unlike bytes may be equal under it), looked for only where the database has such a collation;
+/// the collations are read once, not for each table.
+pub const OBJECTS: &str = "SELECT n.nspname, c.relname, c.relkind::text, \
+     CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_collation AS d \
+     WHERE to_jsonb(d) ->> 'collisdeterministic' = 'false') THEN \
+     (SELECT string_agg(a.attnum::text, ',') FROM pg_catalog.pg_attribute AS a \
+     WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attcollation = ANY (ARRAY(\
+     SELECT d.oid FROM pg_catalog.pg_collation AS d \
+     WHERE to_jsonb(d) ->> 'collisdeterministic' = 'false'))) END \
+     FROM pg_catalog.pg_class AS c \
      JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
      AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
      AND has_table_privilege(c.oid, 'SELECT') ORDER BY 1, 2";
+
+/// The tables, partitioned tables, foreign tables, views and materialized views the user may
+/// read, outside the system schemas and without the partitions of a partitioned table: what a
+/// server that refuses [`OBJECTS`] is asked (one that speaks PostgreSQL's protocol without all of
+/// its catalogue).
+pub const PLAIN_OBJECTS: &str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_catalog.pg_class AS c \
+     JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
+     AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
+     AND has_table_privilege(c.oid, 'SELECT') ORDER BY 1, 2";
+
+/// The columns of a table that hold no null (a null and the name), then those of each unique index
+/// over columns alone and every row (the index's name and the column's): of a table, partitioned
+/// or not, whose rows are all its own (an inheriting table's need not follow its parent's keys),
+/// from `pg_attribute` and `pg_index`.
+pub fn table_keys(schema: &str, item: &str) -> Result<String, String> {
+    let of = "FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+         JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped";
+    let named = format!(
+        "n.nspname = {} AND c.relname = {} AND (c.relkind = 'p' OR (c.relkind = 'r' AND NOT c.relhassubclass))",
+        text_literal(schema)?,
+        text_literal(item)?
+    );
+    Ok(format!(
+        "SELECT NULL::text, a.attname::text {of} WHERE {named} AND a.attnotnull \
+         UNION ALL SELECT i.indexrelid::text, a.attname::text {of} \
+         JOIN pg_catalog.pg_index AS i ON i.indrelid = c.oid AND a.attnum = ANY (i.indkey[0:i.indnkeyatts - 1]) \
+         WHERE {named} AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL \
+         ORDER BY 1, 2"
+    ))
+}
 
 /// Amazon Redshift's tables, views and external tables (`SVV_TABLES`, which Redshift recommends
 /// over `pg_class`, has no `relispartition` and lists external tables) of the database, outside
@@ -504,7 +601,7 @@ pub const FOREIGN_KEYS: &str = "SELECT c.conname, n.nspname, t.relname, a.attnam
 mod tests {
     use super::*;
     use crate::types::{column, oid};
-    use bicraft_data::connect::{Aggregate, Join, JoinKey, SortKey};
+    use bicraft_data::connect::{Aggregate, Branch, Join, JoinKey, JoinKind, JoinRule, SortKey};
 
     fn cols() -> Vec<RemoteColumn> {
         vec![
@@ -582,6 +679,60 @@ mod tests {
         assert_eq!(path(&["a\"", "b"]), "\"a\"\"\".\"b\"");
     }
 
+    /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.
+    #[test]
+    fn rows_of_a_query_and_the_kinds_of_a_join() {
+        let key = JoinKey {
+            left: "id".into(),
+            right: "cid".into(),
+            alias: "k".into(),
+            collation: None,
+            upper: None,
+        };
+        let joined = |kind: JoinKind, columns: Vec<(String, String)>| RemoteQuery {
+            columns: Some(vec!["id".into()]),
+            joins: vec![Join {
+                table: vec!["c".into()],
+                filter: vec![],
+                keys: vec![key.clone()],
+                columns,
+            }],
+            join_rules: vec![(0, JoinRule { kind, nulls: vec![0] })],
+            ..Default::default()
+        };
+        let of = |name: &str, ty: RemoteType| RemoteColumn {
+            name: name.into(),
+            ty,
+            ..cols()[0].clone()
+        };
+        let c = [(
+            "c".to_string(),
+            vec![of("cid", RemoteType::Int32), of("name", RemoteType::Text)],
+        )];
+        let sql = |q: &RemoteQuery| select(q, "t", &cols(), &c).unwrap();
+        assert_eq!(
+            sql(&joined(JoinKind::Right, vec![("name".into(), "cname".into())])),
+            "SELECT \"id\", \"cname\" FROM t RIGHT JOIN (SELECT \"cid\" AS \"k\", \"name\" AS \"cname\" FROM c) AS \"bicraft_join0\" ON COALESCE(\"id\", 0) = COALESCE(\"k\", 0) AND (\"id\" IS NULL) = (\"k\" IS NULL)"
+        );
+        assert_eq!(
+            sql(&joined(JoinKind::Anti, vec![])),
+            "SELECT \"id\" FROM t WHERE NOT EXISTS (SELECT 1 FROM (SELECT \"cid\" AS \"k\" FROM c) AS \"bicraft_join0\" WHERE COALESCE(\"id\", 0) = COALESCE(\"k\", 0) AND (\"id\" IS NULL) = (\"k\" IS NULL))"
+        );
+        let change = Change::Unpivot {
+            columns: vec!["id".into(), "big".into()],
+            attribute: "a".into(),
+            value: "v".into(),
+        };
+        let (text, columns) = rows("SELECT 1", &cols(), Some(&change)).unwrap();
+        assert!(
+            text.contains(
+                "CASE \"bicraft_names\".\"bicraft_at\" WHEN 0 THEN \"id\" WHEN 1 THEN \"big\" END IS NOT NULL"
+            ),
+            "{text}"
+        );
+        assert!(columns.iter().any(|c| c.name == "v") && !columns.iter().any(|c| c.name == "big"));
+    }
+
     #[test]
     fn groups_and_joins() {
         let agg = |name: &str, function: AggFn| Aggregate {
@@ -640,6 +791,125 @@ mod tests {
             "SELECT CAST(SUM(\"id\") AS bigint) AS \"s\" FROM t HAVING COUNT(*) > 0"
         );
         assert!(select(&q, "t", &cols(), &[]).is_err());
+    }
+
+    /// `NaN` is above every number in PostgreSQL, in M above none: a condition that would keep it
+    /// says it is not one, over the table, a union's branches, a joined table and the groups; the
+    /// conditions that keep it neither here nor there are left as they are.
+    #[test]
+    fn a_comparison_leaves_nan_out_as_m_does() {
+        let columns = vec![
+            column("x", oid::FLOAT8),
+            column("w", oid::NUMERIC),
+            column("id", oid::INT4),
+        ];
+        let compare = |c: &str, op| Pred::Compare {
+            column: c.into(),
+            op,
+            value: Literal::Int(5),
+        };
+        let filter = vec![
+            compare("x", CmpOp::Gt),
+            compare("w", CmpOp::Ge),
+            compare("x", CmpOp::Lt),
+            compare("id", CmpOp::Gt),
+        ];
+        let kept = "(\"x\" > 5 AND \"x\" <> 'NaN') AND (\"w\" >= 5 AND \"w\" <> 'NaN') AND \"x\" < 5 \
+                    AND \"id\" > 5";
+        let q = RemoteQuery {
+            columns: Some(vec!["id".into()]),
+            filter: filter.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            format!("SELECT \"id\" FROM t WHERE {kept}")
+        );
+        let branch = |t: &str| Branch {
+            table: vec![t.into()],
+            columns: vec!["id".into()],
+            filter: filter.clone(),
+        };
+        let q = RemoteQuery {
+            union: vec![branch("a"), branch("b")],
+            ..Default::default()
+        };
+        assert_eq!(
+            union(&q, &["a".into(), "b".into()], &columns).unwrap(),
+            format!(
+                "(SELECT \"id\" FROM a WHERE {kept} UNION ALL SELECT \"id\" FROM b WHERE {kept}) AS \
+                 \"bicraft_union\""
+            )
+        );
+        // the joined table's `x` is a text, its `y` a number
+        let q = RemoteQuery {
+            joins: vec![Join {
+                table: vec!["j".into()],
+                filter: vec![Pred::NotNull("y".into()), compare("y", CmpOp::Ge)],
+                keys: vec![JoinKey {
+                    left: "x".into(),
+                    right: "y".into(),
+                    alias: "k".into(),
+                    collation: None,
+                    upper: None,
+                }],
+                columns: vec![("x".into(), "name".into())],
+            }],
+            group: Some(Grouping {
+                keys: vec!["name".into()],
+                aggregates: vec![Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("x".into()),
+                }],
+            }),
+            having: vec![compare("s", CmpOp::Gt)],
+            ..Default::default()
+        };
+        let joined = vec![column("x", oid::TEXT), column("y", oid::FLOAT8)];
+        assert_eq!(
+            select(&q, "t", &columns, &[("j".into(), joined)]).unwrap(),
+            "SELECT \"name\", \"s\" FROM (SELECT \"name\", SUM(\"x\") AS \"s\" FROM t LEFT JOIN (SELECT \
+             \"y\" AS \"k\", \"x\" AS \"name\" FROM j WHERE \"y\" IS NOT NULL AND (\"y\" >= 5 AND \"y\" \
+             <> 'NaN')) AS \"bicraft_join0\" ON \"x\" = \"k\" GROUP BY \"name\") AS \"bicraft_groups\" WHERE (\"s\" > 5 \
+             AND \"s\" <> 'NaN')"
+        );
+    }
+
+    /// M adds whole numbers as doubles: a sum past 64 bits is no error, nor is a product.
+    #[test]
+    fn wide_sums_are_not_cast_to_64_bits() {
+        use bicraft_data::connect::{ListFn, RowExpr};
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: ["big", "id"]
+                    .iter()
+                    .map(|c| Aggregate {
+                        name: format!("s{c}"),
+                        function: AggFn::Sum((*c).into()),
+                    })
+                    .chain([Aggregate {
+                        name: "p".into(),
+                        function: AggFn::Row(
+                            ListFn::Sum,
+                            RowExpr::Mul(
+                                Box::new(RowExpr::Column("big".into())),
+                                Box::new(RowExpr::Column("id".into())),
+                            ),
+                        ),
+                    }])
+                    .collect(),
+            }),
+            ..Default::default()
+        };
+        let narrow = select(&q, "t", &cols(), &[]).unwrap();
+        assert!(narrow.contains("CAST(SUM(\"big\") AS bigint)"), "{narrow}");
+        q.wide_sums = true;
+        assert_eq!(
+            select(&q, "t", &cols(), &[]).unwrap(),
+            "SELECT SUM(\"big\") AS \"sbig\", CAST(SUM(\"id\") AS bigint) AS \"sid\", SUM(CAST(\"big\" AS \
+             double precision) * CAST(\"id\" AS double precision)) AS \"p\" FROM t HAVING COUNT(*) > 0"
+        );
     }
 
     #[test]

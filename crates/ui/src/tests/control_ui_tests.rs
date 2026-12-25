@@ -224,6 +224,79 @@ fn an_agent_opens_a_file_and_drives_the_window() {
     assert_eq!(s["backstage"], Value::Null);
 }
 
+/// A snapshot replaced is let go of (and off the window's thread, `crate::discard`): what the
+/// window holds does not grow with the edits.
+#[test]
+fn the_window_lets_go_of_replaced_snapshots() {
+    let mut d = Driven::new();
+    d.ok("app.open", json!({"path": "shop.pbip"}));
+    let first = Arc::downgrade(&d.h.state().loaded.as_ref().unwrap().snap);
+    d.ok("ui.wait", json!({}));
+    let held = d.h.state().kept.len();
+    for i in 0..12 {
+        d.ok(
+            "command",
+            json!({"command": "measure.add", "params": {"table": "Sales", "name": format!("M{i}"), "expression": "1"}}),
+        );
+        d.ok("ui.wait", json!({}));
+    }
+    d.h.step();
+    assert!(d.h.state().kept.len() <= held, "{} held", d.h.state().kept.len());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while first.strong_count() > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(first.strong_count(), 0, "the first snapshot is still held");
+}
+
+/// Nor while another window covers it: it takes its snapshots in and draws nothing.
+#[test]
+fn a_covered_window_lets_go_of_replaced_snapshots() {
+    let mut d = Driven::new();
+    d.ok("app.open", json!({"path": "shop.pbip"}));
+    d.ok("ui.wait", json!({}));
+    let held = d.h.state().kept.len();
+    let ctx = d.h.ctx.clone();
+    for i in 0..12 {
+        let call = crate::actions::Call {
+            id: "measure.add",
+            params: json!({"table": "Sales", "name": format!("M{i}"), "expression": "1"}),
+        };
+        let app = d.h.state_mut();
+        assert!(app.run(call, crate::app::Then::Nothing));
+        app.logic(&ctx);
+    }
+    assert!(d.h.state().calls_pending() == 0);
+    // the last snapshot, and the first one the panes still show
+    assert!(
+        d.h.state().kept.len() <= held + 4,
+        "{} held",
+        d.h.state().kept.len()
+    );
+}
+
+/// `ui.close` of the document is its tab's ✕: it closes, unless unsaved edits make it ask.
+#[test]
+fn a_document_closes_as_its_tab_does() {
+    let mut d = Driven::new();
+    assert!(
+        d.fails("ui.close", json!({"what": "document"}))
+            .contains("no document")
+    );
+    d.ok("app.open", json!({"path": "one.pbip"}));
+    d.ok("app.open", json!({"path": "two.pbip"}));
+    assert_eq!(d.h.state().doc_tabs().0.len(), 2);
+    d.ok("ui.close", json!({"what": "document"}));
+    assert_eq!(d.h.state().doc_tabs().0.len(), 1);
+    d.ok(
+        "command",
+        json!({"command": "measure.add", "params": {"table": "Sales", "name": "Twice", "expression": "2 * [Total]"}}),
+    );
+    let s = d.ok("ui.close", json!({"what": "document"}));
+    assert_eq!(s["confirm"], true);
+    assert_eq!(d.h.state().doc_tabs().0.len(), 1, "closed without asking");
+}
+
 #[test]
 fn commands_run_as_their_buttons_do() {
     let mut d = Driven::new();

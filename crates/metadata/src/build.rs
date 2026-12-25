@@ -598,10 +598,11 @@ impl<'a> Ctx<'a> {
         }
         if let Some((table, column)) = self.column_ref(r.reference("ParameterValuesColumnID")) {
             let mut o = Obj::new();
-            o.insert("name".into(), json!(column));
             if let Some(t) = self.table_name(table) {
                 o.insert("table".into(), json!(t));
             }
+            // TOM: `parameterValuesColumn: {table, column}`, as TMSL and TMDL read it.
+            o.insert("column".into(), json!(column));
             extra.insert("parameterValuesColumn".into(), Value::Object(o));
         }
         put_text(&mut extra, "remoteParameterName", r.text("RemoteParameterName"));

@@ -131,6 +131,12 @@ fn home_quick_measure_makes_a_year_to_date_total() {
         "{:?}",
         measures(&h)
     );
+    // its DAX is on the formula bar, as the dialog said
+    let shown = h.state().formula.text.clone();
+    assert!(
+        shown.starts_with("Total YTD") && shown.contains("TOTALYTD"),
+        "{shown}"
+    );
     assert!(h.state().error.is_none(), "{:?}", h.state().error);
 }
 

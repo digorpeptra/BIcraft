@@ -43,15 +43,19 @@ pub(crate) enum Tok<'a> {
 pub(crate) struct Lexer<'a> {
     s: &'a str,
     pos: usize,
+    /// The bytes before `s` in the text given (a byte order mark).
+    offset: usize,
     /// `s` is the whole text (else the start of a longer one, [`span`]).
     eof: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(s: &'a str) -> Self {
+        let text = s.strip_prefix('\u{feff}').unwrap_or(s);
         Self {
-            s: s.strip_prefix('\u{feff}').unwrap_or(s),
+            s: text,
             pos: 0,
+            offset: s.len() - text.len(),
             eof: true,
         }
     }
@@ -60,12 +64,22 @@ impl<'a> Lexer<'a> {
     /// dropped): unless `last`, a token that may go on past the piece is left in
     /// [`Lexer::rest`].
     pub fn piece(s: &'a str, last: bool) -> Self {
-        Self { s, pos: 0, eof: last }
+        Self {
+            s,
+            pos: 0,
+            offset: 0,
+            eof: last,
+        }
     }
 
     /// The text not read yet.
     pub fn rest(&self) -> &'a str {
         self.s.get(self.pos..).unwrap_or("")
+    }
+
+    /// The place of [`Lexer::rest`] in the text [`Lexer::new`] was given.
+    pub fn at(&self) -> usize {
+        self.offset + self.pos
     }
 
     pub fn next_tok(&mut self) -> Option<Tok<'a>> {
@@ -293,6 +307,8 @@ pub(crate) enum StreamError {
     NotText,
     /// The stream could not be read (an I/O error, a part whose size or CRC-32 is wrong).
     Read(String),
+    /// It holds more than is read of one sheet.
+    TooLarge(&'static str),
 }
 
 /// What a [`Stream`]'s reader thread sends: bytes (empty at the end), or why it stopped.
@@ -517,6 +533,11 @@ pub(crate) fn unescape_cow(s: &str) -> Cow<'_, str> {
 
 /// The attributes of a start tag's attribute text, in order: (local name, value, unescaped).
 pub(crate) fn each_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, &'a str) -> bool) {
+    each_attr_named(s, |n, v| f(local(n), v));
+}
+
+/// [`each_attr`], each name with its namespace prefix.
+pub(crate) fn each_attr_named<'a>(s: &'a str, mut f: impl FnMut(&'a str, &'a str) -> bool) {
     let mut rest = s;
     loop {
         rest = rest.trim_start();
@@ -528,7 +549,7 @@ pub(crate) fn each_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, &'a str) -> b
         };
         let body = after.get(1..).unwrap_or("");
         let Some(close) = body.find(q) else { break };
-        if !f(local(name), body.get(..close).unwrap_or("")) {
+        if !f(name, body.get(..close).unwrap_or("")) {
             break;
         }
         rest = body.get(close + 1..).unwrap_or("");

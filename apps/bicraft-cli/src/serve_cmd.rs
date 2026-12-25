@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use bicraft_auth::{Access, AuthConfig, Authenticator, Cidr, Grant, IssuerConfig, ProxyConfig, tokens};
 use bicraft_engine::ServerConfig;
+use bicraft_env::proxy;
 use bicraft_mcp::{
     ControlToken, DrainReport, HostPolicy, HttpConfig, HttpServer, LogFormat, RateLimit, ShutdownSignal,
     log_event,
@@ -97,6 +98,12 @@ pub(crate) struct ServeOptions {
     pub max_connections_per_address: Option<usize>,
     /// `--allow-network`; `false` leaves the decision to `BICRAFT_SERVER_NETWORK`.
     pub allow_network: bool,
+    /// `--connect-near IP:PORT`: addresses of this machine or its link the connectors may reach.
+    pub connect_near: Vec<SocketAddr>,
+    /// `--proxy URL`, `--no-proxy LIST` and `--proxy-resolves` (docs/proxy.md).
+    pub proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub proxy_resolves: bool,
     pub max_upload_bytes: Option<u64>,
     /// `--shutdown-grace` in seconds (`None`: [`DEFAULT_GRACE_SECS`]).
     pub grace_secs: Option<u64>,
@@ -125,6 +132,8 @@ pub(crate) struct ServeOptions {
     pub font_dirs: Vec<PathBuf>,
     /// `--max-concurrent-reads N`: read-only calls running at once on one workspace (default 4).
     pub max_concurrent_reads: Option<usize>,
+    /// `--max-waiting-reads N`: reads waiting for one of those places at most (default 64).
+    pub max_waiting_reads: Option<usize>,
     /// `--max-views-per-user N`: document views (browser tabs on their own file) one identity
     /// holds at once (default 8).
     pub max_views_per_user: Option<usize>,
@@ -155,6 +164,12 @@ pub(crate) struct ServeOptions {
     pub max_dax_timeout_secs: Option<u64>,
     /// `--max-batch N`: the most commands of one `batch` (default 500).
     pub max_batch: Option<usize>,
+    /// `--max-command-time SECS`: how long a call may run (default 600 s).
+    pub max_command_secs: Option<u64>,
+    /// `--max-refresh-time SECS`: the same for a refresh (default 7200 s).
+    pub max_refresh_secs: Option<u64>,
+    /// `--workspace-quota SIZE`: the disk each workspace may take (default: what there is).
+    pub workspace_quota: Option<u64>,
     /// `--memory-limit SIZE`: the process' memory limit (else `BICRAFT_MEMORY_LIMIT`, else a
     /// default from the system's memory).
     pub memory_limit: Option<u64>,
@@ -180,7 +195,8 @@ pub(crate) struct ServeOptions {
 pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let mut listen: Option<String> = None;
     let mut root = None;
-    let mut allow_network = false;
+    let (mut allow_network, mut connect_near) = (false, Vec::new());
+    let (mut proxy, mut no_proxy, mut proxy_resolves) = (None, None, false);
     let mut drain_on_stdin_close = false;
     let (mut metrics_listen, mut metrics_workspace_label, mut log_format) = (None, false, None);
     let mut allowed_origins = Vec::new();
@@ -189,6 +205,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let (mut no_viewer, mut viewer_copies, mut max_viewers) = (false, None, None);
     let mut ui = Ui::default();
     let mut max_concurrent_reads = None;
+    let mut max_waiting_reads = None;
     let mut font_dirs = Vec::new();
     let (mut max_views_per_user, mut max_views, mut view_idle_secs) = (None, None, None);
     let (mut recovery_dir, mut allow_autosave) = (None, false);
@@ -196,6 +213,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let mut local_offset = None;
     let (mut rate_limit, mut auth_failure_limit, mut viewer_logins_dir) = (None, None, None);
     let (mut max_dax_timeout_secs, mut max_batch, mut memory_limit) = (None, None, None);
+    let (mut max_command_secs, mut max_refresh_secs, mut workspace_quota) = (None, None, None);
     let (mut tls_cert, mut tls_key, mut tls_client_ca, mut metrics_tls) = (None, None, None, false);
     let mut read_only = false;
     let mut tls_client_crls = Vec::new();
@@ -220,6 +238,18 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             "--listen" => listen = Some(value(&mut it, flag)?.to_string()),
             "--root" => root = Some(PathBuf::from(value(&mut it, flag)?)),
             "--allow-network" => allow_network = true,
+            "--connect-near" => {
+                let v = value(&mut it, flag)?;
+                let near = v.parse::<SocketAddr>().ok().filter(|a| a.port() != 0);
+                connect_near.push(near.ok_or_else(|| {
+                    usage(format!(
+                        "--connect-near needs IP:PORT (what the connectors may reach on this machine), not `{v}`"
+                    ))
+                })?);
+            }
+            "--proxy" => proxy = Some(value(&mut it, flag)?.to_string()),
+            "--no-proxy" => no_proxy = Some(value(&mut it, flag)?.to_string()),
+            "--proxy-resolves" => proxy_resolves = true,
             "--drain-on-stdin-close" => drain_on_stdin_close = true,
             "--metrics-listen" => {
                 let v = value(&mut it, flag)?;
@@ -269,6 +299,16 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
                 );
             }
             "--max-batch" => max_batch = Some(number(a, value(&mut it, a)?)?),
+            "--max-command-time" => max_command_secs = Some(call_time(a, value(&mut it, a)?)?),
+            "--max-refresh-time" => max_refresh_secs = Some(call_time(a, value(&mut it, a)?)?),
+            "--workspace-quota" => {
+                let v = value(&mut it, a)?;
+                workspace_quota = bicraft_mem::parse_bytes(v).map_err(|e| {
+                    usage(format!(
+                        "--workspace-quota needs a size such as 20G, or none: {e}"
+                    ))
+                })?;
+            }
             "--tls-cert" => tls_cert = Some(PathBuf::from(value(&mut it, a)?)),
             "--tls-key" => tls_key = Some(PathBuf::from(value(&mut it, a)?)),
             "--tls-client-ca" => tls_client_ca = Some(PathBuf::from(value(&mut it, a)?)),
@@ -303,6 +343,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
                 }
                 max_concurrent_reads = Some(n);
             }
+            "--max-waiting-reads" => max_waiting_reads = Some(number(a, value(&mut it, a)?)?),
             "--max-upload-bytes" => {
                 let v = value(&mut it, a)?;
                 max_upload_bytes = Some(bicraft_mem::parse_bytes(v).ok().flatten().ok_or_else(|| {
@@ -409,6 +450,10 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         max_connections,
         max_connections_per_address,
         allow_network,
+        connect_near,
+        proxy,
+        no_proxy,
+        proxy_resolves,
         max_upload_bytes,
         grace_secs,
         idle_timeout_secs,
@@ -424,6 +469,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         max_viewers,
         font_dirs,
         max_concurrent_reads,
+        max_waiting_reads,
         max_views_per_user,
         max_views,
         view_idle_secs,
@@ -437,6 +483,9 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         viewer_logins_dir,
         max_dax_timeout_secs,
         max_batch,
+        max_command_secs,
+        max_refresh_secs,
+        workspace_quota,
         memory_limit,
         tls,
         tls_client_ca,
@@ -446,6 +495,20 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         tls_client_ocsp,
         auth,
     })
+}
+
+/// The longest `--max-command-time` and `--max-refresh-time`: a day.
+const LONGEST_CALL_SECS: u64 = 24 * 60 * 60;
+
+fn call_time(flag: &str, v: &str) -> Result<u64, Failure> {
+    v.parse()
+        .ok()
+        .filter(|n| (1..=LONGEST_CALL_SECS).contains(n))
+        .ok_or_else(|| {
+            usage(format!(
+                "{flag} needs seconds (1 to {LONGEST_CALL_SECS}), not `{v}`"
+            ))
+        })
 }
 
 /// The process' memory limit in server mode, and where it comes from: `--memory-limit`, else
@@ -493,6 +556,18 @@ pub(crate) fn server_clock(
             Ok(bicraft_engine::LocalClock::Zone(machine_offset()))
         }
         None => Ok(bicraft_engine::LocalClock::Utc),
+    }
+}
+
+/// The local clock as the start line says it; `known`: the machine's zone was found.
+fn clock_text(clock: &bicraft_engine::LocalClock, known: bool) -> String {
+    match clock {
+        bicraft_engine::LocalClock::Zone(_) if !known => {
+            "UTC, because the machine's time zone was not found: no zone file for the name in TZ? Give TZ \
+             as a rule (CET-1CEST,M3.5.0,M10.5.0/3) or use --local-offset"
+                .into()
+        }
+        c => c.describe(),
     }
 }
 
@@ -721,6 +796,51 @@ pub(crate) fn env_var(name: &str) -> Option<String> {
     bicraft_env::var(name).ok()
 }
 
+/// The proxy of the server's requests: `--proxy`, else the variables. A command line is read by every user
+/// of the machine, so the sign-in comes from the variables alone.
+fn proxy_settings(o: &ServeOptions, env: &dyn Fn(&str) -> Option<String>) -> Result<proxy::Settings, String> {
+    let mut set = match (&o.proxy, &o.no_proxy) {
+        (None, Some(_)) => return Err("--no-proxy goes with --proxy (else NO_PROXY is read)".into()),
+        (None, None) => proxy::Settings::from_vars(env)?,
+        (Some(p), except) if p.trim().eq_ignore_ascii_case("none") => {
+            proxy::Settings::new(None, except.as_deref().unwrap_or_default())
+        }
+        (Some(p), except) => {
+            let mut named = proxy::Proxy::parse(p, "--proxy")?;
+            if named.login.is_some() {
+                return Err(format!(
+                    "--proxy takes no user name nor password, which the machine's other users would read: \
+                     set {} and {}",
+                    proxy::USER,
+                    proxy::PASSWORD
+                ));
+            }
+            named.login = proxy::login_from(env)?;
+            proxy::Settings::new(Some(named), except.as_deref().unwrap_or_default())
+        }
+    };
+    set.resolves = o.proxy_resolves;
+    Ok(set)
+}
+
+/// The line of a server's start that names its proxy, without the sign-in.
+fn proxy_text(set: &proxy::Settings) -> Option<String> {
+    let named: Vec<String> = set
+        .proxies()
+        .iter()
+        .map(|p| {
+            let signed = if p.login.is_some() { ", signed in" } else { "" };
+            format!("{} ({}{signed})", p.at(), p.setting)
+        })
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "bicraft serve: web requests go through the proxy {}",
+            named.join(", ")
+        )
+    })
+}
+
 pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     if args.first().map(String::as_str) == Some("token") {
         return token(args.get(1..).unwrap_or_default());
@@ -728,6 +848,18 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     let o = parse(args)?;
     let from_env = ServerConfig::network_from_env().map_err(|e| (USAGE_ERROR, format!("serve: {e}")))?;
     let allow_network = o.allow_network || from_env;
+    if !allow_network && !o.connect_near.is_empty() {
+        return Err(usage(
+            "serve: --connect-near is for the connectors, which need --allow-network",
+        ));
+    }
+    bicraft_env::authority::check().map_err(|e| usage(format!("serve: {e}")))?;
+    let proxy_line = {
+        let set = proxy_settings(&o, &env_var).map_err(|e| usage(format!("serve: {e}")))?;
+        let line = proxy_text(&set);
+        proxy::set(Some(set));
+        line
+    };
     // the TLS files first: a server never starts on an unreadable or mismatched certificate
     let tls = match &o.tls {
         Some((cert, key)) => Some(
@@ -790,6 +922,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     let mut config = HttpConfig {
         allowed_origins: o.allowed_origins,
         allow_network,
+        connect_near: o.connect_near,
         hosts,
         auth: auth.clone(),
         rate_limit: o.rate_limit,
@@ -805,11 +938,27 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     if let Some(n) = o.max_batch {
         config.max_batch_steps = n;
     }
+    if let Some(s) = o.max_command_secs {
+        config.max_command_time = Duration::from_secs(s);
+    }
+    if let Some(s) = o.max_refresh_secs {
+        config.max_refresh_time = Duration::from_secs(s);
+    }
+    config.workspace_quota = o.workspace_quota;
     let caps_line = format!(
-        "bicraft serve: memory limit {} ({memory_source}); DAX queries {} s at most; batches of {} commands at most{}",
+        "bicraft serve: memory limit {} ({memory_source}); DAX queries {} s at most; batches of {} commands at most; calls {} s at most, refreshes {} s; storage of a workspace {}{}",
         bicraft_mem::size_text(usize::try_from(memory).unwrap_or(usize::MAX)),
         config.max_dax_timeout_ms / 1000,
         config.max_batch_steps,
+        config.max_command_time.as_secs(),
+        config.max_refresh_time.as_secs(),
+        config.workspace_quota.map_or_else(
+            || "not limited (--workspace-quota)".to_string(),
+            |q| format!(
+                "{} at most",
+                bicraft_mem::size_text(usize::try_from(q).unwrap_or(usize::MAX))
+            ),
+        ),
         match (&config.rate_limit, &config.auth_failure_limit) {
             (None, None) => String::new(),
             (r, f) => format!(
@@ -854,6 +1003,9 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     if let Some(n) = o.max_concurrent_reads {
         config.max_concurrent_reads = n;
     }
+    if let Some(n) = o.max_waiting_reads {
+        config.max_waiting_reads = n;
+    }
     if let Some(n) = o.max_views_per_user {
         config.max_views_per_user = n;
     }
@@ -878,7 +1030,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     config.read_only = o.read_only;
     let clock = server_clock(o.local_offset.as_deref(), &env_var)
         .map_err(|e| usage(format!("serve: --local-offset {e}")))?;
-    let clock_line = clock.describe();
+    let clock_line = clock_text(&clock, bicraft_locale::calendar::machine_zone_is_known());
     bicraft_engine::set_local_clock(clock);
     // the UI control channel (docs/web-deployment.md): the operator's token
     // (BICRAFT_VIEWER_CONTROL_TOKEN), else a new one written, never printed, to an owner-only file
@@ -917,13 +1069,13 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     config.log_format = format;
     let grace = Duration::from_secs(o.grace_secs.unwrap_or(DEFAULT_GRACE_SECS));
     if let Some(a) = &auth {
-        for issuer in a.prefetch() {
+        for (issuer, why) in a.prefetch() {
             say(
                 format,
                 "warn",
                 "auth",
                 &format!(
-                    "bicraft serve: warning: the keys of OIDC issuer {issuer} cannot be fetched now (retried on use)"
+                    "bicraft serve: warning: the keys of OIDC issuer {issuer} cannot be fetched now (retried on use): {why}"
                 ),
             );
         }
@@ -993,6 +1145,9 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     );
     say(format, "info", "start", &line);
     say(format, "info", "start", &caps_line);
+    if let Some(line) = &proxy_line {
+        say(format, "info", "start", line);
+    }
     if o.read_only {
         say(
             format,
@@ -1150,7 +1305,7 @@ fn logins_dir_check(dir: &std::path::Path, root: &std::path::Path) -> Result<(),
 }
 
 /// One line on standard error, ignoring a write error: a server whose log pipe was closed (a
-/// supervisor gone, a test that stopped reading) keeps serving instead of panicking in `eprintln!`.
+/// supervisor gone, a test that stopped reading) keeps serving instead of panicking in `errln!`.
 fn stderr_line(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
@@ -1258,12 +1413,15 @@ fn token(args: &[String]) -> Result<u8, Failure> {
             let issued = bicraft_auth::embed::issue(&key, &request)
                 .map_err(|e| (USAGE_ERROR, format!("serve token embed: {e}")))?;
             // printed once on stdout, stored nowhere
-            println!("{}", issued.token);
-            eprintln!(
+            outln!("{}", issued.token);
+            errln!(
                 "An embed token for {} in workspace {}, id {}, valid until {} (Unix time): put it in the \
                  embed page's URL fragment (#token=…), never in its query; an owner revokes it by its id \
                  (docs/embedding.md).",
-                request.file, request.workspace, issued.id, issued.expires_at
+                request.file,
+                request.workspace,
+                issued.id,
+                issued.expires_at
             );
             return Ok(OK);
         }
@@ -1275,8 +1433,8 @@ fn token(args: &[String]) -> Result<u8, Failure> {
             }
             let s = bicraft_auth::embed::EmbedKey::generate_secret()
                 .map_err(|e| (1, format!("serve token: {e}")))?;
-            println!("{s}");
-            eprintln!(
+            outln!("{s}");
+            errln!(
                 "Write it to a file readable by the server only and pass --embed-secret-file FILE; a new \
                  secret ends every embed token signed with the old one."
             );
@@ -1322,11 +1480,11 @@ fn token(args: &[String]) -> Result<u8, Failure> {
     let entry = tokens::entry_json(&name, &hash, &roles, &groups);
     if let Some(t) = secret {
         // printed once on stdout, stored nowhere
-        println!("token: {t}");
-        eprintln!("Give the token to the agent (Authorization: Bearer <token>); it is shown only once.");
+        outln!("token: {t}");
+        errln!("Give the token to the agent (Authorization: Bearer <token>); it is shown only once.");
     }
-    println!("entry: {entry}");
-    eprintln!(
+    outln!("entry: {entry}");
+    errln!(
         "Add the entry to the \"tokens\" list of the tokens file (--api-tokens FILE or BICRAFT_API_TOKENS_FILE)."
     );
     Ok(OK)
@@ -1535,6 +1693,10 @@ mod tests {
             s.contains("1 tool call(s) cancelled") && s.contains("sales") && s.ends_with("exit 3"),
             "{s}"
         );
+        // a zone of which the machine has no file is UTC, and said so
+        let zone = server_clock(None, &tz).unwrap();
+        assert!(clock_text(&zone, false).starts_with("UTC, because"));
+        assert_eq!(clock_text(&zone, true), zone.describe());
     }
 
     #[test]
@@ -1600,6 +1762,13 @@ mod tests {
         assert_eq!(o.allowed_origins, ["https://a.example"]);
         assert_eq!(o.max_body_bytes, Some(1024));
         assert!(o.allow_network);
+        let o = parse(&args(&["--root", "r", "--connect-near", "127.0.0.1:5432"])).unwrap();
+        assert_eq!(o.connect_near, ["127.0.0.1:5432".parse().unwrap()]);
+        // a name could lead anywhere, and a port is one service
+        for v in ["localhost:5432", "127.0.0.1", "127.0.0.1:0"] {
+            let e = parse(&args(&["--root", "r", "--connect-near", v])).unwrap_err();
+            assert!(e.1.contains("IP:PORT"), "{}", e.1);
+        }
         let o = parse(&args(&["--root", "r"])).unwrap();
         assert_eq!(o.listen, DEFAULT_LISTEN.parse().unwrap());
         assert!(!o.allow_network);
@@ -1834,6 +2003,12 @@ mod tests {
             "45",
             "--max-batch",
             "50",
+            "--max-command-time",
+            "90",
+            "--max-refresh-time",
+            "7200",
+            "--workspace-quota",
+            "20G",
             "--rate-limit",
             "600:60",
             "--auth-failure-limit",
@@ -1846,6 +2021,8 @@ mod tests {
         .unwrap();
         assert_eq!(o.memory_limit, Some(6 * gib));
         assert_eq!((o.max_dax_timeout_secs, o.max_batch), (Some(45), Some(50)));
+        assert_eq!((o.max_command_secs, o.max_refresh_secs), (Some(90), Some(7200)));
+        assert_eq!(o.workspace_quota, Some(20 * gib));
         assert_eq!(
             o.rate_limit,
             Some(RateLimit {
@@ -1859,6 +2036,9 @@ mod tests {
             ("--max-dax-timeout", "0"),
             ("--max-dax-timeout", "601"),
             ("--max-batch", "0"),
+            ("--max-command-time", "0"),
+            ("--max-refresh-time", "forever"),
+            ("--workspace-quota", "lots"),
             ("--rate-limit", "fast"),
         ] {
             assert!(parse(&args(&["--root", "r", flag, v])).is_err(), "{flag} {v}");

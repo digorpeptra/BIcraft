@@ -14,9 +14,9 @@ import { TextShown } from "./runtime/textsettings";
 import { fmtNum, layoutGauge, pctText, signed } from "./gauge";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Slice, card, color, colorRule, group, number, toggle } from "./runtime/formatting";
+import { Slice, card, color, colorMeasure, colorRule, group, number, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
-import { MAX_ROWS } from "./gauge";
+import { MAX_ROWS } from "./runtime/cuts";
 import { langOf, word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -158,21 +158,26 @@ export class Visual extends PackVisual implements IVisual {
         const trend = this.cols[0];
         const multiple = this.cols[9] || null;
         const valueCol = this.cols[1];
-        const f = valueCol ? rowFormat(valueCol.source, hit.row) || valueCol.format : "";
+        const field = valueCol ? valueCol.format : "";
+        const f = valueCol ? rowFormat(valueCol.source, hit.row) || field : "";
+        // the target with its own format, the difference with the value's field's
+        const targetCol = this.cols[2];
+        const targetF = (targetCol && (rowFormat(targetCol.source, hit.row) || targetCol.format)) || field;
         // without a format string, as the labels write numbers (`1 490` in French)
         const lang = langOf(this.locale);
-        const value = (v: number) => (f.trim() === "" && isFinite(v) ? fmtNum(v, "", lang) : formatValue(v, f, this.locale));
+        const write = (v: number, f: string) => (f.trim() === "" && isFinite(v) ? fmtNum(v, "", lang) : formatValue(v, f, this.locale));
+        const value = (v: number) => write(v, f);
         const name = valueCol && valueCol.name !== "" ? valueCol.name : word(this.locale, VALUE);
         let tip: TooltipItem[] = [];
         if (hit.part === "value") {
             tip = tip.concat(tipLine(multiple, hit.row, this.locale), tipLine(trend, hit.row, this.locale));
             tip.push({ displayName: name, value: value(hit.value) });
             if (typeof hit.target === "number") {
-                tip.push({ displayName: word(this.locale, TARGET), value: value(hit.target) });
+                tip.push({ displayName: word(this.locale, TARGET), value: write(hit.target, targetF) });
             }
             if (typeof hit.ref === "number") {
                 const diff = hit.value - hit.ref;
-                let s = signed(diff, value(diff));
+                let s = signed(diff, write(diff, field));
                 if (hit.ref !== 0) {
                     s += " (" + pctText(diff / Math.abs(hit.ref), this.locale) + ")";
                 }
@@ -181,7 +186,7 @@ export class Visual extends PackVisual implements IVisual {
             tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
         } else if (hit.part === "target") {
             tip = tip.concat(tipLine(multiple, hit.row, this.locale));
-            tip.push({ displayName: word(this.locale, TARGET), value: value(hit.value) });
+            tip.push({ displayName: word(this.locale, TARGET), value: write(hit.value, targetF) });
         } else {
             tip = tip.concat(tipLine(multiple, hit.row, this.locale), tipLine(trend, hit.row, this.locale));
             tip.push({ displayName: name, value: value(hit.value) });
@@ -219,9 +224,11 @@ export class Visual extends PackVisual implements IVisual {
                 number("range", "target", L(TARGET), objectValue(dv, "range", "target", 0)),
             ].concat(THRESHOLDS.map((t, j) => number("range", "threshold" + (j + 1), L(t), objectValue(dv, "range", "threshold" + (j + 1), 0))))),
         ]);
+        // a measure sets a colour gauge by gauge where the visual has rows, else for the one gauge
+        const fx = roleColumn(dv, "trend") || roleColumn(dv, "multiples") ? colorRule : colorMeasure;
         const colors = card("colors", L("Colors"), [
             group("colors_group", L("Colors"), [
-                color("colors", "value", L(VALUE), objectValue(dv, "colors", "value", look.palette[0] || "#4A5BE8")),
+                fx("colors", "value", L(VALUE), objectValue(dv, "colors", "value", look.palette[0] || "#4A5BE8")),
                 toggle("colors", "valueByBand", L("Value in its band's color"), objectValue(dv, "colors", "valueByBand", false)),
             ].concat(BANDS.map((b, j) => color("colors", "band" + (j + 1), L(b), objectValue(dv, "colors", "band" + (j + 1), look.empty))), [
                 color("colors", "target", L("Target color"), objectValue(dv, "colors", "target", look.label)),
@@ -229,8 +236,8 @@ export class Visual extends PackVisual implements IVisual {
                 color("colors", "needle", L("Needle color"), objectValue(dv, "colors", "needle", look.label)),
                 color("colors", "ticks", L("Threshold tick color"), objectValue(dv, "colors", "ticks", look.text)),
                 color("colors", "scale", L("Secondary text color"), objectValue(dv, "colors", "scale", look.text)),
-                colorRule("colors", "good", L("Better than the reference"), objectValue(dv, "colors", "good", look.night ? "#5BD08A" : "#137A3F")),
-                colorRule("colors", "bad", L("Worse than the reference"), objectValue(dv, "colors", "bad", look.night ? "#FF7B6E" : "#C0392B")),
+                fx("colors", "good", L("Better than the reference"), objectValue(dv, "colors", "good", look.night ? "#5BD08A" : "#137A3F")),
+                fx("colors", "bad", L("Worse than the reference"), objectValue(dv, "colors", "bad", look.night ? "#FF7B6E" : "#C0392B")),
                 color("colors", "trend", L("Trend line color"), objectValue(dv, "colors", "trend", objectValue(dv, "colors", "value", look.palette[0] || "#4A5BE8"))),
                 color("colors", "axisColor", L("Axis line color"), objectValue(dv, "colors", "axisColor", look.axis)),
             ])),

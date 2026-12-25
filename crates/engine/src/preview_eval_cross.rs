@@ -178,7 +178,7 @@ impl Engine<'_, '_> {
         for c in cols {
             let d = self.col(*c)?;
             self.tick(d.values.len())?;
-            domains.push(Some(Arc::new(d.values.iter().map(V::of_cell).collect())));
+            domains.push(Some(Arc::new(d.values.cells().map(|v| V::of_cell(&v)).collect())));
         }
         let mut budget = MAX_COMBINATIONS;
         let mut out = Vec::new();

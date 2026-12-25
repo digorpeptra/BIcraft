@@ -7,7 +7,8 @@
 //! ([`bicraft_http::write_owner_only`]: mode 0600 on Unix, one owner entry on Windows). It holds,
 //! per login, the SHA-256 of the cookie value (never the value: the file cannot be replayed as a
 //! cookie), the workspace, the identity, the SHA-256 of the API token the login was made with
-//! (`credential`, for a token identity: the login ends when that token is removed or replaced)
+//! (`credential`, for a token identity: the login ends when that token is removed or replaced),
+//! the session at its provider (`session`, for an OIDC identity: a logout there ends the login)
 //! and the two deadlines as Unix seconds. Logins whose
 //! deadline passed are dropped on load; an unreadable or malformed file starts with no login
 //! (the server logs why) rather than refusing to start.
@@ -17,8 +18,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bicraft_auth::Identity;
 use bicraft_auth::b64;
+use bicraft_auth::{Identity, ProviderSession};
 use serde_json::{Value, json};
 
 /// The file's name in the folder.
@@ -32,6 +33,9 @@ pub(super) struct Login {
     pub(super) workspace: String,
     /// The SHA-256 of the API token a token identity logged in with ([`bicraft_auth::Authenticator::token`]).
     pub(super) credential: Option<[u8; 32]>,
+    /// The session at its provider an OIDC identity's access token came from: the login ends with
+    /// it ([`bicraft_auth::Authenticator::logout`]).
+    pub(super) session: Option<ProviderSession>,
     pub(super) expires: Instant,
     pub(super) idle_until: Instant,
 }
@@ -93,6 +97,10 @@ pub(super) fn load(dir: &Path, max: usize) -> Result<Vec<([u8; 32], Login)>, Str
                         None | Some(Value::Null) => None,
                         Some(c) => Some(b64::unhex(c.as_str()?)?.try_into().ok()?),
                     },
+                    session: match l.get("session") {
+                        None | Some(Value::Null) => None,
+                        Some(s) => Some(ProviderSession::from_json(s)?),
+                    },
                     expires: from_unix(l.get("expires")?.as_u64()?, now, unix)?,
                     idle_until: from_unix(l.get("idle_until")?.as_u64()?, now, unix)?,
                 },
@@ -119,6 +127,7 @@ pub(super) fn save<'a>(
                 "workspace": s.workspace,
                 "identity": s.identity.to_json(),
                 "credential": s.credential.as_ref().map(|c| b64::hex(c)),
+                "session": s.session.as_ref().map(ProviderSession::to_json),
                 "expires": to_unix(s.expires, now, unix),
                 "idle_until": to_unix(s.idle_until, now, unix),
             })

@@ -101,8 +101,12 @@ pub fn missing(session: Session, gl: bool, loads: impl Fn(&str) -> bool) -> Vec<
 /// What to tell the user about the `missing` libraries: each by name, then the packages.
 pub fn message(missing: &[Library]) -> String {
     let list = |of: fn(&Library) -> &'static str| {
-        let mut names: Vec<&str> = missing.iter().map(of).collect();
-        names.dedup();
+        let mut names: Vec<&str> = Vec::new();
+        for name in missing.iter().map(of) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         names.join(" ")
     };
     format!(
@@ -117,6 +121,41 @@ pub fn message(missing: &[Library]) -> String {
         list(|l| l.fedora),
         list(|l| l.arch),
     )
+}
+
+/// Why no window opens when winit could not start (`error`, its text): no graphical session, or
+/// one that does not answer. `var` reads the variables that name the session.
+pub fn no_window(error: &str, var: impl Fn(&str) -> Option<String>) -> String {
+    let set = |name: &str| var(name).filter(|v| !v.is_empty());
+    let named = |names: &[&str]| {
+        let found = names.iter().find_map(|n| Some(format!("{n}={}", set(n)?)));
+        found.unwrap_or_default()
+    };
+    // winit says "os error at FILE.rs:LINE: cause", a path of the machine that built it
+    let cause = error
+        .split_once(".rs:")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .map_or(error, |(_, cause)| cause);
+    match session(&var) {
+        None => "the window cannot open: there is no graphical session (WAYLAND_DISPLAY and DISPLAY are not set).\n\
+                 Start bicraft from a desktop session, or draw its window to a picture: bicraft FILE --render OUT.png\n\
+                 bicraft-cli needs no display."
+            .to_owned(),
+        Some(Session::X11) => format!(
+            "the window cannot open: the X11 session {} does not answer ({cause})",
+            named(&["DISPLAY"])
+        ),
+        Some(Session::Wayland) => {
+            let mut text = format!(
+                "the window cannot open: the Wayland session {} does not answer ({cause})",
+                named(&["WAYLAND_DISPLAY", "WAYLAND_SOCKET"])
+            );
+            if set("DISPLAY").is_some() {
+                text.push_str("\nTo use the X11 session instead: env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bicraft");
+            }
+            text
+        }
+    }
 }
 
 /// What to add when the window found no way to draw: the drivers are the system's.
@@ -242,10 +281,40 @@ mod tests {
         // one Arch package has both libX11 libraries: named once
         let text = message(&missing(Session::X11, false, |s| !s.starts_with("libX11")));
         assert!(text.contains("pacman -S libx11\n"), "{text}");
+        // and so are the two Wayland ones, though libxkbcommon comes between them
+        let text = message(&missing(Session::Wayland, true, |_| false));
+        assert!(text.contains("pacman -S wayland libxkbcommon\n"), "{text}");
         // a Wayland window needs no X11 library, and libwayland-egl for OpenGL only
         assert!(missing(Session::Wayland, true, |s| !s.starts_with("libX")).is_empty());
         let egl = lacks("libwayland-egl.so.1");
         assert!(missing(Session::Wayland, false, egl).is_empty());
         assert_eq!(missing(Session::Wayland, true, egl), [WAYLAND_EGL]);
+    }
+    #[test]
+    fn a_session_that_does_not_answer_is_named_without_the_builders_paths() {
+        let said = |vars: &[(&str, &str)]| {
+            no_window(
+                "winit EventLoopError: os error at /build/winit/src/mod.rs:788: Failed to open connection",
+                |name| {
+                    vars.iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| (*v).to_owned())
+                },
+            )
+        };
+        let none = said(&[]);
+        assert!(
+            none.contains("no graphical session") && none.contains("--render"),
+            "{none}"
+        );
+        let x11 = said(&[("DISPLAY", ":77"), ("WAYLAND_DISPLAY", "")]);
+        assert!(x11.contains("DISPLAY=:77 ") && x11.contains("(Failed to open connection)"));
+        let wayland = said(&[("WAYLAND_DISPLAY", "wayland-9")]);
+        assert!(wayland.contains("WAYLAND_DISPLAY=wayland-9 ") && !wayland.contains("X11"));
+        // an X11 session next to it is offered
+        assert!(said(&[("WAYLAND_DISPLAY", "wayland-9"), ("DISPLAY", ":0")]).contains("X11"));
+        for text in [none, x11, wayland] {
+            assert!(!text.contains("/build/"), "{text}");
+        }
     }
 }

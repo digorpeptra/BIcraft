@@ -45,7 +45,11 @@ fn snap_settings(app: &App) -> Value {
 
 /// Whether the report's visual queries are paused (the snapshot's `report.settings.paused`).
 pub fn paused(app: &App) -> bool {
-    snap_settings(app).get("paused").and_then(Value::as_bool) == Some(true)
+    app.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/report/settings/paused"))
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 fn call(id: &'static str, params: Value) -> Call {
@@ -406,7 +410,7 @@ pub fn slicer_apply(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool 
         let resp = ui.interact(b, id, if waits { Sense::click() } else { Sense::hover() });
         // the name starts with the visible label; the state says whether a change waits
         let state = if waits {
-            l.t("changes waiting", "changements en attente")
+            l.t("changes waiting", "modifications en attente")
         } else {
             l.t("nothing to apply", "rien à appliquer")
         };

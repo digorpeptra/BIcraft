@@ -338,6 +338,33 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 | License | UPL-1.0 OR Apache-2.0, used here under Apache-2.0. Copyright Oracle and/or its affiliates. |
 | Used in | `crates/oracle/src/proto.rs`, `auth.rs`, `conn.rs`, `types.rs` and `fake.rs` (docs/formats/oracle.md): the TNS packet layouts, the TTC message and function codes, the capability bytes, the field versions, the O5LOGON key derivations, the value encodings, and the data-types table as numbers. Only these facts are used; no code is copied. |
 
+## ReportLab, a Python library that writes PDF files (BSD-3-Clause, facts only)
+
+| | |
+|---|---|
+| Component | The codes and glyph names of the `Symbol` and `ZapfDingbats` fonts in `reportlab/pdfbase/_fontdata_enc_symbol.py` and `_fontdata_enc_zapfdingbats.py`, release 5.2.0 |
+| Upstream | <https://www.reportlab.com/> |
+| License | BSD-3-Clause. Copyright (c) 2000-2026, ReportLab Inc. |
+| Used in | `crates/data/src/pdf/symbol.rs` (docs/formats/pdf.md): the codes of these two standard fonts (ISO 32000-1 Annex D.5, D.6). Only these facts are used; no code is copied. |
+
+## Adobe Glyph List (BSD-3-Clause, facts only)
+
+| | |
+|---|---|
+| Component | The characters of the glyph names of the `Symbol` and `ZapfDingbats` fonts, as `fontTools/agl.py` of fontTools 4.69.1 (MIT) carries the list at commit `4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6` |
+| Upstream | <https://github.com/adobe-type-tools/agl-aglfn> |
+| License | BSD-3-Clause. Copyright 2002-2019 Adobe. |
+| Used in | `crates/data/src/pdf/symbol.rs` (docs/formats/pdf.md): the character each name stands for. Only these facts are used; no code is copied. |
+
+## Liberation fonts (SIL Open Font License 1.1, measurements only)
+
+| | |
+|---|---|
+| Component | The advance widths of Liberation Sans and Liberation Serif 2.1.5 (regular, bold, italic, bold italic) |
+| Upstream | <https://github.com/liberationfonts/liberation-fonts> |
+| License | SIL Open Font License 1.1. The fonts are not part of BIcraft. |
+| Used in | `crates/data/src/pdf/metrics.rs` (docs/formats/pdf.md): the widths of the standard PDF fonts drawn to the same metrics, for files that leave them out. |
+
 ## Rust crates used by the renderer
 
 `bicraft-render` uses tiny-skia (BSD-3-Clause), skrifa and read-fonts (MIT OR Apache-2.0),
@@ -429,10 +456,11 @@ and a comment naming the icon and its licence. The French search words in
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
 `crates/databricks`, `crates/webdata`, `crates/sqlserver`, `crates/postgres` and `crates/mysql` (which use
-`rustls`, `aws-lc-rs` and `webpki-roots` directly for TDS, PostgreSQL and MySQL encryption; `crates/postgres`
+`rustls` and `aws-lc-rs` directly for TDS, PostgreSQL and MySQL encryption, with the authorities
+`crates/env` reads: `webpki-roots`, the system's and an organization's own; `crates/postgres`
 also uses `aws-lc-rs` for SCRAM-SHA-256, `base64` and `md5` (MIT OR Apache-2.0) for its sign-in exchanges,
-`crates/mysql` `aws-lc-rs` for the SHA-1 and SHA-256 of its sign-in exchanges; `crates/exasol` `rustls`,
-`aws-lc-rs` and `webpki-roots` for its TLS and WebSocket key, `base64` and `num-bigint` (MIT OR Apache-2.0) for
+`crates/mysql` `aws-lc-rs` for the SHA-1 and SHA-256 of its sign-in exchanges; `crates/exasol` `rustls` and
+`aws-lc-rs` for its TLS and WebSocket key, `base64` and `num-bigint` (MIT OR Apache-2.0) for
 its RSA password encryption; `crates/oracle` `rustls` and `aws-lc-rs` for its TLS and sign-in hashes, `aes`,
 `cipher`, `inout` and `md5` (MIT OR Apache-2.0) for O5LOGON's AES and 11g session key), and so the
 `bicraft-cli` binary and the desktop app, link these crates from crates.io, under their own permissive
@@ -451,9 +479,19 @@ licence file, shipped with them, is `licenses/aws-lc/LICENSE`.
 | `aws-lc-rs` | ISC AND (Apache-2.0 OR ISC) |
 | `aws-lc-sys` (AWS-LC, `licenses/aws-lc/LICENSE`) | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
 | `rustls-webpki`, `untrusted` | ISC |
+| `rustls-native-certs` (reads the system's certificate store) | Apache-2.0 OR ISC OR MIT |
+| `openssl-probe`, `security-framework`, `security-framework-sys`, `core-foundation` (macOS) | MIT OR Apache-2.0 |
+| `schannel` (Windows) | MIT |
 | `subtle` | BSD-3-Clause |
 | `webpki-roots` (Mozilla's root certificates) | CDLA-Permissive-2.0 |
 | `rpassword`, `rtoolbox` (CLI masked prompt) | Apache-2.0 |
+
+## The Linux programs' memory allocator
+
+On Linux, `bicraft-cli` and the desktop app link `mimalloc` and `libmimalloc-sys` (MIT, from crates.io),
+which compile mimalloc, the C library of Microsoft Corporation and Daan Leijen (MIT, its licence file, shipped with
+the programs: `licenses/mimalloc/LICENSE-MIT-mimalloc`), into them: it gives back to the system the memory that
+queries free ([docs/beyond-ram.md](docs/beyond-ram.md#memory-while-questions-are-answered)). No source was copied.
 
 ## Connector sign-in: Windows authentication and the credential store
 
@@ -467,6 +505,7 @@ copied; [docs/sign-in.md](docs/sign-in.md)):
 | `winauth`, `md5`, `base64` 0.10, `rand` 0.7, `rand_core`, `rand_chacha`, `rand_hc`, `ppv-lite86`, `getrandom` 0.1, `winapi` and its `winapi-*-pc-windows-gnu` crates | MIT OR Apache-2.0 |
 | `byteorder` | Unlicense OR MIT |
 | `keyring-core`, `windows-native-keyring-store` (Windows only) | MIT OR Apache-2.0 |
+| `memory-stats` (Windows and macOS only) | MIT OR Apache-2.0 |
 
 ## TypeScript compiler of custom visual projects (swc)
 
@@ -479,6 +518,9 @@ under its own licence (no source was copied):
 | `swc_bundler`, `swc_common`, `swc_ecma_ast`, `swc_ecma_codegen`, `swc_ecma_loader`, `swc_ecma_parser`, `swc_ecma_transforms_base`, `swc_ecma_transforms_typescript` and the swc crates they use (`swc_atoms`, `swc_visit`, `swc_ecma_utils`, `swc_ecma_visit`, `swc_ecma_transforms_optimization`, `swc_ecma_transforms_react`, `swc_graph_analyzer`, `hstr`, …) | Apache-2.0 |
 | `anyhow`, `petgraph`, `stacker`, `psm`, `relative-path`, `bumpalo` and the other crates they pull in | MIT OR Apache-2.0, MIT, BSL-1.0 (`ryu`, `dragonbox_ecma`) or Unicode-3.0 (`icu_*`) |
 
+`crates/engine` also calls `stacker` itself, for the stack of measures nested deep
+(`crates/engine/src/preview_eval_stack.rs`).
+
 ## YAML reader of `bicraft-cli test`
 
 `crates/engine` (and so the `bicraft-cli` binary) links these crates from crates.io to read
@@ -489,16 +531,36 @@ copied):
 |---|---|
 | `yaml-rust2`, `arraydeque`, `hashlink` | MIT OR Apache-2.0 |
 
+## East Asian code pages of text files
+
+`crates/data` (`bicraft-data`, `crates/data/src/codepage.rs`), and so every binary that evaluates Power Query M,
+links this crate from crates.io, unmodified and under its own permissive licence (no source was copied):
+
+| Crate | Licence |
+|---|---|
+| `encoding_rs` (Copyright Mozilla Foundation; the tables of the WHATWG Encoding Standard, Copyright WHATWG) | (Apache-2.0 OR MIT) AND BSD-3-Clause |
+
 ## ZSTD decoder of the Parquet and DuckDB readers
 
 `crates/parquet` (`bicraft-parquet`, which reads Parquet files for `Parquet.Document`) and
 `crates/duckdb` (`bicraft-duckdb`, which reads DuckDB database files' ZSTD string segments), and
 so every binary that evaluates Power Query M, link this crate from crates.io, unmodified and
-under its own permissive licence (no source was copied); GZIP pages use `flate2`, already linked:
+under its own permissive licence (no source was copied); GZIP pages use `flate2`, already linked. Since
+2026-12-24 the Parquet reader decompresses most pages itself, with decoders written from RFC 1951, 1952
+and 8878 (`crates/parquet/src/inflate.rs`, `zstd.rs`), and hands these crates what they refuse:
 
 | Crate | Licence |
 |---|---|
 | `ruzstd` | MIT |
+
+## Brotli decoder of the Parquet reader
+
+`crates/parquet` links this crate from crates.io, unmodified and under its own permissive licence (no
+source was copied), with its safe code only; the static dictionary of RFC 7932 comes with it:
+
+| Crate | Licence |
+|---|---|
+| `brotli-decompressor`, `alloc-no-stdlib`, `alloc-stdlib` | BSD-3-Clause/MIT; the allocators BSD-3-Clause |
 
 ## AppImage type 2 runtime (MIT; the Linux AppImage only)
 

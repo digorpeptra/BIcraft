@@ -29,26 +29,33 @@ const OT_KPI: i64 = 12;
 impl Store {
     /// Removes a column (user or system) with its storage, attribute hierarchy and `H$` table.
     pub(crate) fn drop_column(&mut self, column_id: i64) -> Result<(), Error> {
-        if let Some(cs) = self.reference("Column", column_id, "ColumnStorageID") {
-            self.drop_column_storage(cs);
-        }
-        for cs in self.ids_where("ColumnStorage", "ColumnID", column_id) {
-            self.drop_column_storage(cs);
-        }
-        let mut hierarchies = self.ids_where("AttributeHierarchy", "ColumnID", column_id);
-        if let Some(ah) = self.reference("Column", column_id, "AttributeHierarchyID")
-            && !hierarchies.contains(&ah)
-        {
-            hierarchies.push(ah);
-        }
-        for ah in hierarchies {
-            self.drop_attribute_hierarchy(ah)?;
-        }
+        self.drop_column_data(column_id)?;
         for table in ["PerspectiveColumn", "ColumnPermission", "Variation"] {
             for id in self.ids_where(table, "ColumnID", column_id) {
                 self.drop_dependents(variation_kind(table), id);
                 self.delete(table, id);
             }
+        }
+        // What other columns, calendars and parameters say of it: the edited model no longer does.
+        for v in self.ids_where("Variation", "DefaultColumnID", column_id) {
+            self.drop_dependents(variation_kind("Variation"), v);
+            self.delete("Variation", v);
+        }
+        for col in ["ColumnID", "BaseColumnID"] {
+            for a in self.ids_where("AlternateOf", col, column_id) {
+                self.drop_alternate_of(a);
+            }
+        }
+        for g in self.ids_where("GroupByColumn", "GroupingColumnID", column_id) {
+            self.drop_dependents(ot::GROUP_BY_COLUMN, g);
+            self.delete("GroupByColumn", g);
+        }
+        for r in self.ids_where("CalendarColumnReference", "ColumnID", column_id) {
+            self.drop_dependents(ot::CALENDAR_COLUMN_REFERENCE, r);
+            self.delete("CalendarColumnReference", r);
+        }
+        for e in self.ids_where("Expression", "ParameterValuesColumnID", column_id) {
+            self.set("Expression", e, "ParameterValuesColumnID", 0.into());
         }
         // Its related column details (a field parameter's grouping) and their group-by columns.
         let mut details = self.ids_where("RelatedColumnDetails", "ColumnID", column_id);
@@ -68,6 +75,67 @@ impl Store {
         self.drop_dependents(ot::COLUMN, column_id);
         self.delete("Column", column_id);
         Ok(())
+    }
+
+    fn drop_alternate_of(&mut self, id: i64) {
+        if let Some(owner) = self.reference("AlternateOf", id, "ColumnID") {
+            self.set("Column", owner, "AlternateOfID", 0.into());
+        }
+        self.drop_dependents(ot::ALTERNATE_OF, id);
+        self.delete("AlternateOf", id);
+    }
+
+    fn drop_calendar(&mut self, id: i64) {
+        for g in self.ids_where("CalendarColumnGroup", "CalendarID", id) {
+            for r in self.ids_where("CalendarColumnReference", "CalendarColumnGroupID", g) {
+                self.drop_dependents(ot::CALENDAR_COLUMN_REFERENCE, r);
+                self.delete("CalendarColumnReference", r);
+            }
+            self.drop_dependents(ot::CALENDAR_COLUMN_GROUP, g);
+            self.delete("CalendarColumnGroup", g);
+        }
+        self.drop_dependents(ot::CALENDAR, id);
+        self.delete("Calendar", id);
+    }
+
+    /// Removes a column's storage, attribute hierarchy and `H$` table, and leaves its row. Returns
+    /// the highest `DataVersion` they had.
+    pub(crate) fn drop_column_data(&mut self, column_id: i64) -> Result<i64, Error> {
+        let version = self.data_version(column_id);
+        if let Some(cs) = self.reference("Column", column_id, "ColumnStorageID") {
+            self.drop_column_storage(cs);
+        }
+        for cs in self.ids_where("ColumnStorage", "ColumnID", column_id) {
+            self.drop_column_storage(cs);
+        }
+        let mut hierarchies = self.ids_where("AttributeHierarchy", "ColumnID", column_id);
+        if let Some(ah) = self.reference("Column", column_id, "AttributeHierarchyID")
+            && !hierarchies.contains(&ah)
+        {
+            hierarchies.push(ah);
+        }
+        for ah in hierarchies {
+            self.drop_attribute_hierarchy(ah)?;
+        }
+        Ok(version)
+    }
+
+    /// The highest `DataVersion` of a column's storage rows (0: none).
+    fn data_version(&self, column_id: i64) -> i64 {
+        let mut versions = Vec::new();
+        let mut of = |table: &str, owner: &str, id: i64| {
+            for row in self.ids_where(table, owner, id) {
+                versions.extend(self.int(table, row, "DataVersion"));
+            }
+        };
+        for cs in self.ids_where("ColumnStorage", "ColumnID", column_id) {
+            of("DictionaryStorage", "ColumnStorageID", cs);
+            of("ColumnPartitionStorage", "ColumnStorageID", cs);
+        }
+        for ah in self.ids_where("AttributeHierarchy", "ColumnID", column_id) {
+            of("AttributeHierarchyStorage", "AttributeHierarchyID", ah);
+        }
+        versions.into_iter().max().unwrap_or(0).max(0)
     }
 
     fn drop_column_storage(&mut self, cs: i64) {
@@ -274,6 +342,12 @@ impl Store {
             self.drop_dependents(ot::SET, set);
             self.delete("Set", set);
         }
+        for c in self.ids_where("Calendar", "TableID", table_id) {
+            self.drop_calendar(c);
+        }
+        for a in self.ids_where("AlternateOf", "BaseTableID", table_id) {
+            self.drop_alternate_of(a);
+        }
         for rp in self.ids_where("RefreshPolicy", "TableID", table_id) {
             self.delete("RefreshPolicy", rp);
         }
@@ -348,6 +422,9 @@ impl Store {
         for pm in self.ids_where("PerspectiveMeasure", "MeasureID", measure_id) {
             self.delete("PerspectiveMeasure", pm);
         }
+        for m in self.ids_where("Model", "DefaultMeasureID", measure_id) {
+            self.set("Model", m, "DefaultMeasureID", 0.into());
+        }
         self.drop_dependents(ot::MEASURE, measure_id);
         self.delete("Measure", measure_id);
     }
@@ -371,6 +448,10 @@ impl Store {
         }
         for p in self.ids_where("PerspectiveHierarchy", "HierarchyID", hierarchy_id) {
             self.delete("PerspectiveHierarchy", p);
+        }
+        for v in self.ids_where("Variation", "DefaultHierarchyID", hierarchy_id) {
+            self.drop_dependents(variation_kind("Variation"), v);
+            self.delete("Variation", v);
         }
         self.drop_dependents(ot::HIERARCHY, hierarchy_id);
         self.delete("Hierarchy", hierarchy_id);

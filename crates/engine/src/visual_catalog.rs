@@ -30,7 +30,6 @@ pub(crate) fn unknown_type_warning(visual_type: Option<&str>) -> Option<String> 
 /// - `Ok(Some(warning))`: not checked, because the visual type is unknown (custom visual);
 /// - `Err`: unknown object or property (with a "did you mean" hint) or a bad value (what is
 ///   expected: type, allowed values, range).
-#[allow(dead_code)] // the entry point for other formatting modules (selectors, conditional formatting)
 pub(crate) fn check_object_entry(
     visual_type: Option<&str>,
     object: &str,

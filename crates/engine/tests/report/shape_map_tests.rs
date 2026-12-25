@@ -459,6 +459,100 @@ fn a_map_of_a_countrys_regions_is_keyed_and_matched() {
 
 /// A model's data categories, on columns and on the levels of a hierarchy, decide where the map
 /// drawn from the engine's snapshot puts its locations; the level above settles homonyms.
+/// What a map can be matched by is read before the map is added, and nothing is written.
+#[test]
+fn the_properties_of_a_map_are_counted_before_it_is_added() {
+    let mut s = session();
+    let v = add(
+        &mut s,
+        "shapeMap",
+        json!([{"role": "Category", "field": "Places[Region]"}]),
+    );
+    let p = page(&s);
+    let (before, revision) = (report(&s).clone(), s.revision);
+    let r = run(
+        &mut s,
+        "shape_map.properties",
+        json!({"page": p, "visual": v, "data": TOPO}),
+    );
+    // the column holds west, East and North
+    assert_eq!((&r["areas"], &r["locations"]), (&json!(2), &json!(3)), "{r}");
+    let matched: Vec<(&str, u64)> = r["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["matched"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(matched, [("id", 1), ("name", 1)], "{r}");
+    assert_eq!(*report(&s), before);
+    assert_eq!(s.revision, revision);
+    // without a map, the one the visual has; none is an error
+    let none = s
+        .execute("shape_map.properties", &json!({"page": p, "visual": v}))
+        .unwrap_err();
+    assert!(none.to_string().contains("no custom map"), "{none}");
+    run(
+        &mut s,
+        "shape_map.set_map",
+        json!({"page": p, "visual": v, "data": TOPO, "key": "name"}),
+    );
+    let own = run(&mut s, "shape_map.properties", json!({"page": p, "visual": v}));
+    assert_eq!(own["areas"], 2, "{own}");
+    // a visual without a location: the properties alone
+    let bare = add(&mut s, "shapeMap", json!([]));
+    let r = run(
+        &mut s,
+        "shape_map.properties",
+        json!({"page": p, "visual": bare, "builtin": "world_countries"}),
+    );
+    assert!(
+        r["locations"].is_null() && r["properties"][0]["matched"].is_null(),
+        "{r}"
+    );
+    assert_eq!(r["properties"][0]["name"], "id");
+}
+
+/// The live viewer's page gets each map as a picture with its places' tooltips and clicks.
+#[test]
+fn the_viewer_gets_a_drawing_of_each_map() {
+    let mut s = session();
+    let total = json!([{"role": "Category", "field": "Places[Region]"},
+                       {"role": "Y", "field": "Average(Places[Lat])"},
+                       {"role": "X", "field": "Average(Places[Lon])"}]);
+    let bubbles = add(&mut s, "map", total);
+    let shape = add(
+        &mut s,
+        "shapeMap",
+        json!([{"role": "Category", "field": "Places[Region]"}]),
+    );
+    let p = page(&s);
+    run(
+        &mut s,
+        "shape_map.set_map",
+        json!({"page": p, "visual": shape, "data": TOPO}),
+    );
+    let mut snap = s.snapshot();
+    let assets = bicraft_engine::view_drawings::add_drawings(&mut snap, &std::collections::HashMap::new());
+    assert_eq!(assets.len(), 2);
+    for (v, places) in [(&bubbles, 3), (&shape, 2)] {
+        let v = snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == v.as_str())
+            .unwrap();
+        let d = &v["drawing"];
+        assert!(assets.iter().any(|a| d["asset"] == a.id.as_str()), "{d}");
+        let clicks = d["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["action"]["point"].is_array() && !h["tip"].as_array().unwrap().is_empty())
+            .count();
+        assert_eq!(clicks, places, "{d}");
+    }
+}
+
 #[test]
 fn data_categories_and_drilling_place_the_locations_of_a_map() {
     let mut s = session();
@@ -487,6 +581,7 @@ fn data_categories_and_drilling_place_the_locations_of_a_map() {
         let o = bicraft_render::RenderOptions {
             system_fonts: false,
             hits: true,
+            raw: true,
             ..bicraft_render::RenderOptions::default()
         };
         let none = std::collections::HashMap::<String, Vec<u8>>::new();

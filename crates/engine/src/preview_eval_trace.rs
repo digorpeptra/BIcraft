@@ -151,6 +151,11 @@ pub(in crate::preview) struct Trace {
     dropped: u64,
     /// Time of the top-level requests.
     storage: Duration,
+    /// Steps the evaluator counted against its cap on work ([`Engine::tick`]).
+    work: u64,
+    /// Rows the general evaluator read or evaluated an expression for one by one, where no scan nor any
+    /// other shorter way answered.
+    one_by_one: u64,
     /// Labels of bitmap filters (counting their bits reads the whole bitmap), by the bitmap's
     /// address and column; the bitmap is kept alive here so that its address stays its own. The
     /// cells of a grouping reuse the same bitmaps request after request.
@@ -186,6 +191,8 @@ impl Trace {
             open: Vec::new(),
             dropped: 0,
             storage: Duration::ZERO,
+            work: 0,
+            one_by_one: 0,
             labels: HashMap::new(),
             code_labels: HashMap::new(),
             names: HashMap::new(),
@@ -198,6 +205,11 @@ impl Trace {
     /// column store's codes (`why` `None`), or from the evaluated rows, `why` not the codes.
     pub(in crate::preview) fn continuous_axis(&mut self, why: Option<&str>) {
         self.continuous_axis = Some(why.map(|w| clip(w.to_string()).to_string()));
+    }
+
+    /// An evaluation ends, after `work` steps.
+    pub(super) fn evaluated(&mut self, work: u64) {
+        self.work = self.work.saturating_add(work);
     }
 
     fn begin(&mut self, r: Request) {
@@ -301,6 +313,8 @@ impl Trace {
             "cache_hits": hits,
             "rows_scanned": scanned,
             "rows_materialized": materialized,
+            "work_units": self.work,
+            "rows_one_by_one": self.one_by_one,
             "requests": list,
             "requests_dropped": self.dropped,
         });
@@ -319,6 +333,23 @@ impl Trace {
     }
 }
 
+/// Takes the times and the evaluator's own counts, which tell as much, out of a query's detail ([`Trace::to_json`]).
+pub(super) fn untimed(detail: &mut Value) {
+    if let Some(o) = detail.as_object_mut() {
+        o.retain(|k, _| !k.ends_with("_ms") && k != "work_units" && k != "rows_one_by_one");
+    }
+    for r in detail
+        .get_mut("requests")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(o) = r.as_object_mut() {
+            o.remove("ms");
+        }
+    }
+}
+
 /// The DAX function of an aggregation, as the detail names it.
 fn agg_word(a: Agg) -> &'static str {
     match a {
@@ -327,6 +358,7 @@ fn agg_word(a: Agg) -> &'static str {
         Agg::Min => "MIN",
         Agg::Max => "MAX",
         Agg::Median => "MEDIAN",
+        Agg::Percentile(nth) => nth.function(),
         Agg::StdDev => "STDEV.S",
         Agg::Var => "VAR.S",
         Agg::StdDevP => "STDEV.P",
@@ -372,7 +404,9 @@ impl Engine<'_, '_> {
         for f in filters.iter().take(MAX_FILTERS) {
             let bits = match &f.kind {
                 FKind::Codes(b) | FKind::Rows(b) => Some(b),
-                FKind::Link(_) | FKind::Fact(..) | FKind::Cond(_) => None,
+                FKind::Link(_) | FKind::Fact(..) | FKind::Cond(_) | FKind::Row(_) | FKind::Together(_) => {
+                    None
+                }
                 FKind::Code(x) => {
                     let Some(c) = f.cols.first().copied() else {
                         labels.push(clip(self.filter_label(f)));
@@ -521,6 +555,14 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// The general evaluator takes `rows` rows one by one.
+    #[inline]
+    pub(super) fn trace_one_by_one(&mut self, rows: usize) {
+        if let Some(tr) = self.ctx.st.trace.as_mut() {
+            tr.one_by_one = tr.one_by_one.saturating_add(rows as u64);
+        }
+    }
+
     /// The innermost request scanned `rows` rows.
     #[inline]
     pub(super) fn trace_scanned(&mut self, rows: usize) {
@@ -554,8 +596,11 @@ impl Engine<'_, '_> {
             let d = first
                 .and_then(|c| self.cols.get(c))
                 .and_then(|i| i.data.clone())?;
-            let cell = d.values.get(code as usize)?;
-            Some(match cell {
+            // (nor reads one)
+            if d.values.unread() > 0 || code as usize >= d.values.len() {
+                return None;
+            }
+            Some(match d.values.cell(code as usize).as_ref() {
                 CellValue::Null => "BLANK()".to_string(),
                 CellValue::Text(s) => format!("\"{}\"", s.replace('"', "\"\"")),
                 other => text_of(&V::of_cell(other)),
@@ -593,11 +638,15 @@ impl Engine<'_, '_> {
                 let kept = rows.iter().take(all).filter(|b| **b).count();
                 format!("'{table}': {kept} of {all} rows")
             }
+            FKind::Row(r) => {
+                let name = self.tabs.get(f.table).map_or("", |i| i.name.as_str());
+                format!("'{name}': row {}", u64::from(*r).saturating_add(1))
+            }
             FKind::Link(l) => {
                 let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();
                 format!("'{}' rows reaching the same '{}' rows", name(f.table), name(l.to))
             }
-            FKind::Cond(_) => {
+            FKind::Cond(_) | FKind::Together(_) => {
                 let cols: Vec<String> = f.cols.iter().map(|c| self.col_name(*c)).collect();
                 format!("a condition on {}", cols.join(", "))
             }

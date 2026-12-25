@@ -1,0 +1,1 @@
+{"value":[{"PartitionKey":"eu","RowKey":"1","Timestamp":"2026-12-14T09:30:05.1234567Z","N@odata.type":"Edm.Int64","N":"12","D@odata.type":"Edm.Double","D":"NaN","B@odata.type":"Edm.Binary","B":"AQIDBA==","T@odata.type":"Edm.DateTime","T":"2013-08-02T17:37:43.9004348Z","I":7,"F":1.5,"S":"x","L":true}]}

@@ -141,10 +141,11 @@ fn read_report(s: &Session, path: &Path) -> Result<Report, String> {
         Some("pbix") => {
             let package = bicraft_opc::Package::open_deferring(
                 path,
-                &bicraft_opc::ReadLimits::default(),
+                &crate::sandbox::package_limits(),
                 &[bicraft_pbix::DATA_MODEL],
             )
             .map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::sandbox::check_package(&package)?;
             crate::turn::read_package(&package).map_err(|e| e.to_string())
         }
         _ if ext.as_deref() == Some("pbip") || path.is_dir() => {
@@ -230,13 +231,19 @@ fn candidates(s: &Session) -> Vec<PathBuf> {
         }
     }
     let folder = if here.is_dir() { Some(here) } else { here.parent() };
-    if let Some(dir) = folder.filter(|d| !d.as_os_str().is_empty())
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
+    // (a file named without its folder is in the current one)
+    let listed = folder.map(|d| {
+        if d.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            d
+        }
+    });
+    if let (Some(dir), Some(Ok(entries))) = (folder, listed.map(std::fs::read_dir)) {
         let mut files: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .take(10_000)
-            .map(|e| e.path())
+            .map(|e| dir.join(e.file_name()))
             .filter(|p| is_report_file(p) && !same(p))
             .collect();
         files.sort();
@@ -284,7 +291,7 @@ pub(crate) fn handoff_for(
         .and_then(Value::as_str)
         .ok_or("`report` must be the other report's path")?;
     let target = p.get("target");
-    let report = s.report.as_ref().ok_or("the session has no report")?;
+    let report = crate::report::report_ref(s)?;
     if !allowed(report) {
         return Err(
             "the report does not allow cross-report drillthrough (report.settings {cross_report_drillthrough: true})"
@@ -300,7 +307,7 @@ pub(crate) fn handoff_for(
         .iter()
         .find(|p| p.name == name)
         .or_else(|| other.pages.iter().find(|p| p.display_name == name))
-        .ok_or_else(|| format!("the other report has no page `{name}`"))?;
+        .ok_or_else(|| format!("the other report: {}", crate::not_found::page(&other, name)))?;
     if drill::page_kind(t) != Some("Drillthrough") || !drill::cross_report(t) {
         return Err(format!(
             "page `{}` of the other report is not a cross-report drillthrough page",
@@ -415,7 +422,7 @@ pub(crate) fn apply(
         .iter()
         .find(|x| x.name == which)
         .or_else(|| report.pages.iter().find(|x| x.display_name == which))
-        .ok_or_else(|| format!("no page `{which}`"))?;
+        .ok_or_else(|| crate::not_found::page(report, which))?;
     if drill::page_kind(t) != Some("Drillthrough") || !drill::cross_report(t) {
         return Err(format!(
             "page `{}` is not a cross-report drillthrough page",

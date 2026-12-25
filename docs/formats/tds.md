@@ -24,6 +24,7 @@ reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HA
 | PRELOGIN | version, `ENCRYPTION = ENCRYPT_ON`, `INSTOPT`, `THREADID`, `MARS` off; an answer of `ENCRYPT_OFF` or `ENCRYPT_NOT_SUP` is refused: nothing is sent unencrypted |
 | TLS | rustls (TLS 1.2 and 1.3), handshake records wrapped in PRELOGIN packets as `[MS-TDS]` 2.2.6.5 says, then raw TLS for the rest of the connection; the server certificate is checked against the Mozilla roots (webpki-roots), the PEM file of `BICRAFT_SQLSERVER_CA_FILE`, and the name typed; `BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE=1` skips the check (Desktop's *Trust server certificate*). The certificate a SQL Server given none makes for itself is an X.509 version 1 one, which the certificate reader refuses: when any certificate is trusted, the handshake's signature under a certificate that cannot be read is not checked (a signature under a certificate nobody vouches for says nothing about the server); without that trust the connection is refused |
 | LOGIN7 | TDS 7.4, packet size 4096 (the server's `PACKETSIZE` change is followed), the user, the password (nibble-swapped and XOR `0xA5`, as the spec says), the database, application name `BIcraft`, client library `bicraft` |
+| Packets | a message longer than a packet is sent packet by packet, each a TLS record of its own (2026-12-23): SQL Server 2022 closed the connection on a record that held more than one, so every statement past about 2 000 characters failed (*the server's answer ended early*) |
 | Routing | an `ENVCHANGE` type 20 (Azure SQL gateway) is followed once, to the host and port it names |
 | Batch | one `SQLBatch` per statement, with the transaction descriptor header; the answer is read token by token, every value bounded (256 MiB per value, 4096 columns) |
 
@@ -205,11 +206,11 @@ gets its `COLLATE`. Tried against the fake server only.
 `varchar`, `char` and `text` columns are read through `CAST(… AS nvarchar(n))` so that their
 text arrives as UTF-16 whatever the code page. A native query's result is sent as it is: its
 values are decoded from the code page of their collation (`crates/sqlserver/src/codepage.rs`,
-2026-12-23): UTF-8, 1250 to 1258, 874, 437 and 850. The code page of a collation is the one its
+2026-12-23): UTF-8, 1250 to 1258, 874, 437 and 850, and 932, 936, 949 and 950 since 2026-12-24. The code page of a collation is the one its
 sort order id (`SQL_*` collations) or its LCID's language has, read from SQL Server 2022's own
 answers to the documented `fn_helpcollations()` and `COLLATIONPROPERTY(name, 'CodePage')`; the
-characters are Unicode's public mappings of the code pages. A value of a double-byte code page
-(932, 936, 949, 950), of Bosnian or Azeri (two scripts under one language id) or of a collation
+characters are Unicode's public mappings of the code pages (the WHATWG Encoding Standard's for the
+double-byte ones). A value of Bosnian or Azeri (two scripts under one language id) or of a collation
 without a code page is an error that asks for the cast, unless it is ASCII.
 
 ## Types
@@ -276,6 +277,8 @@ table in `tempdb` and drops it.
 | A table with `rowversion`, `hierarchyid` and `geography` columns loaded as it is; date, time and date-and-time parameters of a native query | the other columns' rows; the values given |
 | Native queries: several result sets, messages, an error after rows, a second batch separator, unnamed and repeated columns, Cyrillic, Polish and Greek `varchar` | unnamed or repeated columns failed the load and only Windows-1252 was read (fixed) |
 | A statement past `CommandTimeout`, a database that does not exist | given up; the server's message |
+| Statements of 10 to 20 000 characters (2026-12-23, G482) | those longer than a packet failed (fixed, *Connection*) |
+| Random folded queries over difficult tables, DirectQuery visuals of a star schema and of difficult values (2026-12-23, G482) | those of the rows imported ([data-sources.md](data-sources.md), *Compared on real databases*) |
 
 ## Not done
 

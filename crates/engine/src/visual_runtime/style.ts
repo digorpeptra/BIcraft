@@ -396,7 +396,7 @@ export function clipTo(s: string, n: number): string {
 }
 
 /** A text's estimated width, as the layouts estimate it. */
-function estW(s: string, size: number): number {
+export function estW(s: string, size: number): number {
     return widthUnits(s) * size * 0.55;
 }
 
