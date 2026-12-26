@@ -323,16 +323,68 @@ fn format_strings_are_written_as_the_renderer_does() {
     let Some(out) = crate::viewer_page::draw_with_node(&json!([{"formats": input}])) else {
         return;
     };
+    let groups = groups_of_another_cldr(&month_cultures());
     let mut diffs = Vec::new();
     for ((culture, f, x, kind, ty), page) in cases.iter().zip(out[0].as_array().unwrap()) {
         // the page writes a narrow no-break space as a plain one
         let plain = |t: &str| t.replace('\u{202f}', "\u{a0}");
-        let ours = plain(&bicraft_render::value_text(x, f, kind, ty, culture));
+        let mut ours = plain(&bicraft_render::value_text(x, f, kind, ty, culture));
+        if let Some((from, to)) = groups.get(culture) {
+            ours = regrouped(&ours, *from, &plain(to));
+        }
         if plain(page.as_str().unwrap_or("")) != ours {
             diffs.push(format!("{culture} {f:?} of {x}: {ours:?}, the page {page}"));
         }
     }
     assert!(diffs.is_empty(), "{} differ:\n{}", diffs.len(), diffs.join("\n"));
+}
+
+/// The page writes a number with its browser's own CLDR, BIcraft with CLDR 48. A release may change a
+/// culture's separator of thousands: CLDR 49 (October 2026) writes Galician's as a no-break space,
+/// a dot before (`common/main/gl.xml` of unicode-org/cldr, tags `release-48` and `release-49`). By
+/// culture, BIcraft's and the browser's where they differ: none may with the same release.
+fn groups_of_another_cldr(cultures: &[String]) -> HashMap<String, (char, String)> {
+    let js = format!(
+        "JSON.stringify([process.versions.cldr, {}.map(c => new Intl.NumberFormat(c, {{ useGrouping: \
+         'always', numberingSystem: 'latn' }}).formatToParts(1234567).find(p => p.type === 'group').value)])",
+        json!(cultures)
+    );
+    let o = std::process::Command::new("node")
+        .args(["-p", &js])
+        .output()
+        .unwrap();
+    let out: Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&o.stderr)));
+    let same_release = out[0].as_str().is_some_and(|v| v.split('.').next() == Some("48"));
+    let mut found = HashMap::new();
+    for (culture, theirs) in cultures.iter().zip(out[1].as_array().unwrap()) {
+        let text = bicraft_render::value_text(&json!(1_234_567), "#,0", "measure", "double", culture);
+        let Some(ours) = text.chars().find(|c| !c.is_ascii_digit()) else {
+            continue;
+        };
+        let theirs = theirs.as_str().unwrap();
+        // the page writes a narrow no-break space as a plain one
+        let plain = |t: &str| t.replace('\u{202f}', "\u{a0}");
+        if plain(theirs) != plain(&ours.to_string()) && !same_release {
+            found.insert(culture.clone(), (ours, theirs.to_string()));
+        }
+    }
+    found
+}
+
+/// `text` with the separator `from` before three digits, after another, written as `to`.
+fn regrouped(text: &str, from: char, to: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == from && i > 0 && (i - 1..i + 4).all(|j| j == i || digit(j)) {
+            out.push_str(to);
+        } else {
+            out.push(*c);
+        }
+    }
+    out
 }
 
 /// The cultures of the page's table of short month names.

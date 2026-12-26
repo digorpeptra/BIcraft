@@ -477,7 +477,7 @@ fn push_warning(out: &mut Value, w: String) {
     }
 }
 
-/// A project name becomes file and folder names: it must be valid on Windows and Linux.
+/// A project name becomes file and folder names: it must be valid on Windows, Linux and macOS.
 fn check_project_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
@@ -485,9 +485,7 @@ fn check_project_name(name: &str) -> Result<(), String> {
         || name.ends_with(['.', ' '])
         || name.starts_with(' ')
         || name.chars().count() > 200
-        || name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        || name.chars().any(bicraft_env::names::refused)
         || bicraft_env::files::is_device_name(name)
     {
         return Err(format!(

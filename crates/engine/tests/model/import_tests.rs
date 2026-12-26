@@ -435,6 +435,33 @@ fn pages_visuals_bookmarks_and_theme() {
     assert_eq!(action(&out, "theme", "Shop Colors"), "skipped");
 }
 
+/// Two pages of different display names, whose folders are one on a Mac: the imported one gets a new
+/// name, or the report could not be saved (G840).
+#[test]
+fn an_imported_page_takes_no_folder_of_another_system() {
+    let dir = TempDir::new("import-folders");
+    let named = |s: &mut Session, page: usize, name: &str| {
+        let r = s.report.as_mut().unwrap();
+        r.pages[page].name = name.into();
+        r.active_page = None;
+    };
+    let mut from = shop();
+    let overview = |r: &bicraft_report::Report| r.pages.iter().position(|p| p.display_name == "Overview");
+    let i = overview(from.report.as_ref().unwrap()).unwrap();
+    named(&mut from, i, "stra\u{df}e");
+    let src = project(&mut from, &dir, "From");
+    let mut s = target();
+    named(&mut s, 0, "STRASSE");
+    let to = project(&mut s, &dir, "To");
+    import(&mut s, json!({"source": src, "pages": ["Overview"]}));
+    run(&mut s, "file.save", json!({}));
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": to}));
+    let r = back.report.as_ref().unwrap();
+    assert!(overview(r).is_some());
+    assert_eq!(r.pages.len(), s.report.as_ref().unwrap().pages.len());
+}
+
 #[test]
 fn single_visuals_land_on_the_target_page() {
     let dir = TempDir::new("import-visuals");

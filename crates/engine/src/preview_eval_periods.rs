@@ -24,8 +24,8 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 
 use super::super::super::{
-    Filter, Interval, TCol, Tab, held_codes, moved_dates, moves_by_ends, moves_dates, num, period_around,
-    period_from, reads_data, shift_of, spread, to_date_args,
+    Filter, Interval, Rel, TCol, Tab, held_codes, moved_dates, moves_by_ends, moves_dates, num,
+    period_around, period_from, reads_data, shift_of, spread, to_date_args,
 };
 use super::super::found::added;
 use super::super::total::Total;
@@ -147,6 +147,8 @@ struct Around {
     calendar: Rc<Calendar>,
     /// The days.
     seen: Rc<Spans>,
+    /// `seen` accounts for the filters of `fc` too: no period or filter has set the days yet.
+    told: bool,
     /// The filters the cells share, none on the days that `seen` tells.
     fc: FCtx,
     /// The grouping columns whose code each cell adds.
@@ -429,11 +431,50 @@ impl Engine<'_, '_> {
             slicer: Rc::new((slicer, read)),
             calendar: Rc::new(calendar),
             seen: Rc::new(spans),
+            told: true,
             fc: level.fc.child(),
             axes,
             dates: own,
             blank_unsure,
         })
+    }
+
+    /// Whether `around.seen` are the days a function of dates reads: once a period has set them, a condition on the
+    /// month beside it, or within it, stays a filter of `fc` that the runs do not tell (G822).
+    fn days_are_told(&mut self, around: &Around) -> Done<bool> {
+        if around.told {
+            return Ok(true);
+        }
+        let reach = self.reach(&around.fc, around.calendar.table)?;
+        let reaches = |t: TabId| reach.get(t).copied().unwrap_or(true);
+        for (c, _) in &around.axes {
+            if reaches(self.col_table(*c)?) {
+                return Ok(false);
+            }
+        }
+        Ok(!around.fc.filters.iter().any(|f| reaches(f.table)))
+    }
+
+    /// Whether the days of a cell tell its rows of the calendar: with a date on two rows, that of another month or
+    /// day of the week would be read with the cell's own (G858). Once a filter on the days has replaced
+    /// the cells' own, the days alone tell them.
+    fn days_tell_rows(&mut self, around: &Around) -> Done<bool> {
+        let cal = &around.calendar;
+        // (nor has the one side of a relationship a value on two rows)
+        let one = |r: &Rel| r.to == cal.column && r.to_one || r.from == cal.column && r.from_one;
+        if around.dates.iter().all(|(c, _)| *c == cal.column) || self.rels.iter().any(one) {
+            return Ok(true);
+        }
+        let days = self.col(cal.column)?;
+        self.tick(days.codes.len())?;
+        let mut met = vec![false; cal.len()];
+        for code in days.codes.iter() {
+            match met.get_mut(*code as usize) {
+                Some(m) if !*m => *m = true,
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// The days that `e` (the date column, or a function of dates over it) gives in each context.
@@ -446,7 +487,7 @@ impl Engine<'_, '_> {
         depth: usize,
     ) -> Done<Rc<Spans>> {
         let cal = Rc::clone(&around.calendar);
-        if depth > MAX_EXPR_DEPTH {
+        if depth > MAX_EXPR_DEPTH || !self.days_are_told(around)? {
             return Err(Halt::Leave);
         }
         if let Some(c) = column(self, e) {
@@ -643,7 +684,7 @@ impl Engine<'_, '_> {
         at: &At,
         cells: &mut Cells<'_>,
     ) -> Done<Rc<Spans>> {
-        if around.blank_unsure {
+        if around.blank_unsure || !self.days_tell_rows(around)? {
             return Err(Halt::Leave);
         }
         // a measure or a `CALCULATE` takes the day of the row as a filter
@@ -843,6 +884,7 @@ impl Engine<'_, '_> {
             slicer: Rc::clone(&around.slicer),
             calendar: Rc::clone(cal),
             seen: Rc::clone(days),
+            told: false,
             fc: made,
             axes,
             dates: Vec::new(),

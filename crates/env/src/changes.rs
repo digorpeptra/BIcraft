@@ -15,9 +15,9 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::deadline;
 use crate::files::{Lock, WAIT, fnv, lock, rename, replace, sync_dir};
 use crate::quota::{self, Permit};
+use crate::{deadline, names};
 
 /// The staging folder, in the folder whose files change.
 pub const STAGING: &str = ".bicraft-save";
@@ -69,16 +69,17 @@ impl Changes {
                 .is_ok_and(|m| m.is_file() && u64::try_from(b.len()).is_ok_and(|n| n == m.len()))
                 && std::fs::read(p).is_ok_and(|old| old == *b)
         });
-        // a name that only changes its case is one file where case does not count
+        // a name that only changes its case, or the form of its accents, is one file where that
+        // does not count
         let written: std::collections::HashMap<String, &Path> = self
             .writes
             .iter()
-            .map(|(p, _)| (p.to_string_lossy().to_lowercase(), p.as_path()))
+            .map(|(p, _)| (names::key(&p.to_string_lossy()), p.as_path()))
             .collect();
         self.removes.retain(|p| {
             p.symlink_metadata().is_ok()
                 && !written
-                    .get(&p.to_string_lossy().to_lowercase())
+                    .get(&names::key(&p.to_string_lossy()))
                     .is_some_and(|w| matches!((w.canonicalize(), p.canonicalize()), (Ok(a), Ok(b)) if a == b))
         });
         let mut same = same.into_iter();
@@ -1318,18 +1319,29 @@ mod tests {
         }
     }
 
-    /// As on a disk where case does not count: the old name and the new one are one file.
+    /// As on a disk where case or the form of accents does not count: the old name and the new one
+    /// are one file.
     #[cfg(unix)]
     #[test]
     fn a_folder_renamed_by_case_keeps_the_files_that_do_not_change() {
-        let dir = TempDir::new("env-case");
-        put(&dir, "Page/visual.json", "v");
-        std::os::unix::fs::symlink(dir.join("Page"), dir.join("page")).unwrap();
-        let mut ch = Changes::new();
-        ch.write(dir.join("page/visual.json"), b"v".to_vec());
-        ch.remove(dir.join("Page/visual.json"));
-        ch.apply_each().unwrap();
-        assert_eq!(std::fs::read(dir.join("Page/visual.json")).unwrap(), b"v");
+        for (old, new) in [
+            ("Page", "page"),
+            ("stra\u{df}e", "STRASSE"),
+            ("\u{e9}t\u{e9}", "e\u{301}te\u{301}"),
+        ] {
+            let dir = TempDir::new("env-case");
+            let file = |folder: &str| dir.join(folder).join("visual.json");
+            put(&dir, &format!("{old}/visual.json"), "v");
+            // on a Mac the new name is there already: it is the old one's
+            if !dir.join(new).exists() {
+                std::os::unix::fs::symlink(dir.join(old), dir.join(new)).unwrap();
+            }
+            let mut ch = Changes::new();
+            ch.write(file(new), b"v".to_vec());
+            ch.remove(file(old));
+            ch.apply_each().unwrap();
+            assert_eq!(std::fs::read(file(old)).ok().as_deref(), Some(&b"v"[..]), "{old}");
+        }
     }
 
     /// An undo takes a new item away only when it is the one the save made: not one the user worked

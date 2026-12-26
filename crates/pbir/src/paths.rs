@@ -1,8 +1,9 @@
 //! Document paths: classification of report-root-relative paths and the rules for names that
 //! become file or folder names.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
+use bicraft_env::names;
 use bicraft_report::Report;
 
 use crate::Error;
@@ -187,34 +188,52 @@ pub(crate) fn resource_path_ok(path: &str) -> bool {
     )
 }
 
+/// The names met so far, by [`names::key`]: two that one system takes for one folder are refused on
+/// every system, where the second would replace the first.
+#[derive(Default)]
+struct Names<'a>(HashMap<String, &'a str>);
+
+impl<'a> Names<'a> {
+    fn add(&mut self, name: &'a str, what: &str) -> Result<(), String> {
+        match self.0.insert(names::key(name), name) {
+            None => Ok(()),
+            Some(first) if first.to_lowercase() == name.to_lowercase() => Err(format!("duplicate {what}")),
+            Some(first) => Err(format!(
+                "duplicate {what}: macOS keeps one file for `{first}` and `{name}`, so one of the two needs \
+                 another name"
+            )),
+        }
+    }
+}
+
 pub(crate) fn check_report_names(report: &Report) -> Result<(), Error> {
     let bad = |path: String, message: String| Error::InvalidPath { path, message };
-    let mut pages = HashSet::new();
+    let mut pages = Names::default();
     for page in &report.pages {
         check_object_name(&page.name).map_err(|m| bad(format!("page `{}`", page.name), m))?;
-        if !pages.insert(page.name.to_lowercase()) {
-            return Err(bad(format!("page `{}`", page.name), "duplicate page name".into()));
-        }
-        let mut visuals = HashSet::new();
+        pages
+            .add(&page.name, "page name")
+            .map_err(|m| bad(format!("page `{}`", page.name), m))?;
+        let mut visuals = Names::default();
         for visual in &page.visuals {
             let what = format!("visual `{}` on page `{}`", visual.name, page.name);
             check_object_name(&visual.name).map_err(|m| bad(what.clone(), m))?;
-            if !visuals.insert(visual.name.to_lowercase()) {
-                return Err(bad(what, "duplicate visual name".into()));
-            }
+            visuals
+                .add(&visual.name, "visual name")
+                .map_err(|m| bad(what, m))?;
         }
     }
-    let mut bookmarks = HashSet::new();
+    let mut bookmarks = Names::default();
     for bookmark in &report.bookmarks {
         let what = format!("bookmark `{}`", bookmark.name);
         check_name(&format!("{}{BOOKMARK_SUFFIX}", bookmark.name))
             .and_then(|()| check_object_name(&bookmark.name))
             .map_err(|m| bad(what.clone(), m))?;
-        if !bookmarks.insert(bookmark.name.to_lowercase()) {
-            return Err(bad(what, "duplicate bookmark name".into()));
-        }
+        bookmarks
+            .add(&bookmark.name, "bookmark name")
+            .map_err(|m| bad(what, m))?;
     }
-    let mut resources = HashSet::new();
+    let mut resources: HashMap<String, String> = HashMap::new();
     for resource in &report.resources {
         let path = normalize(&resource.path);
         if !resource_path_ok(&path) {
@@ -225,8 +244,9 @@ pub(crate) fn check_report_names(report: &Report) -> Result<(), Error> {
                     .into(),
             ));
         }
-        if !resources.insert(path.to_lowercase()) {
-            return Err(bad(resource.path.clone(), "duplicate resource path".into()));
+        if let Some(first) = resources.insert(names::key(&path), path) {
+            let message = format!("duplicate resource path: `{first}` is the same file on Windows or macOS");
+            return Err(bad(resource.path.clone(), message));
         }
     }
     Ok(())
@@ -272,6 +292,41 @@ mod tests {
         for bad in ["pg.1", "pg 1", "a+b", "x@y", ""] {
             assert!(check_object_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Two names a Mac takes for one folder: the second object would replace the first.
+    #[test]
+    fn names_of_one_folder_are_refused_on_every_system() {
+        let (a, b) = ("stra\u{df}e", "STRASSE");
+        let visual = |name: &str| bicraft_report::Visual {
+            name: name.into(),
+            ..Default::default()
+        };
+        let page = |name: &str, visuals: Vec<bicraft_report::Visual>| bicraft_report::Page {
+            name: name.into(),
+            visuals,
+            ..Default::default()
+        };
+        let of = |pages| Report {
+            pages,
+            ..Default::default()
+        };
+        assert!(check_report_names(&of(vec![page(a, vec![visual(b)]), page("p", vec![visual(a)])])).is_ok());
+        for report in [
+            of(vec![page(a, Vec::new()), page(b, Vec::new())]),
+            of(vec![page("p", vec![visual(a), visual(b)])]),
+        ] {
+            let e = check_report_names(&report).unwrap_err().to_string();
+            assert!(e.contains(a) && e.contains(b), "{e}");
+        }
+        let mut report = Report::default();
+        for name in ["\u{e9}.png", "e\u{301}.png"] {
+            report.resources.push(bicraft_report::Resource {
+                path: format!("StaticResources/RegisteredResources/{name}"),
+                bytes: Vec::new(),
+            });
+        }
+        assert!(check_report_names(&report).is_err());
     }
 
     #[test]

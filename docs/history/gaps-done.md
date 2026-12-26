@@ -4617,3 +4617,32 @@ Found while making `file.open` keep the data compressed ([storage-engine.md](../
     was seen without them.
   - Tests: `two_filters_through_a_many_to_many_relationship_are_met_apart`, `a_measure_that_asks_its_grouping_is_kept_for_that_grouping`,
     `a_list_with_a_hidden_blank_row_is_not_kept_for_one_without`, each seen failing without its part.
+
+### G822. A year to date under other days shows a month that the reference leaves blank (2026-12-26, closed 2026-12-26)
+
+- **The published 0.15.0 has it (seen on its code, 117fc8e70), and measures people write show it.** With `[YTD] = TOTALYTD(SUM(Sales[Amount]), 'Date'[Date])`,
+  `[H1] = CALCULATE([YTD], 'Date'[Month] <= 6)` and `[H1 LY] = CALCULATE([H1], SAMEPERIODLASTYEAR('Date'[Date]))`, a table by month of one year showed last year's running total from July
+  to December, where the cells are blank, over a marked calendar and one that is not.
+- **It takes three things**: a function of dates (or `MAX('Date'[Date])` as the bound of one) read inside, a period around it, and beside that or between them a condition on another column of
+  the calendar (month, quarter, year, day of the week). A condition alone around a year to date was right.
+- **Which change brought it.** 83d1fb468 (G760, 2026-12-24), the first version of `preview_eval_periods.rs`, merged by 3424fa521. 0.14.0 (f5a4a28dc) does not have that file. Read in the history, not bisected with builds.
+- **Cause.** Once a period has set the days of the cells, these are kept as runs apart from the filter context. The condition on the month stays in the context: the scan obeyed it, but the next function of dates read the
+  runs as if it were not there.
+- **Closed in 0.15.1 (branch `claude/fix-0-15-1`) by a refusal.** Where a filter beside the days of a period reaches the calendar, a function of dates within is left to the general evaluator, cell by cell
+  (`Engine::days_are_told`). The branch `claude/periods-wrong-cell` corrects the same fault on newer code and keeps the cells made together (`shown_days`): that correction replaces this one when the two meet.
+- **What the refusal costs.** Time of the affected questions only, 300,000 rows and two years of days, medians of five, Linux, the tests' build profile, the wrong answer of 0.15.0 → the right one: by month 1.3 → 3.3 ms;
+  by day 1.9 → 33 and 2.4 → 58 ms; by day and by another column (some 2,000 cells) 4.4 → 265 and 5.9 → 824 ms. A year to date, the same a year before and a moving sum without a condition take the same time as before.
+- Tests: `the_first_half_to_date_of_last_year_is_blank_from_july`, `a_period_reads_the_days_that_a_condition_leaves` (552 of its 1,600 queries wrong on 0.15.0's code) and
+  `periods_within_conditions_on_other_columns_answer_as_the_general_evaluator`, each seen failing on 0.15.0's code.
+- **Compared** (2026-12-26, with the corrections of G858 and G730): five random comparisons of `preview_eval_same_tests.rs` and `preview_eval_same_inside_tests.rs`, six seeds (15101001 to 15106001 by thousands) of 2,400 cases each;
+  70,100 queries answered, none unlike the general evaluator.
+- **Not settled here**: what Power BI Desktop answers was not observed; the general evaluator is what the answers are compared with.
+
+### G858. The first or last day with rows is looked for on the calendar rows of other cells (2026-12-26, closed 2026-12-26)
+
+- **The published 0.15.0 has it** (seen on its code, 117fc8e70): `CALCULATE([Lines], FIRSTNONBLANK('Date'[Date], CALCULATE(COUNTROWS(Sales))), ALL('Date'))` by day of the week, over a
+  calendar related to the facts by a whole number and not marked as the date table, where one date is on two rows of two weeks or months. A cell whose own rows have no sale showed the sales of the other row of its date.
+- **Cause.** The cells know their days, not their rows: two rows of one date were read as one. It is right as soon as a date is on one row, as in every calendar that is marked or related by its dates.
+- **Closed in 0.15.1 (branch `claude/fix-0-15-1`), as on `claude/periods-wrong-cell`.** With a date on two rows, and a column of the calendar beside the day in the grouping, each cell is worked out alone
+  (`Engine::days_tell_rows`, `preview_eval_periods.rs`).
+- Test: `periods_over_dates_on_two_rows_answer_as_the_general_evaluator`, seen failing on 0.15.0's code.

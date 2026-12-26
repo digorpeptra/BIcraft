@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bicraft_env::changes::Changes;
+use bicraft_env::names;
 
 use crate::{Error, collect_files};
 
@@ -27,16 +28,13 @@ pub(crate) fn plan(docs: Vec<(String, String)>, dir: &Path, changes: &mut Change
     }
 
     // Remove `.tmdl` files the model no longer produces. A file listed under a produced name is
-    // kept; one whose name matches a produced one only when case is ignored is compared by
-    // identity (canonical paths), so a case-only rename on a case-insensitive file system is
+    // kept; one whose name matches a produced one only as a disk may compare them (without letter
+    // case) is compared by identity (canonical paths), so a case-only rename on such a disk is
     // kept while a stale file on a case-sensitive one is removed.
     let written: HashSet<&str> = docs.iter().map(|(r, _)| r.as_str()).collect();
-    let mut by_lowercase: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut alike: HashMap<String, Vec<&str>> = HashMap::new();
     for (relative, _) in &docs {
-        by_lowercase
-            .entry(relative.to_lowercase())
-            .or_default()
-            .push(relative);
+        alike.entry(names::key(relative)).or_default().push(relative);
     }
     let mut existing = Vec::new();
     if dir.symlink_metadata().is_ok() {
@@ -46,7 +44,7 @@ pub(crate) fn plan(docs: Vec<(String, String)>, dir: &Path, changes: &mut Change
         if written.contains(relative.as_str()) {
             continue;
         }
-        let same_file = match by_lowercase.get(&relative.to_lowercase()) {
+        let same_file = match alike.get(&names::key(&relative)) {
             None => false,
             Some(candidates) => {
                 let this = canonical(&path)?;

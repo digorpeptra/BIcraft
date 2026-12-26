@@ -82,8 +82,8 @@ const TMDL: Kind = Kind {
     same_name: "two script tabs have this name",
 };
 
-/// Why `name` cannot be a tab name: it becomes a file name, so it must be one on Windows and
-/// Linux.
+/// Why `name` cannot be a tab name: it becomes a file name, so it must be one on Windows,
+/// Linux and macOS.
 pub fn check_query_name(name: &str) -> Result<(), &'static str> {
     if name.trim().is_empty() {
         return Err("a tab needs a name");
@@ -96,17 +96,20 @@ pub fn check_query_name(name: &str) -> Result<(), &'static str> {
     }
     if name.ends_with(['.', ' '])
         || name.starts_with([' ', '.'])
-        || name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        || name.chars().any(bicraft_env::names::refused)
         || bicraft_env::files::is_device_name(name)
     {
         return Err(
-            "a tab name becomes a file name: no < > : \" / \\ | ? *, no leading or trailing dot or \
-             space, not a reserved name (CON, NUL, COM1…)",
+            "a tab name becomes a file name: no < > : \" / \\ | ? *, no code point \
+             without a character, no leading or trailing dot or space, not a reserved name (CON, NUL, COM1…)",
         );
     }
     Ok(())
+}
+
+/// Whether two tabs would be written to one file on Windows, Linux or macOS.
+pub fn same_tab(a: &str, b: &str) -> bool {
+    bicraft_env::names::key(a) == bicraft_env::names::key(b)
 }
 
 fn folder(project: &Project, kind: &Kind) -> Option<PathBuf> {
@@ -269,12 +272,7 @@ fn plan_tabs(project: &Project, queries: &DaxQueries, kind: &Kind, c: &mut Chang
     }
     for (i, t) in queries.tabs.iter().enumerate() {
         check_query_name(&t.name).map_err(|why| Error::BadDefinition(dir.join(&t.name), why))?;
-        if queries
-            .tabs
-            .iter()
-            .take(i)
-            .any(|o| o.name.eq_ignore_ascii_case(&t.name))
-        {
+        if queries.tabs.iter().take(i).any(|o| same_tab(&o.name, &t.name)) {
             return Err(Error::BadDefinition(dir.join(&t.name), kind.same_name));
         }
     }
@@ -455,6 +453,7 @@ mod tests {
             "COM\u{b9}",
             "..",
             "a\u{7}",
+            "a\u{ffff}",
             &long,
         ] {
             assert!(check_query_name(bad).is_err(), "{bad:?}");
@@ -469,11 +468,13 @@ mod tests {
         }
         assert!(check_query_name("Query 1").is_ok());
         assert!(check_query_name("CONSOLE").is_ok());
-        let dup = DaxQueries {
-            tabs: vec![q("A", ""), q("a", "")],
-            default_tab: None,
-        };
-        assert!(write_dax_queries(&p, &dup).is_err());
+        for (a, b) in [("A", "a"), ("stra\u{df}e", "STRASSE"), ("\u{e9}", "e\u{301}")] {
+            let dup = DaxQueries {
+                tabs: vec![q(a, ""), q(b, "")],
+                default_tab: None,
+            };
+            assert!(write_dax_queries(&p, &dup).is_err(), "{a} {b}");
+        }
         assert!(!p.semantic_model.clone().unwrap().join("DAXQueries").exists());
         // no tabs and no folder: nothing is written
         write_dax_queries(&p, &DaxQueries::default()).unwrap();

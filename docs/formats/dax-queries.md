@@ -49,9 +49,10 @@ without it opens with no saved query.
   `1.0.0` when the file had none. The other members of an existing settings file keep their
   values and order. A file is replaced through a temporary sibling and a rename.
 - `file.save_as` and `project.new` write the tabs into the new project.
-- A tab name becomes a file name, so it must be one on Windows and Linux: no `< > : " / \ | ? *`
-  or control character, no leading or trailing dot or space, not `CON`, `PRN`, `AUX`, `NUL`,
-  `COM1`…`LPT9`, at most 200 characters, unique ignoring case. Desktop's own rules for tab names
+- A tab name becomes a file name, so it must be one on Windows, Linux and macOS: no `< > : " / \ | ? *`
+  or control character, no code point without a character, no leading or trailing dot or space, not `CON`, `PRN`, `AUX`, `NUL`,
+  `COM1`…`LPT9`, at most 200 characters, unique ignoring case and the form of accents
+  ([names of files](pbip.md#names-of-files-on-the-three-systems)). Desktop's own rules for tab names
   are not known.
 
 ## Not done

@@ -8,6 +8,8 @@ mod gen_model;
 mod gen_report;
 #[path = "../../../testsupport/gen_values.rs"]
 mod gen_values;
+#[path = "../../../testsupport/mac_names.rs"]
+mod mac_names;
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
@@ -153,7 +155,7 @@ fn generated_reports_read_back_equal() {
         if files(&project.root) != folder {
             return Err("saving the report read changes its files".into());
         }
-        Ok(())
+        mac_names::check(&project.root)
     };
     gen_report::run(60, gen_report::PBIR, in_folders("pbip-reports", check));
 }

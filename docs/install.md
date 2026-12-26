@@ -7,10 +7,10 @@ What each release brought is in the [changelog](../CHANGELOG.md).
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.15.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.15.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| Linux x64 (glibc), no install | `bicraft-0.15.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
-| macOS, Apple silicon or Intel | `bicraft-0.15.0-macos-arm64.tar.gz`, `bicraft-0.15.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.15.1-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.15.1-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Linux x64 (glibc), no install | `bicraft-0.15.1-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
+| macOS, Apple silicon or Intel | `bicraft-0.15.1-macos-arm64.tar.gz`, `bicraft-0.15.1-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -37,9 +37,9 @@ Linux desktop session. When a library of the window is missing, it names the pac
 archive, is the same two programs and desktop files in one file that runs without installing:
 
 ```sh
-chmod +x bicraft-0.15.0-x86_64.AppImage
-./bicraft-0.15.0-x86_64.AppImage Sales.pbix        # the desktop app
-./bicraft-0.15.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
+chmod +x bicraft-0.15.1-x86_64.AppImage
+./bicraft-0.15.1-x86_64.AppImage Sales.pbix        # the desktop app
+./bicraft-0.15.1-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
 ```
 
 It mounts itself with FUSE (`fusermount3` or `fusermount`, from the `fuse3` or `fuse` package).

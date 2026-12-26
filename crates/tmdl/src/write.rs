@@ -1256,9 +1256,10 @@ fn member_view(o: &Obj) -> Obj {
 /// File names per folder, made safe and unique.
 #[derive(Default)]
 struct FileNames {
+    /// By [`bicraft_env::names::key`]: what is one file on any system.
     used: std::collections::HashSet<String>,
-    /// The same paths by their sort key: file systems also take `é` for `e` and an accent
-    /// (macOS), which are two names for Power BI.
+    /// The same paths by their sort key, which takes a few more names for one: kept so that the
+    /// files of existing projects keep their names.
     alike: std::collections::HashSet<Vec<u8>>,
 }
 
@@ -1281,17 +1282,18 @@ impl FileNames {
     fn free(&mut self, path: &str) -> bool {
         let mut key = Vec::new();
         bicraft_collation::Collation::default().sort_bytes(path, &mut key);
-        let lower = path.to_lowercase();
-        if self.used.contains(&lower) || self.alike.contains(&key) {
+        let file = bicraft_env::names::key(path);
+        if self.used.contains(&file) || self.alike.contains(&key) {
             return false;
         }
-        self.used.insert(lower) && self.alike.insert(key)
+        self.used.insert(file) && self.alike.insert(key)
     }
 }
 
 /// The file name stem for an object, following Desktop's rule: the characters Windows forbids
 /// in file names (`" * / : < > ? \ |`) and a leading space are percent-encoded (`a/b` ->
-/// `a%2Fb`). bicraft also encodes control characters and the first character of a Windows
+/// `a%2Fb`). bicraft also encodes control characters, code points without a character (U+FFFF),
+/// which macOS refuses in a name, and the first character of a Windows
 /// device name (`CON` -> `%43ON`, also before an extension or spaces, and with the superscript
 /// digits Windows takes for 1 to 3: Microsoft Learn, "Naming Files, Paths, and Namespaces"),
 /// and truncates stems longer than 120 bytes. The result is never `.`/`..` and never contains a
@@ -1299,9 +1301,7 @@ impl FileNames {
 pub(crate) fn file_stem(name: &str) -> String {
     let mut stem = String::new();
     for (i, c) in name.chars().enumerate() {
-        let encode = matches!(c, '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|')
-            || c.is_control()
-            || (i == 0 && c == ' ');
+        let encode = bicraft_env::names::refused(c) || (i == 0 && c == ' ');
         if encode {
             let mut buf = [0u8; 4];
             for b in c.encode_utf8(&mut buf).bytes() {
@@ -1414,6 +1414,9 @@ mod tests {
             ("COM12", "COM12"),
             ("Console", "Console"),
             ("%41", "%41"),
+            ("a\u{ffff}", "a%EF%BF%BF"),
+            ("\u{378}", "%CD%B8"),
+            ("\u{e9}\u{1f970}", "\u{e9}\u{1f970}"),
         ] {
             assert_eq!(file_stem(name), stem, "{name:?}");
         }

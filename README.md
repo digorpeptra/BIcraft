@@ -66,14 +66,14 @@ The full list is in [FEATURES.md](docs/FEATURES.md).
 ## Install
 
 Download the archive of your system from the
-[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.15.0**), extract it
+[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.15.1**), extract it
 and run `bicraft`. No installation is needed.
 
 | System | File |
 |---|---|
-| Windows 10 or later, x64 | `bicraft-0.15.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
-| Linux x64 | `bicraft-0.15.0-x86_64.AppImage`, or `bicraft-0.15.0-linux-x64.tar.gz` |
-| macOS 11 or later | `bicraft-0.15.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
+| Windows 10 or later, x64 | `bicraft-0.15.1-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
+| Linux x64 | `bicraft-0.15.1-x86_64.AppImage`, or `bicraft-0.15.1-linux-x64.tar.gz` |
+| macOS 11 or later | `bicraft-0.15.1-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
 
 The programs are not signed yet: Windows may warn on the first run, and macOS asks you to
 [allow them once](docs/install.md). [Installing](docs/install.md) has the details for each system.

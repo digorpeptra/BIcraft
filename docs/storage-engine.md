@@ -967,7 +967,8 @@ the time went there and not in reading the rows.
 - **First rows.** Under a `TOPN` ordered by a grouping column first, a `SUMMARIZECOLUMNS` of composed measures computes every
   value and makes the rows of the first groups alone (`first_rows_of`), kept for the next time.
 - **Otherwise** (a calendar of the model, week functions, a period inside `KEEPFILTERS`, a date column reached by another grouping table,
-  dates before 1900) the cells are evaluated as before.
+  dates before 1900) the cells are evaluated as before. So are a function of dates within a period and a condition on another column of the
+  calendar, which the runs of days do not tell (`days_are_told`, G822), and the first or last day with rows where a date is on two rows of the calendar (G858).
 
 ### Lists in a condition (`preview_eval_inlist.rs`, 2026-12-24, G643)
 
@@ -1303,7 +1304,8 @@ measures reports use need no list.
 - **A period that moves with the cell.** `CALCULATE([Sales], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -28, DAY))`,
   `AVERAGEX` of the same dates, `DATESBETWEEN`: one scan by date, whose sorted dates are added up once, and each cell
   reads two places. Under other columns (by product and day) the dates of the period are added one by one. The filters
-  the dates replace are those the evaluator itself replaces in the first cell. From 8 cells on.
+  the dates replace are those the evaluator itself replaces in the first cell. From 8 cells on. Under `CALCULATE`, not
+  where several dates lead to a row (a budget by month, related many-to-many): the evaluator adds it once.
 - **Exact numbers only**: Currency and whole numbers whose sum over every row surely fits (64 bits, 2^53). A sum of
   doubles depends on the order of its additions and keeps the list.
 - **Not taken**, left to [the lists](#tables-iterated-in-the-cells-preview_eval_overrs-2026-12-23-g238): a member that is also

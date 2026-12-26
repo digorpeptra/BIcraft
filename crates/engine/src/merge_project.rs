@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use bicraft_env::changes::Changes;
 use bicraft_env::files::{TMP_SUFFIX, WAIT, lock_shared};
+use bicraft_env::names;
 use bicraft_pbip::{ModelFormat, Project, ReportFormat};
 use serde_json::{Value, json};
 
@@ -249,10 +250,10 @@ pub(crate) fn merge(
     let result = way(on_conflict);
     let mut folded: HashMap<String, &str> = HashMap::new();
     for path in result.keys() {
-        if let Some(other) = folded.insert(path.to_lowercase(), path) {
+        if let Some(other) = folded.insert(names::key(path), path) {
             problems.push(
                 json!({"severity": "error", "object": "project", "message": format!(
-                "`{other}` and `{path}` differ by case only: Windows and macOS keep one of them")}),
+                "`{other}` and `{path}` differ by letter case or the form of accents only: Windows and macOS keep one of them")}),
             );
         }
     }
@@ -1074,11 +1075,11 @@ impl Target {
             }
         }
         // ours' own file, under another case too where the disk does not tell them apart
-        let ours_folded: HashSet<String> = ours.files.keys().map(|k| k.to_lowercase()).collect();
+        let ours_folded: HashSet<String> = ours.files.keys().map(|k| names::key(k)).collect();
         let free = || -> Result<(), String> {
             for rel in files.keys() {
                 let path = at(rel);
-                if path.exists() && !(self.in_place && ours_folded.contains(&rel.to_lowercase())) {
+                if path.exists() && !(self.in_place && ours_folded.contains(&names::key(rel))) {
                     return Err(format!(
                         "{} already exists and is not of the projects merged: nothing was written",
                         path.display()

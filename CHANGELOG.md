@@ -10,6 +10,26 @@ files.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-26
+
+A corrective version: 0.15.0 and the corrections below, nothing else. The wrong figures of
+the first three lines came with 0.15.0.
+
+### Fixed
+
+- A measure over a period, read within a condition on another column of the calendar and again in another period, showed figures
+  where it is blank, or wrong ones: with `[H1] = CALCULATE([YTD], 'Date'[Month] <= 6)`, a table by month of
+  `CALCULATE([H1], SAMEPERIODLASTYEAR('Date'[Date]))` gave last year's running total from July to December (G822).
+- The sum of a moving period (`CALCULATE([Budget], DATESINPERIOD(…))`) of a table related many-to-many to the calendar, a budget by
+  month, counted each row once for each of its days; so did a second table, a stock, that reaches the calendar through the products sold alone,
+  under a relationship that filters both ways (G730, G760).
+- `FIRSTNONBLANK` and `LASTNONBLANK` over a calendar that holds a date on two rows, with `ALL` of the calendar beside them,
+  showed the sales of another row of that date (G858).
+- A report, a project or query tabs with two names that macOS takes for one file (`STRASSE` and `straße`, `é` written in two ways) no longer
+  lose one of the two there: the second is refused, on every system, by a message that names both (G840).
+- A table whose name holds a code point without a character (`U+FFFF`) is saved in a project on a Mac, which refused its file (G840).
+- On a server whose workspace is given through a link, the open file can be saved when the workspace is full (G840).
+
 ## [0.15.0] - 2026-12-25
 
 ### Added
@@ -2775,7 +2795,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.15.1
 [0.15.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.15.0
 [0.14.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.14.0
 [0.13.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.13.0

@@ -25,6 +25,8 @@ use crate::tempdir::TempDir;
 
 #[path = "preview_eval_same_bodies_tests.rs"]
 mod bodies;
+#[path = "preview_eval_same_inside_tests.rs"]
+mod inside;
 
 // ---------------------------------------------------------------------------------------------
 // models
@@ -64,6 +66,19 @@ pub(super) struct Data {
     roles: Vec<Vec<(&'static str, &'static str)>>,
     /// The roles filter `Prod` from `Sales` too.
     secured_both: bool,
+    /// How the calendar is told to be one.
+    calendar: Told,
+}
+
+/// How a model tells its calendar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Told {
+    /// Marked as the date table.
+    Marked,
+    /// Related by its dates alone.
+    Related,
+    /// Neither: related by a whole number, `Day`.
+    Numbered,
 }
 
 /// A generator that knows what the model has, so that its queries use it.
@@ -426,6 +441,7 @@ fn data_of(r: &mut Rng, exact: bool, rows: u64) -> Data {
         calc,
         roles,
         secured_both,
+        calendar: Told::Marked,
     }
 }
 
@@ -546,10 +562,12 @@ pub(super) fn steps(d: &Data, literal: bool) -> Vec<(&'static str, Value)> {
             ));
         }
     }
-    steps.push((
-        "table.set",
-        json!({"name": "Cal", "data_category": "Time", "key_column": "Date"}),
-    ));
+    if d.calendar == Told::Marked {
+        steps.push((
+            "table.set",
+            json!({"name": "Cal", "data_category": "Time", "key_column": "Date"}),
+        ));
+    }
     let both = if d.both { "both" } else { "single" };
     steps.extend([
         (
@@ -579,7 +597,20 @@ pub(super) fn steps(d: &Data, literal: bool) -> Vec<(&'static str, Value)> {
             json!({"from": "Info[Id]", "to": "Prod[Id]", "from_cardinality": "one", "to_cardinality": "one"}),
         ),
     ]);
+    if d.calendar == Told::Numbered {
+        // (the dates of the calendar in no relationship: a filter on them is one on a column as any other)
+        steps.retain(|(_, p)| p["from"] != "Sales[Ship]");
+        for (_, p) in &mut steps {
+            if p["to"] == "Cal[Date]" {
+                p["from"] = json!(p["from"].as_str().unwrap().replace("[Date]", "[Day]"));
+                p["to"] = json!("Cal[Day]");
+            }
+        }
+    }
     for (name, dax) in MEASURES.iter().chain([&ALWAYS]) {
+        if d.calendar == Told::Numbered && *name == "Shipped" {
+            continue;
+        }
         steps.push((
             "measure.add",
             json!({"table": "Sales", "name": name, "expression": dax}),
@@ -2518,8 +2549,8 @@ fn shrink(d: &Data, q: Part, secured: bool) -> String {
         }
     }
     let mut out = format!(
-        "{text}\n  {why}\n  seg {} both {} many {:?} calc {}",
-        d.seg, d.both, d.many, d.calc
+        "{text}\n  {why}\n  seg {} both {} many {:?} calc {} calendar {:?}",
+        d.seg, d.both, d.many, d.calc, d.calendar
     );
     if secured {
         let _ = write!(out, "\n  roles {:?}, both ways {}", d.roles, d.secured_both);
@@ -2843,15 +2874,22 @@ fn measures_over_other_days_answer_as_the_general_evaluator() {
 
 /// Queries of `query` on every path; how many were answered.
 fn compare_drawn(query: fn(&mut Draw) -> Part) -> usize {
+    compare_drawn_over(&[], |_, _| {}, query)
+}
+
+/// [`compare_drawn`] over models that `change` changes, the first ones from the seeds `kept`: they showed a wrong
+/// answer once.
+fn compare_drawn_over(kept: &[u64], change: fn(&mut Rng, &mut Data), query: fn(&mut Draw) -> Part) -> usize {
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_0301);
     let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
     let mut failures: Vec<String> = Vec::new();
     let mut tally = Tally::default();
-    for m in 0..cases.div_ceil(PER_MODEL) {
-        let seed = start.wrapping_add(m);
+    let drawn = (0..cases.div_ceil(PER_MODEL)).map(|m| start.wrapping_add(m));
+    for seed in kept.iter().copied().chain(drawn) {
         let mut r = Rng(seed);
-        let d = data(&mut r, false);
+        let mut d = data(&mut r, false);
+        change(&mut r, &mut d);
         let size = EXACT;
         let mut s = session(&d);
         let mut r = Draw::of(r, &d);

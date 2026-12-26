@@ -18,6 +18,8 @@ mod gen_values;
 /// The folder of `bicraft-engine`: the package of these tests is `crates/engine-tests`.
 const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine");
 
+#[path = "../../../../testsupport/mac_names.rs"]
+mod mac_names;
 #[path = "../../../../testsupport/pace.rs"]
 mod pace;
 #[path = "../../../../testsupport/tempdir.rs"]

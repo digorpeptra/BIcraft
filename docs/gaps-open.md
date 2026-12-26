@@ -16567,6 +16567,10 @@ customers, subtotals, eight measures in one visual, ten visuals after a click: w
   that pass a comparison and periods that move with the cell are read from one or two grouped scans, without a list of rows in
   each cell. The rows the filters keep, the columns read there, the state of aggregations alike, subtotals and ranks inside a
   group are made once for the visuals and the measures that share them. The bench is `oracles/open-bench/page.py`.
+- **Done (2026-12-26, 0.15.1, from branch `claude/rare-wrong-answers-left`), a wrong answer.** The sum of a moving period under `CALCULATE` added a row once for each
+  date that leads to it: `CALCULATE([Aims], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -30, DAY))`, `Aims` the sum of a budget by month related many-to-many to the
+  months of the calendar, gave up to thirty times the budget. It is left to the evaluator where a row has several dates (`Engine::span_node`); an iterator over the dates
+  counts it for each, rightly. 0.14.0 does not have the path. Test: `a_moving_period_adds_a_row_of_several_days_once`, seen failing on 0.15.0's code.
 - **Left.**
   - The aim of the lot is met for part of the questions: which, where and why is in `oracles/open-bench/PAGE.md`.
   - The first visuals of a page under slicers read the whole fact up to three times: the total, the months (a year filtered by the
@@ -16724,3 +16728,43 @@ customers, subtotals, eight measures in one visual, ten visuals after a click: w
   (`first_codes`), `preview_eval_tables.rs` (`summarize_columns_eval`), `crates/engine/examples/around_scan.rs`.
 - **Effort.** Given at each point. **Priority.** P2.
 
+### G840. Files named on Linux and Windows that a Mac refuses or takes for one: what is left (2026-12-25)
+
+- **What.** The whole test suite ran on GitHub's Apple silicon runner on 2026-12-25 (tree 49e80454e): eight tests failed. Settled one by one:
+  - Two visuals `STRASSE` and `straße` of a page, seed 9 of `generated_folders_read_back_equal` and `generated_reports_read_back_equal`: **a defect that lost work**.
+    One folder on a Mac, so one replaced the other.
+  - `U+FFFF` in the name of a table or a tab (`a_name_that_becomes_a_file_is_kept_or_refused_before_anything_is_written`, `hostile_names_answer_as_plain_ones`): **a defect**.
+    The disk refused the file, and the project was not made.
+  - The same test, seed 4, a path of 261 characters: **the test's**. The limit is Power BI Desktop's, on Windows; `report.validate` tells it on every system on
+    purpose, and says whose it is. How many characters come before the project is the temporary folder's affair, so the test leaves these paths out of what it compares.
+  - `a_folder_renamed_by_case_keeps_the_files_that_do_not_change`: **the test's**. It made a link `page` beside `Page` to act as a Mac, where that name is there
+    already. Its rule had the defect of the first point: a folder renamed from `straße` to `STRASSE` lost the files that had not changed.
+  - `the_open_file_is_known_by_another_name_of_its_folder`: **a defect**, on Linux too. A workspace given through a link (`/var` on a Mac) counted the file being
+    staged beside the one it replaces, and refused to save the open file.
+  - `apprun_picks_the_program`: **the test's**. AppRun stops where glibc's loader is not there, as it must; the test is for Linux alone.
+  - `format_strings_are_written_as_the_renderer_does`: G841.
+- **Done (2026-12-25, branch `claude/mac-eight`, [pbip.md](formats/pbip.md#names-of-files-on-the-three-systems)).** One function says which names are one file on any
+  system, and one which characters a disk refuses (`crates/env/src/names.rs`). Pages, visuals, bookmarks, resources, the files of tables, roles, perspectives and
+  cultures, query and script tabs, new projects, merged projects and the files a save removes go by them. The tests that write hostile names check, on every system,
+  that no two names of a folder are one on a Mac and that none has a refused character (`testsupport/mac_names.rs`).
+- **Left.**
+  - The seven tests on a Mac. Needs GitHub's runner. S.
+  - Which characters added after Unicode 9.0 a Mac of today takes: Apple's page speaks of 9.0 alone. They are written as they are. Needs a Mac. S.
+  - A report that already holds two such names opens on Linux and Windows and is not saved until one is renamed in its files; no command renames a page's or a visual's
+    internal name. S.
+- **Where.** `crates/env/src/{names,changes,quota,files}.rs`, `crates/pbir/src/{paths,fs,validate}.rs`, `crates/tmdl/src/{write,folder}.rs`,
+  `crates/pbip/src/{create,dax_queries}.rs`, `crates/engine/src/merge_project.rs`.
+- **Effort.** Given at each point (estimated). **Priority.** P2.
+
+### G841. The HTML viewer's page writes numbers with its browser's CLDR, the rest with CLDR 48 (2026-12-25)
+
+- **What.** The page asks the browser (`Intl`) for a culture's separators; the desktop app, the images and the PDF follow CLDR 48 ([locales.md](formats/locales.md)).
+  CLDR 49 (October 2026) changed the thousands of Galician from a dot to a no-break space, so a recent browser shows `-1 234 567,25` where the app
+  shows `-1.234.567,25`. Of 85 languages compared between the tags `release-48` and `release-49` of unicode-org/cldr, two changed a separator: Galician, and the French of
+  Switzerland (thousands).
+- **Done (2026-12-25, branch `claude/mac-eight`).** `format_strings_are_written_as_the_renderer_does` allows a browser of another CLDR release its own separator of thousands,
+  and everything else must be the same; with CLDR 48 nothing may differ.
+- **Left.** (1) Give the page BIcraft's separators, so that every browser writes the same. S. (2) Move BIcraft's data to CLDR 49, once Power BI Desktop's Galician is observed: its
+  separator is the system's or .NET's, not known here. Needs Desktop. S.
+- **Where.** `crates/view/src/page.html` (`nf`), `crates/locale/src/data.rs`, `crates/engine/tests/report/viewer_templates_tests.rs`.
+- **Effort.** S (estimated). **Priority.** P3.

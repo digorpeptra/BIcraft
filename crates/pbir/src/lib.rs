@@ -119,7 +119,8 @@ pub fn validate_documents(docs: &[(String, Vec<u8>)]) -> Vec<Issue> {
 }
 
 /// Checks that every page, visual, bookmark and resource name in `report` can be used as a file
-/// or folder name on Windows and Linux, and that no two of them collide (ignoring case).
+/// or folder name, and that no two of them are one file on any of Windows, Linux
+/// and macOS ([`bicraft_env::names::key`]).
 pub fn check_names(report: &Report) -> Result<(), Error> {
     paths::check_report_names(report)
 }
