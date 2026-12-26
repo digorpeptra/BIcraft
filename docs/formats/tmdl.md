@@ -488,7 +488,8 @@ already exists without one was not tried.
 - the characters Windows forbids in file names, `" * / : < > ? \ |`, and a leading space are
   percent-encoded as `%XX` (uppercase hex of the UTF-8 bytes), as Desktop does: `a/b` -> `a%2Fb`,
   `../x` -> `..%2Fx`, ` lead` -> `%20lead`;
-- bicraft also encodes control characters (Desktop fails on them) and the first character of a
+- bicraft also encodes control characters (Desktop fails on them), code points without a character (`U+FFFF` ->
+  `%EF%BF%BF`: [macOS refuses them](pbip.md#names-of-files-on-the-three-systems)) and the first character of a
   Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, with `¹`, `²`, `³` for digits
   too, as [Naming Files, Paths, and Namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
   lists them, also before an extension or spaces:
@@ -496,8 +497,8 @@ already exists without one was not tried.
 - stems longer than 120 bytes are truncated at a character boundary (to keep paths under
   Windows' 260-character limit);
 - `%` itself is not encoded (Desktop does not), so `a/b` and `a%2Fb` collide: within a folder,
-  a stem already used (compared without letter case nor the way accents are written: macOS takes `é`
-  and `e` with a combining accent for one name) gets `~2`, `~3`, ... Desktop instead appends
+  a stem already used (compared [as the three systems do](pbip.md#names-of-files-on-the-three-systems),
+  without letter case nor the way accents are written) gets `~2`, `~3`, ... Desktop instead appends
   both tables to one file. Readers take names from file contents, never from file names.
 
 The result never contains a path separator and, with `.tmdl` appended, is never `.` or `..`.
@@ -509,7 +510,7 @@ The result never contains a path separator and, with `.tmdl` appended, is never 
 (refusing to write through a symbolic link), writes each file to a temporary
 `.<name>.bicraft-tmp` and renames it into place (identical files are left untouched), then
 deletes the `.tmdl` files below `definition/` (same walk as the reader) that it did not produce.
-A listed file whose name differs from a produced one only in case is compared by canonical path,
+A listed file whose name differs from a produced one only in case or the form of accents is compared by canonical path,
 so a case-only rename on a case-insensitive file system is not deleted. Other files are never
 touched. Files are written, and read by `read_folder` (one open each, sizes from the folder
 listing), on up to 16 threads: on Windows each open costs far more than the bytes

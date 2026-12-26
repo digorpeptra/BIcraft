@@ -440,8 +440,10 @@ mod tests {
         assert_eq!(file_name("1.2.3"), "bicraft-1.2.3-x86_64.AppImage");
     }
 
-    /// AppRun runs the desktop app, or the CLI when called as `bicraft-cli` or with `cli` first.
-    #[cfg(unix)]
+    /// AppRun runs the desktop app, or the CLI when called as `bicraft-cli` or with `cli` first. On
+    /// Linux alone: an AppImage runs nowhere else, and AppRun stops where glibc's loader for x86-64
+    /// (`/lib64/ld-linux-x86-64.so.2`) is not there, as on a Mac.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn apprun_picks_the_program() {
         use std::os::unix::fs::PermissionsExt;

@@ -254,8 +254,11 @@ fn parse_tabs(p: &Value) -> Result<DaxQueries, String> {
             Some(_) => return Err(format!("tab `{name}`: `text` must be a string")),
         };
         bicraft_pbip::check_query_name(name).map_err(|why| format!("tab `{name}`: {why}"))?;
-        if tabs.iter().any(|o| o.name.eq_ignore_ascii_case(name)) {
-            return Err(format!("two tabs are named `{name}`"));
+        if let Some(o) = tabs.iter().find(|o| bicraft_pbip::same_tab(&o.name, name)) {
+            return Err(format!(
+                "two tabs are named `{name}` (the other is `{}`): they would be one file on Windows or macOS",
+                o.name
+            ));
         }
         total = total.saturating_add(text.len());
         if u64::try_from(text.len()).unwrap_or(u64::MAX) > bicraft_pbip::MAX_QUERY_BYTES {

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::gen_run::{dax_member, dax_table};
 use crate::gen_values::{self, Rng};
+use crate::mac_names;
 use crate::tempdir::TempDir;
 
 /// Names beside those of `gen_values::NAMES`.
@@ -793,7 +794,19 @@ fn answers(s: &mut Session, r: &Run) -> Answers {
         s.execute("bookmark.apply", &json!({"bookmark": r.n("Mark")}))
             .map(|v| v["warnings"].clone()),
     ));
-    let count = |v: Value| json!([v["error_count"], v["valid"], v["invalid_count"]]);
+    // but for the paths Power BI Desktop cannot read: how long they are is up to the machine's
+    // temporary folder (a Mac's is long)
+    let count = |mut v: Value| {
+        let list = v["issues"].as_array().into_iter().flatten();
+        let long = list.filter(|i| i.get("limit").is_some() && i.get("length").is_some());
+        let long = long.count() as u64;
+        if long > 0 {
+            let others = v["error_count"].as_u64().unwrap_or(0) - long;
+            v["error_count"] = json!(others);
+            v["valid"] = json!(others == 0);
+        }
+        json!([v["error_count"], v["valid"], v["invalid_count"]])
+    };
     for id in ["model.validate", "report.validate"] {
         let v = s.execute(id, &json!({}));
         let text = v.as_ref().map(Value::to_string).unwrap_or_default();
@@ -1066,6 +1079,7 @@ fn files(r: &mut Run, plain: &Answers, dir: &Path) -> Result<(), String> {
             ));
         }
         holds(&s, r).map_err(|e| format!("{format}: {e}"))?;
+        mac_names::check(dir).map_err(|e| format!("{format}: {e}"))?;
         if format != "bim" {
             let odd = answers(&mut s, r);
             same(plain, &odd, r, &format!("from {format}"))?;
@@ -1211,6 +1225,7 @@ fn a_name_that_becomes_a_file_is_kept_or_refused_before_anything_is_written() {
                 path
             }
         };
+        mac_names::check(&dir).unwrap();
         let mut back = Session::new();
         run(&mut back, "file.open", json!({"path": path}));
         for id in ["dax.queries", "tmdl.scripts", "theme.get"] {

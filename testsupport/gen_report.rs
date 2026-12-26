@@ -249,7 +249,7 @@ pub fn as_legacy(report: &Report) -> Report {
 }
 
 /// A page, visual or bookmark name: letters, digits, `_` and `-`, which is
-/// what Power BI loads, unique without letter case.
+/// what Power BI loads, unique for the disks of every system.
 fn object_name(rng: &mut Rng, used: &mut Vec<String>) -> String {
     const NAMES: &[&str] = &[
         "ReportSection",
@@ -277,7 +277,8 @@ fn object_name(rng: &mut Rng, used: &mut Vec<String>) -> String {
         1 => "x".repeat(1 + rng.below(50)),
         _ => (*rng.pick(NAMES)).to_string(),
     };
-    while used.iter().any(|u| u.to_lowercase() == n.to_lowercase()) {
+    let key = bicraft_env::names::key;
+    while used.iter().any(|u| key(u) == key(&n)) {
         n = format!("{}{}", rng.pick(NAMES), rng.below(100_000));
     }
     used.push(n.clone());

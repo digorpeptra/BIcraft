@@ -75,7 +75,12 @@ fn lock_file(path: &Path) -> Option<File> {
         Some(parent.join(absolute.file_name()?))
     });
     let text = real.unwrap_or(absolute).to_string_lossy().into_owned();
-    let text = if cfg!(windows) { text.to_lowercase() } else { text };
+    // two spellings of a file still to come, where they are one
+    let text = if cfg!(any(windows, target_os = "macos")) {
+        crate::names::key(&text)
+    } else {
+        text
+    };
     let dir = std::env::temp_dir().join("bicraft-locks");
     std::fs::create_dir_all(&dir).ok()?;
     OpenOptions::new()

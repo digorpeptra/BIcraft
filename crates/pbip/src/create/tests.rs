@@ -325,6 +325,8 @@ fn rejects_bad_names() {
         "COM1",
         "LPT\u{b2}.x",
         "lpt9",
+        "a\u{ffff}",
+        "\u{378}",
     ] {
         let err = validate_project_name(bad).unwrap_err();
         assert!(matches!(err, Error::InvalidName { .. }), "{bad:?}: {err}");
@@ -373,6 +375,10 @@ fn refuses_to_overwrite_an_existing_project() {
     assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
     // Case differences count too, so the project stays valid on case-insensitive Windows.
     let err = create_project(&dir, "SALES", &sample_model(), ModelFormat::Tmdl).unwrap_err();
+    assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
+    // and what a Mac alone takes for one name
+    create_project(&dir, "Stra\u{df}e", &sample_model(), ModelFormat::Tmsl).unwrap();
+    let err = create_project(&dir, "STRASSE", &sample_model(), ModelFormat::Tmdl).unwrap_err();
     assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
     assert_eq!(std::fs::read(dir.join("Sales.pbip")).unwrap(), pbip_before);
     assert!(dir.join("Sales.SemanticModel/model.bim").is_file());

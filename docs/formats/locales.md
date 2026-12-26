@@ -39,6 +39,8 @@ names, `Medium Date`/`Medium Time` patterns, `w`/`ww` week rules, Yes/No words) 
 1. **Unicode CLDR 48** (ICU 78.3 in Node 24, through `Intl`): visual separators, minimum
    grouping digits, percent layout, compact display units, first day of the week; names where
    nothing was observed. Unicode License v3 (`THIRD_PARTY_NOTICES.md`).
+   CLDR 49 (October 2026) writes the thousands of Galician with a no-break space where 48 has a dot (`common/main/gl.xml`,
+   tags `release-48` and `release-49`): BIcraft keeps 48's, the HTML viewer's page writes what its browser does (G841).
 2. **The engine's results** for our `FORMAT` corpus (`crates/locale/tests/oracle/expected.json`,
    recorded against the Analysis Services engine of Desktop): number separators,
    currency layout, date/time patterns (derived from formatted samples and checked against

@@ -220,7 +220,22 @@ fn over_a_dimension(r: &mut Draw) -> Part {
 fn chosen(r: &mut Draw) -> Part {
     let part = |t: &str, of: Vec<Part>| Part::new(Kind::Number, t, of);
     let f = *r.pick(&["SUMX", "SUMX", "MAXX", "MINX", "COUNTX", "AVERAGEX"]);
-    let one = match r.below(20) {
+    let one = match r.below(21) {
+        // over the days of a period, which may lead to the same rows
+        20 => {
+            let days = format!(
+                "DATESINPERIOD(Cal[Date], MAX(Cal[Date]), -{}, DAY)",
+                3 + r.below(60)
+            );
+            let m = if r.many { "[Aims]" } else { "[Held]" };
+            Part::leaf(
+                Kind::Number,
+                match r.below(3) {
+                    0 => format!("{f}({days}, {m})"),
+                    _ => format!("CALCULATE({m}, {days})"),
+                },
+            )
+        }
         // the rows by a variable, read where it is made or under other filters
         15 => part(&format!("(VAR s = $ RETURN {f}(s, $))"), vec![rows(r), body(r)]),
         16 => part(
@@ -562,4 +577,35 @@ fn a_grouping_by_two_dimensions_lists_the_blank_row_values_counts() {
         );
         assert_eq!(all_ways(&mut s, &q), want, "{by}");
     }
+}
+
+/// A budget by month is related many-to-many to the months of the calendar: each of its rows comes from every day of
+/// the month. The budget of a moving week holds it once; the sums of the days, one for each of them. An
+/// iterator over the days reads it on each.
+#[test]
+fn a_moving_period_adds_a_row_of_several_days_once() {
+    let mut d = Few::new();
+    d.0.many = Some(false);
+    for day in 0..5 {
+        let cells = [
+            ("Date", CellValue::DateTime(44_228.0 + f64::from(day))),
+            ("Month", CellValue::Int(2)),
+            ("Year", CellValue::Int(2021)),
+        ];
+        d.row("Cal", &cells);
+    }
+    d.row(
+        "Plans",
+        &[("Month", CellValue::Int(2)), ("Aim", CellValue::Int(10))],
+    );
+    let mut s = session(&d.0);
+    let days = "DATESINPERIOD(Cal[Date], MAX(Cal[Date]), -3, DAY)";
+    let q = format!(
+        "EVALUATE SUMMARIZECOLUMNS(Cal[Date], \"v\", CALCULATE([Aims], {days}), \"n\", SUMX({days}, [Aims])) \
+         ORDER BY Cal[Date]"
+    );
+    let rows = all_ways(&mut s, &q);
+    let of = |name: &str| rows.iter().map(|r| r[name].clone()).collect::<Vec<_>>();
+    assert_eq!(of("[v]"), [10, 10, 10, 10, 10]);
+    assert_eq!(of("[n]"), [10, 20, 30, 30, 30]);
 }

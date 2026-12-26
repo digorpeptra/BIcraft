@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use bicraft_env::changes::{Changes, Commit};
+use bicraft_env::names;
 use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report};
 use serde_json::{Value, json};
@@ -166,7 +167,7 @@ pub(crate) fn plan_model(project: &Project, model: &SemanticModel, c: &mut Chang
 }
 
 /// Checks that `name` can be used as `<name>.pbip`, `<name>.SemanticModel` and `<name>.Report`
-/// on both Windows and Linux.
+/// on Windows, Linux and macOS.
 pub fn validate_project_name(name: &str) -> Result<(), Error> {
     let fail = |reason| {
         Err(Error::InvalidName {
@@ -192,6 +193,11 @@ pub fn validate_project_name(name: &str) -> Result<(), Error> {
         } else {
             fail("the name contains a character Windows does not allow in file names")
         };
+    }
+    if name.chars().any(names::unassigned) {
+        return fail(
+            "the name contains a code point without a character, which macOS does not allow in file names",
+        );
     }
     if name.ends_with('.') || name.ends_with(' ') || name.starts_with(' ') {
         return fail("the name starts with a space or ends with a space or a dot");
@@ -372,7 +378,8 @@ fn normalize(text: &str) -> String {
 }
 
 /// Fails with [`Error::AlreadyExists`] when `parent` already holds an item of this project.
-/// Names are compared case-insensitively so a project made on Linux still opens on Windows.
+/// Names are compared as the disks of all systems do, so a project made on Linux still opens on
+/// Windows and macOS.
 pub(crate) fn ensure_free(parent: &Path, name: &str) -> Result<(), Error> {
     let taken = [".pbip", ".SemanticModel", ".Dataset", ".Report"].map(|s| format!("{name}{s}"));
     let entries = std::fs::read_dir(parent).map_err(|e| Error::Io(parent.into(), e))?;
@@ -380,7 +387,7 @@ pub(crate) fn ensure_free(parent: &Path, name: &str) -> Result<(), Error> {
         let entry = entry.map_err(|e| Error::Io(parent.into(), e))?;
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
-        if taken.iter().any(|t| t.to_lowercase() == file_name.to_lowercase()) {
+        if taken.iter().any(|t| names::key(t) == names::key(&file_name)) {
             return Err(Error::AlreadyExists(entry.path()));
         }
     }

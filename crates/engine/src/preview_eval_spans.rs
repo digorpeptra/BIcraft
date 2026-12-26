@@ -9,7 +9,8 @@
 //!
 //! What the filter of `CALCULATE` replaces is the evaluator's own answer ([`Engine::calc_ctx`]) in the
 //! first cell: it depends on the column, not on the dates. Exact sums alone ([`Engine::sums_exactly`]), and a
-//! column that holds dates and nothing else.
+//! column that holds dates and nothing else. Under `CALCULATE`, each row has to come from one date at most: one that
+//! several lead to (a budget by month, related many-to-many to the months of the days) counts once there.
 
 use std::sync::Arc;
 
@@ -123,6 +124,12 @@ impl Engine<'_, '_> {
                 (fc, left.copied().collect())
             }
         };
+        // (a row that several dates lead to would be added once for each, where `CALCULATE` adds it once; an
+        // iterator over the dates adds it for each of them)
+        let t = self.col_table(summed)?;
+        if calculated && self.group_lut(&fc, t, c)?.is_none() {
+            return Err(Halt::Leave);
+        }
         let of: Vec<ColId> = left.iter().map(|(a, _)| *a).chain([c]).collect();
         let plan = self.vector_plan(Agg::Sum, summed, &fc, &of)?.ok_or(Halt::Leave)?;
         if plan.entry.by.is_some() || !matches!(plan.entry.acc, Acc::Cur(_) | Acc::Int(_)) {

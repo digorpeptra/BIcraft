@@ -128,6 +128,11 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// Whether two pages, visuals or bookmarks of these names would be written to one file on some system.
+fn one_file(a: &str, b: &str) -> bool {
+    bicraft_env::names::key(a) == bicraft_env::names::key(b)
+}
+
 fn table_pos(m: &SemanticModel, name: &str) -> Option<usize> {
     m.tables.iter().position(|t| eq(&t.name, name))
 }
@@ -2563,7 +2568,7 @@ fn build_report(
             v["action"] = json!("added");
             ctx.objects.push(v);
         }
-        if next.pages.iter().any(|p| eq(&p.name, &page.name)) {
+        if next.pages.iter().any(|p| one_file(&p.name, &page.name)) {
             let taken: HashSet<String> = next.pages.iter().map(|p| p.name.to_lowercase()).collect();
             let fresh = crate::report::new_object_name(|n| taken.contains(&n.to_lowercase()));
             page_ids.insert(page.name.clone(), fresh.clone());
@@ -2607,10 +2612,10 @@ fn build_report(
             };
             let page = next.pages.get(ti).ok_or("internal: page index out of range")?;
             let mut v = v.clone();
-            if page.visuals.iter().any(|x| eq(&x.name, &v.name))
+            if page.visuals.iter().any(|x| one_file(&x.name, &v.name))
                 || added
                     .iter()
-                    .any(|x: &bicraft_report::Visual| eq(&x.name, &v.name))
+                    .any(|x: &bicraft_report::Visual| one_file(&x.name, &v.name))
             {
                 let taken: HashSet<String> = page
                     .visuals
@@ -2706,7 +2711,7 @@ fn build_report(
             ctx.objects.push(v);
         }
         rewrite_ids(Arc::make_mut(&mut b.document), &page_ids, 0);
-        if next.bookmarks.iter().any(|x| eq(&x.name, &b.name)) {
+        if next.bookmarks.iter().any(|x| one_file(&x.name, &b.name)) {
             let taken: HashSet<String> = next.bookmarks.iter().map(|x| x.name.to_lowercase()).collect();
             let fresh = crate::report::new_object_name(|n| taken.contains(&n.to_lowercase()));
             b.name.clone_from(&fresh);

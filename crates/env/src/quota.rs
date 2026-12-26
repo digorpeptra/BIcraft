@@ -134,11 +134,15 @@ impl PartialEq for Quota {
 
 impl Eq for Quota {}
 
-/// The bytes `folders` hold, and those of them under `own`; nothing under `skip` counts. Links
-/// count for themselves.
+/// The bytes `folders` hold, and those of them under `own`; nothing under `skip` counts, both given
+/// by their real names ([`forms`]). Links count for themselves.
 fn count(folders: &[PathBuf], skip: &[&Path], own: &[PathBuf]) -> (u64, u64) {
     let (mut all, mut mine, mut entries) = (0u64, 0u64, 0usize);
-    let mut stack: Vec<(PathBuf, bool)> = folders.iter().map(|f| (f.clone(), false)).collect();
+    // by their real names, one form `skip` and `own` have too
+    let mut stack: Vec<(PathBuf, bool)> = folders
+        .iter()
+        .map(|f| (real(f).unwrap_or_else(|| f.clone()), false))
+        .collect();
     while let Some((dir, owned)) = stack.pop() {
         let Ok(list) = std::fs::read_dir(&dir) else {
             continue;
@@ -175,6 +179,16 @@ fn real(p: &Path) -> Option<PathBuf> {
     })
 }
 
+/// `p` as it is written, itself resolved ([`real`]), and in its folder resolved: it may be a link.
+fn forms(p: &Path) -> Vec<PathBuf> {
+    let placed = p.parent().and_then(real).zip(p.file_name());
+    let placed = placed.map(|(dir, name)| dir.join(name));
+    [Some(p.to_path_buf()), real(p), placed]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 impl Quota {
     /// `limit` bytes for what `folders` hold together; what is in `uploads` counts by its
     /// reservations only.
@@ -203,12 +217,12 @@ impl Quota {
     }
 
     fn count(&self, skip: Option<&Path>, own: &[PathBuf]) -> (u64, u64) {
-        let staged = skip.and_then(real);
-        let skip: Vec<&Path> = skip
+        let skip: Vec<PathBuf> = skip
             .into_iter()
-            .chain(staged.as_deref())
             .chain(self.uploads.as_deref())
+            .flat_map(forms)
             .collect();
+        let skip: Vec<&Path> = skip.iter().map(PathBuf::as_path).collect();
         count(&self.folders, &skip, own)
     }
 
@@ -404,9 +418,8 @@ fn judge(
         return Ok(None);
     }
     let mut state = quota.lock();
-    // the open file's name may not be written as the folder's: both forms are looked for
-    let mut names = scope.own.clone();
-    names.extend(scope.own.iter().filter_map(|p| real(p)));
+    // the open file's name may not be written as the folder's: all its forms are looked for
+    let names: Vec<PathBuf> = scope.own.iter().flat_map(|p| forms(p)).collect();
     let (all, own) = quota.count(Some(skip), &names);
     let used = all.saturating_add(state.reserved);
     let more = new.saturating_sub(gone);
@@ -519,17 +532,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_open_file_is_known_by_another_name_of_its_folder() {
-        let dir = TempDir::new("quota-names");
-        let (folder, link) = (dir.join("folder"), dir.join("link"));
-        std::fs::create_dir(&folder).unwrap();
-        std::os::unix::fs::symlink(&folder, &link).unwrap();
-        let _in = enter(Some(quota(&folder, 4)), vec![link.join("a")]);
-        replace(&folder.join("b"), &blocks(3)).unwrap();
-        // past the quota, then again while it is past it, and larger
-        for n in [2, 3] {
-            replace(&link.join("a"), &blocks(n)).unwrap();
+        // the workspace too may be given by a link, as a Mac's `/var` is one to `/private/var`
+        for given in ["folder", "workspace"] {
+            let dir = TempDir::new("quota-names");
+            let (folder, link) = (dir.join("folder"), dir.join("link"));
+            std::fs::create_dir(&folder).unwrap();
+            for name in ["link", "workspace"] {
+                std::os::unix::fs::symlink(&folder, dir.join(name)).unwrap();
+            }
+            let _in = enter(Some(quota(&dir.join(given), 4)), vec![link.join("a")]);
+            replace(&folder.join("b"), &blocks(3)).unwrap();
+            // past the quota, then again while it is past it, and larger
+            for n in [2, 3] {
+                replace(&link.join("a"), &blocks(n)).unwrap();
+            }
+            assert!(replace(&folder.join("b"), &blocks(4)).is_err());
         }
-        assert!(replace(&folder.join("b"), &blocks(4)).is_err());
     }
 
     #[test]

@@ -5,7 +5,8 @@
 mod gen_model;
 #[path = "../../../testsupport/gen_values.rs"]
 mod gen_values;
-
+#[path = "../../../testsupport/mac_names.rs"]
+mod mac_names;
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
@@ -43,7 +44,7 @@ fn generated_folders_read_back_equal() {
         if files != bicraft_tmdl::write_documents(model) {
             return Err("the folder holds other files than the model's documents".into());
         }
-        Ok(())
+        mac_names::check(&dir)
     });
 }
 

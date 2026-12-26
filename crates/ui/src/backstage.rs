@@ -2860,7 +2860,7 @@ pub fn valid_project_name(s: &str) -> bool {
     let s = s.trim();
     !s.is_empty()
         && s.chars().count() <= 100
-        && !s.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        && !s.chars().any(bicraft_env::names::refused)
         && !s.ends_with('.')
         && !bicraft_env::files::is_device_name(s)
 }
@@ -2880,7 +2880,7 @@ mod tests {
         assert_eq!(split_path("a/"), ("a/".into(), String::new()));
         assert_eq!(split_path(""), (String::new(), String::new()));
         assert_eq!(format_of("x.PBIX"), "PBIX");
-        assert_eq!(format_of("model.bim"), "BIM");
+        assert_eq!(format_of("Sales.bim"), "BIM");
         assert_eq!(format_of("noext"), "");
         assert_eq!(fmt_date(0), "—");
         assert_eq!(fmt_date(1_762_214_400), "2025-11-04");
@@ -2902,7 +2902,7 @@ mod tests {
             assert!(!valid_project_name(bad), "{bad:?}");
         }
         assert_eq!(default_name("C:/x/Sales.pbix", "pbip", ""), "Sales.pbip");
-        assert_eq!(default_name("", "png", ""), "report.png");
+        assert_eq!(default_name("", "png", ""), concat!("report", ".png"));
         let recent = vec![
             Recent {
                 path: "a/Sales.pbix".into(),

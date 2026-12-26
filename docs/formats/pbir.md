@@ -107,7 +107,8 @@ key in place (checked on the real report: all 128 JSON documents re-serialize id
 
 - Paths may use `\` or `/`; each component must be a valid file name (no `..`, separators,
   `: * ? " < > |`, control characters, trailing dot/space, Windows device names). Duplicate paths
-  (ignoring case) are an error.
+  (ignoring case) are an error. Two paths only macOS takes for one (`straße`, `STRASSE`) are read, reported by
+  `report.validate`, and refused when the report is written.
 - Documents must be UTF-8 JSON objects without BOM (serde_json's 128-level nesting cap applies).
 - Typed properties of the wrong JSON type are errors (`name: 3`, `width: "x"`, `visual: []`).
   `isHidden` is typed only when `true` (a literal `false` stays in `extra`). Position members
@@ -306,7 +307,8 @@ minute (`view.set_as_of` pins it). Sources: the public `filterConfiguration` 1.3
   when nothing changed. It is created only when there are bookmarks.
 - Kept documents under `definition/pages/<p>/[visuals/<v>/]` are dropped with their page/visual.
 - Objects whose names are not valid file names are skipped by `write_documents`;
-  `check_names` (and `write_dir`) reject them, as well as name collisions ignoring case and
+  `check_names` (and `write_dir`) reject them, as well as two names that are one file on any
+  system ([project folders](pbip.md#names-of-files-on-the-three-systems): `STRASSE` and `straße`) and
   resource paths outside `StaticResources/`, `CustomVisuals/`, `definition/`.
 - `write_dir` writes only files whose bytes changed, then deletes stale `page.json`,
   `visual.json`, `mobile.json`, `*.bookmark.json` and `bookmarks.json` under `definition/`, and

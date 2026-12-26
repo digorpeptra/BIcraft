@@ -418,6 +418,10 @@ Only the needed subset is kept, as generated Rust data (`oracles/locale-oracle/g
 license text is in `crates/locale/LICENSE-UNICODE` and the provenance in
 `crates/locale/SOURCE.txt`. See `docs/formats/locales.md`.
 
+`crates/env` links ICU4X's `icu_normalizer` and `icu_properties` (<https://github.com/unicode-org/icu4x>) from
+crates.io, unmodified, with the Unicode data they carry, under the same licence: which file names are one on macOS, and
+which characters it refuses (`src/names.rs`).
+
 ## Lucide icons (ISC; Feather icons, MIT)
 
 | | |

@@ -77,11 +77,12 @@ fn run(docs: &[(String, Vec<u8>)]) -> Vec<Issue> {
             }
             _ => {}
         }
-        if !seen.insert(path.to_lowercase()) {
+        if !seen.insert(bicraft_env::names::key(&path)) {
             issues.push(issue(
                 &path,
                 "",
-                "duplicate document (paths differ only by case)".into(),
+                "duplicate document (one file on Windows or macOS: the paths differ only by case or the form of \
+                 accents)".into(),
             ));
             continue;
         }

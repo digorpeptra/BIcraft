@@ -5,6 +5,8 @@
 mod gen_report;
 #[path = "../../../testsupport/gen_values.rs"]
 mod gen_values;
+#[path = "../../../testsupport/mac_names.rs"]
+mod mac_names;
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
@@ -60,6 +62,7 @@ fn generated_folders_read_back_equal() {
             bicraft_pbir::write_dir(r, &dir).map_err(|e| e.to_string())?;
             let back = bicraft_pbir::read_dir(&dir).map_err(|e| e.to_string())?;
             gen_report::same(&as_pbir(r), &as_pbir(&back))?;
+            mac_names::check(&dir)?;
         }
         Ok(())
     });

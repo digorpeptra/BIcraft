@@ -290,14 +290,32 @@ look (2026-12-14, [render.md](../render.md), "Fluent 2 base theme").
 a report whose own theme was drawn over that look: the built-in report templates
 ([templates.md](../templates.md#the-look)).
 
+## Names of files on the three systems
+
+A project made on one system opens on the others, so files and folders named after an object follow the strictest
+of the three, on every system (`crates/env/src/names.rs`):
+
+- **One file.** Two names are one when their full case folding (Unicode Standard, section 3.13) is the same whatever
+  their normalisation: `STRASSE` and `straße`, `é` and `e` with a combining accent. macOS compares so: "APFS
+  implements normalization and case insensitivity according to the Unicode 9.0 standard" (Apple, *Apple File System
+  Guide*, FAQ, retired); a page of two such visuals written on a Mac lost one of them (GitHub's runner, 2026-12-25).
+  Windows compares letter by letter without case, Linux by the bytes: both tell more names apart.
+- **Refused characters.** `< > : " / \ | ? *` and control characters (Windows), and the code points that have no
+  character, which the same page says APFS refuses: `U+FFFF` gave `Illegal byte sequence` on that runner. Unassigned is
+  told by the Unicode data of the `icu_properties` crate, newer than the 9.0 of Apple's page: characters added since
+  (`U+1F970`) are written as they are, as Desktop writes them. That a Mac takes them was not tried.
+- **What becomes of such a name.** A TMDL file is written with `%XX` and `~2` ([tmdl.md](tmdl.md)). A page, visual,
+  bookmark, query tab or project has the name of its file, so it is refused before anything is written, with why.
+
 ## Safety rules
 
 - The name must be non-empty, ≤ 128 bytes, without `/ \ : * ? " < > |`, control characters or
   `..`, must not start with a space or end with a space or dot, and must not be a Windows device
   name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension).
+  Nor may it hold a code point without a character (below).
 - Creation fails with `AlreadyExists` if `parent` holds `<name>.pbip`, `.SemanticModel`,
-  `.Dataset` or `.Report` under **any letter case**, so a project made on Linux stays valid on
-  case-insensitive Windows. Files are opened with `create_new`; on any failure, everything this
+  `.Dataset` or `.Report` under **any letter case** or form of accents, so a project made on
+  Linux stays valid on Windows and macOS. Files are opened with `create_new`; on any failure, everything this
   call created is removed again (nothing pre-existing is touched).
 - `locate` prefers the items named like the `.pbip` file (or item folder) it is given, so several
   projects can share one folder.

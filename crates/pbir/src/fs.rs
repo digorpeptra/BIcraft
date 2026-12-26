@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bicraft_env::changes::Changes;
+use bicraft_env::names;
 use serde_json::Value;
 
 use crate::Error;
@@ -271,7 +272,7 @@ pub(crate) fn plan(root: &Path, docs: Vec<(String, Vec<u8>)>, changes: &mut Chan
     let old_registered = registered_resources(root);
     let old_owned = owned_files(root)?;
 
-    // Lowercased path -> the path as written.
+    // The path as it is compared -> the path as written.
     let mut written: HashMap<String, &str> = HashMap::new();
     for (rel, _) in &docs {
         match paths::classify(rel) {
@@ -283,12 +284,12 @@ pub(crate) fn plan(root: &Path, docs: Vec<(String, Vec<u8>)>, changes: &mut Chan
             }
             Ok(_) => {}
         }
-        written.insert(rel.to_lowercase(), rel);
+        written.insert(names::key(rel), rel);
     }
     // Stale page / visual / bookmark documents, and resources the old report registered. One whose
-    // path differs from a written one only by letter case is that file, or the one of an object
+    // path differs from a written one only by letter case or the form of accents is that file, or the one of an object
     // renamed so, by what the file system says.
-    let is_written = |p: &String| match written.get(&p.to_lowercase()) {
+    let is_written = |p: &String| match written.get(&names::key(p)) {
         None => false,
         Some(rel) => rel == p || same_file(&join(root, rel), &join(root, p)),
     };
