@@ -53,7 +53,7 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 serde_json.workspace = true
 # Masked console prompt for the Databricks token of `bicraft-cli refresh` when
 # BICRAFT_DATABRICKS_TOKEN is unset (Apache-2.0; its console calls are the crate's own).
-rpassword = "7"
+rpassword = "8"
 # SIGTERM / SIGINT / SIGHUP (Unix) and Ctrl+C, Ctrl+Break, console close (Windows) for the graceful
 # drain of `bicraft-cli serve` (MIT OR Apache-2.0; its platform calls are the crate's own, our crates stay
 # free of unsafe code).
